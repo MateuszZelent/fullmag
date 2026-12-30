@@ -1124,6 +1124,10 @@ class BuildControl:
             # daemon would require privileges outside the rootless cgroup.
             options["env"] = dict(os.environ, DOCKER_BUILDKIT="0", COMPOSE_BAKE="false")
             operation["receipt"]["image_builder"] = "podman"
+        elif binding and operation["receipt"].get("toolchain_source") == "producer":
+            builder = "desktop-linux" if binding.endpoint.startswith("npipe://") else "default"
+            options["env"] = dict(os.environ, BUILDX_BUILDER=builder, COMPOSE_BAKE="false", DOCKER_BUILDKIT="1")
+            operation["receipt"]["image_builder"] = builder
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, **options)
         process.stdin.write(canonical(document))
@@ -1214,11 +1218,13 @@ def build_volume_toolchain(repo):
     binding = current_engine()
     if binding and binding.engine == "podman":
         build.setdefault("labels", {})["com.docker.compose.project"] = control.project
-    with control.operation("toolchain", source_identity,
-                           minimum_free_bytes=MIN_FREE_CONTROL_BYTES) as operation:
+    from docker_toolchain_catalog import VerifiedImage, catalog_session
+    # Keep the digest gate through operation finalization. Waiting consumers
+    # cannot observe an anchor without its immutable terminal receipt.
+    with catalog_session(binding, control, source_identity, service) as catalog, \
+            control.operation("toolchain", source_identity, minimum_free_bytes=MIN_FREE_CONTROL_BYTES) as operation:
         operation["receipt"].update(state="building", source_commit=storage.git(repo, "rev-parse", "HEAD"),
                                     source_digest=digest)
-        control.write(operation["root"] + "/compose.json", configured)
         previous = (control.read("toolchain/verified.json", optional=True)
                     or control.read("toolchain/current.json", optional=True))
         cached = (isinstance(previous, dict) and previous.get("state") == "succeeded"
@@ -1228,11 +1234,30 @@ def build_volume_toolchain(repo):
                   and re.fullmatch(r"sha256:[0-9a-f]{64}", previous.get("image_id", "")))
         if cached:
             cached = _exact_local_image_id(previous["image_id"], previous["image_id"])
+        sharing = False
+        if catalog is not None:
+            hit = catalog.select(operation)
+            if isinstance(hit, VerifiedImage):
+                previous = {"image_id": hit.image_id}
+                cached = sharing = True
+                operation["receipt"]["toolchain_source"] = "catalog"
+            elif cached and "toolchain_pin" not in previous:
+                # A warm private v1 image has no independently verifiable
+                # producer labels. Never promote it by retagging.
+                operation["receipt"]["toolchain_source"] = "legacy-private"
+            else:
+                cached, sharing = False, True
+                build.setdefault("labels", {}).update(catalog.labels(operation))
+                operation["receipt"]["toolchain_source"] = "producer"
+        elif cached and "toolchain_pin" in previous:
+            # A disabled pilot cannot convert a shared ID to a private grant.
+            cached = False
+        control.write(operation["root"] + "/compose.json", configured)
         operation["receipt"]["cache_hit"] = bool(cached)
         if not cached:
             control.require_build_space(operation=operation)
             control.build(operation, configured, "fem-gpu-toolchain")
-        if inputs() != manifest:
+        if inputs() != manifest or {path.as_posix() for path in input_files(repo)} != eligible:
             raise BuildControlError("Dependency inputs changed during BuildKit build")
         # A cached pre-isolation image may never have had the new project tag.
         reference = previous["image_id"] if cached else service["image"]
@@ -1242,7 +1267,14 @@ def build_volume_toolchain(repo):
         # The image-owned manifest is observed through an isolated helper;
         # its only durable copy outside the image belongs to the control volume.
         args = control.helper_args("cat '" + DEPENDENCY_MANIFEST + "'")
+        if cached and image[0]["Id"] != reference:
+            raise BuildControlError("Dependency image changed before manifest observation")
+        if sharing:
+            catalog.preflight(operation, image[0])
         args[args.index(control.image)] = image[0]["Id"]
+        for index, value in enumerate(args[:-1]):
+            if value == "--mount" and ",readonly" not in args[index + 1]:
+                args[index + 1] += ",readonly"
         installed_run = bounded_capture(args, data=b"", timeout=90)
         if installed_run.returncode or len(installed_run.stdout) > MAX_DOCUMENT_BYTES:
             raise BuildControlError("Built toolchain dependency manifest could not be read")
@@ -1258,9 +1290,12 @@ def build_volume_toolchain(repo):
                 or declared.get("petsc", {}).get("cuda_architectures") != expected_cuda["FULLMAG_PETSC_CUDA_ARCHITECTURES"]
                 or declared.get("libceed", {}).get("cuda_architecture") != expected_cuda["FULLMAG_LIBCEED_CUDA_ARCHITECTURE"]):
             raise BuildControlError("Built dependency manifest does not attest the selected DEV CUDA target")
+        manifest_sha256 = hashlib.sha256(installed_run.stdout).hexdigest()
+        if sharing:
+            catalog.confirm(operation, image[0], manifest_sha256)
         control.write("toolchain/dependency-versions.json", installed)
         operation["receipt"].update(state="succeeded", image=reference, image_id=image[0]["Id"],
-                                    installed_manifest_sha256=hashlib.sha256(installed_run.stdout).hexdigest(),
+                                    installed_manifest_sha256=manifest_sha256,
                                     manifest_path="toolchain/dependency-versions.json",
                                     source_digest=digest, compose_project=identity["project_name"])
     return operation["receipt"]
@@ -1288,6 +1323,9 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
             )
         except (OSError, helper_source.HelperSourceError) as error:
             raise BuildControlError("Pinned helper source is unavailable before runtime image build: " + str(error)) from error
+    if "toolchain_pin" in toolchain:
+        from docker_toolchain_catalog import verify_consumer
+        verify_consumer(current_engine(for_command=True), control, toolchain)
     parent = toolchain["image_id"]
     results = {}
     for kind, inventory in (("dev", BASE_CONTEXT_FILES), ("backend", RUNTIME_IMAGE_CONTEXT_FILES)):
