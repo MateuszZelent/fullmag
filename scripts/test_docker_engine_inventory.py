@@ -89,6 +89,17 @@ class EngineFixture(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Rootless Podman and WSL use Linux UID and socket paths")
 class EngineInventoryTests(EngineFixture):
+    def test_activation_proves_subpaths_from_native_inspect(self):
+        import docker_volume_activate as activate
+        identifier = self.fixture.rows[0]["Id"]
+        with engine.engine_scope(self.repo), patch.object(activate, "docker_capture") as capture:
+            capture.return_value.stdout = json.dumps(self.fixture.rows[:1]).encode()
+            rows = json.loads(activate._docker_text("inspect", identifier))
+            self.assertEqual(rows[0]["Mounts"][0]["SubPath"], GROUP)
+            self.fixture.native[-1]["Mounts"][-1]["SubPath"] = "../control"
+            with self.assertRaises(engine.EngineError):
+                activate._docker_text("inspect", identifier)
+
     def test_podman_joins_five_pairs_by_full_id_including_stopped(self):
         with engine.engine_scope(self.repo) as pin:
             self.assertEqual(pin.engine, "podman")

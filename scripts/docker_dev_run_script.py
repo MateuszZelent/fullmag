@@ -13,6 +13,7 @@ import sys
 import time
 from typing import Any
 
+from docker_engine_inventory import managed_engine
 from docker_build_control import BuildControlError, ControlOutcomeUnknown, docker_capture
 
 
@@ -428,6 +429,7 @@ def _cancel_run(backend_container_id: str, base: dict[str, Any],
                        **base, message=message)
 
 
+@managed_engine
 def run_script(
     repo_root: Path | str,
     script: Path | str,
