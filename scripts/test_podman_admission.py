@@ -173,6 +173,37 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(report["available_bytes"], 110 * GIB - op["disk_grant"].peak.total_bytes)
         self.assertEqual(report["reservations"]["active"], 1)
 
+    def test_inventory_before_initialization_limits_disk_without_creating_a_journal(self):
+        graph = {"available_bytes": 100 * GIB, "authorizes_writes": False}
+        tiny = Mock(f_frsize=4096, f_bavail=5 * GIB // 4096)
+        parent = self.root, admission.identity(self.root)
+        with patch.object(admission, "coordinator", return_value=(None, None)) as observe, \
+                patch.object(admission, "_store", return_value=([], Path("/"), self.binding.store_sha256)), \
+                patch.object(admission, "_parent", return_value=parent), \
+                patch.object(admission.os, "statvfs", return_value=tiny):
+            report = admission.effective_capacity(self.binding, graph)
+            observe.assert_called_once_with(self.binding, create=False)
+            self.assertEqual(report["available_bytes"], 5 * GIB)
+            self.assertEqual(graph["available_bytes"], 100 * GIB)
+            self.assertNotIn("reservations", report)
+            with patch.object(admission, "identity", return_value=(0, 0)):
+                with self.assertRaises(disk.BudgetError):
+                    admission.effective_capacity(self.binding, graph)
+        domain = dataclasses.replace(self.domain, observe=lambda: dataclasses.replace(
+            self.domain.observe(), parent_required=True, parent_free_bytes=7 * GIB))
+        with patch.object(admission, "coordinator", return_value=(domain, self.terminals)):
+            self.assertEqual(admission.effective_capacity(self.binding, graph)["available_bytes"], 7 * GIB)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_inventory_before_initialization_keeps_native_disk_and_refuses_unverified_wsl(self):
+        graph = {"available_bytes": 100 * GIB}
+        with patch.object(admission, "coordinator", return_value=(None, None)), \
+                patch.object(admission, "_parent", return_value=None):
+            self.assertEqual(admission.effective_capacity(self.binding, graph), graph)
+            with patch.object(admission, "_parent", side_effect=disk.BudgetError("unknown drive")):
+                with self.assertRaises(disk.BudgetError):
+                    admission.effective_capacity(self.binding, graph)
+
     def test_inventory_exposes_the_smaller_disk_and_promises_from_the_same_revision(self):
         self.start(phase="verification")
         parent = 80 * GIB

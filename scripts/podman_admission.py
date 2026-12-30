@@ -141,6 +141,15 @@ def metadata_volume(binding, role, *, create):
     return path, store_id, key, selected
 
 
+def _parent_available_bytes(parent):
+    drive, pinned = parent
+    _require(identity(drive) == pinned, "WSL parent mount changed")
+    outer = os.statvfs(drive)
+    _require(identity(drive) == pinned and outer.f_frsize > 0 and outer.f_bavail >= 0,
+             "unverified WSL parent capacity")
+    return outer.f_frsize * outer.f_bavail
+
+
 def coordinator(binding, *, create=True):
     volume = metadata_volume(binding, "disk-budget", create=create)
     if volume is None:
@@ -162,12 +171,7 @@ def coordinator(binding, *, create=True):
         free = current.f_frsize * current.f_bavail
         _require(current.f_frsize * current.f_blocks == capacity and 0 <= free <= capacity,
                  "filesystem capacity changed")
-        parent_free = None
-        if parent:
-            drive, pinned = parent
-            _require(identity(drive) == pinned, "WSL parent mount changed")
-            outer = os.statvfs(drive)
-            parent_free = outer.f_frsize * outer.f_bavail
+        parent_free = _parent_available_bytes(parent) if parent else None
         # Unknown attribution never earns credit against previous grants.
         used = capacity - free
         return disk.Capacity(free, current.f_favail, disk.PeakBytes(used, used, used, used),
@@ -457,9 +461,18 @@ def effective_capacity(binding, graph):
     """Read-only preflight for slot allocation. No implicit coordinator creation."""
     domain, _ = coordinator(binding, create=False)
     if domain is None:
-        return graph
+        parent = _parent()
+        if parent is None:
+            return graph
+        # A first preflight cannot create a journal just to measure the VHDX host.
+        _, selected, store_id = _store(binding.endpoint)
+        _require(store_id == binding.store_sha256 and selected.stat().st_dev == Path("/").stat().st_dev,
+                 "WSL backing disk not verified")
+        parent_free = _parent_available_bytes(parent)
+        binding.recheck()
+        return dict(graph, available_bytes=min(graph["available_bytes"], parent_free))
     if not (domain.journal_root / "maintenance-v1").exists():
-        return graph
+        return dict(graph, available_bytes=min(graph["available_bytes"], domain.observe().available))
     ledger = disk.inspect_budget(domain)
     available = min(ledger["available_bytes"], graph["available_bytes"])
     return dict(graph, available_bytes=max(0, available - ledger["outstanding_bytes"]),

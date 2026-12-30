@@ -177,9 +177,12 @@ zostać wybrany jako writable alias. Zmiana grantu wymaga odtworzenia usług;
 `docker-dev` wybiera kontrolowaną ścieżkę odtworzenia i zachowuje wolumeny.
 
 Na Linux/WSL launcher nadaje dostęp POSIX ACL wyłącznie do katalogów wewnątrz
-jawnie wybranego podkatalogu. W rootless Podmanie odczytuje mapowanie UID
-wybranego silnika i nadaje dostęp hostowemu odpowiednikowi kontenerowego
-UID 65532. Nieznane lub nakładające się zakresy zatrzymują operację przed
+jawnie wybranego podkatalogu. W rootless Podmanie obie usługi korzystają
+z przestrzeni użytkowników silnika (`userns_mode: host`). Launcher sprawdza
+to ustawienie i użytkownika `65532:65532` przed nadaniem uprawnień oraz
+w końcowej konfiguracji Compose. Dodatkowe mapowanie, np. `keep-id`,
+zmieniłoby użytkownika, któremu należy nadać dostęp. Launcher nadaje dostęp
+hostowemu odpowiednikowi kontenerowego UID 65532. Nieznane lub nakładające się zakresy zatrzymują operację przed
 zapisem uprawnień. Zachowuje dotychczasowe efektywne uprawnienia innych użytkowników i grup oraz właścicieli; pliki źródeł i wyników nie są przepisywane. Domyślne ACL zapewniają operatorowi dostęp do nowych wyników kontenera. Dowiązania, obca własność bez gotowego grantu, zagnieżdżone dane Git i przekroczenie limitu drzewa powodują odmowę przed startem usług. Nie jest to grant na cały checkout.
 
 Przed przyjęciem skryptu backend sprawdza zapis i usunięcie własnego pliku kontrolnego w faktycznych katalogach wyjścia i scratch objętych aliasem. Błąd zwraca `docker_startup_output_mapping_invalid` przed publikacją placeholdera aktywacji i RunIntent; launcher rozpoznaje go jako odrzucenie, bez powtórnego POST. Ten punktowy test nie gwarantuje późniejszego zapisu po zmianie praw lub zapełnieniu dysku.

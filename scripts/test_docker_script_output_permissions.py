@@ -397,6 +397,51 @@ class ScriptOutputPermissionHookTests(unittest.TestCase):
         self.output = Path(self.temp.name) / "examples"
         self.output.mkdir()
 
+    def test_podman_pins_the_rootless_engine_mapping_before_applying_the_output_acl(self):
+        import docker_volume_dev as dev
+
+        def document():
+            return {"services": {name: {"user": "65532:65532"} for name in ("backend", "frontend")}}
+
+        render = document()
+        with patch.object(dev, "container_engine", return_value="docker"):
+            dev._pin_runtime_user_namespace(render)
+            self.assertEqual(render, document())
+        with patch.object(dev, "container_engine", return_value="podman"):
+            dev._pin_runtime_user_namespace(render)
+            for service in render["services"].values():
+                self.assertEqual(service["userns_mode"], "host")
+            dev._validate_runtime_user_namespace(render)
+            for mode in ("keep-id", "auto", "private", ""):
+                for name in ("backend", "frontend"):
+                    changed = document()
+                    changed["services"][name]["userns_mode"] = mode
+                    with self.assertRaises(dev.BuildControlError):
+                        dev._pin_runtime_user_namespace(changed)
+                    with self.assertRaises(dev.BuildControlError):
+                        dev._validate_runtime_user_namespace(changed)
+            changed = document()
+            changed["services"]["backend"]["user"] = "0:0"
+            with self.assertRaises(dev.BuildControlError):
+                dev._pin_runtime_user_namespace(changed)
+            with self.assertRaises(dev.BuildControlError):
+                dev._validate_runtime_user_namespace(document())
+
+    def test_podman_unpinned_output_alias_does_not_change_permissions(self):
+        import docker_volume_dev as dev
+
+        document = {"services": {"backend": {"volumes": [
+            {"type": "bind", "source": str(self.output),
+             "target": "/opt/fullmag/script-output", "read_only": False},
+        ], "user": "65532:65532", "userns_mode": "keep-id"}, "frontend": {}}}
+        with patch.object(dev, "container_engine", return_value="podman"), \
+             patch.object(dev.storage, "filesystem_type", return_value="ext4"), \
+             patch("linux_native_host.resolve_runtime_host_uid", return_value=165531), \
+             patch("docker_script_output_permissions.prepare_output_tree") as prepare:
+            with self.assertRaises(dev.BuildControlError):
+                dev._prepare_script_output_permissions(document)
+        prepare.assert_not_called()
+
     def test_linux_setup_passes_only_the_explicit_writable_alias_to_acl_helper(self):
         import docker_volume_dev
         document = {"services": {"backend": {"volumes": [

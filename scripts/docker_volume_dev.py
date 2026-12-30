@@ -47,6 +47,25 @@ def _session_host():
     return host
 
 
+def _validate_runtime_user_namespace(document):
+    if container_engine() != "podman":
+        return
+    for name in ("backend", "frontend"):
+        service = document["services"][name]
+        if service.get("user") != "65532:65532" or service.get("userns_mode") != "host":
+            raise BuildControlError("Podman runtime user namespace differs from the engine UID mapping")
+
+
+def _pin_runtime_user_namespace(document):
+    if container_engine() != "podman":
+        return
+    # In rootless Podman, host selects the engine's own user namespace.
+    # A second mapping such as keep-id would invalidate the host ACL calculation.
+    for name in ("backend", "frontend"):
+        document["services"][name].setdefault("userns_mode", "host")
+    _validate_runtime_user_namespace(document)
+
+
 def _prepare_script_output_permissions(document):
     """Grant UID 65532 access only to the explicitly opted-in Linux output tree."""
     from docker_script_output_mounts import OUTPUT_ROOT
@@ -63,6 +82,7 @@ def _prepare_script_output_permissions(document):
     if not sys.platform.startswith("linux"):
         raise BuildControlError("Script output permission setup supports only Linux or Windows hosts")
 
+    _validate_runtime_user_namespace(document)
     output_directory = Path(outputs[0].get("source", ""))
     if not output_directory.is_absolute() or ".." in output_directory.parts:
         raise BuildControlError("Script output permission setup requires an absolute child directory")
@@ -2044,6 +2064,7 @@ def _start_compose_services(control, operation, document, *, headless=False):
         raise BuildControlError("DEV Compose preflight changed the selected group or services")
     if operation["receipt"].get("host_capacity_migration") is True:
         _assert_host_capacity_migration_quiescent()
+    _validate_runtime_user_namespace(configured)
     operation["receipt"]["compose_preflight"] = "PASS"
     if "disk_grant" in operation:
         # Preparing the ledger and frontend can take minutes after admission.
@@ -3160,6 +3181,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
         configure_script_output(document, selected)
         validate_script_output(document)
         validate_compose_binds(document)
+        _pin_runtime_user_namespace(document)
         _prepare_script_output_permissions(document)
         # All writable bind destinations are runtime/user stores, never build data.
         for service in (backend, frontend):
