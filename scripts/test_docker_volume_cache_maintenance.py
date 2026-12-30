@@ -44,6 +44,55 @@ class TrialReceiptTests(unittest.TestCase):
             self.assertIn(image, command)
             self.assertTrue(control.helper_args.call_args.args[0].endswith(" --maintenance-only"))
 
+    def test_checkout_probe_requires_exact_fixed_modules_and_never_maintains(self):
+        from pathlib import Path
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory = root / "docker/all-in-one"
+            directory.mkdir(parents=True)
+            with self.assertRaises(maintenance.BuildControlError):
+                maintenance.probe_hashes(root)
+            for name in ("backend_package_trial", "backend_package_profile", "backend_package_metrics"):
+                (directory / (name + ".py")).write_text("# test")
+            pins = maintenance.probe_hashes(root)
+            self.assertEqual(len(pins), 3)
+            target = directory / "backend_package_trial.py"
+            target.write_text("# changed")
+            self.assertNotEqual(pins, maintenance.probe_hashes(root))
+            with self.assertRaises(maintenance.BuildControlError):
+                maintenance.run_guest_maintenance({}, "a"*64, probe=pins)
+            target.unlink()
+            target.symlink_to(directory / "backend_package_profile.py")
+            with self.assertRaises(maintenance.BuildControlError):
+                maintenance.probe_hashes(root)
+
+    def test_checkout_probe_checks_the_last_module_before_running_the_first(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            directory = root / "source/docker/all-in-one"
+            directory.mkdir(parents=True)
+            (root / "backend_dev.py").write_text(
+                "def main(argv):\n    return 0 if argv == ['measure-package','--profile','baseline-v1'] else 2")
+            for name in maintenance.PROBE_MODULES:
+                (directory / (name + ".py")).write_text("# test")
+            (directory / "backend_package_metrics.py").write_text("print('executed')")
+            program = maintenance.CHECKOUT_PROBE.replace("/opt/fullmag", root.as_posix())
+            command = [sys.executable, "-IB", "-c", program,
+                       json.dumps(maintenance.probe_hashes(root / "source")), "baseline-v1"]
+            result = subprocess.run(command, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), b"executed")
+            (directory / "backend_package_trial.py").write_text("# drift")
+            result = subprocess.run(command, capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"measurement module changed", result.stderr)
+
     def test_disconnect_preserves_operation_and_blocks_a_false_success(self):
         operation = {"receipt": {}, "logger": SimpleNamespace(stdin=io.BytesIO())}
         proc = SimpleNamespace(stdout=io.BytesIO(b"unconfirmed"), wait=lambda: 75)

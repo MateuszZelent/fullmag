@@ -73,6 +73,20 @@ class PackageMetricsTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_diagnostic_stream_hash_bounds_expansion_and_rejects_trailing_or_missing_bytes(self):
+        raw = b"\x00" * (3 * metrics.MAX_AUX_BYTES + 19)
+        encoded = zlib.compress(raw)
+        def decode(data, expected):
+            def read(offset, length):
+                self.assertLessEqual(length, metrics.MAX_AUX_BYTES)
+                return data[offset:offset+length]
+            return metrics._decoded_sha256(read, 0, len(data), "zlib", expected)
+        self.assertEqual(decode(encoded, len(raw)), hashlib.sha256(raw).hexdigest())
+        for data, length in ((encoded, len(raw)-1), (encoded, len(raw)+1),
+                             (encoded + b"trailing", len(raw)), (encoded[:-1], len(raw))):
+            with self.assertRaises(metrics.PackageMetricsError):
+                decode(data, length)
+
     def test_header_only_reads_separate_dwarf_symbol_alloc_and_nobits(self):
         for bits, endian, compression in ((64, "<", "plain"), (32, ">", "zlib"),
                                           (64, "<", "gnu"), (64, "<", "zlib")):

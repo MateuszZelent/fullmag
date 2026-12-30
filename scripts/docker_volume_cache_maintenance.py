@@ -14,6 +14,47 @@ from docker_dev_host import docker_argv, require_host
 from docker_engine_inventory import engine_scope, inspect_consumers, managed_engine
 
 
+PROBE_MODULES = ("backend_package_metrics", "backend_package_profile", "backend_package_trial")
+
+
+def probe_hashes(selected):
+    """Only these QA modules can be changed without building a new image."""
+    pins = {}
+    for name in PROBE_MODULES:
+        path = selected / "docker/all-in-one" / (name + ".py")
+        if not path.is_file() or path.resolve() != path or not 0 < path.stat().st_size <= 256 * 1024:
+            raise BuildControlError("Missing or redirected checkout measurement module")
+        pins[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return pins
+
+
+# Keep the driver's package validation, locking and command parser image-owned.
+# Read the exact RO checkout modules once and check all pins before executing any.
+CHECKOUT_PROBE = r"""
+import hashlib, json, pathlib, sys, types
+sys.path.insert(0, "/opt/fullmag")
+import backend_dev
+pins = json.loads(sys.argv[1])
+sources = {}
+for name in ("backend_package_metrics", "backend_package_profile", "backend_package_trial"):
+    path = pathlib.Path("/opt/fullmag/source/docker/all-in-one") / (name + ".py")
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise ValueError("unsafe measurement module")
+    with path.open("rb") as stream:
+        raw = stream.read(256 * 1024 + 1)
+    if len(raw) > 256 * 1024 or hashlib.sha256(raw).hexdigest() != pins[name]:
+        raise ValueError("measurement module changed")
+    sources[name] = compile(raw, str(path), "exec")
+if set(pins) != set(sources):
+    raise ValueError("unknown measurement module")
+for name, code in sources.items():
+    module = types.ModuleType(name)
+    sys.modules[name] = module
+    exec(code, module.__dict__)
+sys.exit(backend_dev.main(["measure-package", "--profile", sys.argv[2]]))
+"""
+
+
 def prepare_metadata(control, document, project):
     """Backfill one directory for a running group without launching GC or touching dependencies."""
     import docker_shared_build_storage as shared
@@ -94,8 +135,9 @@ def maintain(args):
 
     trial = args.profile if getattr(args, "action", "") == "measure-package" else None
     initialize = getattr(args, "initialize_only", False)
+    probe = probe_hashes(selected) if trial and getattr(args, "checkout_probe", False) else None
     with control.operation("cache-maintenance", {"attempt": args.attempt, "trial_profile": trial,
-            "initialize_only": initialize,
+            "initialize_only": initialize, "checkout_probe_sha256": probe,
             "config_sha256": args.config_sha256, "backend_container": backend_id},
             minimum_free_bytes=MIN_FREE_CONTROL_BYTES) as operation:
         attest()
@@ -105,10 +147,14 @@ def maintain(args):
             attest()
             print(json.dumps(result, sort_keys=True))
         elif trial:
-            result = run_guest_maintenance(operation, backend_id, trial=trial)
+            result = run_guest_maintenance(operation, backend_id, trial=trial, probe=probe)
             if result["state"] == "measured":
                 if result.get("source_receipt_sha256") != previous.get("backend_build_receipt_sha256"):
                     raise BuildControlError("Measured package differs from the pinned development receipt")
+                if probe is not None:
+                    if probe != probe_hashes(selected):
+                        raise BuildControlError("Checkout measurement modules changed during trial")
+                    result["checkout_probe_sha256"] = probe
                 attest()
                 print(json.dumps(result, sort_keys=True))
         else:
@@ -120,8 +166,12 @@ def maintain(args):
     return 75 if deferred else 0
 
 
-def run_guest_maintenance(operation, backend_id, *, max_shared_entries=8, max_shared_bytes=64 * 1024**3, trial=None):
+def run_guest_maintenance(operation, backend_id, *, max_shared_entries=8, max_shared_bytes=64 * 1024**3,
+                          trial=None, probe=None):
     """Run after API readiness under the existing group lease, without stopping it."""
+    if probe is not None and (not trial or set(probe) != set(PROBE_MODULES)
+                              or any(not re.fullmatch("[0-9a-f]{64}", v) for v in probe.values())):
+        raise BuildControlError("Only a pinned private trial may use checkout probes")
     nonce = uuid4().hex
     command = [*docker_argv("exec"), backend_id, "/bin/sh", "-c", EXIT_WITNESS, "qa", nonce,
                "/usr/local/bin/python3", "-B",
@@ -132,6 +182,9 @@ def run_guest_maintenance(operation, backend_id, *, max_shared_entries=8, max_sh
         if trial not in ("baseline-v1", "candidate-zlib-v1"):
             raise BuildControlError("Unknown private package trial profile")
         command = command[:command.index("maintain-packages")] + ["measure-package", "--profile", trial]
+        if probe is not None:
+            command = command[:command.index("-B")] + [
+                "-IB", "-c", CHECKOUT_PROBE, json.dumps(probe, sort_keys=True), trial]
     # No client timeout: killing Docker exec would not prove the guest
     # stopped. Interruptions retain the durable unknown-outcome lease.
     operation["daemon_pending"] = True

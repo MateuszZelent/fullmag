@@ -42,11 +42,16 @@ def _run(name: str, arguments: list[str], *, pass_fds: tuple[int, ...] = ()) -> 
     try:
         result = subprocess.run(
             ["/usr/bin/" + name, *arguments], stdin=subprocess.DEVNULL, capture_output=True,
-            pass_fds=pass_fds, timeout=30, check=True, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+            pass_fds=pass_fds, timeout=120 if name == "addr2line" else 30, check=True,
+            env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
         )
         if result.stderr or not 0 < len(result.stdout) <= 64 * 1024:
             raise PackageProfileError(f"{name} returned unreliable diagnostics")
         return result.stdout.decode("utf-8").strip()
+    except subprocess.TimeoutExpired as error:
+        raise PackageProfileError(f"timed out running DEV packaging tool {name}") from error
+    except subprocess.CalledProcessError as error:
+        raise PackageProfileError(f"DEV packaging tool {name} exited with {error.returncode}") from error
     except (OSError, UnicodeError, subprocess.SubprocessError) as error:
         raise PackageProfileError(f"unavailable or failed DEV packaging tool {name}") from error
 
@@ -126,10 +131,18 @@ def _check_symbols(fd: int, elf: dict, path: str) -> None:
     # qualification matrix exercises the known error stacks for each role.
     addresses = [hex(text["address"] + text["bytes"] * n // 32) for n in range(32)]
     alias = f"/proc/self/fd/{fd}"
-    rows = _run("addr2line", ["-f", "-C", "-e", alias, *addresses], pass_fds=(fd,)).splitlines()
-    if not any(fn and fn != "??" and re.match(r"^(?!\?\?).+:[1-9][0-9]*(?: \(discriminator [0-9]+\))?$", line)
+    # Resolving all 32 addresses in one process can exhaust the time
+    # budget on large GPU binaries. Spread each batch over the text section.
+    for offset in range(8):
+        try:
+            rows = _run("addr2line", ["-f", "-C", "-e", alias, *addresses[offset::8]],
+                        pass_fds=(fd,)).splitlines()
+        except PackageProfileError as error:
+            raise PackageProfileError(f"{path}: {error}") from error
+        if any(fn and fn != "??" and re.match(r"^(?!\?\?).+:[1-9][0-9]*(?: \(discriminator [0-9]+\))?$", line)
                for fn, line in zip(rows[::2], rows[1::2])):
-        raise PackageProfileError(f"offline function/file/line lookup failed in {path}")
+            return
+    raise PackageProfileError(f"offline function/file/line lookup failed in {path}")
 
 
 def _dynamic_paths(fd):
@@ -160,6 +173,11 @@ def measure_trial_copy(root, paths, *, compact, original):
     return _validate_outputs(root, paths, compact, original)
 
 
+def _diagnostic_inventory(elf):
+    return sorted((row["name"], row["uncompressed_bytes"], row["decoded_sha256"])
+                  for row in elf["dwarf_sections"])
+
+
 def _validate_outputs(root, paths, compact, original):
     observed = {}
     for path in paths:
@@ -169,7 +187,7 @@ def _validate_outputs(root, paths, compact, original):
             with _open_artifact(root, path) as (fd, info):
                 if info.st_nlink != 1:
                     raise PackageProfileError(f"DEV candidate must be private: {path}")
-                elf = _elf(fd, info.st_size)
+                elf = _elf(fd, info.st_size, verify_dwarf=original is not None)
                 if (elf["state"] != "measured" or not elf["build_id"]
                         or not elf["symbol_table_bytes"] or (compact and elf["compression"] != ["zlib"])
                         or not any(section["name"] == ".debug_line" and section["uncompressed_bytes"]
@@ -177,6 +195,10 @@ def _validate_outputs(root, paths, compact, original):
                     raise PackageProfileError(f"missing required DEV debug information in {path}")
                 if original is not None:
                     with _open_artifact(original, path) as (source, initial):
+                        source_elf = _elf(source, initial.st_size, verify_dwarf=True)
+                        if (source_elf.get("state") != "measured"
+                                or _diagnostic_inventory(source_elf) != _diagnostic_inventory(elf)):
+                            raise PackageProfileError(f"decoded DEV diagnostics differ in {path}")
                         paths_seen = _dynamic_paths(source)
                         if paths_seen != _dynamic_paths(fd) or _stamp(os.fstat(source)) != _stamp(initial):
                             raise PackageProfileError(f"DEV trial search paths differ in {path}")
@@ -184,7 +206,10 @@ def _validate_outputs(root, paths, compact, original):
                 elif path.startswith("bin/") and _run(
                         "patchelf", ["--print-rpath", f"/proc/self/fd/{fd}"], pass_fds=(fd,)) != "$ORIGIN/../lib":
                     raise PackageProfileError(f"DEV executable RPATH differs in {path}")
-                _check_symbols(fd, elf, path)
+                # A nonpublishing trial checks all debug bytes. It cannot
+                # attest a working symbol reader or substitute for qualification.
+                if original is None:
+                    _check_symbols(fd, elf, path)
                 with _open_artifact(root, path) as (_, current):
                     if _stamp(info) != _stamp(current) or _stamp(info) != _stamp(os.fstat(fd)):
                         raise PackageProfileError(f"DEV candidate changed during verification: {path}")

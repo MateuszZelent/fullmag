@@ -2744,6 +2744,8 @@ def _parser() -> argparse.ArgumentParser:
     trial.add_argument("--attempt", required=True)
     trial.add_argument("--config-sha256", required=True)
     trial.add_argument("--source-root", type=Path, required=True)
+    trial.add_argument("--checkout-probe", action="store_true",
+                       help="pin the selected checkout's three QA measurement modules in the retained backend")
     trial.add_argument("--profile", required=True, choices=("baseline-v1", "candidate-zlib-v1"))
     idle_restart = subparsers.add_parser("restart-idle-volume", help="Restart the pinned healthy backend only while no session is active")
     idle_restart.add_argument("--attempt", required=True)

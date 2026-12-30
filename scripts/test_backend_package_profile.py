@@ -45,6 +45,21 @@ class PackageProfileTests(unittest.TestCase):
         self.proofs[key] = {check: hashlib.sha256(check.encode()).hexdigest() for check in policy.CHECKS}
         return self.proofs[key]
 
+    def test_address_probe_uses_small_batches_stops_after_first_real_source_line(self):
+        elf_info = {"loadable_sections": [{"name": ".text", "address": 256, "bytes": 3200}]}
+        with patch.object(policy, "_run", side_effect=["??\n??:0", "function\nworker.rs:14"]) as run:
+            policy._check_symbols(7, elf_info, "bin/fullmag-api")
+        self.assertEqual(run.call_count, 2)
+        addresses = [call.args[1][4:] for call in run.call_args_list]
+        self.assertEqual([len(batch) for batch in addresses], [4, 4])
+        self.assertEqual(len(set(sum(addresses, []))), 8)
+
+    def test_symbol_probe_timeouts_have_a_distinct_bounded_diagnostic(self):
+        with patch.object(policy.subprocess, "run", side_effect=subprocess.TimeoutExpired("addr2line", 120)) as run:
+            with self.assertRaisesRegex(policy.PackageProfileError, "timed out.*addr2line"):
+                policy._run("addr2line", ["-e", "test"])
+            self.assertEqual(run.call_args.kwargs["timeout"], 120)
+
     def test_baseline_requires_no_tools_and_old_receipts_are_still_admitted(self):
         self.assertEqual(self.identity()["build"]["package_profile"]["name"], "baseline-v1")
         old = self.fixture._receipt_for_manifest([], self.manifest, self.toolchain)

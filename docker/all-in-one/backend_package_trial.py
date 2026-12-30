@@ -231,6 +231,7 @@ def _trial(b, requested):
     report = {
         "schema": SCHEMA, "state": "measured", "qualification": "NOT VERIFIED", "published": False,
         "strategy": "candidate-zlib" if compact else "baseline",
+        "debug_evidence": "decoded-sections-sha256", "stack_qualification": "NOT VERIFIED",
         "build_inputs_sha256": b._sha256_bytes(b._canonical({
             "receipt_sha256": checksum, "runtime_image_id": cache["runtime_image_id"], "tools": profile["tools"],
         })),

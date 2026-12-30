@@ -10,12 +10,14 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
 import struct
 from typing import Any, TypedDict
+import zlib
 
 
 TARGET_BYTES = 2_000_000_000
@@ -89,8 +91,40 @@ def _build_ids(notes: bytes, endian: str) -> set[str]:
     return values
 
 
-def _elf(fd: int, size: int) -> dict[str, Any]:
-    """Read bounded metadata only. NOBITS occupies no file bytes."""
+def _decoded_sha256(read, offset, length, algorithm, expected):
+    """Stream a single section with fixed memory and a declared output bound."""
+    if algorithm not in (None, "zlib", "gnu-zlib"):
+        raise PackageMetricsError("unsupported diagnostic compression")
+    decoder = zlib.decompressobj() if algorithm else None
+    digest = hashlib.sha256()
+    remaining = expected
+    while length:
+        count = min(MAX_AUX_BYTES, length)
+        chunk = read(offset, count)
+        length -= count
+        offset += count
+        while chunk:
+            if decoder:
+                try:
+                    data = decoder.decompress(chunk, min(remaining + 1, MAX_AUX_BYTES))
+                except zlib.error as error:
+                    raise PackageMetricsError("invalid compressed diagnostic section") from error
+                if decoder.unused_data or (not data and len(decoder.unconsumed_tail) == len(chunk)):
+                    raise PackageMetricsError("unconsumed diagnostic data")
+                chunk = decoder.unconsumed_tail
+            else:
+                data, chunk = chunk, b""
+            remaining -= len(data)
+            if remaining < 0:
+                raise PackageMetricsError("expanded diagnostic section exceeds its declared size")
+            digest.update(data)
+    if remaining or (decoder and not decoder.eof):
+        raise PackageMetricsError("incomplete diagnostic section")
+    return digest.hexdigest()
+
+
+def _elf(fd: int, size: int, *, verify_dwarf: bool = False) -> dict[str, Any]:
+    """Read bounded metadata. Only explicit private trials decode diagnostic sections."""
     def read(offset: int, length: int) -> bytes:
         if length > MAX_AUX_BYTES or offset + length > size:
             raise PackageMetricsError("ELF metadata out of bounds")
@@ -174,8 +208,13 @@ def _elf(fd: int, size: int) -> dict[str, Any]:
             compression.add(algorithm)
         result["dwarf_bytes"] += length
         result["dwarf_uncompressed_bytes"] += unpacked
-        result["dwarf_sections"].append({"name": name, "bytes": length,
-                                         "uncompressed_bytes": unpacked, "compression": algorithm})
+        row = {"name": name, "bytes": length, "uncompressed_bytes": unpacked, "compression": algorithm}
+        if verify_dwarf:
+            if result["dwarf_uncompressed_bytes"] > 4 * 1024**3:
+                raise PackageMetricsError("per-file diagnostic comparison budget exceeded")
+            prefix = 12 if algorithm == "gnu-zlib" else chdr.size if algorithm else 0
+            row["decoded_sha256"] = _decoded_sha256(read, start + prefix, length - prefix, algorithm, unpacked)
+        result["dwarf_sections"].append(row)
     if len(build_ids) > 1:
         raise PackageMetricsError("conflicting ELF build IDs")
     result.update(state="measured", build_id=next(iter(build_ids), None),

@@ -155,6 +155,22 @@ class PackageTrialTests(unittest.TestCase):
         self.transform.assert_not_called()
         self.assertFalse(self.trial_root.exists())
 
+    def test_measurement_proves_lossless_debug_sections_without_claiming_stack_qualification(self):
+        import zlib
+        with patch.object(policy, "_check_symbols", side_effect=AssertionError("runtime qualification")):
+            result = self.trial()
+        self.assertEqual(result["debug_evidence"], "decoded-sections-sha256")
+        self.assertEqual(result["stack_qualification"], "NOT VERIFIED")
+        plain = zlib.compress(b"l" * 4096)
+        alien = zlib.compress(b"m" * 4096)
+        self.assertEqual(len(plain), len(alien))
+        original = elf(compressed="zlib")
+        self.assertIn(plain, original)
+        for data in (alien, plain[:-1]+b"!", bytes(len(plain))):
+            self.transform.side_effect = lambda _, out: os.write(out, original.replace(plain, data))
+            self.trial(expected=2)
+            self.assertFalse(self.trial_root.exists())
+
     def test_no_space_missing_symbols_or_different_build_id_fail_closed(self):
         for action in (OSError("ENOSPC"),
                        lambda _, out: os.write(out, elf(compressed="zlib").replace(b"ABCD", b"XXXX")),
