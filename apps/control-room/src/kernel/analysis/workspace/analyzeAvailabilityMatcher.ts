@@ -69,6 +69,7 @@ const DATASET_KIND_HUMAN_LABELS: Readonly<Record<AnalysisDatasetKind, string>> =
   dsf_1d: "1D space-time S(k, f)",
   dsf_3d: "3D space-time S(kx, ky, f)",
   fmr_spectrum: "FMR / spectral response",
+  fft_spatial_mode: "Spatial Fourier mode at a selected frequency",
   fmr_field_map: "Field-frequency map P(H, f)",
   eigen_spectrum: "Eigenmode spectrum",
   hysteresis_loop: "Hysteresis M(H) loop",

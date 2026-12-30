@@ -264,9 +264,19 @@ export function AnalyzeTreePanel({
     }),
   );
 
+  // Reveal the selected transform output once. Keep the chevron usable while it is active.
+  const [collapsedOutput, setCollapsedOutput] = useState<string | null>(null);
+  const selectedId = state.selection.kind === "analysis-instance" ? state.selection.instanceId : null;
+  const transform = state.instances.find((row) => row.instanceId === selectedId);
+  const revealOutput = transform && (transform.activeViewId?.startsWith("mode:") ||
+      (transform.moduleId === "analysis.space-time-fft" && transform.resultRevision > 0))
+    ? `${transform.instanceId}:${transform.activeViewId}:${transform.resultRevision}` : null;
   const projection = useMemo(
-    () => buildAnalyzeTreeProjection(state, expandedInstanceIds, { activeSourceId }),
-    [activeSourceId, expandedInstanceIds, state],
+    () => buildAnalyzeTreeProjection(state,
+      selectedId && revealOutput && collapsedOutput !== revealOutput
+        ? new Set([...expandedInstanceIds, selectedId]) : expandedInstanceIds,
+      { activeSourceId }),
+    [activeSourceId, collapsedOutput, expandedInstanceIds, revealOutput, selectedId, state],
   );
 
   const analysisFolders = useMemo(
@@ -292,15 +302,16 @@ export function AnalyzeTreePanel({
         return;
       }
       if (row.kind === "analysis-instance" || row.kind === "solver-stage") {
+        if (row.id === selectedId && revealOutput) setCollapsedOutput(row.expanded ? revealOutput : null);
         setExpandedInstanceIds((prev) => {
           const next = new Set(prev);
-          if (next.has(row.id)) next.delete(row.id);
+          if (row.expanded) next.delete(row.id);
           else next.add(row.id);
           return next;
         });
       }
     },
-    [workspace],
+    [revealOutput, selectedId, workspace],
   );
 
   const handleSelectRow = useCallback(

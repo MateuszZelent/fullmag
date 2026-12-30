@@ -110,6 +110,7 @@ export type AnalysisDatasetKind =
   | "dsf_1d"
   | "dsf_3d"
   | "fmr_spectrum"
+  | "fft_spatial_mode"
   | "fmr_field_map"
   | "eigen_spectrum"
   | "hysteresis_loop"

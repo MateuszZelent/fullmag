@@ -1,14 +1,22 @@
 "use client";
 
-import type { JSX } from "react";
 import { Waves } from "lucide-react";
+import { useCallback, useSyncExternalStore, type JSX } from "react";
 
-import type { AnalyzeModuleWorkspaceProps } from "@/kernel/analysis";
+import {
+  useAnalyzeWorkspaceSelector,
+  useAnalyzeWorkspaceStore,
+  useDerivedDatasetRegistry,
+  type AnalyzeModuleWorkspaceProps,
+} from "@/kernel/analysis";
+import { useOptionalKernel } from "@/kernel/KernelContext";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
 
+import { cancelSpaceTimeFft, computeSpaceTimeFft, readSpaceTimeFft } from "../computeSpaceTimeInstance";
 import type { SpaceTimeFftPublishedOutput } from "../spaceTimeFftModel";
+import { SpaceTimeSpectrum } from "./SpaceTimeSpectrum";
 
 export interface SpaceTimeFftWorkspaceProps extends AnalyzeModuleWorkspaceProps {
   readonly output?: SpaceTimeFftPublishedOutput | null;
@@ -18,42 +26,72 @@ export interface SpaceTimeFftWorkspaceProps extends AnalyzeModuleWorkspaceProps 
 export function SpaceTimeFftWorkspace({
   output,
   onCompute,
+  instanceId,
 }: SpaceTimeFftWorkspaceProps): JSX.Element {
-  if (!output) {
-    return (
-      <div className="fm-analysis-plots" data-module="analysis.space-time-fft">
-        <EmptyState
-          icon={<Waves size={22} />}
-          heading="Space-Time FFT"
-          description="Configure Target scope, time/space windows, zero-padding, and k-axis orientation in the Inspector, then press Compute to produce S(k, f) or S(kx, ky, f)."
-          action={
-            onCompute ? (
-              <Button variant="primary" size="sm" onClick={onCompute}>
-                Compute Space-Time FFT
-              </Button>
-            ) : undefined
-          }
-        />
-      </div>
-    );
-  }
-
+  const kernel = useOptionalKernel();
+  const workspace = useAnalyzeWorkspaceStore(kernel?.analyzeWorkspace);
+  const registry = useDerivedDatasetRegistry(kernel?.derivedDatasets);
+  const instance = useAnalyzeWorkspaceSelector(
+    (state) => state.instances.find((row) => row.instanceId === instanceId), { store: workspace },
+  );
+  useSyncExternalStore(
+    useCallback((cb) => registry.subscribe(cb), [registry]),
+    useCallback(() => registry.getRevision(), [registry]),
+    useCallback(() => registry.getRevision(), [registry]),
+  );
+  const data = output ?? (instance ? readSpaceTimeFft(instance, registry) : null);
+  const running = Boolean(instance?.activeAttempt);
+  const mode = instance?.draftParams.methodId ?? instance?.draftParams.operation;
+  const focus = instance?.draftParams.focusFrequencyHz;
+  const run = onCompute ?? (instance && kernel?.api
+    ? () => void computeSpaceTimeFft(instance.instanceId, workspace, registry, kernel.api)
+    : undefined);
+  const action = running && instance ? (
+    <Button size="sm" onClick={() => cancelSpaceTimeFft(workspace, instance.instanceId)}>Cancel</Button>
+  ) : run ? (
+    <Button variant="primary" size="sm" onClick={run}>Compute Space-Time FFT</Button>
+  ) : undefined;
   return (
     <div
-      className="fm-analysis-plots"
+      className="flex h-full min-w-0 flex-col gap-fm-3 overflow-y-auto bg-fm-app p-fm-3"
       data-module="analysis.space-time-fft"
-      style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-3)" }}
     >
-      <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
-        <Badge variant="accent">
-          {output.outputKind === "dsf_3d" ? "S(kx, ky, f)" : "S(k, f)"}
-        </Badge>
-        <Badge variant="secondary">
-          {output.frequenciesHz.length} freq bins · {output.k1AxisRadPerM.length} k₁ bins
-          {output.hasTwoWavevectorAxes ? ` × ${output.k2AxisRadPerM.length} k₂ bins` : ""}
-        </Badge>
-        <Badge variant="default">Target: {output.appliedTargetScope.kind}</Badge>
-      </div>
+      {instance?.lastError ? <p role="alert">{instance.lastError}</p> : null}
+      {data ? (
+        <>
+          <div className="flex flex-wrap items-center gap-fm-2">
+            <Badge variant="accent">{data.outputKind === "dsf_3d" ? "S(kx, ky, f)" : "S(k, f)"}</Badge>
+            <Badge variant="secondary">
+              {data.frequenciesHz.length} frequency bins · {data.k1AxisRadPerM.length} k₁ bins
+              {data.hasTwoWavevectorAxes ? ` × ${data.k2AxisRadPerM.length} k₂ bins` : ""}
+            </Badge>
+            <Badge variant="default">Target: {data.appliedTargetScope.kind.replaceAll("_", " ")}</Badge>
+            {action}
+          </div>
+          {instance?.status !== "ready" && instance ? (
+            <p role="status">Showing the last computed spectrum (revision {instance.resultRevision}).
+              {mode === "dispersion_3d" && typeof focus === "number"
+                ? ` Next slice: ${(focus / 1e9).toFixed(3)} GHz.` : ""}
+            </p>
+          ) : null}
+          <SpaceTimeSpectrum
+            output={data}
+            draftFrequencyHz={typeof focus === "number" ? focus : undefined}
+            onSelectFrequencyHz={instance && mode === "dispersion_3d"
+              ? (hz) => workspace.patchInstanceDraftParams(instance.instanceId, { focusFrequencyHz: hz })
+              : undefined}
+          />
+        </>
+      ) : (
+        <EmptyState
+          icon={<Waves size={22} />}
+          heading={mode === "dispersion_3d" ? "Dispersion · S(kx, ky, f)" : "Dispersion · S(k, f)"}
+          description={instance?.resultRevision
+            ? "This spectrum is no longer in memory. Compute again to view it."
+            : "Select the component, time window and wavevector axes in the Inspector, then compute the spectrum from the recorded trajectory."}
+          action={action}
+        />
+      )}
     </div>
   );
 }

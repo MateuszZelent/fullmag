@@ -31,4 +31,5 @@ export {
   SpaceTimeFftWorkspace,
   type SpaceTimeFftWorkspaceProps,
 } from "./components/SpaceTimeFftWorkspace";
+export { computeSpaceTimeFft, cancelSpaceTimeFft } from "./computeSpaceTimeInstance";
 export { spaceTimeFftAnalysisPlugin } from "./spaceTimeFftAnalysisPlugin";

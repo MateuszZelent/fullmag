@@ -71,7 +71,10 @@ interface InstanceInspectorDraft {
   readonly targetKind: AnalysisTargetScope["kind"];
   readonly component: string;
   readonly windowFunction: string;
-  readonly zeroPadFactor: number;
+  readonly zeroPadFactor: string;
+  readonly spaceWindow: string;
+  readonly kZeroPadFactor: string;
+  readonly axisAngleDeg: number;
   readonly baselineMode: string;
   readonly methodId: string;
   readonly yScale: "linear" | "log";
@@ -136,15 +139,17 @@ function draftFromInstance(
     targetKind: instance.targetScope.kind,
     component: typeof params.component === "string" ? params.component : "mz",
     windowFunction: typeof params.window === "string" ? params.window : "hann",
-    zeroPadFactor:
-      typeof params.zeroPadFactor === "number" && Number.isFinite(params.zeroPadFactor)
-        ? params.zeroPadFactor
-        : 2,
+    zeroPadFactor: String(params.zeroPadFactor ?? 2),
+    spaceWindow: typeof params.spaceWindow === "string" ? params.spaceWindow : "hann",
+    kZeroPadFactor: String(params.kZeroPadFactor ?? 2),
+    axisAngleDeg: typeof params.axisAngleDeg === "number" ? params.axisAngleDeg : 0,
     baselineMode: typeof params.baseline === "string" ? params.baseline : "mean",
     methodId:
       typeof params.methodId === "string"
         ? params.methodId
-        : (definition?.methods[0]?.id ?? "default"),
+        : instance.moduleId === "analysis.space-time-fft" && params.operation === "dispersion_3d"
+          ? "dispersion_3d"
+          : (definition?.methods[0]?.id ?? "default"),
     yScale: instance.presentation.yScale ?? "linear",
     lineStyle: instance.presentation.lineStyle ?? "solid",
     colorToken: instance.presentation.colorToken ?? "mauve",
@@ -268,15 +273,23 @@ export function AnalyzeInstanceInspector({
         workspace.patchInstanceDraftParams(instance.instanceId, { component: value });
       } else if (key === "windowFunction") {
         workspace.patchInstanceDraftParams(instance.instanceId, { window: value });
-      } else if (key === "zeroPadFactor") {
-        workspace.patchInstanceDraftParams(instance.instanceId, { zeroPadFactor: value });
+      } else if (key === "zeroPadFactor" || key === "kZeroPadFactor") {
+        workspace.patchInstanceDraftParams(instance.instanceId, { [key]: Number(value) });
+      } else if (key === "spaceWindow" || key === "axisAngleDeg") {
+        workspace.patchInstanceDraftParams(instance.instanceId, { [key]: value });
       } else if (key === "baselineMode") {
         workspace.patchInstanceDraftParams(instance.instanceId, { baseline: value });
       } else if (key === "methodId") {
-        workspace.patchInstanceDraftParams(instance.instanceId, { methodId: value });
+        workspace.patchInstanceDraftParams(instance.instanceId, {
+          methodId: value,
+          ...(instance.moduleId === "analysis.space-time-fft" ? { operation: value } : {}),
+          ...(instance.moduleId === "analysis.fft-spectrum" ? {
+            fftMethod: value === "temporal_fft_incoherent" ? "incoherent_power" : "coherent_mean",
+          } : {}),
+        });
       }
     },
-    [instance.instanceId, workspace],
+    [instance.instanceId, instance.moduleId, workspace],
   );
 
   const handleRevertField = useCallback(
@@ -327,7 +340,8 @@ export function AnalyzeInstanceInspector({
       : null;
 
     const facts: InspectorFact[] = [
-      { id: "module", label: "Module", value: definition?.shortTitle ?? instance.moduleId },
+      { id: "module", label: "Module", value: instance.moduleId === "analysis.space-time-fft" &&
+          draft.methodId === "dispersion_3d" ? "S(kx, ky, f)" : definition?.shortTitle ?? instance.moduleId },
       ...(boundSource ? [{ id: "source", label: "Source", value: boundSource.label }] : []),
       ...(instance.computeRevision > 0
         ? [{ id: "rev", label: "Result rev", value: `r${instance.resultRevision}` }]
@@ -562,18 +576,16 @@ export function AnalyzeInstanceInspector({
               options: [
                 { value: "hann", label: "Hann" },
                 { value: "hamming", label: "Hamming" },
-                { value: "blackman", label: "Blackman" },
+                { value: "blackman_harris", label: "Blackman–Harris" },
                 { value: "rect", label: "Rectangular" },
               ],
             },
             {
-              type: "number",
+              type: "select",
               key: "zeroPadFactor",
               label: "Zero-padding factor",
-              integer: true,
-              min: 1,
-              max: 16,
-              step: 1,
+              options: (instance.moduleId === "analysis.space-time-fft" ? [1, 2, 4] : [1, 2, 4, 8])
+                .map((factor) => ({ value: String(factor), label: `×${factor}` })),
             },
             {
               type: "select",
@@ -588,6 +600,34 @@ export function AnalyzeInstanceInspector({
           ],
         },
       );
+    }
+
+    if (instance.moduleId === "analysis.space-time-fft") {
+      sections.push({
+        id: "spatial-window",
+        title: "Spatial window",
+        icon: Waves,
+        defaultOpen: true,
+        rows: [
+          {
+            type: "select", key: "spaceWindow", label: "Window along space",
+            options: [
+              { value: "hann", label: "Hann" },
+              { value: "hamming", label: "Hamming" },
+              { value: "blackman_harris", label: "Blackman–Harris" },
+              { value: "rect", label: "Rectangular" },
+            ],
+          },
+          {
+            type: "select", key: "kZeroPadFactor", label: "Spatial zero-padding",
+            options: [1, 2, 4].map((factor) => ({ value: String(factor), label: `×${factor}` })),
+          },
+          ...(draft.methodId === "dispersion_1d" ? [{
+            type: "number" as const, key: "axisAngleDeg" as const, label: "Wavevector angle (°)",
+            min: -360, max: 360, step: 1,
+          }] : []),
+        ],
+      });
     }
 
     if (definition && definition.methods.length > 0) {

@@ -537,7 +537,11 @@ export function AnalyzeCenterFallbackStage({
                   }
                 >
                   <Icon aria-hidden="true" data-icon="inline-start" size={14} />
-                  <span>{def.title}</span>
+                  <span>
+                    {def.title}
+                    {def.id === "analysis.fft-spectrum" ? " · FMR peaks" : ""}
+                    {def.id === "analysis.space-time-fft" ? " · Dispersion" : ""}
+                  </span>
                 </Button>
               </div>
             );

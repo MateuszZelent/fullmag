@@ -119,6 +119,8 @@ export function compatibleModulesForDatasetKind(
         "analysis.comparison",
         "analysis.runs",
       ];
+    case "fft_spatial_mode":
+      return ["analysis.fft-spectrum"];
     case "fmr_spectrum":
     case "fmr_field_map":
       return [

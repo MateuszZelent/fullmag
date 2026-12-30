@@ -708,7 +708,7 @@ export function AnalysisTargetScopeSection({
               </div>
               {resolvedTarget.effective_volume_m3 != null ? (
                 <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-fm-secondary">
-                  <span>Effective FEM volume</span>
+                  <span>{resolvedTarget.discretization === "fem_nodal" ? "Effective FEM volume" : "Effective volume"}</span>
                   <span className="font-fm-mono text-fm-primary">
                     {resolvedTarget.effective_volume_m3.toExponential(3)} m³
                   </span>

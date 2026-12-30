@@ -28,7 +28,7 @@ function FftSpectrumInspectorToolPanel() {
 }
 
 function FftSpectrumCenterHost({ instanceId }: AnalyzeModuleWorkspaceProps) {
-  return <WorkspaceBoundFftSpectrumCenter instanceId={instanceId} />;
+  return <WorkspaceBoundFftSpectrumCenter key={instanceId} instanceId={instanceId} />;
 }
 
 export const FFT_SPECTRUM_RIGHT_TOOL_PANELS: readonly AnalyzeRightToolPanelDescriptor[] = [

@@ -3232,6 +3232,7 @@ dialog.fm-confirm-dialog::backdrop {
   line-height: var(--fm-line-height-normal);
 }
 
+.fm-analyze-tree__row[data-analyze-tree-kind="analysis-view"] .fm-analyze-tree__row-label,
 .fm-analyze-tree__row[data-analyze-tree-kind="solver-product"] .fm-analyze-tree__row-label {
   white-space: normal;
   overflow-wrap: anywhere;

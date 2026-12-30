@@ -564,6 +564,10 @@ export const BUILTIN_ANALYZE_MODULE_DEFINITIONS: readonly AnalyzeModuleDefinitio
     },
     defaultDraftParams: {
       operation: "dispersion_1d",
+      baseline: "mean",
+      component: "mz",
+      spaceWindow: "hann",
+      kZeroPadFactor: 2,
       window: "hann",
       zeroPadFactor: 2,
     },

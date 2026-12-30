@@ -37,7 +37,13 @@ import {
   type EvaluateResultDto,
 } from "@/shared/domain/analysis/analyticalStudyModel";
 import {
+  buildDefaultFftViews,
+  buildFftSpectrumPipelineSpec,
+  normalizeFftDraftParams,
+} from "@/shared/domain/analysis/fftSpectrumModel";
+import {
   formatTargetScopeSummary,
+  validateTargetScope,
   resolveInspectedTargetCatalog,
   type TrajectoryInspectWithTarget,
   type TrajectoryPostprocessResultWithTarget,
@@ -522,6 +528,12 @@ function AnalyzeStudioInspectorBody({
         return;
       }
 
+      if (instance.moduleId === "analysis.space-time-fft") {
+        const { computeSpaceTimeFft } = await import("@/modules/analysis-space-time-fft/public");
+        await computeSpaceTimeFft(instance.instanceId, workspace, derivedRegistry, api);
+        return;
+      }
+
       const latestState = workspace.get();
       const trajectoryPath = resolveTrajectoryPathForInstance(instance, latestState);
       if (!trajectoryPath) {
@@ -535,13 +547,34 @@ function AnalyzeStudioInspectorBody({
       const inspection = instance.sourceId
         ? latestState.sourceInspections[instance.sourceId] ?? null
         : null;
-      const spec = buildTrajectoryPipelineSpecForInstance(
-        instance,
-        trajectoryPath,
-        inspection?.targetCatalog,
-        inspection?.trajectoryInspect?.axis_order,
-      );
+      const isFft = instance.moduleId === "analysis.fft-spectrum";
+      if (isFft) {
+        const validation = validateTargetScope(
+          instance.targetScope, inspection?.targetCatalog, "temporal_fft",
+          inspection?.trajectoryInspect?.axis_order,
+        );
+        if (!validation.valid || instance.draftParams.window === "blackman") {
+          workspace.markInstanceFailed(instance.instanceId, {
+            error: validation.issues[0]?.message ?? "Choose a supported window before computing FFT.",
+          });
+          return;
+        }
+      }
+      const spec = isFft
+        ? buildFftSpectrumPipelineSpec({
+            sourcePath: trajectoryPath,
+            draftParams: normalizeFftDraftParams(instance.draftParams),
+            targetScope: instance.targetScope,
+            inspectMeta: inspection?.trajectoryInspect,
+          })
+        : buildTrajectoryPipelineSpecForInstance(
+            instance, trajectoryPath, inspection?.targetCatalog, inspection?.trajectoryInspect?.axis_order,
+          );
 
+      const sourceRevision = instance.sourceId ? latestState.sourceRevisions[instance.sourceId] : null;
+      if (instance.sourceId && sourceRevision && instance.sourceRevision !== sourceRevision) {
+        workspace.changeInstanceSource(instance.instanceId, instance.sourceId, sourceRevision);
+      }
       const prevAbort = abortByInstanceRef.current.get(instance.instanceId);
       if (prevAbort && !prevAbort.signal.aborted) {
         prevAbort.abort("Superseded by new Compute");
@@ -569,28 +602,30 @@ function AnalyzeStudioInspectorBody({
           return;
         }
 
+        if (workspace.get().instances.find((row) => row.instanceId === instance.instanceId)
+            ?.activeAttempt?.attemptId !== attemptId) return;
+        if (result.operation !== spec.operation || result.synthetic_fallback) {
+          throw new Error("The returned data do not match the requested trajectory analysis.");
+        }
         const ownerKey = buildDerivedDatasetOwnerKey({ api });
         const boundSource = instance.sourceId
           ? workspace.get().sources.find((s) => s.id === instance.sourceId) ?? null
           : null;
         const nextRevision = instance.resultRevision + 1;
-        const derivedId = `derived:${result.cache_key}`;
+        const derivedId = `derived:${instance.instanceId}:${result.cache_key}:r${nextRevision}`;
         const registered = derivedRegistry.register({
           id: derivedId,
+          payloadLeaseId: `lease:${derivedId}`,
           ...(ownerKey ? { ownerKey } : {}),
           cacheKey: result.cache_key,
           label: `${instance.label} (${formatTargetScopeSummary(instance.targetScope, inspection?.targetCatalog)})`,
           parentSourceId: instance.sourceId ?? `standalone-file:${trajectoryPath}`,
           parentSourceKind: boundSource?.kind ?? "standalone-file",
           producerInstanceId: instance.instanceId,
-          outputId: "spectrum",
+          outputId: spec.operation === "stft" ? "stft" : spec.operation === "core_tracking" ? "core_tracks" : "spectrum",
           outputRevision: nextRevision,
-          datasetKind: "fmr_spectrum",
-          compatibleModules: [
-            "analysis.fft-spectrum",
-            "analysis.comparison",
-            "analysis.resonance",
-          ],
+          datasetKind: spec.operation === "stft" ? "stft_spectrogram"
+            : spec.operation === "core_tracking" ? "core_trajectory" : "fmr_spectrum",
           recipe: {
             kind: "single-trajectory",
             spec,
@@ -601,16 +636,11 @@ function AnalyzeStudioInspectorBody({
           payload: result,
         });
 
-        const updatedViews = instance.views.map((view) =>
-          view.outputKey === "spectrum" || view.kind === "spectrum" || view.kind === "peaks"
-            ? {
-                ...view,
-                requiresCompute: false,
-                datasetId: registered.id,
-                outputRevision: String(nextRevision),
-              }
-            : view,
-        );
+        const updatedViews = isFft
+          ? buildDefaultFftViews(nextRevision, derivedId, {})
+          : instance.views.map((view) => ({
+              ...view, requiresCompute: false, datasetId: registered.id, outputRevision: String(nextRevision),
+            }));
 
         workspace.markInstanceComputed(instance.instanceId, {
           attemptId,
@@ -638,13 +668,19 @@ function AnalyzeStudioInspectorBody({
 
   const handleCancelInstance = useCallback(
     (instance: AnalysisInstance) => {
+      if (instance.moduleId === "analysis.space-time-fft") {
+        void import("@/modules/analysis-space-time-fft/public").then(({ cancelSpaceTimeFft }) =>
+          cancelSpaceTimeFft(workspace, instance.instanceId),
+        );
+        return;
+      }
       const activeAbort = abortByInstanceRef.current.get(instance.instanceId);
       if (activeAbort && !activeAbort.signal.aborted) {
         activeAbort.abort("Cancelled by user");
       }
       abortByInstanceRef.current.delete(instance.instanceId);
     },
-    [],
+    [workspace],
   );
 
   const resolvedExtensions = useMemo<AnalyzeInstanceInspectorExtensions>(

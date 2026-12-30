@@ -12,6 +12,19 @@ vi.mock("echarts", () => ({
   })),
 }));
 
+// Only canvas drawing is stubbed. The public field adapter and tree projection are real.
+vi.mock("@/modules/analysis-plots/public", async (importOriginal) => {
+  const plots = await importOriginal<typeof import("@/modules/analysis-plots/public")>();
+  return {
+    ...plots,
+    SpatialModeViewerPane: ({ mode, primaryData }: SpatialModeViewerPaneProps) => (
+      <div data-renderer-mode={mode}>
+        {primaryData?.kind === "fdm-grid" && `${primaryData.nx}×${primaryData.ny} · ${primaryData.frequencyHz} Hz`}
+      </div>
+    ),
+  };
+});
+
 vi.mock("@/shared/ui/Tabs", () => {
   const TabsCtx = createContext<{
     value: string;
@@ -78,6 +91,7 @@ import {
   createAnalyzeWorkspaceStore,
   createDerivedDatasetRegistry,
 } from "@/kernel/analysis";
+import { buildAnalyzeTreeProjection, type SpatialModeViewerPaneProps } from "@/modules/analysis-plots/public";
 import type { KernelApi } from "@/kernel/types";
 import {
   findElement,
@@ -88,7 +102,7 @@ import {
   type EvaluateResultDto,
 } from "@/shared/domain/analysis/analyticalStudyModel";
 import { createLinkedReferenceBinding } from "@/shared/domain/analysis/comparisonModel";
-import { FftSpectrumController } from "@/shared/domain/analysis/fftSpectrumModel";
+import { FftSpectrumController, hasFftSpatialField } from "@/shared/domain/analysis/fftSpectrumModel";
 import type {
   TrajectoryPipelineSpecWithTarget,
   TrajectoryPostprocessResultWithTarget,
@@ -282,6 +296,7 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       expect(runTrajectoryPipeline.mock.calls[2]![0].focus_frequency_hz).toBeCloseTo(8.88e9);
       expect(runTrajectoryPipeline.mock.calls[2]![0].target_scope?.object_id).toBe("obj_free");
       expect(freeHost.textContent).toContain("Mode field ready");
+      expect(freeHost.textContent).toContain("2×2 · 8880000000 Hz");
     } finally {
       await act(async () => root.unmount());
       dom.restore();
@@ -510,6 +525,132 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
     } finally {
       await act(async () => root.unmount());
       dom.restore();
+    }
+  });
+
+  it("opens a real mode under its FFT, survives switching instances and rejects stale or missing fields", async () => {
+    const runTrajectoryPipeline = vi.fn(async (spec: TrajectoryPipelineSpecWithTarget) =>
+      makeResult(spec, 8e9, 400),
+    );
+    const client = { runTrajectoryPipeline } as unknown as TrajectoryPostprocessingClient;
+    const workspace = createAnalyzeWorkspaceStore();
+    const derivedDatasets = createDerivedDatasetRegistry();
+    const analysisContext = createAnalysisContextStore();
+    const kernel = { analyzeWorkspace: workspace, derivedDatasets, analysisContext } as unknown as KernelApi;
+    const source = workspace.registerSource({
+      kind: "saved-run", runId: "r1", id: "run:r1", folderPath: "/runs/r1", label: "r1",
+    }, { revision: "r1" });
+    for (const id of ["fft-a", "fft-b"]) {
+      workspace.createDraftInstance({
+        instanceId: id, moduleId: "analysis.fft-spectrum", label: id, sourceId: source.id,
+        draftParams: { sourcePath: "/runs/r1/m.zarr" },
+      });
+    }
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const show = (id: string, viewId: string) => act(async () => {
+      workspace.selectInstanceView(id, viewId);
+      root.render(
+        <KernelContext.Provider value={kernel}>
+          <WorkspaceBoundFftSpectrumCenter key={id} client={client} instanceId={id} />
+        </KernelContext.Provider>,
+      );
+    });
+    const click = (label: string) => act(async () => {
+      findElement(container, (el) =>
+        el.tagName === "BUTTON" && el.textContent.trim().startsWith(label), label,
+      ).click();
+    });
+    const instance = (id = "fft-a") => workspace.get().instances.find((i) => i.instanceId === id)!;
+    const fieldView = () => instance().views.find((view) => view.kind === "spatial-mode");
+
+    try {
+      await show("fft-a", "spectrum");
+      await click("Compute");
+      await click("Peaks");
+      await click("＋ Extract Spatial Mode");
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(2);
+      expect(runTrajectoryPipeline.mock.calls[1]![0]).toMatchObject({
+        focus_frequency_hz: 8e9, path: "/runs/r1/m.zarr",
+      });
+      const mode = fieldView()!;
+      expect(mode).toMatchObject({ frequencyHz: 8e9, outputRevision: "1", requiresCompute: false });
+      expect(instance().resultRevision).toBe(1);
+      expect(instance().activeViewId).toBe(mode.viewId);
+      expect(buildAnalyzeTreeProjection(workspace.get(), new Set(["fft-a"])).sections[1]!.rows)
+        .toContainEqual(expect.objectContaining({
+          kind: "analysis-view", id: mode.viewId, parentId: "fft-a", selected: true,
+        }));
+      expect(container.textContent).toContain("2×2 · 8000000000 Hz");
+      const field = analysisContext.get().activeResultFieldRef!;
+      expect(field.datasetId).toBe(mode.datasetId);
+      expect(derivedDatasets.getPayload(field.payloadLeaseId!)).toMatchObject({
+        amplitude: [1, 0.5, 0.5, 0.2], phase: [0, 0.1, -0.1, 0],
+      });
+
+      // The second spectrum has the same cache key and peak frequency, but owns no mode.
+      await show("fft-b", "spectrum");
+      expect(analysisContext.get().activeResultFieldRef).toBeNull();
+      await click("Compute");
+      await click("Peaks");
+      expect(instance("fft-b").views.some((v) => v.kind === "spatial-mode")).toBe(false);
+      expect(container.textContent).not.toContain("Open cached Mode");
+      await show("fft-a", mode.viewId);
+      expect(container.textContent).toContain("2×2 · 8000000000 Hz");
+      await click("Peaks");
+      await click("Open cached Mode");
+      expect(container.textContent).toContain("2×2 · 8000000000 Hz");
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(3);
+
+      await act(async () => { derivedDatasets.remove(mode.datasetId!); });
+      expect(analysisContext.get().activeResultFieldRef).toBeNull();
+      expect(container.textContent).toContain("mode field is unavailable");
+      await click("Peaks");
+      expect(container.textContent).not.toContain("Open cached Mode");
+      await click("Compute");
+      expect(instance().resultRevision).toBe(2);
+      expect(fieldView()).toBeUndefined();
+
+      runTrajectoryPipeline.mockImplementationOnce(async (spec) => ({
+        ...makeResult(spec, 8e9, 400), mode_slice_2d: undefined,
+      }));
+      await click("＋ Extract Spatial Mode");
+      expect(container.textContent).toContain("No usable spatial field");
+      expect(fieldView()).toBeUndefined();
+      expect(container.textContent).not.toContain("Open cached Mode");
+
+      let finish!: () => void;
+      runTrajectoryPipeline.mockImplementationOnce((spec) =>
+        new Promise((resolve) => { finish = () => resolve(makeResult(spec, 8e9, 400)); }),
+      );
+      await click("＋ Extract Spatial Mode");
+      await click("Compute");
+      await act(async () => { finish(); });
+      expect(instance().resultRevision).toBe(3);
+      expect(fieldView()).toBeUndefined();
+      expect(derivedDatasets.listForProducer("fft-a").some((d) => d.outputId?.startsWith("mode:"))).toBe(false);
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(7);
+
+      await act(async () => {
+        workspace.updateInstanceDraft("fft-a", { draftParams: { window: "blackman" } });
+      });
+      await click("Compute");
+      expect(container.textContent).toContain("Choose a supported window in the Inspector");
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(7);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("rejects a mismatched frequency, incomplete grid or non-finite spatial sample", () => {
+    const mode = { sampleId: "p1", resultRevision: 3, frequencyHz: 8e9, extractedAtIso: "2026-01-01" };
+    const slice = { nx: 2, ny: 1, amplitude: [1, 0.1], phase: [0, 0.5], focus_frequency_hz: 8e9 };
+    expect(hasFftSpatialField({ ...mode, modeSlice2D: slice })).toBe(true);
+    for (const invalid of [{ focus_frequency_hz: 9e9 }, { nx: 3 }, { phase: [0, Number.NaN] }]) {
+      expect(hasFftSpatialField({ ...mode, modeSlice2D: { ...slice, ...invalid } })).toBe(false);
     }
   });
 

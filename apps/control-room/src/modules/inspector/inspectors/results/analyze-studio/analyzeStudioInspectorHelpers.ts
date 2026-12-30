@@ -159,6 +159,10 @@ export function createPinnedReferenceBinding(
 export function resolveOperationForInstance(
   instance: AnalysisInstance,
 ): TrajectoryOperation {
+  if (instance.moduleId === "analysis.space-time-fft") {
+    return (instance.draftParams.methodId ?? instance.draftParams.operation) === "dispersion_3d"
+      ? "dispersion_3d" : "dispersion_1d";
+  }
   const rawOp = instance.draftParams.operation;
   if (
     rawOp === "temporal_fft" ||
@@ -170,8 +174,6 @@ export function resolveOperationForInstance(
     return rawOp;
   }
   switch (instance.moduleId) {
-    case "analysis.space-time-fft":
-      return "dispersion_1d";
     case "analysis.stft":
       return "stft";
     case "analysis.core-tracking":
@@ -307,7 +309,8 @@ export function buildTrajectoryPipelineSpecForInstance(
     f_max_hz: typeof params.fMaxHz === "number" ? params.fMaxHz : null,
     zero_pad_factor: asZeroPadFactor(params.zeroPadFactor),
     component: asTrajectoryComponent(params.component),
-    fft_method: asFftMethod(params.fftMethod),
+    fft_method: asFftMethod(params.fftMethod ??
+      (params.methodId === "temporal_fft_incoherent" ? "incoherent_power" : "coherent_mean")),
     operation,
     compute_device: asComputeDevice(params.computeDevice),
     persist_to_results: false,

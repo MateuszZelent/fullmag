@@ -495,6 +495,83 @@ export function normalizeFftDraftParams(
   };
 }
 
+export function buildFftSpatialModeView(
+  mode: FftCachedSpatialMode,
+  datasetId: string | null,
+): AnalysisViewNode {
+  return {
+    viewId: `mode:${mode.sampleId}`,
+    kind: "spatial-mode",
+    label: `Mode · ${Number((mode.frequencyHz / 1e9).toPrecision(6))} GHz`,
+    outputKey: "spatial_mode",
+    requiresCompute: false,
+    datasetId,
+    outputRevision: String(mode.resultRevision),
+    sampleId: mode.sampleId,
+    frequencyHz: mode.frequencyHz,
+  };
+}
+
+/** A successful FFT response need not contain a spatial field. Never cache an empty response. */
+export function hasFftSpatialField(mode: FftCachedSpatialMode): boolean {
+  const { modeSlice2D: slice, modeVolume3D: volume, femMode: fem, frequencyHz } = mode;
+  if (!Number.isFinite(frequencyHz) || frequencyHz < 0) return false;
+  if (fem) {
+    const { field, topology } = fem;
+    const pointsMatch = field.nodeIndices?.length
+      ? field.nodeIndices.length === field.pointCount && field.pointCount <= topology.nodeCount
+      : field.pointCount === topology.nodeCount;
+    return pointsMatch && field.pointCount > 0 && field.dtype === "complex128" && field.componentCount === 3 &&
+      field.values.length === 6 * field.pointCount && field.values.every(Number.isFinite);
+  }
+  const dimension = (n: number) => Number.isSafeInteger(n) && n > 0;
+  if (slice) {
+    const count = slice.nx * slice.ny;
+    if (!dimension(slice.nx) || !dimension(slice.ny) || slice.focus_frequency_hz !== frequencyHz ||
+        slice.amplitude?.length !== count || slice.phase?.length !== count ||
+        !slice.amplitude.every(Number.isFinite) || !slice.phase.every(Number.isFinite)) return false;
+  }
+  if (volume) {
+    if (!Array.isArray(volume.components) || volume.cell_size_m?.length !== 3) return false;
+    const count = volume.nx * volume.ny * volume.nz * volume.components.length;
+    if (![volume.nx, volume.ny, volume.nz, volume.components.length].every(dimension) ||
+        volume.focus_frequency_hz !== frequencyHz || volume.re?.length !== count || volume.im?.length !== count ||
+        !volume.re.every(Number.isFinite) || !volume.im.every(Number.isFinite)) return false;
+  }
+  return Boolean(slice || volume);
+}
+
+export async function extractFftSpatialField(
+  client: TrajectoryPostprocessingClient,
+  spec: TrajectoryPipelineSpecWithTarget,
+  peak: FftPeakItem,
+  resultRevision: number,
+  isFemNodal: boolean,
+  signal?: AbortSignal,
+  nowIso = () => new Date().toISOString(),
+): Promise<FftCachedSpatialMode> {
+  const request = { signal };
+  const common = { sampleId: peak.sampleId, frequencyHz: peak.frequencyHz, resultRevision };
+  let mode: FftCachedSpatialMode;
+  if (isFemNodal && client.fetchFemTrajectoryMode) {
+    const femMode = await client.fetchFemTrajectoryMode(spec, request);
+    mode = { ...common, femMode, extractedAtIso: nowIso() };
+  } else {
+    const response = await client.runTrajectoryPipeline(spec, request);
+    if (response.synthetic_fallback) throw new Error("Synthetic previews cannot be used as spatial FFT modes.");
+    mode = {
+      ...common,
+      modeSlice2D: response.mode_slice_2d,
+      modeVolume3D: response.mode_volumes_3d?.[0],
+      extractedAtIso: nowIso(),
+    };
+  }
+  if (!hasFftSpatialField(mode)) {
+    throw new Error("No usable spatial field was returned for the selected FFT frequency.");
+  }
+  return mode;
+}
+
 export function buildDefaultFftViews(
   resultRevision: number,
   derivedDatasetId: string | null,
@@ -523,17 +600,7 @@ export function buildDefaultFftViews(
   ];
   for (const cached of Object.values(cachedModesBySampleId)) {
     if (cached.resultRevision !== resultRevision) continue;
-    base.push({
-      viewId: `mode:${cached.sampleId}`,
-      kind: "spatial-mode",
-      label: `Mode · ${(cached.frequencyHz * 1e-9).toFixed(2)} GHz`,
-      outputKey: "spatial_mode",
-      requiresCompute: false,
-      datasetId: derivedDatasetId,
-      outputRevision: rev,
-      sampleId: cached.sampleId,
-      frequencyHz: cached.frequencyHz,
-    });
+    if (hasFftSpatialField(cached)) base.push(buildFftSpatialModeView(cached, derivedDatasetId));
   }
   return base;
 }
@@ -1134,12 +1201,12 @@ export class FftSpectrumController {
 
       // Clear cached modes from older revision; preserve only if result included a mode slice
       const cachedModes: Record<string, FftCachedSpatialMode> = {};
-      if (result.mode_slice_2d && peaks.length > 0) {
+      if (result.mode_slice_2d && !result.synthetic_fallback && peaks.length > 0) {
         const matchedPeak = peaks.find(
-          (p) => Math.abs(p.frequencyHz - result.mode_slice_2d!.focus_frequency_hz) < 1e6,
+          (p) => p.frequencyHz === result.mode_slice_2d!.focus_frequency_hz,
         );
         if (matchedPeak) {
-          cachedModes[matchedPeak.sampleId] = {
+          const mode = {
             sampleId: matchedPeak.sampleId,
             frequencyHz: result.mode_slice_2d.focus_frequency_hz,
             resultRevision: nextRevision,
@@ -1147,6 +1214,7 @@ export class FftSpectrumController {
             modeVolume3D: result.mode_volumes_3d?.[0] ?? null,
             extractedAtIso: this.nowIso(),
           };
+          if (hasFftSpatialField(mode)) cachedModes[matchedPeak.sampleId] = mode;
         }
       }
 
@@ -1212,7 +1280,7 @@ export class FftSpectrumController {
     peakSampleId: string,
   ): Promise<FftCachedSpatialMode | null> {
     const current = this.instances.get(instanceId);
-    if (!current || !current.result || !current.committedSnapshot) {
+    if (!current || !current.result || !current.committedSnapshot || current.result.synthetic_fallback) {
       return null;
     }
     const peak = current.peaks.find((p) => p.sampleId === peakSampleId);
@@ -1224,6 +1292,7 @@ export class FftSpectrumController {
       return existingCached;
     }
 
+    if (current.status !== "ready") return null;
     const prevModeAbort = this.modeAbortByInstance.get(instanceId);
     if (prevModeAbort && !prevModeAbort.signal.aborted) {
       prevModeAbort.abort("Superseded spatial mode extraction");
@@ -1252,31 +1321,9 @@ export class FftSpectrumController {
       isFemNodalCatalog(current.inspectMeta?.target_catalog, current.inspectMeta?.axis_order);
 
     try {
-      let cachedEntry: FftCachedSpatialMode;
-      if (isFemNodal && this.deps.client.fetchFemTrajectoryMode) {
-        const femMode = await this.deps.client.fetchFemTrajectoryMode(spec, {
-          signal: abortCtrl.signal,
-        });
-        cachedEntry = {
-          sampleId: peakSampleId,
-          frequencyHz: peak.frequencyHz,
-          resultRevision: targetRevision,
-          femMode,
-          extractedAtIso: this.nowIso(),
-        };
-      } else {
-        const modeResult = (await this.deps.client.runTrajectoryPipeline(spec, {
-          signal: abortCtrl.signal,
-        })) as TrajectoryPostprocessResultWithTarget;
-        cachedEntry = {
-          sampleId: peakSampleId,
-          frequencyHz: peak.frequencyHz,
-          resultRevision: targetRevision,
-          modeSlice2D: modeResult.mode_slice_2d ?? null,
-          modeVolume3D: modeResult.mode_volumes_3d?.[0] ?? null,
-          extractedAtIso: this.nowIso(),
-        };
-      }
+      const cachedEntry = await extractFftSpatialField(
+        this.deps.client, spec, peak, targetRevision, isFemNodal, abortCtrl.signal, () => this.nowIso(),
+      );
 
       const latest = this.instances.get(instanceId);
       if (
@@ -1311,6 +1358,8 @@ export class FftSpectrumController {
       return cachedEntry;
     } catch (error) {
       if (abortCtrl.signal.aborted) return null;
+      if (this.modeAbortByInstance.get(instanceId) !== abortCtrl ||
+          this.instances.get(instanceId)?.resultRevision !== targetRevision) return null;
       this.modeAbortByInstance.delete(instanceId);
       const message = error instanceof Error ? error.message : String(error);
       this.updateInstance(instanceId, (prev) => ({

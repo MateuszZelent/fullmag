@@ -1040,6 +1040,34 @@ export class AnalyzeWorkspaceStore {
     this.select({ kind: "analysis-instance", instanceId, viewId });
   }
 
+  /** Attach a read-only view to an existing output without incrementing its revision. */
+  publishInstanceResultView(
+    instanceId: string,
+    resultDatasetId: string,
+    view: AnalysisViewNode,
+    select: boolean,
+  ): boolean {
+    const target = this.state.instances.find((instance) => instance.instanceId === instanceId);
+    if (!target || target.activeAttempt || target.resultDatasetId !== resultDatasetId ||
+        view.outputRevision !== String(target.resultRevision) || !view.datasetId || view.requiresCompute) {
+      return false;
+    }
+    const selection = this.state.selection;
+    const activate = select && selection.kind === "analysis-instance" && selection.instanceId === instanceId;
+    const views = target.views.filter((item) => item.viewId !== view.viewId);
+    const updated = {
+      ...target, views: [...views, view],
+      activeViewId: activate ? view.viewId : target.activeViewId,
+      updatedAtIso: new Date().toISOString(),
+    };
+    this.commit({
+      ...this.state,
+      instances: this.state.instances.map((item) => item === target ? updated : item),
+      selection: activate ? { ...selection, viewId: view.viewId } : selection,
+    });
+    return true;
+  }
+
   beginInstanceCompute(
     instanceId: string,
     input: BeginInstanceComputeInput,
