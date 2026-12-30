@@ -8,6 +8,23 @@ import docker_volume_checks as checks
 
 
 class FdmCudaPackageBindingTests(unittest.TestCase):
+    def test_build_mount_requires_current_namespace_and_unshadowed_qa_directory(self):
+        import docker_qa_target as qa
+
+        namespace = "namespaces/" + "a" * 32
+        control = mock.Mock(volume="private", namespace=namespace)
+        control.subpath.side_effect = lambda name: namespace + "/" + name
+        build = {"Type": "volume", "Destination": "/build", "RW": True, "Name": "private",
+                 "SubPath": namespace + "/private/backend"}
+        ledger = {**build, "Destination": "/opt/fullmag/control", "SubPath": namespace}
+        qa.admit_backend_mounts({"Mounts": [build, ledger]}, control)
+        for mounts in ([{**build, "SubPath": "private/backend"}, ledger],
+                       [build, {**ledger, "SubPath": ""}], [build, ledger, build],
+                       [build, ledger, {**build, "Destination": "/build/verification"}],
+                       [{**build, "Name": "foreign"}, ledger]):
+            with self.subTest(mounts=mounts), self.assertRaises(checks.BuildControlError):
+                qa.admit_backend_mounts({"Mounts": mounts}, control)
+
     def test_shared_cargo_requires_exact_project_home_and_no_nested_mounts(self):
         import docker_qa_target as qa
         import docker_shared_build_storage as shared
@@ -151,12 +168,14 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         import docker_authoring_contract_checks as authoring
 
         backend = {"Id": "a" * 64, "Image": "test", "State": {"Health": {"Status": "healthy"}, "StartedAt": "same"},
-                   "Mounts": [{"Destination": path, "Type": "volume", "Name": "control"}
+                   "Mounts": [{"Destination": path, "Type": "volume", "Name": "control", "RW": True,
+                               "SubPath": "private/backend" if path == "/build" else ""}
                               for path in ("/build", "/opt/fullmag/control")]}
         for scope in ("woodpile-qualify-dense", "woodpile-convergence-cpu", "woodpile-r3-R1-rf"):
             for blocked in (True, False):
                 with self.subTest(scope=scope, blocked=blocked):
-                    control = mock.MagicMock(project="selected", volume="control")
+                    control = mock.MagicMock(project="selected", volume="control", namespace="")
+                    control.subpath.side_effect = lambda name: name
                     receipt = {}
                     control.operation.return_value.__enter__.return_value = {"root": "trial", "receipt": receipt}
                     result = subprocess.CompletedProcess([], 75 if blocked else 0, stdout=b"",
@@ -255,9 +274,11 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         import docker_authoring_contract_checks as authoring
 
         backend = {'Id': 'a' * 64, 'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
-                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control', 'RW': True,
+                               'SubPath': 'private/backend' if path == '/build' else ''}
                               for path in ('/build', '/opt/fullmag/control')]}
-        control = mock.MagicMock(project='selected', volume='control')
+        control = mock.MagicMock(project='selected', volume='control', namespace='')
+        control.subpath.side_effect = lambda name: name
         receipt = {}
         control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
         with mock.patch.object(authoring.codegen, '_running_service', return_value=('a'*12, backend)), \

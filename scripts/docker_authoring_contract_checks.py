@@ -11,7 +11,7 @@ from uuid import uuid4
 from fullmag_storage import git
 
 from docker_build_control import BuildControlError, docker_capture
-from docker_qa_target import QA_TARGET, admit_cargo_home, apply_qa_environment
+from docker_qa_target import QA_TARGET, admit_backend_mounts, admit_cargo_home, apply_qa_environment
 import docker_dev_codegen as codegen
 
 COMMAND = ('/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
@@ -936,11 +936,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Authoring checks require a healthy selected backend')
         from docker_diagnostic_source_checks import admit_diagnostic_source_checks
         diagnostic = admit_diagnostic_source_checks(backend, document, control.volume)
-    mounts = {mount['Destination']: mount for mount in document.get('Mounts', [])}
-    if any(mounts.get(destination, {}).get('Type') != 'volume'
-           or mounts[destination].get('Name') != control.volume
-           for destination in ('/build', '/opt/fullmag/control')):
-        raise BuildControlError('Authoring checks require the selected private build/control volume')
+    admit_backend_mounts(document, control)
     cargo_home = admit_cargo_home(document, identity)
     probes = scope == 'static-field-probes'
     source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS)

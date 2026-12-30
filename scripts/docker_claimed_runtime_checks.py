@@ -28,6 +28,7 @@ from docker_build_control import (
 )
 from docker_compose_identity import validate_source_labels
 from docker_dev_host import docker_argv
+from docker_engine_inventory import managed_engine
 from docker_qa_target import QA_TARGET, admit_cargo_home, apply_qa_environment
 
 import docker_dev_recovery_build as recovery_build
@@ -711,6 +712,9 @@ def run_claimed_runtime_checks(request):
 
 
 def inspect_one(kind: str, name: str) -> dict[str, Any]:
+    if kind == "container" and CONTAINER_ID_RE.fullmatch(name):
+        from docker_dev_codegen import _inspect
+        return _inspect(name)
     rows = json.loads(docker_capture(kind, "inspect", name).stdout)
     require(len(rows) == 1, "Exactly one Docker identity is required")
     return rows[0]
@@ -751,6 +755,7 @@ def _validate_args(args: argparse.Namespace) -> None:
             "Invalid candidate basename")
 
 
+@managed_engine
 def run(args: argparse.Namespace) -> None:
     from docker_dev import _compose_identity, _select_source
     import docker_backend_volume_cache as cache

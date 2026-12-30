@@ -15,6 +15,7 @@ from docker_build_control import (
     BuildControl, BuildControlError, ControlOutcomeUnknown, bounded_capture, canonical, docker_capture, mirror_console, require_host,
 )
 from docker_compose_identity import compose_project_identity, validate_source_labels
+from docker_engine_inventory import managed_engine
 
 
 BASE_IMPLEMENTATIONS = ('docker_build_control', 'docker_volume_dev', 'docker_volume_activate',
@@ -1188,6 +1189,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     return receipt['exit_code']
 
 
+@managed_engine
 def main():
     from docker_authoring_contract_checks import WOODPILE_COMMANDS as woodpile_backend_checks
 
@@ -1230,21 +1232,15 @@ def main():
                          '--filter', 'label=com.docker.compose.service=backend').stdout.decode().split()
     if len(ids) != 1:
         raise BuildControlError('Checks require exactly one selected backend')
-    observed = json.loads(docker_capture('inspect', ids[0]).stdout)[0]
+    import docker_dev_codegen as codegen
+    observed = codegen._inspect(ids[0])
     labels = observed.get('Config', {}).get('Labels', {})
     if labels.get('org.fullmag.source.worktree-id') != identity['worktree_id']:
         raise BuildControlError('Backend worktree ownership differs')
     if args.offline:
         return _offline_checks(control, selected, observed, args.modules)
-    mounts = [m for m in observed.get('Mounts', []) if m['Destination']=='/build']
-    if len(mounts)!=1 or mounts[0]['Type']!='volume':
-        raise BuildControlError('Checks require the persistent build volume')
-    if oracle_dependency is not None:
-        control_mounts = [mount for mount in observed.get('Mounts', [])
-                          if mount['Destination'] == '/opt/fullmag/control']
-        if (len(control_mounts) != 1 or control_mounts[0]['Type'] != 'volume'
-                or control_mounts[0].get('Name') != control.volume):
-            raise BuildControlError('Oracle wheel requires the selected group control volume')
+    from docker_qa_target import admit_backend_mounts
+    admit_backend_mounts(observed, control)
     script = '''import json, os, pathlib, subprocess, sys
 pathlib.Path('/build/verification-tmp').mkdir(exist_ok=True)
 environment = {key:value for key,value in os.environ.items() if not key.startswith('FULLMAG_')}

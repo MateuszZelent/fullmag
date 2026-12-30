@@ -25,6 +25,8 @@ import threading
 import time
 from typing import Any
 
+from docker_dev_host import docker_argv
+from docker_engine_inventory import EngineError, engine_scope, inspect_consumers, managed_engine
 from docker_named_volume_safety import (
     DockerNamedVolumeSafetyError,
     validate_local_named_volume,
@@ -328,10 +330,7 @@ def _failure_receipt_document(
 
 
 def _docker_argv(arguments: Sequence[object]) -> list[str]:
-    command = ["docker"]
-    if os.name == "nt":
-        command.extend(("--context", "desktop-linux"))
-    return command + [str(value) for value in arguments]
+    return docker_argv(*(str(value) for value in arguments))
 
 
 def _capture(arguments: Sequence[object], *, timeout: int = 120,
@@ -477,14 +476,14 @@ def _api_openapi_export_arguments(
 
 
 def _inspect(container: str) -> dict[str, Any]:
-    stdout, _ = _capture(("inspect", container), timeout=30, stdout_limit=4 * 1024 * 1024)
+    if not SHA256_RE.fullmatch(container):
+        raise CodegenError("Service inspection requires an immutable full container ID")
     try:
-        value = json.loads(stdout)
-    except json.JSONDecodeError as error:
-        raise CodegenError("Docker inspect returned invalid JSON") from error
-    if not isinstance(value, list) or len(value) != 1 or not isinstance(value[0], dict):
-        raise CodegenError("Docker inspect returned an unexpected document")
-    return value[0]
+        with engine_scope() as binding:
+            document, = inspect_consumers(binding, ids=[container]).documents
+    except (EngineError, ValueError) as error:
+        raise CodegenError(f"Unable to verify service mount identities: {error}") from error
+    return document
 
 
 def _labels(document: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -602,6 +601,7 @@ def _source_mount_matches_selected(value: object, selected: Path) -> bool:
         return False
 
 
+@managed_engine
 def _running_service(
     project: str,
     service: str,
@@ -610,7 +610,7 @@ def _running_service(
     control_namespace: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     stdout, _ = _capture((
-        "ps", "--quiet", "--filter", "status=running",
+        "ps", "--quiet", "--no-trunc", "--filter", "status=running",
         "--filter", f"label=com.docker.compose.project={project}",
         "--filter", f"label=com.docker.compose.service={service}",
     ), timeout=30, stdout_limit=64 * 1024)
@@ -1107,6 +1107,7 @@ def _build_proof(project: str, backend_id: str, frontend_id: str,
     }
 
 
+@managed_engine
 def run(repo_root: Path, source_root: Path | None) -> int:
     started = time.monotonic()
     selected, identity = _select_checkout(repo_root, source_root)

@@ -19,6 +19,45 @@ import docker_dev_codegen as codegen  # noqa: E402
 
 
 class DockerDevCodegenTests(unittest.TestCase):
+    def test_qa_selection_and_exec_use_the_same_engine_and_native_subpaths(self):
+        import docker_engine_inventory as inventory
+
+        binding = mock.Mock(engine="podman", prefix=["docker", "--host", "unix:///runtime/podman.sock"])
+        binding.argv.side_effect = lambda *args: [*binding.prefix, *args]
+        binding.native_argv.side_effect = lambda *args: ["podman", *args]
+        selected, identity, services = self._wsl_services()
+        document = services["backend"]
+        for mount in document["Mounts"]:
+            if mount["Type"] == "volume":
+                mount["Source"] = "/volumes/" + mount["Name"]
+            if mount["Destination"] == "/opt/fullmag/source":
+                mount["Source"] = str(selected)
+        native = json.loads(json.dumps(document))
+        next(m for m in native["Mounts"] if m["Destination"] == "/build")["SubPath"] = "private/backend"
+        with mock.patch.object(inventory, "resolve_engine", return_value=binding), inventory.engine_scope(), \
+                mock.patch.object(codegen, "_capture", return_value=(document["Id"].encode(), b"")) as capture, \
+                mock.patch.object(inventory, "_json", side_effect=[[document], [native]]) as probes:
+            self.assertEqual(codegen._docker_argv(["exec", document["Id"], "probe"]),
+                             [*binding.prefix, "exec", document["Id"], "probe"])
+            identifier, actual = codegen._running_service("project", "backend", identity, selected)
+            self.assertEqual(identifier, document["Id"])
+            self.assertIn("--no-trunc", capture.call_args.args[0])
+            self.assertEqual([call.args[0][0] for call in probes.call_args_list], ["docker", "podman"])
+            self.assertEqual(codegen._mount_for(actual, "/build")["SubPath"], "private/backend")
+
+    def test_qa_inspection_refuses_short_ids_and_conflicting_subpaths_without_fallback(self):
+        import docker_engine_inventory as inventory
+
+        binding = mock.Mock(engine="podman", prefix=["docker"])
+        with mock.patch.object(inventory, "resolve_engine", return_value=binding), inventory.engine_scope(), \
+                mock.patch.object(inventory, "_json", side_effect=inventory.EngineError("conflict")) as probes, \
+                mock.patch.object(codegen, "_capture", side_effect=AssertionError("unbound inspect")):
+            with self.assertRaises(codegen.CodegenError):
+                codegen._inspect("a" * 12)
+            probes.assert_not_called()
+            with self.assertRaisesRegex(codegen.CodegenError, "conflict"):
+                codegen._inspect("b" * 64)
+
     def test_failed_command_retains_both_streams_and_exit_code(self) -> None:
         command = [sys.executable, '-B', '-c',
                    'import sys; print("compiler diagnostic"); print("wrapper failure", file=sys.stderr); sys.exit(7)']

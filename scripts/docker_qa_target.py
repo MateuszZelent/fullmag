@@ -9,6 +9,20 @@ from docker_build_control import BuildControlError
 QA_TARGET = "/build/verification/authoring-contracts/target"
 
 
+def admit_backend_mounts(document, control):
+    """A matching volume name alone would also admit the ledger or another generation."""
+    from docker_group_storage import role_subpath
+    for path, subpath in (("/build", role_subpath(control, "backend")),
+                          ("/opt/fullmag/control", control.namespace)):
+        mounts = [row for row in document["Mounts"] if row.get("Destination") == path
+                  or row.get("Destination", "").startswith(path + "/")]
+        if (len(mounts) != 1 or mounts[0]["Destination"] != path
+                or mounts[0].get("Type") != "volume" or mounts[0].get("RW") is not True
+                or mounts[0].get("Name") != control.volume
+                or (codegen._mount_subpath(document, mounts[0], path) or "") != subpath):
+            raise BuildControlError(f"QA requires the selected private mount and namespace at {path}")
+
+
 def admit_cargo_home(document, identity):
     """Use only the selected project's writable dependency subpath."""
     target = codegen._environment(document).get("FULLMAG_SHARED_CARGO_HOME")
