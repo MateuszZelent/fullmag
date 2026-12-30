@@ -540,7 +540,7 @@ export function MeshSharedDomainInspectorSpecPanel({
               ],
               showWhen: (d) => d.optimize,
               type: "select",
-              validate: (val, d) =>
+              validate: (val, _d) =>
                 val === "HighOrder"
                   ? "HighOrder requires quadratic connectivity. Select Netgen or Relocate3D."
                   : null,
@@ -844,7 +844,6 @@ export function MeshSharedDomainInspectorSpecPanel({
     qualityStats,
     scene.data,
     restoredBanner,
-    scene.data?.revision,
     sessionScopeKey,
     sessionStatusData?.resources?.mesh_revision,
     summary.data,

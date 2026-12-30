@@ -782,7 +782,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
               ],
               showWhen: (d) => d.optimizeQuality,
               type: "select",
-              validate: (val, d) =>
+              validate: (val, _d) =>
                 val === "HighOrder"
                   ? "HighOrder requires quadratic connectivity. Select Netgen or Relocate3D."
                   : null,

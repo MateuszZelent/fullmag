@@ -123,10 +123,11 @@ vi.mock("./SpecInspectorHost", () => ({
     spec, baseline, selection, applyRef, onAfterFieldChange, onControllerReady, onDraftDirtyChange,
   }: SpecInspectorHostProps<ObjectMeshSpecDraft>) => {
     const controller = useInspectorSpecController(spec, selection, baseline);
+    const { patchDraft } = controller;
     useImperativeHandle(applyRef, () => controller.requestApply, [controller.requestApply]);
     useLayoutEffect(() => {
-      controller.patchDraft({ maximumElementSize: 8e-9 });
-    }, [controller.patchDraft]);
+      patchDraft({ maximumElementSize: 8e-9 });
+    }, [patchDraft]);
     useLayoutEffect(() => {
       onControllerReady?.(controller);
     }, [controller, onControllerReady]);
