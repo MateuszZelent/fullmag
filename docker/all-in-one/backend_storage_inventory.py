@@ -1,0 +1,188 @@
+"""Read-only, descriptor-relative metadata scan inside an existing Linux backend.
+
+The caller supplies at most one canonical view per volume. Candidate paths
+are exact file names from a single hypothetical plan. No plan is executed.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+
+class Allocation:
+    """One ledger per filesystem view. Never combine observations from two guests."""
+
+    def __init__(self):
+        self.files = {}
+        self.logical = 0
+        self.changed = False
+
+    def add(self, name, metadata, candidate):
+        key = (metadata.st_dev, metadata.st_ino)
+        identity = (metadata.st_blocks * 512, metadata.st_nlink, metadata.st_size)
+        if key not in self.files:
+            self.files[key] = (identity, {name: candidate})
+        else:
+            previous, names = self.files[key]
+            if previous != identity or len(names) >= metadata.st_nlink and name not in names:
+                self.changed = True
+            if name in names:
+                if candidate != names[name]:
+                    self.changed = True
+                return
+            names[name] = candidate
+        self.logical += metadata.st_size
+
+    def result(self):
+        unique = shared = pinned = unknown = eligible = 0
+        for (size, links, _), names in self.files.values():
+            unique += size
+            if links > 1:
+                shared += size
+            if len(names) != links or self.changed:
+                unknown += size
+            elif all(names.values()):
+                eligible += size
+            else:
+                pinned += size
+        return dict(logical_bytes=self.logical, allocated_unique_bytes=unique,
+                    shared_link_bytes=shared, pinned_bytes=pinned, unknown_bytes=unknown,
+                    estimated_reclaimable_bytes=eligible, inode_count=len(self.files))
+
+
+def _category(parts, role):
+    head = parts[0]
+    if role == "control":
+        if head == "private" and len(parts) > 1:
+            if parts[1] == "backend":
+                for word in ("verification", "test-target", ".fullmag-build", "target", "cache"):
+                    if word in parts[2:]:
+                        return None, "backend/" + word, None
+            if parts[1] in ("ledger", "frontend", "backend"):
+                return None, parts[1], None
+        return None, "control", None
+    if role != "packages":
+        return None, role, None
+    if head == "groups" and len(parts) >= 3 and re.fullmatch("[a-f0-9]{64}", parts[1]):
+        if parts[2] != ".development":
+            return parts[1], "current", None
+        if len(parts) >= 5 and parts[3] in ("backups", "candidates", "quarantine"):
+            return parts[1], parts[3], parts[4]
+        return parts[1], "development", None
+    return None, head if head in ("staging", "artifacts", "locks", "maintenance-v1") else "other", None
+
+
+def _mount(fd):
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+        if line.startswith("mnt_id:"):
+            return int(line.split()[1])
+    raise OSError("Unidentified mount")
+
+
+def _stamp(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_blocks,
+            info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _pass(root_fd, role, candidates, *, collect):
+    ledger, categories, versions = Allocation(), {}, set()
+    digest = hashlib.sha256()
+    issues = set()
+    dirs = set()
+    directory_bytes = entries = 0
+    mount = _mount(root_fd)
+
+    def visit(fd, prefix):
+        nonlocal directory_bytes, entries
+        initial = os.fstat(fd)
+        key = (initial.st_dev, initial.st_ino)
+        if key in dirs or _mount(fd) != mount or len(prefix) > 96:
+            issues.add("nested-mount-or-alias")
+            return
+        dirs.add(key)
+        directory_bytes += initial.st_blocks * 512
+        digest.update(repr(_stamp(initial)).encode())
+        for name in sorted(os.listdir(fd)):
+            entries += 1
+            if entries > 500_000:
+                raise ValueError("metadata scan budget exceeded")
+            parts = (*prefix, name)
+            try:
+                meta = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                digest.update(repr((name, _stamp(meta))).encode("utf-8", "surrogateescape"))
+                if stat.S_ISDIR(meta.st_mode):
+                    child = os.open(name, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        if _stamp(os.fstat(child)) != _stamp(meta):
+                            issues.add("directory-replaced")
+                        else:
+                            visit(child, parts)
+                    finally:
+                        os.close(child)
+                elif stat.S_ISREG(meta.st_mode) and collect:
+                    relative = "/".join(parts)
+                    ledger.add(relative, meta, relative in candidates)
+                    group, kind, version = _category(parts, role)
+                    bucket = categories.setdefault((group, kind),
+                        {"logical_bytes": 0, "allocated_by_path_bytes": 0, "files": 0, "versions": 0})
+                    bucket["logical_bytes"] += meta.st_size
+                    bucket["allocated_by_path_bytes"] += meta.st_blocks * 512
+                    bucket["files"] += 1
+                    if version and (group, kind, version) not in versions:
+                        versions.add((group, kind, version))
+                        bucket["versions"] += 1
+                elif not stat.S_ISREG(meta.st_mode):
+                    issues.add("symlink-or-special-file")
+            except OSError:
+                issues.add("incomplete-read")
+        if _stamp(os.fstat(fd)) != _stamp(initial):
+            issues.add("directory-changed")
+
+    visit(root_fd, ())
+    if ledger.changed:
+        issues.add("inode-changed")
+    groups, totals = {}, {}
+    for (group, kind), bucket in categories.items():
+        dest = groups.setdefault(group, {}) if group else totals
+        dest[kind] = bucket
+    return digest.hexdigest(), issues, dict(**ledger.result(), groups=groups, categories=totals,
+                                           directory_bytes=directory_bytes, entries=entries)
+
+
+def _free(fd):
+    fs = os.fstatvfs(fd)
+    return fs.f_bavail * fs.f_frsize
+
+
+def scan_tree(root, *, role="packages", candidates=frozenset()):
+    """Two metadata passes. A stable observation is never authority to delete."""
+    root = Path(root)
+    if not root.is_absolute() or ".." in root.parts or role not in ("packages", "control", "cargo", "pnpm"):
+        raise ValueError("Invalid inventory scope")
+    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        initial = os.fstat(fd)
+        free_before = _free(fd)
+        digest, issues, report = _pass(fd, role, candidates, collect=True)
+        other, later, _ = _pass(fd, role, (), collect=False)
+        issues |= later
+        if digest != other or _stamp(initial) != _stamp(root.lstat()):
+            issues.add("snapshot-changed")
+        if issues:
+            report.update(estimated_reclaimable_bytes=0, pinned_bytes=0,
+                          unknown_bytes=report["allocated_unique_bytes"])
+        return dict(schema="fullmag.storage-measurement.v1", role=role, metadata_sha256=digest,
+                    quality="unstable" if issues else "stable", issues=sorted(issues),
+                    free_before=free_before, free_after=_free(fd), physical_recovery="unverified",
+                    **report)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    print(json.dumps(scan_tree(sys.argv[1], role=sys.argv[2]), sort_keys=True))

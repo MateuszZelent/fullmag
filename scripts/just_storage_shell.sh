@@ -100,6 +100,18 @@ case "${recipe}" in
     ;;
 esac
 
+# Inventory must not create build links, scratch storage or a new engine volume.
+inventory_pattern="^python3? \"[^\"]+/scripts/docker_storage_inventory.py\" --mode '(fast|deep)' --scope '(packages|all|control|cargo|pnpm)'$"
+metrics_pattern="^python3? \"[^\"]+/scripts/docker_storage_inventory.py\" --measure-project '(fullmag-master|fullmag-worktree-[a-z0-9_-]+)'$"
+if [[ "${recipe}" =~ ${inventory_pattern} ]]; then
+  exec "${python_cmd}" -B "${script_dir}/docker_storage_inventory.py" --mode "${BASH_REMATCH[1]}" --scope "${BASH_REMATCH[2]}"
+elif [[ "${recipe}" =~ ${metrics_pattern} ]]; then
+  exec "${python_cmd}" -B "${script_dir}/docker_storage_inventory.py" --measure-project "${BASH_REMATCH[1]}"
+elif [[ "${recipe}" == *"scripts/docker_storage_inventory.py"* ]]; then
+  echo "[fullmag just] invalid storage inventory options" >&2
+  exit 2
+fi
+
 # Worktree administration owns its storage lock and lifecycle receipt. The
 # generic build runner would create a target link before cleanup and rewrite
 # build-status.json after the build directory had already been retired.

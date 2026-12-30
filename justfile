@@ -689,6 +689,14 @@ worktree-close task_id owner purpose remove_worktree="false":
 worktree-gc apply="false":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" gc --repo-root "{{repo_root}}"{{if apply == "true" { " --apply" } else { "" } }}
 
+# Read only through already running, attested backends. No volume bootstrap.
+docker-storage-inventory mode="fast" scope="packages":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_storage_inventory.py" --mode {{quote(mode)}} --scope {{quote(scope)}}
+
+# Explicitly re-read the payload of one selected group's current DEV package.
+docker-package-metrics project:
+    @{{storage_python}} "{{repo_root}}/scripts/docker_storage_inventory.py" --measure-project {{quote(project)}}
+
 # Inventory old image tags. Shared builders and unverified tags are retained.
 docker-cache-trim apply="false" keep_images="2" keep_buildkit="25GB":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" trim-cache --repo-root "{{repo_root}}" --keep-images {{quote(keep_images)}} --keep-buildkit {{quote(keep_buildkit)}}{{if apply == "true" { " --apply" } else { "" } }}

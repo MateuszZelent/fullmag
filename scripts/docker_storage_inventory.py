@@ -1,0 +1,268 @@
+"""Inspect storage via existing, attested Fullmag DEV backends. Never initialize storage."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from bootstrap_docker_toolchain import CONTROL_VOLUME_PREFIX, control_volume_name
+from docker_build_control import bounded_capture
+from docker_compose_identity import compose_source_identity
+from docker_engine_inventory import EngineError, engine_scope, inspect_consumers
+from docker_named_volume_safety import validate_local_named_volume
+import docker_shared_build_storage as shared
+import fullmag_storage as storage
+
+GUEST = Path(__file__).resolve().parents[1] / "docker/all-in-one"
+CONTROL = "/opt/fullmag/control"
+TARGETS = {"packages": shared.SHARED_BACKEND_TARGET, "control": CONTROL,
+           "cargo": shared.SHARED_CARGO_TARGET}
+SCOPES = ("packages", "all", "control", "cargo", "pnpm")
+
+
+def _registered(main):
+    identities = {}
+    for item in storage.worktree_records(main):
+        source = Path(item["worktree"])
+        if not source.is_absolute() or not source.is_dir():
+            continue
+        try:
+            identity = compose_source_identity(source)
+        except (OSError, ValueError, storage.StorageError):
+            continue
+        if identity["project_name"] in identities:
+            raise EngineError("Ambiguous Compose identity")
+        identities[identity["project_name"]] = identity
+    return identities
+
+
+def _command(binding, *args, data=None, timeout=30):
+    process = bounded_capture(binding.argv(*args), data=data, timeout=timeout, maximum=8 * 1024 * 1024)
+    if process.returncode:
+        raise EngineError(f"Storage observation failed ({args[0]}, exit {process.returncode})")
+    return process.stdout.decode("utf-8", "strict")
+
+
+def volumes(binding):
+    names = sorted(name for name in _command(binding, "volume", "ls", "--format", "{{.Name}}").splitlines()
+                   if name.startswith("fullmag-") and re.fullmatch(r"[a-zA-Z0-9._-]+", name))
+    if len(set(names)) != len(names):
+        raise EngineError("Duplicate volume record")
+    result = []
+    for offset in range(0, len(names), 32):
+        batch = names[offset:offset + 32]
+        rows = json.loads(_command(binding, "volume", "inspect", *batch))
+        if not isinstance(rows, list) or sorted(row["Name"] for row in rows) != batch:
+            raise EngineError("Incomplete volume observations")
+        result.extend(rows)
+    return result
+
+
+def _role(row):
+    name = row["Name"]
+    labels = row.get("Labels") or {}
+    if name.startswith(CONTROL_VOLUME_PREFIX):
+        project = labels.get("com.fullmag.toolchain.control.project")
+        if (isinstance(project, str) and re.fullmatch(r"fullmag-(?:master|worktree-[a-z0-9_-]+)", project)
+                and control_volume_name(project) == name):
+            return "control"
+    return labels.get(shared.LABEL_ROLE) if labels.get(shared.LABEL_ROLE) in shared.VOLUME_ROLES else "unknown"
+
+
+def reader(doc, identities, name, mountpoint, role):
+    """Match the registered source, exact control, package alias and complete volume view."""
+    labels = doc["Config"]["Labels"]
+    project = labels.get("com.docker.compose.project")
+    source = identities.get(project)
+    if (not source or not doc["State"]["Running"] or labels.get("com.docker.compose.service") != "backend"
+            or labels.get("org.fullmag.source.worktree-id") != source["worktree_id"]
+            or labels.get("org.fullmag.source.project-id") != source["project_id"] or role not in TARGETS):
+        return False
+    mounts = {m["Destination"]: m for m in doc["Mounts"]}
+    target = TARGETS[role]
+    mount, checkout, control = (mounts.get(path, {}) for path in (target, "/opt/fullmag/source", CONTROL))
+    subpath = "/home" if role == "cargo" else ""
+    if (len(mounts) != len(doc["Mounts"]) or checkout.get("Type") != "bind"
+            or checkout.get("Source") != source["source_root"] or checkout.get("RW") is not False
+            or control.get("Name") != control_volume_name(project) or control.get("Type") != "volume"
+            or control.get("SubPath") or mount.get("Type") != "volume" or mount.get("Name") != name
+            or mount.get("Source") != mountpoint + subpath
+            or any(t.startswith(target + "/") for t in mounts)):
+        return False
+    if role == "packages":
+        package = mounts.get(shared.PACKAGE_ROOT_TARGET, {})
+        key = labels.get("com.fullmag.backend-cache.unit-key", "")
+        if (not re.fullmatch("[0-9a-f]{64}", key) or mount.get("SubPath")
+                or package.get("Type") != "volume" or package.get("Name") != name
+                or package.get("RW") != mount["RW"]
+                or package.get("SubPath", shared.shared_group(key)) != shared.shared_group(key)
+                or package.get("Source") != mountpoint + "/" + shared.shared_group(key)):
+            return False
+    return True
+
+
+def _guest(binding, doc, role):
+    # No docker run, helper, cp, package imports, .pyc or temporary files.
+    program = (GUEST / "backend_storage_inventory.py").read_bytes()
+    result = json.loads(_command(binding, "exec", "-i", doc["Id"], "python3", "-IBS", "-",
+                                 TARGETS[role], role, data=program, timeout=120))
+    if (not isinstance(result, dict) or result.get("schema") != "fullmag.storage-measurement.v1"
+            or result.get("role") != role or result.get("estimated_reclaimable_bytes") != 0
+            or result.get("quality") not in ("stable", "unstable")):
+        raise EngineError("Invalid metadata measurement")
+    return result
+
+
+def _consumers(documents, name):
+    return sorted((doc["Id"], doc["State"]["Running"], doc["Config"]["Labels"].get("com.docker.compose.project"),
+                   m["Destination"], m.get("SubPath", ""), m["RW"], doc.get("Image"), m["Source"])
+                  for doc in documents for m in doc["Mounts"] if m.get("Name") == name)
+
+
+def _classify(row, identities, documents, mode, binding):
+    name, role = row["Name"], _role(row)
+    users = _consumers(documents, name)
+    result = dict(name=name, role=role, classification="unknown", reason="no-attested-live-reader",
+                  consumers=[dict(id=i, running=running, project=p, target=t, subpath=s, rw=rw, image=image)
+                             for i, running, p, t, s, rw, image, _ in users],
+                  measurement=None, deletion_approved=False)
+    try:
+        root = validate_local_named_volume(row, name)
+        if role in shared.VOLUME_ROLES:
+            project = row["Labels"].get(shared.LABEL_PROJECT)
+            shared.validate_volume_document(row, project, role)
+            result["cache_project"] = project
+        elif role != "control":
+            result["reason"] = "unclassified-legacy-or-foreign-volume"
+            return result
+        live = [d for d in documents if reader(d, identities, name, root, role)]
+        if not live:
+            return result
+        result.update(classification="active", reason="live-consumer")
+        if mode == "deep":
+            doc = next((d for d in live if d["Config"]["Labels"]["com.docker.compose.project"] == "fullmag-master"),
+                       live[0])
+            result["reader_id"] = doc["Id"]
+            measurement = result["measurement"] = _guest(binding, doc, role)
+            if measurement["quality"] != "stable":
+                result.update(classification="unknown", reason="unstable-observation")
+            if role == "cargo":
+                result["coverage"] = "home-only"
+            if role == "packages":
+                for key, group in measurement["groups"].items():
+                    attached = [c for c in result["consumers"] if c["subpath"] == "groups/" + key]
+                    group["consumers"] = attached
+                    group["classification"] = ("active" if any(c["running"] for c in attached)
+                                               else "protected" if attached else "unknown")
+                    group["reason"] = "consumer-pin" if attached else "reconcile-owner-and-generation"
+    except (ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError, OSError) as exc:
+        result.update(classification="unknown", reason="observation-failed", error=str(exc)[:240])
+    return result
+
+
+def scan_storage(binding, scope="packages", mode="fast"):
+    if scope not in SCOPES or mode not in ("fast", "deep"):
+        raise ValueError("Invalid inventory scope or mode")
+    identities = _registered(binding.main_checkout)
+    before = inspect_consumers(binding).documents
+    listing = volumes(binding)
+    rows = [_classify(row, identities, before, mode, binding)
+            for row in listing if scope == "all" or _role(row) == scope
+            or row["Name"].startswith(f"fullmag-shared-{scope}-")]
+    after = inspect_consumers(binding).documents
+    fresh = {row["Name"]: row for row in volumes(binding)}
+    for result in rows:
+        name = result["name"]
+        original = next(row for row in listing if row["Name"] == name)
+        if (any(original.get(k) != fresh.get(name, {}).get(k) for k in
+                ("CreatedAt", "Name", "Mountpoint", "Driver", "Scope", "Labels", "Options"))
+                or _consumers(before, name) != _consumers(after, name)):
+            result.update(classification="unknown", reason="changed-during-scan")
+    binding.recheck()
+    return dict(schema="fullmag.storage-inventory.v1", engine=binding.to_record(),
+                scope=scope, mode=mode, deletion_approved=False, volumes=rows,
+                volume_list_changed=set(fresh) != {v["Name"] for v in listing},
+                reader_coverage="existing-backends-only", images="unmeasured", builder="unmeasured",
+                writable_layers="unmeasured")
+
+
+# This deliberately verifies the actual bytes. It is an explicit, heavier
+# measurement, never part of a fast scan or service startup.
+_MEASURE = b"""
+import hashlib, json
+root = Path('/opt/fullmag/package')
+def receipt():
+    with _open_artifact(root, 'backend-build-receipt.json') as (fd, info):
+        if not 0 < info.st_size <= 8 * 1024**2:
+            raise PackageMetricsError("invalid receipt length")
+        raw = os.pread(fd, info.st_size, 0)
+        if len(raw) != info.st_size or _stamp(os.fstat(fd)) != _stamp(info):
+            raise PackageMetricsError("unstable receipt")
+        return raw
+raw = receipt()
+manifest = json.loads(raw)
+result = measure_package(root, manifest)
+for item in manifest['artifacts']:
+    with _open_artifact(root, item['path']) as (fd, info):
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, 1024**2):
+            digest.update(chunk)
+        if digest.hexdigest() != item['sha256'] or _stamp(os.fstat(fd)) != _stamp(info):
+            raise PackageMetricsError("unstable payload")
+if raw != receipt() or measure_package(root, manifest) != result:
+    raise PackageMetricsError("package changed")
+result['receipt_sha256'] = hashlib.sha256(raw).hexdigest()
+result['qualification'] = 'NOT VERIFIED'
+print(json.dumps(result))
+"""
+
+
+def measure_current(binding, project):
+    identities = _registered(binding.main_checkout)
+    before = inspect_consumers(binding).documents
+    readers = []
+    for row in volumes(binding):
+        if _role(row) != "packages":
+            continue
+        shared.validate_volume_document(row, row["Labels"].get(shared.LABEL_PROJECT), "packages")
+        for doc in before:
+            if (doc["Config"]["Labels"].get("com.docker.compose.project") == project
+                    and reader(doc, identities, row["Name"], row["Mountpoint"], "packages")):
+                readers.append((doc, row["Name"]))
+    if len(readers) != 1:
+        raise EngineError("Measurement requires one exact managed backend for this Compose project")
+    doc, name = readers[0]
+    program = (GUEST / "backend_package_metrics.py").read_bytes() + b"\n" + _MEASURE
+    result = json.loads(_command(binding, "exec", "-i", doc["Id"], "python3", "-IBS", "-",
+                                 data=program, timeout=300))
+    if (result.get("schema") != "fullmag.package-metrics.v1"
+            or _consumers(before, name) != _consumers(inspect_consumers(binding).documents, name)):
+        raise EngineError("Package observation changed")
+    return dict(engine=binding.to_record(), project=project, reader_id=doc["Id"], metrics=result)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scope", choices=SCOPES, default="packages")
+    parser.add_argument("--mode", choices=("fast", "deep"), default="fast")
+    parser.add_argument("--measure-project")
+    args = parser.parse_args(argv)
+    try:
+        with engine_scope() as binding:
+            if args.measure_project is not None:
+                print(json.dumps(measure_current(binding, args.measure_project), indent=2))
+                return 0
+            result = scan_storage(binding, args.scope, args.mode)
+        print(json.dumps(result, indent=2))
+        return 2 if (result["volume_list_changed"] or any(
+            row["classification"] == "unknown" for row in result["volumes"])) else 0
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Storage inventory unavailable: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
