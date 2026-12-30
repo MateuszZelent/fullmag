@@ -273,6 +273,15 @@ async fn dispatch_session_target(
         || path == "/v2/analysis/reports/pptx"
         || path.starts_with("/v2/analysis/reports/pptx/")
     {
+        // Portable analysis must resolve the empty root workspace, never the
+        // current session that may have appeared since its scope was confirmed.
+        if req.headers().contains_key(
+            crate::router_v2::middleware::session_scope::EMPTY_TEXTURE_SCOPE_HEADER
+        ) {
+            return REQUESTED_SESSION_TARGET
+                .scope(RequestedSessionTarget::Current, forward(dispatcher.root_router.clone(), req))
+                .await;
+        }
         let (id, ctx) = match inspect_session_scope_header(req.headers()) {
             ScopedHeaderLookup::Valid(scope) => {
                 match resolve_scoped_session_context(&dispatcher.root_state, &scope.session_id).await {

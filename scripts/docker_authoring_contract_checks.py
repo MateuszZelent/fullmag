@@ -813,6 +813,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             for target in (
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker',
                  'texture', '--', '--test-threads=2'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api',
+                 'session_scope', '--', '--test-threads=2'),
                 ('-p', 'fullmag-runner', '--test', 'texture_monitor_stream', '--test', 'texture_support'),
                 ('-p', 'fullmag-runner', '--lib', '--', 'live_field_cadence::tests',
                  'native_cuda_scalar_output_boundary_reduces_m_before_recording',

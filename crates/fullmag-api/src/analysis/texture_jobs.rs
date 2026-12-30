@@ -849,9 +849,31 @@ pub(crate) struct TextureJobScope {
     epoch: u64,
 }
 
+// Called with the registry transition held. The allocator also advances on
+// retirement, so an empty -> live -> empty cycle cannot reuse a token.
+fn empty_texture_scope_token(state: &AppState) -> String {
+    format!("{}:{}", state.request_scope_instance_id, state.next_session_epoch.load(Ordering::Acquire))
+}
+
+pub(crate) async fn empty_texture_workspace_scope(state: &AppState) -> Option<String> {
+    let _registry = state.session_registry_transition.lock().await;
+    if state.current_session_id().is_some() || state.bound_session.current_live_state.read().await.is_some() {
+        return None;
+    }
+    Some(empty_texture_scope_token(state))
+}
+
 impl TextureJobScope {
     pub(crate) async fn capture(state: &Arc<AppState>) -> Result<Self, ApiError> {
+        let expected_empty = crate::router_v2::middleware::session_scope::current_expected_empty_texture_scope();
+        // Empty workspace admission is serialized with creation and retirement.
+        let _registry = state.session_registry_transition.lock().await;
         let context = crate::capture_optional_current_live_request_context(state).await?;
+        if expected_empty.as_ref().is_some_and(|token|
+            context.is_some() || state.current_session_id().is_some() || *token != empty_texture_scope_token(state))
+        {
+            return Err(ApiError::conflict_with_code("texture_session_changed", "Empty workspace scope changed"));
+        }
         if context.is_some() && *state.closed_tx.borrow() {
             return Err(ApiError::conflict_with_code(
                 "texture_session_changed",
@@ -865,18 +887,24 @@ impl TextureJobScope {
             },
             None => Self {
                 session_id: None,
-                epoch: state.current_live_session_epoch.load(Ordering::Acquire),
+                epoch: state.next_session_epoch.load(Ordering::Acquire),
             },
         })
     }
 
-    // Call while holding current_live_session_transition.
+    // Call while holding the registry and current_live_session_transition locks.
     async fn ensure_current(&self, state: &AppState) -> Result<(), ApiError> {
         let snapshot = state.current_live_state.read().await;
         let actual_id = snapshot.as_ref().map(|s| s.session.session_id.as_str());
+        let actual_epoch = if self.session_id.is_some() {
+            state.current_live_session_epoch.load(Ordering::Acquire)
+        } else {
+            state.next_session_epoch.load(Ordering::Acquire)
+        };
         if (self.session_id.is_some() && *state.closed_tx.borrow())
+            || (self.session_id.is_none() && state.current_session_id().is_some())
             || actual_id != self.session_id.as_deref()
-            || state.current_live_session_epoch.load(Ordering::Acquire) != self.epoch
+            || actual_epoch != self.epoch
         {
             return Err(ApiError::conflict_with_code(
                 "texture_session_changed",
@@ -1315,6 +1343,7 @@ impl TextureJobSupervisor {
             compute_job_cache_key(&req, &resolved_input, resolved_ref.as_ref(), &incident);
         // Serialize the check and installation with other submissions and
         // session replacement. Source resolution happens before this lock.
+        let _registry = state.session_registry_transition.lock().await;
         let _transition = state.current_live_session_transition.lock().await;
         scope.ensure_current(state).await?;
         self.retain_current_scope(&scope);
@@ -1431,7 +1460,11 @@ impl TextureJobSupervisor {
         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
         {
             let closed = state.closed_tx.subscribe();
-            let epoch = state.current_live_session_epoch.clone();
+            let epoch = if scope.session_id.is_some() {
+                state.current_live_session_epoch.clone()
+            } else {
+                state.next_session_epoch.clone()
+            };
             let cancel_supervisor = Arc::clone(self);
             let cancel_scope = scope.clone();
             let cancel_job_id = job_id.clone();
@@ -1719,6 +1752,7 @@ impl TextureJobSupervisor {
         .map_err(|err| ApiError::internal(format!("PPTX worker join error: {err}")))??;
 
         // Fence the filesystem publication and receipt against session replacement.
+        let _registry = state.session_registry_transition.lock().await;
         let _transition = state.current_live_session_transition.lock().await;
         scope.ensure_current(state).await?;
         // Publish without a check-then-replace race if another exporter won the filename.
@@ -3705,6 +3739,34 @@ mod texture_job_realtime_tests {
         assert_eq!(scope.session_id, None);
         let _transition = state.current_live_session_transition.lock().await;
         assert!(scope.ensure_current(&state).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn portable_empty_scope_cannot_follow_a_session_switch_or_reuse_an_old_epoch() {
+        let state = crate::router_v2::tests::test_app_state();
+        let token = empty_texture_workspace_scope(&state).await.unwrap();
+        let scope = TextureJobScope::capture(&state).await.unwrap();
+        state.texture_jobs.insert_job(&state, &scope, queued_job("portable-job"), PythonHelperCancelHandle::new());
+        let app = crate::router_v2::build_v2_app(state.clone());
+        let request = || Request::get("/v2/analysis/textures/jobs/portable-job")
+            .header("x-fullmag-empty-texture-scope", &token)
+            .body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(request()).await.unwrap().status(), StatusCode::OK);
+
+        let live = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let ctx = state.new_live_session_context(123, 0);
+        *ctx.current_live_state.write().await = live.current_live_state.read().await.clone();
+        state.allocate_live_session_epoch().unwrap();
+        state.insert_live_session("test-session".into(), ctx, true);
+        assert!(empty_texture_workspace_scope(&state).await.is_none());
+        assert_eq!(app.clone().oneshot(request()).await.unwrap().status(), StatusCode::CONFLICT);
+        assert!(scope.ensure_current(&state).await.is_err());
+
+        state.allocate_live_session_epoch().unwrap();
+        state.remove_live_session("test-session");
+        let later = empty_texture_workspace_scope(&state).await.unwrap();
+        assert_ne!(token, later);
+        assert_eq!(app.oneshot(request()).await.unwrap().status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]
