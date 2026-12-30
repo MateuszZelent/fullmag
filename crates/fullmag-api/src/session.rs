@@ -8373,6 +8373,128 @@ mod tests {
         );
     }
 
+    fn publish_texture_terminal(current: &mut SessionStateResponse, field: Value) {
+        let frame = accepted_observation_frame_ref(current, 1, Some(1.0e-12));
+        let generation = CurrentLiveFieldGeneration {
+            run_id: current.session.run_id.clone(),
+            sequence: 1,
+        };
+        let request = CurrentLiveFieldFrameRequest {
+            session_id: current.session.session_id.clone(),
+            latest_fields: Some(serde_json::from_value(json!({"m": field})).unwrap()),
+            replace_latest_fields: true,
+            field_generation: Some(generation),
+            preview_fields: None,
+            clear_preview_cache: true,
+        };
+        apply_current_live_accepted_field_frame(current, request, frame).unwrap();
+        assert!(!current.runtime_status.is_busy);
+        assert!(current.live_state.is_none());
+        assert!(matches!(resolved_current_field_source(current, "m", 3),
+            Some(ResolvedCurrentFieldSource::Latest(_))));
+    }
+
+    #[test]
+    fn texture_active_session_preserves_the_certified_terminal_field_without_live_state() {
+        let mut current = current_with_run("terminal-texture", "completed", None);
+        current.session.status = "awaiting_command".into();
+        let certificate = fullmag_ir::FdmGridCertificateIR::new_with_masks(
+            [0.0; 3], [1; 3], [2e-9; 3], 1, 128, None, &[0],
+        )
+        .unwrap()
+        .with_object_ids(vec!["film".to_string()])
+        .with_magnetic_object_id("film".to_string());
+        current.metadata = Some(json!({
+            "artifact_layout": {"backend": "fdm", "grid_cells": [1, 1, 1]},
+            "execution_plan": {"backend_plan": {
+                "kind": "fdm", "grid_certificate": certificate, "region_mask": [0]
+            }}
+        }).into());
+        publish_texture_terminal(&mut current, json!({
+            "source_step": 1, "source_time_seconds": 1.0e-12,
+            "source_revision": 5, "values": [[0.0, 0.0, -1.0]],
+            "accepted_state_ref": {"id": {"run_id": "terminal-texture", "accepted_step": 1}},
+            "layout": {"grid_cells": [1, 1, 1]}
+        }));
+        let resolve = |snapshot: &SessionStateResponse| {
+            crate::analysis::live_texture_input::resolve_live_texture_input(
+                snapshot, "film", &Default::default(),
+            )
+        };
+        let input = resolve(&current).expect("completed solver publishes its final field separately");
+        assert_eq!(input["latest_magnetization"], json!([0.0, 0.0, -1.0]));
+        assert_eq!(input["step"], 1);
+        assert_eq!(input["time_s"], 1e-12);
+        assert!(crate::analysis::live_texture_input::resolve_live_texture_metadata(
+            &current, "film", &Default::default(),
+        ).is_err(), "a terminal field cannot masquerade as an incoming live sample");
+        let mut stale = current.clone();
+        stale.run.as_mut().unwrap().final_time = Some(2.0e-12);
+        assert!(resolve(&stale).is_err());
+        let mut stale = current.clone();
+        stale.accepted_terminal_field_generation.as_mut().unwrap().run_id = "previous".into();
+        assert!(resolve(&stale).is_err());
+        let mut stale = current.clone();
+        stale.session.started_at_unix_ms += 1;
+        assert!(resolve(&stale).is_err());
+        let mut stale = current.clone();
+        stale.mesh_revision += 1;
+        assert!(resolve(&stale).is_err());
+        let mut retained = current.clone();
+        let mut older = live_state_with_magnetization(0, vec![1.0, 0.0, 0.0]);
+        older.latest_step.grid = [1, 1, 1];
+        retained.live_state = Some(older);
+        let resolved = resolve(&retained).unwrap();
+        assert_eq!(resolved["step"], 1);
+        assert_eq!(resolved["latest_magnetization"], input["latest_magnetization"]);
+        for id in [
+            json!({"run_id": "other", "accepted_step": 1}),
+            json!({"run_id": "terminal-texture", "accepted_step": 0}),
+            Value::Null,
+        ] {
+            let mut field = current.latest_fields.get("m").unwrap().clone();
+            field["accepted_state_ref"]["id"] = id;
+            retained.latest_fields.insert("m".into(), field);
+            assert!(resolve(&retained).is_err());
+        }
+        current.latest_fields = Default::default();
+        assert!(resolve(&current).is_err());
+    }
+
+    #[test]
+    fn texture_active_session_accepts_terminal_tet4_p1_but_not_a_p2_display_trace() {
+        let mut current = current_with_run("terminal-fem", "completed", None);
+        current.session.status = "awaiting_command".into();
+        current.metadata = Some(json!({"artifact_layout": {"backend": "fem"}}).into());
+        let mut mesh = domain_fem_mesh("texture-mesh");
+        mesh.object_segments.push(fullmag_runner::FemMeshObjectSegment {
+            object_id: "film".into(), geometry_id: None, node_start: 0, node_count: 4,
+            element_start: 0, element_count: 1, boundary_face_start: 0, boundary_face_count: 1,
+        });
+        current.fem_mesh = Some(mesh.into());
+        let values = vec![[0.0, 0.0, 1.0]; 4];
+        publish_texture_terminal(&mut current, json!({
+            "source_step": 1, "source_time_seconds": 1.0e-12,
+            "source_revision": 5, "values": values,
+            "accepted_state_ref": {"id": {"run_id": "terminal-fem", "accepted_step": 1}},
+            "layout": {"backend": "fem", "n_nodes": 4, "fe_order": 1}
+        }));
+        let resolve = |snapshot: &SessionStateResponse| {
+            crate::analysis::live_texture_input::resolve_live_texture_input(
+                snapshot, "film", &Default::default(),
+            )
+        };
+        let input = resolve(&current).unwrap();
+        assert_eq!(input["kind"], "active_fem_snapshot");
+        assert_eq!(input["magnetization"], json!(values));
+        let mut trace = current.latest_fields.get("m").unwrap().clone();
+        trace["layout"] = json!({
+            "backend": "fem", "n_nodes": 4, "source_fe_order": 2, "sampling": "tet4_vertex_trace"
+        });
+        current.latest_fields.insert("m".into(), trace);
+        assert!(resolve(&current).is_err());
+    }
+
     #[test]
     fn registered_latest_m_frame_cannot_be_rederived_after_topology_change() {
         let mut current = test_current_snapshot();

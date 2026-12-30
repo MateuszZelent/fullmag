@@ -106,15 +106,117 @@ pub(crate) fn resolve_live_texture_metadata(
     resolve_live_texture_input_impl(snapshot, object_id, support, false)
 }
 
+/// Completed managed runs can release the live step while retaining the
+/// terminal field. Only a batch request may consume that publication.
+fn terminal_magnetization(
+    snapshot: &SessionStateResponse,
+) -> Result<(Vec<f64>, [u32; 3], u64, f64), ApiError> {
+    use crate::router_v2::handlers::data::field_resolution::{
+        flatten_current_field_values, is_fdm_snapshot,
+    };
+    use crate::session::{
+        resolved_current_field_observation_frame, resolved_current_field_source,
+        ResolvedCurrentFieldSource,
+    };
+
+    let unavailable = || invalid("No qualified physical magnetization frame is available");
+    let run = snapshot.run.as_ref().ok_or_else(unavailable)?;
+    let generation = snapshot.accepted_terminal_field_generation.as_ref().ok_or_else(unavailable)?;
+    if snapshot.runtime_status.is_busy
+        || !matches!(run.status.as_str(), "completed" | "succeeded")
+        || run.session_id != snapshot.session.session_id
+        || run.run_id != snapshot.session.run_id
+        || generation.run_id != run.run_id
+        || snapshot.terminal_field_generations.get(&run.run_id) != Some(&generation.sequence)
+        || crate::live_authored_initial_state::current_publication(snapshot).is_some()
+    {
+        return Err(unavailable());
+    }
+    let Some(ResolvedCurrentFieldSource::Latest(raw)) =
+        resolved_current_field_source(snapshot, "m", 3)
+    else {
+        return Err(unavailable());
+    };
+    let frame = resolved_current_field_observation_frame(snapshot, "m", 3).ok_or_else(unavailable)?;
+    let time = frame.source_time_seconds.ok_or_else(unavailable)?;
+    let accepted = raw.pointer("/accepted_state_ref/id").ok_or_else(unavailable)?;
+    if accepted.get("run_id").and_then(Value::as_str) != Some(run.run_id.as_str())
+        || accepted.get("accepted_step").and_then(Value::as_u64) != Some(frame.source_step)
+        || frame.authored_initial_state.is_some()
+        || raw.get("source_step").and_then(Value::as_u64) != Some(frame.source_step)
+        || raw.get("source_time_seconds").and_then(Value::as_f64) != Some(time)
+        || run.final_time != Some(time)
+    {
+        return Err(invalid("Terminal magnetization does not match the final observation"));
+    }
+    let layout = raw.get("layout").ok_or_else(unavailable)?;
+    let grid = if is_fdm_snapshot(snapshot) {
+        let grid: [u32; 3] = serde_json::from_value(
+            layout.get("grid_cells").cloned().ok_or_else(unavailable)?,
+        ).map_err(|_| invalid("Missing or invalid terminal FDM grid"))?;
+        if layout.get("grid_fingerprint").and_then(Value::as_str)
+            .is_some_and(|fingerprint| fingerprint != frame.domain_generation_id)
+        {
+            return Err(invalid("Terminal FDM field belongs to a different grid"));
+        }
+        grid
+    } else {
+        // The display path can reduce higher-order fields to vertex samples.
+        // Such samples are not a physical P1 field for texture analysis.
+        if layout.get("p2_magnetization").is_some()
+            || layout.get("sampling").and_then(Value::as_str) == Some("tet4_vertex_trace")
+            || ["fe_order", "source_fe_order"].iter().any(|key| {
+                layout.get(*key).is_some_and(|order| order.as_u64() != Some(1))
+            })
+        {
+            return Err(invalid("Texture cuts require P1 magnetization"));
+        }
+        let mesh = snapshot.fem_mesh.as_ref().ok_or_else(unavailable)?;
+        [u32::try_from(mesh.nodes.len()).map_err(|_| unavailable())?, 1, 1]
+    };
+    if let Some(values) = raw.get("values").and_then(Value::as_array) {
+        let scalar = |v: &Value| v.as_f64().is_some();
+        let vector = |v: &Value| v.as_array().is_some_and(|c| c.len() == 3 && c.iter().all(scalar));
+        if !values.iter().all(scalar) && !values.iter().all(vector) {
+            return Err(invalid("Malformed terminal magnetization vectors"));
+        }
+    }
+    let values = flatten_current_field_values(snapshot, "m", raw)?;
+    if grid.into_iter().try_fold(3usize, |n, axis| n.checked_mul(axis as usize)) != Some(values.len()) {
+        return Err(invalid("Terminal magnetization does not match its certified domain"));
+    }
+    Ok((values, grid, frame.source_step, time))
+}
+
 fn resolve_live_texture_input_impl(
     snapshot: &SessionStateResponse,
     object_id: &str,
     support: &TextureSupportRequestV2,
     include_magnetization: bool,
 ) -> Result<Value, ApiError> {
-    let (values, grid, _) = crate::session::qualified_live_magnetization(snapshot)
-        .ok_or_else(|| invalid("No qualified physical magnetization frame is available"))?;
-    let step = &snapshot.live_state.as_ref().ok_or_else(|| invalid("No live frame"))?.latest_step;
+    use std::borrow::Cow;
+    let completed = snapshot.run.as_ref()
+        .filter(|run| matches!(run.status.as_str(), "completed" | "succeeded"));
+    // A final publication outranks a retained (possibly older) live step.
+    // Never use the latter as a fallback for a rejected publication.
+    let published = snapshot.accepted_terminal_field_generation.is_some()
+        || snapshot.latest_fields.get("m").is_some();
+    let (values, grid, step, time) = if include_magnetization && completed.is_some() && published {
+        let (values, grid, step, time) = terminal_magnetization(snapshot)?;
+        (Cow::Owned(values), grid, step, time)
+    } else {
+        let (values, grid, step) = crate::session::qualified_live_magnetization(snapshot)
+            .ok_or_else(|| invalid("No qualified physical magnetization frame is available"))?;
+        let state = snapshot.live_state.as_ref().ok_or_else(|| invalid("No live frame"))?;
+        if completed.is_some_and(|run| {
+            run.session_id != snapshot.session.session_id
+                || run.run_id != snapshot.session.run_id
+                || run.final_time != Some(state.latest_step.time)
+        }) {
+            return Err(invalid("Retained live step differs from the completed run"));
+        }
+        (Cow::Borrowed(values), grid, step, state.latest_step.time)
+    };
     let fdm_plan = if crate::router_v2::handlers::data::field_resolution::is_fdm_snapshot(snapshot) {
         Some(snapshot.metadata.as_ref()
             .and_then(|m| m.get("execution_plan"))
@@ -122,8 +224,8 @@ fn resolve_live_texture_input_impl(
             .filter(|p| p.get("kind").and_then(Value::as_str) == Some("fdm"))
             .ok_or_else(|| invalid("A single-grid resolved FDM execution plan is required"))?)
     } else { None };
-    resolve_texture_input_from_parts(values, grid, fdm_plan, snapshot.fem_mesh.as_deref(),
-        object_id, support, step.step, step.time,
+    resolve_texture_input_from_parts(&values, grid, fdm_plan, snapshot.fem_mesh.as_deref(),
+        object_id, support, step, time,
         Some(crate::router_v2::handlers::sessions::status::field_quantity_revision(snapshot, "m").max(1)),
         include_magnetization)
 }
