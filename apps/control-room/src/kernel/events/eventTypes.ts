@@ -147,7 +147,9 @@ export interface KernelEventMap {
   "mesh:local-rule-preview-requested": { session: string };
   "mesh:local-rule-preview": {
     session?: string; objectId: string; rule: LocalMeshRule | null; editing?: boolean; rules?: LocalMeshRule[];
-    background?: number | null; shellZones?: ShellZones;
+    background?: number | null;
+    /** Null keeps shell measurements available without a region preview. */
+    shellZones?: ShellZones | null;
   };
   "mesh:local-rule-edit": LocalMeshEdit & { objectId: string };
   "mesh:local-rule-editor-ready": { objectId: string };

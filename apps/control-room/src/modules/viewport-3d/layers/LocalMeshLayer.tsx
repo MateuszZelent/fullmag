@@ -39,7 +39,7 @@ export function WeakMeshGroup({ bus, generation, colors }: {
 type Edit = Omit<KernelEventMap["mesh:local-rule-preview"], "session">;
 type Tool = NonNullable<ReturnType<typeof useLocalMeshTool>>;
 
-export function useLocalMeshTool(bus: Bus, model: Viewport3DPrimitiveRenderModel | null, session: string | null, topology?: Viewport3DTopologyRenderModel | null) {
+export function useLocalMeshTool(bus: Bus, model: Viewport3DPrimitiveRenderModel | null, session: string | null, topology: Viewport3DTopologyRenderModel | null | undefined, topologyCurrent: boolean) {
   const [event, setEvent] = useState<(Edit & { session: string | null }) | null>(null);
   const [pair, setPair] = useState(0);
   const [row, setRow] = useState(0);
@@ -47,7 +47,7 @@ export function useLocalMeshTool(bus: Bus, model: Viewport3DPrimitiveRenderModel
   useEffect(() => {
     const off = bus.on("mesh:local-rule-preview", (e) => {
       if (e.session && e.session !== session) return;
-      setEvent(e.editing || e.rule || e.shellZones ? { ...e, session } : null);
+      setEvent(e.editing || e.rule || e.shellZones !== undefined ? { ...e, session } : null);
       setHover("");
     });
     if (session) bus.emit("mesh:local-rule-preview-requested", { session });
@@ -66,7 +66,8 @@ export function useLocalMeshTool(bus: Bus, model: Viewport3DPrimitiveRenderModel
   const layer = Math.min(pair, Math.max((spec?.layers ?? 2) - 2, 0));
   const rowFilter = spec && spec.rods_per_layer > 64 ? Math.min(row, spec.rods_per_layer-1) : undefined;
   const hits = useMemo(() => spec ? woodpileCrossings(spec, layer, rowFilter) : [], [layer, rowFilter, spec]);
-  const cuts = useMeshSections(topology, JSON.stringify([session, event?.objectId]));
+  const current = topologyCurrent && !!object && object.meshState !== "mesh-stale";
+  const cuts = useMeshSections(topology, JSON.stringify([session, event?.objectId]), current);
   if (!object || !event) return null;
   return { object, cuts, matrix, spec, hits, selectedId, setPicked, rowFilter, setRow, layer, setPair, rule: event.rule, rules: event.rules, background: event.background, shellZones: event.shellZones, bus, hover, setHover };
 }
@@ -83,6 +84,33 @@ function choose(
   return true;
 }
 
+function SelectionPanel({ tool, children }: { tool: Tool; children: ReactNode }) {
+  const [collapsed, setCollapsed] = useState(false);
+  const { cuts } = tool;
+  let summary = "";
+  if (cuts.before) {
+    const currentA = cuts.available && cuts.before.generation === cuts.generation;
+    summary = currentA ? "Section A" : "Section A (previous)";
+    if (cuts.after && cuts.mode === "B") summary = cuts.available ? "Section B" : "Section B (previous)";
+    if (cuts.after && cuts.mode === "Overlay") summary = "Sections A + B";
+  }
+  if (cuts.error) summary = "Check last measurement";
+  if (cuts.pending) summary = "Measuring…";
+  return (
+    <aside aria-label={tool.shellZones !== undefined ? "Shell preview" : "Local mesh selection"}
+      data-slot="mesh-3d-selection"
+      className="absolute bottom-10 left-3 z-10 flex max-h-[75%] max-w-[min(31rem,90%)] flex-col rounded-lg border border-fm-border bg-fm-panel text-xs shadow-sm">
+      <div className="flex shrink-0 items-center justify-between gap-2 px-2 py-1">
+        <strong className="min-w-0 truncate" title={tool.object.label}>{tool.object.label}</strong>
+        <Button size="sm" type="button" variant="ghost" aria-expanded={!collapsed}
+          onClick={() => setCollapsed(c => !c)}>{collapsed ? "Show controls" : "Hide controls"}</Button>
+      </div>
+      {collapsed && summary && <p role="status" className="px-2 pb-1">{summary}</p>}
+      <div hidden={collapsed} className="min-h-0 overflow-y-auto break-words px-2 pb-2">{children}</div>
+    </aside>
+  );
+}
+
 export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: ReactNode }) {
   const { layer, hits, object, spec, rule } = tool;
   const { selectedId, setPicked } = tool;
@@ -95,15 +123,13 @@ export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: Re
     return objectFrame ? new Vector3(...anchor).applyMatrix4(tool.matrix).toArray() : anchor;
   }, [anchor, object.bounds.center, objectFrame, tool.matrix]);
   const count = hits.filter(h => crossingSize(h, rule) !== null).length;
-  if (tool.shellZones) return <aside aria-label="Shell preview"
-    className="absolute bottom-10 left-3 z-10 rounded-lg border border-fm-border bg-fm-panel p-2 text-xs">
-    {tool.shellZones.label} · {tool.shellZones.boxes.length ? "Selection envelope" : "Outside stack"}
-  </aside>;
+  if (tool.shellZones !== undefined) return <SelectionPanel tool={tool}>
+    {tool.shellZones && <p>{tool.shellZones.label} · {tool.shellZones.boxes.length ? "Selection envelope" : "Outside stack"}</p>}
+    <SectionControls cuts={tool.cuts} center={object.bounds.center} />
+  </SelectionPanel>;
   return (
-    <aside aria-label="Local mesh selection" data-slot="mesh-3d-selection"
-      className="absolute bottom-10 left-3 z-10 max-h-[75%] max-w-[min(31rem,90%)] overflow-y-auto break-all rounded-lg border border-fm-border bg-fm-panel p-2 text-xs shadow-sm">
+    <SelectionPanel tool={tool}>
       <div className="flex flex-wrap items-center gap-2">
-        <strong>{object.label}</strong>
         {spec && hit ? <>
           <label>Layers <select value={layer} onChange={e => tool.setPair(Number(e.target.value))}>
             {Array.from({ length: spec.layers - 1 }, (_, i) =>
@@ -132,9 +158,8 @@ export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: Re
         "Click a marker. Shift-click selects a layer pair." + (canExclude ? " Alt-click toggles exceptions." : "") :
         "Shift-click the edited surface to place a point. Add Alt for the far side. Drag the center to move. Ctrl-hover to inspect size.")}</p>
       {children}
-      <SectionControls cuts={tool.cuts} center={center} stale={object.meshState === "mesh-stale"} />
-      {object.meshState === "mesh-stale" && <p>Mesh is out of date. Rebuild to measure this selection.</p>}
-    </aside>
+      <SectionControls cuts={tool.cuts} center={center} />
+    </SelectionPanel>
   );
 }
 
@@ -238,7 +263,9 @@ function Zone({ target, h, extra, color }: {
 
 export function LocalMeshLayer({ tool, colors }: { tool: Tool; colors: Viewport3DColors }) {
   // Ordered edge splits use world-space midpoint tests, with no draggable rule handles.
-  if (tool.shellZones) return <>{tool.shellZones.boxes.map(({ center, size }) => (
+  if (tool.shellZones !== undefined) return <>
+    <SectionLines cuts={tool.cuts} colors={colors} />
+    {tool.shellZones?.boxes.map(({ center, size }) => (
     <mesh key={center.join(",")} position={center} renderOrder={1000} userData={{ meshRuleZone: true }}>
       <boxGeometry args={size} />
       <meshBasicMaterial wireframe color={colors.accent} transparent opacity={0.75} depthWrite={false} depthTest={false} />

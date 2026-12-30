@@ -6,6 +6,8 @@ from typing import Any
 
 import numpy as np
 
+from ._quadratic_section import candidates, curved_intervals, curved_section
+
 
 def _batches(mesh):
     if np.any(np.asarray(mesh.cell_types) != "tet4"):
@@ -30,6 +32,8 @@ def section_mesh(mesh: Any, *, axis: int, offset: float) -> dict:
     """Return world-space edge segments in m, plus a marker and edge count per cut cell."""
     if type(axis) is not int or axis not in range(3) or not np.isfinite(offset):
         raise ValueError("Expected axis 0, 1 or 2 and a finite offset in metres")
+    if getattr(mesh, "quadratic_geometry", None) is not None:
+        return curved_section(mesh, _batches(mesh), axis, offset)
     lines, counts, regions = [], [], []
     u, v = (axis + 1) % 3, (axis + 2) % 3
     for xyz, markers in _batches(mesh):
@@ -59,8 +63,11 @@ def line_probe(mesh: Any, *, start, end) -> list[dict]:
     if a.shape != (3,) or b.shape != (3,) or not np.all(np.isfinite([a,b])):
         raise ValueError("Expected finite 3D endpoints in metres")
     length = float(np.linalg.norm(b-a))
-    if not length:
-        raise ValueError("Probe endpoints must be distinct")
+    if not length or not np.isfinite(length):
+        raise ValueError("Probe endpoints must be finite and distinct")
+    if getattr(mesh, "quadratic_geometry", None) is not None:
+        selected = candidates(mesh, _batches(mesh), a, b, 0.)
+        return _runs(curved_intervals(a, b, selected), length)
     epsilon = 1e-10
     intervals = []
     for xyz, markers in _batches(mesh):
@@ -84,17 +91,25 @@ def line_probe(mesh: Any, *, start, end) -> list[dict]:
         hi = np.minimum(1, np.where(delta < -epsilon, t, 1).min(axis=1))
         valid = (hi-lo > epsilon) & ~np.any(parallel & (w0 < -epsilon), axis=1)
         intervals.extend(zip(lo[valid].tolist(),hi[valid].tolist(),markers[keep][valid].tolist()))
+    return _runs(((lo, hi, marker, i) for i, (lo, hi, marker) in enumerate(intervals)), length)
+
+
+def _runs(intervals, length):
+    epsilon = 1e-10
     runs: list[dict] = []
     cursor = 0.
-    for lo, hi, marker in sorted(intervals):
+    parents = set()
+    for lo, hi, marker, parent in sorted(intervals):
         if lo < cursor - epsilon:
             raise ValueError("Probe is ambiguous on a shared face or overlapping cells. Move it slightly.")
         if lo > cursor + epsilon:
             runs.append(dict(marker=None, length_m=(lo-cursor)*length, cells=0))
         if not runs or runs[-1]["marker"] != marker:
             runs.append(dict(marker=int(marker), length_m=0., cells=0))
+            parents.clear()
+        parents.add(parent)
         runs[-1]["length_m"] += (hi-lo)*length
-        runs[-1]["cells"] += 1
+        runs[-1]["cells"] = len(parents)
         cursor = hi
     if cursor < 1-epsilon:
         runs.append(dict(marker=None, length_m=(1-cursor)*length, cells=0))
@@ -121,10 +136,18 @@ def minimum_chord(mesh: Any, *, start, end, axis: int, span: float, count: int, 
     unit = (b - a) / length
     measured = clipped = 0
     best = None
+    selected = None
+    if getattr(mesh, "quadratic_geometry", None) is not None:
+        extent = np.zeros(3)
+        extent[axis] = span/2
+        selected = list(candidates(mesh, _batches(mesh), a, b, extent))
     for index in range(count):
         delta = np.zeros(3)
         delta[axis] = (index / (count - 1) - .5) * span
-        runs = line_probe(mesh, start=a + delta, end=b + delta)
+        if selected is None:
+            runs = line_probe(mesh, start=a + delta, end=b + delta)
+        else:
+            runs = _runs(curved_intervals(a + delta, b + delta, selected), length)
         cursor = 0.
         found = False
         for i, run in enumerate(runs):
