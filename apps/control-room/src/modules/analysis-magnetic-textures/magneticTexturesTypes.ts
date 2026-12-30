@@ -270,6 +270,7 @@ export interface MagneticTexturesReportConfig {
   readonly attachUiCapture: boolean;
   readonly exporting: boolean;
   readonly lastReceipt: TopologicalPptxExportReceiptV2 | null;
+  readonly lastReceiptScopeKey: string | null;
   readonly exportError: string | null;
 }
 

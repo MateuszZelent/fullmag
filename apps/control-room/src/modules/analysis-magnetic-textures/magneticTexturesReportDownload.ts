@@ -113,6 +113,7 @@ export async function downloadVerifiedTextureReport(
   receipt: TopologicalPptxExportReceiptV2,
   fetchReport: (reportId: string) => Promise<{ readonly blob: Blob; readonly fileName: string | null }>,
   save: (blob: Blob, fileName: string) => void = triggerBrowserBlobDownload,
+  confirmCurrent?: () => Promise<boolean>,
 ): Promise<void> {
   if (!receipt.verified_zip_integrity || !Number.isSafeInteger(receipt.size_bytes) ||
       receipt.size_bytes <= 0 || !/^[a-f0-9]{64}$/i.test(receipt.sha256)) {
@@ -126,5 +127,6 @@ export async function downloadVerifiedTextureReport(
   if (digest.toLowerCase() !== receipt.sha256.toLowerCase()) {
     throw new Error("Downloaded report SHA-256 differs from the receipt.");
   }
+  if (confirmCurrent && !await confirmCurrent()) throw new Error("The report workspace changed during download.");
   save(blob, fileName ?? "magnetic-textures-report.pptx");
 }

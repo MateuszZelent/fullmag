@@ -51,10 +51,61 @@ function mockApi() {
     summary:{operation:"track"}}));
   const events = vi.fn(async () => ({result_id:"res-1",revision:"1",items:[],next_cursor:null}));
   const exportPptx = vi.fn(async () => ({output_path:"/reports/test.pptx",sha256:"a".repeat(64),slide_count:2}));
-  const api = {analysis:{textures:{submitJob,result,tracks,events},reports:{exportPptx}}} as unknown as ControlRoomApi;
+  const api = {getSessionScopeKey:()=>"test-scope",analysis:{textures:{submitJob,result,tracks,events},reports:{exportPptx}}} as unknown as ControlRoomApi;
   return {api,submitJob,tracks,events,exportPptx};
 }
 describe("Magnetic Textures", () => {
+  it("pins report export and download to the measured session across a session change", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    const scopeA = "session=a&epoch=a%401&request_scope_epoch=api%3A1";
+    const scopeB = "session=b&epoch=b%402&request_scope_epoch=api%3A2";
+    const source = (id: string, scope: string) => ({kind:"active-study" as const,
+      id:`active-study:${id}:scope=${encodeURIComponent(scope)}:current`, sessionId:id,
+      runId:"current",label:id,status:"partial" as const});
+    store.syncSourceOwner(source("a", scopeA));
+    await store.runAnalysis(m.api, "track");
+    expect(m.submitJob).toHaveBeenCalledWith(expect.objectContaining({operation:"track"}), {sessionScopeKey:scopeA});
+    expect(m.tracks).toHaveBeenCalledWith("res-1", expect.any(Object), {sessionScopeKey:scopeA});
+    await store.exportPptxReport(m.api, undefined, undefined, scopeA);
+    expect(m.exportPptx).toHaveBeenCalledWith(expect.objectContaining({result_id:"res-1"}), {sessionScopeKey:scopeA});
+    expect(store.getReportDownloadScope(scopeA)).toBe(scopeA);
+    expect(store.getReportDownloadScope(scopeB)).toBeNull();
+    expect(store.getReportDownloadScope(null)).toBeNull();
+    await expect(store.exportPptxReport(m.api, undefined, undefined, scopeB)).rejects.toThrow("confirmed session scope");
+    expect(m.exportPptx).toHaveBeenCalledTimes(1);
+    store.syncSourceOwner(source("b", scopeB));
+    expect(store.getReportDownloadScope(scopeA)).toBeNull();
+    expect(store.getSnapshot().reportConfig.lastReceipt).toBeNull();
+  });
+
+  it("does not export an analysis without a confirmed session owner", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    const api = {...m.api,getSessionScopeKey:()=>null} as ControlRoomApi;
+    store.syncSourceOwner({kind:"standalone-file",id:"file:a",path:"/a.zarr",format:"zarr_v2",label:"A"});
+    await expect(store.runAnalysis(api, "track")).rejects.toThrow("confirmed texture workspace scope");
+    expect(m.submitJob).not.toHaveBeenCalled();
+    await expect(store.exportPptxReport(api, undefined, undefined, "another-scope"))
+      .rejects.toThrow("confirmed session scope");
+    expect(m.exportPptx).not.toHaveBeenCalled();
+  });
+  it("pins portable folder results to a confirmed empty workspace and rejects a later session", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    const api = {...m.api,getSessionScopeKey:()=>null,
+      sessions:{list:async()=>({sessions:[],empty_texture_workspace_scope:"api:7"})}} as unknown as ControlRoomApi;
+    store.syncSourceOwner({kind:"standalone-file",id:"file:a",path:"/a.zarr",format:"zarr_v2",label:"A"});
+    await store.runAnalysis(api, "track");
+    expect(m.submitJob).toHaveBeenCalledWith(expect.any(Object), {sessionScopeKey:"empty-texture=api:7"});
+    expect(m.tracks).toHaveBeenCalledWith("res-1", expect.any(Object), {sessionScopeKey:"empty-texture=api:7"});
+    await store.exportPptxReport(api, undefined, undefined, "empty-texture=api:7");
+    expect(m.exportPptx).toHaveBeenCalledWith(expect.any(Object), {sessionScopeKey:"empty-texture=api:7"});
+    expect(store.getReportDownloadScope("empty-texture=api:8")).toBeNull();
+    await expect(store.exportPptxReport(api, undefined, undefined, "session=b&epoch=b&request_scope_epoch=api%3A8"))
+      .rejects.toThrow("confirmed session scope");
+  });
+
   it("registers the core plugin and starts without invented measurements", async () => {
     const plugin = await ANALYZE_MODULE_REGISTRY.loadPlugin("analysis.magnetic-textures");
     expect(plugin.RightToolPanels).toHaveLength(4);
@@ -84,12 +135,12 @@ describe("Magnetic Textures", () => {
     store.syncSourceOwner({kind:"saved-run",id:"saved:a",runId:"a",label:"A"});
     await store.runAnalysis(m.api, "track", {object_id:"obj"});
     expect(m.submitJob).toHaveBeenCalledWith(expect.objectContaining({
-      source:expect.objectContaining({kind:"saved_run",run_id:"a"}),object_id:"obj",operation:"track"}));
+      source:expect.objectContaining({kind:"saved_run",run_id:"a"}),object_id:"obj",operation:"track"}), {sessionScopeKey:"test-scope"});
     expect(m.tracks).toHaveBeenCalledTimes(2);
     expect(store.getSnapshot().tracks[0]?.points.map(p=>p.xM)).toEqual([3e-9,4e-9]);
     expect(store.getSnapshot().tracks[0]?.objectId).toBe("obj");
-    await store.exportPptxReport(m.api);
-    expect(m.exportPptx).toHaveBeenCalledWith(expect.objectContaining({result_id:"res-1"}));
+    await store.exportPptxReport(m.api, undefined, undefined, "test-scope");
+    expect(m.exportPptx).toHaveBeenCalledWith(expect.objectContaining({result_id:"res-1"}), {sessionScopeKey:"test-scope"});
   });
   it("rejects exports without a measured result and clears results on source changes", async () => {
     const store = new MagneticTexturesModuleStore();
@@ -339,7 +390,7 @@ describe("Magnetic Textures", () => {
         if (request.source.path.includes("b.zarr")) throw new Error("unreadable member");
         return {job_id:request.source.path,operation:request.operation,status:"completed",result_id:request.source.path};
       });
-      const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,submitJob,
+      const api = {...m.api, getSessionScopeKey:()=>"test-scope",analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,submitJob,
         result:async(id:string)=>normalizeTextureResultManifestWire({result_id:id,blocks:[],warnings:[],
           completeness:{is_complete:true},support:{object_id:"film",plane:"xy",slice_coordinate_m:0},
           summary:{population_window_drift:evidence === "missing" ? undefined : {
@@ -358,11 +409,11 @@ describe("Magnetic Textures", () => {
       await store.runAnalysis(api,"track");
       expect(store.getSnapshot().sweepRows.map(r=>r.status)).toEqual(["ok","failed","ok"]);
       expect(store.getSnapshot().sweepRows[1]?.error).toBe("unreadable member");
-      await store.exportPptxReport(api);
+      await store.exportPptxReport(api, undefined, undefined, "test-scope");
       expect(exportPptx).toHaveBeenCalledWith(expect.objectContaining({
-        result_id:"/sweep/a.zarr",comparison_result_ids:evidence === "matching" ? ["/sweep/c.zarr"] : []}));
+        result_id:"/sweep/a.zarr",comparison_result_ids:evidence === "matching" ? ["/sweep/c.zarr"] : []}), {sessionScopeKey:"test-scope"});
       if (evidence !== "matching") {
-        await expect(store.exportPptxReport(api, undefined, ["/sweep/c.zarr"])).rejects.toThrow("comparable");
+        await expect(store.exportPptxReport(api, undefined, ["/sweep/c.zarr"], "test-scope")).rejects.toThrow("comparable");
         expect(exportPptx).toHaveBeenCalledTimes(1);
       }
     } finally { spy.mockRestore(); }

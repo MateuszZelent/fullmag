@@ -5,10 +5,12 @@ import { resolveStudyTextureSource } from "./textureStudySource";
 import { maxTextureSampleIndex, nearestTextureTimeIndex, resolveTextureSampleIndex } from "./textureTimeCursor";
 import { hydrateLatticeSummary } from "./magneticLatticeBlocks";
 import { TextureJobObserver } from "./textureJobObserver";
+import { resolveTextureWorkspaceScope } from "./textureWorkspaceScope";
 import { populationComparisonKey, readPopulationWindow } from "./textureSweepDiagnostics";
 import { measurementRecord, type TextureMeasurementKind, type TextureMeasurementResult } from "./textureDomainMeasurements";
 import fegeReport from "./fig3_5.skyrmion.json";
 
+import { extractActiveStudySourceIdentity } from "@/kernel/analysis";
 import type { AnalysisContextStore, AnalysisSource, AnalysisPersistenceAdapter, ActiveResultFieldRef, FolderBatchAnalysisSource } from "@/kernel/analysis";
 import { readTextureWorkspaceSettings, textureWorkspaceSettings, textureWorkspaceSettingsRecord } from "./textureWorkspaceSettings";
 import { bindTextureScene, compactTextureSceneBinding, rebindTextureIds, textureSourceProof, sameTextureSourceProof,
@@ -120,6 +122,7 @@ const DEFAULT_REPORT_CONFIG: MagneticTexturesReportConfig = {
   attachUiCapture: false,
   exporting: false,
   lastReceipt: null,
+  lastReceiptScopeKey: null,
   exportError: null,
 };
 
@@ -247,6 +250,7 @@ export class MagneticTexturesModuleStore {
   private jobInFlight: string | null = null;
   private analysisRequest = 0;
   private analysisController: AbortController | null = null;
+  private readonly reportScopes = new Map<string, string>();
   private reportAnalyses = new Map<string, NonNullable<MagneticTexturesModuleStore["lastAnalysis"]>>();
   private classificationParameters: Readonly<Record<string, unknown>> | null = null;
   private overrides: readonly TextureTrackCorrection[] = [];
@@ -323,6 +327,7 @@ export class MagneticTexturesModuleStore {
     this.resultId = null;
     this.lastAnalysis = null;
     this.reportAnalyses.clear();
+    this.reportScopes.clear();
     this.classificationParameters = null;
     this.resetReview();
     this.uiCaptures = [];
@@ -639,6 +644,7 @@ export class MagneticTexturesModuleStore {
     this.source = source;
     this.lastAnalysis = null;
     this.reportAnalyses.clear();
+    this.reportScopes.clear();
     this.classificationParameters = null;
     this.resetReview();
     this.uiCaptures = [];
@@ -1134,6 +1140,8 @@ export class MagneticTexturesModuleStore {
     this.patchState({statusMessage:"Reading batch manifest."});
     try {
       if (!source.memberPaths.length) throw new Error("The folder batch has no members.");
+      const workspaceScope = await resolveTextureWorkspaceScope(api);
+      if (generation !== this.generation || request !== this.analysisRequest) return;
       let scan: import("@/shared/domain/analysis/trajectoryPostprocessingApi").TrajectoryFolderScanResponse | null = null;
       let scanWarning = "";
       try {
@@ -1149,7 +1157,7 @@ export class MagneticTexturesModuleStore {
           format:member.path.endsWith(".h5") || member.path.endsWith(".hdf5") ? "hdf5" : "zarr_v2",label:member.name});
         child.patchClassifierConfig(this.snapshot.classifierConfig);
         child.patchDynamicsConfig(this.snapshot.dynamicsConfig);
-        await child.runAnalysis(api, operation, parameters, undefined, analysis.signal);
+        await child.runAnalysis(api, operation, parameters, undefined, analysis.signal, {workspaceScope});
         const id = child.getResultId();
         if (!id) throw new Error("The member returned no result.");
         return {id, child};
@@ -1183,6 +1191,8 @@ export class MagneticTexturesModuleStore {
       const results = successful.flatMap(({id,child})=>{
         const record = child.getLastAnalysis();
         if (record) this.reportAnalyses.set(id, record);
+        const scope = child.reportScopes.get(id);
+        if (scope) this.reportScopes.set(id, scope);
         return child.getSnapshot().reportResults.filter(r=>r.id === id);
       });
       if (first) {
@@ -1210,7 +1220,7 @@ export class MagneticTexturesModuleStore {
   async runAnalysis(api: ControlRoomApi, operation: TextureAnalysisJobOperationV2,
       parameters: Readonly<Record<string, unknown>> = {},
       phasorOverride?: TextureReview["phasorConvention"], parentSignal?: AbortSignal,
-      options?: {readonly expectedSourceProof?:TextureSourceProof; readonly recordHistory?:boolean;
+      options?: {readonly expectedSourceProof?:TextureSourceProof; readonly recordHistory?:boolean; readonly workspaceScope?:string;
         readonly validateManifest?:(manifest:TextureResultManifestResourceV2) => boolean}): Promise<void> {
     if (this.source?.kind === "folder-batch") {
       if (options?.validateManifest) throw new Error("Select a single source for validated evidence.");
@@ -1218,6 +1228,15 @@ export class MagneticTexturesModuleStore {
     }
     const source = this.resolveJobSourceSpec();
     const generation = this.generation;
+    // Pin each request and its observer to the source incarnation.
+    const scope = this.source?.kind === "active-study"
+      ? extractActiveStudySourceIdentity(this.source).sessionScopeKey
+      : options?.workspaceScope ?? api.getSessionScopeKey?.() ?? await resolveTextureWorkspaceScope(api);
+    if (generation !== this.generation) return;
+    if (!scope) {
+      throw new Error("A confirmed source session scope is required.");
+    }
+    const requestOptions = {sessionScopeKey:scope};
     const cfg = this.snapshot.classifierConfig;
     const phasor = phasorOverride ?? (cfg.phasorConvention === "exp_minus_i_omega_t" ? "exp_minus_i_omega_t" : "exp_plus_i_omega_t");
     const classifierConfig = {center_mode:cfg.centerMode, ...(cfg.centerMode === "manual" ? {center_xy_m:cfg.manualCenterXyM} : {}),
@@ -1255,16 +1274,16 @@ export class MagneticTexturesModuleStore {
         source, operation, parameters:effective, object_id:objectId, support, reference_source:referenceSource,
         analysis_device:effective.analysis_device === "gpu" ? "gpu" : effective.analysis_device === "auto" ? "auto" : "cpu",
         phasor_convention: phasor,
-      });
+      }, requestOptions);
       if (analysis.signal.aborted) return;
       if (job.operation !== operation) throw new Error("Texture job identity changed.");
       let resultId = job.result_id ?? null;
       if (!resultId && (job.status === "queued" || job.status === "running")) {
-        const completed = await this.jobObserver.wait(job, analysis.signal);
+        const completed = await this.jobObserver.wait(job, analysis.signal, scope);
         resultId = completed.result_id ?? null;
       }
       if (!resultId) throw new Error("Analysis returned no result.");
-      let manifest = await api.analysis.textures.result(resultId);
+      let manifest = await api.analysis.textures.result(resultId, requestOptions);
       if (options?.expectedSourceProof && !sameTextureSourceProof(options.expectedSourceProof, textureSourceProof(manifest))) {
         throw new Error("The measured source or execution has changed. The saved recipe was not applied.");
       }
@@ -1275,8 +1294,8 @@ export class MagneticTexturesModuleStore {
         const axis = manifest.blocks.find(b=>b.kind === "frequency_axis_hz" || b.block_id === "bicoherence_f_axis_hz");
         const matrix = manifest.blocks.find(b=>b.kind === "bicoherence_sq" || b.block_id === "bicoherence_sq_matrix");
         if (!axis || !matrix) throw new Error("Bicoherence result is missing its measured binary blocks.");
-        const [a, b] = await Promise.all([api.analysis.textures.block(resultId, axis.block_id),
-          api.analysis.textures.block(resultId, matrix.block_id)]);
+        const [a, b] = await Promise.all([api.analysis.textures.block(resultId, axis.block_id, requestOptions),
+          api.analysis.textures.block(resultId, matrix.block_id, requestOptions)]);
         if (a.status !== "ready" || b.status !== "ready") throw new Error("Bicoherence blocks are unavailable.");
         const axisData = a.data, matrixData = b.data;
         if (axisData.shape.length !== 1 || matrixData.shape.length !== 2 || matrixData.shape[0] !== axisData.values.length ||
@@ -1288,7 +1307,7 @@ export class MagneticTexturesModuleStore {
       }
       if (operation === "lattice" && manifest.summary.lattice_blocks_schema === "lattice_arrays.v1") {
         const summary = await hydrateLatticeSummary(manifest.summary, manifest.blocks, async id => {
-          const block = await api.analysis.textures.block(resultId!, id);
+          const block = await api.analysis.textures.block(resultId!, id, requestOptions);
           if (block.status !== "ready") throw new Error(`Lattice block ${id} is unavailable.`);
           return block.data;
         });
@@ -1297,7 +1316,7 @@ export class MagneticTexturesModuleStore {
       const recordedProfiles = operation === "classify_modes" && manifest.summary.mode_profiles
         ? await hydrateRecordedModeProfiles(manifest.summary, manifest.blocks,
             manifest.mode_classification?.modes.map(m=>m.mode_id) ?? [], async id => {
-              const block = await api.analysis.textures.block(resultId!, id);
+              const block = await api.analysis.textures.block(resultId!, id, requestOptions);
               if (block.status !== "ready") throw new Error(`Mode profile block ${id} is unavailable.`);
               return block.data;
             }) : null;
@@ -1306,14 +1325,14 @@ export class MagneticTexturesModuleStore {
       const events: import("@/kernel/api/apiTypes").TextureEventWireV2[] = [];
       let cursor: string | undefined;
       do {
-        const page = await api.analysis.textures.tracks(resultId, {limit: 1000, ...(cursor ? {cursor} : {})});
+        const page = await api.analysis.textures.tracks(resultId, {limit: 1000, ...(cursor ? {cursor} : {})}, requestOptions);
         if (page.result_id !== resultId) throw new Error("Texture result revision changed.");
         metadata = page.tracks ?? metadata;
         samples.push(...page.items);
         cursor = page.next_cursor ?? undefined;
       } while (cursor && generation === this.generation && request === this.analysisRequest);
       do {
-        const page = await api.analysis.textures.events(resultId, {limit: 1000, ...(cursor ? {cursor} : {})});
+        const page = await api.analysis.textures.events(resultId, {limit: 1000, ...(cursor ? {cursor} : {})}, requestOptions);
         if (page.result_id !== resultId) throw new Error("Texture event revision changed.");
         events.push(...page.items);
         cursor = page.next_cursor ?? undefined;
@@ -1335,6 +1354,8 @@ export class MagneticTexturesModuleStore {
       }
       this.lastAnalysis = {operation, parameters:effective, source, referenceSource, objectId, support, phasorConvention:phasor};
       this.reportAnalyses.set(resultId, this.lastAnalysis);
+      if (scope) this.reportScopes.set(resultId, scope);
+      else this.reportScopes.delete(resultId);
       this.applyManifest(manifest, samples, events, operation, metadata);
       this.patchState({reportResults:[...this.snapshot.reportResults.filter(r=>r.id !== resultId),
         {id:resultId,operation,complete:manifest.completeness?.is_complete !== false,
@@ -1709,10 +1730,16 @@ export class MagneticTexturesModuleStore {
   }
 
   /** Submits an ECMA-376 `.pptx` export request via `ControlRoomApi` (command `magnetic-textures.export-pptx`). */
+  getReportDownloadScope(currentScope: string | null): string | null {
+    const owner = this.snapshot.reportConfig.lastReceiptScopeKey;
+    return owner && currentScope === owner ? owner : null;
+  }
+
   async exportPptxReport(
     api?: ControlRoomApi,
     uiCaptures?: readonly PptxUiCaptureAttachmentV2[],
     comparisonResultIds?: readonly string[],
+    sessionScopeKey?: string | null,
   ): Promise<TopologicalPptxExportReceiptV2> {
     const cfg = this.snapshot.reportConfig;
     this.patchReportConfig({ exporting: true, exportError: null });
@@ -1728,6 +1755,10 @@ export class MagneticTexturesModuleStore {
         throw new Error("Select distinct, comparable results from the current series.");
       }
       if (!cfg.resultId) throw new Error("Run a source-bound analysis before exporting a report.");
+      if (!sessionScopeKey || this.reportScopes.get(cfg.resultId) !== sessionScopeKey ||
+          compared.some(id => this.reportScopes.get(id) !== sessionScopeKey)) {
+        throw new Error("The report result does not belong to the confirmed session scope.");
+      }
       if (this.snapshot.reportResults.find(r=>r.id === cfg.resultId)?.complete === false)
         throw new Error("An incomplete result cannot be exported as a completed measurement.");
       if (cfg.attachUiCapture && (!uiCaptures?.length || uiCaptures !== this.getUiCaptures()))
@@ -1749,12 +1780,15 @@ export class MagneticTexturesModuleStore {
       ui_capture_attachments: cfg.attachUiCapture && uiCaptures ? uiCaptures : [],
     };
 
+    const generation = this.generation;
     try {
       if (api) {
-        const receipt = await api.analysis.reports.exportPptx(request);
+        const receipt = await api.analysis.reports.exportPptx(request, {sessionScopeKey:sessionScopeKey!});
+        if (generation !== this.generation) throw new Error("The report session changed during export.");
         this.patchReportConfig({
           exporting: false,
           lastReceipt: receipt,
+          lastReceiptScopeKey: sessionScopeKey ?? null,
           exportError: null,
         });
         this.patchState({
@@ -1766,7 +1800,7 @@ export class MagneticTexturesModuleStore {
       throw new Error("The report API is unavailable. No file was exported.");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "PPTX report export failed.";
-      this.patchReportConfig({
+      if (generation === this.generation) this.patchReportConfig({
         exporting: false,
         exportError: msg,
       });

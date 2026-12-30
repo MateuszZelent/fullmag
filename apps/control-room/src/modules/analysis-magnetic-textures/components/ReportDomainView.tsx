@@ -4,6 +4,10 @@ import { useContext, useState, type CSSProperties, type JSX } from "react";
 import { CheckCircle2, Download, FileSpreadsheet, Presentation } from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
+import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
+import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
+import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
+import { emptyTextureWorkspaceScope, resolveTextureWorkspaceScope } from "../textureWorkspaceScope";
 import type { PptxReportSectionIdV2, PptxUiCaptureAttachmentV2 } from "@/kernel/api/apiTypes";
 import {
   Dialog,
@@ -14,7 +18,7 @@ import {
   DialogTitle,
 } from "@/shared/ui/Dialog";
 
-import { ALL_PPTX_SECTIONS } from "../magneticTexturesModel";
+import { ALL_PPTX_SECTIONS, triggerBrowserBlobDownload } from "../magneticTexturesModel";
 import { TextureDataExportPanel } from "../report/TextureDataExportPanel";
 import { eligibleTextureReportReferences, TextureReportReferencePicker } from "../report/TextureReportReferencePicker";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
@@ -66,6 +70,10 @@ export async function captureWorkspaceCanvasBase64(): Promise<readonly PptxUiCap
 
 export function ReportDomainView(): JSX.Element {
   const kernel = useContext(KernelContext);
+  const sessionIdentity = useSessionResourceIdentity({ allowNonLive: true });
+  const {resource: sessions} = useSessionCollection();
+  const sessionScopeKey = sessionIdentity ? sessionRequestScopeKey(sessionIdentity) :
+    emptyTextureWorkspaceScope(sessions.data?.empty_texture_workspace_scope);
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const sweepRows = useMagneticTexturesSelector((s) => s.sweepRows);
@@ -73,13 +81,19 @@ export function ReportDomainView(): JSX.Element {
   const reportConfig = useMagneticTexturesSelector((s) => s.reportConfig);
 
   const downloadReport = async () => {
-    if (!kernel?.api || !reportConfig.lastReceipt || downloading) return;
+    const scope = magneticTexturesStore.getReportDownloadScope(sessionScopeKey);
+    if (!kernel?.api || !reportConfig.lastReceipt || !scope || downloading) return;
     setDownloading(true);
     setDownloadError(null);
     try {
       await downloadVerifiedTextureReport(
         reportConfig.lastReceipt,
-        reportId => kernel.api.analysis.reports.fetchPptx(reportId),
+        reportId => kernel.api.analysis.reports.fetchPptx(reportId, {sessionScopeKey:scope}),
+        triggerBrowserBlobDownload,
+        async () => {
+          try { return await resolveTextureWorkspaceScope(kernel.api) === scope; }
+          catch { return false; }
+        },
       );
     } catch (error) {
       setDownloadError(error instanceof Error ? error.message : "Report download failed.");
@@ -106,7 +120,7 @@ export function ReportDomainView(): JSX.Element {
   const handleExecuteExport = async () => {
     try {
       const captures = reportConfig.attachUiCapture ? magneticTexturesStore.getUiCaptures() : [];
-      await magneticTexturesStore.exportPptxReport(kernel?.api, captures, referenceId ? [referenceId] : []);
+      await magneticTexturesStore.exportPptxReport(kernel?.api, captures, referenceId ? [referenceId] : [], sessionScopeKey);
     } catch {
       // The store exposes the error in the export dialog.
     }
@@ -169,7 +183,8 @@ export function ReportDomainView(): JSX.Element {
                 )
               </div>
             </div>
-            <button type="button" className="fm-magtex-btn" disabled={!kernel?.api || downloading}
+            <button type="button" className="fm-magtex-btn"
+              disabled={!kernel?.api || !magneticTexturesStore.getReportDownloadScope(sessionScopeKey) || downloading}
               onClick={() => void downloadReport()} data-testid="magtex-download-pptx">
               <Download size={14} /> {downloading ? "Verifying download…" : "Download verified .pptx"}
             </button>

@@ -1,5 +1,7 @@
 "use client";
 
+import { resolveTextureWorkspaceScope } from "./textureWorkspaceScope";
+
 import { useContext, useEffect, useRef, useState, type JSX } from "react";
 import { KernelContext } from "@/kernel/KernelContext";
 import { textureInteractions } from "@/kernel/resources/textureInteraction";
@@ -501,7 +503,8 @@ export const magneticTexturesPlugin: AnalyzeModulePlugin = {
         magneticTexturesStore.setDomain("report", ctx.analysisContext);
         magneticTexturesStore.patchReportConfig({ dialogOpen: true });
         if (ctx.source === "test" || ctx.api) {
-          await magneticTexturesStore.exportPptxReport(ctx.api);
+          const scope = ctx.api ? await resolveTextureWorkspaceScope(ctx.api) : null;
+          await magneticTexturesStore.exportPptxReport(ctx.api, undefined, undefined, scope);
         }
         return { status: "completed" };
       },

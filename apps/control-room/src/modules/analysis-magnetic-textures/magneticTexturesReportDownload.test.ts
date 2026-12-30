@@ -27,6 +27,14 @@ describe("verified magnetic texture report downloads", () => {
     expect(save).toHaveBeenCalledWith(blob, "report.pptx");
   });
 
+  it("does not save a verified report after its workspace changes during download", async () => {
+    const save = vi.fn();
+    const fetch = vi.fn(async () => ({ blob: new Blob(["abc"]), fileName: "report.pptx" }));
+    await expect(downloadVerifiedTextureReport(receipt, fetch, save, async () => false))
+      .rejects.toThrow("workspace changed");
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it("never saves a truncated or altered report", async () => {
     const save = vi.fn();
     for (const [bytes, reason] of [["ab", "size"], ["abd", "SHA-256"]] as const) {

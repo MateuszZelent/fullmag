@@ -9,13 +9,24 @@ const status = (patch: Partial<TextureAnalysisJobStatusResourceV2> = {}): Textur
   ({job_id:"job-1",operation:"track",status:"completed",result_id:"result-1",...patch});
 
 describe("texture job resource observation", () => {
+  it("keeps identical job IDs in different session epochs independent", async () => {
+    const observer = new TextureJobObserver();
+    const a = observer.wait(job, new AbortController().signal, "scope-a");
+    const b = observer.wait(job, new AbortController().signal, "scope-b");
+    observer.update(job.job_id, {job_id:job.job_id,operation:job.operation,status:"completed",result_id:"a"}, "scope-a");
+    await expect(a).resolves.toMatchObject({result_id:"a"});
+    expect(observer.getSnapshot()).toHaveLength(1);
+    observer.update(job.job_id, {job_id:job.job_id,operation:job.operation,status:"completed",result_id:"b"}, "scope-b");
+    await expect(b).resolves.toMatchObject({result_id:"b"});
+  });
+
   it("waits for the terminal resource and shares the subscription across consumers", async () => {
     const observer = new TextureJobObserver();
     const a = observer.wait(job, new AbortController().signal);
     const b = observer.wait(job, new AbortController().signal);
-    expect(observer.getSnapshot()).toEqual([job]);
+    expect(observer.getSnapshot()).toEqual([{...job,sessionScopeKey:null}]);
     observer.update("job-1", status({status:"running",result_id:null}));
-    expect(observer.getSnapshot()).toEqual([job]);
+    expect(observer.getSnapshot()).toEqual([{...job,sessionScopeKey:null}]);
     observer.update("job-1", status());
     expect(await a).toEqual(status());
     expect(await b).toEqual(status());
@@ -40,7 +51,7 @@ describe("texture job resource observation", () => {
     const b = observer.wait(job, new AbortController().signal);
     controller.abort();
     await expect(a).rejects.toThrow("cancelled");
-    expect(observer.getSnapshot()).toEqual([job]);
+    expect(observer.getSnapshot()).toEqual([{...job,sessionScopeKey:null}]);
     observer.update(job.job_id, status());
     await expect(b).resolves.toEqual(status());
   });

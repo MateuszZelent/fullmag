@@ -2145,7 +2145,9 @@ const INTERNAL_PRIORITY_HEADER = "x-fullmag-client-priority";
 
 function sessionScopeHeaders(options: RequestOptions): Record<string, string> {
   const headers: Record<string, string> = {};
-  if (options.sessionScopeKey) {
+  if (options.sessionScopeKey?.startsWith("empty-texture=")) {
+    headers["x-fullmag-empty-texture-scope"] = options.sessionScopeKey.slice("empty-texture=".length);
+  } else if (options.sessionScopeKey) {
     headers[FULLMAG_SESSION_SCOPE_HEADER] = options.sessionScopeKey;
   }
   if (

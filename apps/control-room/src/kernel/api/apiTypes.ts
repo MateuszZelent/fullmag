@@ -101,6 +101,7 @@ export type SessionListResource = Omit<
   "sessions"
 > & {
   sessions: SessionSummaryResource[];
+  empty_texture_workspace_scope?: string | null;
 };
 export type InstanceDiscoveryResource = components["schemas"]["InstanceDiscoveryResource"];
 export type DiscoveredInstance = components["schemas"]["DiscoveredInstance"];
