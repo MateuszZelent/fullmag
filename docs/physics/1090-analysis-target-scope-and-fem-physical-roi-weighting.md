@@ -155,6 +155,16 @@ są wyłącznie po $\mathcal{I}_{\mathrm{active}}$:
 \hat{\mathbf{e}}_2 = \hat{\mathbf{m}}_0 \times \hat{\mathbf{e}}_1.
 ```
 
+Wspólny dla całego wyniku wektor `m0_dir` ustala orientację bazy. Wektor
+odniesienia to dodatnia oś $z$ dla $|\hat{m}_{0,z}| < 0.9$ i dodatnia
+oś $x$ w pozostałych przypadkach. Normalizacja iloczynu wektorowego
+wektora odniesienia i $\hat{\mathbf{m}}_0$ daje $\hat{\mathbf e}_1$.
+Dla współczynników zespolonych obu kanałów pole w układzie laboratoryjnym
+wynosi $a_1\hat{\mathbf e}_1+a_2\hat{\mathbf e}_2$. Przekrój zawierający
+tylko jeden kanał przedstawia wyłącznie jego wkład z zachowaniem fazy.
+Kanały kartezjańskie nie wymagają obrotu. Bez poprawnego `m0_dir`
+nie można odtworzyć kierunku kanałów poprzecznych.
+
 Dla Method 1 (koherentnej średniej przestrzennej) wyznaczany jest ważony ślad
 $\bar{m}_c(t)$, natomiast dla Method 2 (niekoherentnej mocy przestrzennej)
 transformata czasowa obliczana jest osobno na każdym aktywnym węźle/komórce
@@ -467,6 +477,7 @@ w rozdziale 13 (`source-code-index`) oraz pliku sąsiednim `.source-map.json`.
 | `rust-fdm-disp` | `crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_postprocessing.rs` | `run_dispersion_1d` | Dobór osi przestrzennej i prążków dyspersji FDM na siatce regularnej | `source_only_unqualified` |
 | `cuda-fdm-disp` | `backends/postprocess/gpu/cuda/postprocess_cuda.cu` | `cuda_run_dispersion` | Jednowymiarowa transformata wzdłuż wybranej osi na CUDA | `source_only_unqualified` |
 | `fdm-disp-axis-test` | `backends/postprocess/tests/postprocess_contract_test.cpp` | `void test_dispersion_y_only_grid` | Próba fali biegnącej na siatce o jednej kolumnie | `source_only_unqualified` |
+| `mode-xyz` | `apps/control-room/src/modules/analysis-plots/components/spatialModeViewerModel.ts` | `modeChannelAxes` | Przeliczenie zespolonych składowych z bazy poprzecznej na osie XYZ | `source_only_unqualified` |
 | `native-cpp-fem-disp` | `backends/postprocess/cpu/postprocess_cpu.cpp` | `fullmag_pp_fem_dispersion` | Ważona dyspersja nieustrukturyzowana FEM (OpenMP GEMM + CUDA cuBLAS ZGEMM) | `source_only_unqualified` |
 | `fem-mag-node-set` | `crates/fullmag-api/src/router_v2/handlers/data/fields.rs` | `magnetic_node_index_set` | Wyznaczanie magnetycznych węzłów kanonicznych FEM | `source_only_unqualified` |
 | `fem-lumped-ref` | `crates/fullmag-runner/src/hysteresis.rs` | `fem_accumulate_cell_nodal_moment_weights` | Referencyjne skupione wagi objętościowe dla nieprzycinanych `Tet4`/`Prism6`/`Pyramid5`/`Hex8` | `source_only_unqualified` |

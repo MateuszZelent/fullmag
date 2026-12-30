@@ -44,9 +44,10 @@ import {
   type ModeScalarRepresentation,
 } from "@/shared/domain/analysis/modeDiagnostics";
 import type { PhasorConvention } from "@/shared/domain/analysis/phasorConventionAdapter";
-import type {
-  TrajectoryModeSlice2D,
-  TrajectoryModeVolume3D,
+import {
+  computeTransverseTangentBasis,
+  type TrajectoryModeSlice2D,
+  type TrajectoryModeVolume3D,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { directionHslSrgb, isDirectionColormap } from "@/shared/visualization/directionColor";
 import { scalarColorSrgb } from "@/shared/visualization/scalarColorPalette";
@@ -442,6 +443,38 @@ export function formatPhaseDegrees(phaseRad: number): string {
   return `${Math.round(deg)}°`;
 }
 
+class InvalidModeChannels extends Error {}
+
+type ModeAxis = readonly [number, number, number];
+
+function modeChannelAxes(names: readonly string[], direction?: ModeAxis | null): ModeAxis[] {
+  const channels = names.map((value) => {
+    switch (typeof value === "string" ? value.toLowerCase() : "") {
+      case "x": case "mx": return "x";
+      case "y": case "my": return "y";
+      case "z": case "mz": return "z";
+      case "e1": case "transverse_1": return "e1";
+      case "e2": case "transverse_2": return "e2";
+      default: throw new InvalidModeChannels("The recorded mode has no known component.");
+    }
+  });
+  if (!channels.length || new Set(channels).size !== channels.length) {
+    throw new InvalidModeChannels("The mode channels must be distinct.");
+  }
+  if (channels.some((name) => name === "e1" || name === "e2")) {
+    if (!direction || direction.length !== 3 || !direction.every(Number.isFinite) ||
+        Math.abs(Math.hypot(...direction) - 1) > 1e-6) {
+      throw new InvalidModeChannels("A transverse mode requires its recorded unit magnetization direction.");
+    }
+    const basis = computeTransverseTangentBasis(direction, true);
+    return channels.map((name) => {
+      if (name === "e1" || name === "e2") return basis[name];
+      throw new InvalidModeChannels("The mode mixes transverse and Cartesian channels.");
+    });
+  }
+  return channels.map((name): ModeAxis => name === "x" ? [1, 0, 0] : name === "y" ? [0, 1, 0] : [0, 0, 1]);
+}
+
 /**
  * Converts a backend `TrajectoryModeSlice2D` (`amplitude`, `phase`, `nx`, `ny`)
  * into a 2D regular FDM grid (`nz = 1`) preserving exact amplitude, phase,
@@ -461,15 +494,18 @@ export function spatialRegularGridFromModeSlice2D(
   const reZ = new Float64Array(total);
   const imZ = new Float64Array(total);
 
-  const comp = slice.component?.toLowerCase();
-  const dstRe = comp === "my" ? reY : comp === "mz" ? reZ : reX;
-  const dstIm = comp === "my" ? imY : comp === "mz" ? imZ : imX;
-
+  const [axis] = modeChannelAxes([slice.component ?? ""], slice.m0_dir);
   for (let i = 0; i < total; i++) {
     const amp = slice.amplitude[i] ?? 0;
     const phi = slice.phase[i] ?? 0;
-    dstRe[i] = amp * Math.cos(phi);
-    dstIm[i] = amp * Math.sin(phi);
+    const real = amp * Math.cos(phi);
+    const imag = amp * Math.sin(phi);
+    reX[i] = real * axis[0];
+    imX[i] = imag * axis[0];
+    reY[i] = real * axis[1];
+    imY[i] = imag * axis[1];
+    reZ[i] = real * axis[2];
+    imZ[i] = imag * axis[2];
   }
 
   const cs = slice.cell_size_m;
@@ -531,23 +567,19 @@ export function spatialRegularGridFromModeVolume3D(
   const reZ = new Float64Array(total);
   const imZ = new Float64Array(total);
 
-  const nComp = Math.max(1, vol.components.length);
+  const axes = modeChannelAxes(vol.components, vol.m0_dir);
   for (let cell = 0; cell < total; cell++) {
-    const base = cell * nComp;
-    for (let ch = 0; ch < nComp; ch++) {
-      const name = (vol.components[ch] ?? "").toLowerCase();
+    const base = cell * axes.length;
+    for (let ch = 0; ch < axes.length; ch++) {
+      const axis = axes[ch];
       const rv = vol.re[base + ch] ?? 0;
       const iv = vol.im[base + ch] ?? 0;
-      if (name === "mx" || name === "e1" || name === "x") {
-        reX[cell] = rv;
-        imX[cell] = iv;
-      } else if (name === "my" || name === "e2" || name === "y") {
-        reY[cell] = rv;
-        imY[cell] = iv;
-      } else {
-        reZ[cell] = rv;
-        imZ[cell] = iv;
-      }
+      reX[cell] += rv * axis[0];
+      imX[cell] += iv * axis[0];
+      reY[cell] += rv * axis[1];
+      imY[cell] += iv * axis[1];
+      reZ[cell] += rv * axis[2];
+      imZ[cell] += iv * axis[2];
     }
   }
 
@@ -1692,6 +1724,20 @@ function isTrajectoryModeVolume3D(value: unknown): value is TrajectoryModeVolume
   );
 }
 
+function resolveTrajectoryGrid(
+  payload: TrajectoryModeVolume3D | TrajectoryModeSlice2D,
+  label?: string,
+): SpatialRegularGridFieldData | null {
+  try {
+    return "nz" in payload
+      ? spatialRegularGridFromModeVolume3D(payload, { label })
+      : spatialRegularGridFromModeSlice2D(payload, { label });
+  } catch (error) {
+    if (error instanceof InvalidModeChannels) return null;
+    throw error;
+  }
+}
+
 export function resolveSpatialFieldDataFromPayload(
   payload: unknown,
   ref?: ActiveResultFieldRef | null,
@@ -1731,19 +1777,19 @@ export function resolveSpatialFieldDataFromPayload(
       };
     }
     if (isTrajectoryModeVolume3D(obj)) {
-      return spatialRegularGridFromModeVolume3D(obj, { label: ref?.label });
+      return resolveTrajectoryGrid(obj, ref?.label);
     }
     if (Array.isArray(obj.mode_volumes_3d) && obj.mode_volumes_3d.length > 0) {
       const candidate = obj.mode_volumes_3d[0];
       if (isTrajectoryModeVolume3D(candidate)) {
-        return spatialRegularGridFromModeVolume3D(candidate, { label: ref?.label });
+        return resolveTrajectoryGrid(candidate, ref?.label);
       }
     }
     if (isTrajectoryModeSlice2D(obj)) {
-      return spatialRegularGridFromModeSlice2D(obj, { label: ref?.label });
+      return resolveTrajectoryGrid(obj, ref?.label);
     }
     if (isTrajectoryModeSlice2D(obj.mode_slice_2d)) {
-      return spatialRegularGridFromModeSlice2D(obj.mode_slice_2d, { label: ref?.label });
+      return resolveTrajectoryGrid(obj.mode_slice_2d, ref?.label);
     }
     if (isDecodedComplexFieldVector(obj)) {
       if (ref?.discretization === "fem") {
@@ -1847,10 +1893,10 @@ export function resolveSpatialFieldDataFromPayload(
   }
 
   if (ref?.modeVolume3D) {
-    return spatialRegularGridFromModeVolume3D(ref.modeVolume3D, { label: ref.label });
+    return resolveTrajectoryGrid(ref.modeVolume3D, ref.label);
   }
   if (ref?.modeSlice2D) {
-    return spatialRegularGridFromModeSlice2D(ref.modeSlice2D, { label: ref.label });
+    return resolveTrajectoryGrid(ref.modeSlice2D, ref.label);
   }
   return null;
 }

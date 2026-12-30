@@ -2401,14 +2401,18 @@ export interface TransverseTangentBasis {
  */
 export function computeTransverseTangentBasis(
   rawM0: readonly [number, number, number],
+  recordedUnitDirection = false,
 ): TransverseTangentBasis {
   const norm = Math.hypot(rawM0[0], rawM0[1], rawM0[2]);
   const m0: readonly [number, number, number] =
     Number.isFinite(norm) && norm > 1e-12
       ? [rawM0[0] / norm, rawM0[1] / norm, rawM0[2] / norm]
       : [0, 0, 1];
+  // At the 0.9 branch boundary, normalizing a recorded unit vector a
+  // second time can select a different reference axis than the solver.
+  const referenceZ = recordedUnitDirection ? rawM0[2] : m0[2];
   const ref: readonly [number, number, number] =
-    Math.abs(m0[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+    Math.abs(referenceZ) < 0.9 ? [0, 0, 1] : [1, 0, 0];
   const c1x = ref[1] * m0[2] - ref[2] * m0[1];
   const c1y = ref[2] * m0[0] - ref[0] * m0[2];
   const c1z = ref[0] * m0[1] - ref[1] * m0[0];

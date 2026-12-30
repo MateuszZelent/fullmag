@@ -66,7 +66,7 @@ export function FftFieldRenderer({ view, sourceId, payload, leaseId }: FftSpatia
       </div>
       <div className="h-[clamp(380px,58vh,720px)] min-w-0">
         <SpatialModeViewerPane
-          mode="2d"
+          mode={data.kind === "fem-surface" || data.nz > 1 ? "3d" : "2d"}
           primaryData={data}
           primaryFieldRef={field}
           secondaryFieldRef={null}

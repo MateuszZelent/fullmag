@@ -146,6 +146,7 @@ function makeResult(
     ...(spec.focus_frequency_hz != null
       ? {
           mode_slice_2d: {
+            component: "mz",
             amplitude: [1, 0.5, 0.5, 0.2],
             phase: [0, 0.1, -0.1, 0],
             nx: 2,
@@ -594,6 +595,23 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       expect(derivedDatasets.getPayload(field.payloadLeaseId!)).toMatchObject({
         amplitude: [1, 0.5, 0.5, 0.2], phase: [0, 0.1, -0.1, 0],
       });
+
+      expect(findElement(container, (el) => el.getAttribute("data-renderer-mode") === "2d", "FFT slice")).toBeTruthy();
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <FftFieldRenderer
+              view={mode}
+              sourceId={source.id}
+              payload={{
+                nx: 1, ny: 1, nz: 2, components: ["mx"], cell_size_m: [2e-9, 2e-9, 1e-9],
+                focus_frequency_hz: 8e9, re: [1, -1], im: [0, 0],
+              }}
+            />
+          </KernelContext.Provider>,
+        );
+      });
+      expect(findElement(container, (el) => el.getAttribute("data-renderer-mode") === "3d", "FFT volume")).toBeTruthy();
 
       // The second spectrum has the same cache key and peak frequency, but owns no mode.
       await show("fft-b", "spectrum");
