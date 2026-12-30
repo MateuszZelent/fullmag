@@ -41,6 +41,72 @@ def _registered(main):
     return identities
 
 
+def _owners(main, identities, projects):
+    """Describe possible source matches without granting data ownership."""
+    from docker_backend_volume_cache import private_group_key
+    from docker_completed_cache_reconcile import _historical_owners
+    from docker_compose_identity import worktree_project_segment
+
+    if not projects:
+        return {}
+    try:
+        history = _historical_owners(storage.resolve_layout(main), describe=True)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        history = {}
+    owners = {(row["worktree_id"], row["source_root"]): {
+        "worktree_id": row["worktree_id"], "checkout": "history-only",
+        "project": "fullmag-worktree-" + worktree_project_segment(row["worktree_id"]),
+        "registration": row.get("registration"),
+    } for row in history.values()}
+    for project, identity in identities.items():
+        key = (identity["worktree_id"], identity["source_root"])
+        owners[key] = dict(worktree_id=key[0], project=project, checkout="registered",
+                           source_project_id=identity["project_id"],
+                           registration=owners.get(key, {}).get("registration"))
+    if len(owners) * len(projects) > 65536:
+        return {}  # Incomplete attribution never permits a cleanup.
+    return {cache: {private_group_key(cache, *key): evidence for key, evidence in owners.items()}
+            for cache in projects}
+
+
+def _control_users(documents):
+    # A retirement helper can still hold the lease after both DEV services
+    # were detached. Include any consumer, regardless of its declared role.
+    users = {}
+    for doc in documents:
+        for volume in {m["Name"] for m in doc["Mounts"] if m["Type"] == "volume"
+                       and m["Name"].startswith(CONTROL_VOLUME_PREFIX)}:
+            labels = doc["Config"]["Labels"]
+            service = labels.get("com.docker.compose.service")
+            if service not in ("backend", "frontend", "build-control"):
+                service = "other"
+            users.setdefault(volume, []).append(dict(id=doc["Id"], running=doc["State"]["Running"], service=service))
+    return {key: sorted(rows, key=lambda row: row["id"]) for key, rows in users.items()}
+
+
+def _annotate_group(group, before, after, prior_controls=None, current_controls=None):
+    group.update(deletion_approved=False, owner_evidence=None, control_consumers=[])
+    if before != after:
+        group.update(classification="unknown", reason="owner-changed-during-scan")
+    elif not before:
+        group.update(classification="unknown", reason="unresolved-owner")
+    elif any(c["project"] != before["project"] for c in group["consumers"]):
+        group.update(classification="unknown", reason="consumer-owner-mismatch")
+    else:
+        group["owner_evidence"] = before
+        control = control_volume_name(before["project"])
+        users = (prior_controls or {}).get(control, [])
+        group["control_consumers"] = users
+        if users != (current_controls or {}).get(control, []):
+            group.update(classification="unknown", reason="control-consumers-changed-during-scan")
+        elif users and not group["consumers"]:
+            group.update(classification="unknown", reason="control-consumer-without-package")
+        elif before["checkout"] == "history-only":
+            group.update(classification="unknown", reason="historical-owner-needs-reconciliation")
+        elif not group["consumers"]:
+            group.update(classification="unknown", reason="registered-without-consumer")
+
+
 def _command(binding, *args, data=None, timeout=30):
     process = bounded_capture(binding.argv(*args), data=data, timeout=timeout, maximum=8 * 1024 * 1024)
     if process.returncode:
@@ -266,6 +332,14 @@ def scan_storage(binding, scope="packages", mode="fast"):
     identities = _registered(binding.main_checkout)
     before = inspect_consumers(binding).documents
     listing = [] if scope == "layers" else volumes(binding)
+    projects = set()
+    if scope in ("all", "packages") and mode == "deep":
+        for row in listing:
+            if _role(row) == "packages":
+                project = row["Labels"].get(shared.LABEL_PROJECT)
+                if isinstance(project, str):
+                    projects.add(project)
+    owners = _owners(binding.main_checkout, identities, projects)
     rows = [_classify(row, identities, before, mode, binding)
             for row in listing if scope == "all" or _role(row) == scope
             or row["Name"].startswith(f"fullmag-shared-{scope}-")]
@@ -276,6 +350,8 @@ def scan_storage(binding, scope="packages", mode="fast"):
     writable = layers.recheck(writable, before, after, identities)
     fresh = {} if scope == "layers" else {row["Name"]: row for row in volumes(binding)}
     readers = {doc["Id"]: doc for doc in after}
+    current = _owners(binding.main_checkout, _registered(binding.main_checkout), projects) if projects else {}
+    controls = (_control_users(before), _control_users(after)) if projects else ({}, {})
     for result in rows:
         name = result["name"]
         original = next(row for row in listing if row["Name"] == name)
@@ -287,6 +363,25 @@ def scan_storage(binding, scope="packages", mode="fast"):
             result.update(classification="unknown", reason="changed-during-scan")
             if "automatic_maintenance" in result:
                 result["automatic_maintenance"] = {"state": "unknown", "reason": "changed-during-scan"}
+        measurement = result.get("measurement")
+        if not measurement:
+            continue
+        if result["classification"] == "unknown":
+            measurement.update(quality="unstable", estimated_reclaimable_bytes=0, pinned_bytes=0,
+                               unknown_bytes=measurement["allocated_unique_bytes"])
+            if result["role"] == "packages":
+                measurement["group_allocations"] = None
+        if result["role"] == "packages":
+            project = result["cache_project"]
+            for key, group in measurement["groups"].items():
+                if result["classification"] == "active":
+                    _annotate_group(group, owners.get(project, {}).get(key), current.get(project, {}).get(key),
+                                    *controls)
+                else:
+                    group.update(classification="unknown", reason=result["reason"],
+                                 owner_evidence=None, deletion_approved=False)
+            result["unresolved_groups"] = sorted(key for key, group in measurement["groups"].items()
+                                                 if group["classification"] == "unknown")
     binding.recheck()
     return dict(schema="fullmag.storage-inventory.v1", engine=binding.to_record(),
                 scope=scope, mode=mode, deletion_approved=False, volumes=rows,
@@ -374,7 +469,7 @@ def main(argv=None):
         incomplete = any(isinstance(result[key], dict) and result[key]["quality"] == "unknown"
                          for key in ("images", "writable_layers"))
         return 2 if (incomplete or result["volume_list_changed"] or any(
-            row["classification"] == "unknown" for row in result["volumes"])) else 0
+            row["classification"] == "unknown" or row.get("unresolved_groups") for row in result["volumes"])) else 0
     except (OSError, RuntimeError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         print(f"Storage inventory unavailable: {error}", file=sys.stderr)
         return 2

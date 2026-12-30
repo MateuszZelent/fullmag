@@ -149,6 +149,11 @@ class InventoryTests(unittest.TestCase):
             if restarted:
                 self.assertEqual(diagnosis["views"], [])
                 self.assertEqual(report["volumes"][0]["classification"], "unknown")
+                stale = report["volumes"][0]["measurement"]
+                self.assertIsNone(stale["group_allocations"])
+                self.assertEqual(stale["groups"][B]["classification"], "unknown")
+                self.assertEqual(stale["groups"][B]["reason"], "changed-during-scan")
+                self.assertEqual(stale["unknown_bytes"], stale["allocated_unique_bytes"])
                 continue
             view, = diagnosis["views"]
             self.assertEqual(view["roles"], ["packages"])
@@ -167,6 +172,18 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(result["groups"][A]["current"]["logical_bytes"], 3)
             self.assertEqual(result["groups"][B]["backups"]["logical_bytes"], 3)
             self.assertEqual(result["groups"][B]["backups"]["versions"], 1)
+
+    def test_empty_namespace_does_not_disappear_or_look_reclaimable(self):
+        path = self.root / "groups" / ("c" * 64)
+        path.mkdir()
+        result = self.scan()
+        self.assertIn(path.name, result["groups"])
+        self.assertEqual(result["group_allocations"][path.name]["allocated_unique_bytes"], 0)
+        self.assertEqual(result["estimated_reclaimable_bytes"], 0)
+        path.rename(self.root / "groups" / "not-a-key")
+        result = self.scan()
+        self.assertEqual(result["quality"], "unstable")
+        self.assertIn("invalid-group-namespace", result["issues"])
 
     def test_group_cost_separates_shared_blocks_from_files_owned_by_one_group(self):
         isolated = self.root / "groups" / A / "isolated"
@@ -334,6 +351,75 @@ class LayerTests(unittest.TestCase):
 
 
 class HostTests(unittest.TestCase):
+    def test_legacy_registration_matches_the_full_key_but_cannot_grant_deletion(self):
+        import docker_storage_inventory as host
+        import docker_backend_volume_cache as cache
+        import fullmag_storage as storage
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main = root / "main"
+            source = root / "worktrees" / "retained"
+            worktree = storage.identifier(source)
+            registry = root / "storage" / "index" / (worktree + ".json")
+            registry.parent.mkdir(parents=True)
+            record = dict(schema="fullmag_storage_v1", worktree_id=worktree, repo_root=str(source),
+                          owner="codex", task_id="retained", generation="a" * 32, state="completed",
+                          purpose="do not disclose", env={"TOKEN": "unrelated"})
+            registry.write_text(json.dumps(record))
+            layout = {"storage_root": str(registry.parent.parent), "project_root": str(root)}
+            key = cache._sha256({"schema": "fullmag.private-group-cache-unit.v1", "project_id": "cache-a",
+                                 "worktree_id": worktree, "source_root": str(source)})
+            with patch.object(storage, "resolve_layout", return_value=layout):
+                before = host._owners(main, {}, {"cache-a", "cache-b"})
+                self.assertNotIn(key, before["cache-b"])
+                match = before["cache-a"][key]
+                self.assertEqual(match["checkout"], "history-only")
+                self.assertEqual(match["registration"]["generation"], "a" * 32)
+                self.assertEqual(match["registration"]["owner"], "codex")
+                self.assertNotIn("unrelated", json.dumps(match))
+                self.assertNotIn("do not disclose", json.dumps(match))
+                self.assertFalse(source.exists())
+                group = {"consumers": [], "classification": "unknown"}
+                host._annotate_group(group, match, match)
+                self.assertFalse(group["deletion_approved"])
+                self.assertEqual(group["classification"], "unknown")
+                self.assertEqual(group["reason"], "historical-owner-needs-reconciliation")
+                registry.write_text(json.dumps(dict(record, generation="b" * 32)))
+                changed = host._owners(main, {}, {"cache-a"})["cache-a"][key]
+                host._annotate_group(group, match, changed)
+                self.assertEqual(group["reason"], "owner-changed-during-scan")
+                self.assertIsNone(group["owner_evidence"])
+                self.assertFalse(group["deletion_approved"])
+
+    def test_control_only_helper_keeps_an_unmounted_package_group_protected(self):
+        import docker_storage_inventory as host
+        from bootstrap_docker_toolchain import control_volume_name
+        project = "fullmag-worktree-blocked"
+        owner = {"project": project, "checkout": "registered"}
+        doc = {"Id": A, "State": {"Running": True}, "Config": {"Labels": {
+            "com.docker.compose.project": project, "com.docker.compose.service": "build-control"}},
+            "Mounts": [{"Name": control_volume_name(project), "Type": "volume",
+                        "Source": "/vol", "Destination": "/control", "RW": True}]}
+        group = {"consumers": [], "classification": "unknown"}
+        controls = host._control_users([doc])
+        host._annotate_group(group, owner, owner, controls, controls)
+        self.assertEqual(group["reason"], "control-consumer-without-package")
+        self.assertEqual(group["classification"], "unknown")
+        self.assertEqual(group["control_consumers"], [{"id": A, "running": True, "service": "build-control"}])
+        self.assertFalse(group["deletion_approved"])
+        host._annotate_group(group, owner, owner, controls, {})
+        self.assertEqual(group["reason"], "control-consumers-changed-during-scan")
+        self.assertFalse(group["deletion_approved"])
+
+    def test_attached_project_conflict_cannot_prove_ownership(self):
+        import docker_storage_inventory as host
+        group = {"consumers": [{"project": "another", "running": True}], "classification": "active"}
+        owner = {"project": "fullmag-master", "checkout": "registered"}
+        host._annotate_group(group, owner, owner)
+        self.assertEqual(group["classification"], "unknown")
+        self.assertEqual(group["reason"], "consumer-owner-mismatch")
+        self.assertFalse(group["deletion_approved"])
+
     def test_capacity_aliases_use_lowest_reading_within_reader_only(self):
         import docker_storage_inventory as host
         import docker_disk_budget as disk

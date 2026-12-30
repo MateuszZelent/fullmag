@@ -107,7 +107,7 @@ def _pass(root_fd, role, candidates, *, collect):
     ledger, categories, versions = Allocation(), {}, set()
     digest = hashlib.sha256()
     issues = set()
-    dirs = set()
+    dirs, namespaces = set(), set()
     directory_bytes = entries = 0
     mount = _mount(root_fd)
 
@@ -129,6 +129,11 @@ def _pass(root_fd, role, candidates, *, collect):
             try:
                 meta = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 digest.update(repr((name, _stamp(meta))).encode("utf-8", "surrogateescape"))
+                if role == "packages" and prefix == ("groups",):
+                    if stat.S_ISDIR(meta.st_mode) and re.fullmatch("[a-f0-9]{64}", name):
+                        namespaces.add(name)
+                    else:
+                        issues.add("invalid-group-namespace")
                 if stat.S_ISDIR(meta.st_mode):
                     child = os.open(name, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
                     try:
@@ -168,6 +173,10 @@ def _pass(root_fd, role, candidates, *, collect):
                   directory_bytes=directory_bytes, entries=entries)
     if collect and role == "packages":
         report["group_allocations"] = ledger.group_allocations()
+        for key in sorted(namespaces):
+            groups.setdefault(key, {})
+            report["group_allocations"].setdefault(key, dict(allocated_unique_bytes=0, exclusive_bytes=0,
+                                                               shared_outside_group_bytes=0, unknown_bytes=0))
     return digest.hexdigest(), issues, report
 
 

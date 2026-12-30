@@ -82,6 +82,27 @@ według ścieżek oraz 6 420 520 960 B według unikalnych bloków plików.
 W czasie pomiarów inne grupy pozostawały aktywne. Różnice opisują cały
 wolumen. Nie przypisujemy ich w całości jednej operacji.
 
+Dwa kolejne odczyty po połączeniu danych z rejestrem dały ten sam skrót
+metadanych. Cztery grupy miały aktywnych konsumentów, dwie zatrzymanych,
+dwie pozostały nierozliczone. Dla tej ostatniej pary kod wyjścia 2 jest
+zamierzony. Tabela dotyczy tylko `…042190e38e896216f9ae7148`.
+
+| Początek klucza | Wpis rejestru | Bloki plików w grupie | Wyłączne | Wspólne z innymi katalogami |
+|---|---|---:|---:|---:|
+| `118301fd04` | `active`, brak checkoutu w Git | 6 420 533 248 B | 77 824 B | 6 420 455 424 B |
+| `50f7f57d8a` | `blocked`, checkout bez podłączonego konsumenta grupy | 12 799 995 904 B | 12 799 995 904 B | 0 B |
+
+Rejestr drugiej grupy wskazuje odmowę identyfikacji procesu pomocniczego
+Podmana przed zapisem planu. Dodatkowy spis potwierdził działający
+`build-control` o wskazanej nazwie, montujący wyłącznie `/control`.
+Tego przypadku nie widać w spisie samych mountów pakietów. Raport oznacza
+go jako `control-consumer-without-package`. Grupa ma bieżący pakiet i jeden
+backup. Przed wznowieniem wymagane są sprawdzenia oryginalnego właściciela,
+planu, próby i zależności wyników opisane w [procedurze odzyskiwania](../guides/fullmag-build-storage-governance.md#wznowienie-po-odmowie-przed-zapisaniem-planu).
+Pierwsza grupa wymaga sprawdzenia historii rejestru i aktywnych operacji.
+Nie wznawiano obcych operacji. Żaden rozmiar w tej tabeli nie jest zgodą na
+wycofanie zasobów ani obietnicą odzysku miejsca.
+
 Spis współdzielonego pnpm objął 50 566 plików w widoku `store` i wykazał
 1 176 321 079 B logicznych oraz 1 317 076 992 B w blokach. Szybki spis
 control po ręcznym sprawdzeniu wykazał cztery automatyczne próby ze stanem
@@ -339,3 +360,5 @@ Status całego etapu wynika z powyższej macierzy.
 | `1fb077fd76b79891e596bc22cfd7548ac9ec9013` | [`d7e345327b9b`](https://github.com/MateuszZelent/fullmag/commit/d7e345327b9bd4201231c29e5c5a4ede618dc4b4) | P1.1 · kompletność DWARF na kopii, testy strumienia i osobne próby bazowa oraz zlib w Podmanie |
 | `260bb80ca477a992faa08578fc0a60743e0c44ba` | [`d0872dbecb55`](https://github.com/MateuszZelent/fullmag/commit/d0872dbecb553301f90956db30aad6e143ec512a) | Dokumentacja pomiarów, przegląd odsyłaczy i recept |
 | `127ac3edb89ea22662cdd2f4c41af282be4d4382` | [`d8634a83c212`](https://github.com/MateuszZelent/fullmag/commit/d8634a83c2120fdfeec6812ddf8f88ae28fc74c7) | P0.1 i P0.4 · wznowienie przed planem, testy kontrolera oraz odczyt na Podmanie |
+| `31b5f5fbb62041b291713b113fdb8329f4daa7eb` | [`6830e04e53a9`](https://github.com/MateuszZelent/fullmag/commit/6830e04e53a998e2eaa5b58cda33564f2e2d47c0) | P0.2 · spis obrazów i SizeRw, testy i pomiar 12 usług Podmana |
+| `b5223d33d6ca81f67ae46b2916fb664fec86e43e` | [`0214799b2e27`](https://github.com/MateuszZelent/fullmag/commit/0214799b2e27adcb0a9c650abbca10ddb2404e40) | P0.0 · reguły CI dla TestLaba i spisu, testy wyboru bramek |

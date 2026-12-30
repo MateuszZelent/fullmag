@@ -244,9 +244,7 @@ def qualify_package_namespaces(identity, cache_project_id, keys, owners):
         raise CompletedCacheReconcileError("Package namespace inventory is incomplete or ambiguous")
 
     def unit(row):
-        return cache._sha256({"schema": "fullmag.private-group-cache-unit.v1",
-                              "project_id": cache_project_id, "worktree_id": row["worktree_id"],
-                              "source_root": row["source_root"]})
+        return cache.private_group_key(cache_project_id, row["worktree_id"], row["source_root"])
 
     target = unit(identity)
     present = sorted(set(keys).intersection({target}))
@@ -256,7 +254,7 @@ def qualify_package_namespaces(identity, cache_project_id, keys, owners):
             "target_keys": present, "unresolved_keys": unknown}
 
 
-def _historical_owners(layout):
+def _historical_owners(layout, *, describe=False):
     """Use only canonical source identities to explain other groups' stable keys."""
     import fullmag_storage
     if not layout.get("storage_root") or not layout.get("project_root"):
@@ -271,13 +269,23 @@ def _historical_owners(layout):
         try:
             if fullmag_storage.is_link(path):
                 continue
-            _, row = _DockerProbe().read_registry(path, layout)
+            raw, row = _DockerProbe().read_registry(path, layout)
             source = _safe_abs_path(row.get("repo_root"), "registered source root")
             if (row.get("schema") != "fullmag_storage_v1" or _storage_identifier(source) != path.stem
                     or row.get("worktree_id") != path.stem
                     or source.parent != Path(layout["project_root"]) / "worktrees"):
                 continue
             owners[path.stem] = {"worktree_id": path.stem, "source_root": str(source)}
+            if describe:
+                # The same path can have many generations. This describes
+                # only the current registry file, never the payload's owner.
+                details = {"registry_sha256": _digest(raw)}
+                for field, pattern in (("owner", r"[a-zA-Z0-9._-]{1,64}"),
+                                       ("generation", r"[a-f0-9]{32}"),
+                                       ("state", r"active|blocked|review|completed")):
+                    if isinstance(row.get(field), str) and re.fullmatch(pattern, row[field]):
+                        details[field] = row[field]
+                owners[path.stem]["registration"] = details
         except (ValueError, KeyError, OSError, RuntimeError):
             continue  # This row cannot explain any observed key.
     return owners

@@ -148,6 +148,17 @@ Oba polecenia wykorzystują istniejące usługi. Kod 2 wymaga sprawdzenia
 brakujących lub niestabilnych odczytów. Szczegóły i zakres kwalifikacji
 zawiera [raport wdrożenia](../architecture/fullmag-dev-storage-progress.md).
 
+W zakresie `deep packages` sprawdź `unresolved_groups`. Każdy klucz jest
+wyprowadzany z ID projektu cache, identyfikatora worktree i kanonicznej
+ścieżki źródła. Raport porównuje dostępne wpisy rejestru przed i po skanie,
+także dla nieobecnych checkoutów. Pole `owner_evidence` wyjaśnia możliwe
+pochodzenie katalogu. Ścieżka mogła zostać użyta przez kilka generacji.
+Wpis rejestru nie daje samodzielnej zgody na wycofanie grupy.
+Pole `control_consumers` pokazuje także proces kontrolny, który nadal może
+utrzymywać blokadę po odłączeniu obu usług od pakietów. Nie zatrzymuj go ręcznie.
+Kod 2 dotyczy również nierozliczonych grup przy stabilnym pomiarze bajtów.
+Przy zmianie czytnika podczas pomiaru podział bloków zostaje unieważniony.
+
 Polecenie `just docker-storage-inventory fast layers` odczytuje tagi,
 obrazy i skróty warstw z użyciem tego samego gniazda silnika.
 `just docker-storage-inventory deep layers` dodaje próbkę `SizeRw` dla
