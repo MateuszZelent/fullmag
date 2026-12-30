@@ -148,9 +148,13 @@ export function createSessionListOutage(page, headers, timeout) {
         ]);
         assert.ok(response?.ok(), "The linked session document failed to reload.");
         assert.equal(response.url(), address);
-        await page.locator('[data-session-connection="reconnecting"]').waitFor({ state: "visible", timeout });
+        // An explicit session link stays in SessionAssembly. The Home banner
+        // belongs to visits without a pending session destination.
+        const connecting = page.locator('dialog[data-state="session-reconnecting"]');
+        await connecting.waitFor({ state: "visible", timeout });
         assert.equal(page.url(), address, "The session URL changed while offline.");
         await waitForTarget();
+        await connecting.waitFor({ state: "hidden", timeout });
         assert.deepEqual(statuses.slice(0, 4), [502, 502, 502, 200], "The session collection did not reconnect.");
         assert.deepEqual(detours, [], "The linked workspace URL was overwritten while reconnecting.");
         assert.equal(page.url(), address);
