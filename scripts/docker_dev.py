@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from docker_build_control import BuildControlError
+from docker_engine_inventory import EngineError
 from fullmag_storage import StorageError
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -3579,7 +3580,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             raise _fail(f"unsupported action: {args.action}")
         return 0
-    except (DirectDockerError, BuildControlError, StorageError, ValueError, OSError,
+    except (DirectDockerError, BuildControlError, EngineError, StorageError, ValueError, OSError,
             subprocess.SubprocessError) as error:
         print(f"docker-dev: {error}", file=sys.stderr)
         return 2

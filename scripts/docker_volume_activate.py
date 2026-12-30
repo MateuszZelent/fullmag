@@ -25,7 +25,7 @@ import time
 import uuid
 
 import fullmag_storage as storage
-from docker_engine_inventory import managed_engine
+from docker_engine_inventory import EngineError, managed_engine
 from docker_build_control import (
     BuildControl,
     BuildControlError,
@@ -2110,7 +2110,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         activate(args)
-    except (BuildControlError, OSError, ValueError) as error:
+    except (BuildControlError, EngineError, OSError, ValueError) as error:
         print(f"docker-dev-script: {error}", file=sys.stderr)
         return 2
     return 0

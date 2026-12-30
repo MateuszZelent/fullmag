@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.parse import urlparse
 
 import docker_dev_defaults as defaults
+from docker_engine_inventory import EngineError
 import docker_dev_run_script as run_script_module
 
 
@@ -71,7 +72,8 @@ class DockerDevRunScriptTests(unittest.TestCase):
         self.assertIn("Settings > Limits & Budgets", terminal[0])
 
     def test_unknown_activation_reports_bounded_cause_without_retry(self):
-        for error in (run_script_module.BuildControlError('Exact retained helper mismatch'),
+        for error in (EngineError('Podman endpoint changed'),
+                      run_script_module.BuildControlError('Exact retained helper mismatch'),
                       OSError(30,'Read-only file system','/storage/.initialize.lock')):
             with self.subTest(error=type(error).__name__),ExitStack() as stack:
                 self._patch_admission(stack)
@@ -130,6 +132,16 @@ class DockerDevRunScriptTests(unittest.TestCase):
             side_effect=side_effect,
             return_value=self._activation(),
         ))
+
+    def test_podman_drift_during_admission_blocks_script_and_api(self):
+        with ExitStack() as stack:
+            self._patch_admission(stack).side_effect = EngineError("native subpath drift")
+            activate = self._patch_activation(stack)
+            observer = stack.enter_context(patch.object(run_script_module, "_probe_with_retry"))
+            result = run_script_module.run_script(self.repo, "demo.py", output=lambda _: None)
+            self.assertEqual((result["outcome"], result["exit_code"]), ("group_admission_failed", 2))
+            activate.assert_not_called()
+            observer.assert_not_called()
 
     def test_partial_explicit_pin_pair_is_rejected_before_api_or_activation(self) -> None:
         for kwargs in ({"attempt": ATTEMPT}, {"config_sha256": CONFIG_SHA256}):
