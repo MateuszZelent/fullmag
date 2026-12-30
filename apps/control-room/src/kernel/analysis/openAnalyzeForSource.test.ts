@@ -799,6 +799,37 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
     expect(computeSpy).not.toHaveBeenCalled();
   });
 
+  it.each(["zarr_v2", "hdf5"] as const)("limits new %s FFT drafts to recorded samples when the file has no magnetic mask", async (format) => {
+    const analyzeWorkspace = createAnalyzeWorkspaceStore();
+    const analysisContext = createAnalysisContextStore();
+    const path = format === "hdf5" ? "/test.h5" : "/test.zarr";
+    const source: AnalysisSource = { kind: "standalone-file", id: path, label: path, format, path };
+    const { inspection } = await openAnalyzeSource({ source, inspectionOnly: true }, {
+      analyzeWorkspace, analysisContext,
+      inspectTrajectory: async () => ({
+        format, path, selected_array: "m_t", grid_shape: [8, 4, 1],
+        arrays: [{ name: "m_t", shape: [128, 1, 4, 8, 3], chunks: [128, 1, 4, 8, 3], dtype: "<f8", size_bytes: 98304 }],
+        dt_s: 2e-12, uniform_sampling: true, nyquist_hz: 250e9, k_max_rad_per_m: 1e9,
+        cell_size_m: [2e-9, 2e-9, 1e-9], time_s_preview: [0], mean_m_preview: [[1], [0], [0.1]],
+        target_catalog: format === "hdf5" ? null : {
+          discretization: "fdm", domain_source: "legacy_samples_only", has_verified_magnetic_domain: false,
+          coordinate_frame: "world_cartesian_m", total_sample_count: 32, magnetic_sample_count: 32,
+          default_target_kind: "all_recorded_samples", allowed_target_kinds: ["all_recorded_samples"],
+          supports_index_roi: true, supports_physical_roi: true, supports_z_slice: false,
+          objects: [], regions: [], method_support: [], warnings: [],
+        },
+      }),
+    });
+    expect(inspection?.targetCatalog?.allowed_target_kinds).toEqual(["all_recorded_samples"]);
+    const intent = { moduleId: "analysis.fft-spectrum" as const, source };
+    const first = createAnalyzeDraftInstance(intent, { analyzeWorkspace, analysisContext });
+    expect(first.instance.targetScope.kind).toBe("all_recorded_samples");
+    const scoped = createAnalyzeDraftInstance({
+      ...intent, targetScope: { kind: "ferromagnet", objectId: "pinned" },
+    }, { analyzeWorkspace, analysisContext });
+    expect(scoped.instance.targetScope.kind).toBe("ferromagnet");
+  });
+
   it("populates targetCatalog on openAnalyzeSource and round-trips Save & Reopen sidecar with ZERO compute requests", async () => {
     const workspaceA = createAnalyzeWorkspaceStore();
     const contextA = createAnalysisContextStore();

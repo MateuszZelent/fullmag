@@ -7,6 +7,8 @@ import {
   createAnalysisContextStore,
   createAnalyzeWorkspaceStore,
 } from "@/kernel/analysis";
+import { KernelContext } from "@/kernel/KernelContext";
+import { AnalyzeStudioInspector } from "@/modules/inspector/inspectors/results/analyze-studio/AnalyzeStudioInspector";
 import type { KernelApi } from "@/kernel/types";
 
 import { AnalyzeSolverResultsSync } from "./useAnalyzeSolverResultsSync";
@@ -57,8 +59,15 @@ function setup() {
   const root = createRoot(document.createElement("div"));
   return {
     workspace,
-    render: () => act(async () => {
-      root.render(<StrictMode><AnalyzeSolverResultsSync workspace={workspace} kernel={kernel} /></StrictMode>);
+    render: (withInspector = false) => act(async () => {
+      root.render(
+        <StrictMode>
+          <KernelContext.Provider value={kernel}>
+            {withInspector && <AnalyzeStudioInspector catalogManifests={[]} workspaceStore={workspace} />}
+            <AnalyzeSolverResultsSync workspace={workspace} kernel={kernel} />
+          </KernelContext.Provider>
+        </StrictMode>,
+      );
     }),
     dispose: () => act(async () => root.unmount()),
   };
@@ -91,6 +100,32 @@ describe("Analyze solver results bridge", () => {
       await act(async () => workspace.reset("analyze-tab:x"));
       expect(workspace.get().solverResults).toEqual([]);
       expect(workspace.get().sources).toEqual([]);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("rebuilds the LLG tree when reloading a tab with an FFT inspector already open", async () => {
+    const { workspace, render, dispose } = setup();
+    workspace.reset("analyze-tab:x");
+    workspace.registerSource({
+      id: "data", kind: "standalone-file", label: "ringdown", path: "/test.zarr", format: "zarr_v2",
+    }, { select: false });
+    const instance = workspace.createDraftInstance({
+      sourceId: "data", moduleId: "analysis.fft-spectrum", label: "FFT",
+    });
+    resources.inspect.mockClear().mockResolvedValueOnce({
+      path: "/test.zarr", format: "zarr_v2", selected_array: "m_t", total_frames: 128,
+      arrays: [{ name: "m_t", shape: [128, 1, 4, 8, 3], dtype: "<f8", size_bytes: 98304 }],
+      dt_s: 2e-12, uniform_sampling: true, nyquist_hz: 250e9, k_max_rad_per_m: 1e9,
+      cell_size_m: [2e-9, 2e-9, 1e-9], time_s_preview: [0], mean_m_preview: [[1], [0], [0.1]],
+    });
+    try {
+      await render(true);
+      expect(resources.inspect).toHaveBeenCalledTimes(1);
+      expect(workspace.get().sourceInspections.data?.status).toBe("ready");
+      expect(workspace.get().solverResults).toMatchObject([{ sourceId: "data", stageKind: "run" }]);
+      expect(workspace.get().selection).toMatchObject({ instanceId: instance.instanceId });
     } finally {
       await dispose();
     }

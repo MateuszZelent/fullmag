@@ -216,6 +216,31 @@ export function isFemNodalCatalog(
   return axisOrder === "fem_nodal";
 }
 
+/** HDF5 without a domain catalog exposes only the recorded samples.
+ * No mask, magnetic membership or physical ROI weights can be inferred from shape. */
+export function resolveInspectedTargetCatalog(
+  inspection: TrajectoryInspectWithTarget | null | undefined,
+): TrajectoryTargetCatalogWire | null {
+  if (inspection?.target_catalog) return inspection.target_catalog;
+  if (inspection?.format !== "hdf5" || inspection.synthetic_fallback) return null;
+  const samples = inspection.grid_shape?.reduce((product, n) => product * n, 1);
+  return {
+    discretization: "sample_only",
+    domain_source: "hdf5_samples_only",
+    has_verified_magnetic_domain: false,
+    coordinate_frame: "world_cartesian_m",
+    total_sample_count: samples && Number.isSafeInteger(samples) && samples > 0 ? samples : 0,
+    magnetic_sample_count: 0,
+    default_target_kind: "all_recorded_samples",
+    allowed_target_kinds: ["all_recorded_samples"],
+    supports_index_roi: false,
+    supports_physical_roi: false,
+    supports_z_slice: false,
+    objects: [], regions: [], method_support: [],
+    warnings: ["No verified magnetic mask in this HDF5 file. Only recorded samples are available."],
+  };
+}
+
 export function createDefaultTargetScopeFromCatalog(
   catalog: TrajectoryTargetCatalogWire | null | undefined,
 ): AnalysisTargetScope {

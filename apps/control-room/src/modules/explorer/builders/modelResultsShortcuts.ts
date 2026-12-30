@@ -164,6 +164,7 @@ export function buildOpenAnalyzeInputForLink(
     link.status === "partial" ? "partial" : "completed";
   const isSourceOnlyIntent =
     link.moduleId === "analysis.runs" ||
+    link.moduleId === "analysis.time-traces" ||
     ((link.moduleId === "analysis.fft-spectrum" || link.moduleId === "analysis.postprocess") &&
       (!link.stageKind || TIME_DOMAIN_STAGE_KINDS.has(link.stageKind)));
   return {
@@ -257,6 +258,7 @@ function formatStageResultBadgeLabel(
     return pointCount ? `${pointCount} pts ↗` : "M(H) loop ↗";
   }
   if (
+    target.moduleId === "analysis.time-traces" ||
     target.moduleId === "analysis.fft-spectrum" ||
     target.moduleId === "analysis.postprocess"
   ) {
@@ -754,7 +756,7 @@ function resolveShortcutStatus(
     return null;
   }
 
-  if (moduleId === "analysis.fft-spectrum" || moduleId === "analysis.postprocess") {
+  if (moduleId === "analysis.time-traces" || moduleId === "analysis.fft-spectrum" || moduleId === "analysis.postprocess") {
     // Only dynamic time-domain stages or explicit trajectory archives (.zarr/.h5,
     // excluding internal modal field stores like eigen/mode_fields.zarr) populate
     // the "Time-Domain .zarr / .h5" shortcut. Static equilibrium `relax` keeps
@@ -794,7 +796,7 @@ const PHYSICS_SHORTCUT_SPECS: readonly PhysicsShortcutSpec[] = [
     idSuffix: "postprocess",
     label: "Time-Domain .zarr / .h5",
     icon: "database",
-    moduleId: "analysis.fft-spectrum",
+    moduleId: "analysis.time-traces",
   },
 ];
 

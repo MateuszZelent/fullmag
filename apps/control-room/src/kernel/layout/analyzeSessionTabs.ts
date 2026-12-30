@@ -407,6 +407,26 @@ export function isValidPersistedTab(value: unknown): value is AnalyzeSessionTab 
   );
 }
 
+// Only configuration survives a page reload. A tab switch within the same
+// runtime keeps its payload leases and must not go through this path.
+function restoreStoredWorkspace(workspace: AnalyzeWorkspaceState): AnalyzeWorkspaceState {
+  function restore<T extends AnalysisInstance | AnalyzeWorkspaceState["analyticalModels"][number]>(item: T): T {
+    if (item.status === "draft" || item.status === "failed") return item;
+    return {
+      ...item,
+      activeAttempt: null,
+      resultDatasetId: null,
+      status: "stale",
+      staleReason: item.staleReason ?? "Results are no longer in memory. Compute again to view them.",
+    };
+  }
+  return {
+    ...workspace,
+    instances: workspace.instances.map(restore),
+    analyticalModels: workspace.analyticalModels.map(restore),
+  };
+}
+
 function readStoredTabs(): PersistedAnalyzeSessionTabs | null {
   if (typeof window === "undefined") return null;
   try {
@@ -423,7 +443,7 @@ function readStoredTabs(): PersistedAnalyzeSessionTabs | null {
           ...tab,
           customTitle: Boolean(tab.customTitle),
           analysisState,
-          workspaceState: buildInitialWorkspaceState(analysisState, tab.workspaceState),
+          workspaceState: restoreStoredWorkspace(buildInitialWorkspaceState(analysisState, tab.workspaceState)),
           leftDrawerView: normalizeAnalyzeLeftDrawerView(tab.leftDrawerView),
           rightAnalyzeToolActive: Boolean(tab.rightAnalyzeToolActive),
         };

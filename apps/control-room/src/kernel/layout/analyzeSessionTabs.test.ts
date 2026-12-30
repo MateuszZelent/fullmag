@@ -5,7 +5,7 @@ import type { AnalysisSource } from "../analysis/analysisContextTypes";
 import { projectSolverResults } from "../analysis/workspace/solverResultsProjection";
 import { analyzeWorkspaceStore } from "../analysis/workspace/analyzeWorkspaceStore";
 import { analyzeShellState } from "./analyzeShellState";
-import { analyzeSessionTabs } from "./analyzeSessionTabs";
+import { ANALYZE_SESSION_TABS_STORAGE_KEY, analyzeSessionTabs } from "./analyzeSessionTabs";
 import { homeView } from "./homeView";
 import { instanceTabs } from "./instanceTabs";
 
@@ -43,6 +43,39 @@ afterEach(() => {
 });
 
 describe("analyzeSessionTabs", () => {
+  it("does not claim in-memory results or running jobs survived a full page reload", () => {
+    const data = new Map<string, string>();
+    const storage = {
+      setItem: (key: string, value: string) => data.set(key, value),
+      getItem: (key: string) => data.get(key) ?? null,
+      removeItem: (key: string) => data.delete(key),
+    };
+    vi.stubGlobal("window", { sessionStorage: storage });
+    try {
+      const tab = analyzeSessionTabs.openNew({ mode: "standalone-folder" });
+      const instance = analyzeWorkspaceStore.createDraftInstance({
+        moduleId: "analysis.fft-spectrum", label: "FFT A", draftParams: { window: "hann" },
+      });
+      const model = analyzeWorkspaceStore.createAnalyticalModelInstance({
+        modelId: "fmr.kittel", label: "FMR", formulationId: "uniform_saturated",
+      });
+      const state = {
+        ...analyzeWorkspaceStore.getWorkspaceState(),
+        instances: [{ ...instance, status: "ready", resultDatasetId: "missing-payload" }],
+        analyticalModels: [{ ...model, status: "running" }],
+      };
+      analyzeSessionTabs.resetForTests();
+      storage.setItem(ANALYZE_SESSION_TABS_STORAGE_KEY, JSON.stringify({ tabs: [{ ...tab, workspaceState: state }] }));
+      const restored = analyzeSessionTabs.getSnapshot().tabs[0]?.workspaceState;
+      expect(restored?.instances[0]).toMatchObject({
+        status: "stale", resultDatasetId: null, draftParams: { window: "hann" },
+      });
+      expect(restored?.analyticalModels[0]).toMatchObject({ status: "stale", activeAttempt: null });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("isolates live stages, archive inspections, and save targets across a round trip", () => {
     const store = analyzeWorkspaceStore;
     store.reset("live-scope");

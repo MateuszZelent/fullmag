@@ -38,6 +38,7 @@ import {
 } from "@/shared/domain/analysis/analyticalStudyModel";
 import {
   formatTargetScopeSummary,
+  resolveInspectedTargetCatalog,
   type TrajectoryInspectWithTarget,
   type TrajectoryPostprocessResultWithTarget,
 } from "@/shared/domain/analysis/targetScopeModel";
@@ -50,13 +51,13 @@ import {
   AnalyzeInstanceInspector,
   type AnalyzeInstanceInspectorExtensions,
 } from "./AnalyzeInstanceInspectorSpec";
+import { AnalyzeAnalyticalModelInspector } from "./AnalyzeModelAndMetaSpecs";
 import {
-  AnalyzeAnalyticalModelInspector,
   AnalyzeEmptyInspector,
   AnalyzeFolderInspector,
   AnalyzeReferenceInspector,
   AnalyzeSolverResultInspector,
-} from "./AnalyzeModelAndMetaSpecs";
+} from "./AnalyzeTreeInspectors";
 import { AnalyzeSourceInspector } from "./AnalyzeSourceInspectorSpec";
 import {
   buildAnalyticalModelRecipeFallbackSpec,
@@ -211,21 +212,24 @@ function AnalyzeStudioInspectorBody({
   // Read-only lazy `inspectTrajectory` backfill when an instance's source was restored
   // (e.g. from sidecar) without `targetCatalog` populated yet — ZERO compute requests.
   const activeInstanceSourceId = activeInstance?.sourceId ?? null;
-  const activeSourceHasTargetCatalog = Boolean(
-    activeInstanceSourceId &&
-      state.sourceInspections[activeInstanceSourceId]?.targetCatalog,
-  );
+  const inspectionRecord = activeInstanceSourceId ? state.sourceInspections[activeInstanceSourceId] : undefined;
+  // The archive bridge owns standalone inspections, including dataset discovery.
+  // An Inspector-only response must never replace a pending or newer record.
+  const archiveOwnsRead = state.documentOwnerKey?.startsWith("analyze-tab:") &&
+    state.sources.some((source) => source.id === activeInstanceSourceId && source.kind === "standalone-file");
   const activeInstanceTrajPath = activeInstance
     ? resolveTrajectoryPathForInstance(activeInstance, state)
     : null;
 
   useEffect(() => {
-    if (!api || !activeInstanceSourceId || activeSourceHasTargetCatalog || !activeInstanceTrajPath) {
-      return;
-    }
-    const dedupeKey = `${activeInstanceSourceId}:${activeInstanceTrajPath}`;
-    if (inspectedSourcePathsRef.current.has(dedupeKey)) return;
-    inspectedSourcePathsRef.current.add(dedupeKey);
+    if (!api || !activeInstanceSourceId || !activeInstanceTrajPath || archiveOwnsRead ||
+        inspectionRecord?.status === "inspecting" || inspectionRecord?.trajectoryInspect ||
+        inspectionRecord?.targetCatalog) return;
+    const generation = workspace.getResetGeneration();
+    const inspectedPaths = inspectedSourcePathsRef.current;
+    const dedupeKey = `${generation}:${activeInstanceSourceId}:${activeInstanceTrajPath}`;
+    if (inspectedPaths.has(dedupeKey)) return;
+    inspectedPaths.add(dedupeKey);
 
     const controller = new AbortController();
     const client = createTrajectoryPostprocessingClient({
@@ -237,11 +241,12 @@ function AnalyzeStudioInspectorBody({
       .inspectTrajectory({ path: activeInstanceTrajPath }, { signal: controller.signal })
       .then((inspectedRaw) => {
         if (controller.signal.aborted) {
-          inspectedSourcePathsRef.current.delete(dedupeKey);
+          inspectedPaths.delete(dedupeKey);
           return;
         }
         const inspected = inspectedRaw as TrajectoryInspectWithTarget;
         const latest = workspace.get().sourceInspections[activeInstanceSourceId];
+        if (latest !== inspectionRecord || generation !== workspace.getResetGeneration()) return;
         workspace.setSourceInspection(activeInstanceSourceId, {
           status: latest?.status ?? "ready",
           capabilities: latest?.capabilities ?? null,
@@ -257,7 +262,7 @@ function AnalyzeStudioInspectorBody({
           errorMessage: latest?.errorMessage ?? null,
           trajectoryPath: activeInstanceTrajPath,
           trajectoryInspect: inspected,
-          targetCatalog: inspected.target_catalog ?? null,
+          targetCatalog: resolveInspectedTargetCatalog(inspected),
           simulationProvenance: inspected.simulation_provenance ?? null,
           metadata: {
             ...(latest?.metadata ?? {}),
@@ -271,16 +276,18 @@ function AnalyzeStudioInspectorBody({
         });
       })
       .catch(() => {
-        inspectedSourcePathsRef.current.delete(dedupeKey);
+        inspectedPaths.delete(dedupeKey);
       });
 
     return () => {
       controller.abort();
+      inspectedPaths.delete(dedupeKey);
     };
   }, [
     activeInstanceSourceId,
     activeInstanceTrajPath,
-    activeSourceHasTargetCatalog,
+    archiveOwnsRead,
+    inspectionRecord,
     api,
     workspace,
   ]);

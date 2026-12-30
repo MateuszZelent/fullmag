@@ -12,7 +12,11 @@ import {
   type ControlRoomApiTargetLike,
   type TrajectoryInspectRequest,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
-import type { TrajectoryInspectWithTarget } from "@/shared/domain/analysis/targetScopeModel";
+import {
+  createDefaultTargetScopeFromCatalog,
+  resolveInspectedTargetCatalog,
+  type TrajectoryInspectWithTarget,
+} from "@/shared/domain/analysis/targetScopeModel";
 
 import {
   ANALYZE_NODE_INSPECTOR_TOOL_ID,
@@ -693,7 +697,7 @@ export async function openAnalyzeSource(
     trajectoryInspect?.synthetic_fallback === true ||
       (datasets && datasets.length > 0 && datasets.every((d) => d.provenance?.isSynthetic === true)),
   );
-  const targetCatalog = trajectoryInspect?.target_catalog ?? null;
+  const targetCatalog = resolveInspectedTargetCatalog(trajectoryInspect);
   const simulationProvenance = trajectoryInspect?.simulation_provenance ?? null;
   const isFemNodal =
     sourceDiscretization(canonical) === "fem" ||
@@ -981,6 +985,9 @@ export function createAnalyzeDraftInstance(
     input.label?.trim() ||
     (registeredSource ? `${baseTitle} · ${registeredSource.label}` : baseTitle);
 
+  const targetCatalog = registeredSource && definition?.requiredDatasetKinds.includes("time_trajectory")
+    ? workspace.get().sourceInspections[registeredSource.id]?.targetCatalog
+    : null;
   const instance = workspace.createDraftInstance({
     moduleId: input.moduleId,
     label,
@@ -988,7 +995,7 @@ export function createAnalyzeDraftInstance(
     sourceRevision: resolvedRevision,
     folderId: input.folderId ?? null,
     inputBindings: explicitBindings,
-    targetScope: input.targetScope,
+    targetScope: input.targetScope ?? (targetCatalog ? createDefaultTargetScopeFromCatalog(targetCatalog) : undefined),
     draftParams: {
       ...(definition?.defaultDraftParams ?? {}),
       ...(input.draftParams ?? {}),
@@ -1401,6 +1408,56 @@ export async function openAnalyzeForSource(
   const store = deps.analysisContext ?? analysisContextStore;
   const normalizedSource = normalizeActiveStudySourceForApi(input.source, deps.api);
   const isTargetStillCurrent = captureGuardSnapshot(workspace, store, normalizedSource, deps);
+
+  // Explorer and Study link to an authored stage. Such a shortcut has no
+  // independent result dataset and must not allocate a postprocessing instance.
+  const stageId = input.focus?.stageId;
+  if (input.source.kind === "active-study" && normalizedSource.kind === "active-study" &&
+      stageId && normalizedSource.stageId === stageId &&
+      input.moduleId && !input.activeResultFieldRef && !input.derivedDatasetId && !input.datasetRevision &&
+      !input.parametricCubeDatasetId && !input.viewId && !input.instanceId &&
+      ((input.openIntent === "open-source" && input.moduleId === "analysis.time-traces") ||
+       (input.openIntent === "open-result" && input.resultId === `${input.moduleId}:${stageId}`))) {
+    const activeSession = deps.api?.getActiveSessionId?.();
+    const scope = deps.api?.getSessionScopeKey?.();
+    const origin = extractActiveStudySourceIdentity(input.source);
+    if ((activeSession && normalizedSource.sessionId !== activeSession) ||
+        (scope && origin.sessionScopeKey && scope !== origin.sessionScopeKey)) {
+      return { source: normalizedSource, moduleId: input.moduleId, cancelled: true };
+    }
+
+    const current = workspace.get();
+    const implicitRun = normalizedSource.runId === "current";
+    const sourceId = implicitRun
+      ? current.solverResults.find((node) => !node.isArchiveBacked && node.stageId === stageId)?.sourceId
+      : normalizedSource.id;
+    const existing = current.sources.find((source) => source.id === sourceId &&
+      source.kind === "active-study" && source.sessionId === normalizedSource.sessionId &&
+      (!scope || extractActiveStudySourceIdentity(source).sessionScopeKey === scope));
+    const source = existing ?? workspace.registerSource({
+      ...normalizedSource,
+      // Stage identity belongs to the selection, so one run can serve many stages.
+      stageId: undefined,
+      ...(implicitRun ? {
+        id: buildActiveStudySourceId({
+          apiBaseUrl: deps.api?.getBaseUrl?.() ?? origin.apiBaseUrl,
+          sessionId: normalizedSource.sessionId,
+          sessionScopeKey: scope ?? origin.sessionScopeKey,
+          runId: "pending-study",
+        }),
+        runId: "pending-study",
+      } : {}),
+    }, { select: false, replacePending: true });
+    workspace.clearOpenNotice();
+    workspace.select({ kind: "solver-result", sourceId: source.id, stageId });
+    store.applyOpenTarget({
+      source, moduleId: input.moduleId, focus: input.focus,
+      viewSurface: input.viewSurface ?? "charts", splitMode: input.splitMode ?? "solo",
+      rightToolId: input.rightToolId, activeResultFieldRef: null, availableSpatialQuantities: [],
+    });
+    activateAnalyzeSurface(deps.layout);
+    return { source, moduleId: input.moduleId, instanceId: null };
+  }
 
   // Explicit intent dispatch first
   if (input.openIntent === "open-source") {
