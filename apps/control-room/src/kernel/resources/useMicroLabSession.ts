@@ -1159,7 +1159,7 @@ class AccountSession {
         const msg =
           error instanceof ControlRoomApiError &&
           error.code === "microlab_study_sweep_run_not_found"
-            ? "Selective shard retry is available for pools launched from a Study Sweep DAG (Simulation → Compute Engine), not legacy manual script template pools."
+            ? "Selective shard retry is available for pools launched from a Study Sweep DAG (Study → Compute Engine), not legacy manual script template pools."
             : error instanceof ControlRoomApiError
               ? error.message
               : "Could not retry failed sweep shards.";

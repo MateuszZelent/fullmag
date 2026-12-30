@@ -19,6 +19,7 @@ async function hashes() {
     stage_recovery: sha(await readFile(new URL("./lib/stage-recovery-browser.mjs", import.meta.url))),
     request_budget: sha(await readFile(new URL("./lib/inspector-request-budget.mjs", import.meta.url))),
     microlab_fixture: sha(await readFile(new URL("./lib/microlab-device-fixture.mjs", import.meta.url))),
+    workspace_navigation: sha(await readFile(new URL("./lib/workspace-navigation-browser.mjs", import.meta.url))),
     session_errors: sha(await readFile(new URL("./lib/session-error-history-fixture.mjs", import.meta.url))),
     commit_trace: sha(await readFile(new URL("./lib/inspector-commit-trace.mjs", import.meta.url))),
   };

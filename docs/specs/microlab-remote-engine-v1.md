@@ -9,7 +9,7 @@ pojawiają się po włączeniu MicroLaba w ustawieniach. Do zajęcia zasobów tr
 się zalogować i samodzielnie wybrać projekt. Pole wyszukiwania obsługuje
 filtrowanie klawiaturą.
 
-W oknie **Simulation → Compute Engine** wybierz miejsce obliczeń.
+W oknie **Study → Compute Engine** wybierz miejsce obliczeń.
 
 - **Local** uruchamia zwykłe obliczenie interaktywne na tym komputerze.
 - **PCSS** przekazuje całe aktywne badanie do jednego procesu Fullmaga.
@@ -17,8 +17,9 @@ W oknie **Simulation → Compute Engine** wybierz miejsce obliczeń.
   dotyczy identyfikatorów etapów tej sesji. Zmiana sesji nie przenosi
   przypisania do innego modelu o podobnych nazwach.
 
-**Apply** zapisuje konfigurację. **Compute** i **F5** uruchamiają tę samą
-komendę. Fullmag odczytuje identyfikator sesji, rewizję sceny i zapisane
+**Apply** zapisuje konfigurację. Przycisk **Compute** i pozycja **Study → Compute Study**
+wywołują tę samą komendę. F5 odświeża stronę.
+Fullmag przy zgłoszeniu odczytuje identyfikator sesji, rewizję sceny i zapisane
 ustawienia. Przy zmianie sceny lub ustawień w trakcie zgłaszania trzeba
 odświeżyć wybór. Jedno zgłoszenie ma jeden UUID, również przy ponowieniu
 po utracie odpowiedzi. Stan kolejki, wyniki, błąd oraz dostępne działania
@@ -142,7 +143,7 @@ lub sekwencji etapów. Obowiązuje również walidacja konkretnego modelu.
    Identyfikator Slurma pojawi się
    po wysłaniu zadania na klaster. Po utracie odpowiedzi ponów zapisane
    zgłoszenie z tym samym UUID.
-2. Otwórz lokalną symulację A. W **Simulation → Compute Engine** wybierz
+2. Otwórz lokalną symulację A. W **Study → Compute Engine** wybierz
    **PCSS → Shared runner** i odpowiedni przydział. **Apply** przypisze go
    tylko do A. Powtórz wybór w symulacji B. Obie sesje mają osobne identyfikatory
    i własne katalogi wyników.

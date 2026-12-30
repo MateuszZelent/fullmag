@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DiscoveredInstance, SessionListResource } from "../api/apiTypes";
+import { resolveApiInstancePin } from "../api/apiInstancePin";
 import { SESSIONS_PATH } from "../api/apiPaths";
 import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
@@ -19,6 +20,7 @@ import { homeView } from "./homeView";
 import { microLabModule } from "../remote/microLabModule";
 import { remoteBackends } from "../remote/remoteBackends";
 import { installSimulationPreparationTestDom } from "./simulationPreparationTestDom.test-support";
+import desktopRoutes from "./tabRoutes.desktop.json";
 import { TabRouteSync } from "./TabRouteSync";
 import { LayoutController } from "./LayoutController";
 import { sessionSwitchBlocked } from "./workspaceHistory";
@@ -79,12 +81,56 @@ describe("tab addresses", () => {
     for (const pathname of ["/", "/workspace", "/instance/99999", "/session/%E0%A4%A", "/unknown"]) {
       expect(parseTabRoute(pathname, "")).toEqual({ kind: "default" });
     }
-    expect(parseTabRoute("/session/x", "?port=0")).toEqual({ kind: "session", slug: "x", port: null });
 
     expect(formatTabRoute({ kind: "home" })).toBe("/home");
     expect(formatTabRoute({ kind: "session", slug: "rings-fdm", port: null })).toBe("/session/rings-fdm");
     expect(formatTabRoute({ kind: "session", slug: "rings-fdm", port: 3219 })).toBe("/session/rings-fdm?port=3219");
     expect(formatTabRoute({ kind: "instance", port: 3201 })).toBe("/instance/3201");
+  });
+
+  it.each(desktopRoutes)("keeps the launcher pin when opening %s", (path) => {
+    const pin = "11111111-1111-4111-8111-111111111111";
+    const target = new URL(path, "http://127.0.0.1:8083");
+    const route = parseTabRoute(target.pathname, target.search);
+    if (route.kind === "default") throw new Error(`Missing route for ${path}`);
+    const url = new URL(tabRouteHref(route, `?fullmag_api_instance=${pin}&port=3222&tab=old`), target);
+    expect(resolveApiInstancePin(url.search)).toBe(pin);
+    expect(parseTabRoute(url.pathname, url.search)).toEqual(route);
+    url.searchParams.delete("fullmag_api_instance");
+    expect(url.pathname + url.search).toBe(path);
+  });
+
+  it("rejects malformed or conflicting peer addresses without choosing a local namesake", () => {
+    for (const search of ["?port=0", "?port=65536", "?port=", "?port=3201&port=3202", "?port=3201&port=3201"]) {
+      expect(parseTabRoute("/session/rings", search)).toEqual({ kind: "home" });
+    }
+    expect(parseTabRoute("/session/rings/3dview", "?port=3201")).toEqual({ kind: "home" });
+    expect(parseTabRoute("/instance/3201", "?port=3202")).toEqual({ kind: "home" });
+  });
+
+  it("never embeds its own page outside the discovery port window", () => {
+    for (const address of ["/instance/3301", "/session/rings?port=3301"]) {
+      const url = new URL(address, "http://127.0.0.1:3301");
+      const route = parseTabRoute(url.pathname, url.search);
+      const context = { currentSessionName: null, pagePort: 3301 };
+      expect(resolveTabRoute(route, { ...context, instances: [] })).toEqual({ kind: "home" });
+      expect(resolveTabRoute(route, { ...context, instances: null })).toEqual({ kind: "home" });
+    }
+  });
+
+  it("excludes this API and refuses ambiguous names across peers", () => {
+    const context = {
+      currentSessionName: null,
+      instances: [instance(3201, "Local", true), instance(3202, "Rings"), instance(3203, "Rings")],
+    };
+    for (const path of ["/instance/3201", "/session/local?port=3201", "/session/rings"]) {
+      const url = new URL(path, "http://localhost:3201");
+      const route = parseTabRoute(url.pathname, url.search);
+      expect(resolveTabRoute(route, { ...context, instances: null })).toBe("wait");
+      expect(resolveTabRoute(route, context)).toEqual({ kind: "home" });
+    }
+    expect(resolveTabRoute(parseTabRoute("/session/rings", "?port=3202"), context))
+      .toEqual({ kind: "instance", port: 3202 });
   });
 
   it("addresses independent preview tabs by ID and falls back after close", () => {
