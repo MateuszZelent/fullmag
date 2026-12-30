@@ -10,7 +10,7 @@ import {
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
 import { useOptionalKernel } from "@/kernel/KernelContext";
-import { extractFftFieldView, readFftField } from "@/shared/analysis/fftFieldOutput";
+import { extractFftFieldView, fftFieldViewId, readFftField } from "@/shared/analysis/fftFieldOutput";
 import { FftSpatialModeView, type FftSpatialPayload } from "@/shared/analysis/FftSpatialModeView";
 import { createTrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
@@ -55,37 +55,38 @@ export function SpaceTimeFftWorkspace({
     if (!instance || !kernel?.api || !data || !parent || instance.status !== "ready") return null;
     const frequencyHz = data.frequenciesHz[bin];
     const sampleId = `frequency-bin:${bin}`;
-    const saved = instance.views.find((view) => view.sampleId === sampleId);
-    const cached = saved && readFftField(registry, parent, instance, saved);
-    const open = async () => {
-      if (cached && saved) {
-        workspace.selectInstanceView(instance.instanceId, saved.viewId);
-        return;
-      }
+    const extract = async (volume: boolean) => {
       setProfileError(null);
       setExtracting(true);
       try {
         const client = createTrajectoryPostprocessingClient({
           api: kernel.api, sessionless: parent.parentSourceKind !== "active-study", fallbackToLocal: false,
         });
-        await extractFftFieldView(workspace, registry, instance, parent, client, { sampleId, frequencyHz }, false);
+        await extractFftFieldView(workspace, registry, instance, parent, client, { sampleId, frequencyHz }, false, volume);
       } catch (error) {
         setProfileError(error instanceof Error ? error.message : String(error));
       } finally {
         setExtracting(false);
       }
     };
-    return (
-      <Button
-        disabled={extracting}
-        size="sm"
-        title="Use the original trajectory at this frequency. All wavevectors contribute to the field."
-        variant="secondary"
-        onClick={() => void open()}
-      >
-        {extracting ? "Extracting…" : cached ? "Open profile" : "Extract profile"} · all k
-      </Button>
-    );
+    const action = (volume: boolean) => {
+      const viewId = fftFieldViewId(sampleId, volume);
+      const saved = instance.views.find((view) => view.viewId === viewId);
+      const cached = saved && readFftField(registry, parent, instance, saved);
+      const label = volume ? "3D volume" : "profile";
+      return (
+        <Button
+          disabled={extracting}
+          size="sm"
+          title="Use the original trajectory at this frequency. All wavevectors contribute to the field."
+          variant="secondary"
+          onClick={() => cached ? workspace.selectInstanceView(instance.instanceId, viewId) : void extract(volume)}
+        >
+          {extracting ? "Extracting…" : `${cached ? "Open" : "Extract"} ${label}`} · all k
+        </Button>
+      );
+    };
+    return <>{action(false)}{(data.result.effective_grid_shape?.[2] ?? 0) > 1 && action(true)}</>;
   };
   const running = Boolean(instance?.activeAttempt);
   const mode = instance?.draftParams.methodId ?? instance?.draftParams.operation;

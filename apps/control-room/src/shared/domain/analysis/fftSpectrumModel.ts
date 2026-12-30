@@ -12,6 +12,7 @@ import {
   type AnalyticalReferenceBinding,
   type AnalyticalReferencePresentation,
 } from "@/kernel/analysis/workspace/analyzeWorkspaceTypes";
+import { modeChannelAxes } from "./fftModeChannels";
 import { minMaxFinite } from "@/shared/charts/ScientificEChart";
 import {
   generateTrajectoryPythonScript,
@@ -524,6 +525,12 @@ export function hasFftSpatialField(mode: FftCachedSpatialMode): boolean {
     return pointsMatch && field.pointCount > 0 && field.dtype === "complex128" && field.componentCount === 3 &&
       field.values.length === 6 * field.pointCount && field.values.every(Number.isFinite);
   }
+  try {
+    if (slice?.component) modeChannelAxes([slice.component], slice.m0_dir);
+    if (volume) modeChannelAxes(volume.components, volume.m0_dir);
+  } catch {
+    return false;
+  }
   const dimension = (n: number) => Number.isSafeInteger(n) && n > 0;
   if (slice) {
     const count = slice.nx * slice.ny;
@@ -532,7 +539,8 @@ export function hasFftSpatialField(mode: FftCachedSpatialMode): boolean {
         !slice.amplitude.every(Number.isFinite) || !slice.phase.every(Number.isFinite)) return false;
   }
   if (volume) {
-    if (!Array.isArray(volume.components) || volume.cell_size_m?.length !== 3) return false;
+    if (!Array.isArray(volume.components) || volume.cell_size_m?.length !== 3 ||
+        !volume.cell_size_m.every((v) => Number.isFinite(v) && v > 0)) return false;
     const count = volume.nx * volume.ny * volume.nz * volume.components.length;
     if (![volume.nx, volume.ny, volume.nz, volume.components.length].every(dimension) ||
         volume.focus_frequency_hz !== frequencyHz || volume.re?.length !== count || volume.im?.length !== count ||
@@ -553,16 +561,21 @@ export async function extractFftSpatialField(
   const request = { signal };
   const common = { sampleId: peak.sampleId, frequencyHz: peak.frequencyHz, resultRevision };
   let mode: FftCachedSpatialMode;
-  if (isFemNodal && client.fetchFemTrajectoryMode) {
+  if (isFemNodal) {
+    if (!client.fetchFemTrajectoryMode) throw new Error("FEM mode extraction requires the nodal mode endpoint.");
     const femMode = await client.fetchFemTrajectoryMode(spec, request);
     mode = { ...common, femMode, extractedAtIso: nowIso() };
   } else {
     const response = await client.runTrajectoryPipeline(spec, request);
     if (response.synthetic_fallback) throw new Error("Synthetic previews cannot be used as spatial FFT modes.");
+    const volume = response.mode_volumes_3d?.[0];
+    if (spec.extract_mode_3d && (!volume || volume.nz < 2)) {
+      throw new Error("No 3D volume was returned for this frequency. Check the selected Z range.");
+    }
     mode = {
       ...common,
       modeSlice2D: response.mode_slice_2d,
-      modeVolume3D: response.mode_volumes_3d?.[0],
+      modeVolume3D: spec.extract_mode_3d ? volume : undefined,
       extractedAtIso: nowIso(),
     };
   }
