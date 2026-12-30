@@ -103,6 +103,19 @@ def _relative(value):
     return path
 
 
+def _payload_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns)
+
+
+def _links(info):
+    return info.st_nlink, info.st_ctime_ns
+
+
+def _sealed_mode(record):
+    return 0o555 if record["mode"] == "100755" else 0o444
+
+
 def _verify(path, record, *, sealed):
     before = safe_path(path)
     if (record.get("mode") not in {"100644", "100755"}
@@ -110,26 +123,64 @@ def _verify(path, record, *, sealed):
             or not isinstance(record.get("sha256"), str)
             or HEX.fullmatch(record["sha256"]) is None):
         raise StoreError("artifact record is malformed")
-    if sealed and before.st_mode & 0o222:
-        raise StoreError("shared artifact is writable")
+    if sealed and stat.S_IMODE(before.st_mode) != _sealed_mode(record):
+        raise StoreError("shared artifact is writable or has unexpected permissions")
+    if not sealed and (before.st_nlink != 1 or before.st_mode & 0o7000):
+        raise StoreError("unsealed artifact must be private")
     if bool(before.st_mode & 0o111) != (record["mode"] == "100755"):
         raise StoreError("artifact execute mode differs")
-    digest = hashlib.sha256()
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
-        with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        # A restore or GC can change nlink/ctime on an already sealed file.
+        # Require a full stable pass over the original fd before admission.
+        identity = _payload_identity(before)
+        if _payload_identity(os.fstat(descriptor)) != identity:
+            raise StoreError("shared artifact was replaced before verification")
+        for _ in range(3 if sealed else 1):
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: os.read(descriptor, 1024 * 1024), b""):
                 digest.update(chunk)
-        after = os.fstat(descriptor)
+            named = safe_path(path)
+            after = os.fstat(descriptor)
+            if (identity != _payload_identity(after) or identity != _payload_identity(named)
+                    or not after.st_nlink or after.st_size != record["size"]
+                    or digest.hexdigest() != record["sha256"]):
+                raise StoreError("shared artifact changed or failed its content hash")
+            if _links(before) == _links(after) == _links(named):
+                return after
+            before = after
+        raise StoreError("shared artifact link count or ctime did not stabilize")
     finally:
         os.close(descriptor)
-    # Other groups may remove a hardlink while this sealed payload is hashed.
-    # Mode+mtime+content remain binding; link-count ctime is not a byte change.
-    signature = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns,
-                              item.st_mode if sealed else item.st_ctime_ns)
-    if (signature(before) != signature(after) or before.st_size != record["size"]
-            or digest.hexdigest() != record["sha256"]):
-        raise StoreError("shared artifact changed or failed its content hash")
+
+
+def _seal_artifact(path, record):
+    """Seal a fresh private file once. Never chmod a linked or sealed inode."""
+    original = safe_path(path)
+    writable = bool(original.st_mode & 0o222)
+    verified = _verify(path, record, sealed=not writable)
+    if _payload_identity(original) != _payload_identity(verified):
+        raise StoreError("artifact changed before sealing")
+    if not writable:
+        return verified
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        current = os.fstat(descriptor)
+        if (_payload_identity(current) != _payload_identity(verified)
+                or _links(current) != _links(verified) or current.st_nlink != 1):
+            raise StoreError("private artifact changed before sealing")
+        os.fchmod(descriptor, _sealed_mode(record))
+        os.fsync(descriptor)
+        sealed = os.fstat(descriptor)
+        expected = (current.st_dev, current.st_ino, stat.S_IFREG | _sealed_mode(record),
+                    current.st_uid, current.st_gid, current.st_size, current.st_mtime_ns)
+        if (_payload_identity(sealed) != expected or sealed.st_nlink != 1
+                or _payload_identity(safe_path(path)) != _payload_identity(sealed)):
+            raise StoreError("private artifact changed while sealing")
+        return sealed
+    finally:
+        os.close(descriptor)
 
 
 # The budget applies only to the non-destructive EX recheck. An individual
@@ -335,15 +386,17 @@ class Entry:
             for record in receipt["artifacts"]:
                 relative = _relative(record["path"])
                 source = candidate / relative
-                _verify(source, record, sealed=False)
+                sealed = _seal_artifact(source, record)
                 target = stage / relative
                 for parent in reversed(target.parents):
                     if parent != stage and stage in parent.parents:
                         mkdir(parent)
-                os.chmod(source, 0o555 if record["mode"] == "100755" else 0o444)
                 os.link(source, target, follow_symlinks=False)
-                descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+                descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
                 try:
+                    if (_payload_identity(os.fstat(descriptor)) != _payload_identity(sealed)
+                            or _payload_identity(safe_path(source)) != _payload_identity(sealed)):
+                        raise StoreError("sealed artifact changed while linking")
                     os.fsync(descriptor)
                 finally:
                     os.close(descriptor)

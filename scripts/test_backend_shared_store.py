@@ -318,6 +318,70 @@ class SharedStoreTests(unittest.TestCase):
                         store.collect(max_entries=0)
                     self.assertTrue(entry.path.exists())
 
+    def test_only_single_private_files_may_be_sealed(self):
+        for mode in (0o755, 0o500, 0o4555):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                receipt = payload(root / "group")
+                source = root / "group/bin/worker"
+                source.chmod(mode)
+                os.link(source, root / "foreign")
+                with store.claim({"source": "a"}) as entry, self.assertRaises(shared.StoreError):
+                    entry.publish(root / "group", receipt)
+                self.assertEqual((root / "foreign").stat().st_mode & 0o7777, mode)
+                self.assertIsNone(entry.read())
+
+    def test_republication_never_chmods_a_sealed_inode(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            receipt = payload(root / "group")
+            source = root / "group/bin/worker"
+            source.chmod(0o555)
+            os.link(source, root / "rollback")
+            with store.claim({"source": "a"}) as entry, \
+                    patch.object(os, "chmod", side_effect=AssertionError("chmod")), \
+                    patch.object(os, "fchmod", side_effect=AssertionError("fchmod")):
+                entry.publish(root / "group", receipt)
+                self.assertTrue(source.samefile(entry.path / "bin/worker"))
+                self.assertEqual(entry.read()["receipt"], receipt)
+
+    def test_stable_descriptor_retry_rejects_replaced_or_continuously_changing_inode(self):
+        for action in ("restore-gc", "replace", "mode", "churn"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                record = payload(root)["artifacts"][0]
+                source = root / "bin/worker"
+                source.chmod(0o555)
+                original = shared.hashlib.sha256
+                calls = []
+                def sha256():
+                    calls.append(action)
+                    if action == "churn":
+                        os.link(source, root / f"link{len(calls)}")
+                    elif action == "restore-gc":
+                        if len(calls) == 1:
+                            os.link(source, root / "restore")
+                        elif len(calls) == 2:
+                            (root / "restore").unlink()
+                    elif action == "mode":
+                        source.chmod(0o500)
+                    else:
+                        replacement = root / "replacement"
+                        replacement.write_bytes(b"binary")
+                        replacement.chmod(0o555)
+                        os.replace(replacement, source)
+                    return original()
+                with patch.object(shared.hashlib, "sha256", side_effect=sha256):
+                    if action == "restore-gc":
+                        shared._verify(source, record, sealed=True)
+                        self.assertEqual(len(calls), 3)
+                    else:
+                        with self.assertRaises(shared.StoreError):
+                            shared._verify(source, record, sealed=True)
+                        self.assertLessEqual(len(calls), 3)
+
     def test_interrupted_publish_never_exposes_partial_entry(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
