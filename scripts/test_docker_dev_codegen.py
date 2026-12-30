@@ -162,6 +162,14 @@ class DockerDevCodegenTests(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(json.loads(result.stdout)[3:],
                              ["maintain-cache","--attempt","a"*32,"--config-sha256","b"*64,"--source-root",source])
+            trial = body.replace("maintain-cache", "measure-package")
+            for profile in ("baseline-v1", "candidate-zlib-v1"):
+                result = invoke(trial + " --profile '" + profile + "'")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)[3:],
+                                 ["measure-package","--attempt","a"*32,"--config-sha256","b"*64,
+                                  "--source-root",source,"--profile",profile])
+            self.assertEqual(invoke(trial + " --profile 'arbitrary'").returncode, 2)
             for rejected in (body+"; true",body+" --max-shared-entries '1'",body.replace("a"*32,"a"*31)):
                 with self.subTest(rejected=rejected):
                     result=invoke(rejected)

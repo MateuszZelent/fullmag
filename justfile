@@ -7981,6 +7981,10 @@ docker-dev-cancel-preclaim source_root backend_container_id image_id candidate_b
 docker-dev-maintain-cache attempt config_sha256 source_root:
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" maintain-cache --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}}
 
+# Measure a private copy without publishing a package or changing the running API.
+docker-package-trial attempt config_sha256 source_root profile="baseline-v1":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" measure-package --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --profile {{quote(profile)}}
+
 # Prepare one frozen junction-refinement input through the public CLI; no Submit or Solve.
 docker-dev-gsg-mesh-prepare source_root attempt config_sha256 level:
     @{{storage_python}} "{{repo_root}}/scripts/docker_gsg_mesh_preparation.py" --source-root {{quote(source_root)}} --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --level {{quote(level)}}

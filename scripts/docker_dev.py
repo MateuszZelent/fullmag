@@ -2738,6 +2738,11 @@ def _parser() -> argparse.ArgumentParser:
     maintenance.add_argument("--source-root", type=Path, required=True)
     maintenance.add_argument("--max-shared-entries", type=int, default=8)
     maintenance.add_argument("--max-shared-bytes", type=int, default=64 * 1024**3)
+    trial = subparsers.add_parser("measure-package", help="measure a private copy under the pinned DEV group lease")
+    trial.add_argument("--attempt", required=True)
+    trial.add_argument("--config-sha256", required=True)
+    trial.add_argument("--source-root", type=Path, required=True)
+    trial.add_argument("--profile", required=True, choices=("baseline-v1", "candidate-zlib-v1"))
     idle_restart = subparsers.add_parser("restart-idle-volume", help="Restart the pinned healthy backend only while no session is active")
     idle_restart.add_argument("--attempt", required=True)
     idle_restart.add_argument("--config-sha256", required=True)
@@ -3335,7 +3340,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.action == "refresh-frontend-volume":
             from docker_volume_dev import refresh_frontend
             refresh_frontend(args)
-        elif args.action == "maintain-cache":
+        elif args.action in ("maintain-cache", "measure-package"):
             from docker_volume_cache_maintenance import maintain
             return maintain(args)
         elif args.action == "restart-idle-volume":

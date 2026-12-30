@@ -51,24 +51,37 @@ def maintain(args):
             raise BuildControlError("Backend image inspection is ambiguous")
         _validate_retained_service(document, actual, "backend", image[0]["Config"])
 
-    with control.operation("cache-maintenance", {"attempt": args.attempt,
+    trial = args.profile if getattr(args, "action", "") == "measure-package" else None
+    with control.operation("cache-maintenance", {"attempt": args.attempt, "trial_profile": trial,
             "config_sha256": args.config_sha256, "backend_container": backend_id},
             minimum_free_bytes=MIN_FREE_CONTROL_BYTES) as operation:
         attest()
-        result = run_guest_maintenance(operation, backend_id,
-            max_shared_entries=args.max_shared_entries, max_shared_bytes=args.max_shared_bytes)
+        if trial:
+            result = run_guest_maintenance(operation, backend_id, trial=trial)
+            if result["state"] == "measured":
+                if result.get("source_receipt_sha256") != previous.get("backend_build_receipt_sha256"):
+                    raise BuildControlError("Measured package differs from the pinned development receipt")
+                attest()
+                print(json.dumps(result, sort_keys=True))
+        else:
+            result = run_guest_maintenance(operation, backend_id,
+                max_shared_entries=args.max_shared_entries, max_shared_bytes=args.max_shared_bytes)
         control.write(operation["root"] + "/result.json", result)
         deferred = result["state"] == "deferred-busy"
         operation["receipt"].update(state="failed-confirmed" if deferred else "succeeded", result=result)
     return 75 if deferred else 0
 
 
-def run_guest_maintenance(operation, backend_id, *, max_shared_entries=8, max_shared_bytes=64 * 1024**3):
+def run_guest_maintenance(operation, backend_id, *, max_shared_entries=8, max_shared_bytes=64 * 1024**3, trial=None):
     """Run after API readiness under the existing group lease, without stopping it."""
     command = [*docker_argv("exec"), backend_id, "/usr/local/bin/python3", "-B",
                "/opt/fullmag/backend_dev.py", "maintain-packages",
                "--max-shared-entries", str(max_shared_entries),
                "--max-shared-bytes", str(max_shared_bytes)]
+    if trial is not None:
+        if trial not in ("baseline-v1", "candidate-zlib-v1"):
+            raise BuildControlError("Unknown private package trial profile")
+        command = command[:command.index("maintain-packages")] + ["measure-package", "--profile", trial]
     # No client timeout: killing Docker exec would not prove the guest
     # stopped. Interruptions retain the durable unknown-outcome lease.
     operation["daemon_pending"] = True
@@ -89,6 +102,15 @@ def run_guest_maintenance(operation, backend_id, *, max_shared_entries=8, max_sh
         result = json.loads(bytes(tail).splitlines()[-1])
     except (ValueError, IndexError):
         result = None
+    if trial:
+        if code == 75:
+            return {"schema": "fullmag.dev-package-trial.v1", "state": "deferred-busy"}
+        if (not isinstance(result, dict) or result.get("schema") != "fullmag.dev-package-trial.v1"
+                or result.get("strategy") != trial.removesuffix("-v1") or result.get("state") != "measured"
+                or result.get("published") is not False or result.get("qualification") != "NOT VERIFIED"
+                or not re.fullmatch("[a-f0-9]{64}", str(result.get("source_receipt_sha256")))):
+            raise BuildControlError("Package trial result is invalid")
+        return result
     valid = isinstance(result, dict) and result.get("schema") == "fullmag.package-maintenance.v1"
     if code == 75 and not valid:
         return {"schema": "fullmag.package-maintenance.v1", "state": "deferred-busy",
