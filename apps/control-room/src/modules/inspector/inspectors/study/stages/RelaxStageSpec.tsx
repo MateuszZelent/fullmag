@@ -821,7 +821,6 @@ function RelaxStageInspectorPanelView({
       },
     }),
     [
-      baseline,
       importedNewton,
       index,
       initialChoice,
