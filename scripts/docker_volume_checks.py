@@ -358,6 +358,9 @@ ANTENNA_COMMANDS = (
 
 
 WOODPILE_TESTS = (
+    'src/kernel/commands/CommandFeedbackController.test.ts',
+    'src/kernel/runtime/studyRuntimeCommandContributions.test.ts',
+    'src/modules/inspector/inspectors/study/stages/SweepLoopStageSpec.test.tsx',
     'src/shared/domain/mesh/qualityStatistics.test.ts',
     'src/modules/inspector/panels/StudyStageAuthoringModel.test.ts',
     'src/kernel/api/codecs/fieldVectorCodec.test.ts',
@@ -425,6 +428,10 @@ WOODPILE_TESTS = (
     'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
 )
 WOODPILE_FILES = (
+    'src/kernel/runtime/studyRuntimeCommandContributions.ts',
+    'src/modules/inspector/inspectors/study/stages/SweepLoopStageSpec.tsx',
+    'src/modules/inspector/inspectors/study/stages/SweepCasePreviewTable.tsx',
+    'src/modules/inspector/inspectors/study/stages/SweepLoopStageEditors.tsx',
     'src/modules/inspector/inspectors/mesh/SharedDomainMeshSpec.tsx',
     'src/modules/inspector/panels/mesh-details/MeshQualityAndHistorySpecViews.tsx',
     'src/shared/domain/mesh/meshBuildHistory.ts',
