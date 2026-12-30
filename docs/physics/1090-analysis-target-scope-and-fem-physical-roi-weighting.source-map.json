@@ -1,0 +1,418 @@
+{
+  "document": {
+    "path": "docs/physics/1090-analysis-target-scope-and-fem-physical-roi-weighting.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Continuous-weight FEM temporal FFT does not yet have a CUDA kernel; forced GPU fails closed with gpu_unsupported_for_operation without CPU fallback. Weighted FEM dispersion supports CUDA cuBLAS ZGEMM separately."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-target-fdm-mask",
+      "symbols": [
+        "c_cell",
+        "x_0",
+        "i_x",
+        "i_y",
+        "i_z",
+        "d_x",
+        "d_y",
+        "d_z",
+        "M_cell",
+        "ind_dom",
+        "ind_idx",
+        "ind_box"
+      ],
+      "sources": [
+        "zarr-target-writer",
+        "zarr-target-payload",
+        "fdm-target-resolve",
+        "schema-pipeline-spec",
+        "native-fft-bridge",
+        "native-cpp-fft"
+      ]
+    },
+    {
+      "id": "eq-target-fem-submesh",
+      "symbols": [
+        "w_i",
+        "Omega_A",
+        "Omega_B",
+        "i",
+        "N_v"
+      ],
+      "sources": [
+        "fem-mag-node-set",
+        "fem-lumped-ref",
+        "fem-target-resolve",
+        "fem-target-weights"
+      ]
+    },
+    {
+      "id": "eq-target-fem-clipped-weight",
+      "symbols": [
+        "w_i",
+        "K_e",
+        "T_dom",
+        "S_q",
+        "B_roi",
+        "phi_i",
+        "W_tot",
+        "N_v",
+        "Omega_dom",
+        "w_tilde_i"
+      ],
+      "sources": [
+        "fem-lumped-ref",
+        "fem-roi-clip",
+        "fem-target-weights"
+      ]
+    },
+    {
+      "id": "eq-target-fem-tet4-exact",
+      "symbols": [
+        "S_q",
+        "vol_Sq",
+        "phi_a",
+        "x_bar_Sq",
+        "q_r"
+      ],
+      "sources": [
+        "fem-lumped-ref",
+        "fem-roi-clip",
+        "fem-target-weights"
+      ]
+    },
+    {
+      "id": "eq-target-weighted-transverse-basis",
+      "symbols": [
+        "m0_bar",
+        "I_active",
+        "w_tilde_i",
+        "m_i",
+        "t_0",
+        "m0_hat",
+        "e1_hat",
+        "e2_hat"
+      ],
+      "sources": [
+        "masked-transverse-basis",
+        "native-fft-bridge",
+        "native-cpp-fft"
+      ]
+    },
+    {
+      "id": "eq-target-weighted-fft",
+      "symbols": [
+        "m_bar_c",
+        "t",
+        "I_active",
+        "w_tilde_i",
+        "m_ic",
+        "S_psd2",
+        "f_k",
+        "S_i",
+        "A_2",
+        "A_i"
+      ],
+      "sources": [
+        "fem-weighted-fft",
+        "native-fft-bridge",
+        "native-cpp-fft"
+      ]
+    },
+    {
+      "id": "eq-target-fem-dispersion-weighted",
+      "symbols": [
+        "S_fem",
+        "f_k",
+        "k_vec",
+        "c",
+        "I_active",
+        "w_tilde_i",
+        "r_i",
+        "m_tilde_ic"
+      ],
+      "sources": [
+        "native-cpp-fem-disp",
+        "native-disp-bridge",
+        "native-cpp-disp"
+      ]
+    }
+  ],
+  "symbols": [
+    {"id": "x_0", "latex": "\\mathbf{x}_0", "meaning": "Dolny narożnik siatki FDM w układzie świata", "si_unit": "\\mathrm{m}"},
+    {"id": "d_x", "latex": "d_x", "meaning": "Krok przestrzenny siatki FDM wzdłuż osi $x$", "si_unit": "\\mathrm{m}"},
+    {"id": "d_y", "latex": "d_y", "meaning": "Krok przestrzenny siatki FDM wzdłuż osi $y$", "si_unit": "\\mathrm{m}"},
+    {"id": "d_z", "latex": "d_z", "meaning": "Krok przestrzenny siatki FDM wzdłuż osi $z$", "si_unit": "\\mathrm{m}"},
+    {"id": "i_x", "latex": "i_x", "meaning": "Indeks komórki FDM wzdłuż osi $x$", "si_unit": "1"},
+    {"id": "i_y", "latex": "i_y", "meaning": "Indeks komórki FDM wzdłuż osi $y$", "si_unit": "1"},
+    {"id": "i_z", "latex": "i_z", "meaning": "Indeks komórki FDM wzdłuż osi $z$", "si_unit": "1"},
+    {"id": "c_cell", "latex": "\\mathbf{c}_{i_x,i_y,i_z}", "meaning": "Współrzędne fizyczne środka komórki FDM", "si_unit": "\\mathrm{m}"},
+    {"id": "M_cell", "latex": "M_{i_x,i_y,i_z}", "meaning": "Binarna maska aktywności komórki FDM", "si_unit": "1"},
+    {"id": "ind_dom", "latex": "\\mathbb{1}_{\\Omega_{\\mathrm{dom}}}", "meaning": "Funkcja charakterystyczna domeny magnetycznej lub regionu", "si_unit": "1"},
+    {"id": "ind_idx", "latex": "\\mathbb{1}_{\\mathcal{B}_{\\mathrm{idx}}}", "meaning": "Funkcja charakterystyczna indeksowego wycinka `roi_box` i `z_range`", "si_unit": "1"},
+    {"id": "ind_box", "latex": "\\mathbb{1}_{\\mathcal{B}}", "meaning": "Funkcja charakterystyczna fizycznego prostopadłościanu ROI", "si_unit": "1"},
+    {"id": "B_roi", "latex": "\\mathcal{B}", "meaning": "Fizyczny prostopadłościan ROI $[x_0,x_1]\\times[y_0,y_1]\\times[z_0,z_1]$", "si_unit": "\\mathrm{m^3}"},
+    {"id": "Omega_dom", "latex": "\\Omega_{\\mathrm{dom}}", "meaning": "Wybrana domena magnetyczna, ferromagnetyk lub region", "si_unit": "\\mathrm{m^3}"},
+    {"id": "Omega_A", "latex": "\\Omega_A", "meaning": "Pierwsza poddomena magnetyczna przy granicy regionów", "si_unit": "\\mathrm{m^3}"},
+    {"id": "Omega_B", "latex": "\\Omega_B", "meaning": "Druga poddomena magnetyczna przy granicy regionów", "si_unit": "\\mathrm{m^3}"},
+    {"id": "T_dom", "latex": "\\mathcal{T}_{\\mathrm{dom}}", "meaning": "Zbiór elementów skończonych należących do $\\Omega_{\\mathrm{dom}}$", "si_unit": "1"},
+    {"id": "K_e", "latex": "K_e", "meaning": "Element skończony siatki FEM (`Tet4`, `Prism6`, `Pyramid5`, `Hex8`)", "si_unit": "\\mathrm{m^3}"},
+    {"id": "S_q", "latex": "S_q", "meaning": "Przycięty pod-czworościan z rozkładu $K_e \\cap \\mathcal{B}$", "si_unit": "\\mathrm{m^3}"},
+    {"id": "vol_Sq", "latex": "|S_q|", "meaning": "Objętość pod-czworościanu $S_q$", "si_unit": "\\mathrm{m^3}"},
+    {"id": "q_r", "latex": "\\mathbf{q}_r", "meaning": "Wierzchołek pod-czworościanu $S_q$ ($r \\in \\{0,1,2,3\\}$)", "si_unit": "\\mathrm{m}"},
+    {"id": "x_bar_Sq", "latex": "\\bar{\\mathbf{x}}_{S_q}", "meaning": "Środek ciężkości pod-czworościanu $S_q$", "si_unit": "\\mathrm{m}"},
+    {"id": "phi_i", "latex": "\\phi_i", "meaning": "Funkcja kształtu Lagrange'a węzła $i$ (lub lokalna $\\phi_a$)", "si_unit": "1"},
+    {"id": "phi_a", "latex": "\\phi_a", "meaning": "Lokalna funkcja barycentryczna wierzchołka $a$ elementu `Tet4`", "si_unit": "1"},
+    {"id": "w_i", "latex": "w_i", "meaning": "Skupiona waga objętościowa węzła $i$ w $\\Omega_{\\mathrm{dom}} \\cap \\mathcal{B}$", "si_unit": "\\mathrm{m^3}"},
+    {"id": "W_tot", "latex": "W", "meaning": "Całkowita objętość efektywna $\\operatorname{Vol}(\\Omega_{\\mathrm{dom}} \\cap \\mathcal{B})$", "si_unit": "\\mathrm{m^3}"},
+    {"id": "w_tilde_i", "latex": "\\tilde{w}_i", "meaning": "Znormalizowana bezwymiarowa waga węzła lub komórki ($\\sum \\tilde{w}_i = 1$)", "si_unit": "1"},
+    {"id": "N_v", "latex": "N_v", "meaning": "Całkowita liczba węzłów kanonicznych siatki FEM", "si_unit": "1"},
+    {"id": "i", "latex": "i", "meaning": "Indeks węzła FEM lub komórki FDM", "si_unit": "1"},
+    {"id": "I_active", "latex": "\\mathcal{I}_{\\mathrm{active}}", "meaning": "Zbiór aktywnych indeksów DOF o dodatniej wadze", "si_unit": "1"},
+    {"id": "m_i", "latex": "\\mathbf{m}_i", "meaning": "Zredukowany wektor magnetyzacji w węźle/komórce $i$", "si_unit": "1"},
+    {"id": "t_0", "latex": "t_0", "meaning": "Chwila początkowa okna czasowego analizy", "si_unit": "\\mathrm{s}"},
+    {"id": "t", "latex": "t", "meaning": "Czas fizyczny próbki trajektorii", "si_unit": "\\mathrm{s}"},
+    {"id": "m0_bar", "latex": "\\bar{\\mathbf{m}}_0", "meaning": "Ważona średnia magnetyzacja początkowa", "si_unit": "1"},
+    {"id": "m0_hat", "latex": "\\hat{\\mathbf{m}}_0", "meaning": "Jednostkowy wektor równowagi w wybranym Target", "si_unit": "1"},
+    {"id": "e1_hat", "latex": "\\hat{\\mathbf{e}}_1", "meaning": "Pierwszy wersor styczny bazy poprzecznej", "si_unit": "1"},
+    {"id": "e2_hat", "latex": "\\hat{\\mathbf{e}}_2", "meaning": "Drugi wersor styczny bazy poprzecznej", "si_unit": "1"},
+    {"id": "m_bar_c", "latex": "\\bar{m}_c", "meaning": "Ważona średnia przestrzenna składowej $c$ magnetyzacji", "si_unit": "1"},
+    {"id": "m_ic", "latex": "m_{i,c}", "meaning": "Składowa $c$ magnetyzacji w węźle/komórce $i$", "si_unit": "1"},
+    {"id": "f_k", "latex": "f_k", "meaning": "Częstotliwość prążka widma $k$", "si_unit": "\\mathrm{Hz}"},
+    {"id": "S_psd2", "latex": "S_{\\mathrm{PSD}}^{(2)}", "meaning": "Ważona niekoherentna gęstość widmowa mocy", "si_unit": "\\mathrm{Hz^{-1}}"},
+    {"id": "S_i", "latex": "S_i", "meaning": "Lokalna jednostronna gęstość widmowa mocy w węźle/komórce $i$", "si_unit": "\\mathrm{Hz^{-1}}"},
+    {"id": "A_2", "latex": "A^{(2)}", "meaning": "Ważone niekoherentne widmo amplitudowe", "si_unit": "1"},
+    {"id": "A_i", "latex": "A_i", "meaning": "Lokalne widmo amplitudowe w węźle/komórce $i$", "si_unit": "1"},
+    {"id": "k_vec", "latex": "\\mathbf{k}", "meaning": "Wektor falowy w dyspersji FEM", "si_unit": "\\mathrm{rad\\,m^{-1}}"},
+    {"id": "r_i", "latex": "\\mathbf{r}_i", "meaning": "Położenie kartezjańskie węzła FEM $i$", "si_unit": "\\mathrm{m}"},
+    {"id": "m_tilde_ic", "latex": "\\tilde{m}_{i,c}", "meaning": "Zespolone widmo czasowe składowej $c$ w węźle $i$", "si_unit": "1"},
+    {"id": "S_fem", "latex": "S_{\\mathrm{FEM}}", "meaning": "Ważone natężenie dyspersji fal spinowych FEM", "si_unit": "1"},
+    {"id": "c", "latex": "c", "meaning": "Indeks składowej magnetyzacji", "si_unit": "1"}
+  ],
+  "sources": [
+    {
+      "id": "zarr-target-writer",
+      "path": "crates/fullmag-runner/src/autosave_zarr.rs",
+      "symbol": "ZarrAutosaveWriter",
+      "responsibility": "Zapis metadanych etapu Zarr, fem_mesh.json, target_domains.json oraz tablic domains/",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "zarr-target-payload",
+      "path": "crates/fullmag-runner/src/autosave_zarr.rs",
+      "symbol": "ZarrTargetDomainsPayload",
+      "responsibility": "Budowa katalogu domen fullmag.zarr_target_domains.v1 dla FDM, FDM Multilayer i FEM z ProblemIR i ExecutionPlanIR",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "schema-pipeline-spec",
+      "path": "crates/fullmag-api/src/schemas/trajectory_postprocessing.rs",
+      "symbol": "TrajectoryPipelineSpec",
+      "responsibility": "Kontrakt żądania potoku postprocessingu wraz z target_scope i compute_device",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "schema-inspect-resp",
+      "path": "crates/fullmag-api/src/schemas/trajectory_postprocessing.rs",
+      "symbol": "TrajectoryInspectResponse",
+      "responsibility": "Kontrakt inspekcji metadanych wraz z target_catalog i simulation_provenance",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "fdm-target-resolve",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_target_scope.rs",
+      "symbol": "resolve_fdm_execution_target",
+      "responsibility": "Rozstrzyganie target_scope, masek [nz,ny,nx], natywnych warstw Multilayer oraz fizycznego ROI FDM",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "fem-target-resolve",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_target_scope.rs",
+      "symbol": "resolve_fem_execution_target",
+      "responsibility": "Walidacja fail-closed fem_nodal i budowa wag przed obliczeniami",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "fem-roi-clip",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_target_scope.rs",
+      "symbol": "clip_tet_to_box",
+      "responsibility": "Dokładne przycinanie 3D czworościanów półprzestrzeniami fizycznego prostopadłościanu ROI",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "fem-target-weights",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_target_scope.rs",
+      "symbol": "compute_fem_target_weights",
+      "responsibility": "Obliczanie skupionych wag objętościowych dla przycinanych Tet4, Prism6, Pyramid5, Hex8",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "masked-transverse-basis",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_postprocessing.rs",
+      "symbol": "compute_transverse_basis",
+      "responsibility": "Wyznaczanie lokalnej bazy poprzecznej wyłącznie po aktywnych komórkach/ważonych węzłach Target",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "fem-weighted-fft",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_postprocessing.rs",
+      "symbol": "run_fem_weighted_temporal_fft",
+      "responsibility": "Ważona transformata FFT FEM (Method 1 i 2 + ekstrakcja modów aktywnych węzłów) z filtrowaniem DOF przed obliczeniami",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "native-fft-bridge",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_postprocessing_native.rs",
+      "symbol": "try_native_temporal_fft",
+      "responsibility": "Most FFI przekazujący active_mask do natywnego FFT CPU/CUDA",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "native-disp-bridge",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_postprocessing_native.rs",
+      "symbol": "try_native_dispersion",
+      "responsibility": "Most FFI przekazujący active_mask do natywnej dyspersji CPU/CUDA",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "native-cpp-fft",
+      "path": "backends/postprocess/cpu/postprocess_cpu.cpp",
+      "symbol": "fullmag_pp_temporal_fft",
+      "responsibility": "Natywna realizacja CPU/CUDA czasowego FFT z obsługą active_mask",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "native-cpp-disp",
+      "path": "backends/postprocess/cpu/postprocess_cpu.cpp",
+      "symbol": "fullmag_pp_dispersion",
+      "responsibility": "Natywna realizacja CPU/CUDA dyspersji 1D/2D z obsługą active_mask",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "native-cpp-fem-disp",
+      "path": "backends/postprocess/cpu/postprocess_cpu.cpp",
+      "symbol": "fullmag_pp_fem_dispersion",
+      "responsibility": "Ważona dyspersja nieustrukturyzowana FEM (OpenMP GEMM + CUDA cuBLAS ZGEMM)",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "fem-mag-node-set",
+      "path": "crates/fullmag-api/src/router_v2/handlers/data/fields.rs",
+      "symbol": "magnetic_node_index_set",
+      "responsibility": "Wyznaczanie magnetycznych węzłów kanonicznych FEM",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "fem-lumped-ref",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "fem_accumulate_cell_nodal_moment_weights",
+      "responsibility": "Referencyjne skupione wagi objętościowe dla nieprzycinanych Tet4/Prism6/Pyramid5/Hex8",
+      "evidence_status": "source_only_unqualified"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "target_scope.kind",
+        "type": "AnalysisTargetKind",
+        "default": "entire_magnetic_domain",
+        "si_unit": "1",
+        "validation": "jedna z 5 kanonicznych wartości enum",
+        "meaning": "Rodzaj wybranej domeny analizy",
+        "backend_support": "FDM CPU/GPU, FEM CPU",
+        "problem_ir": "TrajectoryPipelineSpec.target_scope.kind"
+      },
+      {
+        "python": "target_scope.object_id",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "wymagane dla `ferromagnet` i `region`; musi istnieć w katalogu",
+        "meaning": "Niezmienny identyfikator obiektu magnetycznego",
+        "backend_support": "FDM CPU/GPU, FEM CPU",
+        "problem_ir": "TrajectoryPipelineSpec.target_scope.object_id"
+      },
+      {
+        "python": "target_scope.region_id",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "wymagane dla `region`; musi należeć do `object_id`",
+        "meaning": "Niezmienny identyfikator podregionu obiektu",
+        "backend_support": "FDM CPU/GPU, FEM CPU",
+        "problem_ir": "TrajectoryPipelineSpec.target_scope.region_id"
+      },
+      {
+        "python": "target_scope.physical_roi_m.min_m",
+        "type": "[float, float, float]",
+        "default": "None",
+        "si_unit": "\\mathrm{m}",
+        "validation": "skończone; ściśle mniejsze od `max_m` w każdej osi",
+        "meaning": "Dolny narożnik fizycznego ROI",
+        "backend_support": "FDM CPU/GPU (z `origin_m`), FEM CPU",
+        "problem_ir": "TrajectoryPipelineSpec.target_scope.physical_roi_m.min_m"
+      },
+      {
+        "python": "target_scope.physical_roi_m.max_m",
+        "type": "[float, float, float]",
+        "default": "None",
+        "si_unit": "\\mathrm{m}",
+        "validation": "skończone; ściśle większe od `min_m` w każdej osi",
+        "meaning": "Górny narożnik fizycznego ROI",
+        "backend_support": "FDM CPU/GPU (z `origin_m`), FEM CPU",
+        "problem_ir": "TrajectoryPipelineSpec.target_scope.physical_roi_m.max_m"
+      },
+      {
+        "python": "target_scope.coordinate_frame",
+        "type": "TargetCoordinateFrame",
+        "default": "world_cartesian_m",
+        "si_unit": "1",
+        "validation": "`world_cartesian_m` lub `object_local_m` z poprawnym `reference_object_id`",
+        "meaning": "Układ odniesienia współrzędnych fizycznego ROI",
+        "backend_support": "FDM CPU/GPU, FEM CPU",
+        "problem_ir": "TrajectoryPipelineSpec.target_scope.coordinate_frame"
+      },
+      {
+        "python": "target_scope.topology_fingerprint",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "wymagane dla `custom_selection`; fail-closed przy niezgodności",
+        "meaning": "Odcisk SHA-256 topologii siatki lub maski domen",
+        "backend_support": "FDM CPU/GPU, FEM CPU",
+        "problem_ir": "TrajectoryPipelineSpec.target_scope.topology_fingerprint"
+      },
+      {
+        "python": "target_scope.weight_rule",
+        "type": "TargetWeightRule",
+        "default": "auto",
+        "si_unit": "1",
+        "validation": "musi być zgodne z dyskretyzacją (`fdm` vs `fem_nodal`)",
+        "meaning": "Jawna reguła ważenia DOF podczas redukcji widmowej",
+        "backend_support": "FDM CPU/GPU (`fdm_uniform_active_mask`), FEM CPU (`fem_p1_lumped_volume_clipped`)",
+        "problem_ir": "TrajectoryPipelineSpec.target_scope.weight_rule"
+      }
+    ]
+  }
+}

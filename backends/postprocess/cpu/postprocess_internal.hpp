@@ -229,6 +229,44 @@ inline bool resolve_effective_grid(const fullmag_pp_slice_grid_v1 &g,
     return true;
 }
 
+inline size_t count_effective_active_cells(const fullmag_pp_slice_grid_v1 &g,
+                                           const EffectiveGrid &eg,
+                                           const uint8_t *active_mask) noexcept {
+    const size_t n_cells = eg.nz_eff * eg.ny_eff * eg.nx_eff;
+    if (!active_mask) return n_cells;
+    const size_t nz_in = static_cast<size_t>(g.nz);
+    const size_t ny_in = static_cast<size_t>(g.ny);
+    const size_t nx_in = static_cast<size_t>(g.nx);
+    size_t n_active = 0;
+    for (size_t cell = 0; cell < n_cells; ++cell) {
+        const size_t ix_e = cell % eg.nx_eff;
+        const size_t rem = cell / eg.nx_eff;
+        const size_t iy_e = rem % eg.ny_eff;
+        const size_t iz_e = rem / eg.ny_eff;
+        size_t sz0 = 0, sz1 = 0, sy0 = 0, sy1 = 0, sx0 = 0, sx1 = 0;
+        axis_strided_bin_range(iz_e, eg.nz_eff, eg.n_strided_z, eg.block_z, sz0, sz1);
+        axis_strided_bin_range(iy_e, eg.ny_eff, eg.n_strided_y, eg.block_y, sy0, sy1);
+        axis_strided_bin_range(ix_e, eg.nx_eff, eg.n_strided_x, eg.block_x, sx0, sx1);
+        bool any = false;
+        for (size_t s_z = sz0; s_z < sz1 && !any; ++s_z) {
+            const size_t iz = s_z * eg.stride_z;
+            if (iz >= nz_in) continue;
+            for (size_t s_y = sy0; s_y < sy1 && !any; ++s_y) {
+                const size_t iy = s_y * eg.stride_y;
+                if (iy >= ny_in) continue;
+                for (size_t s_x = sx0; s_x < sx1 && !any; ++s_x) {
+                    const size_t ix = s_x * eg.stride_x;
+                    if (ix < nx_in && active_mask[(iz * ny_in + iy) * nx_in + ix] != 0) {
+                        any = true;
+                    }
+                }
+            }
+        }
+        if (any) ++n_active;
+    }
+    return n_active;
+}
+
 inline std::vector<int> resolve_component_channels(uint32_t mask, uint64_t nc, bool &is_transverse) {
     is_transverse = (mask & FULLMAG_PP_COMP_TRANSVERSE) != 0 && nc >= 3;
     std::vector<int> channels;

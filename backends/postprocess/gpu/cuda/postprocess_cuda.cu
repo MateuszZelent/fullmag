@@ -727,41 +727,12 @@ fullmag_pp_status_t cuda_run_temporal_fft(
     const size_t chi_ch = select_chi_channel(channels, e1, e2);
 
     // Count active effective cells once so scaling matches CPU identically.
-    size_t n_active = 0;
-    if (!req.active_mask) {
-        n_active = n_cells;
-    } else {
-        const size_t nz_in = static_cast<size_t>(req.grid.nz);
-        const size_t ny_in = static_cast<size_t>(req.grid.ny);
-        const size_t nx_in = static_cast<size_t>(req.grid.nx);
-        for (size_t cell = 0; cell < n_cells; ++cell) {
-            const size_t ix_e = cell % eg.nx_eff;
-            const size_t rem = cell / eg.nx_eff;
-            const size_t iy_e = rem % eg.ny_eff;
-            const size_t iz_e = rem / eg.ny_eff;
-            size_t sz0 = 0, sz1 = 0, sy0 = 0, sy1 = 0, sx0 = 0, sx1 = 0;
-            axis_strided_bin_range(iz_e, eg.nz_eff, eg.n_strided_z, eg.block_z, sz0, sz1);
-            axis_strided_bin_range(iy_e, eg.ny_eff, eg.n_strided_y, eg.block_y, sy0, sy1);
-            axis_strided_bin_range(ix_e, eg.nx_eff, eg.n_strided_x, eg.block_x, sx0, sx1);
-            bool any = false;
-            for (size_t s_z = sz0; s_z < sz1 && !any; ++s_z) {
-                const size_t iz = s_z * eg.stride_z;
-                if (iz >= nz_in) continue;
-                for (size_t s_y = sy0; s_y < sy1 && !any; ++s_y) {
-                    const size_t iy = s_y * eg.stride_y;
-                    if (iy >= ny_in) continue;
-                    for (size_t s_x = sx0; s_x < sx1 && !any; ++s_x) {
-                        const size_t ix = s_x * eg.stride_x;
-                        if (ix < nx_in && req.active_mask[(iz * ny_in + iy) * nx_in + ix] != 0) {
-                            any = true;
-                        }
-                    }
-                }
-            }
-            if (any) ++n_active;
-        }
+    const size_t n_active = count_effective_active_cells(req.grid, eg, req.active_mask);
+    if (n_active == 0) {
+        err = "active_mask contains zero active cells after resampling";
+        return FULLMAG_PP_ERR_INVALID_ARG;
     }
-    const double inv_active = 1.0 / static_cast<double>(std::max<size_t>(1, n_active));
+    const double inv_active = 1.0 / static_cast<double>(n_active);
 
     DeviceBuf<double> d_window, d_focus;
     PP_CUDA_CHECK(d_window.alloc(nt));
@@ -1290,8 +1261,28 @@ fullmag_pp_status_t cuda_run_dispersion(
             sw_power = std::max(sw_power, 1.0e-30);
 
             const bool incoherent_orth = (req.orth_avg_mode == FULLMAG_PP_ORTH_INCOHERENT_POWER);
-            const size_t n_lines = incoherent_orth ? (nz * n_orth_xy) : 1;
-            const double inv_lines = 1.0 / static_cast<double>(std::max<size_t>(1, n_lines));
+            std::vector<size_t> active_lines;
+            if (incoherent_orth) {
+                const size_t total_lines = nz * n_orth_xy;
+                active_lines.reserve(total_lines);
+                for (size_t line = 0; line < total_lines; ++line) {
+                    const size_t iz_sel = line / n_orth_xy;
+                    const size_t io_sel = line % n_orth_xy;
+                    bool has_active = false;
+                    for (size_t ip = 0; ip < n_prop; ++ip) {
+                        const size_t ix = pure_x ? ip : io_sel;
+                        const size_t iy = pure_x ? io_sel : ip;
+                        if (h_act.ptr[(iz_sel * ny + iy) * nx + ix]) {
+                            has_active = true;
+                            break;
+                        }
+                    }
+                    if (has_active) active_lines.push_back(line);
+                }
+            } else {
+                active_lines.push_back(0);
+            }
+            const double inv_lines = 1.0 / static_cast<double>(std::max<size_t>(1, active_lines.size()));
             const double norm_base = (dt / (sw_power * static_cast<double>(n_prop) * w_power)) * inv_lines;
 
             DeviceBuf<cufftDoubleComplex> d_kt, d_tk;
@@ -1313,7 +1304,7 @@ fullmag_pp_status_t cuda_run_dispersion(
 
             std::vector<cufftDoubleComplex> h_kt(nt * nk);
             for (size_t ch = 0; ch < n_eff_ch; ++ch) {
-                for (size_t line = 0; line < n_lines; ++line) {
+                for (size_t line : active_lines) {
                     const size_t iz_sel = incoherent_orth ? (line / n_orth_xy) : 0;
                     const size_t io_sel = incoherent_orth ? (line % n_orth_xy) : 0;
                     std::fill(h_kt.begin(), h_kt.end(), make_cuDoubleComplex(0.0, 0.0));
@@ -1428,8 +1419,26 @@ fullmag_pp_status_t cuda_run_dispersion(
         for (double vy : swy) for (double vx : swx) swp += (vx * vy) * (vx * vy);
         swp = std::max(swp, 1.0e-30);
         const bool incoherent_z = (req.orth_avg_mode == FULLMAG_PP_ORTH_INCOHERENT_POWER && nz > 1);
-        const size_t z_passes = incoherent_z ? nz : 1;
-        const double norm_base = (dt / (swp * static_cast<double>(nx * ny) * w_power)) / static_cast<double>(z_passes);
+        std::vector<size_t> active_z_planes;
+        if (incoherent_z) {
+            active_z_planes.reserve(nz);
+            for (size_t iz = 0; iz < nz; ++iz) {
+                bool has_active = false;
+                for (size_t iy = 0; iy < ny && !has_active; ++iy) {
+                    for (size_t ix = 0; ix < nx; ++ix) {
+                        if (h_act.ptr[(iz * ny + iy) * nx + ix]) {
+                            has_active = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_active) active_z_planes.push_back(iz);
+            }
+        } else {
+            active_z_planes.push_back(0);
+        }
+        const double norm_base = (dt / (swp * static_cast<double>(nx * ny) * w_power)) /
+                                 static_cast<double>(std::max<size_t>(1, active_z_planes.size()));
 
         DeviceBuf<cufftDoubleComplex> d_planes, d_tk;
         DeviceBuf<double> d_heat;
@@ -1451,7 +1460,7 @@ fullmag_pp_status_t cuda_run_dispersion(
         std::vector<cufftDoubleComplex> h_planes(nt * n_kcells);
         std::vector<cufftDoubleComplex> h_tk(nk * n_fft);
         for (size_t ch = 0; ch < n_eff_ch; ++ch) {
-            for (size_t zp = 0; zp < z_passes; ++zp) {
+            for (size_t zp : active_z_planes) {
                 std::fill(h_planes.begin(), h_planes.end(), make_cuDoubleComplex(0.0, 0.0));
                 for (size_t t = 0; t < nt; ++t) {
                     for (size_t iy = 0; iy < ny; ++iy) {
@@ -1559,8 +1568,26 @@ fullmag_pp_status_t cuda_run_dispersion(
     for (double vy : swy) for (double vx : swx) swp += (vx * vy) * (vx * vy);
     swp = std::max(swp, 1.0e-30);
     const bool incoherent_z = (req.orth_avg_mode == FULLMAG_PP_ORTH_INCOHERENT_POWER && nz > 1);
-    const size_t z_passes = incoherent_z ? nz : 1;
-    const double norm_base = (dt / (swp * static_cast<double>(nx * ny) * w_power)) / static_cast<double>(z_passes);
+    std::vector<size_t> active_z_planes;
+    if (incoherent_z) {
+        active_z_planes.reserve(nz);
+        for (size_t iz = 0; iz < nz; ++iz) {
+            bool has_active = false;
+            for (size_t iy = 0; iy < ny && !has_active; ++iy) {
+                for (size_t ix = 0; ix < nx; ++ix) {
+                    if (h_act.ptr[(iz * ny + iy) * nx + ix]) {
+                        has_active = true;
+                        break;
+                    }
+                }
+            }
+            if (has_active) active_z_planes.push_back(iz);
+        }
+    } else {
+        active_z_planes.push_back(0);
+    }
+    const double norm_base = (dt / (swp * static_cast<double>(nx * ny) * w_power)) /
+                             static_cast<double>(std::max<size_t>(1, active_z_planes.size()));
 
     DeviceBuf<cufftDoubleComplex> d_planes, d_tk;
     DeviceBuf<double> d_cube;
@@ -1579,7 +1606,7 @@ fullmag_pp_status_t cuda_run_dispersion(
 
     std::vector<cufftDoubleComplex> h_planes(nt * n_kcells);
     for (size_t ch = 0; ch < n_eff_ch; ++ch) {
-        for (size_t zp = 0; zp < z_passes; ++zp) {
+        for (size_t zp : active_z_planes) {
             std::fill(h_planes.begin(), h_planes.end(), make_cuDoubleComplex(0.0, 0.0));
             for (size_t t = 0; t < nt; ++t) {
                 for (size_t iy = 0; iy < ny; ++iy) {

@@ -39,8 +39,12 @@ pub struct PostprocessDeviceInfo {
 #[serde(rename_all = "snake_case")]
 pub struct PostprocessComputeTelemetry {
     pub requested_device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_device: Option<String>,
     pub executed_mode: String,
     pub backend_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
     pub estimated_vram_bytes: u64,
@@ -48,6 +52,199 @@ pub struct PostprocessComputeTelemetry {
     pub usable_vram_bytes: u64,
     pub tile_count: u32,
     pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetDiscretizationKind {
+    Fdm,
+    FdmMultilayer,
+    FemNodal,
+    SampleOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisTargetKind {
+    #[default]
+    #[serde(alias = "entire_domain")]
+    EntireMagneticDomain,
+    AllRecordedSamples,
+    Ferromagnet,
+    Region,
+    CustomSelection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetCoordinateFrame {
+    #[default]
+    WorldCartesianM,
+    ObjectLocalM,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetWeightRule {
+    #[default]
+    Auto,
+    FdmUniformActiveMask,
+    FemP1LumpedVolumeClipped,
+    UniformAllRecordedSamples,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct PhysicalRoiBoxM {
+    pub min_m: [f64; 3],
+    pub max_m: [f64; 3],
+    #[serde(default)]
+    pub coordinate_frame: TargetCoordinateFrame,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_object_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct AnalysisTargetScope {
+    #[serde(default)]
+    pub kind: AnalysisTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_roi_m: Option<PhysicalRoiBoxM>,
+    #[serde(default)]
+    pub coordinate_frame: TargetCoordinateFrame,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_fingerprint: Option<String>,
+    #[serde(default)]
+    pub weight_rule: TargetWeightRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_indices: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct TargetCatalogObjectEntry {
+    pub object_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
+    pub active_sample_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_min_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_max_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_grid_shape: Option<[usize; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_cell_size_m: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct TargetCatalogRegionEntry {
+    pub region_id: String,
+    pub object_id: String,
+    pub name: String,
+    pub active_sample_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_min_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_max_m: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct TargetCatalogMethodSupport {
+    pub operation: TrajectoryOperation,
+    pub allowed_target_kinds: Vec<AnalysisTargetKind>,
+    pub supports_index_roi: bool,
+    pub supports_physical_roi: bool,
+    pub supports_z_slice: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct TrajectoryTargetCatalog {
+    pub discretization: TargetDiscretizationKind,
+    pub domain_source: String,
+    pub has_verified_magnetic_domain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_legend_fingerprint: Option<String>,
+    pub coordinate_frame: TargetCoordinateFrame,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_min_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_max_m: Option<[f64; 3]>,
+    pub total_sample_count: usize,
+    pub magnetic_sample_count: usize,
+    pub default_target_kind: AnalysisTargetKind,
+    pub allowed_target_kinds: Vec<AnalysisTargetKind>,
+    pub supports_index_roi: bool,
+    pub supports_physical_roi: bool,
+    pub supports_z_slice: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<TargetCatalogObjectEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<TargetCatalogRegionEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_support: Vec<TargetCatalogMethodSupport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct SimulationExecutionProvenance {
+    pub discretization: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct ResolvedTargetScopeSummary {
+    pub requested_scope: AnalysisTargetScope,
+    pub discretization: TargetDiscretizationKind,
+    pub domain_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_fingerprint: Option<String>,
+    pub total_sample_count: usize,
+    pub active_sample_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intersected_element_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipped_element_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_volume_m3: Option<f64>,
+    pub weighting_rule: TargetWeightRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_bounds_min_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_bounds_max_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -120,6 +317,12 @@ pub struct TrajectoryInspectResponse {
     /// Current postprocessing hardware capabilities and CUDA VRAM budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_info: Option<PostprocessDeviceInfo>,
+    /// Verified target domain catalog (objects, regions, topology, allowed target kinds & ROI modes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_catalog: Option<TrajectoryTargetCatalog>,
+    /// Simulation backend/device provenance recorded in the trajectory store (separate from analysis compute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation_provenance: Option<SimulationExecutionProvenance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -369,6 +572,9 @@ pub struct TrajectoryPipelineSpec {
     pub stft_hop_samples: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absorber_margin_cells: Option<usize>,
+    /// Explicit domain/object/region/physical-ROI target scope applied BEFORE computation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_scope: Option<AnalysisTargetScope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -513,6 +719,12 @@ pub struct TrajectoryPostprocessResult {
     pub als_baseline: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_telemetry: Option<PostprocessComputeTelemetry>,
+    /// Resolved target domain scope, active DOF count, FEM volume/clipping counts, and weighting rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_target: Option<ResolvedTargetScopeSummary>,
+    /// Simulation execution provenance recorded in the trajectory store (separate from analysis compute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation_provenance: Option<SimulationExecutionProvenance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]

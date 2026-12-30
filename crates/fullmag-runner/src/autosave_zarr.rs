@@ -3,7 +3,10 @@ use crate::autosave_storage::{
     StageManifest, StageSampleCoordinate,
 };
 use fullmag_ir::AutosaveLayoutIR;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -18,12 +21,939 @@ const ZARR_FIELD_PENDING_CHUNKS: usize = 8;
 const ZARR_FIELD_CHUNK_TARGET_BYTES: usize = 16 * 1024 * 1024;
 const ZARR_FIELD_CHUNK_MAX_ROWS: usize = 4096;
 
+pub const ZARR_TARGET_DOMAINS_SCHEMA_VERSION: &str = "fullmag.zarr_target_domains.v1";
+
 pub struct ZarrAutosaveWriter {
     root: PathBuf,
     current: Option<ZarrStage>,
     claimed_orbit: Option<String>,
     latest_provenance: Option<serde_json::Value>,
     fem_mesh: Option<Box<crate::types::FemMeshPayload>>,
+    target_domains: Option<Box<ZarrTargetDomainsPayload>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ZarrTargetObjectEntry {
+    pub object_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub numeric_ids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub element_markers: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mesh_part_ids: Vec<String>,
+    pub active_sample_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_min_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_max_m: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ZarrTargetRegionEntry {
+    pub region_id: String,
+    pub object_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numeric_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub element_markers: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mesh_part_ids: Vec<String>,
+    pub active_sample_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_min_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_max_m: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ZarrTargetMultilayerEntry {
+    pub layer_id: String,
+    pub object_id: String,
+    pub name: String,
+    pub native_grid: [usize; 3],
+    pub native_cell_size_m: [f64; 3],
+    pub native_origin_m: [f64; 3],
+    pub value_offset: usize,
+    pub value_count: usize,
+    pub active_sample_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_grid_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_array_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mask_array_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub region_legend: Vec<fullmag_ir::FdmRegionLegendEntryIR>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ZarrTargetDomainsDocument {
+    pub schema_version: String,
+    pub discretization: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_legend_fingerprint: Option<String>,
+    pub sample_order: String,
+    pub coordinate_frame: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_cell_encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_cells: Option<[usize; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_size_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_min_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_max_m: Option<[f64; 3]>,
+    pub total_sample_count: usize,
+    pub magnetic_sample_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_array_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mask_array_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<ZarrTargetObjectEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<ZarrTargetRegionEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<ZarrTargetMultilayerEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZarrU32DomainArray {
+    pub rel_path: String,
+    pub shape_zyx: [usize; 3],
+    pub data: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZarrU8DomainArray {
+    pub rel_path: String,
+    pub shape_zyx: [usize; 3],
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZarrTargetDomainsPayload {
+    pub document: ZarrTargetDomainsDocument,
+    pub membership_arrays: Vec<ZarrU32DomainArray>,
+    pub active_mask_arrays: Vec<ZarrU8DomainArray>,
+}
+
+fn sanitize_zarr_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "layer".to_string()
+    } else {
+        out
+    }
+}
+
+fn fdm_cell_bounds(
+    indices: impl IntoIterator<Item = usize>,
+    nx: usize,
+    ny: usize,
+    origin_m: [f64; 3],
+    cell_size_m: [f64; 3],
+) -> Option<([f64; 3], [f64; 3])> {
+    let plane = nx.checked_mul(ny)?;
+    if plane == 0 {
+        return None;
+    }
+    let mut min_c = [usize::MAX; 3];
+    let mut max_c = [0usize; 3];
+    let mut any = false;
+    for idx in indices {
+        let ix = idx % nx;
+        let iy = (idx / nx) % ny;
+        let iz = idx / plane;
+        min_c[0] = min_c[0].min(ix);
+        min_c[1] = min_c[1].min(iy);
+        min_c[2] = min_c[2].min(iz);
+        max_c[0] = max_c[0].max(ix + 1);
+        max_c[1] = max_c[1].max(iy + 1);
+        max_c[2] = max_c[2].max(iz + 1);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    Some((
+        [
+            origin_m[0] + min_c[0] as f64 * cell_size_m[0],
+            origin_m[1] + min_c[1] as f64 * cell_size_m[1],
+            origin_m[2] + min_c[2] as f64 * cell_size_m[2],
+        ],
+        [
+            origin_m[0] + max_c[0] as f64 * cell_size_m[0],
+            origin_m[1] + max_c[1] as f64 * cell_size_m[1],
+            origin_m[2] + max_c[2] as f64 * cell_size_m[2],
+        ],
+    ))
+}
+
+fn fallback_fdm_fingerprint(
+    origin_m: [f64; 3],
+    counts: [usize; 3],
+    cell_size_m: [f64; 3],
+    membership: &[u32],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"fullmag.zarr_fdm_domains.v1|");
+    for v in origin_m {
+        hasher.update(v.to_le_bytes());
+    }
+    for n in counts {
+        hasher.update((n as u64).to_le_bytes());
+    }
+    for d in cell_size_m {
+        hasher.update(d.to_le_bytes());
+    }
+    for &m in membership {
+        hasher.update(m.to_le_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+impl ZarrTargetDomainsPayload {
+    pub fn from_problem_and_plan(
+        problem: &fullmag_ir::ProblemIR,
+        plan: &fullmag_ir::ExecutionPlanIR,
+        fem_mesh: Option<&crate::types::FemMeshPayload>,
+    ) -> Option<Self> {
+        let magnet_names: BTreeMap<String, String> = problem
+            .magnets
+            .iter()
+            .map(|m| {
+                let id = m.object_id.clone().unwrap_or_else(|| m.name.clone());
+                (id, m.name.clone())
+            })
+            .collect();
+        let region_names: BTreeMap<(String, String), String> = problem
+            .object_regions
+            .iter()
+            .map(|r| ((r.owner_object.clone(), r.region_id.clone()), r.name.clone()))
+            .collect();
+
+        match &plan.backend_plan {
+            fullmag_ir::BackendPlanIR::Fdm(fdm) => {
+                let nx = fdm.grid.cells[0] as usize;
+                let ny = fdm.grid.cells[1] as usize;
+                let nz = fdm.grid.cells[2] as usize;
+                let total = nx.checked_mul(ny)?.checked_mul(nz)?;
+                if total == 0 {
+                    return None;
+                }
+                let mut active_u8 = vec![1u8; total];
+                if let Some(mask) = fdm.active_mask.as_deref() {
+                    if mask.len() == total {
+                        for (dst, &active) in active_u8.iter_mut().zip(mask.iter()) {
+                            *dst = u8::from(active);
+                        }
+                    }
+                }
+                let mut membership = vec![0u32; total];
+                for idx in 0..total {
+                    if active_u8[idx] == 0 {
+                        membership[idx] = u32::MAX;
+                    } else {
+                        membership[idx] = fdm.region_mask.get(idx).copied().unwrap_or(0);
+                    }
+                }
+                let active_indices: Vec<usize> = active_u8
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &a)| (a != 0).then_some(i))
+                    .collect();
+                let magnetic_sample_count = active_indices.len();
+                let bounds = fdm_cell_bounds(
+                    active_indices.iter().copied(),
+                    nx,
+                    ny,
+                    fdm.origin_m,
+                    fdm.cell_size,
+                );
+                let cert = fdm.grid_certificate.as_ref();
+                let topology_fingerprint = cert
+                    .map(|c| c.grid_fingerprint.clone())
+                    .unwrap_or_else(|| {
+                        fallback_fdm_fingerprint(
+                            fdm.origin_m,
+                            [nx, ny, nz],
+                            fdm.cell_size,
+                            &membership,
+                        )
+                    });
+                let region_legend_fingerprint =
+                    cert.and_then(|c| c.region_legend_fingerprint.clone());
+                let legend = cert.map(|c| c.region_legend.as_slice()).unwrap_or(&[]);
+
+                let mut objects = Vec::new();
+                let mut regions = Vec::new();
+                if !legend.is_empty() {
+                    let mut by_object: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+                    for entry in legend {
+                        by_object
+                            .entry(entry.object_id.clone())
+                            .or_default()
+                            .push(entry.numeric_id);
+                        let reg_cells: Vec<usize> = membership
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &m)| (m == entry.numeric_id).then_some(i))
+                            .collect();
+                        let reg_bounds = fdm_cell_bounds(
+                            reg_cells.iter().copied(),
+                            nx,
+                            ny,
+                            fdm.origin_m,
+                            fdm.cell_size,
+                        );
+                        let reg_name = region_names
+                            .get(&(entry.object_id.clone(), entry.region_id.clone()))
+                            .cloned()
+                            .unwrap_or_else(|| entry.region_id.clone());
+                        regions.push(ZarrTargetRegionEntry {
+                            region_id: entry.region_id.clone(),
+                            object_id: entry.object_id.clone(),
+                            name: reg_name,
+                            numeric_id: Some(entry.numeric_id),
+                            priority: Some(entry.priority),
+                            element_markers: Vec::new(),
+                            mesh_part_ids: Vec::new(),
+                            active_sample_count: reg_cells.len(),
+                            bounds_min_m: reg_bounds.map(|b| b.0),
+                            bounds_max_m: reg_bounds.map(|b| b.1),
+                        });
+                    }
+                    for (object_id, mut numeric_ids) in by_object {
+                        numeric_ids.sort_unstable();
+                        numeric_ids.dedup();
+                        let id_set: BTreeSet<u32> = numeric_ids.iter().copied().collect();
+                        let obj_cells: Vec<usize> = membership
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &m)| {
+                                (m != u32::MAX && id_set.contains(&m)).then_some(i)
+                            })
+                            .collect();
+                        let obj_bounds = fdm_cell_bounds(
+                            obj_cells.iter().copied(),
+                            nx,
+                            ny,
+                            fdm.origin_m,
+                            fdm.cell_size,
+                        );
+                        let name = magnet_names
+                            .get(&object_id)
+                            .cloned()
+                            .unwrap_or_else(|| object_id.clone());
+                        objects.push(ZarrTargetObjectEntry {
+                            object_id,
+                            name,
+                            presentation_type: Some("ferromagnet".to_string()),
+                            layer_id: None,
+                            numeric_ids,
+                            element_markers: Vec::new(),
+                            mesh_part_ids: Vec::new(),
+                            active_sample_count: obj_cells.len(),
+                            bounds_min_m: obj_bounds.map(|b| b.0),
+                            bounds_max_m: obj_bounds.map(|b| b.1),
+                        });
+                    }
+                } else if let Some(first_mag) = problem.magnets.first() {
+                    let object_id = first_mag
+                        .object_id
+                        .clone()
+                        .unwrap_or_else(|| first_mag.name.clone());
+                    let present_ids: Vec<u32> = membership
+                        .iter()
+                        .copied()
+                        .filter(|&m| m != u32::MAX)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    objects.push(ZarrTargetObjectEntry {
+                        object_id,
+                        name: first_mag.name.clone(),
+                        presentation_type: Some("ferromagnet".to_string()),
+                        layer_id: None,
+                        numeric_ids: present_ids,
+                        element_markers: Vec::new(),
+                        mesh_part_ids: Vec::new(),
+                        active_sample_count: magnetic_sample_count,
+                        bounds_min_m: bounds.map(|b| b.0),
+                        bounds_max_m: bounds.map(|b| b.1),
+                    });
+                }
+
+                Some(Self {
+                    document: ZarrTargetDomainsDocument {
+                        schema_version: "fullmag.zarr_target_domains.v1".to_string(),
+                        discretization: "fdm".to_string(),
+                        topology_fingerprint: Some(topology_fingerprint),
+                        region_legend_fingerprint,
+                        sample_order: "z_major_zyx".to_string(),
+                        coordinate_frame: "world_cartesian_m".to_string(),
+                        empty_cell_encoding: Some("u32_max_inactive".to_string()),
+                        grid_cells: Some([nx, ny, nz]),
+                        cell_size_m: Some(fdm.cell_size),
+                        origin_m: Some(fdm.origin_m),
+                        bounds_min_m: bounds.map(|b| b.0),
+                        bounds_max_m: bounds.map(|b| b.1),
+                        total_sample_count: total,
+                        magnetic_sample_count,
+                        membership_array_path: Some("domains/region_membership".to_string()),
+                        active_mask_array_path: Some("domains/active_mask".to_string()),
+                        objects,
+                        regions,
+                        layers: Vec::new(),
+                    },
+                    membership_arrays: vec![ZarrU32DomainArray {
+                        rel_path: "domains/region_membership".to_string(),
+                        shape_zyx: [nz, ny, nx],
+                        data: membership,
+                    }],
+                    active_mask_arrays: vec![ZarrU8DomainArray {
+                        rel_path: "domains/active_mask".to_string(),
+                        shape_zyx: [nz, ny, nx],
+                        data: active_u8,
+                    }],
+                })
+            }
+            fullmag_ir::BackendPlanIR::FdmMultilayer(ml) => {
+                if ml.layers.is_empty() {
+                    return None;
+                }
+                let mut value_offset = 0usize;
+                let mut magnetic_sample_count = 0usize;
+                let mut global_min = [f64::INFINITY; 3];
+                let mut global_max = [f64::NEG_INFINITY; 3];
+                let mut objects = Vec::new();
+                let mut regions = Vec::new();
+                let mut layers = Vec::new();
+                let mut membership_arrays = Vec::new();
+                let mut active_mask_arrays = Vec::new();
+                let mut fp_hasher = Sha256::new();
+                fp_hasher.update(b"fullmag.zarr_fdm_multilayer_domains.v1|");
+
+                for (layer_idx, layer) in ml.layers.iter().enumerate() {
+                    let nx = layer.native_grid[0] as usize;
+                    let ny = layer.native_grid[1] as usize;
+                    let nz = layer.native_grid[2] as usize;
+                    let value_count = nx.checked_mul(ny)?.checked_mul(nz)?;
+                    if value_count == 0 {
+                        continue;
+                    }
+                    let mut active_u8 = vec![1u8; value_count];
+                    if let Some(mask) = layer.native_active_mask.as_deref() {
+                        if mask.len() == value_count {
+                            for (dst, &active) in active_u8.iter_mut().zip(mask.iter()) {
+                                *dst = u8::from(active);
+                            }
+                        }
+                    }
+                    let mut membership = vec![0u32; value_count];
+                    for idx in 0..value_count {
+                        if active_u8[idx] == 0 {
+                            membership[idx] = u32::MAX;
+                        } else {
+                            membership[idx] = layer
+                                .native_region_mask
+                                .as_deref()
+                                .and_then(|m| m.get(idx).copied())
+                                .unwrap_or((layer_idx + 1) as u32);
+                        }
+                    }
+                    let active_indices: Vec<usize> = active_u8
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &a)| (a != 0).then_some(i))
+                        .collect();
+                    let layer_active_count = active_indices.len();
+                    magnetic_sample_count += layer_active_count;
+                    let layer_bounds = fdm_cell_bounds(
+                        active_indices.iter().copied(),
+                        nx,
+                        ny,
+                        layer.native_origin,
+                        layer.native_cell_size,
+                    );
+                    if let Some((bmin, bmax)) = layer_bounds {
+                        for ax in 0..3 {
+                            global_min[ax] = global_min[ax].min(bmin[ax]);
+                            global_max[ax] = global_max[ax].max(bmax[ax]);
+                        }
+                    }
+                    let layer_fp = fallback_fdm_fingerprint(
+                        layer.native_origin,
+                        [nx, ny, nz],
+                        layer.native_cell_size,
+                        &membership,
+                    );
+                    fp_hasher.update(layer.layer_id.as_bytes());
+                    fp_hasher.update(layer_fp.as_bytes());
+
+                    let seg = format!("{:02}_{}", layer_idx, sanitize_zarr_segment(&layer.layer_id));
+                    let mem_rel = format!("domains/layers/{seg}/region_membership");
+                    let act_rel = format!("domains/layers/{seg}/active_mask");
+                    let legend = layer.native_region_legend.clone().unwrap_or_default();
+                    let numeric_ids: Vec<u32> = if !legend.is_empty() {
+                        legend.iter().map(|e| e.numeric_id).collect()
+                    } else {
+                        vec![(layer_idx + 1) as u32]
+                    };
+                    for entry in &legend {
+                        let reg_cells: Vec<usize> = membership
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &m)| (m == entry.numeric_id).then_some(i))
+                            .collect();
+                        let reg_bounds = fdm_cell_bounds(
+                            reg_cells.iter().copied(),
+                            nx,
+                            ny,
+                            layer.native_origin,
+                            layer.native_cell_size,
+                        );
+                        let reg_name = region_names
+                            .get(&(entry.object_id.clone(), entry.region_id.clone()))
+                            .cloned()
+                            .unwrap_or_else(|| entry.region_id.clone());
+                        regions.push(ZarrTargetRegionEntry {
+                            region_id: entry.region_id.clone(),
+                            object_id: entry.object_id.clone(),
+                            name: reg_name,
+                            numeric_id: Some(entry.numeric_id),
+                            priority: Some(entry.priority),
+                            element_markers: Vec::new(),
+                            mesh_part_ids: Vec::new(),
+                            active_sample_count: reg_cells.len(),
+                            bounds_min_m: reg_bounds.map(|b| b.0),
+                            bounds_max_m: reg_bounds.map(|b| b.1),
+                        });
+                    }
+                    let obj_name = magnet_names
+                        .get(&layer.object_id)
+                        .cloned()
+                        .unwrap_or_else(|| layer.magnet_name.clone());
+                    objects.push(ZarrTargetObjectEntry {
+                        object_id: layer.object_id.clone(),
+                        name: obj_name.clone(),
+                        presentation_type: Some("ferromagnet".to_string()),
+                        layer_id: Some(layer.layer_id.clone()),
+                        numeric_ids,
+                        element_markers: Vec::new(),
+                        mesh_part_ids: Vec::new(),
+                        active_sample_count: layer_active_count,
+                        bounds_min_m: layer_bounds.map(|b| b.0),
+                        bounds_max_m: layer_bounds.map(|b| b.1),
+                    });
+                    layers.push(ZarrTargetMultilayerEntry {
+                        layer_id: layer.layer_id.clone(),
+                        object_id: layer.object_id.clone(),
+                        name: obj_name,
+                        native_grid: [nx, ny, nz],
+                        native_cell_size_m: layer.native_cell_size,
+                        native_origin_m: layer.native_origin,
+                        value_offset,
+                        value_count,
+                        active_sample_count: layer_active_count,
+                        native_grid_fingerprint: Some(layer_fp),
+                        membership_array_path: Some(mem_rel.clone()),
+                        active_mask_array_path: Some(act_rel.clone()),
+                        region_legend: legend,
+                    });
+                    membership_arrays.push(ZarrU32DomainArray {
+                        rel_path: mem_rel,
+                        shape_zyx: [nz, ny, nx],
+                        data: membership,
+                    });
+                    active_mask_arrays.push(ZarrU8DomainArray {
+                        rel_path: act_rel,
+                        shape_zyx: [nz, ny, nx],
+                        data: active_u8,
+                    });
+                    value_offset += value_count;
+                }
+
+                let topology_fingerprint = ml
+                    .grid_certificate
+                    .as_ref()
+                    .map(|c| c.grid_fingerprint.clone())
+                    .unwrap_or_else(|| format!("{:x}", fp_hasher.finalize()));
+                let has_bounds = global_min.iter().all(|v| v.is_finite())
+                    && global_max.iter().all(|v| v.is_finite());
+
+                Some(Self {
+                    document: ZarrTargetDomainsDocument {
+                        schema_version: "fullmag.zarr_target_domains.v1".to_string(),
+                        discretization: "fdm_multilayer".to_string(),
+                        topology_fingerprint: Some(topology_fingerprint),
+                        region_legend_fingerprint: None,
+                        sample_order: "concatenated_native_layers_z_major".to_string(),
+                        coordinate_frame: "world_cartesian_m".to_string(),
+                        empty_cell_encoding: Some("u32_max_inactive".to_string()),
+                        grid_cells: None,
+                        cell_size_m: None,
+                        origin_m: None,
+                        bounds_min_m: has_bounds.then_some(global_min),
+                        bounds_max_m: has_bounds.then_some(global_max),
+                        total_sample_count: value_offset,
+                        magnetic_sample_count,
+                        membership_array_path: None,
+                        active_mask_array_path: None,
+                        objects,
+                        regions,
+                        layers,
+                    },
+                    membership_arrays,
+                    active_mask_arrays,
+                })
+            }
+            fullmag_ir::BackendPlanIR::Fem(fem) => {
+                let mesh = fem_mesh?;
+                let topology_fingerprint = crate::types::fem_mesh_topology_fingerprint(mesh);
+                let total_sample_count = mesh.nodes.len();
+                let mut magnetic_nodes = BTreeSet::new();
+                let mut obj_parts: BTreeMap<String, Vec<&crate::types::FemMeshPartPayload>> =
+                    BTreeMap::new();
+                for part in &mesh.mesh_parts {
+                    if part.role == "magnetic_object" {
+                        if let Some(oid) = part.object_id.as_deref() {
+                            obj_parts.entry(oid.to_string()).or_default().push(part);
+                        }
+                    }
+                }
+                let mut objects = Vec::new();
+                let mut regions = Vec::new();
+                if !obj_parts.is_empty() {
+                    for (object_id, parts) in obj_parts {
+                        let mut obj_nodes = BTreeSet::new();
+                        let mut markers = BTreeSet::new();
+                        let mut part_ids = Vec::new();
+                        for part in parts {
+                            part_ids.push(part.id.clone());
+                            if !part.node_indices.is_empty() {
+                                for &nid in &part.node_indices {
+                                    obj_nodes.insert(nid as usize);
+                                }
+                            } else {
+                                let start = part.node_start as usize;
+                                let end = start.saturating_add(part.node_count as usize);
+                                for nid in start..end.min(total_sample_count) {
+                                    obj_nodes.insert(nid);
+                                }
+                            }
+                            let es = part.element_start as usize;
+                            let ee = es.saturating_add(part.element_count as usize);
+                            for eidx in es..ee.min(mesh.cells.len()) {
+                                if let Some(&m) = mesh.element_markers.get(eidx) {
+                                    if m != 0 {
+                                        markers.insert(m);
+                                    }
+                                }
+                                if let Some(nodes) = mesh.cells.item_nodes(eidx) {
+                                    for &nid in nodes {
+                                        obj_nodes.insert(nid as usize);
+                                    }
+                                }
+                            }
+                        }
+                        magnetic_nodes.extend(obj_nodes.iter().copied());
+                        let (bmin, bmax) = fem_node_bounds(&mesh.nodes, &obj_nodes);
+                        let name = magnet_names
+                            .get(&object_id)
+                            .cloned()
+                            .unwrap_or_else(|| object_id.clone());
+                        objects.push(ZarrTargetObjectEntry {
+                            object_id,
+                            name,
+                            presentation_type: Some("ferromagnet".to_string()),
+                            layer_id: None,
+                            numeric_ids: Vec::new(),
+                            element_markers: markers.into_iter().collect(),
+                            mesh_part_ids: part_ids,
+                            active_sample_count: obj_nodes.len(),
+                            bounds_min_m: bmin,
+                            bounds_max_m: bmax,
+                        });
+                    }
+                } else {
+                    for seg in &mesh.object_segments {
+                        if seg.object_id == "__air__" {
+                            continue;
+                        }
+                        let mut obj_nodes = BTreeSet::new();
+                        let mut markers = BTreeSet::new();
+                        let ns = seg.node_start as usize;
+                        let ne = ns.saturating_add(seg.node_count as usize);
+                        for nid in ns..ne.min(total_sample_count) {
+                            obj_nodes.insert(nid);
+                        }
+                        let es = seg.element_start as usize;
+                        let ee = es.saturating_add(seg.element_count as usize);
+                        for eidx in es..ee.min(mesh.cells.len()) {
+                            if let Some(&m) = mesh.element_markers.get(eidx) {
+                                if m != 0 {
+                                    markers.insert(m);
+                                }
+                            }
+                            if let Some(nodes) = mesh.cells.item_nodes(eidx) {
+                                for &nid in nodes {
+                                    obj_nodes.insert(nid as usize);
+                                }
+                            }
+                        }
+                        magnetic_nodes.extend(obj_nodes.iter().copied());
+                        let (bmin, bmax) = fem_node_bounds(&mesh.nodes, &obj_nodes);
+                        let name = magnet_names
+                            .get(&seg.object_id)
+                            .cloned()
+                            .unwrap_or_else(|| seg.object_id.clone());
+                        objects.push(ZarrTargetObjectEntry {
+                            object_id: seg.object_id.clone(),
+                            name,
+                            presentation_type: Some("ferromagnet".to_string()),
+                            layer_id: None,
+                            numeric_ids: Vec::new(),
+                            element_markers: markers.into_iter().collect(),
+                            mesh_part_ids: Vec::new(),
+                            active_sample_count: obj_nodes.len(),
+                            bounds_min_m: bmin,
+                            bounds_max_m: bmax,
+                        });
+                    }
+                }
+
+                // Map explicitly authored object_regions that match FEM region_materials / mesh_parts.
+                for reg in &problem.object_regions {
+                    if !reg.enabled {
+                        continue;
+                    }
+                    let matching_parts: Vec<&crate::types::FemMeshPartPayload> = mesh
+                        .mesh_parts
+                        .iter()
+                        .filter(|p| {
+                            p.role == "magnetic_object"
+                                && p.object_id.as_deref() == Some(reg.owner_object.as_str())
+                                && (p.id == reg.region_id
+                                    || p.id.ends_with(&format!(":{}", reg.region_id))
+                                    || p.label == reg.name)
+                        })
+                        .collect();
+                    let matching_markers: Vec<u32> = fem
+                        .region_materials
+                        .iter()
+                        .filter(|rm| rm.object_id == reg.region_id)
+                        .map(|rm| rm.element_marker)
+                        .collect();
+                    if matching_parts.is_empty() && matching_markers.is_empty() {
+                        continue;
+                    }
+                    let mut reg_nodes = BTreeSet::new();
+                    let mut markers: BTreeSet<u32> = matching_markers.into_iter().collect();
+                    let mut part_ids = Vec::new();
+                    for part in matching_parts {
+                        part_ids.push(part.id.clone());
+                        let es = part.element_start as usize;
+                        let ee = es.saturating_add(part.element_count as usize);
+                        for eidx in es..ee.min(mesh.cells.len()) {
+                            if let Some(&m) = mesh.element_markers.get(eidx) {
+                                if m != 0 {
+                                    markers.insert(m);
+                                }
+                            }
+                            if let Some(nodes) = mesh.cells.item_nodes(eidx) {
+                                for &nid in nodes {
+                                    reg_nodes.insert(nid as usize);
+                                }
+                            }
+                        }
+                    }
+                    for (eidx, &m) in mesh.element_markers.iter().enumerate() {
+                        if markers.contains(&m) {
+                            if let Some(nodes) = mesh.cells.item_nodes(eidx) {
+                                for &nid in nodes {
+                                    reg_nodes.insert(nid as usize);
+                                }
+                            }
+                        }
+                    }
+                    let (bmin, bmax) = fem_node_bounds(&mesh.nodes, &reg_nodes);
+                    regions.push(ZarrTargetRegionEntry {
+                        region_id: reg.region_id.clone(),
+                        object_id: reg.owner_object.clone(),
+                        name: reg.name.clone(),
+                        numeric_id: None,
+                        priority: Some(reg.priority),
+                        element_markers: markers.into_iter().collect(),
+                        mesh_part_ids: part_ids,
+                        active_sample_count: reg_nodes.len(),
+                        bounds_min_m: bmin,
+                        bounds_max_m: bmax,
+                    });
+                }
+
+                if magnetic_nodes.is_empty() {
+                    for (eidx, &m) in mesh.element_markers.iter().enumerate() {
+                        if m == 0 {
+                            continue;
+                        }
+                        if let Some(nodes) = mesh.cells.item_nodes(eidx) {
+                            for &nid in nodes {
+                                magnetic_nodes.insert(nid as usize);
+                            }
+                        }
+                    }
+                }
+                let (bmin, bmax) = fem_node_bounds(&mesh.nodes, &magnetic_nodes);
+
+                Some(Self {
+                    document: ZarrTargetDomainsDocument {
+                        schema_version: "fullmag.zarr_target_domains.v1".to_string(),
+                        discretization: "fem".to_string(),
+                        topology_fingerprint: Some(topology_fingerprint),
+                        region_legend_fingerprint: None,
+                        sample_order: "fem_canonical_node_ordinal".to_string(),
+                        coordinate_frame: "world_cartesian_m".to_string(),
+                        empty_cell_encoding: None,
+                        grid_cells: None,
+                        cell_size_m: None,
+                        origin_m: None,
+                        bounds_min_m: bmin,
+                        bounds_max_m: bmax,
+                        total_sample_count,
+                        magnetic_sample_count: magnetic_nodes.len(),
+                        membership_array_path: None,
+                        active_mask_array_path: None,
+                        objects,
+                        regions,
+                        layers: Vec::new(),
+                    },
+                    membership_arrays: Vec::new(),
+                    active_mask_arrays: Vec::new(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn fem_node_bounds(nodes: &[[f64; 3]], indices: &BTreeSet<usize>) -> (Option<[f64; 3]>, Option<[f64; 3]>) {
+    if indices.is_empty() {
+        return (None, None);
+    }
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for &idx in indices {
+        if let Some(pt) = nodes.get(idx) {
+            for ax in 0..3 {
+                bmin[ax] = bmin[ax].min(pt[ax]);
+                bmax[ax] = bmax[ax].max(pt[ax]);
+            }
+        }
+    }
+    if bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()) {
+        (Some(bmin), Some(bmax))
+    } else {
+        (None, None)
+    }
+}
+
+fn write_zarr_u32_3d_array(stage_path: &Path, arr: &ZarrU32DomainArray) -> Result<(), String> {
+    let dir = stage_path.join(&arr.rel_path);
+    if let Some(parent) = dir.parent() {
+        let mut cursor = stage_path.to_path_buf();
+        if let Ok(rel_parent) = parent.strip_prefix(stage_path) {
+            for comp in rel_parent.components() {
+                cursor.push(comp);
+                initialize_group(&cursor)?;
+            }
+        }
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let [nz, ny, nx] = arr.shape_zyx;
+    write_json(
+        &dir.join(".zarray"),
+        &json!({
+            "zarr_format": 2,
+            "shape": [nz, ny, nx],
+            "chunks": [nz.max(1), ny.max(1), nx.max(1)],
+            "dtype": "<u4",
+            "compressor": null,
+            "fill_value": u32::MAX,
+            "order": "C",
+            "filters": null,
+            "dimension_separator": "."
+        }),
+    )?;
+    write_json(
+        &dir.join(".zattrs"),
+        &json!({
+            "dimension_order": ["z", "y", "x"],
+            "empty_cell_encoding": "u32_max_inactive"
+        }),
+    )?;
+    let mut bytes = Vec::with_capacity(arr.data.len() * std::mem::size_of::<u32>());
+    for &v in &arr.data {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    write_bytes_atomic(&dir.join("0.0.0"), &bytes)
+}
+
+fn write_zarr_u8_3d_array(stage_path: &Path, arr: &ZarrU8DomainArray) -> Result<(), String> {
+    let dir = stage_path.join(&arr.rel_path);
+    if let Some(parent) = dir.parent() {
+        let mut cursor = stage_path.to_path_buf();
+        if let Ok(rel_parent) = parent.strip_prefix(stage_path) {
+            for comp in rel_parent.components() {
+                cursor.push(comp);
+                initialize_group(&cursor)?;
+            }
+        }
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let [nz, ny, nx] = arr.shape_zyx;
+    write_json(
+        &dir.join(".zarray"),
+        &json!({
+            "zarr_format": 2,
+            "shape": [nz, ny, nx],
+            "chunks": [nz.max(1), ny.max(1), nx.max(1)],
+            "dtype": "|u1",
+            "compressor": null,
+            "fill_value": 0,
+            "order": "C",
+            "filters": null,
+            "dimension_separator": "."
+        }),
+    )?;
+    write_json(
+        &dir.join(".zattrs"),
+        &json!({
+            "dimension_order": ["z", "y", "x"]
+        }),
+    )?;
+    write_bytes_atomic(&dir.join("0.0.0"), &arr.data)
 }
 
 struct ZarrStage {
@@ -169,11 +1099,20 @@ impl ZarrAutosaveWriter {
             claimed_orbit: None,
             latest_provenance: None,
             fem_mesh: None,
+            target_domains: None,
         }
     }
 
     pub(crate) fn with_fem_mesh(mut self, mesh: Option<Box<crate::types::FemMeshPayload>>) -> Self {
         self.fem_mesh = mesh;
+        self
+    }
+
+    pub fn with_target_domains(
+        mut self,
+        target_domains: Option<Box<ZarrTargetDomainsPayload>>,
+    ) -> Self {
+        self.target_domains = target_domains;
         self
     }
 
@@ -337,11 +1276,49 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
         write_json(&store.join(".zattrs"), &root_attrs)?;
         initialize_group(&store.join("stages"))?;
         initialize_group(&stage_path)?;
+        let mut stage_attrs = serde_json::Map::new();
         if let Some(mesh) = self.fem_mesh.as_ref() {
             write_json_atomic(&stage_path.join("fem_mesh.json"), mesh)?;
+            stage_attrs.insert(
+                "topology_fingerprint".to_string(),
+                json!(crate::types::fem_mesh_topology_fingerprint(mesh)),
+            );
+        }
+        if let Some(domains) = self.target_domains.as_ref() {
+            write_json_atomic(&stage_path.join("target_domains.json"), &domains.document)?;
+            for arr in &domains.membership_arrays {
+                write_zarr_u32_3d_array(&stage_path, arr)?;
+            }
+            for arr in &domains.active_mask_arrays {
+                write_zarr_u8_3d_array(&stage_path, arr)?;
+            }
+            if let Some(fp) = domains.document.topology_fingerprint.as_ref() {
+                stage_attrs
+                    .entry("topology_fingerprint".to_string())
+                    .or_insert_with(|| json!(fp));
+            }
+            if let Some(grid) = domains.document.grid_cells {
+                stage_attrs.insert("grid_cells".to_string(), json!(grid));
+            }
+            if let Some(cell) = domains.document.cell_size_m {
+                stage_attrs.insert("cell_size_m".to_string(), json!(cell));
+            }
+            if let Some(origin) = domains.document.origin_m {
+                stage_attrs.insert("origin_m".to_string(), json!(origin));
+            }
+            stage_attrs.insert(
+                "discretization".to_string(),
+                json!(domains.document.discretization),
+            );
+            stage_attrs.insert(
+                "target_domains_schema".to_string(),
+                json!(domains.document.schema_version),
+            );
+        }
+        if !stage_attrs.is_empty() {
             write_json_atomic(
                 &stage_path.join(".zattrs"),
-                &json!({ "topology_fingerprint": crate::types::fem_mesh_topology_fingerprint(mesh) }),
+                &serde_json::Value::Object(stage_attrs),
             )?;
         }
         write_json(&stage_path.join("manifest.json"), &effective_manifest)?;
@@ -2493,6 +3470,198 @@ mod tests {
                 .unwrap();
         assert_eq!(inherited_field_attrs["provenance"], provenance);
         assert_eq!(inherited_manifest.provenance, Some(provenance));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zarr_stage_writes_fdm_target_domains_and_membership_arrays() {
+        let root = std::env::temp_dir().join(format!(
+            "fullmag-zarr-target-domains-fdm-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let domains = ZarrTargetDomainsPayload {
+            document: ZarrTargetDomainsDocument {
+                schema_version: "fullmag.zarr_target_domains.v1".to_string(),
+                discretization: "fdm".to_string(),
+                topology_fingerprint: Some("a".repeat(64)),
+                region_legend_fingerprint: Some("b".repeat(64)),
+                sample_order: "z_major_zyx".to_string(),
+                coordinate_frame: "world_cartesian_m".to_string(),
+                empty_cell_encoding: Some("u32_max_inactive".to_string()),
+                grid_cells: Some([2, 2, 2]),
+                cell_size_m: Some([5.0e-9, 5.0e-9, 5.0e-9]),
+                origin_m: Some([0.0, 0.0, 0.0]),
+                bounds_min_m: Some([0.0, 0.0, 0.0]),
+                bounds_max_m: Some([10.0e-9, 10.0e-9, 10.0e-9]),
+                total_sample_count: 8,
+                magnetic_sample_count: 7,
+                membership_array_path: Some("domains/region_membership".to_string()),
+                active_mask_array_path: Some("domains/active_mask".to_string()),
+                objects: vec![
+                    ZarrTargetObjectEntry {
+                        object_id: "obj_free".to_string(),
+                        name: "Free Layer".to_string(),
+                        presentation_type: Some("ferromagnet".to_string()),
+                        layer_id: None,
+                        numeric_ids: vec![1],
+                        element_markers: Vec::new(),
+                        mesh_part_ids: Vec::new(),
+                        active_sample_count: 4,
+                        bounds_min_m: Some([0.0, 0.0, 0.0]),
+                        bounds_max_m: Some([10.0e-9, 10.0e-9, 5.0e-9]),
+                    },
+                    ZarrTargetObjectEntry {
+                        object_id: "obj_pinned".to_string(),
+                        name: "Pinned Layer".to_string(),
+                        presentation_type: Some("ferromagnet".to_string()),
+                        layer_id: None,
+                        numeric_ids: vec![2],
+                        element_markers: Vec::new(),
+                        mesh_part_ids: Vec::new(),
+                        active_sample_count: 3,
+                        bounds_min_m: Some([0.0, 0.0, 5.0e-9]),
+                        bounds_max_m: Some([10.0e-9, 10.0e-9, 10.0e-9]),
+                    },
+                ],
+                regions: Vec::new(),
+                layers: Vec::new(),
+            },
+            membership_arrays: vec![ZarrU32DomainArray {
+                rel_path: "domains/region_membership".to_string(),
+                shape_zyx: [2, 2, 2],
+                data: vec![1, 1, 1, 1, 2, 2, 2, u32::MAX],
+            }],
+            active_mask_arrays: vec![ZarrU8DomainArray {
+                rel_path: "domains/active_mask".to_string(),
+                shape_zyx: [2, 2, 2],
+                data: vec![1, 1, 1, 1, 1, 1, 1, 0],
+            }],
+        };
+
+        let mut writer = ZarrAutosaveWriter::new(&root)
+            .with_target_domains(Some(Box::new(domains.clone())));
+        let mut state = AutosaveTargetState::resume(&root, "stack").unwrap();
+        state
+            .begin_stage(
+                &mut writer,
+                "ringdown",
+                AutosaveLayoutIR::Separate,
+                AutosaveFormatIR::Zarr,
+                vec![],
+                vec!["m".into()],
+            )
+            .unwrap();
+        state
+            .append_field_sample(
+                &mut writer,
+                StageSampleCoordinate::PhysicalTime { time_s: 0.0 },
+                "m",
+                &vec![0.0; 24],
+            )
+            .unwrap();
+        state.finish_stage(&mut writer).unwrap();
+
+        let stage = root.join("stack.zarr/stages/stage_0000_ringdown");
+        let parsed: ZarrTargetDomainsDocument = serde_json::from_slice(
+            &fs::read(stage.join("target_domains.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed, domains.document);
+        let stage_attrs: serde_json::Value =
+            serde_json::from_slice(&fs::read(stage.join(".zattrs")).unwrap()).unwrap();
+        assert_eq!(stage_attrs["grid_cells"], json!([2, 2, 2]));
+        assert_eq!(stage_attrs["topology_fingerprint"], json!("a".repeat(64)));
+
+        let mem_zarray: serde_json::Value = serde_json::from_slice(
+            &fs::read(stage.join("domains/region_membership/.zarray")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mem_zarray["shape"], json!([2, 2, 2]));
+        assert_eq!(mem_zarray["dtype"], json!("<u4"));
+        let mem_bytes = fs::read(stage.join("domains/region_membership/0.0.0")).unwrap();
+        let mem_vals: Vec<u32> = mem_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(mem_vals, vec![1, 1, 1, 1, 2, 2, 2, u32::MAX]);
+
+        let act_bytes = fs::read(stage.join("domains/active_mask/0.0.0")).unwrap();
+        assert_eq!(act_bytes, vec![1, 1, 1, 1, 1, 1, 1, 0]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zarr_stage_writes_fem_target_domains_with_topology_fingerprint() {
+        let root = temp_root();
+        let fp = "b".repeat(64);
+        let domains = ZarrTargetDomainsPayload {
+            document: ZarrTargetDomainsDocument {
+                schema_version: ZARR_TARGET_DOMAINS_SCHEMA_VERSION.to_string(),
+                discretization: "fem".to_string(),
+                topology_fingerprint: Some(fp.clone()),
+                region_legend_fingerprint: None,
+                sample_order: "canonical_fem_node_ordinal".to_string(),
+                coordinate_frame: "world_cartesian_m".to_string(),
+                empty_cell_encoding: None,
+                grid_cells: None,
+                cell_size_m: None,
+                origin_m: None,
+                bounds_min_m: Some([0.0, 0.0, 0.0]),
+                bounds_max_m: Some([20.0e-9, 10.0e-9, 10.0e-9]),
+                total_sample_count: 13,
+                magnetic_sample_count: 12,
+                membership_array_path: None,
+                active_mask_array_path: None,
+                objects: vec![ZarrTargetObjectEntry {
+                    object_id: "obj_a".to_string(),
+                    name: "Region A".to_string(),
+                    presentation_type: Some("ferromagnet".to_string()),
+                    layer_id: None,
+                    numeric_ids: Vec::new(),
+                    element_markers: vec![1],
+                    mesh_part_ids: vec!["obj_a".to_string()],
+                    active_sample_count: 8,
+                    bounds_min_m: Some([0.0, 0.0, 0.0]),
+                    bounds_max_m: Some([10.0e-9, 10.0e-9, 10.0e-9]),
+                }],
+                regions: Vec::new(),
+                layers: Vec::new(),
+            },
+            membership_arrays: Vec::new(),
+            active_mask_arrays: Vec::new(),
+        };
+
+        let mut writer =
+            ZarrAutosaveWriter::new(&root).with_target_domains(Some(Box::new(domains.clone())));
+        let mut state = AutosaveTargetState::resume(&root, "fem_run").unwrap();
+        state
+            .begin_stage(
+                &mut writer,
+                "ringdown",
+                AutosaveLayoutIR::Separate,
+                AutosaveFormatIR::Zarr,
+                vec![],
+                vec!["m".into()],
+            )
+            .unwrap();
+        state
+            .append_field_sample(
+                &mut writer,
+                StageSampleCoordinate::PhysicalTime { time_s: 0.0 },
+                "m",
+                &vec![0.0; 39],
+            )
+            .unwrap();
+        state.finish_stage(&mut writer).unwrap();
+
+        let stage = root.join("fem_run.zarr/stages/stage_0000_ringdown");
+        let parsed: ZarrTargetDomainsDocument =
+            serde_json::from_slice(&fs::read(stage.join("target_domains.json")).unwrap()).unwrap();
+        assert_eq!(parsed, domains.document);
+        let stage_attrs: serde_json::Value =
+            serde_json::from_slice(&fs::read(stage.join(".zattrs")).unwrap()).unwrap();
+        assert_eq!(stage_attrs["topology_fingerprint"], json!(fp));
         fs::remove_dir_all(root).unwrap();
     }
 }

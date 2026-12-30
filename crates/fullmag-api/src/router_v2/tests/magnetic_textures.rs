@@ -713,3 +713,228 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
     assert_eq!(&dl_bytes[0..4], b"PK\x03\x04");
     assert_eq!(sha256_hex_bytes(&dl_bytes), expected_pptx_sha);
 }
+
+#[tokio::test]
+async fn multicore_skyrmion_thiele_fit_and_pptx_provenance_binding_enforces_exact_revisions() {
+    use std::io::Read as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace_dir = temp.path().join("multicore_workspace");
+    fs::create_dir_all(&workspace_dir).unwrap();
+
+    let mut state_mut = (*test_app_state_with_live_session().await).clone();
+    state_mut.current_workspace_root = workspace_dir.clone();
+    state_mut.submit_store_root = Some(workspace_dir.clone());
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    state_mut.repo_root = repo_root;
+    let state = Arc::new(state_mut);
+    let app = build_v2_router().with_state(state);
+
+    // 2 interleaved skyrmion cores with distinct velocities:
+    // track-core-a: vx = +10 m/s, vy = +2 m/s
+    // track-core-b: vx = -15 m/s, vy = +5 m/s
+    let traj_path = workspace_dir.join("multicore_skyrmions.json");
+    fs::write(
+        &traj_path,
+        serde_json::json!({
+            "schema_version": "fullmag.skyrmion.v1",
+            "time_kind": "physical_time_s",
+            "samples": [
+                {"track_id": "track-core-a", "time_s": 0.0,    "x_m": 20.0e-9,  "y_m": 10.0e-9, "q": -1.0},
+                {"track_id": "track-core-b", "time_s": 0.0,    "x_m": 100.0e-9, "y_m": 30.0e-9, "q": -1.0},
+                {"track_id": "track-core-a", "time_s": 1.0e-9, "x_m": 30.0e-9,  "y_m": 12.0e-9, "q": -1.0},
+                {"track_id": "track-core-b", "time_s": 1.0e-9, "x_m": 85.0e-9,  "y_m": 35.0e-9, "q": -1.0},
+                {"track_id": "track-core-a", "time_s": 2.0e-9, "x_m": 40.0e-9,  "y_m": 14.0e-9, "q": -1.0},
+                {"track_id": "track-core-b", "time_s": 2.0e-9, "x_m": 70.0e-9,  "y_m": 40.0e-9, "q": -1.0}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Run Thiele fit explicitly selecting second core (track-core-b)
+    let (status, _, submitted) = send_json(
+        &app,
+        "POST",
+        "/v2/analysis/textures/jobs",
+        Some(serde_json::json!({
+            "operation": "thiele_fit",
+            "source": {"kind": "artifact_path", "path": traj_path.display().to_string()},
+            "analysis_device": "auto",
+            "parameters": {"track_id": "track-core-b"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
+    let job_id = submitted["job_id"].as_str().unwrap().to_string();
+    let finished = wait_for_terminal_job(&app, &job_id).await;
+    assert_eq!(finished["status"], "completed", "{finished}");
+    let result_id = finished["result_id"].as_str().unwrap().to_string();
+
+    let (status, _, manifest) = send_json(
+        &app,
+        "GET",
+        &format!("/v2/analysis/textures/results/{result_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{manifest}");
+    assert_eq!(manifest["track_count"], 2, "must emit 2 distinct tracks for 2 cores");
+    assert_eq!(manifest["summary"]["fitted_track_id"], "track-core-b");
+    let expected_hall = 5.0_f64.atan2(-15.0);
+    let actual_hall = manifest["thiele_fit"]["skyrmion_hall_angle_rad"]
+        .as_f64()
+        .expect("thiele_fit skyrmion_hall_angle_rad");
+    assert!(
+        (actual_hall - expected_hall).abs() < 1e-6,
+        "expected Hall angle {expected_hall} for track-core-b, got {actual_hall}"
+    );
+
+    let (status, _, tracks_page) = send_json(
+        &app,
+        "GET",
+        &format!("/v2/analysis/textures/results/{result_id}/tracks?limit=10"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tracks_page}");
+    let tracks = tracks_page["tracks"].as_array().expect("tracks array");
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0]["track_id"], "track-core-a");
+    assert_eq!(tracks[1]["track_id"], "track-core-b");
+    let v_a = tracks[0]["mean_velocity_m_s"].as_array().unwrap();
+    let v_b = tracks[1]["mean_velocity_m_s"].as_array().unwrap();
+    assert!((v_a[0].as_f64().unwrap() - 10.0).abs() < 1e-6);
+    assert!((v_a[1].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    assert!((v_b[0].as_f64().unwrap() - (-15.0)).abs() < 1e-6);
+    assert!((v_b[1].as_f64().unwrap() - 5.0).abs() < 1e-6);
+
+    let expected_cache_key = manifest["cache_key"].as_str().unwrap().to_string();
+    let expected_source_id = manifest["source"]["source_id"].as_str().unwrap().to_string();
+    let expected_dataset_rev = manifest["source"]["dataset_revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Stale expected_result_cache_key rejected fail-closed with 409 pptx_revision_conflict
+    let (status, _, stale_key_err) = send_json(
+        &app,
+        "POST",
+        "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({
+            "result_id": result_id,
+            "expected_result_cache_key": "stale-cache-key",
+            "output_filename": "stale_key.pptx",
+            "output_dir": workspace_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale_key_err}");
+    assert_eq!(stale_key_err["code"], "pptx_revision_conflict");
+
+    // 3. Stale expected_dataset_revision rejected fail-closed with 409 pptx_revision_conflict
+    let (status, _, stale_rev_err) = send_json(
+        &app,
+        "POST",
+        "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({
+            "result_id": result_id,
+            "expected_dataset_revision": "sha256:0000000000000000",
+            "output_filename": "stale_rev.pptx",
+            "output_dir": workspace_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale_rev_err}");
+    assert_eq!(stale_rev_err["code"], "pptx_revision_conflict");
+
+    // 4. Exact provenance binding succeeds and embeds source_id, dataset_revision, cache_key, and execution lanes in receipt & notesSlide1.xml
+    let (status, _, receipt) = send_json(
+        &app,
+        "POST",
+        "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({
+            "result_id": result_id,
+            "expected_result_cache_key": expected_cache_key,
+            "expected_dataset_revision": expected_dataset_rev,
+            "output_filename": "bound_multicore_report.pptx",
+            "output_dir": workspace_dir.display().to_string(),
+            "theme": "publication_light"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let binding = &receipt["provenance_binding"];
+    assert_eq!(binding["result_id"], result_id);
+    assert_eq!(binding["result_cache_key"], expected_cache_key);
+    assert_eq!(binding["source_id"], expected_source_id);
+    assert_eq!(binding["dataset_revision"], expected_dataset_rev);
+    assert_eq!(binding["requested_execution"]["backend"], "auto");
+    assert_eq!(binding["resolved_execution"]["backend"], "fdm");
+    assert_eq!(binding["requested_analysis_device"], "auto");
+    assert_eq!(binding["resolved_analysis_device"], "cpu");
+
+    let report_id = receipt["report_id"].as_str().unwrap().to_string();
+    let dl_req = Request::builder()
+        .method("GET")
+        .uri(format!("/v2/analysis/reports/pptx/{report_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let dl_resp = app.clone().oneshot(dl_req).await.unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let dl_bytes = axum::body::to_bytes(dl_resp.into_body(), 32 * 1024 * 1024)
+        .await
+        .unwrap();
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(&dl_bytes)).expect("valid PPTX zip archive");
+    let mut notes_xml = String::new();
+    archive
+        .by_name("ppt/notesSlides/notesSlide1.xml")
+        .expect("notesSlide1.xml must exist")
+        .read_to_string(&mut notes_xml)
+        .expect("read notesSlide1.xml");
+    assert!(
+        notes_xml.contains(&expected_source_id),
+        "notesSlide1.xml must embed exact source_id '{expected_source_id}': {notes_xml}"
+    );
+    assert!(
+        notes_xml.contains(&expected_dataset_rev),
+        "notesSlide1.xml must embed exact dataset_revision '{expected_dataset_rev}': {notes_xml}"
+    );
+    assert!(
+        notes_xml.contains(&expected_cache_key),
+        "notesSlide1.xml must embed exact result_cache_key '{expected_cache_key}': {notes_xml}"
+    );
+    assert!(
+        notes_xml.contains("requested_execution") && notes_xml.contains("resolved_execution"),
+        "notesSlide1.xml must embed requested/resolved execution lanes: {notes_xml}"
+    );
+
+    // 5. Source-only PPTX export (without result_id) preserves resolved source provenance binding
+    let (status, _, src_only_receipt) = send_json(
+        &app,
+        "POST",
+        "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({
+            "source": {"kind": "artifact_path", "path": traj_path.display().to_string()},
+            "expected_dataset_revision": expected_dataset_rev,
+            "output_filename": "source_only_bound.pptx",
+            "output_dir": workspace_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{src_only_receipt}");
+    assert_eq!(
+        src_only_receipt["provenance_binding"]["source_id"],
+        expected_source_id
+    );
+    assert_eq!(
+        src_only_receipt["provenance_binding"]["dataset_revision"],
+        expected_dataset_rev
+    );
+}

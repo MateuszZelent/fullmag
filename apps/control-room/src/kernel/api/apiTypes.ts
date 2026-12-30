@@ -272,89 +272,43 @@ export type PlanarFieldProbeResource =
 export type PlanarFieldProfileResource =
   components["schemas"]["PlanarFieldProfileResource"];
 export type PostprocessingDataRef = components["schemas"]["PostprocessingDataRef"];
-/** Pending managed export: schemas/postprocessing_definitions.rs v2 fields (ADR 0096). */
-export type AnalysisInputRef =
-  | {
-      kind: "source_dataset";
-      run_id: string;
-      dataset_id: string;
-      dataset_revision: string;
-      source_path?: string | null;
-      label?: string | null;
-    }
-  | {
-      kind: "instance_output";
-      instance_id: string;
-      output_id: string;
-      output_revision: string;
-      label?: string | null;
-    }
-  | {
-      kind: "analytical_model";
-      model_instance_id: string;
-      model_revision: string;
-      quantity_id?: string | null;
-      label?: string | null;
-    }
-  | {
-      kind: "imported_reference";
-      reference_id: string;
-      file_name: string;
-      label?: string | null;
-    };
-export interface AnalyticalReferencePresentationDto {
-  visible?: boolean;
-  color_token?: string | null;
-  line_style?: string | null;
-}
-export interface AnalyticalReferenceBindingDto {
-  reference_id: string;
-  binding_mode: string;
-  target_model_instance_id?: string | null;
-  copied_config?: unknown;
-  pinned_snapshot?: unknown;
-  presentation?: AnalyticalReferencePresentationDto;
-}
-export type PostprocessingDefinition = Omit<
-  components["schemas"]["PostprocessingDefinition"],
-  "data_ref"
-> & {
-  data_ref?: PostprocessingDataRef | null;
-  record_role?: string | null;
-  folder_id?: string | null;
-  sort_order?: number | null;
-  input_refs?: AnalysisInputRef[];
-  analytical_refs?: AnalyticalReferenceBindingDto[];
-};
+export type AnalysisInputRef = components["schemas"]["AnalysisInputRef"];
+export type AnalyticalReferencePresentationDto =
+  components["schemas"]["AnalyticalReferencePresentation"];
+export type AnalyticalReferenceBindingDto =
+  components["schemas"]["AnalyticalReferenceBinding"];
+export type PostprocessingDefinition = components["schemas"]["PostprocessingDefinition"];
 export type AnalyticReferenceModelCollectionResource =
   components["schemas"]["AnalyticReferenceModelCollectionResource"];
 export type AnalyticReferenceModelResource = components["schemas"]["AnalyticReferenceModelResource"];
-export type PostprocessingDefinitionCollectionResource = Omit<
-  components["schemas"]["PostprocessingDefinitionCollectionResource"],
-  "definitions"
-> & {
-  definitions: PostprocessingDefinition[];
-};
-export type PostprocessingDefinitionCreateRequest = Omit<
-  components["schemas"]["PostprocessingDefinitionCreateRequest"],
-  "definition"
-> & {
-  definition: PostprocessingDefinition;
-};
+export type AnalyticalModelLibraryResource =
+  components["schemas"]["AnalyticalModelLibraryResource"];
+export type UserAnalyticalModelWriteRequest =
+  components["schemas"]["UserAnalyticalModelWriteRequest"];
+export type UserAnalyticalModelMutationResource =
+  components["schemas"]["UserAnalyticalModelMutationResource"];
+export type AnalyticalModelLibraryUpdateRequest =
+  components["schemas"]["AnalyticalModelLibraryUpdateRequest"];
+export type AnalyticalModelLibraryDeleteRequest =
+  components["schemas"]["AnalyticalModelLibraryDeleteRequest"];
+export type AnalyticalModelLibraryDeleteResource =
+  components["schemas"]["AnalyticalModelLibraryDeleteResource"];
+export type AnalyticalModelEvaluateRequest = components["schemas"]["EvaluateRequest"];
+export type AnalyticalModelEvaluateResult = components["schemas"]["EvaluateResult"];
+export type AnalyticalModelFitRequest = components["schemas"]["FitRequest"];
+export type AnalyticalModelFitResult = components["schemas"]["FitResult"];
+export type AnalyticalModelValidateRequest = components["schemas"]["ValidateRequest"];
+export type AnalyticalModelValidateResult = components["schemas"]["ValidateResult"];
+export type PostprocessingDefinitionCollectionResource =
+  components["schemas"]["PostprocessingDefinitionCollectionResource"];
+export type PostprocessingDefinitionCreateRequest =
+  components["schemas"]["PostprocessingDefinitionCreateRequest"];
 export type PostprocessingDefinitionDeleteRequest =
   components["schemas"]["PostprocessingDefinitionDeleteRequest"];
-export type PostprocessingDefinitionPatchRequest = Omit<
-  components["schemas"]["PostprocessingDefinitionPatchRequest"],
-  "definition"
-> & {
-  definition: PostprocessingDefinition;
-};
-export type PostprocessingDefinitionResource = Omit<
-  components["schemas"]["PostprocessingDefinitionResource"],
-  "definition"
-> & {
-  definition: PostprocessingDefinition;
-};
+export type PostprocessingDefinitionPatchRequest =
+  components["schemas"]["PostprocessingDefinitionPatchRequest"];
+export type PostprocessingDefinitionResource =
+  components["schemas"]["PostprocessingDefinitionResource"];
 export type PlanarMonitorCollectionResource =
   components["schemas"]["PlanarMonitorCollectionResource"];
 export type PlanarMonitorCreateRequest =

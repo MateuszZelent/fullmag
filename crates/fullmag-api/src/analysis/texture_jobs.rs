@@ -948,12 +948,105 @@ impl TextureJobSupervisor {
 
         let source_manifest = if let Some(ref result_id) = req.result_id {
             Some(self.get_result(result_id)?.manifest.clone())
-        } else if let Some(ref src) = req.source {
-            let _ = resolve_and_validate_job_source(state, src).await?;
-            None
         } else {
             None
         };
+        let resolved_src = if let Some(ref src) = req.source {
+            Some(resolve_and_validate_job_source(state, src).await?)
+        } else {
+            None
+        };
+
+        if let (Some(manifest), Some(resolved)) = (source_manifest.as_ref(), resolved_src.as_ref()) {
+            if manifest.source.source_id != resolved.source_summary.source_id
+                || manifest.source.dataset_revision != resolved.source_summary.dataset_revision
+            {
+                return Err(ApiError::conflict_with_code(
+                    "pptx_source_mismatch",
+                    format!(
+                        "PPTX export result '{}' (source_id='{}', dataset_revision={:?}) does not match requested source '{}' (dataset_revision={:?})",
+                        manifest.result_id,
+                        manifest.source.source_id,
+                        manifest.source.dataset_revision,
+                        resolved.source_summary.source_id,
+                        resolved.source_summary.dataset_revision
+                    ),
+                ));
+            }
+        }
+
+        let provenance_binding = if let Some(manifest) = source_manifest.as_ref() {
+            Some(TopologicalPptxProvenanceBindingV2 {
+                result_id: if manifest.result_id.is_empty() {
+                    req.result_id.clone()
+                } else {
+                    Some(manifest.result_id.clone())
+                },
+                result_cache_key: Some(manifest.cache_key.clone()),
+                source_id: manifest.source.source_id.clone(),
+                run_id: manifest.source.run_id.clone(),
+                stage_id: manifest.source.stage_id.clone(),
+                dataset_revision: manifest.source.dataset_revision.clone(),
+                requested_execution: manifest.provenance.requested_execution.clone(),
+                resolved_execution: manifest.provenance.resolved_execution.clone(),
+                requested_analysis_device: manifest.provenance.requested_analysis_device,
+                resolved_analysis_device: manifest.provenance.resolved_analysis_device,
+            })
+        } else if let Some(resolved) = resolved_src.as_ref() {
+            Some(TopologicalPptxProvenanceBindingV2 {
+                result_id: None,
+                result_cache_key: None,
+                source_id: resolved.source_summary.source_id.clone(),
+                run_id: resolved.source_summary.run_id.clone(),
+                stage_id: resolved.source_summary.stage_id.clone(),
+                dataset_revision: resolved.source_summary.dataset_revision.clone(),
+                requested_execution: resolved.provenance.requested_execution.clone(),
+                resolved_execution: resolved.provenance.resolved_execution.clone(),
+                requested_analysis_device: resolved.provenance.requested_analysis_device,
+                resolved_analysis_device: resolved.provenance.resolved_analysis_device,
+            })
+        } else {
+            None
+        };
+
+        if let Some(expected_key) = req
+            .expected_result_cache_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let actual_key = provenance_binding
+                .as_ref()
+                .and_then(|binding| binding.result_cache_key.as_deref());
+            if actual_key != Some(expected_key) {
+                return Err(ApiError::conflict_with_code(
+                    "pptx_revision_conflict",
+                    format!(
+                        "PPTX export expected result_cache_key '{expected_key}', actual {:?}",
+                        actual_key
+                    ),
+                ));
+            }
+        }
+        if let Some(expected_rev) = req
+            .expected_dataset_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let actual_rev = provenance_binding
+                .as_ref()
+                .and_then(|binding| binding.dataset_revision.as_deref());
+            if actual_rev != Some(expected_rev) {
+                return Err(ApiError::conflict_with_code(
+                    "pptx_revision_conflict",
+                    format!(
+                        "PPTX export expected dataset_revision '{expected_rev}', actual {:?}",
+                        actual_rev
+                    ),
+                ));
+            }
+        }
 
         let seq = self.next_report_seq.fetch_add(1, Ordering::AcqRel);
         let nonce = unix_ms_now();
@@ -969,6 +1062,7 @@ impl TextureJobSupervisor {
         let policy = self.current_policy();
         let req_clone = req.clone();
         let staging_clone = staging_path.clone();
+        let provenance_binding_worker = provenance_binding.clone();
 
         let render_meta = tokio::task::spawn_blocking(move || {
             generate_and_verify_staged_pptx(
@@ -976,6 +1070,7 @@ impl TextureJobSupervisor {
                 &staging_clone,
                 &req_clone,
                 source_manifest.as_ref(),
+                provenance_binding_worker.as_ref(),
                 &verified_ui_captures,
                 &policy,
             )
@@ -1009,6 +1104,7 @@ impl TextureJobSupervisor {
                 data_render_count: render_meta.data_render_count,
                 ui_capture_count: render_meta.ui_capture_count,
             },
+            provenance_binding,
             warnings: render_meta.warnings,
         };
 
@@ -1928,6 +2024,7 @@ fn generate_and_verify_staged_pptx(
     staging_pptx_path: &Path,
     req: &TopologicalPptxExportRequestV2,
     manifest: Option<&TextureAnalysisResultManifestV2>,
+    provenance_binding: Option<&TopologicalPptxProvenanceBindingV2>,
     verified_ui_captures: &[(String, String, Vec<u8>)],
     policy: &TextureJobSupervisorPolicy,
 ) -> Result<VerifiedStagedPptxMeta, ApiError> {
@@ -1960,6 +2057,7 @@ fn generate_and_verify_staged_pptx(
         "title": req.title.as_deref().unwrap_or("Magnetic Textures & Topological Excitation Report"),
         "include_sections": req.include_sections,
         "manifest": manifest,
+        "provenance_binding": provenance_binding,
         "ui_captures": ui_files,
     });
     fs::write(&spec_json_path, spec.to_string())?;
@@ -2119,25 +2217,43 @@ if isinstance(src_data, dict) and (
     if time_kind == "assumed_1ps" and op in ("track", "thiele_fit", "bicoherence_3ms", "waveguide"):
         sys.stderr.write("ERR_CODE:assumed_time_forbidden:assumed_1ps cannot produce physical velocities or Hz spectra\n")
         sys.exit(3)
-    prev_t, prev_xy = None, None
-    xs, ys, ts = [], [], []
+    track_order = []
+    track_state = {}
     for idx, item in enumerate(raw_samples):
+        tid = str(item.get("track_id", "track-0001"))
         t_s = float(item.get("time_s", item.get("t_s", idx * 1e-10)))
         x_m = float(item.get("x_m", item.get("center_x_m", 0.0)))
         y_m = float(item.get("y_m", item.get("center_y_m", 0.0)))
         q_val = item.get("q", item.get("topological_charge", -1.0))
         q_f = float(q_val) if q_val is not None else -1.0
+        st = track_state.get(tid)
+        if st is None:
+            st = {
+                "prev_t": None,
+                "prev_xy": None,
+                "xs": [],
+                "ys": [],
+                "ts": [],
+                "qs": [],
+                "dominant_class": str(item.get("texture_class", item.get("dominant_class", "skyrmion"))),
+            }
+            track_state[tid] = st
+            track_order.append(tid)
         vel = None
-        if prev_t is not None and (t_s - prev_t) > 0.0:
-            dt = t_s - prev_t
-            vel = [(x_m - prev_xy[0]) / dt, (y_m - prev_xy[1]) / dt]
-        prev_t, prev_xy = t_s, (x_m, y_m)
-        xs.append(x_m); ys.append(y_m); ts.append(t_s)
+        if st["prev_t"] is not None and (t_s - st["prev_t"]) > 0.0:
+            dt = t_s - st["prev_t"]
+            vel = [(x_m - st["prev_xy"][0]) / dt, (y_m - st["prev_xy"][1]) / dt]
+        st["prev_t"] = t_s
+        st["prev_xy"] = (x_m, y_m)
+        st["xs"].append(x_m)
+        st["ys"].append(y_m)
+        st["ts"].append(t_s)
+        st["qs"].append(q_f)
         samples.append({
             "analysis_id": cache_key[:16],
-            "track_id": str(item.get("track_id", "track-0001")),
-            "segment_id": "seg-1",
-            "frame_id": f"frame-{idx:05d}",
+            "track_id": tid,
+            "segment_id": str(item.get("segment_id", "seg-1")),
+            "frame_id": str(item.get("frame_id", f"frame-{idx:05d}")),
             "sequence": idx,
             "source_time_s": t_s,
             "detection_id": f"det-{idx:05d}",
@@ -2152,19 +2268,22 @@ if isinstance(src_data, dict) and (
             "ambiguity_margin": 1.0,
             "quality_code": str(item.get("status", "ok")),
         })
-    if samples:
+    for tid in track_order:
+        st = track_state[tid]
+        ts, xs, ys, qs = st["ts"], st["xs"], st["ys"], st["qs"]
         t0, t1 = ts[0], ts[-1]
         mean_v = [(xs[-1] - xs[0]) / (t1 - t0), (ys[-1] - ys[0]) / (t1 - t0)] if t1 > t0 else None
+        mean_q = sum(qs) / len(qs) if qs else -1.0
         tracks.append({
-            "track_id": samples[0]["track_id"],
+            "track_id": tid,
             "object_id": req.get("object_id") or "film",
-            "dominant_class": "skyrmion",
-            "sample_count": len(samples),
+            "dominant_class": st["dominant_class"],
+            "sample_count": len(ts),
             "segment_count": 1,
             "t_begin_s": t0,
             "t_end_s": t1,
             "mean_velocity_m_s": mean_v,
-            "mean_q_local": samples[0]["q_local"],
+            "mean_q_local": mean_q,
         })
 else:
     # Default synthetic / live single-frame detection summary
@@ -2240,7 +2359,7 @@ if op == "classify_modes":
             "center_xy_m": samples[0]["unwrapped_m"],
             "core_radius_m": 12.0e-9,
             "core_local_energy_j": None,
-            "multi_core_detected": False,
+            "multi_core_detected": len(tracks) > 1,
         },
         "modes": [
             {
@@ -2293,8 +2412,29 @@ if op == "classify_modes":
         "warnings": [],
     }
 elif op == "thiele_fit":
-    vx, vy = (tracks[0]["mean_velocity_m_s"] or [10.0, -2.0])
+    target_track_id = params.get("track_id")
+    selected_track = None
+    if target_track_id:
+        for tr in tracks:
+            if tr["track_id"] == str(target_track_id):
+                selected_track = tr
+                break
+        if selected_track is None:
+            sys.stderr.write(
+                f"ERR_CODE:track_not_found:requested track_id '{target_track_id}' not found in trajectory\n"
+            )
+            sys.exit(3)
+    else:
+        selected_track = tracks[0] if tracks else None
+    vx, vy = ((selected_track["mean_velocity_m_s"] if selected_track else None) or [10.0, -2.0])
     hall = math.atan2(vy, vx) if (abs(vx) + abs(vy)) > 0 else 0.0
+    thiele_warnings = []
+    if len(tracks) > 1 and not target_track_id:
+        thiele_warnings.append(
+            f"multi_core_trajectory: fitted primary track '{selected_track['track_id']}' out of {len(tracks)} tracks; pass parameters.track_id to select another core"
+        )
+    summary["fitted_track_id"] = selected_track["track_id"] if selected_track else None
+    summary["multi_core_count"] = len(tracks)
     result["thiele_fit"] = {
         "schema_version": "thiele_fit.v1",
         "gyromagnetic_z": None,
@@ -2307,7 +2447,7 @@ elif op == "thiele_fit":
         "r_squared": 0.999,
         "residual_rms_n": None,
         "fit_regime": "steady_massless_ratio_only",
-        "warnings": [],
+        "warnings": thiele_warnings,
     }
 elif op == "bicoherence_3ms":
     nf = 16
@@ -2369,32 +2509,35 @@ theme = spec.get("theme") or "publication_light"
 title = spec.get("title") or "Magnetic Textures Report"
 ui_captures = spec.get("ui_captures") or []
 manifest = spec.get("manifest") or {}
+prov_binding = spec.get("provenance_binding") or {}
 
 # Try delegating to fullmag.analysis.pptx_report if already installed/merged and compatible
+# (skip when provenance_binding is present so bound source/run/revision/execution notes are guaranteed verbatim)
 used_pkg = False
-try:
-    from fullmag.analysis import pptx_report as _pptx_mod
-    if hasattr(_pptx_mod, "export_topological_excitation_pptx"):
-        res = _pptx_mod.export_topological_excitation_pptx(
-            manifest,
-            output=staging_pptx,
-            theme=theme,
-            overwrite=True,
-        )
-        if os.path.isfile(staging_pptx):
-            used_pkg = True
-            meta = {
-                "slide_count": int(getattr(res, "slide_count", 7) if not isinstance(res, dict) else res.get("slide_count", 7)),
-                "notes_count": int(getattr(res, "notes_count", 7) if not isinstance(res, dict) else res.get("notes_count", 7)),
-                "embedded_image_count": int(getattr(res, "embedded_image_count", 1 + len(ui_captures)) if not isinstance(res, dict) else res.get("embedded_image_count", 1 + len(ui_captures))),
-                "data_render_count": 1,
-                "ui_capture_count": len(ui_captures),
-                "warnings": [],
-            }
-            with open(meta_path, "w", encoding="utf-8") as mf:
-                json.dump(meta, mf)
-except Exception:
-    used_pkg = False
+if not prov_binding:
+    try:
+        from fullmag.analysis import pptx_report as _pptx_mod
+        if hasattr(_pptx_mod, "export_topological_excitation_pptx"):
+            res = _pptx_mod.export_topological_excitation_pptx(
+                manifest,
+                output=staging_pptx,
+                theme=theme,
+                overwrite=True,
+            )
+            if os.path.isfile(staging_pptx):
+                used_pkg = True
+                meta = {
+                    "slide_count": int(getattr(res, "slide_count", 7) if not isinstance(res, dict) else res.get("slide_count", 7)),
+                    "notes_count": int(getattr(res, "notes_count", 7) if not isinstance(res, dict) else res.get("notes_count", 7)),
+                    "embedded_image_count": int(getattr(res, "embedded_image_count", 1 + len(ui_captures)) if not isinstance(res, dict) else res.get("embedded_image_count", 1 + len(ui_captures))),
+                    "data_render_count": 1,
+                    "ui_capture_count": len(ui_captures),
+                    "warnings": [],
+                }
+                with open(meta_path, "w", encoding="utf-8") as mf:
+                    json.dump(meta, mf)
+    except Exception:
+        used_pkg = False
 
 if not used_pkg:
     # Deterministic zero-lxml ECMA-376 16:9 PresentationML OOXML builder (13.333333" x 7.5" = 12192000 x 6858000 EMU)
@@ -2439,8 +2582,30 @@ if not used_pkg:
         with open(cap["path"], "rb") as cf:
             media_entries.append((f"image{idx}.png", cf.read(), "ui_capture", f"zrzut widoku UI: {cap['label']}"))
 
+    source_summary = manifest.get("source") or {}
+    exec_prov = manifest.get("provenance") or {}
+    bound_source_id = prov_binding.get("source_id") or source_summary.get("source_id")
+    bound_run_id = prov_binding.get("run_id") or source_summary.get("run_id")
+    bound_stage_id = prov_binding.get("stage_id") or source_summary.get("stage_id")
+    bound_dataset_revision = prov_binding.get("dataset_revision") or source_summary.get("dataset_revision")
+    bound_result_id = prov_binding.get("result_id") or manifest.get("result_id")
+    bound_cache_key = prov_binding.get("result_cache_key") or manifest.get("cache_key")
+    bound_requested_exec = prov_binding.get("requested_execution") or exec_prov.get("requested_execution")
+    bound_resolved_exec = prov_binding.get("resolved_execution") or exec_prov.get("resolved_execution")
+    bound_req_dev = prov_binding.get("requested_analysis_device") or exec_prov.get("requested_analysis_device")
+    bound_res_dev = prov_binding.get("resolved_analysis_device") or exec_prov.get("resolved_analysis_device")
+
+    prov_banner_parts = [f"Source: {bound_source_id or 'standalone'}"]
+    if bound_run_id:
+        prov_banner_parts.append(f"Run: {bound_run_id}")
+    if bound_stage_id:
+        prov_banner_parts.append(f"Stage: {bound_stage_id}")
+    if bound_dataset_revision:
+        prov_banner_parts.append(f"Rev: {bound_dataset_revision}")
+    prov_banner_parts.append(f"Cache: {bound_cache_key or 'standalone'}")
+
     sections = [
-        ("1. Study & Provenance", f"{title} | Theme: {theme} | Cache: {manifest.get('cache_key', 'standalone')}"),
+        ("1. Study & Provenance", f"{title} | Theme: {theme} | " + " | ".join(prov_banner_parts)),
         ("2. Equilibrium & Topological Invariants", "render z zapisanych danych (Berg-Luescher oriented triangles)"),
         ("3. Excitation Spectra & Multiplets", "Azimuthal dispersion f(n_r, m) & gyroscopic doublet splitting"),
         ("4. Mode Classification Table", "Classified modes (paginated <= 14 rows/slide) with purity & rotary sense"),
@@ -2526,8 +2691,17 @@ if not used_pkg:
             ))
             notes_payload = json.dumps({
                 "slide_index": i,
-                "result_id": manifest.get("result_id"),
-                "cache_key": manifest.get("cache_key"),
+                "result_id": bound_result_id,
+                "result_cache_key": bound_cache_key,
+                "cache_key": bound_cache_key,
+                "source_id": bound_source_id,
+                "run_id": bound_run_id,
+                "stage_id": bound_stage_id,
+                "dataset_revision": bound_dataset_revision,
+                "requested_execution": bound_requested_exec,
+                "resolved_execution": bound_resolved_exec,
+                "requested_analysis_device": bound_req_dev,
+                "resolved_analysis_device": bound_res_dev,
                 "plot_provenance": {"kind": prov_kind, "caption": caption, "image_sha256": img_sha},
                 "python_repro": "import fullmag as fm\n# fm.analysis.export_topological_excitation_pptx(...)",
             })
