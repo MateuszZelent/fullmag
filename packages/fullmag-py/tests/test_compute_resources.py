@@ -45,6 +45,41 @@ def _resources_ir_from_study_source(tmp_path: Path, body: str) -> dict[str, obje
     return metadata["compute_resources"]
 
 
+@pytest.mark.parametrize("backend", ["fdm", "fem"])
+@pytest.mark.parametrize("ranks", [4, 5, 6])
+def test_cpu_rank_topology_round_trip(tmp_path: Path, backend: str, ranks: int) -> None:
+    # The IR also preserves requests that the v1 scheduler cannot place evenly.
+    requested = fm.ComputeResources(
+        target=fm.ComputeTarget(kind="pool", id="cpu-test"),
+        cpu=fm.CpuResources(threads=8),
+        parallelism=fm.DistributedResources(
+            ranks=ranks, ranks_per_node=2, threads_per_rank=8,
+        ),
+    )
+    expected = requested.to_ir()
+    body = (
+        "study.device('cpu', precision='double')\n"
+        "study.mode('strict')\n"
+        f"study.resources(fm.ComputeResources.from_ir({expected!r}))"
+    )
+    assert _resources_ir_from_study_source(tmp_path, body) == expected
+    loaded = load_problem_from_script(tmp_path / "compute_resources_study.py", lightweight_assets=True)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    ir = scene_document_to_problem_ir(
+        scene,
+        requested_backend=backend,
+        requested_device="cpu",
+        requested_precision="double",
+        requested_mode="strict",
+        source_root=tmp_path,
+    )
+    assert ir["problem_meta"]["runtime_metadata"]["compute_resources"] == expected
+    exported = tmp_path / "cpu_mpi_export.py"
+    exported.write_text(render_scene_document_as_script(scene), encoding="utf-8")
+    restored = load_problem_from_script(exported, lightweight_assets=True)
+    assert export_builder_draft(restored)["compute_resources"] == expected
+
+
 def test_compute_resources_default_payload_matches_canonical_wire_shape() -> None:
     assert fm.ComputeResources().to_ir() == {
         "schema_version": "compute_resources.v1",

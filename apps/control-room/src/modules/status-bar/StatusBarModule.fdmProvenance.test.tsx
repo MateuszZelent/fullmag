@@ -112,6 +112,7 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
 }));
 
 vi.mock("@/kernel/resources/studyRuntimeResources", () => ({
+  useCommandQueueResource: () => ({ data: null, status: "ready" }),
   useCurrentRunResource: () => ({ data: null, status: "ready" }),
   useSolverStatusResource: () => ({ data: null, status: "ready" }),
 }));

@@ -120,7 +120,7 @@ import { Viewport3DCaptureSource } from "./Viewport3DCaptureSource";
 import { useViewportHudRegions } from "../orientation/useViewportHudRegions";
 import { OrientationHudLayer } from "../orientation/OrientationHudLayer";
 import { CameraController, OrbitCameraControls, VIEWPORT_3D_WORLD_UP } from "./CameraControls";
-import { resolveViewport3DCameraFit, type Viewport3DCameraChange, type Viewport3DOrbitDebugAngles } from "./CameraControls.model";
+import { ORTHOGRAPHIC_FIT_MARGIN, resolveViewport3DCameraFit, type Viewport3DCameraChange, type Viewport3DOrbitDebugAngles } from "./CameraControls.model";
 import { CanvasLifecycleProbe } from "./CanvasLifecycleProbe";
 import { resolveViewport3DCameraDepthRange } from "./viewport3DCameraClip";
 import {
@@ -285,6 +285,7 @@ interface Viewport3DSceneProps {
   fieldModel: Viewport3DFieldRenderModel | null;
   hysteresisReplayGlyphModel: HysteresisReplayGlyphModel | null;
   fitRevision: number;
+  fitSelection?: boolean;
   getObjectSettings: (
     object: Viewport3DPrimitiveObject,
   ) => VisualizationTargetSettings;
@@ -504,7 +505,7 @@ export function resolveViewport3DOrthographicZoom(
 
   const fitSize = resolveViewport3DOrthographicFitSize(bounds, cameraState);
   return clampNumber(
-    Math.min(width / (fitSize.width * 1.6), height / (fitSize.height * 1.6)),
+    Math.min(width / (fitSize.width * ORTHOGRAPHIC_FIT_MARGIN), height / (fitSize.height * ORTHOGRAPHIC_FIT_MARGIN)),
     1e-3,
     1e12,
   );
@@ -949,6 +950,7 @@ function Viewport3DProjectionStack({
   cameraGestureRef,
   cameraState,
   fitRevision,
+  fitSelectionBounds,
   onCameraChange,
   orthographicCameraFrame,
   orthographicCameraRef,
@@ -967,6 +969,7 @@ function Viewport3DProjectionStack({
 > & {
   cameraClip: Viewport3DCameraClip;
   cameraGestureRef: ReturnType<typeof createViewport3DCameraGestureRef>;
+  fitSelectionBounds: Viewport3DBounds | null;
   orthographicCameraFrame: Viewport3DOrthographicCameraFrame;
   orthographicCameraRef: RefObject<ThreeOrthographicCamera | null>;
   perspectiveCameraRef: RefObject<ThreePerspectiveCamera | null>;
@@ -998,6 +1001,7 @@ function Viewport3DProjectionStack({
         cameraGestureRef={cameraGestureRef}
         cameraState={cameraState}
         fitRevision={fitRevision}
+        fitSelectionBounds={fitSelectionBounds}
         onCameraChange={onCameraChange}
         resetCameraRevision={resetCameraRevision}
         tracker={tracker}
@@ -2569,6 +2573,7 @@ export function Viewport3DScene({
   frozenSpinsOverlayVisible,
   fieldModel,
   fitRevision,
+  fitSelection,
   getObjectSettings,
   getPartSettings,
   hysteresisReplayGlyphModel,
@@ -3048,6 +3053,7 @@ export function Viewport3DScene({
         cameraGestureRef={cameraGestureRef}
         cameraState={cameraState}
         fitRevision={fitRevision}
+        fitSelectionBounds={fitSelection ? selectionBounds : null}
         onCameraChange={onCameraChange}
         orthographicCameraFrame={orthographicCameraFrame}
         orthographicCameraRef={orthographicCameraRef}

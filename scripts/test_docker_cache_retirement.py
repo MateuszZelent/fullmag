@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager, redirect_stdout
 import copy
 from io import StringIO
+from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
@@ -134,6 +135,132 @@ class FakeControl:
             raise
         else:
             operation["receipt"].setdefault("state", "succeeded")
+
+
+class PodmanRetirementTests(unittest.TestCase):
+    def setUp(self):
+        import docker_build_control as builds
+        from docker_compose_identity import source_labels
+
+        self.builds = builds
+        self.enterContext(mock.patch("docker_retirement_podman.os", SimpleNamespace(name="posix", environ=os.environ)))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "FULLMAG_CONTAINER_ENGINE": "podman", "DOCKER_HOST": "unix:///run/test.sock", "DOCKER_CONTEXT": "",
+        }))
+        identity = {"project_name": "fullmag-worktree-test", "worktree_id": "test",
+                    "project_id": PROJECT_ID, "checkout_kind": "worktree"}
+        with mock.patch("docker_control_namespace.resolve_namespace"):
+            self.control = builds.BuildControl(identity, CUDA_BASE_IMAGE)
+        token = "1" * 32
+        name = "fullmag-control-" + token
+        self.operation = {"receipt": {"phase": "cache-retirement", "attempt": token, "helper_container": name}}
+        digest = CUDA_BASE_IMAGE.split("@")[1]
+        image = "docker.io/nvidia/cuda@" + digest
+        labels = {**self.control.labels, **source_labels(identity),
+                  "com.docker.compose.project": self.control.project, "com.docker.compose.service": "build-control"}
+        cmd = ["-euo", "pipefail", "-c", self.control.operation_script("cache-retirement", token)]
+        mount = {"Name": self.control.volume, "Type": "volume", "Source": "/vol", "Destination": "/control", "RW": True}
+        self.row = {
+            "Id": HELPER_ID, "Name": "/" + name, "Image": RUNTIME_IMAGE, "Mounts": [mount],
+            "State": {"Running": True, "Pid": 23},
+            "HostConfig": {"NetworkMode": "none", "Binds": [self.control.volume + ":/control:rprivate,rbind"],
+                           "ReadonlyRootfs": True, "Privileged": False, "SecurityOpt": ["no-new-privileges"]},
+            "Config": {"Image": image, "User": "65532:65532", "Entrypoint": ["/bin/bash"], "Cmd": cmd, "Labels": labels},
+        }
+        self.image = {"Id": RUNTIME_IMAGE, "RepoDigests": [image]}
+        self.native = {**copy.deepcopy(self.row), "Name": name, "Image": RUNTIME_IMAGE[7:],
+                       "ImageName": image, "ImageDigest": digest, "EffectiveCaps": None}
+
+        def docker(*args, **kwargs):
+            payload = {"version": [{"Name": "Podman Engine", "Version": "6.1.3"}],
+                       "image": [self.image], "inspect": [self.row]}
+            return Completed(stdout=json.dumps(payload[args[0]]).encode())
+
+        self.enterContext(mock.patch.object(builds, "docker_capture", side_effect=docker))
+        self.native_cli = self.enterContext(mock.patch.object(builds, "bounded_capture", side_effect=lambda *a, **k:
+            Completed(stdout=json.dumps([self.native]).encode())))
+
+    def verify(self):
+        return self.control._inspect_operation_helper(self.operation, expected_id=HELPER_ID)
+
+    def test_podman_helper_is_verified_on_the_same_socket_and_only_for_retirement(self):
+        self.assertEqual(self.verify(), HELPER_ID)
+        self.assertEqual(self.native_cli.call_args.args[0],
+                         ["podman", "--remote", "--url", "unix:///run/test.sock", "container", "inspect", HELPER_ID])
+        for overrides in ({"DOCKER_CONTEXT": "other"}, {"DOCKER_HOST": "tcp://localhost:1234"},
+                          {"FULLMAG_CONTAINER_ENGINE": "docker"}):
+            with self.subTest(env=overrides), mock.patch.dict(os.environ, overrides), \
+                    self.assertRaises(self.builds.ControlOutcomeUnknown):
+                self.verify()
+        with mock.patch.dict(self.operation["receipt"], phase="verification"), \
+                self.assertRaises(self.builds.ControlOutcomeUnknown):
+            self.verify()
+
+    def test_podman_rejects_spoofed_identity_capabilities_mounts_and_command(self):
+        for obj, key, value in (
+            (self.image, "RepoDigests", []), (self.image, "Id", TOOLCHAIN_IMAGE),
+            (self.native, "ImageDigest", TOOLCHAIN_IMAGE), (self.native, "Id", "a" * 64),
+            (self.native, "EffectiveCaps", ["CAP_CHOWN"]), (self.native["HostConfig"], "Privileged", True),
+            (self.native["Mounts"][0], "SubPath", "private/ledger"), (self.native["Mounts"][0], "RW", False),
+            (self.native, "Mounts", self.native["Mounts"] * 2), (self.row["Config"], "Cmd", ["other"]),
+            (self.row["Config"], "Image", "docker.io/other/backend@" + self.native["ImageDigest"]),
+            (self.row["HostConfig"], "Binds", ["/tmp:/control:rw"]),
+        ):
+            with self.subTest(field=key), mock.patch.dict(obj, {key: value}), \
+                    self.assertRaises(self.builds.ControlOutcomeUnknown):
+                self.verify()
+
+    def test_podman_restarts_both_inspections_after_a_container_disappears(self):
+        expired = "e" * 64
+        replacement = "a" * 64
+        peer = {**self.row, "Id": replacement}
+        native = {**self.native, "Id": replacement}
+        for stage in ("docker", "native"):
+            with self.subTest(stage=stage):
+                first = (retirement.CacheRetirementError("inspect failed") if stage == "docker"
+                         else json.dumps([self.row, {**self.row, "Id": expired}]))
+                self.native_cli.side_effect = (
+                    ([Completed(code=1)] if stage == "native" else [])
+                    + [Completed(stdout=json.dumps([self.native, native]).encode())]
+                )
+                with mock.patch.object(retirement, "_run", side_effect=[
+                    HELPER_ID + "\n" + expired, first,
+                    HELPER_ID + "\n" + replacement, json.dumps([self.row, peer]),
+                ]) as run:
+                    consumers = retirement._container_inventory(None)
+                self.assertEqual([doc["Id"] for doc in consumers], [HELPER_ID, replacement])
+                self.assertEqual(run.call_args.args[0], ("inspect", HELPER_ID, replacement))
+                self.assertEqual(self.native_cli.call_args.args[0][-2:], [HELPER_ID, replacement])
+
+    def test_podman_incomplete_inspection_never_skips_stable_or_continuously_changing_consumers(self):
+        for ids, count in (([HELPER_ID, HELPER_ID], 1), (["a" * 64, "b" * 64, "c" * 64], 3)):
+            sequence = iter(ids)
+
+            def observe(args, docker):
+                if args[0] == "ps":
+                    return next(sequence)
+                raise retirement.CacheRetirementError("inspect failed")
+
+            with self.subTest(ids=ids), mock.patch.object(retirement, "_run", side_effect=observe) as run:
+                with self.assertRaises(retirement.CacheRetirementError):
+                    retirement._container_inventory(None)
+                self.assertEqual(sum(call.args[0][0] == "inspect" for call in run.call_args_list), count)
+
+    def test_consumer_subpath_requires_agreement_of_both_inventories(self):
+        self.native["Mounts"][0]["SubPath"] = "groups/" + "a" * 64
+
+        def inventory():
+            with mock.patch.object(retirement, "_run", side_effect=[HELPER_ID, json.dumps([self.row])]):
+                return retirement._container_inventory(None)
+
+        [consumer] = inventory()
+        self.assertEqual(consumer["Mounts"][0]["SubPath"], self.native["Mounts"][0]["SubPath"])
+        for obj, key, value in ((self.native, "Id", "0" * 64), (self.native, "Mounts", []),
+                                (self.native["Mounts"][0], "Source", "/other"),
+                                (self.row["Mounts"][0], "SubPath", "groups/" + "b" * 64)):
+            with self.subTest(field=key), mock.patch.dict(obj, {key: value}), \
+                    self.assertRaises(retirement.CacheRetirementError):
+                inventory()
 
 
 class RetirementTests(unittest.TestCase):
@@ -280,6 +407,116 @@ class RetirementTests(unittest.TestCase):
         }
         receipt_sha = retirement.hashlib.sha256(read_bytes(f"cache-retirement/attempts/{attempt}/receipt.json")).hexdigest()
         return identity, plan, closing, inputs, f"{attempt}@{receipt_sha}"
+
+    def _unstarted_retirement(self):
+        # Reproduce a single-volume group without legacy frontend/backend caches.
+        self.docker.volumes = {self.shared_name: self.docker.volumes[self.shared_name]}
+        identity, plan, _, inputs, pin = self._interrupted_retirement()
+        attempt = pin.split("@")[0]
+        root = f"cache-retirement/attempts/{attempt}"
+        records = self.control.records
+        for key in (retirement.PLAN_PATH, retirement.CLOSING_PATH, retirement.PRIVATE_GROUP_RESULT_PATH):
+            del records[key]
+        receipt = records[root + "/receipt.json"]
+        receipt["error"] = "Active operation control helper no longer matches its pinned identity; resources retained"
+        receipt.update(started_at=1, finished_at=2, log_byte_limit=33554432, attempt_limit=64,
+                       build_data_qualification="NOT VERIFIED", minimum_free_bytes=retirement.MIN_FREE_CONTROL_BYTES,
+                       filesystem_before={"available_bytes": 64 * 1024**3})
+        records[root + "/build.log"] = b""
+
+        def resume_pin():
+            raw = self.control.read_bytes(root + "/receipt.json")
+            return attempt + "@" + retirement.hashlib.sha256(raw).hexdigest()
+
+        return identity, plan, inputs, root, receipt, resume_pin
+
+    def test_preplan_resume_requires_unchanged_inventory_and_full_cleanup(self):
+        identity, plan, inputs, root, receipt, pin = self._unstarted_retirement()
+        records = self.control.records
+        callback = mock.Mock(return_value={"state": "succeeded", "unit_keys": plan["namespaces_pending"]})
+
+        def publish(control, helper_id, token, path, terminal, pins, docker):
+            self.assertEqual(pins[root + "/build.log"], b"")
+            self.assertEqual(terminal["state"], "failed-confirmed")
+            self.assertEqual(terminal["preplan_recovery"]["original_receipt_sha256"], pin().split("@")[1])
+            self.assertNotIn(retirement.PLAN_PATH, records)
+            self.assertEqual(helper_id, HELPER_ID)
+            control.write(path, terminal)
+            del records["active"]
+            del docker.containers[helper_id]
+
+        original = retirement._run
+        with mock.patch.object(retirement, "_run", side_effect=lambda args, docker: (
+                "READY\nLOGGED\n" if args == ("logs", HELPER_ID) else original(args, docker)
+        )), mock.patch.object(retirement, "_publish_interrupted_terminal", side_effect=publish) as write, \
+                mock.patch.object(retirement, "_clear_private_group_cache", return_value={"state": "succeeded"}) as clear:
+            # A client may exit after publication, before opening the new lease.
+            retirement._reconcile_private_cleanup(self.control, identity, plan, None, inputs, pin(), self.docker)
+            self.assertNotIn(retirement.PRIVATE_GROUP_RESULT_PATH, records)
+            def late_plan():
+                records[retirement.PLAN_PATH] = {"late": True}
+
+            with mock.patch.object(self.control, "on_operation", late_plan), mock.patch.dict(records):
+                with self.assertRaises(retirement.CacheRetirementError):
+                    retirement.retire(self.control, self.layout, "task-1", "owner-1",
+                                      retire_namespaces=callback, docker=self.docker, resume=pin())
+                self.assertEqual(records[retirement.PLAN_PATH], {"late": True})
+                clear.assert_not_called()
+            result = retirement.retire(self.control, self.layout, "task-1", "owner-1",
+                                       retire_namespaces=callback, docker=self.docker, resume=pin())
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(records[retirement.PLAN_PATH], plan)
+        write.assert_called_once()
+        clear.assert_called_once()
+        self.assertIsNone(clear.call_args.kwargs["resumed_private_raw"])
+        callback.assert_called_once()
+
+    def test_preplan_never_adopts_an_unproven_or_later_operation(self):
+        identity, plan, inputs, root, receipt, pin = self._unstarted_retirement()
+        records = self.control.records
+        expected = pin()
+        original = retirement._run
+        with mock.patch.object(retirement, "_run", side_effect=lambda args, docker: (
+                "READY\nLOGGED\n" if args == ("logs", HELPER_ID) else original(args, docker)
+        )), mock.patch.object(retirement, "_publish_interrupted_terminal") as publish:
+            def refuse(value):
+                with self.assertRaises(retirement.CacheRetirementError):
+                    retirement._reconcile_private_cleanup(
+                        self.control, identity, plan, None, inputs, value, self.docker)
+
+            refuse(expected[:-1] + ("a" if expected[-1] != "a" else "0"))
+            for key, value in (("error", "other failure"), ("exit_code", 0), ("state", "starting"),
+                               ("helper_container_id", HELPER_ID), ("unknown_future_field", True),
+                               ("inputs", {**inputs, "plan_sha256": "0" * 64})):
+                with self.subTest(key=key), mock.patch.dict(receipt, {key: value}):
+                    refuse(pin())
+            for key, value in (("active", b"2" * 32 + b"\n"), (root + "/build.log", b"started"),
+                               ("cache-retirement/group-intents", b""),
+                               (retirement.PRIVATE_GROUP_RESULT_PATH, {"state": "started"}),
+                               (retirement.PLAN_PATH, plan), (retirement.CLOSING_PATH, {}),
+                               (retirement.NAMESPACE_RESULT_PATH, {}), (retirement.RESULT_PATH, {})):
+                with self.subTest(key=key), mock.patch.dict(records, {key: value}):
+                    refuse(expected)
+            publish.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "terminal CAS uses the Linux control helper shell")
+    def test_preplan_terminal_refuses_late_output_even_after_inspection(self):
+        import fcntl
+
+        publish, target, pins, _ = self._terminal_publication_fixture({"preplan_recovery": {}})
+        del pins[retirement.PLAN_PATH]
+        (self.root / retirement.PLAN_PATH).unlink()
+        with (self.root / "operation.lock").open("wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for relative in (retirement.PLAN_PATH, retirement.CLOSING_PATH, retirement.PRIVATE_GROUP_RESULT_PATH):
+                late = self.root / relative
+                late.write_bytes(b"unexpected")
+                with self.assertRaises(retirement.CacheRetirementError):
+                    publish()
+                self.assertFalse(target.exists())
+                late.unlink()
+            publish()
+            self.assertTrue(target.is_file())
 
     def _interrupted_group_preflight(self, *, store_busy=False):
         identity, plan, closing, inputs, pin = self._interrupted_retirement()

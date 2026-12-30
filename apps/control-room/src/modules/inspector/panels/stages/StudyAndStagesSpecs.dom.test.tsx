@@ -875,6 +875,97 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     connectedMocks.hysteresisProgress = null;
   });
 
+  it("shows imported P2 Newton and direct RF settings without offering incompatible replacements", async () => {
+    const dom = installSimulationPreparationTestDom();
+    restoreDom = dom.restore;
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container);
+    connectedMocks.sessionStatus = {
+      capabilities: {
+        active_lane: { ...makeSupportedActiveLane(), resolved: { discretization: "fem" } },
+        algorithms_available: ["tangent_newton"],
+      },
+      discretization: "fem",
+    };
+    connectedMocks.scene = {
+      revision: 1,
+      objects: [{ id: "ni", role: "magnet" }],
+      study: {
+        requested_backend: "fem", requested_device: "cpu", requested_precision: "double",
+        requested_mode: "strict", exchange_enabled: true, demag_enabled: true,
+        fem_magnetization_order: 2, fem_p2_formulation: "lagrange_consistent",
+        stages: [
+          { kind: "relax", stage_id: "relax", algorithm: "tangent_newton",
+            torque_tolerance: 0.001, max_steps: 40 },
+          { kind: "frequency_response", stage_id: "rf", frequency_values_hz: "14263000000.0",
+            frequency_equilibrium_source: "relax", frequency_excitation_field_au_per_m: "0,0,795.77",
+            frequency_solver_method: "lagrange_direct_fp32", frequency_solver_preconditioner: "",
+            frequency_solver_preconditioner_workspace_bytes: 34359738368,
+            frequency_observable: "m_complex", frequency_solver_rtol: "1e-09",
+            frequency_normalization: "unit_max_amplitude", frequency_damping_policy: "include" },
+        ],
+      },
+    };
+    const { kernel, commitTransaction } = createConnectedStageKernel();
+    await act(async () => {
+      root.render(
+        <KernelContext.Provider value={kernel}>
+          <RelaxStageInspectorPanel selection={makeStageSelection("study.stage.relax", "relax", 0)} />
+        </KernelContext.Provider>,
+      );
+    });
+    expect.soft(container.textContent).toContain("Tangent Newton");
+    expect.soft(container.textContent).toContain("0.001 A/m");
+    expect.soft(container.textContent).not.toContain("projected_gradient_bb is not advertised");
+    expect.soft(container.textContent).not.toContain("LLG Projected Gradient");
+    await act(async () => {
+      root.render(
+        <KernelContext.Provider value={kernel}>
+          <FrequencyResponseStageInspectorPanel
+            selection={makeStageSelection("study.stage.frequency_response", "rf", 1)}
+          />
+        </KernelContext.Provider>,
+      );
+    });
+    expect.soft(container.textContent).toContain("Lagrange direct");
+    expect.soft(container.textContent).not.toContain("A workspace limit requires");
+    const solver = findElement(container, (el) =>
+      el.getAttribute("role") === "tab" && (el.textContent ?? "").includes("Solver"));
+    expect(solver).not.toBeNull();
+    await act(async () => {
+      solver?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("34359738368");
+    expect(container.textContent).not.toContain("Fix 1 field");
+    expect(container.textContent).not.toContain("Block Jacobi");
+    expect(commitTransaction).not.toHaveBeenCalled();
+    const normalization = findElement(container, (el) =>
+      el.tagName === "BUTTON" && el.textContent?.trim() === "Unit L2");
+    expect(normalization).not.toBeNull();
+    await act(async () => {
+      normalization?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    const apply = findElement(container, (el) =>
+      el.tagName === "BUTTON" && (el.textContent ?? "").includes("Apply"));
+    expect(apply).not.toBeNull();
+    await act(async () => {
+      apply?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(commitTransaction).toHaveBeenCalledTimes(1);
+    expect(commitTransaction.mock.calls[0]?.[0]).toMatchObject({
+      merge_patch: { study: { stages: [
+        { kind: "relax", algorithm: "tangent_newton", torque_tolerance_apm: 0.001, max_steps: "40" },
+        { kind: "frequency_response", frequency_solver_method: "lagrange_direct_fp32",
+          frequency_values_hz: [14263000000], frequency_solver_preconditioner_workspace_bytes: 34359738368,
+          frequency_observable: "m_complex", frequency_solver_rtol: "1e-09",
+          frequency_equilibrium_source: "relax", frequency_normalization: "unit_l2",
+          frequency_damping_policy: "include", frequency_excitation_field_au_per_m: [0, 0, 795.77] },
+      ] } },
+    });
+    await act(async () => root.unmount());
+  });
+
   it("restores Eigenmodes & FrequencyResponse connected parity: study.run, FP64 global quick-fix, k-path/free_modes wavevectors, non-linear >16-pt sweep preservation, and response_map k-grid", async () => {
     const dom = installSimulationPreparationTestDom();
     restoreDom = dom.restore;
@@ -973,7 +1064,7 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     });
     expect(executeCommand).toHaveBeenCalledWith(
       "study.run",
-      expect.anything(),
+      expect.objectContaining({ source: "inspector", feedback: "foreground" }),
     );
     expect(
       executeCommand.mock.calls.some(
@@ -1139,7 +1230,7 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
             kind: "relax",
             stage_id: "relax_1",
             algorithm: "llg_overdamped",
-            torque_tolerance: 100,
+            torque_tolerance: 0.001,
             max_steps: 50000,
             solver: "rk45",
             adaptive_timestep: {
@@ -1179,6 +1270,7 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     expect(relaxText).not.toContain("Pinned checkpoint ID");
     expect(relaxText).toContain("Max relaxation time");
     expect(relaxText).toContain("Max pseudotime");
+    expect(relaxText).toContain("0.001 A/m");
     expect(relaxText).toContain("Max spin rotation");
     expect(relaxText).toContain("Norm tolerance");
     expect(relaxText).toContain("Inherit from Study");
@@ -1196,7 +1288,7 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     expect(commitTransaction).toHaveBeenCalledTimes(0);
     expect(executeCommand).toHaveBeenCalledWith(
       "study.execute-stage",
-      expect.anything(),
+      expect.objectContaining({ source: "inspector", feedback: "foreground" }),
       expect.objectContaining({ stageId: "relax_1" }),
     );
     executeCommand.mockClear();
@@ -1248,7 +1340,7 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     });
     expect(executeCommand).toHaveBeenCalledWith(
       "study.execute-stage",
-      expect.anything(),
+      expect.objectContaining({ source: "inspector", feedback: "foreground" }),
       expect.objectContaining({ stageId: "run_1" }),
     );
 
@@ -2050,6 +2142,20 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     expect(rootText).toContain("fdm · cpu (double)");
     expect(rootText).toContain("2.500e-9 s");
     expect(rootText).toContain("420");
+    const computeStudy = findElement(
+      container,
+      (el) => el.tagName === "BUTTON" && (el.textContent ?? "").includes("Compute Study"),
+    );
+    expect(computeStudy).not.toBeNull();
+    await act(async () => {
+      computeStudy?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(executeCommand).toHaveBeenCalledWith(
+      "study.run",
+      expect.objectContaining({ source: "inspector", feedback: "foreground" }),
+      undefined,
+    );
+    executeCommand.mockClear();
 
     // 2. study.stages: 0-stage connected study omits fake k0_sinc summary and omits Mask Field Drive from Add Stage
     await act(async () => {

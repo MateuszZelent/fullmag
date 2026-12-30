@@ -364,18 +364,20 @@ export function buildStatusBarEngineModel(
   const reservedGpuShort = formatShortGpuBadge(gpuReservation?.gpu_name);
   if (!run) {
     if (phase) {
-      const baseDetail = phase === "preparing_model"
-        ? "Compute held until preparation is published"
-        : "explicit Compute required";
+      const baseDetail = awaitingCompute
+        ? "explicit Compute required"
+        : phase === "checking_compute" ? "Refreshing command status" : "Waiting for solver startup";
       return {
         awaitingCompute,
         detail: reservedGpuShort ? `${baseDetail} · ${reservedGpuShort} reserved` : baseDetail,
         label: formatRuntimeUserSolvePhaseLabel(phase),
         state: "pending",
         title: [
-          phase === "preparing_model"
-            ? "The runtime reported accepted_preparation_pending. Compute stays held until the prepared model is published."
-            : "The model is materialized and the runtime waits for an explicit Compute. Nothing is solved automatically.",
+          awaitingCompute
+            ? "The model is materialized and the runtime waits for an explicit Compute. Nothing is solved automatically."
+            : phase === "checking_compute"
+              ? "Waiting for the current command queue."
+              : "The model is being prepared. Follow the request in Operations.",
           ...(gpuReservation?.gpu_uuid
             ? [`reserved_gpu=${gpuReservation.gpu_name ?? gpuReservation.gpu_uuid} (${gpuReservation.gpu_uuid})`]
             : []),

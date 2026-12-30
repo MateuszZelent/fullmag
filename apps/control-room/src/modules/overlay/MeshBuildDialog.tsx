@@ -75,6 +75,7 @@ import {
   fdmGridPreflightState,
   fdmPhysicsBlockReason,
   femMeshAirboxBlockReason,
+  hasExplicitDomainMesh,
   meshBuildDialogUnavailableMessage,
   resolveFdmCellSpacingFromShape,
   resolveMeshBuildDialogLane,
@@ -465,6 +466,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     stableSnapshotBefore.policyKey === requestedPolicyKey;
   const currentSnapshot = state.open ? stableSnapshotBefore : null;
 
+  const importingMesh = explicitFemLane && hasExplicitDomainMesh(scene.data);
   const objectDisplayName = useMemo(
     () => (objectId ? resolveObjectDisplayName(objectId, sceneObjects) : null),
     [objectId, sceneObjects],
@@ -472,7 +474,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
 
   const diffRows = useMemo(
     () =>
-      explicitFemLane
+      explicitFemLane && !importingMesh
         ? buildFemPolicyDiffRows({
             objectDisplayName,
             objectId,
@@ -496,6 +498,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
       currentSnapshot?.sharedPolicyConfig,
       currentSnapshot?.universePolicyConfig,
       explicitFemLane,
+      importingMesh,
       objectDisplayName,
       objectId,
       objectPolicy.data?.config,
@@ -811,6 +814,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
 
   const femGlobalHmaxLabel = useMemo(() => {
     if (!explicitFemLane) return null;
+    if (importingMesh) return "From file";
     const automaticMesh = extractSceneAutomaticMesh(scene.data);
     const rawHmax =
       (objectId
@@ -841,7 +845,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     if (numericHmax < 1e-3) return `${Number((numericHmax * 1e6).toFixed(2))} µm`;
     if (numericHmax < 1) return `${Number((numericHmax * 1e3).toFixed(2))} mm`;
     return `${Number(numericHmax.toFixed(3))} m`;
-  }, [explicitFemLane, objectId, objectPolicy.data?.config, scene.data, sharedPolicy.data?.config, universePolicy.data?.config]);
+  }, [explicitFemLane, importingMesh, objectId, objectPolicy.data?.config, scene.data, sharedPolicy.data?.config, universePolicy.data?.config]);
 
   function confirmBuild(): void {
     if (
@@ -898,7 +902,9 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
       ? "Compare the newly published mesh topology and quality metrics against the previous baseline."
       : state.phase === "submitting"
         ? "Meshing pipeline is running. Progress updates automatically as each stage completes."
-        : objectId
+        : importingMesh
+          ? "Build reads the supplied mesh. Local sizing rules apply only to meshes generated from geometry."
+          : objectId
           ? `Review effective sizing, topology, and policy changes for ${objectDisplayName ?? targetLabel}.`
           : "Review domain sizing, topology, and policy changes before generating the FEM mesh.";
 
@@ -966,6 +972,8 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
           <DialogDescription id="fm-mesh-build-dialog-description">
             {isFdmGridBuildRequest
               ? "Review the structured grid resolution and scene extents before materializing masks."
+              : importingMesh
+              ? "Build reads the supplied mesh. Local sizing rules apply only to meshes generated from geometry."
               : explicitFemLane
                 ? femDialogDescription
                 : unavailableMessage}

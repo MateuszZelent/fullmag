@@ -46,6 +46,7 @@ import {
 } from "./NoDivergenceFenceDialog";
 import { canUseLocalDesktopFs } from "@/kernel/runtime/runtimeContext";
 import {
+  bindSessionScript,
   buildHydrationPayloadFromResponse,
   clearSessionExecutionConsent,
   errorMessageOf,
@@ -184,6 +185,7 @@ export function ScriptAuthoringSessionBridge() {
   const [pendingFormOwner] = useState<symbol>(() => Symbol("scriptBuffer"));
   const lastSessionIdRef = useRef<string | null>(null);
   const authoringPinRef = useRef<string | null>(null);
+  const bindingRef = useRef<{ scope: string; busy: boolean; unverified: boolean } | null>(null);
   const consentedExactKeysRef = useRef<Set<string>>(new Set());
   const consentedBindingKeysRef = useRef<Set<string>>(new Set());
   const lastHydratedScriptRef = useRef<LastHydratedScriptSnapshot | null>(null);
@@ -396,6 +398,7 @@ export function ScriptAuthoringSessionBridge() {
       incomingBindingRev === prevHydrated.bindingRevision &&
       !hasNewDiskDriftSignal;
 
+    if (sameSession && incomingBindingRev < storeSnap.bindingRevision) return;
     if (isStaleRevision || isDuplicateRevision) {
       return;
     }
@@ -435,6 +438,7 @@ export function ScriptAuthoringSessionBridge() {
     scriptEditorStore.hydrateFromServer(
       buildHydrationPayloadFromResponse(scriptData, {
         sessionId,
+        preserveDirtyBufferAcrossRebind: bindingChanged,
         liveSceneRevision: liveSceneRevisionRef.current,
       }),
     );
@@ -752,6 +756,12 @@ export function ScriptAuthoringSessionBridge() {
 
   const applyToScene = useCallback(
     (input?: ScriptApplyActionInput): Promise<ScriptEditorActionResult> => {
+      if (bindingRef.current?.scope === sessionScopeKeyRef.current) {
+        return Promise.resolve({
+          status: "failed",
+          message: "Verify the session script with Bind script before applying it.",
+        });
+      }
       const localPinAllowed =
         typeof kernel.api?.isLocalAuthoringPinAllowed === "function"
           ? kernel.api.isLocalAuthoringPinAllowed()
@@ -787,6 +797,13 @@ export function ScriptAuthoringSessionBridge() {
 
   const saveToDisk = useCallback(
     (input: ScriptSaveActionInput): Promise<ScriptEditorActionResult> => {
+      // A server-side bind changes the save target before the file has been reviewed.
+      if (input.target === "session_script" && bindingRef.current?.scope === sessionScopeKeyRef.current) {
+        return Promise.resolve({
+          status: "failed",
+          message: "Verify the session script with Bind script before saving. You can export a copy.",
+        });
+      }
       const localPinAllowed =
         typeof kernel.api?.isLocalAuthoringPinAllowed === "function"
           ? kernel.api.isLocalAuthoringPinAllowed()
@@ -955,6 +972,34 @@ export function ScriptAuthoringSessionBridge() {
   // 10. Register live host actions.
   useEffect(() => {
     return registerScriptEditorHostActions({
+      bindSessionScript: async (entry, id, scope) => {
+        const isCurrent = () => sessionScopeKeyRef.current === scope && sessionIdRef.current === id;
+        if (!isCurrent() || isApplyingRef.current || bindingRef.current?.busy) {
+          return { status: "failed", message: "Wait for the active script and refresh the session files." };
+        }
+        const attempt = {
+          scope,
+          busy: true,
+          unverified: bindingRef.current?.scope === scope && bindingRef.current.unverified,
+        };
+        bindingRef.current = attempt;
+        try {
+          await bindSessionScript(kernel.api, entry, id, scope, authoringPinRef.current, () => {
+            attempt.unverified = true;
+            if (isCurrent()) {
+              clearSessionExecutionConsent(consentedExactKeysRef.current, consentedBindingKeysRef.current);
+            }
+          }, isCurrent);
+          attempt.unverified = false;
+          kernel.authoringHistory?.syncScriptRevision(scriptEditorStore.getSnapshot().scriptRevision);
+          return { status: "completed" };
+        } catch (error) {
+          return { status: "failed", message: errorMessageOf(error) };
+        } finally {
+          attempt.busy = false;
+          if (!attempt.unverified) bindingRef.current = null;
+        }
+      },
       applyToScene,
       saveToDisk,
       reloadFromDisk,
@@ -984,6 +1029,7 @@ export function ScriptAuthoringSessionBridge() {
     syncUnpatchedScript,
     reviewUnpatchedInScript,
     kernel.api,
+    kernel.authoringHistory,
   ]);
 
   // 11. Register persistent `"scriptBuffer"` owner in `PendingFormRegistry` (Review Focus #3).

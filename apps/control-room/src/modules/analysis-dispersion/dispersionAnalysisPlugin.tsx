@@ -25,6 +25,7 @@ import {
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { BlochDispersionBandCard } from "./components/BlochDispersionBandCard";
+import { FdmBlochWorkbench } from "./components/FdmBlochWorkbench";
 import { Dispersion1DCutCard } from "./components/Dispersion1DCutCard";
 import { Dispersion3DCanvas } from "./components/Dispersion3DCanvas";
 import { DispersionLeftPanel } from "./components/DispersionLeftPanel";
@@ -48,17 +49,7 @@ const COMPACT_PLOT_OPTIONS = [
 function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
-  const analysisContext = useAnalysisContextStore();
-  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
-  const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
-  const parametricCubeDatasetId = useAnalysisContextSelector(
-    (s) => s.parametricCubeDatasetId ?? null,
-  );
-  const focus = useAnalysisContextSelector((s) => s.focus);
-  const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
-  const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice);
-  const analyticOnlyNoticeMessage = useAnalysisContextSelector((s) => s.analyticOnlyNoticeMessage);
   const activeSessionScopeKey = useSyncExternalStore(
     useCallback(
       (cb) =>
@@ -70,6 +61,38 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
     useCallback(() => null, []),
   );
+  return (
+    <div
+      className="fm-analysis-plots"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--fm-space-3)",
+        minInlineSize: 0,
+        scrollbarGutter: "stable",
+        overscrollBehavior: "contain",
+      }}
+    >
+      <FdmBlochWorkbench api={kernelApi} source={activeSource} scope={activeSessionScopeKey}>
+        <DispersionSourcePlots activeSessionScopeKey={activeSessionScopeKey} />
+      </FdmBlochWorkbench>
+    </div>
+  );
+}
+
+function DispersionSourcePlots({ activeSessionScopeKey }: { activeSessionScopeKey: string | null }) {
+  const kernelApi = useContext(KernelContext)?.api;
+  const analysisContext = useAnalysisContextStore();
+  const derivedRegistry = useDerivedDatasetRegistry();
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const parametricCubeDatasetId = useAnalysisContextSelector(
+    (s) => s.parametricCubeDatasetId ?? null,
+  );
+  const focus = useAnalysisContextSelector((s) => s.focus);
+  const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice);
+  const analyticOnlyNoticeMessage = useAnalysisContextSelector((s) => s.analyticOnlyNoticeMessage);
   const [registryRev, setRegistryRev] = useState(0);
   const {
     nativeFourierSpectrum, nativeBlochDispersion, windowCompleteness, sourceKey,
@@ -194,17 +217,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       : null;
 
   return (
-    <div
-      className="fm-analysis-plots"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: "var(--fm-space-3)",
-        minInlineSize: 0,
-        scrollbarGutter: "stable",
-        overscrollBehavior: "contain",
-      }}
-    >
+    <>
       <ModalPublicationStatusBanner
         moduleTitle="Dispersion"
         catalogRun={activeCatalogRun}
@@ -323,7 +336,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         analyticBadgeLabel={analyticBadgeOverride}
         plotSourceKey={sourceKey ?? activeSource?.id ?? null}
       />
-    </div>
+    </>
   );
 }
 

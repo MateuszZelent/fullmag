@@ -46,6 +46,7 @@ import {
   resolveRunLockStatus,
 } from "./scriptAuthoringBridgeHelpers";
 import {
+  getScriptEditorHostActions,
   invokeScriptApplyToScene,
   invokeScriptKeepBuffer,
   invokeScriptReloadFromDisk,
@@ -551,7 +552,7 @@ function createBridgeHarness(options?: {
 
     if (url.pathname === MODEL_SCRIPT_BIND_PATH) {
       currentOrigin = "user_file";
-      currentScriptPath = `/home/user/bound_item_${String(rawBody?.workspace_item_id ?? "0")}.py`;
+      currentScriptPath = rawBody?.server_path ?? `/home/user/bound_item_${String(rawBody?.workspace_item_id ?? "0")}.py`;
       currentBindingId = `bind-item-${String(rawBody?.workspace_item_id ?? "0")}`;
       currentBindingRev += 1;
       currentScriptRev += 1;
@@ -1700,6 +1701,82 @@ describe("ScriptAuthoringSessionBridge live wiring (Plan D)", () => {
     expect(reloadFailed.status).toBe("failed");
     expect(reloadFailed.message).toContain("unavailable");
   });
+
+  it.each(["valid", "stale", "truncated", "dirty", "changed", "typing", "lost reply"])(
+    "stages a verified session file without running it or losing edits (%s)",
+    async (scenario) => {
+      const pin = "local-authoring-test";
+      window.__TAURI__ = { core: { invoke: vi.fn(async () => pin) as never } };
+      const { api, calls, bus } = createBridgeHarness({
+        apiOptions: { allowLocalAuthoringPin: scenario === "valid" },
+      });
+      await waitForCondition(() => scriptEditorStore.getSnapshot().hydrated, "script hydration");
+      const entry = { absolute_path: "/state/sessions/sess-live/model.py", relative_path: "model.py" };
+      const contents = "study.domain_mesh(mesh_path)";
+      const prev = scriptEditorStore.getSnapshot().bufferSource;
+      const scope = "session=sess-live&epoch=epoch-1&request_scope_epoch=req-1";
+      const read = vi.spyOn(api.sessionFiles, "readText").mockResolvedValue({
+        ...entry,
+        content: contents,
+        name: "model.py",
+        size_bytes: contents.length,
+        truncated: scenario === "truncated",
+        sha256: (scenario === "changed" ? "a" : "f").repeat(64),
+      });
+      const open = getScriptEditorHostActions().bindSessionScript!;
+      if (scenario === "dirty") act(() => { scriptEditorStore.dispatchBufferEdit("# keep"); });
+      if (scenario === "lost reply") {
+        const post = api.model.bindScript.bind(api.model);
+        vi.spyOn(api.model, "bindScript").mockImplementationOnce(async (input, options) => {
+          await post(input, options);
+          throw new Error("Missing response");
+        });
+      }
+      if (scenario === "typing") {
+        const original = api.model.getScript.bind(api.model);
+        vi.spyOn(api.model, "getScript").mockImplementationOnce(async (options) => {
+          act(() => {
+            scriptEditorStore.dispatchBufferEdit("# keep");
+            bus.emit("script:disk-changed", { revision: 2, sessionId: "sess-live" });
+          });
+          await waitForCondition(() => scriptEditorStore.getSnapshot().bindingRevision === 2, "WS binding");
+          return original(options);
+        });
+      }
+      const result = await act(async () => open(entry, "sess-live", scenario === "stale" ? "old" : scope));
+      const posted = calls.find((call) => call.path === MODEL_SCRIPT_BIND_PATH);
+      expect(calls.some((call) => call.path === MODEL_SCRIPT_APPLY_PATH)).toBe(false);
+      if (scenario === "valid" || scenario === "lost reply") {
+        expect(result).toMatchObject({ status: "completed" });
+        expect(read).toHaveBeenCalledWith("model.py", { sessionScopeKey: scope });
+        expect(posted?.body).toEqual({ server_path: entry.absolute_path });
+        expect(posted?.headers.get(SCRIPT_AUTHORING_PIN_HEADER)).toBe(scenario === "valid" ? pin : null);
+        expect(scriptEditorStore.getSnapshot()).toMatchObject({
+          appliedSource: prev,
+          bufferSource: contents,
+          scriptPath: entry.absolute_path,
+          syncState: "BUFFER_AHEAD",
+          unsavedToDisk: false,
+        });
+      } else {
+        expect(result.status).toBe("failed");
+        expect(scriptEditorStore.getSnapshot().bufferSource).toBe(
+          scenario === "dirty" || scenario === "typing" ? "# keep" : prev,
+        );
+        if (scenario === "changed" || scenario === "typing") {
+          expect(posted?.headers.get(SCRIPT_AUTHORING_PIN_HEADER)).toBeNull();
+          const save = await act(async () => invokeScriptSaveToDisk());
+          expect(save.status).toBe("failed");
+          expect(calls.some((call) => call.path === MODEL_SCRIPT_SAVE_PATH)).toBe(false);
+          const apply = await act(async () => invokeScriptApplyToScene());
+          expect(apply.status).toBe("failed");
+          expect(calls.some((call) => call.path === MODEL_SCRIPT_APPLY_PATH)).toBe(false);
+        } else {
+          expect(posted).toBeUndefined();
+        }
+      }
+    },
+  );
 
   it("refreshes GET /model/script immediately after host_dialog_required Save & Bind without double-binding when desktop confirmed, falls back to /model/script/bind when unconfirmed, and preserves dirty buffer edits", async () => {
     const { calls, setServerBinding } = createBridgeHarness({

@@ -1,6 +1,7 @@
 pub mod analytic_references;
 pub mod eigen;
 pub mod extensions;
+pub mod fdm_bloch;
 pub mod frequency_domain;
 pub mod hysteresis;
 pub mod magnetic_textures;

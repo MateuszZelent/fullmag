@@ -1268,6 +1268,59 @@ describe("ControlRoomApi", () => {
     });
   });
 
+  it("hands a keepalive PATCH to fetch within the microtask queue", async () => {
+    const scope = "session=project-a&epoch=project-a%40123";
+    const requests: Array<{ init: RequestInit | undefined; url: string }> = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (url, init) => {
+        requests.push({ init, url: String(url) });
+        return jsonResponse({ revision: 7 });
+      },
+    });
+
+    const saved = api.visualization.patch({ camera: { fov_degrees: 40 } } as never, {
+      keepalive: true,
+      sessionScopeKey: scope,
+    });
+    // An unloading page runs microtasks but no further tasks.
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+
+    expect(requests).toHaveLength(1);
+    const { init, url } = requests[0];
+    expect(url).toBe("http://127.0.0.1:8765/v2/sessions/current/visualization/state");
+    expect(init?.method).toBe("PATCH");
+    expect(init?.keepalive).toBe(true);
+    expect(init?.body).toBe(JSON.stringify({ camera: { fov_degrees: 40 } }));
+    expect(new Headers(init?.headers).get("content-type")).toBe("application/json");
+    expect(new Headers(init?.headers).get("x-fullmag-session-scope")).toBe(scope);
+    await expect(saved).resolves.toEqual({ revision: 7 });
+  });
+
+  it("keeps parameterized model PATCHes on the generated transport", async () => {
+    const requests: string[] = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (url) => {
+        requests.push(String(url));
+        return jsonResponse({ revision: 3 });
+      },
+    });
+    await api.model.patchObject("free layer", { base_revision: 2, name: "Film" }, { keepalive: true });
+    expect(requests).toEqual(["http://127.0.0.1:8765/v2/sessions/current/model/objects/free%20layer"]);
+  });
+
+  it("reports the API error of a rejected keepalive PATCH", async () => {
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async () => jsonResponse({ error: "scope changed" }, { status: 409 }),
+    });
+
+    await expect(
+      api.visualization.patch({ camera: { fov_degrees: 40 } } as never, { keepalive: true }),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
   it("routes full visualization replacements through scoped typed PUT requests", async () => {
     const scope = "session=project-a&epoch=project-a%40123";
     const requests: Array<{ method: string | undefined; scope: string | null; url: string }> = [];

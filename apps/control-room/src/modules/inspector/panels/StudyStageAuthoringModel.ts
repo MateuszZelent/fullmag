@@ -2306,6 +2306,24 @@ export function validateStudyStageDraft(
       draft.solverPreconditioner, draft.solverPreconditionerWorkspaceBytes, draft.solverMethod,
     );
     if (workspaceError) issues.push({ severity: "error", message: workspaceError });
+    if (draft.solverMethod === "lagrange_direct_fp32") {
+      const field = optionalVector3(draft.excitationField);
+      if (!draft.includeDemag || execution?.demagEnabled === false) {
+        issues.push({ severity: "error", message: "Direct P2 requires demagnetization in both Study and the RF operator." });
+      }
+      if (positiveDraftNumberList(draft.frequenciesHz, "frequency").values.length !== 1) {
+        issues.push({ severity: "error", message: "Enter one frequency for direct P2." });
+      }
+      if (draft.equilibriumSource !== "relax" || draft.dampingPolicy !== "include") {
+        issues.push({ severity: "error", message: "Direct P2 requires a preceding relaxation and Gilbert damping." });
+      }
+      if (Number(draft.excitationPhaseRad) !== 0 || (field && isZeroVector3(field))) {
+        issues.push({ severity: "error", message: "Direct P2 requires a nonzero RF field at zero phase." });
+      }
+      if (!isFreeResponseBoundary(draft.bc) || draft.magnetostaticBc !== "open") {
+        issues.push({ severity: "error", message: "Direct P2 requires free spins and open magnetostatic boundaries." });
+      }
+    }
     const isBernstein =
       draft.solverPreconditioner === "bernstein_two_level" ||
       usesCoupledPoissonWorkspace(draft.solverPreconditioner);
@@ -2462,6 +2480,12 @@ export function validateStudyStageDraft(
   validatePositiveNumber(issues, draft.torqueTolerance, "Torque tolerance", !draft.pipelineNodeId);
   validatePositiveInteger(issues, draft.maxSteps, "Max steps", !draft.pipelineNodeId);
   validatePositiveNumber(issues, draft.energyTolerance, "Energy tolerance", false);
+  if (draft.algorithm === "tangent_newton" && (
+    !draft.torqueTolerance.trim() || Number(draft.torqueTolerance) > 0.003 ||
+    draft.energyTolerance.trim() || draft.maxRelaxationTime.trim() || draft.maxPseudotime.trim()
+  )) {
+    issues.push({ severity: "error", message: "Tangent Newton requires a torque limit of at most 0.003 A/m without energy or time limits." });
+  }
   const availability = execution
     ? relaxationAlgorithmAvailability(draft.algorithm, execution)
     : null;

@@ -672,11 +672,13 @@ class BuildControl:
             **self.labels,
         }
         from docker_compose_identity import source_labels
+        import docker_retirement_podman as podman
+        native_retirement = receipt.get("phase") == "cache-retirement" and podman.selected()
         expected_labels.update(source_labels(self.identity))
         if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{64}", identifier)
                 or (expected_id is not None and identifier != expected_id)
                 or row.get("Name") != "/" + name
-                or not isinstance(config, dict) or config.get("Image") != self.image
+                or not isinstance(config, dict) or (not native_retirement and config.get("Image") != self.image)
                 or config.get("Entrypoint") != ["/bin/bash"]
                 or config.get("User") != "65532:65532"
                 or not isinstance(labels, dict)
@@ -707,6 +709,24 @@ class BuildControl:
                 raise ControlOutcomeUnknown(
                     "Active operation control helper has a different namespace-registry mount; resources retained"
                 )
+        command = config.get("Cmd")
+        phase = receipt.get("phase")
+        expected_command = [
+            "-euo", "pipefail", "-c",
+            self._namespace_guard(self.operation_script(phase, attempt)),
+        ] if isinstance(phase, str) else None
+        if command != expected_command:
+            raise ControlOutcomeUnknown(
+                "Active operation control helper command no longer matches its lease; resources retained"
+            )
+        if native_retirement:
+            try:
+                podman.verify_helper(row, self.image, self.namespace)
+            except Exception as error:
+                raise ControlOutcomeUnknown(
+                    "Podman could not confirm the retirement helper identity; resources retained"
+                ) from error
+            return identifier
         host_mounts = host.get("Mounts")
         if not isinstance(host_mounts, list) or len(host_mounts) != expected_mount_count:
             raise ControlOutcomeUnknown(
@@ -737,16 +757,6 @@ class BuildControl:
                 raise ControlOutcomeUnknown(
                     "Active operation helper HostConfig mount differs from its pinned namespace; resources retained"
                 )
-        command = config.get("Cmd")
-        phase = receipt.get("phase")
-        expected_command = [
-            "-euo", "pipefail", "-c",
-            self._namespace_guard(self.operation_script(phase, attempt)),
-        ] if isinstance(phase, str) else None
-        if command != expected_command:
-            raise ControlOutcomeUnknown(
-                "Active operation control helper command no longer matches its lease; resources retained"
-            )
         return identifier
 
     def _pin_operation_helper(self, operation):

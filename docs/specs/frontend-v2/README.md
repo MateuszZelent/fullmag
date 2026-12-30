@@ -36,6 +36,17 @@ This is not a second Fullmag product and not an FDM/FEM fork. It is one browser 
 24. `33-ui-glossary.md` - user-facing vocabulary (Universe/Airbox, Compute Study/Compute Fields/Run stage/Solve, Relax/Minimize), label rules, disabled reasons, empty-state CTAs and command feedback states.
 25. `34-export-3d-models.md` - shared 3D model export contract (`.glb`, `.gltf`, `.vtu`, `.pvd` / `.vtu.zip`) across Control Room (`apps/control-room/src/shared/export-3d`) and Python (`fullmag.export3d`).
 
+## Analyze Studio
+
+Start with [36 — Analyze Studio](36-analyze-studio.md) for the target workflow,
+module catalog, shared analytical models and document format. The
+[migration plan](../../architecture/analyze-studio-masterplan.md) maps
+the current tools to their replacements and defines acceptance gates.
+
+- [16 — Chart ownership](16-charts-analysis-module.md) separates Analyze, Live Charts and Quick Chart.
+- [32 — Hybrid A+B](32-results-analysis-feature-modules.md) documents the plugin architecture being migrated.
+- [35 — Magnetic textures](35-topological-excitation-analysis-and-pptx-export.md) defines the texture data, monitoring and report contracts that survive the split.
+
 ## Authority
 
 These docs are subordinate to the physics notes, `ProblemIR`, `docs/specs/resource-first-control-room-api-v2.md`, and `docs/adr/0011-resource-first-api.md`. If frontend v2 needs an API shape that is not in OpenAPI v2, the frontend does not invent it locally; the API contract is updated first.

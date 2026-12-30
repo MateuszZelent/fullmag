@@ -21,6 +21,21 @@ describe("meshBuildDialogPresentation", () => {
     expect(resolveObjectDisplayName(null, objects)).toBe("Selected object");
   });
 
+  it("shows imported mesh topology and sizing as file-owned", () => {
+    const cards = buildFemHeroCards({
+      currentManifest: null,
+      currentQuality: null,
+      meshRevision: null,
+      objectId: null,
+      scene: { study: { shared_domain_mesh_source: { kind: "explicit" } } },
+      sharedPolicy: { config: { hmax: "22e-9", optimize: "Netgen" } },
+    });
+    expect(cards.find((card) => card.id === "sizing")).toMatchObject({ value: "From file" });
+    expect(cards.find((card) => card.id === "topology")).toMatchObject({
+      subline: "Preserved from file", value: "Imported topology",
+    });
+  });
+
   it("builds 4 high-signal Hero KPI cards without fake change counts in Effective Sizing", () => {
     const cards = buildFemHeroCards({
       currentManifest: {

@@ -957,11 +957,7 @@ pub fn local_compute_operator_capability(
     let Ok(expected) = url::Url::parse(&config.ui_url) else {
         return Ok(None);
     };
-    if current.scheme() != expected.scheme()
-        || current.host_str() != expected.host_str()
-        || current.port_or_known_default() != expected.port_or_known_default()
-        || current.path() != expected.path()
-    {
+    if !crate::desktop_acl::is_workspace_navigation(&expected, &current) {
         return Ok(None);
     }
     verify_local_sidecar_target_api_base(&config.api_base, target_api_base.as_deref())?;

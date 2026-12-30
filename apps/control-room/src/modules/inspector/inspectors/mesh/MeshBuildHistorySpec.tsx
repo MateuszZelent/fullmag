@@ -20,6 +20,7 @@ import {
   normalizeMeshBuildHistory,
   type MeshBuildHistoryEntry,
 } from "@/shared/domain/mesh/meshBuildHistory";
+import { hasExplicitDomainMesh } from "@/shared/domain/mesh/meshPreflightChecks";
 import { Button } from "@/shared/ui/Button";
 
 import {
@@ -46,6 +47,23 @@ import {
 export interface MeshBuildsDraft {
   compareA: string;
   compareB: string;
+}
+
+function meshBuildSource(
+  lane: ReturnType<typeof useActiveLane>,
+  latest: MeshBuildHistoryEntry | undefined,
+  scene: unknown,
+) {
+  if (lane === "fdm") {
+    return { kindLabel: "FDM voxelization provenance", label: "Engine", value: "FDM Voxelizer" };
+  }
+  const imported = latest
+    ? latest.meshReason === "explicit_mesh_import" || latest.generationMode === "explicit_shared_domain_mesh"
+    : hasExplicitDomainMesh(scene);
+  if (imported) {
+    return { kindLabel: "FEM mesh import", label: lane === "fem" ? "Source" : "Engine", value: "Mesh file" };
+  }
+  return { kindLabel: "FEM Gmsh build pipeline", label: "Engine", value: "Gmsh OCC" };
 }
 
 export function MeshBuildsInspectorSpecPanel({
@@ -90,6 +108,9 @@ export function MeshBuildsInspectorSpecPanel({
       rec?.history ?? rec?.entries ?? rec?.builds ?? historyRes.data,
     );
   }, [historyRes.data]);
+
+  const { kindLabel, label: engineLabel, value: engineValue } =
+    meshBuildSource(activeLane, historyEntries.at(-1), sceneRes.data);
 
   const baseline = useMemo<MeshBuildsDraft>(
     () => ({
@@ -332,8 +353,7 @@ export function MeshBuildsInspectorSpecPanel({
         domain: "mesh",
         entityId: "model:mesh:builds",
         icon: History,
-        kindLabel:
-          activeLane === "fdm" ? "FDM voxelization provenance" : "FEM Gmsh build pipeline",
+        kindLabel,
         statePill: () => {
           if (retainedArtifact?.state === "retained") return { label: "Retained after failure", tone: "warn" };
           if (lastBuildError) return { label: "Build failed", tone: "err" };
@@ -345,8 +365,8 @@ export function MeshBuildsInspectorSpecPanel({
       facts: () => [
         {
           id: "engine",
-          label: "Engine",
-          value: activeLane === "fdm" ? "FDM Voxelizer" : "Gmsh OCC",
+          label: engineLabel,
+          value: engineValue,
         },
         {
           id: "retained",
@@ -559,6 +579,9 @@ export function MeshBuildsInspectorSpecPanel({
       freshness,
       handleRestoreEntry,
       historyEntries,
+      engineLabel,
+      engineValue,
+      kindLabel,
       historyRes.data,
       isAlreadyMaterialized,
       lastBuildError,

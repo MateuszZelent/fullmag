@@ -5191,8 +5191,9 @@ describe("ribbon structure", () => {
     expect(computeAction).toMatchObject({
       disabled: false,
       label: "Compute",
-      shortcut: "F5",
     });
+    expect(computeAction?.shortcut).toBeUndefined();
+    expect(computeAction?.tooltip).not.toContain("F5");
     expect(computeAction?.splitButton).toBeUndefined();
     expect(computeAction?.menu).toBeUndefined();
     expect(resumeAction).toMatchObject({

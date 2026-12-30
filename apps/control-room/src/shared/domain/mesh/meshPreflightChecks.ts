@@ -115,12 +115,19 @@ export function manualAirboxContainmentBlockReason(
   return null;
 }
 
+export function hasExplicitDomainMesh(scene: unknown): boolean {
+  const study = asRecord(asRecord(scene)?.study);
+  return asRecord(study?.shared_domain_mesh_source)?.kind === "explicit";
+}
+
 export function femMeshAirboxBlockReason(
   scene: unknown,
   universePolicy: unknown,
   geometryDiagnostics?: unknown,
 ): string | null {
   const study = asRecord(asRecord(scene)?.study);
+  // An imported mesh already defines its air domain. CAD sizing applies to generated meshes.
+  if (hasExplicitDomainMesh(scene)) return null;
   const automatic = extractSceneAutomaticMesh(scene);
   if (study?.demag_enabled !== true) {
     if (automatic.airbox) {

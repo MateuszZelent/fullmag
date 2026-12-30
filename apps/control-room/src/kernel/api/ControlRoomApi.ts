@@ -282,6 +282,10 @@ import {
   MODEL_OBJECT_REGIONS_PATH,
   MODEL_OBJECTS_PATH,
   MODEL_PHYSICS_GRAPH_PATH,
+  ANALYSIS_FDM_BLOCH_CANCEL_PATH,
+  ANALYSIS_FDM_BLOCH_JOB_PATH,
+  ANALYSIS_FDM_BLOCH_JOBS_PATH,
+  ANALYSIS_FDM_BLOCH_MODE_PATH,
   ANALYSIS_POSTPROCESSING_DEFINITION_PATH,
   ANALYSIS_ANALYTIC_REFERENCE_MODELS_PATH,
   ANALYSIS_POSTPROCESSING_DEFINITIONS_PATH,
@@ -551,6 +555,8 @@ import type {
   FieldStateImportResponse,
   FieldStateInspectRequest,
   FieldStateInspectResponse,
+  FdmBlochJob,
+  FdmBlochRequest,
   FdmScopedFieldVectorQuery,
   FieldVectorQuery,
   PlanarFieldMetaResource,
@@ -2870,10 +2876,10 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       }),
     roots: (options?: RequestOptions) =>
       this.requestJson<unknown>(WORKSPACE_ROOTS_PATH, options),
-    saveRoots: (roots: readonly WorkspaceRootWire[], options?: RequestOptions) =>
-      this.putJson<unknown, { roots: readonly WorkspaceRootWire[] }>(
+    saveRoots: (roots: readonly WorkspaceRootWire[], expectedRevision: string, options?: RequestOptions) =>
+      this.putJson<unknown, { roots: readonly WorkspaceRootWire[]; expected_revision: string }>(
         WORKSPACE_ROOTS_PATH,
-        { roots },
+        { roots, expected_revision: expectedRevision },
         options,
       ),
     scan: (roots?: readonly string[], options?: RequestOptions) =>
@@ -3700,6 +3706,25 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     },
     /** User-created Results nodes saved with the project (ADR 0054, spec 32 §8). */
     postprocessing: {
+      fdmBloch: {
+        submit: (request: FdmBlochRequest, options?: RequestOptions) =>
+          this.postJson<FdmBlochJob, FdmBlochRequest>(ANALYSIS_FDM_BLOCH_JOBS_PATH, request, options),
+        get: (jobId: string, options?: RequestOptions) =>
+          this.requestJson<FdmBlochJob>(
+            ANALYSIS_FDM_BLOCH_JOB_PATH, options, { path: { job_id: jobId } },
+          ),
+        cancel: (jobId: string, options?: RequestOptions) =>
+          this.postJson<FdmBlochJob, undefined>(
+            ANALYSIS_FDM_BLOCH_CANCEL_PATH, undefined, options, { path: { job_id: jobId } },
+          ),
+        mode: (jobId: string, sampleIndex: number, modeIndex: number, options?: BinaryRequestOptions) =>
+          this.requestBinaryResource<DecodedFieldVector>(
+            ANALYSIS_FDM_BLOCH_MODE_PATH, "field-vector", decodeFieldVector,
+            // One FMVP v2 header plus six doubles per grid cell.
+            { ...options, maxResponseBytes: Math.min(options?.maxResponseBytes ?? Infinity, 48 + 65536 * 6 * 8) },
+            { job_id: jobId, sample_index: sampleIndex, mode_index: modeIndex },
+          ),
+      },
       definitions: {
         list: (options?: RequestOptions) =>
           this.requestJson<PostprocessingDefinitionCollectionResource>(
@@ -7944,6 +7969,9 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
+    if (options.keepalive && path === VISUALIZATION_STATE_PATH && !params) {
+      return this.patchJsonKeepalive<TResponse, TBody>(path, body, options);
+    }
     const result = await this.transport.PATCH(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
@@ -7953,6 +7981,42 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     } as never);
     this.requireApiInstanceCurrent();
     return readOpenApiResult<TResponse>(result);
+  }
+
+  /**
+   * The generated transport reads the request body back asynchronously, which
+   * an unloading page never finishes. This path hands the serialized body to
+   * `fetch` without leaving the microtask queue.
+   */
+  private async patchJsonKeepalive<TResponse, TBody>(
+    path: OpenApiV2Path,
+    body: TBody,
+    options: RequestOptions,
+  ): Promise<TResponse> {
+    const response = await this.executeFetchRequest(
+      `${this.baseUrl}${this.rewritePath(path, options.sessionId)}`,
+      "PATCH",
+      {
+        body: JSON.stringify(body),
+        cache: "no-store",
+        headers: { "Content-Type": "application/json", ...sessionScopeHeaders(options) },
+        keepalive: true,
+        signal: options.signal,
+      },
+      new Set(),
+      false,
+    );
+    this.requireApiInstanceCurrent();
+    const text = await response.text();
+    let payload: unknown = text;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      // An error body may be plain text; readOpenApiResult reports it as is.
+    }
+    return readOpenApiResult<TResponse>(
+      response.ok ? { data: payload, response } : { error: payload, response },
+    );
   }
 
   private async patchJsonWithResponseIdentity<TResponse, TBody>(

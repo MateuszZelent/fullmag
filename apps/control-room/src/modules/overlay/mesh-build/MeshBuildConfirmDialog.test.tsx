@@ -29,6 +29,7 @@ describe("MeshBuildConfirmDialog", () => {
       />,
     );
 
+    expect(html).toContain("Parameter Changes");
     expect(html).toContain("Strict no-fallback");
     expect(html).toContain("layer-convergence evidence");
   });

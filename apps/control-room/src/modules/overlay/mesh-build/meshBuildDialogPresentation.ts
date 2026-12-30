@@ -215,6 +215,8 @@ export function buildFemHeroCards(input: {
   sharedPolicy?: { config?: unknown; effective_config?: unknown } | null;
   universePolicy?: { config?: unknown; effective_config?: unknown } | null;
 }): MeshBuildHeroCard[] {
+  const study = asRecord(input.scene?.study);
+  const importedMesh = asRecord(study?.shared_domain_mesh_source)?.kind === "explicit";
   const objEffective = asRecord(input.objectPolicy?.effective_config);
   const objConfig = asRecord(input.objectPolicy?.config);
   const sharedEffective = asRecord(input.sharedPolicy?.effective_config);
@@ -439,15 +441,15 @@ export function buildFemHeroCards(input: {
       icon: "sizing",
       id: "sizing",
       label: "Effective Sizing",
-      subline: sizingSubline,
-      value: sizingValue,
+      subline: importedMesh ? "Defined by the supplied mesh" : sizingSubline,
+      value: importedMesh ? "From file" : sizingValue,
     },
     {
       icon: "topology",
       id: "topology",
       label: "Topology & Optimizer",
-      subline: optimizerSubline,
-      value: topologyValue,
+      subline: importedMesh ? "Preserved from file" : optimizerSubline,
+      value: importedMesh ? "Imported topology" : topologyValue,
     },
     {
       icon: "current",

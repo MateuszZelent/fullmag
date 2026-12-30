@@ -233,7 +233,8 @@
         "tet10_op_12"
       ],
       "sources": [
-        "tet10-stiffness"
+        "tet10-stiffness",
+        "tet10-stiffness-test"
       ]
     },
     {
@@ -2574,6 +2575,13 @@
       "path": "backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp",
       "symbol": "CurvedTetDiffusionIntegrator::AssembleElementMatrix",
       "responsibility": "Zbieżność lokalnej sztywności",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-stiffness-test",
+      "path": "backends/fem/tests/demag_poisson_contract.cpp",
+      "symbol": "curved_diffusion_quadrature_contract",
+      "responsibility": "Całka analityczna P1 i P2 oraz odrzucenie niezbieżnej reguły",
       "backend": "FEM CPU"
     },
     {

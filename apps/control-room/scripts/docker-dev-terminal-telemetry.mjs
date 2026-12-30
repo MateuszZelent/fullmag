@@ -309,11 +309,11 @@ export async function runTerminalFooterTelemetryBrowserQa({
       footer: beforeFooter,
     };
 
-    const pagePathBeforeReload = new URL(page.url()).pathname;
+    const target = new URL(page.url());
     const reloadResponse = await page.reload({ waitUntil: "domcontentloaded", timeout });
     reloadStatus = reloadResponse?.status() ?? null;
-    reloadPath = new URL(page.url()).pathname;
-    if (!reloadResponse || reloadStatus !== 200 || reloadPath !== pagePathBeforeReload) {
+    reloadPath = target.pathname + target.search;
+    if (!reloadResponse || reloadStatus !== 200 || reloadResponse.url() !== target.href || page.url() !== target.href) {
       throw new Error("Terminal telemetry did not complete a same-page HTTP 200 reload");
     }
     const homeAfterReload = page.locator('.fm-home-overlay[data-state="home-overlay"]');
@@ -350,6 +350,9 @@ export async function runTerminalFooterTelemetryBrowserQa({
     ];
     if (stableKeys.some((key) => !Object.is(beforeApi.api[key], afterApi.api[key]))) {
       throw new Error("API instance, session, run, terminal step, or scalar source changed across reload");
+    }
+    if (page.url() !== target.href) {
+      throw new Error("Terminal telemetry changed the session route or selection after reload");
     }
     if (forbiddenMutations.length > 0) {
       throw new Error(`Terminal telemetry attempted blocked state mutations: ${JSON.stringify(forbiddenMutations)}`);

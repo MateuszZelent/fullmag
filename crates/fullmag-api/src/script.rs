@@ -5582,7 +5582,7 @@ pub(crate) struct PythonHelperSessionContext<'a> {
     pub current_dir: Option<&'a Path>,
 }
 
-fn resolve_python_session_context<'a>(
+pub(crate) fn resolve_python_session_context<'a>(
     logical_script_path: &'a Path,
     asset_root: Option<&'a Path>,
     session_dir: Option<&'a Path>,

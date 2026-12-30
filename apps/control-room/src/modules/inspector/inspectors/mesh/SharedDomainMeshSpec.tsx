@@ -30,7 +30,7 @@ import {
 } from "@/modules/inspector/shared";
 import { resolveMeshBuildFreshness } from "@/shared/domain/mesh/meshBuildFreshness";
 import { resolveMeshEditorCapabilities } from "@/shared/domain/mesh/meshEditorCapabilityModel";
-import { extractSceneAutomaticMesh } from "@/shared/domain/mesh/meshPreflightChecks";
+import { extractSceneAutomaticMesh, hasExplicitDomainMesh } from "@/shared/domain/mesh/meshPreflightChecks";
 import { normalizeMeshGeometryDiagnostics, normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
 import { currentQualityGeneration } from "@/shared/domain/mesh/meshQualityRefinement";
 import { Button } from "@/shared/ui/Button";
@@ -259,6 +259,7 @@ export function MeshSharedDomainInspectorSpecPanel({
   const spec = useMemo<InspectorSpec<SharedDomainSpecDraft>>(() => {
     const manifestRec = manifest.data;
     const automaticMesh = extractSceneAutomaticMesh(scene.data);
+    const imported = hasExplicitDomainMesh(scene.data);
     const summaryHmax = asNumber(
       asRecord(asRecord(summary.data)?.mesh_summary)?.hmax,
     );
@@ -326,8 +327,8 @@ export function MeshSharedDomainInspectorSpecPanel({
       facts: (d) => [
         {
           id: "hmax",
-          label: "Global h_max",
-          value:
+          label: imported ? "Source" : "Global h_max",
+          value: imported ? "Mesh file" :
             d.hMax === "auto" || (automaticMesh.active && !formatLengthSmart(asNumber(d.hMax)))
               ? summaryHmax !== null
                 ? `Auto (${formatLengthSmart(summaryHmax)})`
@@ -366,6 +367,7 @@ export function MeshSharedDomainInspectorSpecPanel({
           defaultOpen: true,
           footer: (ctx) => (
             <div className="flex flex-wrap gap-2">
+              {!imported && (
               <Button
                 size="sm"
                 type="button"
@@ -400,6 +402,7 @@ export function MeshSharedDomainInspectorSpecPanel({
               >
                 Load Effective Defaults
               </Button>
+              )}
               <Button
                 size="sm"
                 type="button"
@@ -414,7 +417,13 @@ export function MeshSharedDomainInspectorSpecPanel({
           ),
           icon: Ruler,
           id: "shared-domain-policy",
-          rows: [
+          rows: imported ? [
+            {
+              type: "custom",
+              wide: true,
+              render: () => <p>The file defines the mesh. CAD sizing does not change imported cells.</p>,
+            },
+          ] : [
             {
               hint: "Positive length in meters or 'auto'",
               key: "hMax",
@@ -546,7 +555,7 @@ export function MeshSharedDomainInspectorSpecPanel({
                   : null,
             },
           ],
-          title: "Shared-domain mesh policy",
+          title: imported ? "Imported mesh" : "Shared-domain mesh policy",
         },
         {
           defaultOpen: true,
@@ -750,7 +759,7 @@ export function MeshSharedDomainInspectorSpecPanel({
         },
       ],
       commitBar: {
-        cleanMessage: () =>
+        cleanMessage: () => imported ? "Build reads the attached mesh file" :
           isStale
             ? `Mesh is stale relative to scene revision ${scene.data?.revision ?? "current"}; rebuild required.`
             : "Shared-domain mesh policy is synchronized",

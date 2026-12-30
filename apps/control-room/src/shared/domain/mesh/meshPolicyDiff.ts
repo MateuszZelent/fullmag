@@ -91,7 +91,10 @@ function flatten(
   for (const [key, nested] of Object.entries(value)) {
     const path = prefix.length > 0 ? `${prefix}.${key}` : key;
     if (isIgnoredDiffPath(path)) continue;
-    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    // Compare ordered mesh operations by their individual settings.
+    if (key === "operations" && Array.isArray(nested) && nested.length) {
+      nested.forEach((op, index) => flatten(op, `${path}[${index + 1}]`, output));
+    } else if (nested && typeof nested === "object" && !Array.isArray(nested)) {
       flatten(nested, path, output);
     } else {
       output.set(path, primitiveValue(nested));

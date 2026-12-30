@@ -10,6 +10,7 @@ import type {
 import { defaultObjectMeshPolicyResource } from "@/kernel/resources/geometryLifecycleResources";
 
 import { validateLocalMeshFields } from "@/shared/domain/mesh/localRules";
+import { readShellRecipe, shellPolicyError } from "@/shared/domain/mesh/woodpileShell";
 
 export { defaultObjectMeshPolicyResource };
 
@@ -523,7 +524,8 @@ function targetConfigFromEffectiveObject(
 
 export function objectMeshPolicyJsonError(configText: string): string | null {
   const parsed = parseConfig(configText);
-  return parsed.ok ? validateLocalMeshFields(parsed.value.size_fields) : parsed.error;
+  if (!parsed.ok) return parsed.error;
+  return shellPolicyError(parsed.value) ?? validateLocalMeshFields(parsed.value.size_fields);
 }
 
 function synchronizeObjectMeshPolicyJson(draft: ObjectMeshPolicyDraft): ObjectMeshPolicyDraft {
@@ -549,8 +551,14 @@ export function updateObjectMeshPolicyDraft(
   patch: Partial<ObjectMeshPolicyDraft>,
 ): ObjectMeshPolicyDraft {
   const next = { ...synchronizeObjectMeshPolicyJson(draft), ...patch };
-  if (Object.keys(patch).length === 1 && patch.configText !== undefined) {
-    return synchronizeObjectMeshPolicyJson(next);
+  if (patch.configText !== undefined) {
+    if (Object.keys(patch).length === 1) return synchronizeObjectMeshPolicyJson(next);
+    const parsed = parseConfig(patch.configText);
+    // A shell may be the first authored override. Inherited meshing options are
+    // display hints and would invalidate its strictly sized operation sequence.
+    if (patch.present && Object.keys(patch).length === 2 && parsed.ok && readShellRecipe(parsed.value.operations) !== null) {
+      return synchronizeObjectMeshPolicyJson(next);
+    }
   }
   // Presets may update JSON and structured controls together as one transaction.
   const formDraft = { ...next, syncedConfigText: next.configText, configSynchronized: false };

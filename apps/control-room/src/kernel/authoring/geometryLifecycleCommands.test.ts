@@ -186,7 +186,7 @@ describe("geometry lifecycle command adapters", () => {
   it("preserves cancellation as a terminal command outcome", async () => {
     const detail = vi.fn().mockResolvedValue({
       command_id: "cmd-cancelled",
-      status: "cancelled",
+      status: "completed",
       completion_status: "cancelled",
       reason: "cancelled by user",
       resource_invalidations: [],

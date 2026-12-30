@@ -1963,6 +1963,148 @@ describe("geometry lifecycle command contributions", () => {
     expect(detail).toHaveBeenCalledWith("cmd-B", { sessionScopeKey: "session=B&epoch=2" });
   });
 
+  it.each(["queued", "accepted", "dispatched", "running"])("publishes a slow %s mesh without a second Build or manual observation", async (status) => {
+    vi.useFakeTimers();
+    try {
+      const registry = registryWithLifecycleCommands();
+      const bus = new EventBus<KernelEventMap>();
+      const resources = new ResourceInvalidationController(bus);
+      resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, 1);
+      const submit = vi.fn(async () => ({ accepted: true, command_id: "cmd-slow" }));
+      const detail = vi.fn().mockResolvedValue({ command_id: "cmd-slow", status });
+      const result = registry.execute("mesh.build-shared-domain", {
+        api: { commands: { submit, detail } } as never, bus, resources, resourceData: sessionStatus("fem"),
+        source: "test", sessionScopeKey: "session=A&epoch=1", isCurrentSessionScope: () => true,
+      });
+      await vi.advanceTimersByTimeAsync(470_000);
+      expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(1);
+      detail.mockResolvedValue({
+        command_id: "cmd-slow", status: "completed", seq: 90,
+        resource_invalidations: [{ resource_key: "data/domain/topology", revision: 3 }],
+      });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await result).toEqual({ commandId: "cmd-slow", status: "completed" });
+      expect(submit).toHaveBeenCalledOnce();
+      expect(detail).toHaveBeenLastCalledWith("cmd-slow", { sessionScopeKey: "session=A&epoch=1" });
+      expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(3);
+      expect(resources.getRevision(DATA_DOMAIN_TOPOLOGY_PATH)).toBe("mesh-completion:cmd-slow:3");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops a long mesh watch before polling an obsolete session again", async () => {
+    vi.useFakeTimers();
+    try {
+      let current = true;
+      const registry = registryWithLifecycleCommands();
+      const submit = vi.fn(async () => ({ accepted: true, command_id: "cmd-slow-A" }));
+      const detail = vi.fn().mockResolvedValue({ command_id: "cmd-slow-A", status: "running" });
+      const result = registry.execute("mesh.build-shared-domain", {
+        api: { commands: { submit, detail } } as never, resourceData: sessionStatus("fem"),
+        source: "test", sessionScopeKey: "session=A&epoch=1", isCurrentSessionScope: () => current,
+      });
+      await vi.advanceTimersByTimeAsync(470_000);
+      const polls = detail.mock.calls.length;
+      current = false;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await result).toMatchObject({ status: "cancelled" });
+      expect(detail).toHaveBeenCalledTimes(polls);
+      expect(submit).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses a long watch on workspace suspension and resumes the same command", async () => {
+    vi.useFakeTimers();
+    try {
+      const registry = registryWithLifecycleCommands();
+      const controller = new AbortController();
+      registry.attachWorkspaceAbortSignal(controller.signal);
+      const submit = vi.fn(async () => ({ accepted: true, command_id: "cmd-suspended" }));
+      const detail = vi.fn().mockResolvedValue({ command_id: "cmd-suspended", status: "accepted" });
+      const context: CommandContext = {
+        api: { commands: { submit, detail } } as never, resourceData: sessionStatus("fem"),
+        source: "test", sessionScopeKey: "session=A&epoch=1", isCurrentSessionScope: () => true,
+      };
+      const result = registry.execute("mesh.build-shared-domain", context);
+      await vi.advanceTimersByTimeAsync(470_000);
+      const polls = detail.mock.calls.length;
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(await result).toMatchObject({ commandId: "cmd-suspended", status: "pending" });
+      expect(detail).toHaveBeenLastCalledWith("cmd-suspended", {
+        sessionScopeKey: context.sessionScopeKey, signal: controller.signal,
+      });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(detail).toHaveBeenCalledTimes(polls);
+      detail.mockResolvedValue({
+        command_id: "cmd-suspended", status: "completed", seq: 5,
+        resource_invalidations: [{ resource_key: "data/domain/topology", revision: 3 }],
+      });
+      expect(await resumeMeshBuildObservation(context)).toEqual({ commandId: "cmd-suspended", status: "completed" });
+      expect(submit).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("releases the build when the backend finishes a command with a cancelled outcome", async () => {
+    const registry = registryWithLifecycleCommands();
+    const submit = vi.fn().mockResolvedValueOnce({ accepted: true, command_id: "cancelled" })
+      .mockResolvedValue({ accepted: true, command_id: "next" });
+    const detail = vi.fn().mockResolvedValueOnce({
+      command_id: "cancelled", status: "completed", completion_status: "cancelled",
+      error: "Mesh build cancelled.", seq: 1, resource_invalidations: [],
+    }).mockResolvedValue({
+      command_id: "next", status: "completed", completion_status: "completed", seq: 2,
+      resource_invalidations: [{ resource_key: "data/domain/topology", revision: 3 }],
+    });
+    const context: CommandContext = {
+      api: { commands: { submit, detail } } as never, resourceData: sessionStatus("fem"), source: "test",
+    };
+    expect(await registry.execute("mesh.build-shared-domain", context)).toMatchObject({
+      commandId: "cancelled", status: "cancelled", message: "Mesh build cancelled.",
+    });
+    expect(await registry.execute("mesh.build-shared-domain", context)).toEqual({ commandId: "next", status: "completed" });
+    expect(submit).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["same", 7, 4, "completed"],
+    ["older", 7, 4, "pending"],
+    ["same", 6, 4, "pending"],
+    ["same", 7, 3, "pending"],
+  ] as const)("checks build ownership at unchanged revision (%s, %i, %i)", async (commandId, revision, scene, expected) => {
+    const registry = registryWithLifecycleCommands();
+    const data = sessionStatus("fem");
+    const submit = vi.fn().mockResolvedValue({ accepted: true, command_id: "same" });
+    const detail = vi.fn().mockResolvedValue({
+      command_id: "same", status: "completed", completion_status: "completed", seq: 98,
+      precondition: { mesh_revision: 7, scene_revision: 4 }, mesh_target: { kind: "study_domain" },
+      resource_invalidations: [{ resource_key: "data/domain/topology", revision: 7 }],
+    });
+    const current = vi.fn().mockResolvedValue({ provenance: {
+      command_id: commandId, build_id: "b-98", mesh_revision: revision, source_scene_revision: scene,
+    } });
+    const context: CommandContext = {
+      api: { commands: { submit, detail }, meshing: { builds: { current } } } as never, source: "test",
+      sessionScopeKey: "session=A&epoch=1", isCurrentSessionScope: () => true,
+      resourceData: { [SESSION_STATUS_RESOURCE_KEY]: {
+        ...data[SESSION_STATUS_RESOURCE_KEY], resources: { mesh_revision: 7, scene_revision: 4 },
+      } },
+    };
+    const result = await registry.execute("mesh.build-shared-domain", context);
+    expect(result).toMatchObject({ commandId: "same", status: expected });
+    if (expected === "pending") expect(result).toMatchObject({ observation: "publication-unconfirmed" });
+    expect(current).toHaveBeenCalledWith({ sessionScopeKey: context.sessionScopeKey });
+    expect(submit).toHaveBeenCalledOnce();
+  });
+
   it("resumes a disconnected command without another confirmation or POST", async () => {
     const registry = registryWithLifecycleCommands();
     const bus = new EventBus<KernelEventMap>();

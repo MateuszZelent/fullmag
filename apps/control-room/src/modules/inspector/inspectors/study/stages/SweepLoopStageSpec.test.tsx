@@ -333,7 +333,7 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
       "Axes & Range",
       "State & Retention",
       "Case Table",
-      "PCSS Sizing",
+      "Compute",
     ]);
 
     const factTiles = host.querySelectorAll(".fm-inspector__fact");
@@ -454,7 +454,45 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
     expect(host.textContent ?? "").toContain("At least one sweep axis must be declared");
   });
 
-  it("keeps session-local PCSS runtime options outside staged CommitBar dirty state", () => {
+  it("keeps the case table usable without claiming a pilot or 3D preview is connected", () => {
+    act(() => {
+      root.render(
+        <SweepLoopStageInspectorPanel
+          selection={SWEEP_SELECTION}
+          testSnapshot={makeCoerciveSweepSnapshot()}
+        />,
+      );
+    });
+    function openTab(label: string) {
+      const tab = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+        .find((button) => button.textContent?.trim() === label);
+      expect(tab).toBeDefined();
+      act(() => tab!.click());
+    }
+    const pilot = () => Array.from(host.querySelectorAll<HTMLButtonElement>("button"))
+      .filter((button) => button.textContent?.includes("Run Pilot Case (#0)"));
+    expect(pilot().length).toBeGreaterThan(0);
+    expect(pilot().every((button) => button.disabled)).toBe(true);
+    openTab("Case Table");
+    const rows = host.querySelectorAll("tbody tr");
+    expect(rows).toHaveLength(5);
+    for (const row of rows) {
+      const preview = row.querySelector<HTMLButtonElement>(".fm-sweep-table__actions button");
+      expect(preview?.disabled).toBe(true);
+      const reason = preview?.closest<HTMLElement>("[aria-describedby]");
+      expect(reason?.tabIndex).toBe(0);
+      const descriptionId = reason?.getAttribute("aria-describedby");
+      expect(document.getElementById(descriptionId ?? "")?.textContent)
+        .toContain("3D case preview is unavailable in this Inspector");
+    }
+    openTab("Compute");
+    expect(host.textContent).toContain("Pilot runs are unavailable in this Inspector");
+    expect(pilot().every((button) => button.disabled)).toBe(true);
+    expect(host.querySelector('input[aria-label="Slurm partition"]')).toBeNull();
+    expect(host.textContent).not.toContain("PCSS");
+  });
+
+  it("keeps session-local runtime options outside staged CommitBar dirty state", () => {
     const onRunPilot = vi.fn();
     act(() => {
       root.render(
@@ -466,8 +504,8 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
       );
     });
 
-    const pcssTab = host.querySelector<HTMLButtonElement>('[role="tab"][data-tab-value="pcss"]')!;
-    act(() => pcssTab.click());
+    const computeTab = host.querySelector<HTMLButtonElement>('[role="tab"][data-tab-value="compute"]')!;
+    act(() => computeTab.click());
 
     const partitionInput = host.querySelector<HTMLInputElement>('input[aria-label="Slurm partition"]')!;
     expect(partitionInput).not.toBeNull();

@@ -52,6 +52,42 @@ class InterruptedStartTests(unittest.TestCase):
         with self.assertRaises(BuildControlError):
             self.check()
 
+    def test_owner_image_matches_launcher_and_observer_image_stays_separate(self):
+        # A regular DEV launch pins the base image. A fresh ledger instead
+        # requires the Python helper after the archive proof has been checked.
+        base = "example.invalid/base@sha256:" + "7" * 64
+        dev_image = "sha256:" + "8" * 64
+        generation = {"generation": "f" * 32}
+        for record, expected in ((None, base), (generation, dev_image)):
+            with self.subTest(generation=record), patch(
+                "docker_volume_fresh_runtime.pinned_group_archive"
+            ) as validate:
+                control = SimpleNamespace(image=base, read=Mock(return_value=record))
+                owner = watch._owner_control(control, dev_image)
+                control.image = dev_image
+                self.assertEqual(owner.image, expected)
+                self.assertEqual(control.image, dev_image)
+                control.read.assert_called_once_with("group-ledger-generation.json", optional=True)
+                if record is None:
+                    validate.assert_not_called()
+                else:
+                    validate.assert_called_once_with(control, record)
+
+    def test_observer_rejects_malformed_ledger_instead_of_guessing_an_image(self):
+        control = SimpleNamespace(image="base", project="proj", read=Mock(return_value={}))
+        with self.assertRaises(BuildControlError):
+            watch._owner_control(control, "sha256:" + "8" * 64)
+
+    def test_changed_lease_never_advances_to_service_observation(self):
+        self.control._inspect_operation_helper = Mock(side_effect=BuildControlError("wrong image"))
+        with patch.object(watch.dev, "docker_text") as read_service:
+            with self.assertRaisesRegex(BuildControlError, "wrong image"):
+                watch._services(self.control, self.args, self.receipt, self.doc, {})
+            read_service.assert_not_called()
+        self.control._inspect_operation_helper.assert_called_once_with(
+            {"receipt": self.receipt}, expected_id=self.args.helper_container_id
+        )
+
     def test_publication_requires_exact_schema_and_success(self):
         request = dict(attempt=self.args.attempt, unknown_receipt_sha256="b" * 64)
         root = "development/attempts/" + self.args.attempt
@@ -98,6 +134,25 @@ class InterruptedStartTests(unittest.TestCase):
                 self.assertNotEqual(publish().returncode, 0)
                 self.assertFalse((attempt / "terminal.json").exists())
                 (attempt / "receipt.json").write_bytes(original)
+                # The marker survives owner loss. Publishing after that point
+                # would falsely attest a successful start to the next reader.
+                with subprocess.Popen(
+                    ["bash", "-euo", "pipefail", "-c", script.replace("/control", directory)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as child:
+                    self.assertEqual(child.stdout.readline(), b"READY\n")
+                    child.stdin.write(b"BEGIN\n")
+                    child.stdin.flush()
+                    self.assertEqual(child.stdout.readline(), b"OBSERVING\n")
+                    fcntl.flock(owner, fcntl.LOCK_UN)
+                    output, err = child.communicate(b"COMMIT " + rec.digest(data).encode() + b"\n", timeout=10)
+                    self.assertEqual(child.returncode, 72, (output, err))
+                    self.assertNotIn(b"COMMITTED", output)
+                self.assertEqual((attempt / "receipt.json").read_bytes(), original)
+                for path in (attempt / "terminal.json", base / "development/verified.json",
+                             base / "development/current.json"):
+                    self.assertFalse(path.exists())
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 result = publish()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, b"READY\nOBSERVING\nCOMMITTED\n")

@@ -39,8 +39,9 @@ import { useRealtimeConnection } from "@/kernel/realtime/useRealtimeConnection";
 import {
   formatRuntimeStateLabel,
   resolveEffectiveRuntimeState,
-  resolveRuntimeUserSolvePhase,
+  formatRuntimeUserSolvePhaseLabel,
 } from "@/kernel/runtime/runtimeStateDisplay";
+import { useRuntimeUserSolvePhase } from "@/kernel/runtime/useRuntimeUserSolvePhase";
 import { Button } from "@/shared/ui/Button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/shared/ui/Popover";
 import {
@@ -263,14 +264,14 @@ export default function StatusBarModule() {
     detailedRuntimeState: mounted ? solverStatus.data?.runtime_state : null,
     sessionSolverState: mounted ? solverState : null,
   });
-  const userSolvePhase = mounted
-    ? resolveRuntimeUserSolvePhase({
-        detailedRuntimeState: solverStatus.data?.runtime_state,
-        runStatus: currentRun.data?.status,
-        runStatusReason: currentRun.data?.status_reason,
-        sessionSolverState: solverState,
-      })
-    : null;
+  const userSolvePhase = useRuntimeUserSolvePhase(
+    liveEnabled ? {
+      detailedRuntimeState: solverStatus.data?.runtime_state,
+      runStatus: currentRun.data?.status,
+      runStatusReason: currentRun.data?.status_reason,
+      sessionSolverState: solverState,
+    } : null,
+  );
   const engine = buildStatusBarEngineModel(
     mounted ? currentRun.data : null,
     mounted ? runtimeState : null,
@@ -374,9 +375,9 @@ export default function StatusBarModule() {
     );
   }
 
-  const sessionState = mounted
-    ? formatRuntimeStateLabel(runtimeState, sessionResourceStatus)
-    : "loading";
+  const sessionState = userSolvePhase && userSolvePhase !== "awaiting_user_solve"
+    ? formatRuntimeUserSolvePhaseLabel(userSolvePhase)
+    : mounted ? formatRuntimeStateLabel(runtimeState, sessionResourceStatus) : "loading";
   const sessionName = mounted
     ? readString(sessionStatusName, "session unavailable")
     : "—";

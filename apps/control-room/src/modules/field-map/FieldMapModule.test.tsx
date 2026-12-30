@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
     meta.non_injective || meta.fold_count > 0 || meta.overlap_count > 0 ? "ambiguous" : "resolved"),
   metaAvailable: true,
   metaError: null as Error | null,
+  noMesh: false,
   domain: null as DomainMetaResource | null,
   scene: null as SceneResource | null,
   section: null as PlanarFieldMetaResource["section"] | null,
@@ -251,7 +252,13 @@ vi.mock("@/kernel/resources/useGeometryRealizationResource", () => ({
 
 vi.mock("@/kernel/resources/useSessionStatus", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/kernel/resources/useSessionStatus")>()),
-  useSessionStatusSelector: () => null,
+  useSessionStatusSelector: (selector: (status: unknown) => unknown) => selector({
+    data: {
+      domain: { cell_count: mocks.noMesh ? 0 : 1 },
+      lifecycle: { solver: "idle" },
+      resources: { mesh_revision: mocks.noMesh ? 0 : 1 },
+    },
+  }),
 }));
 
 vi.mock("@/kernel/resources/useSessionScopedResourceKey", () => ({
@@ -291,6 +298,7 @@ describe("FieldMapModule planar state ownership", () => {
     mocks.renderReady = false;
     mocks.metaAvailable = true;
     mocks.metaError = null;
+    mocks.noMesh = false;
     mocks.domain = null;
     mocks.scene = null;
     mocks.section = null;
@@ -309,6 +317,43 @@ describe("FieldMapModule planar state ownership", () => {
     expect(mocks.meta).toHaveBeenCalledWith("", { kind: "default" }, expect.any(Object), {
       enabled: false,
     });
+  });
+
+  it("waits for the scene without sampling a meshless default slice and resumes when the domain appears", () => {
+    const planar = {
+      component: "magnitude", quantity_id: "m", source: { kind: "default" },
+      default_slice: { operator: { kind: "plane_sample" }, plane: "xy", position_fraction: 0.5 },
+      interaction: { pan_u_m: 0, pan_v_m: 0, zoom: 1 },
+      layers: { raster: true, mesh: false, vectors: false },
+      resolution: { width: 256, height: 128 }, view_scope: { kind: "monitor_target" },
+    };
+    mocks.visualization.data = { planar };
+    mocks.visualization.status = "ready";
+    mocks.noMesh = true;
+    const render = () => renderToStaticMarkup(<FieldMapModule />);
+    expect(render()).toContain("Loading planar field");
+    expect(mocks.meta.mock.lastCall?.[3]).toEqual({ enabled: false });
+
+    // The API omits empty object arrays from the scene document.
+    mocks.scene = { revision: 1 };
+    const empty = render();
+    expect(empty).toContain('data-planar-status="empty"');
+    expect(empty).toContain("Add an object");
+    expect(empty).toContain('aria-label="2D view tools"');
+    expect(empty).toContain('aria-label="2D view status"');
+    expect(empty).not.toContain('role="alert"');
+    expect(empty).not.toContain("fm-field-map__spinner");
+    expect(mocks.meta.mock.lastCall?.[3]).toEqual({ enabled: false });
+
+    mocks.metaError = new Error("Sampling service unavailable");
+    mocks.visualization.data = { planar: { ...planar, source: { kind: "monitor", monitor_id: "plane-1" } } };
+    expect(render()).toContain('role="alert"');
+    expect(mocks.meta.mock.lastCall?.[3]).toEqual({ enabled: true });
+
+    mocks.visualization.data = { planar };
+    mocks.noMesh = false;
+    expect(render()).toContain("Sampling service unavailable");
+    expect(mocks.meta.mock.lastCall?.[3]).toEqual({ enabled: true });
   });
 
   it("registers and releases the current session capture with the mounted 2D module", async () => {
@@ -928,6 +973,7 @@ describe("FieldMapModule planar state ownership", () => {
   });
 
   it("renders live authored magnetization pre-solver in layers mode when backend returns field_unmaterialized", async () => {
+    mocks.noMesh = true;
     mocks.metaError = Object.assign(
       new Error("quantity_not_materialized: This quantity has no published data yet."),
       { code: "quantity_not_materialized" },
@@ -1141,6 +1187,7 @@ describe("FieldMapModule planar state ownership", () => {
         planar: { ...planar, field_overlays: [allOverlay] },
       };
       // As soon as real backend solver data is ready, backend data takes precedence
+      mocks.noMesh = false;
       mocks.metaError = null;
       mocks.renderReady = true;
       await act(async () => root.render(<FieldMapModule />));
