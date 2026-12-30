@@ -83,8 +83,10 @@ def package(row):
                                                    "directory_bytes", "unknown_bytes", "pinned_bytes")})
 
 
-def stable(packages, before, after, parent):
-    return bool(packages and all(type(value) is int and value >= 0 for value in (before, after, parent))
+def stable(packages, before, after, parent, *, parent_required=True):
+    # A native Linux store has no outer drive. A missing WSL reading stays partial.
+    readings = (before, after) if parent_required is False and parent is None else (before, after, parent)
+    return bool(packages and all(type(value) is int and value >= 0 for value in readings)
                 and all(row["quality"] == "stable" and row["unresolved"] == 0
                         and row["unknown_bytes"] == 0 for row in packages))
 
@@ -99,10 +101,12 @@ def sample(binding):
     try:
         domain, _ = coordinator(binding, create=False)
         if domain is not None:
-            parent = domain.observe().parent_free_bytes
+            capacity = domain.observe()
+            parent = capacity.parent_free_bytes
             if (domain.journal_root / "maintenance-v1").is_dir():
                 ledger = disk.inspect_budget(domain)
-                if not report["volume_list_changed"] and stable(packages, graph["available_bytes"], after, parent):
+                if not report["volume_list_changed"] and stable(
+                        packages, graph["available_bytes"], after, parent, parent_required=capacity.parent_required):
                     state = "stable"
     except (OSError, ValueError, RuntimeError):
         state = "partial"

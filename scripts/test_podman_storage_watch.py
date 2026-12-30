@@ -43,6 +43,35 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(watch.stable([row], 123, None, 123))
         self.assertFalse(watch.stable([dict(row, unknown_bytes=4096)], 123, 123, 123))
 
+    def test_sample_requires_a_backing_disk_reading_only_on_nested_filesystems(self):
+        from unittest.mock import Mock, patch
+
+        binding = Mock()
+        report = dict(
+            volumes=[dict(name="packages", classification="shared", measurement=dict(
+                quality="stable", groups={}, unknown_bytes=0))],
+            disk_budget=dict(podman_graph_root=dict(available_bytes=123)),
+            volume_list_changed=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "maintenance-v1").mkdir()
+            domain = Mock(journal_root=root)
+            with (patch.object(watch, "podman_graph_capacity", return_value=dict(
+                      available_bytes=123, available_inodes=10)),
+                  patch.object(watch, "scan_storage", return_value=report),
+                  patch.object(watch, "coordinator", return_value=(domain, {})),
+                  patch.object(watch.disk, "inspect_budget", return_value={})):
+                for required, parent, quality in (
+                    (False, None, "stable"), (True, None, "partial"),
+                    (True, 123, "stable"), (True, -1, "partial"), (False, False, "partial"),
+                ):
+                    with self.subTest(required=required, parent=parent):
+                        domain.observe.return_value = Mock(parent_required=required, parent_free_bytes=parent)
+                        sample = watch.sample(binding)
+                        self.assertEqual(sample["quality"], quality)
+                        self.assertEqual(sample["parent_available_bytes"], parent)
+
     def test_recover_exact_pair_after_process_death_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
