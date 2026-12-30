@@ -83,7 +83,9 @@ def main():
         fail("cgroup maintenance requires uid 0")
     # Cross-container migration is rejected with ENOENT from a private cgroup
     # namespace, even when the destination file is visible through /proc/1/root.
-    if os.readlink("/proc/self/ns/cgroup") != os.readlink("/proc/1/ns/cgroup"):
+    podman_namespace = os.environ.get("FULLMAG_CGROUP_PODMAN_NAMESPACE")
+    host_namespace = podman_namespace or os.readlink("/proc/1/ns/cgroup")
+    if os.readlink("/proc/self/ns/cgroup") != host_namespace:
         fail("cgroup maintenance requires the host cgroup namespace")
     project = os.environ["FULLMAG_CGROUP_PROJECT"]
     container = os.environ["FULLMAG_CGROUP_CONTAINER_ID"]
@@ -115,19 +117,33 @@ def main():
 
     # The helper has host PID visibility. Read membership in the host's cgroup
     # namespace so neither this helper's nor the backend's namespace rebases it.
-    membership = run("nsenter", "-t", "1", "--cgroup", "--", "cat", f"/proc/{pid}/cgroup")
-    lines = membership.strip().splitlines()
+    def membership():
+        if podman_namespace:
+            return Path(f"/proc/{pid}/cgroup").read_text().strip()
+        return run("nsenter", "-t", "1", "--cgroup", "--", "cat", f"/proc/{pid}/cgroup").strip()
+
+    lines = membership().splitlines()
     if len(lines) != 1 or not lines[0].startswith("0::/"):
         fail("backend is not in one unified cgroup v2 hierarchy")
     relative = PurePosixPath(lines[0][3:])
     if ".." in relative.parts or "." in relative.parts:
         fail("backend cgroup path is not normalized")
-    if relative.name not in (container, f"docker-{container}.scope"):
+    prefix = ("nsenter", "-t", str(pid), "--mount", "--cgroup", "--root", "--")
+    scope = f"libpod-{container}.scope" if podman_namespace else f"docker-{container}.scope"
+    if relative.name not in (container, scope):
         fail("backend cgroup is not pinned to the selected container")
-    host_root = Path("/proc/1/root/sys/fs/cgroup") / str(relative).lstrip("/")
+    if podman_namespace and str(relative) != os.environ["FULLMAG_CGROUP_PODMAN_PATH"]:
+        fail("backend cgroup membership differs from the launcher pin")
+    host_root = (Path("/fullmag-cgroup-root") if podman_namespace else
+                 Path("/proc/1/root/sys/fs/cgroup") / str(relative).lstrip("/"))
     if not host_root.is_dir() or host_root.is_symlink():
         fail("selected backend cgroup is unavailable")
     root_identity = (host_root.stat().st_dev, host_root.stat().st_ino)
+    if podman_namespace:
+        if f"{root_identity[0]}:{root_identity[1]}" != os.environ["FULLMAG_CGROUP_PODMAN_ROOT_ID"]:
+            fail("mounted Podman cgroup differs from the launcher pin")
+        # Confirm namespace access before changing the backend's cgroup.
+        run(*prefix, "true")
     controls = host_root / "fullmag-control"
     workers = host_root / "fullmag-workers"
     original_limits = {name: (host_root / name).read_text() for name in ("cpu.max", "memory.max")}
@@ -146,7 +162,7 @@ def main():
             fail("backend process does not match selected Compose/image identity")
         if (host_root.stat().st_dev, host_root.stat().st_ino) != root_identity:
             fail("backend cgroup identity changed")
-        current = run("nsenter", "-t", "1", "--cgroup", "--", "cat", f"/proc/{pid}/cgroup").strip()
+        current = membership()
         if current not in (
             f"0::{relative}", f"0::{relative}/fullmag-control",
             f"0::{relative}/fullmag-workers/control",
@@ -198,7 +214,6 @@ def main():
     if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != 0:
         fail("worker cgroup mountpoint is not an image-owned directory")
     fence()
-    prefix = ("nsenter", "-t", str(pid), "--mount", "--cgroup", "--root", "--")
     run(*prefix, "mount", "--bind", "/sys/fs/cgroup/fullmag-workers", ROOT)
     run(*prefix, "mount", "-o", "remount,bind,rw,nosuid,nodev,noexec", ROOT)
     mounted = mount_target.stat()

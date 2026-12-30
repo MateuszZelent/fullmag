@@ -11,10 +11,11 @@ import struct
 import uuid
 
 import fullmag_storage as storage
-from docker_dev_host import local_volume
+from docker_dev_host import container_engine, local_volume, podman_argv
 
 HOST_SCHEMA = "fullmag.linux-native-host.v1"
 PROFILE = "linux-native-v1"
+RUNTIME_UID = 65532
 OWNER_NAME = ".fullmag-linux-native-owner.json"
 CERTIFICATE_NAME = "linux-native-host.json"
 HOST_CERT_PATH = "/run/fullmag/" + CERTIFICATE_NAME
@@ -111,12 +112,37 @@ def write_bound_evidence(path, value, maximum=1024 * 1024):
             raise
 
 
-def _admit_runtime_uid_descriptor(descriptor):
+def _runtime_host_uid():
+    if container_engine() != "podman":
+        return RUNTIME_UID
+
+    from docker_build_control import bounded_capture
+
+    result = bounded_capture(podman_argv("info", "--format", "json"), timeout=15)
+    if result.returncode:
+        raise ValueError("Cannot observe the rootless Podman UID mapping")
+    try:
+        host = json.loads(result.stdout)["host"]
+        if host["security"]["rootless"] is not True:
+            raise ValueError("Podman DEV requires a rootless engine")
+        mappings = host["idMappings"]["uidmap"]
+        matches = [
+            entry["host_id"] + RUNTIME_UID - entry["container_id"] for entry in mappings
+            if entry["container_id"] <= RUNTIME_UID < entry["container_id"] + entry["size"]
+        ]
+    except (KeyError, TypeError) as error:
+        raise ValueError("Invalid rootless Podman UID mapping") from error
+    if len(matches) != 1 or not 0 < matches[0] < 0xffffffff:
+        raise ValueError("Rootless Podman does not uniquely map the Fullmag runtime UID")
+    return matches[0]
+
+
+def _admit_runtime_uid_descriptor(descriptor, runtime_host_uid):
     metadata = os.fstat(descriptor)
     if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid():
         raise ValueError("Linux runtime directory belongs to another operator")
     undefined = 0xffffffff
-    users = sorted({os.getuid(), 65532})
+    users = sorted({os.getuid(), runtime_host_uid})
     entries = [(1, 7, undefined), *[(2, 7, uid) for uid in users],
                (4, 0, undefined), (16, 7, undefined), (32, 0, undefined)]
     acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
@@ -128,14 +154,14 @@ def _admit_runtime_uid_descriptor(descriptor):
 def admit_runtime_uid(path):
     """Grant only the fixed runtime UID and operator access to a session bind.
 
-    Linux UAPI POSIX ACL v2 keeps UID 65532 usable without world-writable
-    directories or changing ownership. Defaults preserve operator access to
+    Linux UAPI POSIX ACL v2 grants the host mapping of the runtime UID without
+    world-writable directories or ownership changes. Defaults preserve access to
     guest-created results. This is scoped to runtime data, never the checkout.
     """
     path = storage.absolute(path, "Linux runtime data")
     descriptor = _open_nofollow(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        _admit_runtime_uid_descriptor(descriptor)
+        _admit_runtime_uid_descriptor(descriptor, _runtime_host_uid())
     finally:
         os.close(descriptor)
 
@@ -148,6 +174,7 @@ def prepare_runtime_directories(state):
     to initialize its store. Existing trees require recovery, never ACL repair.
     """
     state = storage.absolute(state, "new Linux runtime state")
+    runtime_host_uid = _runtime_host_uid()
     descriptors = {"": _open_nofollow(state, os.O_RDONLY | os.O_DIRECTORY)}
     try:
         root = descriptors[""]
@@ -159,7 +186,7 @@ def prepare_runtime_directories(state):
             except FileNotFoundError:
                 continue
             raise ValueError("New Linux runtime state already contains " + relative)
-        _admit_runtime_uid_descriptor(root)
+        _admit_runtime_uid_descriptor(root, runtime_host_uid)
         for relative in RUNTIME_DIRECTORIES:
             path = Path(relative)
             parent = descriptors["" if path.parent == Path(".") else str(path.parent)]
@@ -167,7 +194,7 @@ def prepare_runtime_directories(state):
             descriptor = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                                  dir_fd=parent)
             descriptors[relative] = descriptor
-            _admit_runtime_uid_descriptor(descriptor)
+            _admit_runtime_uid_descriptor(descriptor, runtime_host_uid)
             os.fsync(parent)
         return RUNTIME_DIRECTORIES
     finally:

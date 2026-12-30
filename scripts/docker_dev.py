@@ -379,10 +379,12 @@ def _verify_docker_gpu_access(
             # original visibility proof until a new backend is rendered.
             f"    {CUDA_DEVICE_PROBE}"
         )
+    from docker_dev_host import PODMAN_GPU_DEVICE, container_engine
+    device = ("--device", PODMAN_GPU_DEVICE) if container_engine() == "podman" else ("--gpus", "all")
     try:
         _docker_capture(
             "run", "--rm", "--pull", "never", "--network", "none",
-            "--gpus", "all",
+            *device,
             "--read-only", "--user", "65532:65532", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--pids-limit", "64",
             "--memory", "256m",

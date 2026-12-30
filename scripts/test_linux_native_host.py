@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import stat
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -26,6 +27,20 @@ class LinuxNativeHostTests(unittest.TestCase):
     def native(self, state):
         return {"host_root": str(state), "host_filesystem": "ext4", "host_device": state.stat().st_dev,
                 "host_platform": "linux", "host_root_no_reparse": True}
+
+    def test_podman_acl_uses_the_host_mapping_of_the_runtime_uid(self):
+        mappings = [{"container_id": 0, "host_id": 1000, "size": 1},
+                    {"container_id": 1, "host_id": 100000, "size": 65536}]
+        info = {"host": {"idMappings": {"uidmap": mappings}, "security": {"rootless": True}}}
+        with patch.object(host, "container_engine", return_value="podman"), \
+                patch.object(host, "podman_argv", return_value=["podman", "info"]), \
+                patch("docker_build_control.bounded_capture") as capture:
+            capture.return_value = subprocess.CompletedProcess([], 0, json.dumps(info).encode(), b"")
+            self.assertEqual(host._runtime_host_uid(), 165531)
+            mappings.pop()
+            capture.return_value = subprocess.CompletedProcess([], 0, json.dumps(info).encode(), b"")
+            with self.assertRaisesRegex(ValueError, "does not uniquely map"):
+                host._runtime_host_uid()
 
     def test_real_publication_lock_sqlite_and_bound_certificate_handoff(self):
         with tempfile.TemporaryDirectory() as directory:

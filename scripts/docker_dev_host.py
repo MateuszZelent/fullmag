@@ -41,7 +41,28 @@ def container_settings(main_checkout=None):
             for name in ("FULLMAG_CONTAINER_ENGINE", "FULLMAG_PODMAN_SOCKET")}
 
 
+PODMAN_GPU_DEVICE = "nvidia.com/gpu=all"
+
+
+def podman_argv(*args):
+    from docker_engine_inventory import current_engine, resolve_engine
+    binding = current_engine(for_command=True) or resolve_engine()
+    binding.recheck()
+    return binding.native_argv(*args)
+
+
+def compose_service_logging():
+    if container_engine() == "podman":
+        return {"driver": "json-file", "options": {"max-size": "10m"}}
+    return {"driver": "local", "options": {"max-size": "10m", "max-file": "3"}}
+
+
 def container_engine(settings=None):
+    if settings is None:
+        from docker_engine_inventory import current_engine
+        binding = current_engine()
+        if binding:
+            return binding.engine
     values = container_settings() if settings is None else settings
     engine = values.get("FULLMAG_CONTAINER_ENGINE") or "docker"
     if engine not in {"docker", "podman"}:

@@ -24,6 +24,7 @@ from docker_build_control import (BuildControl, BuildControlError, DockerObserva
                                   DEV_CUDA_TARGET_ENV, mirror_console, receipt_dev_cuda_target)
 from docker_engine_inventory import EngineError, current_engine, inspect_consumers, managed_engine
 from docker_dev_host import (
+    PODMAN_GPU_DEVICE, container_engine, compose_service_logging, podman_argv,
     docker_argv, local_volume, require_host, validate_compose_binds,
     validate_daemon_bind_aliases, validate_host_path, validate_linux_mounts,
 )
@@ -340,6 +341,13 @@ _ACCEPTED_REATTACH_ENVIRONMENT_KEYS = frozenset({
     "FULLMAG_ACCEPTED_REATTACH_REQUEST_SHA256",
 })
 _FRONTEND_OWNER_TMPFS = "/run/fullmag/frontend-owner"
+_DOCKER_OWNER_TMPFS_OPTIONS = "rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700"
+_PODMAN_OWNER_TMPFS_OPTIONS = "rw,nosuid,nodev,noexec,size=1m,mode=0700,U,notmpcopyup"
+
+
+def _frontend_owner_tmpfs():
+    options = _PODMAN_OWNER_TMPFS_OPTIONS if container_engine() == "podman" else _DOCKER_OWNER_TMPFS_OPTIONS
+    return _FRONTEND_OWNER_TMPFS + ":" + options
 
 
 def _normalize_tmpfs_options(value, *, label):
@@ -631,6 +639,10 @@ def _validate_prepared_start_context(prepared):
 
 
 def docker_text(*args, timeout=90, combined=False):
+    binding = current_engine()
+    if (binding is not None and binding.engine == "podman" and args[:1] == ("inspect",)
+            and len(args) > 1 and not combined and all(re.fullmatch(r"[a-f0-9]{64}", i) for i in args[1:])):
+        return json.dumps(inspect_consumers(binding, args[1:]).documents)
     result = docker_capture(*args, timeout=timeout)
     return (result.stdout + (result.stderr if combined else b"")).decode("utf-8", "replace")
 
@@ -2178,7 +2190,10 @@ def _retained_device_access(previous, document):
             or (policy == "disabled" and access != "cpu")
             or environment.get("FULLMAG_DOCKER_DEVICE_ACCESS") != access
             or inputs.get("gpu_preflight") != ("PASS" if access == "gpu" else "NOT_REQUIRED")
-            or bool(backend.get("gpus")) != (access == "gpu")):
+            or (container_engine() == "podman" and (
+                bool(backend.get("gpus"))
+                or backend.get("devices", []) != ([PODMAN_GPU_DEVICE] if access == "gpu" else [])))
+            or (container_engine() != "podman" and bool(backend.get("gpus")) != (access == "gpu"))):
         raise BuildControlError("Retained resolved device access differs from its receipt/Compose proof")
     return access
 
@@ -2932,9 +2947,12 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                     if key in approved:
                         target[key] = approved[key]
                 target.setdefault("environment", {}).update(approved.get("environment", {}))
-        if device_access == "gpu":
-            document["services"]["backend"]["gpus"] = [{"count": "all"}]
         backend, frontend = (document["services"][name] for name in ("backend", "frontend"))
+        if device_access == "gpu":
+            if container_engine() == "podman":
+                backend["devices"] = [PODMAN_GPU_DEVICE]
+            else:
+                backend["gpus"] = [{"count": "all"}]
         _pin_native_contract_command(backend, native_contracts)
         service_source_groups = (
             (backend, _source_supplementary_groups(selected, git_common)),
@@ -3041,12 +3059,13 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                 if mount.get("target") == "/state/development":
                     mount["volume"]["subpath"] = group_storage.role_subpath(control, "frontend")
             frontend["environment"]["FULLMAG_PRIVATE_GROUP_STORAGE"] = "group-volume-v1"
-        owner_tmpfs = "/run/fullmag/frontend-owner:rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700"
+        owner_tmpfs = _frontend_owner_tmpfs()
         existing_tmpfs = [
             value for value in frontend.get("tmpfs", [])
             if isinstance(value, str) and value.split(":", 1)[0] == _FRONTEND_OWNER_TMPFS
         ]
-        if existing_tmpfs and existing_tmpfs != [owner_tmpfs]:
+        allowed_tmpfs = {_FRONTEND_OWNER_TMPFS + ":" + _DOCKER_OWNER_TMPFS_OPTIONS, owner_tmpfs}
+        if existing_tmpfs and (len(existing_tmpfs) != 1 or existing_tmpfs[0] not in allowed_tmpfs):
             raise BuildControlError("Frontend owner tmpfs declaration is ambiguous")
         frontend["tmpfs"] = [
             value for value in frontend.get("tmpfs", [])
@@ -3083,7 +3102,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                 backend["environment"].pop(key, None)
         _reassert_operator_probe_environment(document, operator_probe_record)
         for service in (backend, frontend):
-            service["logging"] = {"driver": "local", "options": {"max-size": "10m", "max-file": "3"}}
+            service["logging"] = compose_service_logging()
         readonly_archive.configure(document, control, selected, archive_pins)
         from docker_script_output_mounts import configure as configure_script_output, validate as validate_script_output
         configure_script_output(document, selected)
@@ -3263,6 +3282,18 @@ def _service_readiness_satisfied(document, observed, service, image_config, *,
     if not service_state.get("Running"):
         raise BuildControlError("DEV service exited before readiness: " + service)
     return service_state.get("Health", {}).get("Status") == "healthy"
+
+
+def _run_podman_healthcheck(observed, expected_id):
+    check = observed.get("Config", {}).get("Healthcheck")
+    if (observed.get("Id") != expected_id or not re.fullmatch(r"[a-f0-9]{64}", expected_id)
+            or not isinstance(check, Mapping)
+            or check.get("Test") != ["CMD", "/usr/local/bin/python3", "/opt/fullmag/healthcheck.py"]):
+        raise BuildControlError("Podman healthcheck does not match the pinned DEV service")
+    result = bounded_capture(podman_argv("healthcheck", "run", expected_id), timeout=30)
+    if result.returncode not in (0, 1):
+        raise BuildControlError("Podman could not execute the DEV healthcheck: "
+                                + result.stderr.decode("utf-8", "replace")[-2048:])
 
 
 def _finish(control, operation, document, backend_id, frontend_id, selected, state,
@@ -3448,6 +3479,12 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
                 raise BuildControlError(failure)
         if all(readiness):
             break
+        if container_engine() == "podman":
+            # The rootless API service may not schedule periodic checks.
+            # Run the configured healthcheck and re-read the engine's result.
+            for ready, observed, identifier in zip(readiness, services, (backend_id, frontend_id), strict=True):
+                if not ready:
+                    _run_podman_healthcheck(observed, identifier)
         time.sleep(3)
     else:
         label = "API/frontend" if frontend_required else "API"
@@ -3562,6 +3599,7 @@ def _validate_retained_service(document, actual, service, image_config, *,
         raise BuildControlError("Retained service has duplicate mount destinations")
     targets = {mount["target"] for mount in expected["volumes"]}
     temporary = {value.split(":", 1)[0] for value in expected.get("tmpfs", [])}
+    podman = container_engine() == "podman"
     if (targets - set(mounts) or set(mounts) - targets - temporary
             or set(host.get("Tmpfs") or {}) != temporary
             or any(mounts[target].get("Type") != "tmpfs" for target in set(mounts) - targets)):
@@ -3582,13 +3620,11 @@ def _validate_retained_service(document, actual, service, image_config, *,
             actual_normalized = _normalize_tmpfs_options(
                 actual_options, label="frontend owner observed"
             )
-            required = _normalize_tmpfs_options(
-                "rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700",
-                label="frontend owner required",
-            )
-            if expected_normalized != required:
+            declared = _PODMAN_OWNER_TMPFS_OPTIONS if podman else _DOCKER_OWNER_TMPFS_OPTIONS
+            effective = _DOCKER_OWNER_TMPFS_OPTIONS + (",rprivate" if podman else "")
+            if expected_normalized != _normalize_tmpfs_options(declared, label="frontend owner required declaration"):
                 raise BuildControlError("Frontend owner tmpfs declaration is not private and bounded")
-            if actual_normalized != required:
+            if actual_normalized != _normalize_tmpfs_options(effective, label="frontend owner required mount"):
                 raise BuildControlError("Frontend owner tmpfs mount is not private and bounded")
         if not owner_specs and not allow_legacy_frontend:
             raise BuildControlError("Retained frontend is missing the ephemeral owner tmpfs")
@@ -3607,6 +3643,8 @@ def _validate_retained_service(document, actual, service, image_config, *,
             name = document["volumes"][mount["source"]]["name"]
             if observed.get("Name") != name:
                 raise BuildControlError("Retained named-volume identity differs: " + mount["target"])
+            if podman and observed.get("SubPath") != mount.get("volume", {}).get("subpath", ""):
+                raise BuildControlError("Retained Podman volume subpath differs: " + mount["target"])
         elif mount["type"] == "bind":
             pinned = daemon_binds.get(mount["target"])
             matches = (observed["Source"] == pinned if pinned is not None else
@@ -7607,7 +7645,7 @@ def _frontend_refresh_document(document, volume, inputs, *, frontend_image=None)
         frontend['image'] = frontend_image
         frontend['tmpfs'] = [value for value in frontend.get('tmpfs', [])
             if value.split(':', 1)[0] != _FRONTEND_OWNER_TMPFS] + [
-            _FRONTEND_OWNER_TMPFS + ':rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700']
+            _frontend_owner_tmpfs()]
     if refreshed['services']['backend'] != document['services']['backend']:
         raise BuildControlError('Frontend refresh changed the retained backend declaration')
     return refreshed

@@ -24,6 +24,7 @@ import re
 from types import SimpleNamespace
 
 from docker_dev_host import validate_compose_binds
+from docker_engine_inventory import current_engine, inspect_consumers, managed_engine
 
 from docker_build_control import (
     BuildControl,
@@ -268,7 +269,11 @@ def _inspect_retained_service(
     image: str,
     terminal: Mapping[str, object],
 ) -> Mapping[str, object]:
-    records = _json_value(docker_capture("inspect", identifier).stdout, service + " inspection")
+    binding = current_engine()
+    if binding is not None and binding.engine == "podman":
+        records = list(inspect_consumers(binding, [identifier]).documents)
+    else:
+        records = _json_value(docker_capture("inspect", identifier).stdout, service + " inspection")
     # Docker inspect returns one-item arrays.
     if not isinstance(records, list):
         raise DockerDevUpError(f"Retained {service} inspection is not an array")
@@ -1381,6 +1386,7 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
     _activate_if_requested(group, args)
 
 
+@managed_engine
 def ensure_up(args: argparse.Namespace) -> None:
     """Reconcile one selected DEV group and leave its UI available."""
 

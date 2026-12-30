@@ -1819,7 +1819,7 @@ class FrontendDaemonBindRepinTests(IsolatedReceiptTests):
 
 
 class WorkerCgroupNamespaceTests(unittest.TestCase):
-    def exercise_delegation(self, cgroup_namespace="host", pid_namespace="host"):
+    def exercise_delegation(self, cgroup_namespace="host", pid_namespace="host", engine="docker"):
         import json
         import docker_worker_cgroup as worker
         backend_id, image = "b" * 64, "sha256:" + "c" * 64
@@ -1848,7 +1848,12 @@ class WorkerCgroupNamespaceTests(unittest.TestCase):
             helper_path = source / "scripts/lib/docker_worker_cgroup.py"
             helper_path.parent.mkdir(parents=True)
             helper_path.write_text("# fixture helper\n", encoding="utf-8")
-            with mock.patch.object(worker, "docker_text", side_effect=[
+            cgroup_path = "/sys/fs/cgroup/user.slice/" + backend_id
+            cgroup_pins = {"FULLMAG_CGROUP_PODMAN_PATH": "/user.slice/" + backend_id}
+            with mock.patch.object(worker, "container_engine", return_value=engine), \
+                 mock.patch.object(worker, "_podman_cgroup_binding",
+                                   return_value=(Path(cgroup_path), cgroup_pins)) as podman_binding, \
+                 mock.patch.object(worker, "docker_text", side_effect=[
                     json.dumps([backend]), json.dumps(request), "{}",
                     json.dumps([helper]), "helper log"]), \
                  mock.patch.object(worker, "compose_capture", return_value=json.dumps(proof).encode()) as compose, \
@@ -1868,6 +1873,21 @@ class WorkerCgroupNamespaceTests(unittest.TestCase):
                 self.assertTrue(service["privileged"])
                 self.assertTrue(service["read_only"])
                 self.assertEqual(service["network_mode"], "none")
+                binds = [mount for mount in service["volumes"] if mount["type"] == "bind"]
+                if engine == "podman":
+                    podman_binding.assert_called_once_with(backend["State"]["Pid"], backend_id)
+                    self.assertEqual(binds, [{
+                        "type": "bind", "source": cgroup_path, "target": "/fullmag-cgroup-root",
+                        "bind": {"create_host_path": False},
+                    }])
+                    self.assertEqual(service["environment"]["FULLMAG_CGROUP_PODMAN_PATH"],
+                                     cgroup_pins["FULLMAG_CGROUP_PODMAN_PATH"])
+                else:
+                    podman_binding.assert_not_called()
+                    self.assertEqual(binds, [])
+
+    def test_podman_helper_binds_only_the_selected_backend_cgroup(self):
+        self.exercise_delegation(engine="podman")
 
     def test_delegation_helper_can_reach_backend_cgroup(self):
         self.exercise_delegation()
