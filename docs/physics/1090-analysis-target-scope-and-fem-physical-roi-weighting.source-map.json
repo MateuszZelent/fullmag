@@ -333,7 +333,7 @@
     },
     {
       "id": "mode-xyz",
-      "path": "apps/control-room/src/modules/analysis-plots/components/spatialModeViewerModel.ts",
+      "path": "apps/control-room/src/shared/domain/analysis/fftModeChannels.ts",
       "symbol": "modeChannelAxes",
       "responsibility": "Przeliczenie zespolonych składowych z bazy poprzecznej na osie XYZ",
       "evidence_status": "source_only_unqualified"
