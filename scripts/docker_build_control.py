@@ -1500,11 +1500,20 @@ def build_volume_toolchain(repo):
         elif cached and "toolchain_pin" in previous:
             # A disabled pilot cannot convert a shared ID to a private grant.
             cached = False
-        control.write(operation["root"] + "/compose.json", configured)
+        parent_attempt = os.environ.get("FULLMAG_DEV_TOOLCHAIN_PARENT_ATTEMPT")
+        plan, extension = configured, None
+        if not cached and parent_attempt is not None:
+            if not binding or binding.engine != "podman" or catalog is not None:
+                raise BuildControlError("A private toolchain extension requires Podman without catalog sharing")
+            import docker_toolchain_extension
+            plan, extension = docker_toolchain_extension.prepare(
+                repo, control, source_identity, previous, parent_attempt, configured)
+            operation["receipt"]["private_extension"] = extension
+        control.write(operation["root"] + "/compose.json", plan)
         operation["receipt"]["cache_hit"] = bool(cached)
         if not cached:
             control.require_build_space(operation=operation)
-            control.build(operation, configured, "fem-gpu-toolchain")
+            control.build(operation, plan, "fem-gpu-toolchain")
         if inputs() != manifest or {path.as_posix() for path in input_files(repo)} != eligible:
             raise BuildControlError("Dependency inputs changed during BuildKit build")
         # A cached pre-isolation image may never have had the new project tag.
@@ -1539,6 +1548,11 @@ def build_volume_toolchain(repo):
                 or declared.get("libceed", {}).get("cuda_architecture") != expected_cuda["FULLMAG_LIBCEED_CUDA_ARCHITECTURE"]):
             raise BuildControlError("Built dependency manifest does not attest the selected DEV CUDA target")
         manifest_sha256 = hashlib.sha256(installed_run.stdout).hexdigest()
+        if extension is not None:
+            if (plan, extension) != docker_toolchain_extension.prepare(
+                    repo, control, source_identity, previous, parent_attempt, configured):
+                raise BuildControlError("Private toolchain parent or recipe changed during build")
+            docker_toolchain_extension.verify(extension, image[0], installed)
         if sharing:
             catalog.confirm(operation, image[0], manifest_sha256)
         control.write("toolchain/dependency-versions.json", installed)
