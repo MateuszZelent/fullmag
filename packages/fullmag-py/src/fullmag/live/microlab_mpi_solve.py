@@ -109,6 +109,14 @@ def _model_valid(m: dict[str, Any]) -> bool:
         return False
 
 
+def _fits_partition(model: dict[str, Any], ranks: int) -> bool:
+    nx, ny, nz = model["cells"]
+    if model["engine"] == "fem":
+        return nx * ny * nz >= ranks
+    # FDM partitions only X and Y. Each process must own a nonempty tile.
+    return any(ranks % px == 0 and ranks // px <= ny for px in range(1, min(nx, ranks) + 1))
+
+
 def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
     # Only a canonical Problem is accepted; never execute or upload a script.
     from fullmag.init.preset_eval_v2 import evaluate_preset_texture_v2
@@ -281,7 +289,15 @@ def solve_microlab_cpu_mpi(request_id: str, *, reservation: dict[str, Any], solv
     identity, nodes, ranks = _layout(request_id, reservation, solve_id, confirmed_reservation)
     if reservation["status"] != "RUNNING":
         raise ValueError("The CPU MPI reservation must be running")
-    body = dict(operation="solve_cpu_mpi", **identity, model=_lower(problem, engine, steps))
+    model = _lower(problem, engine, steps)
+    # Legacy worker records do not specify ranks per host. Reject only if no
+    # supported layout fits, leaving the exact check to the reservation owner.
+    layouts = (ranks,) if ranks is not None else tuple(
+        r for r in (nodes, 2 * nodes) if _valid_rank_count(nodes, r)
+    )
+    if not any(_fits_partition(model, count) for count in layouts):
+        raise ValueError(f"{engine.upper()} grid cannot be partitioned across the reserved MPI ranks")
+    body = dict(operation="solve_cpu_mpi", **identity, model=model)
     return _reply(_send(body, local_api_url, local_api_token, session_handle), body, nodes, ranks)
 
 

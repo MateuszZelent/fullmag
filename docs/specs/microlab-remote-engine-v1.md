@@ -219,6 +219,9 @@ jak lokalny model. Przykładowo kierunek `(3, 4, 0)` daje `m0 = (0.6, 0.8, 0)`.
 Zerowy kierunek jest niedozwolony. Liczba wątków i wykonawców wynika z
 rezerwacji. Eksport odrzuca jawne `cpu_threads` oraz niestandardowe
 `parallel_execution` w modelu.
+SDK sprawdza możliwość podziału siatki przed wysłaniem zlecenia. Z pełną
+odpowiedzią rezerwacji sprawdza dokładną liczbę rang. Jeżeli zna tylko liczbę
+hostów, odrzuca model, gdy nie pasuje żaden obsługiwany podział.
 MicroLab sprawdza możliwość podziału przed wywołaniem bramy. Dla FDM musi
 istnieć podział liczby rang na iloczyn `px * py` z `px <= nx` i `py <= ny`.
 Oś Z pozostaje lokalna. Dla FEM liczba rang nie może przekraczać liczby
@@ -280,6 +283,10 @@ lokalizacji wraz z identyfikatorem Solve. Nowe obliczenie wymaga potwierdzonych
 hostów i stanu `RUNNING`. Dotychczasowe wywołanie ze zweryfikowanym aktywnym
 wykonawcą pozostaje dostępne. Bez pełnej odpowiedzi SDK sprawdza dopuszczalny
 zakres rang, ponieważ sam wpis wykonawcy nie zawiera liczby rang na węzeł.
+Sam pośrednik HTTP w Fullmagu sprawdza tożsamość zlecenia i dopuszczalność
+pary `nodes`, `ranks`. Komunikat Solve nie zawiera topologii rezerwacji,
+więc porównanie wyniku z konkretnym przydziałem wykonują SDK i panel
+na podstawie zachowanego potwierdzenia.
 Po utracie odpowiedzi najpierw sprawdź stan tego samego `solve_id`.
 Jeżeli ręczne sprawdzenie nie rozstrzyga stanu i nadal masz uprawnienia,
 `Retry same solve` ponawia wyłącznie potwierdzone wcześniej żądanie z tym samym
