@@ -2,13 +2,13 @@
 
 import { useMemo } from "react";
 
-import { SpaceTimeSpectrum } from "@/shared/analysis/SpaceTimeSpectrum";
+import { DispersionSpectrumView } from "@/shared/analysis/DispersionSpectrumView";
 import type { SpaceTimeSpectrumData } from "@/shared/analysis/spaceTimeSpectrumMap";
 import type { ParentSpectrum } from "@/shared/analysis/useParentSpectrum";
 
 import { resolveDispersionInstanceCapabilities } from "../dispersionInstanceModel";
 
-export function ParentDispersionView({ instance, producer, result }: ParentSpectrum) {
+export function ParentDispersionView({ instance, producer, dataset, result }: ParentSpectrum) {
   const output = useMemo<SpaceTimeSpectrumData>(() => ({
     outputKind: result.operation === "dispersion_3d" ? "dsf_3d" : "dsf_1d",
     result,
@@ -25,5 +25,5 @@ export function ParentDispersionView({ instance, producer, result }: ParentSpect
   if (view?.kind === "ifc" && !capabilities.canShowIfc2D) {
     return <p role="status" className="text-xs text-fm-secondary">{capabilities.ifcUnavailableReason}</p>;
   }
-  return <SpaceTimeSpectrum output={output} />;
+  return <DispersionSpectrumView output={output} producer={producer} parent={dataset} linked />;
 }

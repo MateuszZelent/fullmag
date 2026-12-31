@@ -104,7 +104,7 @@ import {
   type EvaluateResultDto,
 } from "@/shared/domain/analysis/analyticalStudyModel";
 import { createLinkedReferenceBinding } from "@/shared/domain/analysis/comparisonModel";
-import { FftSpectrumController, hasFftSpatialField } from "@/shared/domain/analysis/fftSpectrumModel";
+import { extractFftSpatialField, FftSpectrumController, hasFftSpatialField } from "@/shared/domain/analysis/fftSpectrumModel";
 import type {
   TrajectoryPipelineSpecWithTarget,
   TrajectoryPostprocessResultWithTarget,
@@ -732,6 +732,33 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
     workspace.beginInstanceCompute(instanceId, { attemptId: "line-2" });
     workspace.markInstanceComputed(instanceId, { attemptId: "line-2", resultDatasetId: "dsf:rev2" });
     expect(readFftField(registry, parent, current(), view)).toBeNull();
+  });
+
+  it("accepts only the requested signed k in the slice and volume, even with a legacy backend", async () => {
+    const spec: TrajectoryPipelineSpecWithTarget = {
+      path: "wave.h5", operation: "temporal_fft", component: "mz", baseline: "mean",
+      window: "hann", zero_pad_factor: 1, roi_crop_absorber: false, focus_frequency_hz: 8e9,
+      mode_wavevector_rad_per_m: [-8e6], extract_mode_3d: true,
+    };
+    const runTrajectoryPipeline = vi.fn(async () => makeResult(spec, 8e9, 4));
+    const extract = () => extractFftSpatialField(
+      { runTrajectoryPipeline } as unknown as TrajectoryPostprocessingClient, spec,
+      { sampleId: "frequency-bin:1:k-bin:0", frequencyHz: 8e9 }, 1, false,
+    );
+    const legacy = makeResult(spec, 8e9, 4);
+    const volume = {
+      nx: 2, ny: 2, nz: 2, components: ["mz"], cell_size_m: [2e-9, 2e-9, 2e-9] as [number, number, number],
+      focus_frequency_hz: 8e9, re: Array(8).fill(1), im: Array(8).fill(0),
+    };
+    runTrajectoryPipeline.mockResolvedValueOnce({ ...legacy, mode_volumes_3d: [volume] });
+    await expect(extract()).rejects.toThrow("wavevector");
+    const slice = { ...legacy.mode_slice_2d!, mode_wavevector_rad_per_m: [-8e6] };
+    runTrajectoryPipeline.mockResolvedValueOnce({ ...legacy, mode_slice_2d: slice,
+      mode_volumes_3d: [{ ...volume, mode_wavevector_rad_per_m: [8e6] }] });
+    await expect(extract()).rejects.toThrow("wavevector");
+    runTrajectoryPipeline.mockResolvedValueOnce({ ...legacy, mode_slice_2d: slice,
+      mode_volumes_3d: [{ ...volume, mode_wavevector_rad_per_m: [-8e6 - 1e-9] }] });
+    expect((await extract()).modeSlice2D).toEqual(slice);
   });
 
   it("rejects a mismatched frequency, incomplete grid or non-finite spatial sample", () => {

@@ -10,7 +10,7 @@ import type { FftSpatialModeViewProps } from "@/shared/analysis/FftSpatialModeVi
 
 import { SpatialModeViewerPane, resolveSpatialFieldDataFromPayload } from "./SpatialModeViewerPane";
 
-export function FftFieldRenderer({ view, sourceId, payload, leaseId }: FftSpatialModeViewProps) {
+export function FftFieldRenderer({ view, sourceId, payload, leaseId, showLayer3D }: FftSpatialModeViewProps) {
   const store = useAnalysisContextStore();
   const field = useMemo((): ActiveResultFieldRef | null => {
     if (!payload || !view.sampleId || !view.outputRevision || view.frequencyHz == null) return null;
@@ -26,7 +26,7 @@ export function FftFieldRenderer({ view, sourceId, payload, leaseId }: FftSpatia
       datasetRevision: view.outputRevision,
       payloadLeaseId: leaseId,
       component: "dominant",
-      representation: "amplitude",
+      representation: !fem && payload.mode_wavevector_rad_per_m ? "phasor" : "amplitude",
       phasorConvention: "exp_plus_i_omega_t",
       showNodes: true,
       showArrows: fem || "nz" in payload,
@@ -66,7 +66,7 @@ export function FftFieldRenderer({ view, sourceId, payload, leaseId }: FftSpatia
       </div>
       <div className="h-[clamp(380px,58vh,720px)] min-w-0">
         <SpatialModeViewerPane
-          mode={data.kind === "fem-surface" || data.nz > 1 ? "3d" : "2d"}
+          mode={showLayer3D || data.kind === "fem-surface" || data.nz > 1 ? "3d" : "2d"}
           primaryData={data}
           primaryFieldRef={field}
           secondaryFieldRef={null}

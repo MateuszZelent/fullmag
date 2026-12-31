@@ -513,6 +513,11 @@ export function buildFftSpatialModeView(
   };
 }
 
+function sameFftCoordinate(a: number, b: number): boolean {
+  return Number.isFinite(a) && Number.isFinite(b) &&
+    Math.abs(a - b) <= 8 * Number.EPSILON * Math.max(Math.abs(a), Math.abs(b));
+}
+
 /** A successful FFT response need not contain a spatial field. Never cache an empty response. */
 export function hasFftSpatialField(mode: FftCachedSpatialMode): boolean {
   const { modeSlice2D: slice, modeVolume3D: volume, femMode: fem, frequencyHz } = mode;
@@ -534,7 +539,7 @@ export function hasFftSpatialField(mode: FftCachedSpatialMode): boolean {
   const dimension = (n: number) => Number.isSafeInteger(n) && n > 0;
   if (slice) {
     const count = slice.nx * slice.ny;
-    if (!dimension(slice.nx) || !dimension(slice.ny) || slice.focus_frequency_hz !== frequencyHz ||
+    if (!dimension(slice.nx) || !dimension(slice.ny) || !sameFftCoordinate(slice.focus_frequency_hz, frequencyHz) ||
         slice.amplitude?.length !== count || slice.phase?.length !== count ||
         !slice.amplitude.every(Number.isFinite) || !slice.phase.every(Number.isFinite)) return false;
   }
@@ -543,7 +548,7 @@ export function hasFftSpatialField(mode: FftCachedSpatialMode): boolean {
         !volume.cell_size_m.every((v) => Number.isFinite(v) && v > 0)) return false;
     const count = volume.nx * volume.ny * volume.nz * volume.components.length;
     if (![volume.nx, volume.ny, volume.nz, volume.components.length].every(dimension) ||
-        volume.focus_frequency_hz !== frequencyHz || volume.re?.length !== count || volume.im?.length !== count ||
+        !sameFftCoordinate(volume.focus_frequency_hz, frequencyHz) || volume.re?.length !== count || volume.im?.length !== count ||
         !volume.re.every(Number.isFinite) || !volume.im.every(Number.isFinite)) return false;
   }
   return Boolean(slice || volume);
@@ -571,6 +576,15 @@ export async function extractFftSpatialField(
     const volume = response.mode_volumes_3d?.[0];
     if (spec.extract_mode_3d && (!volume || volume.nz < 2)) {
       throw new Error("No 3D volume was returned for this frequency. Check the selected Z range.");
+    }
+    // An older API can ignore an unknown request field and return the unfiltered mode.
+    const expected = spec.mode_wavevector_rad_per_m;
+    const matches = (k?: number[] | null) => expected == null ? k == null :
+      k?.length === expected.length && k.every((v, i) => sameFftCoordinate(v, expected[i]));
+    if (!matches(response.mode_slice_2d?.mode_wavevector_rad_per_m) ||
+        (spec.extract_mode_3d && !matches(volume?.mode_wavevector_rad_per_m)) ||
+        (expected && response.operation !== "temporal_fft")) {
+      throw new Error("The returned field does not match the selected wavevector.");
     }
     mode = {
       ...common,

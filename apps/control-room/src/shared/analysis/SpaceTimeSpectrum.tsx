@@ -5,15 +5,17 @@ import { memo, useCallback, useMemo, useState, type JSX } from "react";
 
 import { formatTooltipValue } from "@/shared/analysis-charts/scientificChartFormatting";
 import { ScientificEChart, type ResolvedChartThemePalette } from "@/shared/charts/ScientificEChart";
+import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Slider } from "@/shared/ui/Slider";
 
-import { buildSpectrumMap, sliceFrequencyHz, type SpaceTimeSpectrumData, type SpectrumCell, type SpectrumView } from "./spaceTimeSpectrumMap";
+import { buildSpectrumMap, sliceFrequencyHz, type SpaceTimeSpectrumData, type SpectrumCell, type SpectrumView, type WavevectorBins } from "./spaceTimeSpectrumMap";
 
 interface SpectrumProps {
   readonly output: SpaceTimeSpectrumData;
   readonly draftFrequencyHz?: number;
-  readonly renderProfileAction?: (frequencyBin: number) => JSX.Element | null;
+  readonly renderProfileAction?: (frequencyBin: number, bins?: WavevectorBins) => JSX.Element | null;
+  readonly onPickMode?: (frequencyBin: number, bins: WavevectorBins) => void;
   readonly onSelectFrequencyHz?: (hz: number) => void;
 }
 
@@ -54,9 +56,10 @@ function SlicePicker({ output, draftFrequencyHz, onSelectFrequencyHz }: Spectrum
 }
 
 const SpectrumChart = memo(function SpectrumChart({
-  output, view, renderProfileAction,
+  output, view, renderProfileAction, onPickMode,
 }: SpectrumProps & { readonly view: SpectrumView }): JSX.Element {
   const map = useMemo(() => buildSpectrumMap(output, view), [output, view]);
+  const [picking, setPicking] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const plane = output.outputKind === "dsf_3d";
   const ridge = view === "ridge";
@@ -148,28 +151,50 @@ const SpectrumChart = memo(function SpectrumChart({
     );
   }
   const selectedIndex = selected ?? map.peakIndex;
-  const frequencyBin = plane
-    ? (focusHz && view === "power" ? output.result.frequencies_hz.indexOf(focusHz) : -1)
-    : map.frequencyBins[selectedIndex];
+  const sliceBin = focusHz && !ridge ? output.result.frequencies_hz.indexOf(focusHz) : -1;
+  const binAt = (index: number) => plane ? sliceBin : map.sourceBins[index][1];
+  const kAt = (index: number): WavevectorBins => plane ? map.sourceBins[index] : [map.sourceBins[index][0]];
+  const frequencyBin = binAt(selectedIndex);
+  const canPick = view === "power" && (!plane || sliceBin >= 0);
+  const positive = output.result.frequencies_hz[frequencyBin] > 0;
   return (
     <>
+      {onPickMode && (
+        <div className="flex flex-wrap items-center gap-fm-2 text-xs text-fm-secondary">
+          {canPick ? (
+            <>
+              <Button size="sm" variant={picking ? "primary" : "secondary"}
+                aria-pressed={picking} onClick={() => setPicking(!picking)}>Pick mode</Button>
+              {picking ? "Click a point above 0 Hz to open its mode." : "Select a point to inspect it, or enable Pick mode to open it directly."}
+            </>
+          ) : plane ? "Use a power slice at a known frequency to isolate a mode." :
+            "Use Full range to select a single signed wavevector."}
+        </div>
+      )}
       <ScientificEChart
         ariaLabel={plane ? `${title} over kₓ and kᵧ` : "Power spectrum over k and frequency"}
         height="clamp(250px, 42vh, 500px)"
         optionBuilder={optionBuilder}
-        onPointSelect={({ dataIndex }) => setSelected(dataIndex)}
+        onPointSelect={({ dataIndex }) => {
+          if (!map.sourceBins[dataIndex]) return;
+          setSelected(dataIndex);
+          if (picking && canPick && output.result.frequencies_hz[binAt(dataIndex)] > 0) {
+            onPickMode?.(binAt(dataIndex), kAt(dataIndex));
+          }
+        }}
       />
       <div className="flex flex-wrap items-center gap-fm-2 text-xs">
         <span className="text-fm-secondary">{selected === null ? "Maximum" : "Selected bin"}</span>
         <output className="font-fm-mono text-fm-primary">{readout(map.cells[selectedIndex])}</output>
-        {output.result.frequencies_hz[frequencyBin] > 0 && renderProfileAction?.(frequencyBin)}
+        {!positive && canPick && onPickMode && <span className="text-fm-secondary">Choose a frequency above 0 Hz.</span>}
         {map.reduced && <span className="text-fm-muted">Showing the maximum in each block</span>}
       </div>
+      {positive && renderProfileAction?.(frequencyBin, canPick ? kAt(selectedIndex) : undefined)}
     </>
   );
 });
 
-function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz, renderProfileAction }: SpectrumProps): JSX.Element {
+function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz, renderProfileAction, onPickMode }: SpectrumProps): JSX.Element {
   const [view, setView] = useState<SpectrumView>("power");
   const plane = output.outputKind === "dsf_3d";
   const hasAlternative = plane
@@ -193,7 +218,7 @@ function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz, renderPr
           ]}
         />
       )}
-      <SpectrumChart key={view} output={output} view={view} renderProfileAction={renderProfileAction} />
+      <SpectrumChart key={view} output={output} view={view} onPickMode={onPickMode} renderProfileAction={renderProfileAction} />
       {plane && view === "power" && (
         <SlicePicker output={output} draftFrequencyHz={draftFrequencyHz} onSelectFrequencyHz={onSelectFrequencyHz} />
       )}
