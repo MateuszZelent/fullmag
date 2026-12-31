@@ -17,7 +17,11 @@ PYTHONPATH=scripts python -B -m unittest -v test_backend_package_profile
 PYTHONPATH=scripts python -B -m unittest -v test_backend_package_trial
 PYTHONPATH=scripts python -B -m unittest -v test_backend_package_aliases
 PYTHONPATH=scripts python -B -m unittest -v test_backend_dev_inputs
-PYTHONPATH=scripts python -B -m unittest -v test_docker_storage_writers test_podman_storage_readback
+PYTHONPATH=scripts python -B -m unittest -v test_docker_storage_writers test_podman_storage_readback test_podman_storage_performance
+# Desktop release targets are checkout-specific and locked through export.
+PYTHONPATH=scripts python -B -m unittest -v \
+  test_desktop_linux_podman.PodmanDesktopScriptsTests.test_target_identity_lock_image_inputs_and_volume_ownership \
+  test_desktop_linux_podman.PodmanDesktopScriptsTests.test_desktop_export_lock_covers_the_entire_container_script
 PYTHONPATH=scripts python -B -m unittest -v test_docker_toolchain_catalog
 PYTHONPATH=scripts python -B -m unittest -v test_docker_volume_verification_interrupted
 PYTHONPATH=scripts python -B -m unittest -v test_docker_nf_common_volume test_docker_boris_host_admission

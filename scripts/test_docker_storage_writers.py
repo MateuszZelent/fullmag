@@ -143,7 +143,9 @@ class WriterSourceTests(unittest.TestCase):
             for path in (ROOT / relative).rglob("*"):
                 if not (path.suffix in {".py", ".ps1", ".sh", ".mjs", ".rs"} or path.name.startswith("Dockerfile")):
                     continue
-                if path.name.startswith("test_") or "tests" in path.parts or path.name == "docker_storage_writers.py":
+                # The desktop test entrypoint compiles real binaries in a Podman volume.
+                if (path.name.startswith("test_") and path.suffix != ".sh"
+                        or "tests" in path.parts or path.name == "docker_storage_writers.py"):
                     continue
                 source = path.read_text(encoding="utf-8")
                 if re.search(r"CARGO_TARGET_(DIR|ROOT)|--target-dir|/test-target\b|cargo-targets/", source):

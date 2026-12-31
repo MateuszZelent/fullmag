@@ -207,6 +207,8 @@ scripts/export_fem_gpu_runtime.sh scripts/windows/run_fullmag_docker.ps1 scripts
 scripts/verify_accepted_fem_preparation_runtime.py scripts/just_storage_shell.sh
 scripts/verify_project_active_run_runtime.py scripts/windows/run_fullmag.ps1
 scripts/windows/run_fullmag_wsl.ps1 scripts/windows/build_windows_msi.ps1
+scripts/podman_desktop_common.sh scripts/build_desktop_linux_podman.sh
+scripts/build_installer_linux_podman.sh scripts/test_desktop_linux_podman.sh
 """.split())
 _TARGET_NAMES = frozenset("""
 direct spin-transport-parity fdm-m2-interface fdm-multilayer-demag-contract
