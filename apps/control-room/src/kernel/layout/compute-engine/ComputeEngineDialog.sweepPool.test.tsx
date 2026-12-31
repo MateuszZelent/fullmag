@@ -498,6 +498,23 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
     }
   });
 
+  it("offers a local sweep without account controls or remote requests when MicroLab is disabled", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+    setupEngine();
+    const engine = mockRemoteEngine();
+    engine.microLabEnabled = false;
+    await mountDialog();
+    const location = document.querySelector<HTMLSelectElement>('select[aria-label="Sweep execution location"]');
+    expect(location?.value).toBe("local");
+    expect(location?.querySelector<HTMLOptionElement>('option[value="pcss"]')?.disabled).toBe(true);
+    expect(document.querySelector('input[value="hybrid"]')).toBeNull();
+    expect(mockQueue).not.toHaveBeenCalled();
+    await act(async () => findButtonByText("Launch Sweep Pool").click());
+    expect(mockLaunchStudySweep).toHaveBeenCalledWith(expect.objectContaining({ local: true, project_id: 0 }));
+    expect(engine.createReservation).not.toHaveBeenCalled();
+    expect(mockQueue).not.toHaveBeenCalled();
+  });
+
   it("plans a local pool without a MicroLab sign-in", async () => {
     activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
     setupEngine();
@@ -535,6 +552,166 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
     await act(async () => findButtonByText("Cancel pool").click());
     expect(mockCancelStudySweepRun).toHaveBeenCalledWith("pool-active");
     expect(document.body.textContent).toContain("cancelled");
+  });
+
+  it("keeps a running pool reachable and prevents another launch or resume", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+    setupEngine();
+    const run = {
+      pool_id: "running-pool", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ status: "running" }),
+    };
+    mockLaunchStudySweep.mockResolvedValue(run);
+    await mountDialog();
+    await act(async () => findButtonByText("Launch Sweep Pool").click());
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    expect(findButtonByText("Run Pilot (#0)").disabled).toBe(true);
+    expect(findButtonByText("Resume").disabled).toBe(true);
+    expect(document.body.textContent).toContain("running-pool");
+  });
+
+  it("labels manually opened pools as historical and preserves the current reference", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 14 });
+    setupEngine();
+    const current = {
+      pool_id: "current-pool", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ status: "completed" }),
+    };
+    const historical = {
+      pool_id: "historical-pool", plan: { sweep_node_id: "another-sweep" },
+      pool: makePoolDetail({ status: "running" }),
+    };
+    mockLaunchStudySweep.mockResolvedValue(current);
+    mockGetStudySweepRun.mockResolvedValue(historical);
+    mockCancelStudySweepRun.mockResolvedValue({ ...historical, pool: { ...historical.pool, status: "cancelled" } });
+    await mountDialog();
+    await act(async () => findButtonByText("Launch Sweep Pool").click());
+    const key = 'fullmag:study-sweep-pool:["session-sweep-1",14,"sweep_bias_field"]';
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ id: "current-pool", local: false });
+    const input = document.querySelector<HTMLInputElement>('input[placeholder="Pool ID"]')!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setValue?.call(input, "historical-pool");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => findButtonByText("Resume").click());
+    expect(document.body.textContent).toContain("Historical pool");
+    expect(document.body.textContent).toContain("historical-pool");
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ id: "current-pool" });
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    await act(async () => findButtonByText("Cancel pool").click());
+    expect(mockCancelStudySweepRun).toHaveBeenCalledWith("historical-pool");
+  });
+
+  it("blocks launch during automatic restoration and remembers a retry under the pinned revision", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 19 });
+    setupEngine();
+    const key = 'fullmag:study-sweep-pool:["session-sweep-1",19,"sweep_bias_field"]';
+    sessionStorage.setItem(key, JSON.stringify({ id: "old-pool", local: false }));
+    let finishRestore: (value: unknown) => void = () => undefined;
+    mockGetStudySweepRun.mockReturnValue(new Promise(resolve => { finishRestore = resolve; }));
+    const failed = {
+      pool_id: "old-pool", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ status: "failed", failed_tasks: 1 }),
+    };
+    mockRetryStudySweepCases.mockResolvedValue({ ...failed, pool_id: "retry-pool" });
+    await mountDialog();
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    await act(async () => finishRestore(failed));
+    await act(async () => findButtonByText("Retry Failed Cases").click());
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ id: "retry-pool", local: false });
+    expect(sessionStorage.getItem("fullmag:fmr-pool:session-sweep-1:sweep_bias_field")).toBeNull();
+  });
+
+  it("restores a historical pointer as historical without using it as the current result", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 23 });
+    setupEngine();
+    const key = 'fullmag:study-sweep-pool:["session-sweep-1",23,"sweep_bias_field"]';
+    sessionStorage.setItem(key, JSON.stringify({ id: "current-pool", local: false }));
+    sessionStorage.setItem(key + ":historical", JSON.stringify({ id: "other-pool", local: true }));
+    mockGetStudySweepRun.mockResolvedValue({
+      pool_id: "other-pool", plan: { sweep_node_id: "other-sweep" },
+      pool: makePoolDetail({ status: "running" }),
+    });
+    await mountDialog();
+    expect(mockGetStudySweepRun).toHaveBeenCalledWith("other-pool", expect.any(AbortSignal), true);
+    expect(document.body.textContent).toContain("Historical pool");
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ id: "current-pool" });
+    await act(async () => findButtonByText("Cancel pool").click());
+    expect(mockCancelStudySweepRun).toHaveBeenCalledWith("other-pool", true);
+  });
+
+  it("opens a legacy pool without a revision as historical until it can be left", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 24 });
+    setupEngine();
+    const legacyKey = "fullmag:fmr-pool:session-sweep-1:sweep_bias_field";
+    const key = 'fullmag:study-sweep-pool:["session-sweep-1",24,"sweep_bias_field"]';
+    sessionStorage.setItem(legacyKey, JSON.stringify({ id: "legacy-pool", local: false }));
+    const historical = {
+      pool_id: "legacy-pool", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ status: "running" }),
+    };
+    mockGetStudySweepRun.mockResolvedValue(historical);
+    mockCancelStudySweepRun.mockResolvedValue({ ...historical, pool: { ...historical.pool, status: "cancelled" } });
+    await mountDialog();
+    expect(document.body.textContent).toContain("Historical pool");
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(JSON.parse(sessionStorage.getItem(key + ":historical")!)).toMatchObject({ id: "legacy-pool" });
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    await act(async () => findButtonByText("Cancel pool").click());
+    await act(async () => findButtonByText("Return to current plan").click());
+    expect(sessionStorage.getItem(legacyKey)).toBeNull();
+    expect(sessionStorage.getItem(key + ":historical")).toBeNull();
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(false);
+  });
+
+  it("waits for a failed worker's allocated task to be released before launching again", async () => {
+    vi.useFakeTimers();
+    try {
+      activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+      setupEngine();
+      const failed = {
+        pool_id: "failed-pool", plan: { sweep_node_id: "sweep_bias_field" },
+        pool: makePoolDetail({ status: "failed", workers: [{ slot: 0, task_id: 42, status: "failed" }] }),
+      };
+      mockLaunchStudySweep.mockResolvedValue(failed);
+      mockGetStudySweepRun.mockResolvedValue({ ...failed, pool: {
+        ...failed.pool, workers: [{ slot: 0, task_id: 42, status: "released" }],
+      } });
+      await mountDialog();
+      await act(async () => findButtonByText("Launch Sweep Pool").click());
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores an older poll after cancellation", async () => {
+    vi.useFakeTimers();
+    try {
+      activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+      setupEngine();
+      const running = {
+        pool_id: "running-pool", plan: { sweep_node_id: "sweep_bias_field" },
+        pool: makePoolDetail({ status: "running" }),
+      };
+      let finishPoll: (value: unknown) => void = () => undefined;
+      mockLaunchStudySweep.mockResolvedValue(running);
+      mockGetStudySweepRun.mockReturnValue(new Promise(resolve => { finishPoll = resolve; }));
+      mockCancelStudySweepRun.mockResolvedValue({ ...running, pool: { ...running.pool, status: "cancelled" } });
+      await mountDialog();
+      await act(async () => findButtonByText("Launch Sweep Pool").click());
+      await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
+      await act(async () => findButtonByText("Cancel pool").click());
+      await act(async () => finishPoll(running));
+      expect(document.body.textContent).toContain("cancelled");
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   function findButtonByText(text: string): HTMLButtonElement {

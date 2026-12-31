@@ -296,7 +296,7 @@ function useComputeConfiguration(
     : engine.policy;
   const accountLocked = Boolean(sessionId && engine.state?.locked_sessions?.includes(sessionId));
   const routing = useRoutingDraft(source, stages, runnerResource, scene.data, sessionId, engine.state?.auth_preflight.username);
-  const signedIn = engine.signedIn && Boolean(engine.state?.auth_preflight.signed_in);
+  const signedIn = engine.microLabEnabled && engine.signedIn && Boolean(engine.state?.auth_preflight.signed_in);
   const connected = routing.mode !== "local" && signedIn;
   const needsProjectCatalog = (connected && routing.target !== "pcss_runner") || (activeSweep !== null && signedIn);
   const catalog = useEngineProjects(open && needsProjectCatalog ? engine.sessionHandle : null);
@@ -525,12 +525,12 @@ export function ComputeEngineDialog(props: ComputeEngineDialogProps) {
   const { open, message } = props;
   const kernel = useKernel();
   const engine = useRemoteEngine({ enabled: open, pollActive: true });
-  const runnerResource = useMicroLabRunners(kernel.api?.microLab ?? null, open && engine.signedIn);
+  const runnerResource = useMicroLabRunners(kernel.api?.microLab ?? null, open && engine.microLabEnabled && engine.signedIn);
   const config = useComputeConfiguration(open, engine, runnerResource, props.initialSweepId);
   const actions = useDialogActions(config, engine, props);
   const { confirm, keepEditing, close } = actions;
   const saving = engine.busyAction === "policy" || engine.busyAction === "reserve";
-  if (!open) return null;
+  if (!open || (!engine.microLabEnabled && !config.activeSweep)) return null;
   return (
     <Dialog open={open} onOpenChange={next => { if (!next) close("close"); }}>
       <DialogContent className="fm-compute-engine-dialog fm-ce" data-action="compute-engine-dialog"
@@ -554,7 +554,7 @@ export function ComputeEngineDialog(props: ComputeEngineDialogProps) {
           ) : (
             <>
               <ComputeFeedback config={config} engine={engine} message={message} />
-              {engine.state ? (
+              {engine.microLabEnabled && engine.state ? (
                 <RoutingForm config={config} engine={engine} connect={() => close("settings")}
                   openMicroLab={() => close("microlab")} />
               ) : engine.microLabEnabled && !engine.error && <p role="status">Loading settings…</p>}
@@ -568,7 +568,7 @@ export function ComputeEngineDialog(props: ComputeEngineDialogProps) {
                 </label>
               )}
               {config.activeSweep && !config.accountLocked && (
-                <StudySweepPoolSection key={config.activeSweep.sweepNodeId}
+                <StudySweepPoolSection key={JSON.stringify([config.sessionId, config.activeSweep.sceneRevision, config.activeSweep.sweepNodeId, engine.microLabEnabled])}
                   sweep={config.activeSweep} sessionId={config.sessionId}
                   signedIn={config.signedIn} defaults={config.routing.policy.pcss_defaults}
                   catalog={config.catalog} engine={engine} initialLocal={!engine.microLabEnabled}
@@ -577,7 +577,7 @@ export function ComputeEngineDialog(props: ComputeEngineDialogProps) {
             </>
           )}
         </div>
-        {engine.state && <ComputeFooter config={config} actions={actions} saving={saving} />}
+        {engine.microLabEnabled && engine.state && <ComputeFooter config={config} actions={actions} saving={saving} />}
       </DialogContent>
     </Dialog>
   );
