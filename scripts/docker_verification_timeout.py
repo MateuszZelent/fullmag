@@ -59,6 +59,63 @@ def validate_receipt(record, attempt, project, volume, backend, image, hashes):
             "Invalid observation interval")
 
 
+def validate_interrupted_receipt(record, attempt, project, volume, backend, image, hashes):
+    """Admit only the original running MicroLab check with its exact source inputs."""
+    inputs = dict(scope="microlab-runner-contracts", commands=[COMMAND], container_id=backend[:12],
+                  image_id=image, diagnostic_source_admission=None, runtime_qualification="NOT VERIFIED",
+                  source_hashes=hashes)
+    expected = dict(schema="fullmag.docker-build-operation.v1", phase="verification", attempt=attempt,
+                    state="running", compose_project=project, control_volume=volume,
+                    helper_container="fullmag-control-" + attempt, qualification="source tests only",
+                    build_data_qualification="NOT VERIFIED", attempt_limit=256,
+                    log_byte_limit=33554432, minimum_free_bytes=34359738368, inputs=inputs, **inputs)
+    require(set(record) == set(expected) | {"started_at", "filesystem_before"}
+            and all(record[key] == value for key, value in expected.items()),
+            "Expected the exact running MicroLab API check and its original inputs")
+    started = record["started_at"]
+    space = record["filesystem_before"]
+    require(type(started) in (float, int) and 0 < started < time.time()
+            and isinstance(space, dict) and type(space.get("available_bytes")) is int
+            and space["available_bytes"] >= 34359738368, "Invalid original admission evidence")
+
+
+def host_inactive(source, *, proc=Path("/proc")):
+    """Scan the current host PID namespace for the selected observer.
+
+    Run on the original Linux host with visibility of its original PID namespace.
+    The receipt does not record that namespace. Remote Docker and isolated PID
+    namespaces cannot establish host inactivity and are unsupported.
+    """
+    from docker_build_control import BuildControlError
+
+    source = source.resolve(strict=True)
+    try:
+        for row in proc.iterdir():
+            if not row.name.isdigit() or int(row.name) == os.getpid():
+                continue
+            try:
+                raw = (row / "cmdline").read_bytes()
+                if not raw:
+                    continue
+                argv = [os.fsdecode(token) for token in raw.rstrip(b"\0").split(b"\0")]
+                if not any(Path(token).name == "docker_volume_checks.py" for token in argv):
+                    continue
+                roots = [argv[i + 1] for i, token in enumerate(argv[:-1]) if token == "--source-root"]
+                roots.extend(token.split("=", 1)[1] for token in argv if token.startswith("--source-root="))
+                if not roots:
+                    raise BuildControlError("A verification observer has no source identity")
+                for value in roots:
+                    candidate = Path(value)
+                    if not candidate.is_absolute():
+                        candidate = (row / "cwd").resolve(strict=True) / candidate
+                    require(candidate.resolve() != source, "Original or new host verification observer is alive")
+            except FileNotFoundError:
+                require(not row.exists(), "Live host process evidence disappeared")
+    except OSError as error:
+        raise BuildControlError("Host observer inactivity cannot be proven: " + str(error)) from error
+    return {"state": "no-exact-manager"}
+
+
 def ensure(condition, reason):
     if not condition:
         raise RuntimeError(reason)
@@ -124,8 +181,10 @@ def idle_witness(started):
 
 
 def failed_receipt(raw, digest):
-    return canonical(dict(json.loads(raw), state="failed-confirmed", reconciliation={
-        "command_result": "unknown", "failure": "verification-observer-timeout",
+    record = json.loads(raw)
+    return canonical(dict(record, state="failed-confirmed", reconciliation={
+        "command_result": "unknown", "failure": ("verification-observer-interrupted"
+            if record["state"] == "running" else "verification-observer-timeout"),
         "plan_sha256": digest, "original_sha256": sha(raw),
     }))
 
@@ -134,6 +193,10 @@ def transaction(root, build, pin, raw, expected):
     """Run inside the pinned backend, holding its existing check lock through terminal publication."""
     import fcntl
 
+    observer = pin.get("observer")
+    if observer is not None:
+        ensure(observer["boot"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+               "Interrupted observer recovery requires the same host kernel")
     attempt = pin["attempt"]
     phase = root / "verification"
     folder = phase / "attempts" / attempt
@@ -235,7 +298,8 @@ def owner_identity(control, record, helper):
     control._inspect_operation_helper({"receipt": record}, expected_id=helper)
     row, = json.loads(docker_capture("inspect", helper).stdout)
     owner = live_identity(row)
-    require(owner["Id"] == helper and record["started_at"] <= timestamp(owner) <= record["finished_at"]
+    observed_until = time.time() if record["state"] == "running" else record["finished_at"]
+    require(owner["Id"] == helper and record["started_at"] <= timestamp(owner) <= observed_until
             and _validate_helper_logged(helper) == "READY\nLOGGED\n", "Owner start or log differs")
     proof = docker_capture(
         "exec", helper, "/bin/bash", "-euo", "pipefail", "-c",
@@ -282,8 +346,10 @@ def run(args):
         raw = control.read_bytes(relative + "interrupted/original.json")
     require(sha(raw) == args.receipt_sha256, "Receipt digest differs")
     record = json.loads(raw)
-    validate_receipt(record, args.attempt, control.project, control.volume, args.backend_id,
-                     record["image_id"], checks._source_hashes(selected))
+    validator = validate_interrupted_receipt if args.interrupted_observer else validate_receipt
+    # A replay archives the original receipt; the original is always validated.
+    validator(record, args.attempt, control.project, control.volume, args.backend_id,
+              record["image_id"], checks._source_hashes(selected))
     if args.apply and control.read_bytes(relative + "terminal.json", optional=True) is not None:
         print(json.dumps({"applied": True, **confirm_completion(control, args, raw)}, sort_keys=True))
         return
@@ -311,10 +377,17 @@ def run(args):
     require(set(consumers) == {args.helper_id, args.backend_id, services["frontend"]["Id"]},
             "Unexpected control volume consumers")
     owner, lease = owner_identity(control, record, args.helper_id)
+    observer = None
+    if args.interrupted_observer:
+        observer = dict(host=host_inactive(selected), source_root=str(selected),
+                        boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
     code = guest_code()
     pin = dict(attempt=args.attempt, original_sha256=sha(raw), iteration_sha256=sha(iteration),
                started_at=record["started_at"], lease_inode=lease, services=services, owner=owner,
                guest_sha256=sha(code.encode()), control_volume=control.volume, compose_project=control.project)
+    if observer is not None:
+        pin["observer"] = observer
+        require(host_inactive(selected) == observer["host"], "Host observer evidence changed")
     result = docker_capture("exec", "-i", args.backend_id, "/usr/local/bin/python3", "-I", "-B", "-c",
                             code, data=canonical([pin, base64.b64encode(raw).decode(), args.expected_plan_sha256]))
     preview = json.loads(result.stdout)
@@ -330,6 +403,7 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source-root", "attempt", "receipt-sha256", "helper-id", "backend-id"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--interrupted-observer", action="store_true")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--expected-plan-sha256")
     run(parser.parse_args(argv))
