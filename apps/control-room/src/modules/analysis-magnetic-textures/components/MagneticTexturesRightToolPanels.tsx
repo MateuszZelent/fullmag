@@ -18,6 +18,7 @@ import {
   triggerBrowserBlobDownload,
 } from "../magneticTexturesModel";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
+import { selectTextureExportData } from "../report/textureDataExport";
 
 function parseFiniteNumber(raw: string, fallback: number): number {
   if (raw.trim().length === 0) return fallback;
@@ -26,6 +27,7 @@ function parseFiniteNumber(raw: string, fallback: number): number {
 }
 
 function ClassifierRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const kernel = useContext(KernelContext);
   const analysisContext = useAnalysisContextStore();
   const cfg = useMagneticTexturesSelector((s) => s.classifierConfig);
 
@@ -175,7 +177,10 @@ function ClassifierRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
         <button
           type="button"
           className="fm-magtex-btn fm-magtex-btn--primary"
-          onClick={() => magneticTexturesStore.reclassifyLoadedModesSync(undefined, analysisContext)}
+          onClick={() => {
+            if (kernel?.api) void magneticTexturesStore.reclassifyModes(kernel.api, analysisContext)
+              .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Classification failed."}));
+          }}
         >
           Reclassify Loaded Modes
         </button>
@@ -225,7 +230,7 @@ function DynamicsRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         </label>
 
         <div className="fm-magtex-field-row">
-          <label htmlFor="magtex-welch-len">Welch 3MS segment length</label>
+          <label htmlFor="magtex-welch-len">Welch segment length</label>
           <select
             id="magtex-welch-len"
             className="fm-magtex-select"
@@ -260,7 +265,7 @@ function DynamicsRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
               void magneticTexturesStore.computeBicoherence(kernel?.api);
             }}
           >
-            Compute 3MS
+            Analyze track x
           </button>
         </div>
       </section>
@@ -357,6 +362,10 @@ function ExportRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const invariants = useMagneticTexturesSelector((s) => s.invariants);
   const provenance = useMagneticTexturesSelector((s) => s.provenance);
   const sourceDatasetLabel = useMagneticTexturesSelector((s) => s.sourceDatasetLabel);
+  const selectedTrackIds = useMagneticTexturesSelector((s) => s.selectedTrackIds);
+  const spatialSupport = useMagneticTexturesSelector((s) => s.spatialSupport);
+  const ownerSourceId = useMagneticTexturesSelector((s) => s.ownerSourceId);
+  const selected = selectTextureExportData(tracks, events, selectedTrackIds);
 
   return (
     <div className="fm-magtex-panel" data-testid="magtex-tool-export">
@@ -375,26 +384,26 @@ function ExportRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         <button
           type="button"
           className="fm-magtex-btn"
+          disabled={!selected.tracks.length}
           onClick={() => {
-            const csv = exportTracksToCsv(tracks);
+            const csv = exportTracksToCsv(selected.tracks, spatialSupport);
             triggerBrowserBlobDownload(
               new Blob([csv], { type: "text/csv;charset=utf-8" }),
               "magnetic_texture_tracks_si.csv",
             );
           }}
         >
-          Download SI Trajectory CSV
+          Download selected trajectories as SI CSV
         </button>
         <button
           type="button"
           className="fm-magtex-btn"
+          disabled={!selected.tracks.length}
           onClick={() => {
             const json = exportTexturesDatasetToJson({
-              sourceLabel: sourceDatasetLabel,
-              invariants,
-              tracks,
-              events,
-              provenance,
+              sourceLabel:sourceDatasetLabel,ownerSourceId,spatialSupport,
+              resultId:magneticTexturesStore.getResultId(),selectedTrackIds:selected.tracks.map(t=>t.trackId),
+              invariants,tracks:selected.tracks,events:selected.events,provenance,
             });
             triggerBrowserBlobDownload(
               new Blob([json], { type: "application/json;charset=utf-8" }),

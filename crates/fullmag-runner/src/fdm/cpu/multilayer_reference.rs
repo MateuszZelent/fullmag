@@ -1031,7 +1031,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
 
             if let Some((grid, field_cadence, layout, on_step)) = live.as_mut() {
                 let magnetization = field_cadence
-                    .multilayer_field_due(latest_stats.step)
+                    .multilayer_field_due_at(latest_stats.step, latest_stats.is_physical_observation().then_some(latest_stats.time))
                     .then(|| flatten_vectors(&observables.magnetization));
                 let magnetization_carrier = magnetization.as_ref().and_then(|_| {
                     crate::types::fdm_multilayer_live_magnetization_carrier(

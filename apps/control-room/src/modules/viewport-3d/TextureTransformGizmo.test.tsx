@@ -1782,5 +1782,33 @@ describe("TextureTransformGizmo & 3D surface preview synchronization", () => {
       textureTransformModel: model,
     });
     expect(withFdm.has("layer-bottom")).toBe(false);
+
+    const withFem = resolveActiveAuthoredTextureSurfaceObjectIds({
+      activeLiveSurfaceKey: null,
+      femSurfaceObjectIds: new Set(["layer-bottom"]),
+      getObjectSettings,
+      primitiveModel,
+      selectedObjectId: null,
+      textureTransformModel: model,
+    });
+    expect(withFem.has("layer-bottom")).toBe(false);
+
+    const withQualityHeatmap = resolveActiveAuthoredTextureSurfaceObjectIds({
+      activeLiveSurfaceKey: null,
+      getObjectSettings,
+      meshQualityOverlayVisible: true,
+      primitiveModel,
+      selectedObjectId: null,
+      textureTransformModel: model,
+    });
+    expect(withQualityHeatmap.has("layer-bottom")).toBe(false);
+
+    // Persistent authored magnetization surface must use lit meshStandardMaterial, not unlit meshBasicMaterial
+    const persistentSurfaceSrc = source.slice(
+      source.indexOf("function AuthoredMagnetizationPersistentSurface"),
+      source.indexOf("function syncAuthoredVectorMaterial"),
+    );
+    expect(persistentSurfaceSrc).toContain("<meshStandardMaterial");
+    expect(persistentSurfaceSrc).not.toContain("<meshBasicMaterial");
   });
 });

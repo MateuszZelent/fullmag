@@ -90,6 +90,12 @@ def _validate_paired_drives_compatibility(
         raise ValueError(
             f"Paired drives have mismatched normalization ({d1.normalization!r} vs {d2.normalization!r})"
         )
+    for name in ("equilibrium_id", "equilibrium_sha256", "equilibrium_m0"):
+        if (getattr(d1, name) is None) != (getattr(d2, name) is None):
+            raise ValueError(f"Paired drives have incomplete {name} provenance")
+    if not any(getattr(d1, name) is not None and getattr(d2, name) is not None
+               for name in ("equilibrium_id", "equilibrium_sha256", "equilibrium_m0")):
+        raise ValueError("Paired drives require a common equilibrium identity or field")
     if (
         d1.equilibrium_id is not None
         and d2.equilibrium_id is not None
@@ -107,7 +113,8 @@ def _validate_paired_drives_compatibility(
     if d1.equilibrium_m0 is not None and d2.equilibrium_m0 is not None:
         eq1 = np.asarray(d1.equilibrium_m0, dtype=np.float64)
         eq2 = np.asarray(d2.equilibrium_m0, dtype=np.float64)
-        if eq1.shape != eq2.shape or float(np.max(np.abs(eq1 - eq2))) > 1e-6:
+        if (eq1.shape != eq2.shape or eq1.size == 0 or not np.all(np.isfinite(eq1))
+            or not np.all(np.isfinite(eq2)) or float(np.max(np.abs(eq1 - eq2))) > 1e-6):
             raise ValueError("Paired drives have mismatched equilibrium_m0 fields")
 
     f1 = np.asarray(d1.frequencies_hz, dtype=np.float64)

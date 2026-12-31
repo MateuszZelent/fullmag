@@ -445,7 +445,7 @@ class StudyMonitorRegistry:
         storage: list[PlanarMonitor] | None = None,
         *,
         texture_storage: list[TextureMonitor] | None = None,
-        texture_registrar: Callable[[TextureMonitor], None] | None = None,
+        texture_registrar: Callable[[TextureMonitor], TextureMonitor] | None = None,
     ) -> None:
         self._storage = storage if storage is not None else []
         self._texture_storage = (
@@ -529,7 +529,7 @@ class StudyMonitorRegistry:
             monitor.name, monitor.id, kind_label="texture"
         )
         if self._texture_registrar is not None:
-            self._texture_registrar(monitor)
+            monitor = self._texture_registrar(monitor)
         self._texture_storage.append(monitor)
         return monitor
 

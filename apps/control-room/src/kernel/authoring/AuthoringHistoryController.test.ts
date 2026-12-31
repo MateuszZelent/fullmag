@@ -11,6 +11,7 @@ import {
 
 function scene(revision: number, marker: string): SceneResource {
   return {
+    analysis: {},
     editor: { marker },
     revision,
     scene: {
@@ -125,6 +126,24 @@ describe("AuthoringHistoryController", () => {
       canUndo: true,
       undoLabel: "Edit geometry",
     });
+  });
+
+  it("preserves the current Results registry when undoing an older geometry snapshot", async () => {
+    const currentAnalysis = { postprocessing_definitions: [{ definition_id: "saved-after-edit" }] };
+    const current = { ...scene(3, "after"), analysis: currentAnalysis } as unknown as SceneResource;
+    const commitTransaction = vi.fn(async () => ({
+      committed_scene: scene(4, "before"), scene_revision: 4, transaction_kind: "replace_scene",
+    }));
+    const history = new AuthoringHistoryController(
+      { model: { scene: vi.fn(async () => current), commitTransaction } },
+      { getRevision: vi.fn(() => null), invalidate: vi.fn() } as never,
+    );
+    history.record({ before: scene(1, "before"), after: scene(2, "after"),
+      committedRevision: 2, label: "Edit geometry" });
+    await expect(history.undo()).resolves.toMatchObject({ status: "completed" });
+    expect(commitTransaction).toHaveBeenCalledWith(expect.objectContaining({
+      scene: expect.objectContaining({ editor: { marker: "before" }, analysis: currentAnalysis }),
+    }), undefined);
   });
 
   it("refuses to overwrite an external scene revision", async () => {

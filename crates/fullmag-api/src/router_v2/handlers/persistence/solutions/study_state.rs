@@ -29,6 +29,7 @@ use crate::{
         StudyResultGeometry, StudyResultLayerGeometry, StudyResultStateResource,
         StudyStageResultsQuery, StudyStageResultsResource,
     },
+    schemas::magnetic_textures::{TextureStudyResultIdentityV2, TextureSupportRequestV2},
     types::AppState,
 };
 
@@ -94,6 +95,23 @@ struct ResultState {
     mesh: Option<fullmag_runner::FemMeshPayload>,
     support: Option<Vec<bool>>,
     display: Option<bernstein_trace::Trace>,
+    texture_input: Option<serde_json::Value>,
+}
+
+fn validate_texture_study_identity(
+    expected: &TextureStudyResultIdentityV2, project_id: &str, run_id: &str,
+    actual: &crate::schemas::scalars::ScalarSeriesIdentity, artifact_id: &str, sha256: &str,
+) -> Result<(), ApiError> {
+    if expected.project_id != project_id || expected.run_id != run_id
+        || actual.run_id != run_id || expected.task_id != actual.task_id
+        || expected.step_id != actual.step_id || expected.case_id != actual.case_id
+        || expected.attempt_id != actual.attempt_id || expected.ownership_epoch != actual.ownership_epoch
+        || expected.artifact_id != artifact_id || expected.artifact_sha256 != sha256
+    {
+        return Err(ApiError::conflict_with_code("texture_study_identity_mismatch",
+            "The selected Study result does not match the published run, step, case, attempt and artifact"));
+    }
+    Ok(())
 }
 
 fn load_result_state(
@@ -102,10 +120,15 @@ fn load_result_state(
     run_id: &str,
     artifact_id: &str,
     prefer_midpoints: bool,
+    texture: Option<(&TextureStudyResultIdentityV2, &str, &TextureSupportRequestV2)>,
 ) -> Result<ResultState, ApiError> {
     let result = find_published_final_state(store, run_id, artifact_id)
         .map_err(|error| ApiError::conflict_with_code("study_result_binding_invalid", error))?
         .ok_or_else(|| ApiError::not_found("published Study final state was not found"))?;
+    if let Some((expected, _, _)) = texture {
+        validate_texture_study_identity(expected, project_id, run_id, &result.identity,
+            &result.output.artifact_id, &result.output.content_sha256)?;
+    }
     let bytes = store
         .cas()
         .get_bounded(&result.output.object_ref, MAX_RESULT_BYTES)
@@ -319,7 +342,35 @@ fn load_result_state(
             "Study result topology fingerprint is invalid",
         ));
     }
+    let texture_input = if let Some((identity, object_id, support_request)) = texture {
+        if object_id.trim().is_empty() {
+            return Err(ApiError::bad_request("Study texture analysis requires an object_id"));
+        }
+        let fdm_plan = match &execution_plan.backend_plan {
+            BackendPlanIR::Fdm(plan) => Some(serde_json::json!({
+                "grid_certificate": plan.grid_certificate, "region_mask": plan.region_mask,
+                "active_mask": plan.active_mask, "periodicity": plan.periodicity,
+            })),
+            BackendPlanIR::Fem(plan) if !plan.is_p2_magnetization() => None,
+            BackendPlanIR::Fem(_) => return Err(ApiError::unprocessable(
+                "Texture analysis requires native P1 FEM values; a projected P2 display trace is insufficient")),
+            BackendPlanIR::FdmMultilayer(_) => return Err(ApiError::unprocessable(
+                "Select a native layer for multilayer FDM texture analysis; this adapter cannot establish its local periodicity")),
+            _ => return Err(ApiError::unprocessable("Unsupported Study texture geometry")),
+        };
+        let mut input = crate::analysis::live_texture_input::resolve_texture_input_from_parts(
+            magnetization.values.as_flattened(), binary_grid, fdm_plan.as_ref(), mesh.as_ref(),
+            object_id, support_request, magnetization.step, magnetization.time_s,
+            None, true,
+        )?;
+        let map = input.as_object_mut().ok_or_else(|| ApiError::internal("Invalid texture input"))?;
+        map.insert("stage_id".into(), serde_json::json!(identity.step_id));
+        map.insert("study_result_identity".into(), serde_json::to_value(identity)
+            .map_err(|error| ApiError::internal(error.to_string()))?);
+        Some(input)
+    } else { None };
     Ok(ResultState {
+        texture_input,
         display,
         resource: StudyResultStateResource {
             project_id: project_id.to_owned(),
@@ -361,6 +412,7 @@ async fn with_result<T: Send + 'static>(
                 &run_id,
                 &artifact_id,
                 prefer_midpoints,
+                None,
             )?)
         },
     )
@@ -393,6 +445,22 @@ pub async fn list_project_study_results(
         },
     )
     .await
+}
+
+/// Resolve an exact published Study result for texture analysis. A Study final
+/// state is one physical sample, not the history of the entire run.
+pub(crate) async fn resolve_study_texture_input(
+    state: Arc<AppState>, identity: TextureStudyResultIdentityV2,
+    object_id: String, support: TextureSupportRequestV2,
+) -> Result<serde_json::Value, ApiError> {
+    super::validate_lookup_id(&identity.artifact_id, "Study result artifact")?;
+    let project_id = identity.project_id.clone();
+    let run_id = identity.run_id.clone();
+    super::with_verified_run_value(state, project_id.clone(), run_id.clone(), move |store, _| {
+        load_result_state(store, &project_id, &run_id, &identity.artifact_id, false,
+            Some((&identity, &object_id, &support)))?.texture_input
+            .ok_or_else(|| ApiError::internal("Missing Study texture input"))
+    }).await
 }
 
 #[utoipa::path(get,
@@ -623,4 +691,42 @@ fn binary_response(
         );
     }
     Ok(response)
+}
+
+
+#[cfg(test)]
+mod texture_identity_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_other_run_case_attempt_and_artifact() {
+        let actual = crate::schemas::scalars::ScalarSeriesIdentity {
+            run_id: "run-a".into(), task_id: "task-a".into(), step_id: "drive".into(),
+            case_id: "case-a".into(), attempt_id: "attempt-a".into(), ownership_epoch: 7,
+        };
+        let expected = TextureStudyResultIdentityV2 {
+            project_id: "project-a".into(), run_id: "run-a".into(), task_id: "task-a".into(),
+            step_id: "drive".into(), case_id: "case-a".into(), attempt_id: "attempt-a".into(),
+            ownership_epoch: 7, artifact_id: "artifact-a".into(), artifact_sha256: "digest-a".into(),
+        };
+        assert!(validate_texture_study_identity(&expected, "project-a", "run-a", &actual,
+            "artifact-a", "digest-a").is_ok());
+        assert!(validate_texture_study_identity(&expected, "project-b", "run-a", &actual,
+            "artifact-a", "digest-a").is_err());
+        assert!(validate_texture_study_identity(&expected, "project-a", "run-b", &actual,
+            "artifact-a", "digest-a").is_err());
+        assert!(validate_texture_study_identity(&expected, "project-a", "run-a", &actual,
+            "artifact-b", "digest-a").is_err());
+        assert!(validate_texture_study_identity(&expected, "project-a", "run-a", &actual,
+            "artifact-a", "digest-b").is_err());
+        for changed in [
+            crate::schemas::scalars::ScalarSeriesIdentity { step_id: "relax".into(), ..actual.clone() },
+            crate::schemas::scalars::ScalarSeriesIdentity { case_id: "case-b".into(), ..actual.clone() },
+            crate::schemas::scalars::ScalarSeriesIdentity { attempt_id: "attempt-b".into(), ..actual.clone() },
+            crate::schemas::scalars::ScalarSeriesIdentity { ownership_epoch: 8, ..actual.clone() },
+        ] {
+            assert!(validate_texture_study_identity(&expected, "project-a", "run-a", &changed,
+                "artifact-a", "digest-a").is_err());
+        }
+    }
 }

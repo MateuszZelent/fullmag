@@ -618,7 +618,7 @@ async function run() {
       page.waitForResponse(r => submissions.length === 2 && r.request().method() === "GET" && r.ok()
         && decodeURIComponent(fixturePath(new URL(r.url()))) === root + "/simulation/commands/" + submissions[0].id,
       { timeout: Math.min(210_000, budget()) }),
-      button(dialog, "Accept & Build").click(),
+      button(dialog, "Rebuild Mesh").click(),
     ]),
     buildRejected,
   ]);
@@ -846,7 +846,7 @@ async function run() {
   phase = "Mesh Edge build";
   await tab("Policy & Strategy");
   await build.click();
-  await button(dialog, "Accept & Build").click();
+  await button(dialog, "Rebuild Mesh").click();
   let next;
   while (budget() > 2_000) {
     await sleep(1500);

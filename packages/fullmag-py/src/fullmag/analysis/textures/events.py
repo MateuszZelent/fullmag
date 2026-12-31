@@ -280,44 +280,127 @@ def apply_event_assignment_override(
     reason: str,
     operator: str = "user",
 ) -> TextureResultV1:
-    """Return a derived ``TextureResultV1`` relinking ``from_track_id -> to_track_id`` at ``sequence >= from_sequence``.
+    """Derive a relinked result without mutating detections or the original result.
 
-    Preserves raw ``detections`` untouched and appends an immutable audit record in ``provenance["override_history"]``.
+    Overlapping tracks exchange their suffixes to keep assignments one-to-one.
+    Disjoint fragments are joined to the requested target. Derived velocities
+    and predecessor references are recalculated from the corrected tracks.
     """
-    if not reason or not reason.strip():
+    if not isinstance(reason, str) or not reason.strip():
         raise ValueError("reason must be a non-empty explanation string")
+    if not isinstance(operator, str) or not operator.strip():
+        raise ValueError("operator must be a non-empty string")
+    if isinstance(from_sequence, bool) or not isinstance(from_sequence, int) or from_sequence < 0:
+        raise ValueError("from_sequence must be a non-negative integer")
+    if from_track_id == to_track_id:
+        raise ValueError("Source and target track IDs must differ")
+    source = [s for s in result.tracks if s.track_id == from_track_id]
+    target = [s for s in result.tracks if s.track_id == to_track_id]
+    if not source or not target:
+        raise ValueError("Both source and target tracks must exist")
+    if len({s.object_id for s in (*source, *target)}) != 1:
+        raise ValueError("Cannot relink tracks belonging to different objects")
+    if len({s.texture_class for s in (*source, *target)}) != 1:
+        raise ValueError("Cannot relink different texture classes")
+    source_suffix = [s for s in source if s.sequence >= from_sequence]
+    target_suffix = [s for s in target if s.sequence >= from_sequence]
+    if not source_suffix:
+        raise ValueError(f"No samples found for track_id={from_track_id!r} at sequence >= {from_sequence}")
+    overlap = {s.sequence for s in source_suffix} & {s.sequence for s in target_suffix}
+    swap = bool(overlap)
 
-    updated_tracks = []
-    changed_count = 0
-    for sample in result.tracks:
-        if sample.track_id == from_track_id and sample.sequence >= from_sequence:
-            updated_tracks.append(replace(sample, track_id=to_track_id))
-            changed_count += 1
-        else:
-            updated_tracks.append(sample)
-
-    if changed_count == 0:
-        raise ValueError(
-            f"No samples found for track_id={from_track_id!r} at sequence >= {from_sequence}"
-        )
+    def remap(track_id: str, sequence: int) -> str:
+        if sequence < from_sequence:
+            return track_id
+        if track_id == from_track_id:
+            return to_track_id
+        if swap and track_id == to_track_id:
+            return from_track_id
+        return track_id
 
     history = list(result.provenance.get("override_history") or [])
-    history.append(
-        {
-            "operator": operator,
-            "from_track_id": from_track_id,
-            "to_track_id": to_track_id,
-            "from_sequence": int(from_sequence),
-            "changed_samples": changed_count,
-            "reason": reason.strip(),
-            "parent_analysis_id": result.analysis_id,
-        }
-    )
-    new_prov = {**result.provenance, "override_history": history}
+    history.append({
+        "operator": operator.strip(),
+        "from_track_id": from_track_id,
+        "to_track_id": to_track_id,
+        "from_sequence": from_sequence,
+        "changed_samples": len(source_suffix) + (len(target_suffix) if swap else 0),
+        "mode": "swap_suffixes" if swap else "join_fragments",
+        "reason": reason.strip(),
+        "parent_analysis_id": result.analysis_id,
+    })
     new_ana_id = deterministic_id("ana", result.analysis_id, history)
+    pdom = PeriodicDomain2D.from_support(result.support)
+    physical = {(f.sequence, f.frame_id) for f in result.frame_summaries if f.time_kind == "physical_s"}
+    previous = {}
+    seen = set()
+    updated_tracks = []
+    for sample in sorted(result.tracks, key=lambda s: (s.sequence, s.track_id)):
+        tid = remap(sample.track_id, sample.sequence)
+        key = (tid, sample.sequence)
+        if key in seen:
+            raise ValueError(f"Override would assign track {tid!r} twice at sequence {sample.sequence}")
+        seen.add(key)
+        prev = previous.get(tid)
+        at_cut = sample.sequence == from_sequence and sample.track_id in (from_track_id, to_track_id)
+        can_link = (prev is not None and prev.sequence + 1 == sample.sequence
+                    and prev.object_id == sample.object_id and prev.wrapped_m is not None
+                    and sample.wrapped_m is not None
+                    and (sample.predecessor_sample_id is not None or at_cut))
+        ambiguous = False
+        if can_link:
+            displacement = pdom.minimum_image_displacement(prev.wrapped_m, sample.wrapped_m)
+            ambiguous = displacement.is_half_period_ambiguous
+            can_link = not ambiguous
+        if can_link:
+            shift = (prev.image_shift[0] + displacement.delta_image_shift[0],
+                     prev.image_shift[1] + displacement.delta_image_shift[1])
+            unwrapped = pdom.unwrap_from_shift(sample.wrapped_m, shift)
+            dt = sample.time_s - prev.time_s if sample.time_s is not None and prev.time_s is not None else None
+            velocity = (tuple((unwrapped[i] - prev.unwrapped_m[i]) / dt for i in range(2))
+                        if dt is not None and dt > 0 and prev.unwrapped_m is not None
+                        and (sample.sequence, sample.frame_id) in physical
+                        and (prev.sequence, prev.frame_id) in physical else None)
+            segment_id = prev.segment_id
+            predecessor_sample_id, predecessor_detection_id = prev.sample_id, prev.detection_id
+        else:
+            shift = (0, 0)
+            unwrapped = sample.wrapped_m
+            velocity = None
+            segment_id = deterministic_id("seg", new_ana_id, tid, sample.sequence)
+            predecessor_sample_id, predecessor_detection_id = None, None
+        changed = tid != sample.track_id
+        updated = replace(
+            sample, analysis_id=new_ana_id, track_id=tid, segment_id=segment_id,
+            unwrapped_m=unwrapped, image_shift=shift, velocity_m_s=velocity,
+            predecessor_sample_id=predecessor_sample_id, predecessor_detection_id=predecessor_detection_id,
+            association_cost=None if changed else sample.association_cost,
+            alternative_cost=None if changed else sample.alternative_cost,
+            ambiguity_margin=None if changed else sample.ambiguity_margin,
+            quality="ambiguous" if ambiguous else sample.quality,
+            reason_codes=merge_reason_codes(sample.reason_codes, "ambiguous" if ambiguous else None),
+        )
+        updated_tracks.append(updated)
+        previous[tid] = updated
+
+    # Event classifications are retained as evidence, with affected ones marked
+    # unresolved until a new classification is performed on the corrected tracks.
+    event_ids = {e.event_id: deterministic_id("evt", new_ana_id, e.event_id) for e in result.events}
+    updated_events = []
+    for event in result.events:
+        before = tuple(remap(t, event.frame_begin_seq) for t in event.before_ids)
+        after = tuple(remap(t, event.frame_end_seq) for t in event.after_ids)
+        affected = (before != event.before_ids or after != event.after_ids
+                    or (event.frame_begin_seq < from_sequence <= event.frame_end_seq
+                        and bool(set((*event.before_ids, *event.after_ids)) & {from_track_id, to_track_id})))
+        updated_events.append(replace(
+            event, event_id=event_ids[event.event_id], before_ids=before, after_ids=after,
+            evidence_refs=tuple(event_ids.get(ref, ref) for ref in event.evidence_refs),
+            status="unresolved" if affected else event.status,
+            details={**event.details, "source_event_id": event.event_id,
+                     **({"assignment_override": True} if affected else {})},
+        ))
     return replace(
-        result,
-        analysis_id=new_ana_id,
-        tracks=tuple(updated_tracks),
-        provenance=new_prov,
+        result, analysis_id=new_ana_id, tracks=tuple(updated_tracks), events=tuple(updated_events),
+        provenance={**result.provenance, "override_history": history},
     )

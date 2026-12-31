@@ -751,7 +751,7 @@
     },
     {
       "id": "py-export",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/antennas_fields.py",
       "symbol": "_render_regional_field_drive_expr",
       "responsibility": "Eksport typowanych wariantów",
       "solver_backend": "wspólna",
@@ -807,7 +807,7 @@
       "id": "fdm-plan",
       "path": "crates/fullmag-plan/src/regional_field_drive.rs",
       "symbol": "resolve_fdm_regional_field_drives",
-      "responsibility": "Cell-average basis i obecny signature z waveform",
+      "responsibility": "Baza pola na aktywnych komórkach właściciela magnetyzacji lub regionu i podpis z przebiegiem",
       "solver_backend": "FDM CPU/GPU",
       "evidence_status": "source_visible",
       "evidence": "source_visible"

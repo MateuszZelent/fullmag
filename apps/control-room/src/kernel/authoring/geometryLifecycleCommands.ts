@@ -112,7 +112,12 @@ export type MeshCommandTerminalResult = {
   | {
       detail: CommandDetailResource;
       observation?: never;
-      status: "completed" | "failed" | "cancelled";
+      status: "completed" | "failed";
+    }
+  | {
+      detail: CommandDetailResource | null;
+      observation?: never;
+      status: "cancelled";
     }
   | {
       detail: CommandDetailResource | null;
@@ -210,12 +215,25 @@ export async function awaitMeshCommandTerminal(
         ? await api.detail(commandId, options.requestOptions)
         : await api.detail(commandId);
     } catch (error) {
+      const statusCode =
+        error && typeof error === "object" && "status" in error
+          ? (error as { status?: unknown }).status
+          : null;
+      if (statusCode === 404) {
+        return {
+          commandId,
+          detail: lastDetail,
+          message: "Mesh command is no longer available. Its outcome is unconfirmed; check command history before starting another build.",
+          observation: "publication-unconfirmed",
+          status: "pending",
+        };
+      }
       return {
         commandId,
         detail: lastDetail,
         message: error instanceof Error
-          ? `Mesh command observation disconnected: ${error.message}. The build outcome is unknown.`
-          : "Mesh command observation disconnected. The build outcome is unknown.",
+          ? `Mesh command observation disconnected: ${error.message}. The build outcome has not been confirmed yet.`
+          : "Mesh command observation disconnected. The build outcome has not been confirmed yet.",
         observation: "disconnected",
         status: "pending",
       };

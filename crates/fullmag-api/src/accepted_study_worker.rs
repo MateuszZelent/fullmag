@@ -295,6 +295,7 @@ pub(crate) struct AcceptedLiveObservationWriter {
     terminal_storage_budget: u64,
     terminal_field_budget: u64,
     live_demand: crate::accepted_live_demand::AcceptedLiveDemandReader,
+    pub(crate) texture_spool: crate::accepted_texture_spool::TextureSpoolWriter,
     /// Last physical step stats, kept for the final scalar header.
     last_stats: Option<fullmag_runner::StepStats>,
     /// Last hysteresis sweep/settle progress reported on `StepUpdate`.
@@ -325,6 +326,33 @@ impl AcceptedLiveObservationWriter {
             domain.full_generation_bytes = (domain.sample_count as u64)
                 .saturating_mul(components.saturating_add(3)).saturating_mul(8);
         }
+        // Script compilation preserves authored stage IDs while accepted tasks
+        // use durable execution IDs. Verify the mapping, including expansion
+        // index, before associating a monitor with this attempt.
+        let authored_stage_id = accepted_step.problem.problem_meta.runtime_metadata
+            .get("active_stage_id").and_then(serde_json::Value::as_str)
+            .filter(|id| fullmag_plan::study_lowering::texture_monitor_targets_step(
+                &accepted_step.problem, id, &accepted_step.step_id,
+            ));
+        let monitors = accepted_step.problem.study.sampling().outputs.iter().filter_map(|output| {
+            match output {
+                fullmag_ir::OutputIR::TextureMonitor(m)
+                    if m.stage_id.as_deref().is_none_or(|id|
+                        fullmag_plan::study_lowering::texture_monitor_targets_step(
+                            &accepted_step.problem, id, &accepted_step.step_id,
+                        )) => Some(m),
+                _ => None,
+            }
+        }).collect::<Vec<_>>();
+        let authored_every_s = monitors.iter().map(|m| m.every_s).filter(|v| v.is_finite() && *v > 0.0).reduce(f64::min);
+        let replayable = monitors.iter().any(|m| m.storage_policy != fullmag_ir::TextureStoragePolicyIR::Preview);
+        let texture_spool = crate::accepted_texture_spool::TextureSpoolWriter::new(
+            attempt_output_dir, accepted_step.claim.run_id.as_str(), accepted_step.claim.task_id.as_str(),
+            accepted_step.claim.attempt_id.as_str(), accepted_step.claim.ownership_epoch.value(),
+            authored_every_s, replayable, accepted_step.claim.lease.budget.storage_bytes / 4,
+            monitors.into_iter().cloned().collect(),
+            &accepted_step.step_id,
+        ).with_authored_stage_id(authored_stage_id);
         Self {
             attempt_output_dir: attempt_output_dir.to_path_buf(),
             run_id: accepted_step.claim.run_id.as_str().to_owned(),
@@ -347,6 +375,7 @@ impl AcceptedLiveObservationWriter {
             recent_clock: std::collections::VecDeque::new(),
             reported_failure: false,
             terminal_spool: None,
+            texture_spool,
             terminal_storage_budget: accepted_step.claim.lease.budget.storage_bytes / 4,
             terminal_field_budget: accepted_step.claim.lease.budget.memory_bytes / 16,
             live_demand: crate::accepted_live_demand::AcceptedLiveDemandReader::new(
@@ -383,6 +412,7 @@ impl AcceptedLiveObservationWriter {
     pub(crate) fn observe(&mut self, update: &fullmag_runner::StepUpdate) {
         // The displayed quantities apply from the runner's next live capture.
         self.live_demand.refresh();
+        self.texture_spool.refresh();
         if update.terminal_field_snapshot {
             // Keep the original-context endpoint for recovery and later CAS
             // binding. It is validated against m_final, never used as state.
@@ -421,12 +451,13 @@ impl AcceptedLiveObservationWriter {
             self.recent_clock.pop_front();
         }
         let now = Instant::now();
-        // The runner already applied the field cadence; a payload that
-        // reaches the worker is the newest admitted accepted state.
-        let field_due = update.magnetization.is_some();
         let scalar_due = self
             .last_scalar_write
             .is_none_or(|last| now.duration_since(last) >= ACCEPTED_LIVE_SCALAR_MIN_INTERVAL);
+        // Texture demand uses the accepted physical clock, independently of
+        // the UI's wall-clock coalescing interval.
+        let texture_due = stats.is_physical_observation() && self.texture_spool.due(stats.time);
+        let field_due = update.magnetization.is_some() && (!self.texture_spool.active() || scalar_due || texture_due);
         if !field_due && !scalar_due {
             return;
         }
@@ -434,7 +465,14 @@ impl AcceptedLiveObservationWriter {
         let mut field_publication_error = None;
         if field_due {
             match self.write_magnetization(update) {
-                Ok(Some(reference)) => staged_magnetization = Some(reference),
+                Ok(Some((reference, payload))) => {
+                    if texture_due {
+                        if let Err(error) = self.texture_spool.record_payload(&reference, &payload) {
+                            self.report_failure(&error);
+                        }
+                    }
+                    staged_magnetization = Some(reference);
+                },
                 Ok(None) => {}
                 Err(error) => {
                     field_publication_error = Some(error);
@@ -523,6 +561,7 @@ impl AcceptedLiveObservationWriter {
     /// two projector ticks would otherwise publish no scalar row at all, and
     /// the projector recovers its final row only from this header.
     pub(crate) fn finish(mut self) {
+        self.texture_spool.finish();
         let payload = self.current_magnetization.take();
         let final_stats = self.last_stats.take();
         let kept = final_stats
@@ -554,7 +593,7 @@ impl AcceptedLiveObservationWriter {
     fn write_magnetization(
         &mut self,
         update: &fullmag_runner::StepUpdate,
-    ) -> Result<Option<AcceptedLiveMagnetizationRef>> {
+    ) -> Result<Option<(AcceptedLiveMagnetizationRef, Vec<u8>)>> {
         let (Some(domain), Some(values)) =
             (self.magnetization_domain.as_ref(), update.magnetization.as_ref())
         else {
@@ -657,7 +696,7 @@ impl AcceptedLiveObservationWriter {
         );
         write_live_file_atomically(&self.attempt_output_dir, &file_name, &bytes)?;
         self.magnetization_sequence = sequence;
-        Ok(Some(AcceptedLiveMagnetizationRef {
+        let reference = AcceptedLiveMagnetizationRef {
             sequence,
             source_step,
             source_time_s,
@@ -670,7 +709,8 @@ impl AcceptedLiveObservationWriter {
             active_support_mask: None,
             fem_local_node_map,
             fields,
-        }))
+        };
+        Ok(Some((reference, bytes)))
     }
 
     fn write_header(&mut self, stats: &fullmag_runner::StepStats) -> Result<()> {
@@ -740,6 +780,11 @@ impl AcceptedLiveObservationWriter {
             );
         }
     }
+}
+
+/// Fingerprint of the physical state layout used by accepted texture samples.
+pub(crate) fn accepted_texture_layout_fingerprint(plan: &ExecutionPlanIR) -> Option<String> {
+    accepted_live_magnetization_domain(plan).map(|domain| domain.space_fingerprint)
 }
 
 fn accepted_live_magnetization_domain(

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buildTextureOverlayModel,
   cellIndexToSectionUv,
+  compactTextureLabel,
   hitTestTextureMarker2D,
   renderTextureOverlay2DToCanvas,
   screenPxToSectionUv,
@@ -29,6 +30,11 @@ const TEST_PALETTE: TextureOverlayThemePalette = {
 };
 
 describe("textureOverlay coordinate transforms, PBC breaks, and Canvas2D drawing", () => {
+  it("shortens generated hashes only for display and preserves authored names", () => {
+    expect(compactTextureLabel("trk_6ca7dadd0ac65be8")).toBe("6ca7da");
+    expect(compactTextureLabel("Vortex B")).toBe("Vortex B");
+    expect(compactTextureLabel("trk_xy")).toBe("trk_xy");
+  });
   it("round-trips section (u, v) <-> 3D world across xy, xz, and yz planes with origin, slice offset, and rotation", () => {
     for (const plane of ["xy", "xz", "yz"] as const) {
       const support: TextureSupportTransform = {
