@@ -23,6 +23,13 @@ export function meshRootStatus(mesh: ModelTreeSnapshot["mesh"]): ExplorerNodeSta
   if (meshPipelineStatusIsActive(mesh?.activeBuildStatus)) {
     return "mesh-building";
   }
+  const freshness = meshFreshnessState(mesh);
+  if (freshness === "stale" || freshness === "not-built") {
+    return "mesh-stale";
+  }
+  if (freshness === "failed") {
+    return "mesh-failed";
+  }
   if (mesh?.meshName) return "mesh-ready";
   return "mesh-stale";
 }
@@ -162,7 +169,7 @@ export function buildMeshPolicyNode(mesh: ModelTreeSnapshot["mesh"]): ExplorerNo
         parentId: "model:mesh",
         badge: `${sizeFieldCount}`,
         icon: "settings",
-        status: sizeFieldCount > 0 ? "ready" : "stale",
+        status: freshness === "stale" || freshness === "not-built" ? "stale" : "ready",
         contextCommands: ["mesh.open-size-fields"],
       },
       {

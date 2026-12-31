@@ -20944,6 +20944,7 @@ export interface components {
             /** Format: int32 */
             node_start: number;
             object_id?: string | null;
+            region_id?: string | null;
             role: string;
             surface_faces?: number[][];
             surface_node_indices?: number[] | null;
@@ -51739,7 +51740,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51823,7 +51824,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section image */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51891,7 +51892,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section quality */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -73968,7 +73969,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -74055,7 +74056,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section image */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -74126,7 +74127,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section quality */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality) */
             409: {
                 headers: {
                     [name: string]: unknown;

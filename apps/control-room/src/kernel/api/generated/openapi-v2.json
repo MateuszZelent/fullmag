@@ -31784,6 +31784,12 @@
               "null"
             ]
           },
+          "region_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "role": {
             "type": "string"
           },
@@ -105854,7 +105860,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells"
           }
         },
         "tags": [
@@ -106019,7 +106025,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section image"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image)"
           }
         },
         "tags": [
@@ -106103,7 +106109,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section quality"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality)"
           }
         },
         "tags": [
@@ -139983,7 +139989,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells"
           }
         },
         "tags": [
@@ -140157,7 +140163,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section image"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image)"
           }
         },
         "tags": [
@@ -140250,7 +140256,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section quality"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality)"
           }
         },
         "tags": [
