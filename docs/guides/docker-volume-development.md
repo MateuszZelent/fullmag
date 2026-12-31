@@ -439,6 +439,15 @@ receiptu `drained` dla tego samego właściciela oraz zatrzymania obu usług.
 Przekroczenie limitu oczekiwania pozostawia blokadę i dowody operacji.
 Udany stop pozwala użyć zwykłego `just docker-dev <checkout> <port>`.
 
+Przed potwierdzeniem `drained` usługa kończy zapis rejestru zasobów,
+a następnie zajmuje współdzieloną blokadę `WRITER.lock` sesji i sprawdza
+`released=true` w jej `WRITER.owner.json`. Blokada wyklucza równoczesny
+zapis przez cały odczyt obu pul, publikację stanu i odpowiedź. Zamknięcie
+procesu po wysłaniu odpowiedzi nie wymaga już aktualizacji pliku właściciela.
+Brak, uszkodzenie lub niepotwierdzone zwolnienie właściciela blokuje
+potwierdzenie. Historyczny plik `.part` sam w sobie nie uprawnia do zmiany
+właściciela. Testy tej kolejności wykonuje `storage-integrity`.
+
 Opcjonalny ostatni argument `true` recepty `docker-dev-restart-idle` przekazuje
 istniejący tryb `--allow-prepared-session`. Pozwala zachować nigdy niewykonane,
 wstrzymane zadania Study również po zakończonym zadaniu. Nadal wymagane są
