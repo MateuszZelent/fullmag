@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
 };
 
 use axum::{
@@ -3017,6 +3017,14 @@ fn render_shard_script(
     lines.join("\n") + "\n"
 }
 
+struct SweepRunReservation<'a>(&'a AtomicUsize);
+
+impl Drop for SweepRunReservation<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct StudySweepRunRecord {
     owner_id: i64,
     recovered: Option<MicroLabPoolDetail>,
@@ -3037,6 +3045,7 @@ fn fmr_attempt_output_dir(base: &Path) -> PathBuf {
 pub struct StudyDagOrchestrator {
     pool_manager: Arc<PoolManager>,
     runs: Mutex<HashMap<String, StudySweepRunRecord>>,
+    pending_runs: AtomicUsize,
     persistent: bool,
 }
 
@@ -3045,6 +3054,23 @@ impl StudyDagOrchestrator {
         let mut orchestrator = Self::new(pool_manager);
         orchestrator.persistent = true;
         orchestrator
+    }
+
+    fn reserve_run(&self) -> Result<SweepRunReservation<'_>, ApiError> {
+        let mut runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
+        let pending = self.pending_runs.load(Ordering::Relaxed);
+        if runs.len().saturating_add(pending) >= MAX_SWEEP_RUN_RECORDS {
+            prune_old_sweep_records(&mut runs, &self.pool_manager);
+        }
+        if runs.len().saturating_add(pending) >= MAX_SWEEP_RUN_RECORDS {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "microlab_study_sweep_capacity_reached",
+                "Too many MicroLab study sweep runs are currently retained.",
+            ));
+        }
+        self.pending_runs.fetch_add(1, Ordering::Relaxed);
+        Ok(SweepRunReservation(&self.pending_runs))
     }
 
     fn journal_path(&self) -> Result<Option<PathBuf>, ApiError> {
@@ -3076,8 +3102,8 @@ impl StudyDagOrchestrator {
             recovered: Some(detail),
             last_shard_events: Arc::new(Mutex::default()),
         };
+        let _reservation = self.reserve_run()?;
         let mut runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
-        if runs.len() >= MAX_SWEEP_RUN_RECORDS { prune_old_sweep_records(&mut runs, &self.pool_manager); }
         runs.entry(pool_id.into()).or_insert(record);
         Ok(())
     }
@@ -3104,6 +3130,7 @@ impl StudyDagOrchestrator {
         Self {
             pool_manager,
             runs: Mutex::default(),
+            pending_runs: AtomicUsize::new(0),
             persistent: false,
         }
     }
@@ -3164,6 +3191,7 @@ impl StudyDagOrchestrator {
             }
         });
 
+        let _reservation = self.reserve_run()?;
         if let Some(map) = &fmr_map {
             map.set_registration(self.journal_path()?.as_deref(), &req, &plan, &pool_req)?;
         }
@@ -3196,9 +3224,6 @@ impl StudyDagOrchestrator {
         };
         {
             let mut runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
-            if runs.len() >= MAX_SWEEP_RUN_RECORDS {
-                prune_old_sweep_records(&mut runs, &self.pool_manager);
-            }
             runs.insert(pool_id.clone(), record);
         }
 
@@ -3559,6 +3584,7 @@ impl StudyDagOrchestrator {
         updated_req.time_limit = time_limit;
         updated_req.max_workers = requested_workers;
         updated_req.retry_case_ids = Some(retry_cases_seen.into_iter().collect());
+        let _reservation = self.reserve_run()?;
         if let Some(map) = &fmr_map {
             map.set_registration(self.journal_path()?.as_deref(), &updated_req, &retry_plan, &retry_pool_req)?;
         }
@@ -3591,9 +3617,6 @@ impl StudyDagOrchestrator {
         };
         {
             let mut runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
-            if runs.len() >= MAX_SWEEP_RUN_RECORDS {
-                prune_old_sweep_records(&mut runs, &self.pool_manager);
-            }
             runs.insert(new_pool_id.clone(), new_record);
         }
 
@@ -3618,13 +3641,7 @@ impl StudyDagOrchestrator {
 }
 
 fn fmr_retry_releases_confirmed(detail: &MicroLabPoolDetail) -> bool {
-    detail.status.is_terminal()
-        && detail.shards.iter().all(|shard| shard.status.is_terminal())
-        && detail.workers.iter().all(|worker| match worker.status.as_str() {
-            "released" | "cancelled" => true,
-            "failed" => worker.task_id.is_none(),
-            _ => false,
-        })
+    super::pools::pool_releases_confirmed(detail)
 }
 
 fn task_case_id(task: &PoolTaskSpec) -> &str {
@@ -3640,11 +3657,13 @@ fn prune_old_sweep_records(
     let mut candidates: Vec<(u64, String)> = runs
         .iter()
         .filter_map(|(id, record)| {
-            let terminal = pool_manager
-                .get_pool_direct(id, record.owner_id)
-                .map(|d| d.status.is_terminal())
-                .unwrap_or(true);
-            terminal.then_some((record.created_at_ms, id.clone()))
+            let prunable = if let Some(detail) = &record.recovered {
+                fmr_retry_releases_confirmed(detail)
+                    && record.fmr_map.as_ref().is_some_and(|map| map.is_finalized())
+            } else {
+                pool_manager.can_prune_sweep_pool(id, record.owner_id)
+            };
+            prunable.then_some((record.created_at_ms, id.clone()))
         })
         .collect();
     candidates.sort_by_key(|(ts, _)| *ts);
@@ -4322,6 +4341,28 @@ mod tests {
         let (_, pool, _) = compile_study_sweep_with_scenes(&scene, &req).unwrap();
         req.retry_case_ids = Some(vec![task_case_id(&pool.tasks[0]).to_owned()]);
         assert!(plan_study_sweep_dag(&scene, &req).is_err());
+    }
+
+    #[test]
+    fn sweep_reservations_enforce_capacity_and_release_on_drop() {
+        let driver = Arc::new(SingleWorkerMockDriver {
+            url: String::new(),
+            bearer: String::new(),
+            next_tid: AtomicU64::new(0),
+            client: reqwest::Client::new(),
+        });
+        let manager = Arc::new(PoolManager::with_driver_and_policy(
+            driver, PoolFsPolicy::for_tests(Vec::new()), PoolTimingConfig::default(),
+        ));
+        let orchestrator = StudyDagOrchestrator::new(manager);
+        let mut reservations: Vec<_> = (0..MAX_SWEEP_RUN_RECORDS)
+            .map(|_| orchestrator.reserve_run().unwrap())
+            .collect();
+        assert!(orchestrator.reserve_run().is_err());
+        reservations.pop();
+        assert!(orchestrator.reserve_run().is_ok());
+        drop(reservations);
+        assert!(orchestrator.reserve_run().is_ok());
     }
 
     #[test]
