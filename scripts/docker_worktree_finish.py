@@ -1,6 +1,7 @@
 """Docker cache retirement required before a registered worktree is completed."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -29,7 +30,17 @@ def retirement_helper_binding(control, selected):
         if path.is_symlink() or not path.is_file():
             raise BuildControlError('Retirement requires regular helper sources: ' + name)
         hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return {"image_id": receipt["image_id"], "source_sha256": hashes}
+    binding = {"image_id": receipt["image_id"], "source_sha256": hashes}
+    # A refused startup can leave an older helper in the development image.
+    # Pin both IDs and still verify the selected checkout's exact modules
+    # before the plan, on replay and before importing anything with mounts.
+    image = getattr(control, "diagnostic_helper_image", None)
+    if image is not None:
+        if (image != control.image or not re.fullmatch("sha256:[a-f0-9]{64}", image)
+                or not re.fullmatch("[a-f0-9]{64}", os.getenv("FULLMAG_CLOSE_DIAGNOSTIC_TERMINAL_SHA256", ""))):
+            raise BuildControlError("Unpinned diagnostic retirement helper")
+        binding.update(image_id=image, original_image_id=receipt["image_id"])
+    return binding
 
 
 _GUEST_IMPORT = '''import hashlib,json,pathlib,sys
@@ -366,8 +377,11 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None, close_stop
             result["engine_binding"] = current_engine().to_record()
         return result
     selected = Path(identity['source_root'])
+    explicit_helper = helper_image is not None
     helper_image = control_helper_image(identity, helper_image)
     control = BuildControl(identity, helper_image)
+    if explicit_helper and close_stopped and "FULLMAG_CLOSE_DIAGNOSTIC_TERMINAL_SHA256" in os.environ:
+        control.diagnostic_helper_image = helper_image
     if resume is not None:
         control.prepare(minimum_free_bytes=MIN_FREE_CONTROL_BYTES, existing_only=True)
     if current_engine() is not None:

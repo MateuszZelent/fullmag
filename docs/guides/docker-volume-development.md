@@ -460,7 +460,10 @@ Kontrola ponawia odczyt zwolnionego rekordu pod istniejącymi blokadami
 i odrzuca stan z zadaniami lub rezerwacjami. Zgoda dotyczy odłączenia
 kontenerów. Nie daje prawa do zmiany właściciela ani ponownego Solve.
 Dla takiego incydentu zachowaj katalog stanu przez `--no-cleanup-ephemera`.
-Nie ustawiaj zmiennej globalnie.
+Nie ustawiaj zmiennej globalnie. Jeżeli poprzedni obraz zawiera starsze
+moduły sprzątania, w tym trybie `--retirement-helper-image` wymaga pełnego
+ID zaufanego lokalnego obrazu z obiema aktualnymi wersjami. Plan przypina
+oryginalny i wybrany obraz. Kontrola SHA-256 plików pozostaje obowiązkowa.
 
 Opcjonalny ostatni argument `true` recepty `docker-dev-restart-idle` przekazuje
 istniejący tryb `--allow-prepared-session`. Pozwala zachować nigdy niewykonane,
