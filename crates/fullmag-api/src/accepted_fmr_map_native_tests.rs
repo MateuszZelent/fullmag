@@ -87,7 +87,9 @@ fn run_native_relax(
     directory: &Path,
     stage: &str,
 ) -> FemRelaxStageHandoff {
-    let result = fullmag_runner::run_planned_problem(problem, plan, 0.0, directory)
+    // The native dispatch requires a positive horizon, including for PG-BB.
+    // The torque criterion and max_steps above control the minimization.
+    let result = fullmag_runner::run_planned_problem(problem, plan, 1e-9, directory)
         .expect("native P1 Relax must run");
     assert_eq!(result.status, fullmag_runner::RunStatus::Completed);
     let completion = result.completion.as_ref().expect("native Relax completion");
@@ -192,7 +194,7 @@ fn run_native_response(
     .unwrap();
     let started = std::time::Instant::now();
     let result = fullmag_runner::run_planned_problem_with_artifact_identity(
-        &problem, &bound, 0.0, directory, &identity,
+        &problem, &bound, 1e-9, directory, &identity,
     )
     .expect("native P1 frequency response must run");
     assert_eq!(result.status, fullmag_runner::RunStatus::Completed);
@@ -220,7 +222,7 @@ fn run_native_response(
         let residual = point["relative_residual_l2_norm"]
             .as_f64()
             .expect("native residual");
-        assert!(residual.is_finite() && residual >= 0.0);
+        assert!((0.0..=1e-3).contains(&residual), "unconverged native point: {residual}");
     }
     eprintln!(
         "{stage}: {} points in {:?}",
@@ -282,6 +284,33 @@ fn fmr_map_native_p1_two_fields_two_bands() {
                 &root.path().join(format!("rf-{field_index}-{band}")),
                 &stage,
             );
+            if band == 0 {
+                // Starting a fresh Krylov history at index 76 must preserve
+                // the response, including the first point after the split.
+                let mut split = Vec::new();
+                for (part, indices) in [0..76, 76..151].into_iter().enumerate() {
+                    split.extend(run_native_response(
+                        base,
+                        handoff,
+                        m0,
+                        indices.map(|i| 1e9 + f64::from(i) * 1e7).collect(),
+                        &root.path().join(format!("split-{field_index}-{part}")),
+                        &format!("split:{field_index}:{part}"),
+                    ));
+                }
+                assert_eq!(split.len(), points.len());
+                let mut peak = 0.0_f64;
+                let mut max_error = 0.0_f64;
+                for (unsplit, segmented) in points.iter().zip(&split) {
+                    assert_eq!(unsplit["frequency_hz"], segmented["frequency_hz"]);
+                    let reference = unsplit["absorbed_power_density"].as_f64().unwrap();
+                    let actual = segmented["absorbed_power_density"].as_f64().unwrap();
+                    peak = peak.max(reference);
+                    max_error = max_error.max((actual - reference).abs());
+                }
+                eprintln!("field={field_index} 151 vs 76 + 75 max error over peak {:e}", max_error / peak);
+                assert!(peak > 0.0 && max_error < 2e-3 * peak);
+            }
             boundary_points.push(if band == 0 {
                 points.last().unwrap().clone()
             } else {

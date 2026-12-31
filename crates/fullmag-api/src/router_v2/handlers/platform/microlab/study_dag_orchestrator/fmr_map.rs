@@ -30,6 +30,7 @@ pub(crate) struct FmrMap {
     slots: HashMap<String, Slot>,
     rows: Mutex<Vec<Row>>,
     registration: std::sync::OnceLock<fmr_journal::Registration>,
+    finalized: std::sync::atomic::AtomicBool,
 }
 
 fn persist(dir: &Path, name: &str, data: &[u8]) -> Result<(), String> {
@@ -160,6 +161,7 @@ impl FmrMap {
             slots,
             rows: Mutex::new(vec![Row::default(); visits]),
             registration: Default::default(),
+            finalized: std::sync::atomic::AtomicBool::new(false),
         })))
     }
 
@@ -197,6 +199,7 @@ impl FmrMap {
             slots: self.slots.clone(),
             rows: Mutex::new(rows),
             registration: Default::default(),
+            finalized: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -499,6 +502,18 @@ impl FmrMap {
         if let Some(registration) = self.registration.get() {
             registration.finish(detail, &self.snapshot()?)?;
         }
+        self.finalized.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn is_finalized(&self) -> bool {
+        self.finalized.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn sync_confirmed_releases(&self, detail: &MicroLabPoolDetail) -> Result<(), ApiError> {
+        if let Some(registration) = self.registration.get() {
+            registration.sync_confirmed_releases(detail)?;
+        }
         Ok(())
     }
 
@@ -589,6 +604,7 @@ impl FmrMap {
             slots,
             rows: Mutex::new(rows),
             registration: Default::default(),
+            finalized: std::sync::atomic::AtomicBool::new(true),
         });
         recovered.verify_chunks(&output.join(&recovered.directory))?;
         Ok(recovered)

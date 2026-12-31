@@ -900,6 +900,44 @@ fn pipelined_frequency_bands_preserve_grid_and_continuation() {
 }
 
 #[test]
+fn frequency_bands_respect_index_capacity_and_preserve_every_sample() {
+    use fullmag_plan::sweep_invalidation::{
+        expand_sweep_execution_dag_with_frequency_band_limit, slice_sweep_frequency_band,
+    };
+
+    for (count, limit, sizes) in [
+        (1, None, vec![1]),
+        (150, None, vec![150]),
+        (151, None, vec![151]),
+        (151, Some(76), vec![76, 75]),
+        (252, None, vec![252]),
+        (253, None, vec![127, 126]),
+        (301, None, vec![151, 150]),
+    ] {
+        let frequencies: Vec<_> = (0..count).map(|i| 1e9 + f64::from(i) * 1e7).collect();
+        let node = pipelined_frequency_scan(json!(frequencies), None);
+        let StudyPipelineNode::Primitive(stage) = &node.children[1] else {
+            panic!("expected an RF stage")
+        };
+        let dag = expand_sweep_execution_dag_with_frequency_band_limit(&node, limit).unwrap();
+        for case in 0..2 {
+            let mut observed = Vec::new();
+            let mut lengths = Vec::new();
+            for entry in dag.dag_nodes.iter().filter(|n| n.case_index == case && n.stage_id == "rf") {
+                let band = entry.frequency_band.as_ref().unwrap();
+                assert_eq!(band.start_index, observed.len());
+                let payload = slice_sweep_frequency_band(&stage.payload, band).unwrap();
+                let values = payload["frequency_values_hz"].as_array().unwrap();
+                lengths.push(values.len());
+                observed.extend(values.iter().map(|value| value.as_f64().unwrap()));
+            }
+            assert_eq!(lengths, sizes);
+            assert_eq!(observed, frequencies);
+        }
+    }
+}
+
+#[test]
 fn frequency_bands_support_csv_scalar_direct_and_resource_limits() {
     use fullmag_plan::sweep_invalidation::{
         expand_sweep_execution_dag_with_frequency_band_limit, slice_sweep_frequency_band,

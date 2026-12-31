@@ -298,7 +298,7 @@ impl LocalPoolControlDriver {
                 State(self.service.state.clone()),
                 Path(id.clone()),
                 Query(crate::schemas::session_files::DeleteSessionQuery {
-                    purge_files: Some(true),
+                    purge_files: Some(false),
                 }),
             )
             .await
@@ -338,7 +338,7 @@ impl Drop for LocalPoolControlDriver {
                         State(state.clone()),
                         Path(id),
                         Query(crate::schemas::session_files::DeleteSessionQuery {
-                            purge_files: Some(true),
+                            purge_files: Some(false),
                         }),
                     )
                     .await;

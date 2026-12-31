@@ -67,7 +67,7 @@ class StudySweepLoopRoundTripTests(unittest.TestCase):
                 study["external_field"] = [field_t, 0, 0]
                 study["stages"] = []
                 stage = copy.deepcopy(sweep["children"][1 if stage_kind == "relax" else 2])
-                study["study_pipeline"]["nodes"] = [stage]
+                study["study_pipeline"] = {"version": "study_pipeline.v1", "nodes": [stage]}
                 if frequencies is not None:
                     stage["payload"]["frequency_values_hz"] = frequencies
                     stage["payload"]["frequency_equilibrium_source"] = "provided"
@@ -81,7 +81,9 @@ class StudySweepLoopRoundTripTests(unittest.TestCase):
                     f"_fm.runtime_metadata('fmr_map', {metadata!r})\n"
                     f"exec(compile({source!r}, 'shard_scene.py', 'exec'), globals())"
                 )
-                (loaded_stage,) = _load(wrapper).stages
+                captured = _load(wrapper)
+                self.assertEqual(captured.study_pipeline_document()["version"], "study_pipeline.v1")
+                (loaded_stage,) = captured.stages
                 ir = loaded_stage.to_ir(
                     requested_backend="fem", execution_mode="strict", execution_precision="double",
                     include_geometry_assets=False, script_source=wrapper,

@@ -176,6 +176,43 @@ impl Registration {
         ))
     }
 
+    // A live pool may confirm a previously unconfirmed release after its
+    // terminal snapshot was saved. Update only matching worker receipts.
+    pub(super) fn sync_confirmed_releases(&self, live: &MicroLabPoolDetail) -> Result<(), ApiError> {
+        let mut conn = connect(&self.path, true)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(unavailable)?;
+        let bytes: Vec<u8> = tx.query_row(
+            "SELECT detail FROM fmr_runs WHERE pool_id=?1 AND request_id=?2 AND detail IS NOT NULL",
+            params![&live.pool_id, self.request_id.to_string()],
+            |row| row.get(0),
+        ).map_err(unavailable)?;
+        let mut saved: MicroLabPoolDetail = decode(&bytes)?;
+        if !saved.status.is_terminal() || saved.pool_id != live.pool_id {
+            return Err(unavailable("FMR release receipt identity mismatch"));
+        }
+        let mut changed = false;
+        for worker in &mut saved.workers {
+            if worker.status != "release_unconfirmed" { continue; }
+            if let Some(current) = live.workers.iter().find(|current|
+                current.slot == worker.slot && current.task_id == worker.task_id
+                    && current.task_id.is_some()
+                    && matches!(current.status.as_str(), "released" | "cancelled"))
+            {
+                worker.status = current.status.clone();
+                worker.last_error = current.last_error.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            tx.execute(
+                "UPDATE fmr_runs SET detail=?1 WHERE pool_id=?2 AND request_id=?3",
+                params![encode(&saved)?, &live.pool_id, self.request_id.to_string()],
+            ).map_err(unavailable)?;
+        }
+        tx.commit().map_err(unavailable)
+    }
+
     pub(super) fn finish(
         &self,
         detail: &MicroLabPoolDetail,

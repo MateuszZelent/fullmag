@@ -24,7 +24,7 @@ use fullmag_application::ProposedBisectionPoint;
 use fullmag_authoring::{
     PrimitiveStageNode, SceneDocument, ScriptBuilderThermalNoiseState, StudyPipelineDocument,
     StudyPipelineNode, StudyPrimitiveStageKind, SweepAxisSpec, SweepInvalidationScope,
-    SweepLoopNode, SweepStatePolicy, STUDY_PIPELINE_VERSION_V3,
+    SweepLoopNode, SweepStatePolicy,
 };
 use fullmag_plan::sweep_invalidation::{
     expand_sweep_execution_dag, expand_sweep_execution_dag_with_frequency_band_limit,
@@ -1574,12 +1574,16 @@ pub fn materialize_shard_scene_document(
             _ => {}
         }
     }
+    let has_assignments = stage.payload.contains_key("magnetization_assignments")
+        || stage.payload.contains_key("stage_magnetization_assignments");
     pipeline_nodes.push(StudyPipelineNode::Primitive(stage));
 
     // 5. Replace study_pipeline / stages with the isolated shard pipeline.
     shard_scene.study.stages.clear();
     shard_scene.study.study_pipeline = Some(StudyPipelineDocument {
-        version: STUDY_PIPELINE_VERSION_V3.to_string(),
+        // The loop is fully expanded. The single-stage capture contract
+        // uses v2 for authored assignments and v1 for ordinary stages.
+        version: if has_assignments { "study_pipeline.v2" } else { "study_pipeline.v1" }.into(),
         nodes: pipeline_nodes,
     });
 
@@ -2562,6 +2566,15 @@ fn build_plan_and_dag<'a>(
 
     let fmr_frequency_bands = fmr_plan(scene, sweep_node, &dag)?;
     let selected_cases_count = selected_case_ids.len();
+    if !fmr_frequency_bands.is_empty() && req.retry_case_ids.is_some()
+        && selected_cases_count != total_cases
+    {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "microlab_fmr_retry_requires_checkpoint",
+            "A partial FMR sweep requires a verified checkpoint. Use POST /v2/platform/microlab/study-sweeps/runs/{pool_id}/retry.",
+        ));
+    }
     let dag_effective_max_parallelism = dag.effective_max_parallelism.max(1);
     let (effective_max_workers, clamping_reason) = if req.pilot_only {
         (1, Some("pilot_only_single_case".to_string()))
@@ -3275,6 +3288,18 @@ impl StudyDagOrchestrator {
         };
 
         let prev_detail = self.pool_detail(pool_id, owner_id)?;
+        let fmr_map = self.run_map(pool_id, owner_id)?;
+        if let Some(map) = &fmr_map {
+            // Cancelled may be visible before the slot tasks have joined and
+            // before the durable checkpoint is written.
+            if !map.is_finalized() || !fmr_retry_releases_confirmed(&prev_detail) {
+                return Err(ApiError::conflict_with_code(
+                    "microlab_fmr_reconciliation_required",
+                    "Wait for FMR worker cleanup. If release remains unconfirmed, reconcile the original pool before retrying.",
+                ));
+            }
+            map.sync_confirmed_releases(&prev_detail)?;
+        }
         if !prev_detail.status.is_terminal() {
             return Err(ApiError::conflict_with_code(
                 "microlab_study_sweep_still_running",
@@ -3517,7 +3542,7 @@ impl StudyDagOrchestrator {
             fmr_frequency_bands: orig_plan.fmr_frequency_bands.clone(),
         };
 
-        let fmr_map = self.run_map(pool_id, owner_id)?
+        let fmr_map = fmr_map
             .map(|map| map.for_retry(&selected_shards)).transpose()?;
         let shard_events: Arc<Mutex<Vec<(String, ShardStatus)>>> = Arc::new(Mutex::default());
         let events_for_hook = Arc::clone(&shard_events);
@@ -3590,6 +3615,16 @@ impl StudyDagOrchestrator {
         let record = runs.get(pool_id).filter(|r| r.owner_id == owner_id)?;
         record.last_shard_events.lock().ok().map(|v| v.clone())
     }
+}
+
+fn fmr_retry_releases_confirmed(detail: &MicroLabPoolDetail) -> bool {
+    detail.status.is_terminal()
+        && detail.shards.iter().all(|shard| shard.status.is_terminal())
+        && detail.workers.iter().all(|worker| match worker.status.as_str() {
+            "released" | "cancelled" => true,
+            "failed" => worker.task_id.is_none(),
+            _ => false,
+        })
 }
 
 fn task_case_id(task: &PoolTaskSpec) -> &str {
@@ -4239,7 +4274,7 @@ mod tests {
         }))
         .unwrap();
         scene.study.study_pipeline = Some(StudyPipelineDocument {
-            version: STUDY_PIPELINE_VERSION_V3.to_string(),
+            version: fullmag_authoring::STUDY_PIPELINE_VERSION_V3.to_string(),
             nodes: vec![StudyPipelineNode::Sweep(sweep)],
         });
         scene
@@ -4279,6 +4314,44 @@ mod tests {
             "max_workers": 2, "num_cpus": 10, "memory_gb": 24, "time_limit": "01:00:00"
         })).unwrap();
         (scene, req)
+    }
+
+    #[test]
+    fn direct_partial_fmr_submission_requires_checkpoint() {
+        let (scene, mut req) = field_map_fixture();
+        let (_, pool, _) = compile_study_sweep_with_scenes(&scene, &req).unwrap();
+        req.retry_case_ids = Some(vec![task_case_id(&pool.tasks[0]).to_owned()]);
+        assert!(plan_study_sweep_dag(&scene, &req).is_err());
+    }
+
+    #[test]
+    fn fmr_retry_requires_terminal_shards_and_confirmed_worker_release() {
+        let mut detail: MicroLabPoolDetail = serde_json::from_value(serde_json::json!({
+            "pool_id":"p","name":"test","status":"cancelled","project_id":44,
+            "partition":"proxima-cpu","requested_device":"cpu","failure_policy":"continue_independent",
+            "max_workers":1,"num_cpus":10,"memory_gb":24,"time_limit":"01:00:00",
+            "total_tasks":0,"completed_tasks":0,"running_tasks":0,"failed_tasks":0,
+            "queued_tasks":0,"output_directory":"/results","shards":[],
+            "workers":[{"slot":0,"task_id":17,"status":"release_unconfirmed"}],
+            "created_at_ms":1,"updated_at_ms":2
+        })).unwrap();
+        assert!(!fmr_retry_releases_confirmed(&detail));
+        detail.workers[0].status = "cancelling".into();
+        assert!(!fmr_retry_releases_confirmed(&detail));
+        detail.workers[0].status = "submission_unconfirmed".into();
+        detail.workers[0].task_id = None;
+        let mut tasks = Vec::new();
+        super::super::pools::mark_worker_cancelling(&mut detail.workers[0], false, &mut tasks);
+        assert!(tasks.is_empty());
+        assert_eq!(detail.workers[0].status, "submission_unconfirmed");
+        assert!(!fmr_retry_releases_confirmed(&detail));
+        detail.workers[0].task_id = Some(17);
+        detail.workers[0].status = "failed".into();
+        assert!(!fmr_retry_releases_confirmed(&detail));
+        detail.workers[0].status = "cancelled".into();
+        assert!(fmr_retry_releases_confirmed(&detail));
+        detail.workers[0].status = "released".into();
+        assert!(fmr_retry_releases_confirmed(&detail));
     }
 
     #[test]
@@ -4454,6 +4527,13 @@ mod tests {
         assert_eq!(preview.total_dag_shards, 6);
         assert_eq!(preview.stages_per_case, 3);
         assert!(scenes.iter().all(|scene| scene.study.shared_domain_mesh.build_requested == Some(true)));
+        for shard in &scenes {
+            let pipeline = shard.study.study_pipeline.as_ref().unwrap();
+            assert_eq!(pipeline.version, "study_pipeline.v1");
+            assert!(matches!(pipeline.nodes.as_slice(), [StudyPipelineNode::Primitive(_)]));
+        }
+        assert_eq!(scene.study.study_pipeline.as_ref().unwrap().version,
+            fullmag_authoring::STUDY_PIPELINE_VERSION_V3);
         assert_eq!(preview.fmr_frequency_bands[0].last_hz, 2.5e9);
         assert_eq!(preview.fmr_frequency_bands[1].first_hz, 2.51e9);
         assert_eq!(preview.fmr_frequency_bands[1].last_hz, 4e9);

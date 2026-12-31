@@ -873,7 +873,12 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
                 Err(_) => "Lost the response from the MicroLab queue.".to_string(),
             };
             if !self.temporary_engine {
-                return Err(message.into());
+                // A lost or incomplete reply may still have created the task.
+                // Keep only the request identity for reconciliation.
+                return Err(SubmissionError {
+                    message,
+                    unresolved: Some(serde_json::json!({"request_id": request_id})),
+                });
             }
             // Only a read is safe after an ambiguous response. Never enqueue
             // another allocation speculatively, including on an HTTP timeout.
@@ -1344,14 +1349,7 @@ impl PoolManager {
                             }
                         }
                         for worker in &mut guard.workers {
-                            // Local workers must submit stop and finish their
-                            // shard cleanup before their session is released.
-                            if let Some(tid) = worker.task_id.filter(|_| !entry.driver.is_local()) {
-                                tasks_to_cancel.push(tid);
-                            }
-                            if !matches!(worker.status.as_str(), "released" | "cancelled") {
-                                worker.status = "cancelling".to_string();
-                            }
+                            mark_worker_cancelling(worker, entry.driver.is_local(), &mut tasks_to_cancel);
                         }
                         guard.recompute_status();
                     }
@@ -1384,6 +1382,7 @@ impl PoolManager {
                             guard.touch();
                         }
                     }
+                    sync_fmr_release_receipts(&entry_clone);
                 }
                 if let Some(sessions) = sessions {
                     sessions.invalidate_history_cache(user_id);
@@ -1819,6 +1818,10 @@ impl PoolManager {
             if let Some(detail) = detail {
                 if fmr.finish(&detail).is_err() {
                     tracing::error!(pool_id = %pool_id_for_hook, "FMR checkpoint failed. Reconcile this pool before resubmission.");
+                } else {
+                    // A concurrent cancellation may have confirmed release while
+                    // the terminal checkpoint was being written.
+                    sync_fmr_release_receipts(&entry);
                 }
             }
         }
@@ -1885,8 +1888,15 @@ impl PoolManager {
             Err(err) => {
                 if let Ok(mut guard) = entry.inner.lock() {
                     if let Some(w) = guard.workers.get_mut(slot) {
-                        w.status = "failed".to_string();
-                        w.last_error = workspace::redact_and_truncate(Some(err.message), 256);
+                        if entry.fmr_map.is_some() && err.unresolved.is_some() {
+                            w.status = "submission_unconfirmed".into();
+                            w.last_error = Some(format!(
+                                "Submission {request_id} is unconfirmed. Reconcile the original reservation before retrying."
+                            ));
+                        } else {
+                            w.status = "failed".to_string();
+                            w.last_error = workspace::redact_and_truncate(Some(err.message), 256);
+                        }
                     }
                     guard.touch();
                 }
@@ -2264,7 +2274,9 @@ impl PoolManager {
         let released = entry.driver.cancel_worker(token,owner,task).await;
         self.invalidate_owner_history(owner);
         match released {
-            Ok(()) => self.mark_worker_finished(entry,slot,status,error),
+            Ok(()) => self.mark_worker_finished(
+                entry, slot, if entry.fmr_map.is_some() && status == "failed" { "released" } else { status }, error,
+            ),
             Err(reason) => {
                 let message = format!("Task #{task} release unconfirmed: {reason}. {}",error.unwrap_or_default());
                 self.mark_worker_finished(entry,slot,"release_unconfirmed",Some(message));
@@ -3645,6 +3657,27 @@ fn propagate_blocked_dependencies(
         }
     }
     transitioned
+}
+
+pub(super) fn mark_worker_cancelling(worker: &mut PoolWorkerStatus, local: bool, tasks: &mut Vec<u64>) {
+    // An unconfirmed submission has no task ID that can be cancelled.
+    if worker.status == "submission_unconfirmed" { return; }
+    // Local workers finish their shard cleanup before their session is released.
+    if let Some(task) = worker.task_id.filter(|_| !local) {
+        tasks.push(task);
+    }
+    if !matches!(worker.status.as_str(), "released" | "cancelled") {
+        worker.status = "cancelling".into();
+    }
+}
+
+fn sync_fmr_release_receipts(entry: &PoolEntry) {
+    let Some(map) = &entry.fmr_map else { return; };
+    if !map.is_finalized() { return; }
+    let Some(detail) = entry.inner.lock().ok().map(|guard| guard.detail()) else { return; };
+    if let Err(error) = map.sync_confirmed_releases(&detail) {
+        tracing::warn!(pool_id = %detail.pool_id, %error, "FMR release receipt synchronization failed");
+    }
 }
 
 fn notify_shard_hook(entry: &PoolEntry, pool_id: &str, completed: &[PoolShardStatus]) {

@@ -1,3 +1,6 @@
+#[path = "microlab_study_dag_orchestrator/fmr_parallel.rs"]
+mod fmr_parallel;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -89,6 +92,7 @@ struct SharedTestHarness {
     return_fallback_used: AtomicBool,
     per_shard_delay_ms: AtomicU64,
     pipelined_barrier: Option<Arc<PipelinedOverlapBarrier>>,
+    fmr: Option<Arc<fmr_parallel::Harness>>,
 }
 
 impl SharedTestHarness {
@@ -104,6 +108,7 @@ impl SharedTestHarness {
             return_fallback_used: AtomicBool::new(false),
             per_shard_delay_ms: AtomicU64::new(0),
             pipelined_barrier: None,
+            fmr: None,
         })
     }
 }
@@ -116,6 +121,8 @@ struct FakeWorkerSession {
     device: String,
     files: HashMap<String, Vec<u8>>,
     solve_failed: Option<String>,
+    fmr_imported: Option<fmr_parallel::Imported>,
+    fmr_output: Option<serde_json::Value>,
 }
 
 struct FakeWorkerServerState {
@@ -171,10 +178,14 @@ async fn spawn_fake_worker_server(
                     sess.case_id.clear();
                     sess.stage_id.clear();
                     sess.solve_failed = None;
+                    sess.fmr_imported = None;
+                    sess.fmr_output = None;
                     Ok::<_, StatusCode>((
                         StatusCode::CREATED,
                         [(SESSION_SCOPE_HEADER, "session=s1&epoch=1&request_scope_epoch=1")],
-                        Json(json!({"session_id": "s1"})),
+                        Json(json!({"session_id": "s1", "status": {
+                            "portable_fem_relax_handoff_ready": true
+                        }})),
                     ))
                 }
             }),
@@ -236,6 +247,8 @@ async fn spawn_fake_worker_server(
                                     serde_json::from_slice::<serde_json::Value>(&data)
                                 {
                                     let mut sess = st.session.lock().unwrap();
+                                    sess.fmr_imported = None;
+                                    sess.fmr_output = None;
                                     sess.case_id = params["case_id"]
                                         .as_str()
                                         .unwrap_or("")
@@ -345,6 +358,15 @@ async fn spawn_fake_worker_server(
                             received,
                         )
                     };
+
+                    let is_fmr = st.session.lock().unwrap().files
+                        .get("fullmag_shard_parameters.json")
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+                        .is_some_and(|p| p["fmr_map"] == true);
+                    if is_fmr {
+                        fmr_parallel::execute(&st).await?;
+                        return Ok(Json(json!({"accepted": true, "command_id": "cmd-1"})));
+                    }
 
                     // Optional pipelined overlap barrier to deterministically prove
                     // case_0000::eigen executes concurrently with case_0001::relax.
@@ -594,7 +616,8 @@ async fn spawn_fake_worker_server(
                 },
             ),
         )
-        .with_state(state);
+        ;
+    let router = fmr_parallel::routes(router).with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1085,6 +1108,7 @@ async fn pipelined_continuation_streams_relaxed_states_into_parallel_eigenmode_w
         return_fallback_used: AtomicBool::new(false),
         per_shard_delay_ms: AtomicU64::new(0),
         pipelined_barrier: Some(barrier.clone()),
+        fmr: None,
     });
 
     let mut endpoints = Vec::new();
