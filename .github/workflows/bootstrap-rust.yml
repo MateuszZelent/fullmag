@@ -128,6 +128,7 @@ jobs:
           cargo test --locked -p fullmag-fdm-demag --test bloch_slab || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::fdm_bloch_slab_plans_signed_magnetic_spectrum_and_rejects_gpu_or_kz -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::fdm_bloch_slab_rejects_material_owned_dmi_and_anisotropy -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::fem_auto_uses_rk23_for_weakly_damped_waveguides -- --exact || failed=1
           cargo test --locked -p fullmag-runner --lib fdm::bloch_slab_eigen::tests || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::fdm_bloch_slab_runs_signed_path_and_publishes_kittel_spectrum -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::fdm_bloch_slab_rejects_an_explicit_native_hpc_request -- --exact || failed=1

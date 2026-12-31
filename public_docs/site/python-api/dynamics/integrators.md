@@ -16,10 +16,10 @@ Choose the time integrator with `LLG.integrator` or `study.solver(integrator=...
 
 For LLG time evolution, `auto` normally selects RK45. On FEM CPU and GPU it selects RK23 when all these conditions hold.
 
-- The step is adaptive. Exchange is active and the solver evaluates demagnetization at each distinct stage state.
-- Each material has scalar bulk damping $0 < \alpha \le 0.01$. No field or enabled region overrides damping.
-- Each magnet has an enabled face absorber in the object frame without a region mask. The extra damping in that layer does not count towards the bulk limit.
-- The study has no thermal noise, spin torque, spin transport, mechanics or coupling between objects.
+- The step is adaptive with an error limit (`max_err`, or `atol + rtol`) of at least $10^{-6}$. Exchange is active and the solver evaluates demagnetization at each distinct stage state.
+- The material of each magnet has scalar bulk damping $0 < \alpha \le 0.01$. No field or enabled region overrides damping.
+- Each magnet has an enabled face absorber in the object frame without a region mask, with `max_damping` above 0.01. The extra damping in that layer does not count towards the bulk limit.
+- The study has no thermal noise, spin torque, spin or charge transport, tunnel barrier, external circuit, exchange bias, mechanics or coupling between objects. A microwave antenna field is allowed.
 
 To keep RK45, set `integrator="rk45"` in the same `study.solver(...)` call. This rule leaves fixed steps, FDM, relaxation, hysteresis and LLB unchanged.
 

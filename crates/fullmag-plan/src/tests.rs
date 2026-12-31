@@ -10551,6 +10551,46 @@ fn fem_auto_uses_rk23_for_weakly_damped_waveguides() {
     assert_eq!(resolve(&ir, BackendTarget::Fem), rk45);
     ir.energy_terms.push(demag);
 
+    // Only the materials of the magnets count.
+    let mut catalog = ir.clone();
+    let mut unused = catalog.materials[0].clone();
+    unused.name = "unused".into();
+    unused.damping = 0.5;
+    catalog.materials.push(unused);
+    assert_eq!(resolve(&catalog, BackendTarget::Fem), rk23);
+
+    // RK23 is measured only for error limits of 1e-6 and looser.
+    for (atol, expected) in [(1e-5, rk23), (1e-6, rk23), (1e-7, rk45)] {
+        let mut limit = ir.clone();
+        let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut limit.study else {
+            unreachable!()
+        };
+        dynamics.adaptive_timestep_mut().as_mut().unwrap().atol = atol;
+        assert_eq!(resolve(&limit, BackendTarget::Fem), expected, "{atol}");
+    }
+
+    // An absorber must damp more than a weakly damped bulk.
+    for (max_damping, frame, expected) in [
+        (0.5, "object", rk23),
+        (0.01, "object", rk45),
+        (0.0, "object", rk45),
+        (0.5, "universe", rk45),
+    ] {
+        let mut legacy = ir.clone();
+        legacy.magnets[0].absorbing_boundary = Some(
+            serde_json::from_value(serde_json::json!({
+                "total_width_m": 2e-9, "ramp_width_m": 2e-9, "max_damping": max_damping,
+                "faces": ["x-", "x+"], "profile": "linear", "frame": frame
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            resolve(&legacy, BackendTarget::Fem),
+            expected,
+            "{max_damping} {frame}"
+        );
+    }
+
     let mut explicit = ir.clone();
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut explicit.study else {
         unreachable!()
