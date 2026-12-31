@@ -986,7 +986,7 @@ class BackendPackageTests(unittest.TestCase):
                 prepare.assert_not_called()
                 space_preflight.assert_not_called()
                 rotate.assert_not_called()
-                publish.assert_called_once_with(package)
+                publish.assert_called_once_with(package, recovering=True, previous=provenance.read_bytes())
                 serve.assert_called_once_with([])
                 self.assertFalse(
                     list(
@@ -997,6 +997,62 @@ class BackendPackageTests(unittest.TestCase):
             finally:
                 backend.PACKAGE_ROOT = original_package_root
                 backend.PROVENANCE_PATH = original_provenance_path
+
+    def test_cache_hit_replays_only_exact_same_pid_provenance_temporary(self):
+        for variant in ("exact", "partial", "linked"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                build = root / "build"
+                build.mkdir()
+                package, records = self._published_package(root)
+                manifest_path, manifest = self._live_manifest(root)
+                toolchain = self._toolchain_fixture()
+                backend._write_json(
+                    package / "backend-build-receipt.json",
+                    self._receipt_for_manifest(records, manifest, toolchain),
+                    "test backend build receipt",
+                )
+                control = root / "control" / "backend"
+                control.mkdir(parents=True)
+                provenance = control / "runtime-provenance.json"
+                with (
+                    patch.object(backend, "PACKAGE_ROOT", package),
+                    patch.object(backend, "BACKEND_CONTROL_ROOT", control),
+                    patch.object(backend, "PROVENANCE_PATH", provenance),
+                    patch.dict(os.environ, {"FULLMAG_BACKEND_CARGO_PROFILE": "backend-dev",
+                                            "FULLMAG_RUNTIME_IMAGE_ID": toolchain["image_id"]}),
+                    patch.object(backend, "_toolchain_identity", return_value=(toolchain["image_id"], toolchain)),
+                    patch.object(backend, "_capture_start_manifest", return_value=manifest_path),
+                    patch.object(backend, "_serve", return_value=0),
+                ):
+                    backend._publish_runtime_provenance(package)
+                    previous = provenance.read_bytes()
+                    replace = os.replace
+
+                    def interrupt(source, target):
+                        if Path(target) == provenance:
+                            raise KeyboardInterrupt("cache-hit provenance publication interrupted")
+                        return replace(source, target)
+
+                    with patch.object(os, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+                        backend.main(["start", "--build-root", str(build)])
+                    temporary = provenance.with_name(f".{provenance.name}.{os.getpid()}.tmp")
+                    self.assertTrue(temporary.is_file())
+                    if variant == "partial":
+                        temporary.write_bytes(b"partial foreign record")
+                    elif variant == "linked":
+                        os.link(temporary, root / "foreign-link")
+                    pending = temporary.read_bytes()
+                    result = backend.main(["start", "--build-root", str(build)])
+                    self.assertEqual(provenance.read_bytes(), previous)
+                    if variant == "exact":
+                        self.assertEqual(result, 0)
+                        self.assertFalse(temporary.exists())
+                    else:
+                        self.assertNotEqual(result, 0)
+                        self.assertEqual(temporary.read_bytes(), pending)
+                        if variant == "linked":
+                            self.assertEqual((root / "foreign-link").read_bytes(), pending)
 
     def test_start_rejects_known_insufficient_cache_before_prepare(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3269,6 +3325,50 @@ class BackendPackageTests(unittest.TestCase):
             )
             self.assertFalse(empty_candidate.exists())
 
+    def test_preflight_recovers_only_a_valid_pending_journal_temporary(self):
+        for state in ("prepared", "committed"):
+            for fault in ("valid", "corrupt", "linked", "duplicate", "changed"):
+                with self.subTest(state=state, fault=fault), tempfile.TemporaryDirectory() as directory:
+                    package, build, control, candidate, old, ready = self._ready_rotation_fixture(
+                        Path(directory), ".backend-package-candidate-journal-replay"
+                    )
+                    journal = control / backend.PACKAGE_ROTATION_JOURNAL_NAME
+                    replace = os.replace
+
+                    def interrupt(source, target):
+                        if target == journal and json.loads(source.read_bytes())["state"] == state:
+                            raise KeyboardInterrupt("synced before journal rename")
+                        return replace(source, target)
+
+                    with patch.object(os, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+                        backend._rotate_package(package, candidate, control, old[2], old[1], ready)
+                    temporary = control / f".{journal.name}.{os.getpid()}.tmp"
+                    if fault == "corrupt":
+                        temporary.write_bytes(b"{}")
+                    elif fault == "linked":
+                        os.link(temporary, Path(directory) / "extra")
+                    elif fault == "duplicate":
+                        (control / f".{journal.name}.{os.getpid()+1}.tmp").write_bytes(temporary.read_bytes())
+                    elif fault == "changed":
+                        (package / "bin/foreign").write_bytes(b"keep")
+
+                    def restart():
+                        backend._recover_package_start(package, build)
+
+                    if fault == "valid":
+                        restart()
+                        restart()
+                        self.assertFalse(temporary.exists() or journal.exists())
+                        self.assertEqual((package / "backend-build-receipt.json").read_bytes(),
+                                         old[1] if state == "prepared" else ready)
+                    else:
+                        before = temporary.read_bytes()
+                        with self.assertRaises(backend.BackendBuildError):
+                            restart()
+                        self.assertEqual(temporary.read_bytes(), before)
+                        if fault == "changed":
+                            self.assertEqual((package / "bin/foreign").read_bytes(), b"keep")
+
     def test_rotation_journal_recovers_crash_before_first_rename(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -3295,7 +3395,9 @@ class BackendPackageTests(unittest.TestCase):
             self.assertTrue(journal.is_file())
             backend._recover_pending_package_rotation(package, control, build_root)
             self.assertFalse(journal.exists())
-            self.assertFalse(candidate.exists())
+            backend._validate_candidate_marker(candidate, package, build_root, state="ready")
+            recovered = backend._validated_package(candidate, "ready after rollback", exclude_candidate_marker=True)
+            self.assertEqual(recovered[1], candidate_bytes)
             self.assertEqual((package / "bin/fullmag-bin").read_bytes(), b"package\n")
             self.assertEqual(tuple((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()), ())
 
@@ -3331,7 +3433,9 @@ class BackendPackageTests(unittest.TestCase):
             self.assertGreaterEqual(calls, 2)
             backend._recover_pending_package_rotation(package, control, build_root)
             self.assertFalse((control / backend.PACKAGE_ROTATION_JOURNAL_NAME).exists())
-            self.assertFalse(candidate.exists())
+            backend._validate_candidate_marker(candidate, package, build_root, state="ready")
+            recovered = backend._validated_package(candidate, "ready after rollback", exclude_candidate_marker=True)
+            self.assertEqual(recovered[1], candidate_bytes)
             self.assertEqual(
                 tuple((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()), ()
             )
@@ -3374,7 +3478,9 @@ class BackendPackageTests(unittest.TestCase):
             self.assertGreaterEqual(calls, 2)
             backend._recover_pending_package_rotation(package, control, build_root)
             self.assertFalse((control / backend.PACKAGE_ROTATION_JOURNAL_NAME).exists())
-            self.assertFalse(candidate.exists())
+            backend._validate_candidate_marker(candidate, package, build_root, state="ready")
+            recovered = backend._validated_package(candidate, "ready after rollback", exclude_candidate_marker=True)
+            self.assertEqual(recovered[1], candidate_bytes)
             self.assertEqual(
                 tuple((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()), ()
             )
@@ -3419,11 +3525,85 @@ class BackendPackageTests(unittest.TestCase):
             self.assertGreaterEqual(calls, 2)
             backend._recover_pending_package_rotation(package, control, build_root)
             self.assertFalse((control / backend.PACKAGE_ROTATION_JOURNAL_NAME).exists())
-            self.assertFalse(candidate.exists())
+            backend._validate_candidate_marker(candidate, package, build_root, state="ready")
+            recovered = backend._validated_package(candidate, "ready after rollback", exclude_candidate_marker=True)
+            self.assertEqual(recovered[1], candidate_bytes)
             self.assertEqual(
                 {child.name for child in package.iterdir()},
                 {backend.PACKAGE_DEVELOPMENT_DIRNAME},
             )
+
+    def test_rotation_cleanup_preserves_file_added_to_empty_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backup = Path(directory) / "backup"
+            backup.mkdir()
+            inspect = backend._rotation_children
+
+            def add_after_inspection(root, name, **kwargs):
+                children = inspect(root, name, **kwargs)
+                (backup / "foreign").write_bytes(b"keep")
+                return children
+
+            with patch.object(backend, "_rotation_children", add_after_inspection):
+                with self.assertRaises(backend.BackendBuildError):
+                    backend._rotation_remove_empty_backup({"backup": str(backup)})
+            self.assertEqual((backup / "foreign").read_bytes(), b"keep")
+
+    def test_write_json_cannot_unlink_a_preexisting_temporary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "rotation.json"
+            other = output.with_name(f".rotation.json.{os.getpid()}.tmp")
+            other.write_bytes(b"belongs to another publisher")
+            with self.assertRaises(backend.BackendBuildError):
+                backend._write_json(output, {"key": "value"}, "metadata")
+            self.assertEqual(other.read_bytes(), b"belongs to another publisher")
+            self.assertFalse(output.exists())
+
+    def test_rotation_recovers_only_a_journal_bound_metadata_temporary(self):
+        for fault in ("valid", "corrupt", "linked", "duplicate", "unexpected", "nested", "current-changed"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                package, build, control, candidate, old, ready = self._ready_rotation_fixture(
+                    Path(directory), ".backend-package-candidate-metadata-replay"
+                )
+                replace = os.replace
+
+                def interrupt_before_metadata(source, target):
+                    if Path(target).name == "rotation.json":
+                        raise KeyboardInterrupt("metadata synced before rename")
+                    return replace(source, target)
+
+                with patch.object(os, "replace", interrupt_before_metadata), self.assertRaises(KeyboardInterrupt):
+                    backend._rotate_package(package, candidate, control, old[2], old[1], ready)
+                backup, = (control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()
+                temporary = backup / f".rotation.json.{os.getpid()}.tmp"
+                original = temporary.read_bytes()
+                published = backup / "rotation.json"
+                journal = control / backend.PACKAGE_ROTATION_JOURNAL_NAME
+                if fault == "valid":
+                    for _ in range(2):
+                        backend._recover_pending_package_rotation(package, control, build)
+                    self.assertFalse(journal.exists() or temporary.exists() or candidate.exists())
+                    self.assertEqual(published.read_bytes(), original)
+                    self.assertEqual((backup / "backend-build-receipt.json").read_bytes(), old[1])
+                    self.assertEqual((package / "backend-build-receipt.json").read_bytes(), ready)
+                    continue
+                if fault == "corrupt":
+                    temporary.write_bytes(original + b" ")
+                elif fault == "linked":
+                    os.link(temporary, Path(directory) / "foreign")
+                elif fault == "duplicate":
+                    (backup / f".rotation.json.{os.getpid()+1}.tmp").write_bytes(original)
+                elif fault == "unexpected":
+                    (backup / "foreign").write_bytes(b"do not touch")
+                elif fault == "nested":
+                    (package / "bin" / "foreign").write_bytes(b"keep")
+                else:
+                    (package / "backend-build-receipt.json").write_bytes(b"{}")
+                before = temporary.read_bytes(), journal.read_bytes()
+                with self.assertRaises(backend.BackendBuildError):
+                    backend._recover_pending_package_rotation(package, control, build)
+                self.assertEqual((temporary.read_bytes(), journal.read_bytes()), before)
+                self.assertFalse(published.exists())
 
     def test_rotation_journal_preserves_unknown_partition_without_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3783,6 +3963,39 @@ class BackendPackageTests(unittest.TestCase):
             self.assertEqual(environment["FULLMAG_DIRECT_COMPOSE"], "1")
             self.assertEqual(environment["FULLMAG_BACKEND_CARGO_PROFILE"], "backend-dev")
             self.assertEqual(environment["FULLMAG_RUNNER_WORKSPACE"], str(workspace))
+
+    @patch.dict(os.environ, {
+        backend.DEV_CUDA_ARCHITECTURES_ENV: "86-real",
+        "FULLMAG_DOCKER_DEVICE_ACCESS": "cpu",
+        "LD_LIBRARY_PATH": "/opt/fullmag-deps/lib",
+    })
+    def test_dev_link_and_contract_env_resolve_cpu_cuda_abi_without_changing_parent(self):
+        import entrypoint
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compat = root / "compat"
+            compat.mkdir()
+            native = {
+                "head_commit_full": "a" * 40,
+                "source_snapshot_dirty": False,
+                "source_snapshot_sha256": "b" * 64,
+            }
+
+            def build_env():
+                return backend._build_environment(root / "workspace", root, native, 1)
+
+            with patch.object(entrypoint, "CUDA_COMPATIBILITY_ROOT", compat):
+                (compat / "libcuda.so.1").touch()
+                env = build_env()
+                self.assertEqual(env["LD_LIBRARY_PATH"], f"/opt/fullmag-deps/lib:{compat}")
+                self.assertEqual(env["FULLMAG_DOCKER_DEVICE_ACCESS"], "cpu")
+                self.assertEqual(os.environ["LD_LIBRARY_PATH"], "/opt/fullmag-deps/lib")
+                (compat / "libcuda.so.1").unlink()
+                with self.assertRaisesRegex(backend.BackendBuildError, "CUDA compatibility"):
+                    build_env()
+                with patch.dict(os.environ, {"FULLMAG_DOCKER_DEVICE_ACCESS": "gpu"}):
+                    self.assertEqual(build_env()["LD_LIBRARY_PATH"], "/opt/fullmag-deps/lib")
 
     def test_release_profile_uses_separate_native_target_tree(self):
         with tempfile.TemporaryDirectory() as directory:

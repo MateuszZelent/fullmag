@@ -72,6 +72,14 @@ class DockerCpuAccessContract(unittest.TestCase):
                     "gpu", "required", "sha256:" + "a" * 64, "fullmag-test"
                 )
 
+    def test_podman_gpu_probe_requests_nvidia_cdi(self):
+        with patch("docker_dev_host.container_engine", return_value="podman"), \
+             patch.object(docker_dev, "_docker_capture") as run:
+            self.assertEqual(docker_dev._verify_docker_gpu_access(
+                "gpu", "required", "sha256:" + "a" * 64, "fullmag-test",
+            ), "gpu")
+        self.assertEqual(run.call_args.args[6:8], ("--device", "nvidia.com/gpu=all"))
+
     def test_group_gpu_probe_pins_the_toolchain_target_before_start(self):
         image = "sha256:" + "a" * 64
         with patch.object(docker_dev, "_docker_capture") as run:

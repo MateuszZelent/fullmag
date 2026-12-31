@@ -298,6 +298,31 @@ class StopUnadmittedTests(unittest.TestCase):
         with self.assertRaises(stop.StopUnadmittedError):
             stop._validate_frontend_stopped({"State": {"Running": False, "ExitCode": 137}})
 
+    def test_podman_stop_requires_a_fresh_matching_native_subpath_and_incarnation(self):
+        volume = {"Name": "control", "Driver": "local",
+                  "Labels": {"com.fullmag.compose.project": "fullmag-master"}}
+        mount = {"Destination": "/opt/fullmag/runtime-control", "Type": "volume",
+                 "Name": "control", "RW": True, "SubPath": "runtime-control"}
+        backend = {"Mounts": [mount], "HostConfig": {}, "Id": "c" * 64, "Image": "sha256:" + "1" * 64,
+                   "State": {"StartedAt": "fixed"}}
+        binding = SimpleNamespace(engine="podman")
+        with patch("docker_engine_inventory.current_engine", return_value=binding), \
+             patch("docker_engine_inventory.inspect_consumers") as inspect, \
+             patch.object(stop, "docker_capture", return_value=SimpleNamespace(
+                 stdout=json.dumps([volume]).encode())):
+            inspect.return_value.documents = (backend,)
+            self.assertEqual(stop._runtime_control_volume_mount(backend, "fullmag-master"),
+                             ("control", "runtime-control"))
+            inspect.assert_called_once_with(binding, ids=[backend["Id"]])
+            for drift in ({"State": {"StartedAt":"changed"}}, {"Mounts": [{**mount, "SubPath": ""}]},
+                          {"Mounts": [mount, {**mount, "Destination": mount["Destination"]+"/logs"}]}):
+                inspect.return_value.documents = ({**backend, **drift},)
+                with self.assertRaises(stop.StopUnadmittedError):
+                    stop._runtime_control_volume_mount(backend, "fullmag-master")
+            binding.engine = "docker"
+            with self.assertRaises(stop.StopUnadmittedError):
+                stop._runtime_control_volume_mount(backend, "fullmag-master")
+
     def test_runtime_control_mount_requires_the_compose_subpath(self):
         backend = {
             "Mounts": [{

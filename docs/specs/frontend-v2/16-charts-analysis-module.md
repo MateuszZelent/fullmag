@@ -1,8 +1,8 @@
 # Frontend v2 — Live Charts, Analysis, and Quick Chart
 
-**Status:** Implemented ownership contract; pure shadcn/ui Live Charts redesign, unified data plane, and Hybrid A+B Modular Analyze Studio implemented (browser qualification in Docker DEV pending)
+**Status:** Implemented ownership contract; pure shadcn/ui Live Charts redesign, unified data plane, and ADR 0096 Modular Analyze Studio + Analytical Model Library (Stage 1A–4 implemented; monolithic `analysis.postprocess` retired from active UI; acceptance evidence in `docs/architecture/analyze-studio-masterplan.md`)
 
-**Date:** 2026-11-26
+**Date:** 2026-12-30
 
 **Phase:** 6 — modules/parity; this document does not declare global cutover
 
@@ -13,18 +13,15 @@ lifecycle:
 
 | Surface | Owner and slot | Data intent | Lifecycle |
 |---|---|---|---|
-| **Live Charts** | `live-charts`, `viewport-main` (with Signal & Stage Browser in left Explorer rail tab `live-charts`) | Active-run scalar time series such as normalized magnetization, energies, torque, convergence, and adaptive step telemetry | Follows relevant resource revisions while active; can be paused explicitly; pairs in 50/50 Split Companion with `field-map` or `viewport-3d` |
-| **Analysis** | `analysis-plots` (`AnalyzeStudioHost`), `viewport-main` | Postprocessing of an **explicit selected dataset**, active/saved run, folder batch, or standalone `.zarr`/`.h5` trajectory | Loads only the selected identity via `AnalysisContextStore`; never adopts the active table tail; owns its exclusive internal Master–Detail split (`[Solo \| + 2D \| + 3D \| A vs B]`) |
+| **Live Charts** | `live-charts`, `viewport-main` with Signal & Stage Browser | Active-run scalar time series such as normalized magnetization, energies, torque, convergence, and adaptive step telemetry | Follows relevant resource revisions while visible and can be paused explicitly. |
+| **Analyze** | `analysis-plots` (`AnalyzeStudioHost`), `viewport-main` | Analysis of an **explicit selected dataset**, revisioned outputs or standalone analytical models | Loads only the chosen identity. The host owns the internal result split (`Solo`, `+ 2D`, `+ 3D`, `A vs B`). |
 | **Quick Chart** | `transport-footer`, `panel-bottom` | Compact view of one explicitly pinned table descriptor (pinned from Live Charts or Analysis) | Mounted only while its footer tab is active; coexists with the spatial viewport |
 
-The two center modules are active-only (and Live tabs may pair with a
-non-duplicate Live companion in `ViewportTabHost` while keeping at most one
-active `viewport-3d` WebGL context). `ViewportTabHost`'s `CURATED_SPLIT_PRESETS`
-are strictly Live-only (`3D + 2D`, `3D + Live Charts`, `2D + Live Charts`), and
-`LayoutController.validCompanion` swaps `primary ↔ companion` on Live tabs
-instead of closing the split; activating `Analysis` suspends any Live companion
-so `AnalyzeStudioHost` is the sole owner of its Master–Detail split (no dual
-split system, no `SavedResultsPlaybackViewport` hijack of `viewport-3d`).
+Visible center modules may pair through `ViewportTabHost` under
+[ADR 0091](../../adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md).
+The shell owns this outer split, focus and swapping. `AnalyzeStudioHost` owns
+only the space inside its panel. A surviving 3D view keeps its single WebGL
+context across a swap. Hidden charts release renderers and subscriptions.
 
 The center modules do not import one another's store, controller, or components.
 Quick Chart imports neither center module and does not select a center tab
@@ -83,9 +80,13 @@ persist scientific payloads.
 - **Trustworthy states, provenance badges, and safety (Decision 2B & Call E):**
   Missing, unsupported, degraded, stale, loading, refreshing, and ready states
   remain distinct; a background refresh retains the previous plot and does not
-  replace it with a blocking loading surface. Automatic analytic model layers
-  (Kalinikos–Slavin + DMI, Kittel, Gilbert) rendered from known material
-  parameters always carry an explicit **`ANALYTIC MODEL`** badge, a visibility
+  replace it with a blocking loading surface. Analytical model references
+  (Kittel / Smit–Beljers, Kalinikos–Slavin, Damon–Eshbach, Herring–Kittel,
+  Exchange-only, SAF Bilayer, Gilbert, Two-Magnon Arias–Mills, Thiele / Vortex
+  Gyration) are strictly opt-in (`analyticOverlayEnabled` defaults to `false`;
+  explicit `Link` / `Copy` / `Pin` bindings via the shared Analytical Model
+  Library) and always carry an explicit **`ANALYTIC MODEL`** badge, separate
+  `Validation Status` vs `Applicability Status`, a visibility
   toggle, and a clear click notice when no simulated spatial eigenmode exists;
   client-side stiffness estimates without solver terms are marked strictly
   `unsupported` or **`APPROXIMATE (Client)`**. Bulk `FMVP v5` mode loading is
@@ -139,7 +140,15 @@ Live Charts owns active-run time-series observation:
 Live Charts does not own postprocessing comparison datasets, artifact selection,
 the Quick Chart workspace store, or 3D viewport state.
 
-## 4. Analysis ownership and Hybrid A+B Modular Studio
+## 4. Analysis ownership
+
+[Analyze Studio](36-analyze-studio.md) defines the multi-instance target.
+The host selects an instance and its output revision. Opening a chart reads
+existing data. Each computation requires an explicit command. Analytical
+references are opt-in and a model can be evaluated without a simulation.
+The following Hybrid A+B details describe the starting point for migration.
+
+### Hybrid A+B implementation
 
 Analysis requires an explicit selected dataset, run, folder batch, or
 standalone `.zarr`/`.h5` identity bound in `AnalysisContextStore` before
@@ -291,8 +300,8 @@ Unit and architecture tests must prove:
   actions, Log Y scaling, Twin Y (`Y1 | Y2`) per-series assignment, and `Fit`
   clearing server-side fixed range;
 - retained-data background refresh and no idle or irrelevant-revision work;
-- independent module/store/import ownership, active-only center mounting,
-  Live-only `ViewportTabHost` splits (`primary ↔ companion` swap), zero
+- independent module/store/import ownership, visible-only center mounting,
+  `ViewportTabHost` splits between distinct center tabs (`primary ↔ companion` swap), zero
   cross-plugin imports (`analyzeModuleRegistry.architecture.test.ts`), and at
   most one active `viewport-3d` WebGL context;
 - explicit selected dataset and source gating, `ANALYTIC MODEL` and

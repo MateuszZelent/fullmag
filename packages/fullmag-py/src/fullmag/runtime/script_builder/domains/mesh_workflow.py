@@ -34,6 +34,7 @@ from fullmag.runtime.script_builder.statement_ir import (
     StatementMeta,
     StatementNode,
     SurfaceKind,
+    format_compact_roundtrip,
     format_literal,
     format_number,
     format_string,
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 
 try:
     from fullmag.runtime.script_builder.extractors import (
+        _export_fem_domain_mesh_reference,
         _export_geometry_mesh_entry,
         _finite_number,
         _is_pure_fdm_problem,
@@ -272,7 +274,7 @@ def _render_mesh_kwargs(mesh_config: dict[str, object], *, source_root: Path) ->
         else mesh_config.get("hmin")
     )
     if hmin_value is not None:
-        kwargs.append(f"minimum_element_size={_py_number(hmin_value)}")
+        kwargs.append(f"minimum_element_size={format_compact_roundtrip(hmin_value)}")
 
     order_value = mesh_config.get("order")
     if isinstance(order_value, (int, float)):
@@ -753,15 +755,18 @@ def _render_mesh_size_fields(target_var: str, mesh_config: dict[str, object]) ->
 
 
 def _render_mesh_operations(target_var: str, mesh_config: dict[str, object]) -> list[str]:
-    operations = mesh_config.get("operations")
-    if not isinstance(operations, list):
-        return []
+    from fullmag.meshing._curved_operations import CURVED_OPERATIONS, active_object_operations, normalize_operation
+
     lines: list[str] = []
-    for raw_operation in operations:
+    for raw_operation in active_object_operations(mesh_config.get("operations")):
         operation = _normalize_mapping(raw_operation)
         kind = operation.get("kind")
         params = _normalize_mapping(operation.get("params"))
-        if kind == "optimize":
+        if kind in CURVED_OPERATIONS:
+            canonical = normalize_operation(kind, params)
+            arguments = ", ".join(f"{key}={format_literal(value)}" for key, value in canonical.items())
+            lines.append(f"{target_var}.mesh.{kind}({arguments})")
+        elif kind == "optimize":
             method = params.get("method")
             iterations = int(params.get("iterations", 1)) if isinstance(params.get("iterations"), (int, float)) else 1  # type: ignore[arg-type]
             kwargs: list[str] = []
@@ -828,7 +833,7 @@ def _study_geometry_mesh_configs(
             items.append((name, mesh))
         return items
     return [
-        (magnet.name, _normalize_mapping(_export_geometry_mesh_entry(magnet.name, problem)))
+        (magnet.name, _normalize_mapping(_export_geometry_mesh_entry(magnet, problem)))
         for magnet in problem.magnets
     ] + [
         (geometry.geometry_name, _normalize_mapping(_export_geometry_mesh_entry(geometry.geometry_name, problem)))
@@ -842,6 +847,7 @@ def _mesh_entry_requests_build(mesh_config: Mapping[str, object]) -> bool:
 
 def _mesh_entry_requires_explicit_render(mesh_config: Mapping[str, object]) -> bool:
     return (_mesh_mode(mesh_config.get("mode")) == "custom"
+            or (mesh_config.get("mode") != "inherit" and bool(mesh_config.get("operations")))
             or _mesh_entry_requests_build(mesh_config) or bool(mesh_config.get("size_fields")))
 
 
@@ -967,13 +973,19 @@ def _render_study_mesh_workflow(
     )
     if frozen_submesh_call:
         lines.append(frozen_submesh_call)
-    explicit_domain_mesh_call = _render_domain_mesh_call("study", global_mesh, source_root=source_root)
-    if explicit_domain_mesh_call:
-        lines.append(explicit_domain_mesh_call)
-    elif global_build_requested:
-        lines.append(_mesh_build_call("study", global_mesh))
+    from fullmag.meshing._curved_operations import has_shell_profile
 
+    shell = has_shell_profile(workflow)
     persisted_mesh = overrides.get("fem_domain_mesh")
+    if shell and persisted_mesh is None:
+        persisted_mesh = _export_fem_domain_mesh_reference(problem, source_root=source_root)
+    if not (shell and persisted_mesh):
+        explicit_domain_mesh_call = _render_domain_mesh_call("study", global_mesh, source_root=source_root)
+        if explicit_domain_mesh_call:
+            lines.append(explicit_domain_mesh_call)
+        elif global_build_requested:
+            lines.append("study.build_mesh()" if shell else _mesh_build_call("study", global_mesh))
+
     if isinstance(persisted_mesh, Mapping):
         source = str(persisted_mesh["source"])
         source_path = Path(source)
@@ -991,6 +1003,8 @@ def _render_study_mesh_workflow(
             f"build_requested={_python_literal(persisted_mesh['build_requested'])}"
             ")"
         )
+        if shell and global_build_requested and not persisted_mesh["build_requested"]:
+            lines.append("study.build_mesh()")
 
     if not lines:
         return []
@@ -1341,6 +1355,7 @@ def emit_mesh_workflow(
             )
         )
 
+    shell_build = False
     per_object = mesh.get("per_object")
     if isinstance(per_object, Mapping):
         for key, raw_cfg in per_object.items():
@@ -1351,6 +1366,10 @@ def emit_mesh_workflow(
             role = str(cfg.get("role") or object_roles_by_id.get(obj_id) or "magnet").strip().lower()
             target_var = str(cfg.get("var_name") or object_vars_by_id.get(obj_id) or _safe_identifier(obj_id))
             cfg = _explicit_object_settings(cfg)
+            if cfg.get("operations"):
+                from fullmag.meshing._curved_operations import requests_shell_build
+
+                shell_build = shell_build or requests_shell_build(cfg, global_mesh)
             item_meta = StatementMeta(
                 domain="mesh_workflow",
                 entity_id=obj_id,
@@ -1381,7 +1400,9 @@ def emit_mesh_workflow(
     domain_call = _render_domain_mesh_call(surface, global_mesh, source_root=source_root) if global_mesh else None
     if domain_call:
         body_stmts.append(_mesh_line_to_statement(domain_call, meta=meta))
-    elif bool(global_mesh.get("build_requested", False)):
+    elif shell_build and surface == "study" and not mesh.get("fem_domain_mesh"):
+        body_stmts.append(CallStmt(callee="study.build_mesh", meta=meta))
+    elif not shell_build and bool(global_mesh.get("build_requested", False)):
         body_stmts.append(_mesh_line_to_statement(_mesh_build_call(surface, global_mesh), meta=meta))
 
     persisted_mesh = mesh.get("fem_domain_mesh")
@@ -1413,6 +1434,8 @@ def emit_mesh_workflow(
                 meta=StatementMeta(domain="mesh_workflow", field_path="mesh.fem_domain_mesh", surface=surface),
             )
         )
+        if shell_build and global_mesh.get("build_requested") and not validated_mesh["build_requested"]:
+            body_stmts.append(CallStmt(callee="study.build_mesh", meta=meta))
 
     if not body_stmts:
         return []

@@ -309,9 +309,15 @@ def execute(control, selected, identity, args):
                 "Backend identity changed during admission")
         for name in ("launch.json", "started.json", "worker-exit.json", "result.json"):
             require(control.read_bytes(root + "/" + name, optional=True) is None, "Approved reference attempt already dispatched")
+        retained = {}
+        operation["receipt"]["retained_control_sha256"] = retained
+        snapshot = root + "/snapshots/" + digest
         for name, raw in files.items():
-            immutable(control, root + "/snapshots/" + digest + "/prepared/" + name, raw)
-        immutable(control, root + "/snapshots/" + digest + "/request.json", request_raw)
+            member = snapshot + "/prepared/" + name
+            immutable(control, member, raw)
+            retained[member] = sha(raw)
+        immutable(control, snapshot + "/request.json", request_raw)
+        retained[snapshot + "/request.json"] = digest
         sync_prepared(pins["backend_container_id"], digest, **({"root": root} if junction_fine else {}))
         require(source_files(selected, **({"junction_fine": True} if junction_fine else {})) == files, "Source tools changed during preparation")
         code = 0
@@ -327,12 +333,18 @@ def execute(control, selected, identity, args):
             if code == 0:
                 value = json.loads(result.stdout)
                 record = preflight_record(value, digest, json.loads(request_raw), **fine_options)
-                immutable(control, root + "/snapshots/" + digest + "/preflight.json", canonical(record) + b"\n")
+                preflight = canonical(record) + b"\n"
+                immutable(control, snapshot + "/preflight.json", preflight)
+                retained[snapshot + "/preflight.json"] = sha(preflight)
                 sync_prepared(pins["backend_container_id"], digest, **({"root": root} if junction_fine else {}))
         elif mode == "run":
             operation["receipt"]["preflight_sha256"] = require_preflight(control, digest, json.loads(request_raw), **fine_options)
+            retained[snapshot + "/preflight.json"] = operation["receipt"]["preflight_sha256"]
             code, proof_sha = attached(control, operation, pins["backend_container_id"], digest, **fine_options)
             operation["receipt"]["worker_exit_sha256"] = proof_sha
+            retained[root + "/worker-exit.json"] = proof_sha
+            if code == 0:
+                retained[root + "/result.json"] = operation["receipt"]["reference_result_sha256"]
         require(source_files(selected, **({"junction_fine": True} if junction_fine else {})) == files, "Reference source changed during operation")
         require(qualified_backend(control, selected, identity, args.attempt, args.config_sha256, **admission) == pins,
                 "Backend identity changed during operation")

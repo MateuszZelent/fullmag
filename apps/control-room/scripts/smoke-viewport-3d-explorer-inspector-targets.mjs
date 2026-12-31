@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 
 import { createSmokeMutationGuard } from "./lib/smoke-session-isolation.mjs";
+import { createSessionListOutage, verifyReadOnlyNavigation } from "./lib/workspace-navigation-browser.mjs";
 import {
   ensureViewportExportMode,
   runViewportExportBrowserQa,
@@ -409,6 +410,102 @@ async function verifyFemObjectTargetAndFallback(browser, url) {
   }
 }
 
+async function installAirboxFixture(page, fixture) {
+  // Unused platform resources are explicitly absent in this isolated fixture.
+  await page.route(`${apiBase}/**`, (route) => fulfillEmpty(route, 204));
+  await installFixtureApi(page, fixture);
+  await installAirboxIndependentFixtureResources(page, fixture);
+  await installFixtureConfig(page);
+}
+
+async function verifyFreshAirboxLink(browser, fixture, address) {
+  // A new context gives this tab neither an opener nor any of the original
+  // page's localStorage, sessionStorage, cache or cookies.
+  const peer = await browser.newPage({ viewport: { width: 1440, height: 950 } });
+  peer.setDefaultTimeout(timeoutMs);
+  const errors = attachBrowserErrors(peer);
+  try {
+    await installAirboxFixture(peer, fixture);
+    return await verifyReadOnlyNavigation(peer, async () => {
+      const response = await peer.goto(address, { waitUntil: "domcontentloaded", timeout: timeoutMs });
+      if (!response?.ok() || response.url() !== address || await peer.opener()) {
+        throw new Error("The new tab did not load the linked session directly.");
+      }
+      await peer.locator('[data-node-id="model:airbox:visualization"][aria-selected="true"]').waitFor({ state: "visible" });
+      await peer.locator('.fm-inspector[data-inspector-owner="airbox-visualization"]').waitFor({ state: "visible" });
+      await assertTarget(peer, "airbox");
+      await assertHealthyCanvas(peer, "Airbox link opened in a fresh browser context");
+      if (peer.url() !== address) throw new Error("The new tab rewrote the linked workspace.");
+      assertNoBrowserErrors(errors);
+      return { selectedNode: "model:airbox:visualization", inspector: "airbox-visualization" };
+    });
+  } finally {
+    await peer.close();
+  }
+}
+
+async function verifyWorkspaceAddress(browser, page, fixture, outage) {
+  const { session } = fixture.status;
+  const runningTab = page.locator(
+    `[data-tab-kind="session"][data-session-id="${session.session_id}"][aria-selected="true"] .fm-instance-tabs__dot[data-tone="running"]`,
+  );
+  const base = "/session/" + encodeURIComponent(session.session_id) + "~browser-target-fixture/3dview";
+  const airboxPath = base + "/airbox/visualization";
+  const objectPath = base + "/objects/fem-owned/visualization";
+  const waitForTarget = async (path, nodeId, target) => {
+    await page.waitForURL((address) => address.pathname === path, { timeout: timeoutMs });
+    await page.locator(`[data-node-id="${nodeId}"][aria-selected="true"]`).waitFor({ state: "visible" });
+    await assertTarget(page, target);
+  };
+  await waitForTarget(airboxPath, "model:airbox:visualization", "airbox");
+  const address = page.url();
+  // A run has started since the link was copied. Restoring it is read-only,
+  // even when a temporary collection failure postpones that restoration.
+  const idle = fixture.status;
+  fixture.status = {
+    ...idle,
+    lifecycle: { ...idle.lifecycle, solver: "running" },
+    solver: { ...idle.solver, state: "running" },
+    run: {
+      run_id: "navigation-run", started_at: "2026-08-11T12:00:00Z",
+      requested_device: "cpu", resolved_device: "cpu", selection_reason: "fixture",
+      stage_count: 1, stage_index: 0, stage_label: "relax", solver_steps: 3, solver_time: 1e-12,
+    },
+  };
+  const sessionListStatuses = await outage.verifyReload(() =>
+    waitForTarget(airboxPath, "model:airbox:visualization", "airbox"),
+  );
+  await runningTab.waitFor({ state: "visible" });
+  await assertHealthyCanvas(page, "Airbox deep link after reconnect during an active run");
+  const canvas = await page.locator(CANVAS_SELECTOR).elementHandle();
+  await selectVisualizationNode(page, "fem-owned");
+  await waitForTarget(objectPath, "model:object:fem-owned:visualization", "object:fem-owned");
+  await selectAirboxVisualization(page);
+  await waitForTarget(airboxPath, "model:airbox:visualization", "airbox");
+  await page.goBack();
+  await waitForTarget(objectPath, "model:object:fem-owned:visualization", "object:fem-owned");
+  await page.goForward();
+  await waitForTarget(airboxPath, "model:airbox:visualization", "airbox");
+  if (page.url() !== address || !await canvas.evaluate((element) => element.isConnected)) {
+    throw new Error("History traversal changed the destination or replaced the viewport.");
+  }
+  await assertHealthyCanvas(page, "Airbox after same-document Back and Forward");
+  await canvas.dispose();
+  await runningTab.waitFor({ state: "visible" });
+
+  // Keep the clean-reload check independent of the outage and restore the
+  // original idle fixture for the visualization mutation checks that follow.
+  fixture.status = idle;
+  const response = await page.reload({ waitUntil: "domcontentloaded", timeout: timeoutMs });
+  if (!response?.ok() || response.url() !== address) throw new Error("The linked session document failed to reload.");
+  await waitForTarget(airboxPath, "model:airbox:visualization", "airbox");
+  await assertHealthyCanvas(page, "Airbox deep link after reload");
+  const newTab = await verifyFreshAirboxLink(browser, fixture, address);
+  await page.bringToFront();
+  await waitForTarget(airboxPath, "model:airbox:visualization", "airbox");
+  return { reload: true, back: true, forward: true, retainedCanvas: true, activeRun: true, sessionListStatuses, newTab };
+}
+
 async function verifyAirboxIndependentVisualization(browser, url) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
   page.setDefaultTimeout(timeoutMs);
@@ -419,18 +516,18 @@ async function verifyAirboxIndependentVisualization(browser, url) {
   if (JSON.stringify(magneticPartIds) !== JSON.stringify(["part-owned", "part-second"])) {
     throw new Error(`Airbox fixture must contain two actual FEM magnetic parts; found ${JSON.stringify(magneticPartIds)}.`);
   }
-  const errors = attachBrowserErrors(page);
-  // Unused platform resources are explicitly absent in this isolated fixture.
-  await page.route(`${apiBase}/**`, (route) => fulfillEmpty(route, 204));
-  await installFixtureApi(page, fixture);
-  await installAirboxIndependentFixtureResources(page, fixture);
-  await installFixtureConfig(page);
+  const outage = createSessionListOutage(page, fixtureHeaders(), timeoutMs);
+  const errors = attachBrowserErrors(page, outage.expectedError);
+  await installAirboxFixture(page, fixture);
   let delayedAck = null;
   try {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
     await assertHealthyCanvas(page, "FEM Airbox independent visualization initial");
     await selectAirboxVisualization(page);
     await assertTarget(page, "airbox");
+    const workspaceNavigation = await verifyReadOnlyNavigation(page, () =>
+      verifyWorkspaceAddress(browser, page, fixture, outage),
+    );
     const panel = page.locator(".fm-inspector-panel").last();
     const vectors = await assertAirboxControls(page);
     if ((await vectors.getAttribute("aria-pressed")) !== "false") {
@@ -639,6 +736,7 @@ async function verifyAirboxIndependentVisualization(browser, url) {
     const evidence = {
       fieldRequests: fixture.fieldRequests,
       hEffChangedPixels: hEffDelta.changedPixels,
+      workspaceNavigation,
       inspectorStable: true,
       magneticTargets: ["fem-owned", "fem-second"],
       paletteTransitions,
@@ -769,7 +867,7 @@ async function installFixtureApi(page, fixture) {
           current: true,
           name: fixture.status.session.name,
           session_id: fixture.status.session.session_id,
-          status: "active",
+          status: fixture.status.run ? fixture.status.lifecycle.solver : "active",
         },
       ],
     });
@@ -798,6 +896,21 @@ async function installFixtureApi(page, fixture) {
       return fulfillJson(route, sessionErrorResponse.body, sessionErrorResponse.status);
     }
     if (path === "/v2/sessions/current/status") return fulfillJson(route, fixture.status);
+    if (fixture.status.run && path === "/v2/sessions/current/simulation/runs/current") {
+      return fulfillJson(route, {
+        run_id: fixture.status.run.run_id, session_id: sessionId, revision: 1,
+        status: fixture.status.lifecycle.solver, started_at: fixture.status.run.started_at,
+        total_steps: fixture.status.run.solver_steps, artifact_dir: "/tmp/navigation-run",
+        requested_backend: "fem", requested_device: "cpu", requested_mode: "relax", requested_precision: "double",
+      });
+    }
+    if (fixture.status.run && path === "/v2/sessions/current/simulation/solver/status") {
+      return fulfillJson(route, {
+        revision: 1, run_id: fixture.status.run.run_id, runtime_state: fixture.status.lifecycle.solver,
+        runtime_status_kind: "running", runtime_status_code: "running", session_status: "running",
+        stage_kind: "relax", can_accept_commands: true, is_busy: true, warnings: [],
+      });
+    }
     if (path === "/v2/sessions/current/visualization/state") return fulfillJson(route, fixture.visualization);
     if (path === "/v2/sessions/current/model/scene") return fulfillJson(route, fixture.scene);
     if (path === "/v2/sessions/current/model/script/analyze" && request.method() === "POST") {
@@ -1955,9 +2068,11 @@ async function invalidateFieldResource(page, resourceKey) {
   }, resourceKey);
 }
 
-function attachBrowserErrors(page) {
+function attachBrowserErrors(page, expectedError) {
   const errors = [];
-  page.on("console", (message) => { if (message.type() === "error") errors.push(message.text()); });
+  page.on("console", (message) => {
+    if (message.type() === "error" && !expectedError?.(message)) errors.push(message.text());
+  });
   page.on("pageerror", (error) => errors.push(error.message));
   return errors;
 }

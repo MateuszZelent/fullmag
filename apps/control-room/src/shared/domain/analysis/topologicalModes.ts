@@ -163,7 +163,11 @@ export interface TopologicalModeClassificationOptions extends PolarUnwrapConfig 
   readonly nZ?: number | null;
 }
 
+export type TopologicalModeSourceKind = "modal_eigen" | "driven_response" | "spatial_fft" | "phase_reconstruction";
+
 export interface ClassifiedTopologicalMode {
+  /** Provenance of the supplied profile, when explicitly recorded. */
+  readonly sourceKind?: TopologicalModeSourceKind | null;
   readonly modeId: string;
   readonly frequencyHz: number;
   readonly nR: number;

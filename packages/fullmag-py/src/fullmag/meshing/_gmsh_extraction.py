@@ -1848,7 +1848,7 @@ def recertify_tet4_quality_reports(
 
     sicn_hist, _ = np.histogram(sicn, bins=20, range=(-1.0, 1.0))
     gamma_hist, _ = np.histogram(gamma, bins=20, range=(0.0, 1.0))
-    families = np.full(conn.shape[0], "tet4", dtype=np.str_)
+    families = np.full(conn.shape[0], "tet4")
     quality_by_family = {
         "tet4": _gmsh_quality_family_summary("tet4", sicn, gamma),
     }
@@ -2158,22 +2158,9 @@ def _extract_quality_metrics(
     gamma_values = np.full(len(all_tags), np.nan, dtype=np.float64)
     gamma_values[gamma_defined] = gamma
     vols = _validated_gmsh_quality_channel(gmsh, all_tags, "volume")
-    try:
-        avg_q = float(gmsh.option.getNumber("Mesh.AvgQuality"))
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise GmshQualityExtractionError(
-            channel="avg_quality",
-            expected_count=1,
-            actual_count=None,
-            reason=f"Mesh.AvgQuality is not numeric: {exc}",
-        ) from exc
-    if not np.isfinite(avg_q):
-        raise GmshQualityExtractionError(
-            channel="avg_quality",
-            expected_count=1,
-            actual_count=1,
-            nonfinite_indices=(0,),
-        )
+    # Gmsh caches Mesh.AvgQuality before post-generation optimizers.
+    # The validated SICN samples describe the final mesh.
+    avg_q = float(np.mean(sicn))
     resolved_markers = (
         np.asarray(element_markers, dtype=np.uint32)
         if element_markers is not None and len(element_markers) == len(all_tags)

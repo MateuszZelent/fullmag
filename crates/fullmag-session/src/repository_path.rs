@@ -132,10 +132,25 @@ fn read_bounded_regular_file_once(root: &Path, relative: &str, maximum: usize) -
     let limit = maximum
         .checked_add(1)
         .context("metadata byte limit overflow")?;
+    let file = open_bounded_regular_file(root, relative, maximum as u64)?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > maximum {
+        bail!("operational metadata exceeds its byte budget");
+    }
+    Ok(bytes)
+}
+
+/// Open a checked regular file without following a final symlink. Callers must also bound streaming reads.
+pub(crate) fn open_bounded_regular_file(
+    root: &Path,
+    relative: &str,
+    maximum: u64,
+) -> Result<fs::File> {
     crate::writer::require_local_filesystem(root)?;
     let path = checked_path(root, relative)?;
     let metadata = fs::symlink_metadata(&path)?;
-    if !metadata.is_file() || metadata.len() > maximum as u64 {
+    if !metadata.is_file() || metadata.len() > maximum {
         bail!("operational metadata must be a regular file within its byte budget");
     }
     let mut options = fs::OpenOptions::new();
@@ -160,15 +175,10 @@ fn read_bounded_regular_file_once(root: &Path, relative: &str, maximum: usize) -
     };
     #[cfg(not(windows))]
     let reparse = false;
-    if !opened.is_file() || reparse || opened.len() > maximum as u64 {
+    if !opened.is_file() || reparse || opened.len() > maximum {
         bail!("opened operational metadata is not a bounded regular file");
     }
-    let mut bytes = Vec::new();
-    file.take(limit as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > maximum {
-        bail!("operational metadata exceeds its byte budget");
-    }
-    Ok(bytes)
+    Ok(file)
 }
 
 /// Create a new directory under a trusted local repository root. Existing

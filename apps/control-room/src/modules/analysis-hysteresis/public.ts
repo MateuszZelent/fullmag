@@ -51,3 +51,12 @@ export {
   type HysteresisViewMode,
   type HysteresisViewSettings,
 } from "./hysteresisAnalysisModel";
+export {
+  HYSTERESIS_MODULE_DESCRIPTOR,
+  reopenSavedHysteresisLoopSessionless,
+  sortHysteresisPointsPreservingSelection,
+  type HysteresisPointSortKey,
+  type SessionlessHysteresisReopenResult,
+  type SortedHysteresisTableResult,
+  type StableHysteresisPointRow,
+} from "./hysteresisInstanceModel";

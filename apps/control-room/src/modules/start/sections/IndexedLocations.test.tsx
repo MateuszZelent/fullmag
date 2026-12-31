@@ -37,6 +37,7 @@ const workspace = (over: Partial<WorkspaceItemsController> = {}): WorkspaceItems
 const readyRoots = (...paths: string[]): WorkspaceRootsController => ({
   state: {
     kind: "ready",
+    revision: "v1",
     roots: paths.map((path) => ({ path, kinds: ["project", "script"], recursive: true, enabled: path !== "/off" })),
   },
   save: vi.fn(async () => null),

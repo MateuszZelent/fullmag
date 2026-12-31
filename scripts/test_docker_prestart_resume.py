@@ -490,6 +490,34 @@ class PreStartResumeTests(unittest.TestCase):
                 fixture["identity"],
             )
 
+    def test_prestart_accepts_only_the_bound_confirmed_podman_grant(self):
+        import docker_disk_budget as disk
+        import podman_admission as admission
+
+        fixture = self._fixture()
+        current = fixture["current"]
+        helper = "1" * 64
+        binding = types.SimpleNamespace(engine="podman", store_sha256="b" * 64)
+        domain = disk.Domain("engine", "store", "device",
+                             disk.Policy(*[200 * admission.GIB] * 4, 32 * admission.GIB, 2 * admission.GIB,
+                                         1, admission.GIB), lambda: None)
+        attempt = disk.Attempt(self.successor_attempt, current["compose_project"],
+                               admission._digest(binding.store_sha256, helper), "development")
+        peak = disk.PeakBytes(56 * admission.GIB, package_bytes=56 * admission.GIB)
+        grant = disk.Grant(domain, attempt, binding.store_sha256, peak, peak, "a" * 64, 2)
+        current.update(disk_helper_id=helper, disk_dispatch_confirmed=True, disk_reservation=grant.to_record(),
+                       helper_container="fullmag-control-" + self.successor_attempt)
+        self._rewrite_current(fixture)
+        with patch.object(volume_dev, "current_engine", return_value=binding), patch.object(
+            admission, "coordinator", return_value=(domain, {})):
+            self._validate(fixture)
+            for key, value in (("disk_helper_id", "f" * 64), ("disk_dispatch_confirmed", False),
+                               ("disk_reservation", {**grant.to_record(), "generation": "d" * 64})):
+                with self.subTest(key=key), patch.dict(current, {key: value}):
+                    self._rewrite_current(fixture)
+                    with self.assertRaises(volume_dev.BuildControlError):
+                        self._validate(fixture)
+
     def test_closed_failed_prestart_successor_keeps_original_previous(self):
         fixture = self._fixture()
         self._validate(fixture)

@@ -1,8 +1,9 @@
 "use client";
 
+import { RefreshWarning } from "./ui/RefreshWarning";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
-import { ANALYZE_VIEWPORT_MODULE_ID } from "@/kernel/analysis";
+import { ANALYZE_VIEWPORT_MODULE_ID, openAnalyzeSource } from "@/kernel/analysis";
 import { openAndActivateServerProject } from "@/kernel/persistence/ScriptProjectActivation";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
@@ -14,6 +15,7 @@ import {
   usePageLocation,
 } from "@/kernel/layout/instanceTabs";
 import { workspaceViewGeneration } from "@/kernel/layout/localViewGeneration";
+import { pendingNavigationBlocked, sessionSwitchBlocked } from "@/kernel/layout/workspaceHistory";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import { usePlatformBuildIdentity } from "@/kernel/resources/usePlatformBuildIdentity";
 import { useHomeAppearance } from "@/kernel/layout/homeAppearance";
@@ -721,24 +723,43 @@ export function StartScreen({ kernel }: ModuleProps) {
     item: ApiWorkspaceItem,
     archive?: { runId: string; discretization: "fdm" | "fem" },
   ): Promise<string | null> => {
+    if (pendingNavigationBlocked(kernel)) return null;
+    const savedSource = {
+      kind: "saved-run" as const,
+      id: archive ? `saved-run:${item.path}` : `saved-run:workspace-item:${item.id}`,
+      runId: archive?.runId ?? item.id,
+      workspaceItemId: item.id,
+      folderPath: item.path,
+      label: item.name,
+      ...(archive ? { discretization: archive.discretization } : {}),
+    };
     analyzeSessionTabs.openNew({
       mode: "standalone-folder",
       title: item.name,
+      leftDrawerView: "analyze-tree",
       initialAnalysisState: {
-        activeSource: {
-          kind: "saved-run",
-          id: archive ? `saved-run:${item.path}` : `saved-run:workspace-item:${item.id}`,
-          runId: archive?.runId ?? item.id,
-          workspaceItemId: item.id,
-          folderPath: item.path,
-          label: item.name,
-          ...(archive ? { discretization: archive.discretization } : {}),
-        },
+        activeSource: savedSource,
         activeModuleId: "analysis.runs",
+      },
+      initialWorkspaceState: {
+        sources: [savedSource],
+        selection: { kind: "source", sourceId: savedSource.id },
       },
     });
     kernel.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
     kernel.layout.setFocusedSlot("viewport-main");
+    if (kernel.api && kernel.analyzeWorkspace) {
+      void openAnalyzeSource(
+        { source: savedSource },
+        {
+          api: kernel.api,
+          analysisContext: kernel.analysisContext,
+          analyzeWorkspace: kernel.analyzeWorkspace,
+          derivedRegistry: kernel.derivedDatasets,
+          layout: kernel.layout,
+        },
+      );
+    }
     return null;
   };
 
@@ -957,6 +978,15 @@ export function StartScreen({ kernel }: ModuleProps) {
         section={section}
       />
       <main className="fm-start__content" id="fm-main-content" ref={mainRef} tabIndex={-1}>
+        {workspaceApi.state.kind === "ready" && workspaceApi.state.refreshFailed && (
+          <RefreshWarning label="Could not refresh recent items. Showing the last list." retry={workspaceApi.refresh} />
+        )}
+        {showInspector && itemDetail.kind === "ready" && (
+          <RefreshWarning label="Could not refresh item details." retry={itemDetail.retry} />
+        )}
+        {showInspector && itemDetail.kind === "unavailable" && itemDetail.retry && (
+          <RefreshWarning label={itemDetail.reason} retry={() => { workspaceApi.refresh(); itemDetail.retry?.(); }} />
+        )}
         {isCompact && showInspector ? (
           <div className="fm-start__details-action">
             <SheetTrigger asChild>
@@ -990,6 +1020,7 @@ export function StartScreen({ kernel }: ModuleProps) {
               activeSessions={activeSessions}
               onOpenActiveSession={(sessionId) => {
                 if (sessionId) {
+                  if (sessionSwitchBlocked(kernel, sessionIdentity?.sessionId, sessionId)) return;
                   sessionPreviewSelection.select(null);
                   analyzeSessionTabs.deactivate();
                   kernel.api.setActiveSessionId(sessionId);
@@ -999,6 +1030,7 @@ export function StartScreen({ kernel }: ModuleProps) {
                 runCommand("workspace.return-to-workspace");
               }}
               onCloseActiveSession={(sessionId, sessionScope) => {
+                if (sessionId === sessionIdentity?.sessionId && pendingNavigationBlocked(kernel)) return;
                 const resolvedScope =
                   sessionScope?.trim() ||
                   sessions.resource.data?.sessions

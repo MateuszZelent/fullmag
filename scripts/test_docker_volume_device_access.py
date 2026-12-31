@@ -26,6 +26,19 @@ class RetainedDeviceAccessTests(unittest.TestCase):
                 self.assertEqual(dev._retained_device_access(previous, document), access)
                 self.assertEqual((previous, document), original)
 
+    def test_podman_requires_the_exact_cdi_device_for_gpu(self):
+        previous, document = self.retained("required", "gpu")
+        backend = document["services"]["backend"]
+        with mock.patch.object(dev, "container_engine", return_value="podman"):
+            with self.assertRaises(BuildControlError):
+                dev._retained_device_access(previous, document)
+            del backend["gpus"]
+            backend["devices"] = ["nvidia.com/gpu=all"]
+            self.assertEqual(dev._retained_device_access(previous, document), "gpu")
+            backend["devices"].append("/dev/other")
+            with self.assertRaises(BuildControlError):
+                dev._retained_device_access(previous, document)
+
     def test_inconsistent_receipt_or_compose_is_rejected(self):
         previous, document = self.retained()
         variants = []

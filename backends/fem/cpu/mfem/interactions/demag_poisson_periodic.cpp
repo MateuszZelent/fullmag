@@ -13,6 +13,7 @@
 #include "fem_common.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -421,10 +422,13 @@ bool solve_demag_periodic_poisson_reduced(
     ctx.poisson_demag.last_setup_wall_time_ns = 0;
     ctx.poisson_demag.last_solver_setup_reused = true;
     const bool used_cached_solution = periodic_workspace->x_p_contains_solution;
-    if (!used_cached_solution) {
+    const auto start_at_zero = [&]() {
         *x_p = 0.0;
         ctx.poisson_demag.fresh_zero_guess_count += 1;
         ctx.poisson_demag.fresh_zero_guess_count_current_step += 1;
+    };
+    if (!used_cached_solution) {
+        start_at_zero();
     } else {
         periodic_workspace->accepted_solution_backup = *x_p;
     }
@@ -436,62 +440,90 @@ bool solve_demag_periodic_poisson_reduced(
         }
         periodic_workspace->x_p_contains_solution = used_cached_solution;
     };
-    const auto solver_apply_wall_start = FemSteadyClock::now();
-    try {
-        periodic_workspace->solver.Mult(*rhs_p, *x_p);
-    } catch (const std::exception &ex) {
-        ctx.poisson_demag.last_solver_apply_wall_time_ns =
-            elapsed_ns(solver_apply_wall_start);
-        rollback_rejected_candidate();
-        error = std::string("Periodic Poisson solver apply failed: ") + ex.what();
-        return false;
-    } catch (...) {
-        ctx.poisson_demag.last_solver_apply_wall_time_ns =
-            elapsed_ns(solver_apply_wall_start);
-        rollback_rejected_candidate();
-        error = "Periodic Poisson solver apply failed with an unknown error";
-        return false;
-    }
-    ctx.poisson_demag.last_solver_apply_wall_time_ns =
-        elapsed_ns(solver_apply_wall_start);
-    const int iterations = periodic_workspace->solver.GetNumIterations();
-    auto *periodic_matrix =
-        static_cast<mfem::SparseMatrix *>(ctx.poisson_demag.periodic_matrix);
-    mfem::Vector &residual = periodic_workspace->residual;
-    try {
-        periodic_matrix->Mult(*x_p, residual);
-        residual -= *rhs_p;
-    } catch (const std::exception &ex) {
-        rollback_rejected_candidate();
-        error = std::string("Periodic Poisson residual certification failed: ") + ex.what();
-        return false;
-    } catch (...) {
-        rollback_rejected_candidate();
-        error = "Periodic Poisson residual certification failed with an unknown error";
-        return false;
-    }
-    const double absolute_residual = residual.Norml2();
     const double rhs_norm = rhs_p->Norml2();
-    const double relative_residual = rhs_norm > 0.0
-        ? absolute_residual / rhs_norm
-        : absolute_residual;
-    ctx.poisson_demag.last_iterations = iterations;
-    ctx.poisson_demag.last_residual = relative_residual;
-
-    DemagLinearSolveResult result;
-    result.solver_kind = "cpu_poisson_periodic/cg";
-    result.solver_reported_converged = periodic_workspace->solver.GetConverged();
-    result.iterations = iterations;
-    result.relative_residual = relative_residual;
-    result.has_absolute_residual = true;
-    result.absolute_residual = absolute_residual;
-    result.relative_tolerance = rel_tol;
-    result.has_absolute_tolerance = abs_tol > 0.0;
-    result.absolute_tolerance = abs_tol;
-    result.max_iterations = static_cast<uint32_t>(max_iter);
-    if (!validate_demag_linear_solve_result(result, error)) {
-        rollback_rejected_candidate();
+    if (!std::isfinite(rhs_norm)) {
+        error = "Periodic Poisson RHS norm is not finite";
         return false;
+    }
+    const auto solver_apply_wall_start = FemSteadyClock::now();
+    int consumed = 0;
+    bool warm = used_cached_solution;
+    for (;;) {
+        try {
+            periodic_workspace->solver.Mult(*rhs_p, *x_p);
+        } catch (const std::exception &ex) {
+            ctx.poisson_demag.last_solver_apply_wall_time_ns =
+                elapsed_ns(solver_apply_wall_start);
+            rollback_rejected_candidate();
+            error = std::string("Periodic Poisson solver apply failed: ") + ex.what();
+            return false;
+        } catch (...) {
+            ctx.poisson_demag.last_solver_apply_wall_time_ns =
+                elapsed_ns(solver_apply_wall_start);
+            rollback_rejected_candidate();
+            error = "Periodic Poisson solver apply failed with an unknown error";
+            return false;
+        }
+        ctx.poisson_demag.last_solver_apply_wall_time_ns =
+            elapsed_ns(solver_apply_wall_start);
+        const int iterations = periodic_workspace->solver.GetNumIterations();
+        auto *periodic_matrix =
+            static_cast<mfem::SparseMatrix *>(ctx.poisson_demag.periodic_matrix);
+        mfem::Vector &residual = periodic_workspace->residual;
+        try {
+            periodic_matrix->Mult(*x_p, residual);
+            residual -= *rhs_p;
+        } catch (const std::exception &ex) {
+            rollback_rejected_candidate();
+            error = std::string("Periodic Poisson residual certification failed: ") + ex.what();
+            return false;
+        } catch (...) {
+            rollback_rejected_candidate();
+            error = "Periodic Poisson residual certification failed with an unknown error";
+            return false;
+        }
+        const double absolute_residual = residual.Norml2();
+        const double relative_residual = rhs_norm > 0.0
+            ? absolute_residual / rhs_norm
+            : absolute_residual;
+        if (iterations < 0 || iterations > max_iter - consumed) {
+            rollback_rejected_candidate();
+            error = "Periodic Poisson CG reported an invalid iteration count";
+            return false;
+        }
+        consumed += iterations;
+        ctx.poisson_demag.last_iterations = consumed;
+        ctx.poisson_demag.last_residual = relative_residual;
+
+        DemagLinearSolveResult result;
+        result.solver_kind = "cpu_poisson_periodic/cg";
+        result.solver_reported_converged = periodic_workspace->solver.GetConverged();
+        result.iterations = consumed;
+        result.relative_residual = relative_residual;
+        result.has_absolute_residual = true;
+        result.absolute_residual = absolute_residual;
+        result.relative_tolerance = rel_tol;
+        result.has_absolute_tolerance = abs_tol > 0.0;
+        result.absolute_tolerance = abs_tol;
+        result.max_iterations = static_cast<uint32_t>(max_iter);
+        if (validate_demag_linear_solve_result(result, error)) {
+            break;
+        }
+        // MFEM can meet its initial-residual criterion with a stale guess
+        // while missing the certificate relative to a much smaller new load.
+        // Retry only that finite mismatch, once, within the original budget.
+        if (!warm || !result.solver_reported_converged || consumed >= max_iter ||
+            !std::isfinite(relative_residual) ||
+            !std::isfinite(absolute_residual) || !std::isfinite(rel_tol) ||
+            !std::isfinite(abs_tol) || relative_residual <= rel_tol) {
+            rollback_rejected_candidate();
+            return false;
+        }
+        warm = false;
+        start_at_zero();
+        periodic_workspace->configure(
+            certification_solver_tolerance(rel_tol), abs_tol, max_iter - consumed);
+        error.clear();
     }
 
     mfem::Vector &lifted_solution = periodic_workspace->full_solution;

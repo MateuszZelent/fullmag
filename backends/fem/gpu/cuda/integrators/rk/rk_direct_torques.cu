@@ -33,7 +33,8 @@ bool gpu_rk_add_direct_torques(
     cudaStream_t stream,
     int n,
     double evaluation_time_s,
-    std::string &reason)
+    std::string &reason,
+    bool incoming)
 {
     if (!gpu_rk_add_slonczewski_torque(ctx, m, rhs, stream, n, reason)) {
         return false;
@@ -42,7 +43,7 @@ bool gpu_rk_add_direct_torques(
         return false;
     }
     if (!gpu_rk_add_prescribed_sot_torque(
-            ctx, m, rhs, stream, n, evaluation_time_s, reason)) {
+            ctx, m, rhs, stream, n, evaluation_time_s, reason, incoming)) {
         return false;
     }
     if (gpu_mechanics_has_barnett_direct_torque(ctx)) {

@@ -496,6 +496,9 @@ export function buildUniverseDomainPolicyPresentation(
       input.build?.source_scene_revision ??
       input.manifest?.source_scene_revision,
   );
+  const effectiveSceneRevision =
+    nonNegativeRevision(input.manifest?.validated_for_scene_revision) ??
+    sourceSceneRevision;
   const policyRevision = nonNegativeRevision(input.policy?.revision);
   const sceneRevision = nonNegativeRevision(input.sceneRevision);
   const sizeSource = manual
@@ -531,14 +534,14 @@ export function buildUniverseDomainPolicyPresentation(
     detail = "No shared-domain mesh manifest is available for this session.";
   } else if (
     (requestedPolicyRevision !== null && policyRevision !== null && requestedPolicyRevision !== policyRevision) ||
-    (sourceSceneRevision !== null && sceneRevision !== null && sourceSceneRevision !== sceneRevision)
+    (effectiveSceneRevision !== null && sceneRevision !== null && effectiveSceneRevision !== sceneRevision)
   ) {
     state = "stale";
     detail = "The published mesh provenance does not match the current authored policy or scene revision.";
   } else if (
     requestedPolicyRevision === null ||
     policyRevision === null ||
-    sourceSceneRevision === null ||
+    effectiveSceneRevision === null ||
     sceneRevision === null
   ) {
     state = "provenance-unavailable";

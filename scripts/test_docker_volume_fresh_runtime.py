@@ -439,6 +439,27 @@ class RetainedLedgerProofTests(unittest.TestCase):
         }
         self.assertEqual(fresh_runtime.pinned_group_archive(control, generation), archive)
 
+        # A local generation can be pinned for retention, never for deletion.
+        archive.update(control_volume=control.volume, control_namespace=namespace)
+        generation["archive_terminal_sha256"] = hashlib.sha256(canonical(archive)).hexdigest()
+        control.files["group-ledger-generation.json"] = generation
+        pin = fresh_runtime.retained_archive_pin(control)
+        self.assertFalse(pin["external"])
+        self.assertEqual(pin["archived_group_ledger_device_inode"], "8:20")
+        for field in ("control_namespace", "control_volume", "archived_group_ledger_device_inode"):
+            with self.subTest(field=field):
+                changed = {**archive, field: "foreign"}
+                control.files[archive_path] = changed
+                # Even a consistently rehashed foreign pointer is insufficient.
+                control.files["group-ledger-generation.json"] = {
+                    **generation, "archive_terminal_sha256": hashlib.sha256(canonical(changed)).hexdigest()}
+                with self.assertRaises(BuildControlError):
+                    fresh_runtime.retained_archive_pin(control)
+        control.files[archive_path] = archive
+        control.files["group-ledger-generation.json"] = {**generation, "archive_terminal_sha256": "0" * 64}
+        with self.assertRaises(BuildControlError):
+            fresh_runtime.retained_archive_pin(control)
+
         wrong_namespace = deepcopy(archive)
         wrong_namespace["preserved_group_ledger_subpath"] = "namespaces/" + "2" * 32 + "/private/ledger"
         control.files[archive_path] = wrong_namespace

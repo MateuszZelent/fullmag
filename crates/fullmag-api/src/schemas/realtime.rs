@@ -37,6 +37,8 @@ pub struct RealtimeResourceRevisionMap {
     #[serde(default)]
     pub session_files_revision: u64,
     pub visualization_state_revision: u64,
+    #[serde(default)]
+    pub live_textures_revision: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -58,6 +60,8 @@ pub enum RealtimeResourceName {
     SceneDocument,
     PlanarMonitors,
     PlanarFields,
+    LiveTextures,
+    AnalysisTextureJobs,
     Events,
     Script,
     SessionFiles,

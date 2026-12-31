@@ -234,9 +234,19 @@ pub(crate) fn extend_absolute_time_expression_events(
     schedule.times_s.dedup_by(|right, left| *right == *left);
 }
 
-/// Equivalent physical timestamps after rounding a clock product and adding its origin.
+/// Allow for rounding a clock product and adding its origin.
+pub(crate) fn physical_time_upper_bound(time: f64) -> f64 {
+    time.next_up().next_up()
+}
+
 pub(crate) fn same_physical_time(a: f64, b: f64) -> bool {
-    a == b || (a.is_finite() && b.is_finite() && a.min(b).next_up().next_up() >= a.max(b))
+    a == b || (a.is_finite() && b.is_finite() && physical_time_upper_bound(a.min(b)) >= a.max(b))
+}
+
+/// A positive stage must take its first step even when it spans only one ULP.
+#[cfg(any(feature = "fem-native", test))]
+pub(crate) fn at_fem_stage_end(start_s: f64, current_s: f64, end_s: f64) -> bool {
+    current_s > start_s && same_physical_time(current_s, end_s)
 }
 
 /// Direct energy minimizers advance in accepted minimization steps, not in
@@ -264,17 +274,135 @@ pub(crate) fn build_native_fem_stage_event_schedule(
             outputs,
             0.0,
         );
-        schedule.times_s.dedup_by(|later, earlier| {
-            if !same_physical_time(*earlier, *later) || (*earlier == start && *later == end) {
-                return false;
-            }
-            if *later == end {
-                *earlier = end;
-            }
-            true
-        });
+        let drive_edges = resolved_stage_drive_discontinuities_with_origin(
+            drives, solved_bases, start, stage.waveform_origin_time_s(), end, 0.0,
+        );
+        coalesce_native_fem_events(&mut schedule.times_s, start, end, &drive_edges);
         schedule
     })
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
+pub(crate) fn coalesce_native_fem_events(
+    times: &mut Vec<f64>, start: f64, end: f64, drive_edges: &[f64],
+) {
+    // Work back from the latest tick. An accepted time two ULPs before it is due for both.
+    let interior_edge = |t: f64| {
+        t > start && t < end && drive_edges.binary_search_by(|edge| edge.total_cmp(&t)).is_ok()
+    };
+    times.reverse();
+    times.dedup_by(|earlier, later| {
+        if *earlier < *later && interior_edge(*later)
+            && (*earlier == start || interior_edge(*earlier))
+        {
+            return false;
+        }
+        if !same_physical_time(*earlier, *later)
+            || (*earlier == start && *later > start && same_physical_time(*later, end))
+        {
+            return false;
+        }
+        if *earlier == start || *earlier == end
+            || drive_edges.binary_search_by(|t| t.total_cmp(earlier)).is_ok()
+        {
+            *later = *earlier;
+        }
+        true
+    });
+    times.reverse();
+}
+
+/// An in-stage drive edge can replace a rounded end. A lone start cannot.
+#[cfg(any(feature = "fem-native", test))]
+pub(crate) fn native_fem_event_end(start: f64, end: f64, physical: &[f64]) -> f64 {
+    let before_end = physical.partition_point(|&t| t < end);
+    physical[..before_end].last().copied()
+        .filter(|&t| t > start && same_physical_time(t, end))
+        .unwrap_or(end)
+}
+
+/// Coalescing already removed coincident outputs. If the solver landed
+/// exactly on one event, the following distinct edge is still pending.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
+fn next_fem_event_index(events: &[f64], current: f64) -> usize {
+    let next = events.partition_point(|&t| t <= current);
+    if next > 0 && events[next - 1] == current {
+        return next;
+    }
+    next + events[next..].partition_point(|&t| same_physical_time(t, current))
+}
+
+/// Derive each fixed endpoint from the last event instead of adding dt repeatedly.
+/// A restored accepted time identifies the same grid without a saved step counter.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
+pub(crate) fn native_fem_fixed_event_dt(
+    current_s: f64,
+    fixed_dt_s: f64,
+    events: &[f64],
+) -> Result<f64, String> {
+    let next = next_fem_event_index(events, current_s);
+    let mut proposed = fixed_dt_s;
+    if let Some(&origin) = events[..next].last() {
+        let count = ((current_s - origin) / fixed_dt_s).round();
+        let target = origin + (count + 1.0) * fixed_dt_s;
+        if same_physical_time(current_s, origin + count * fixed_dt_s)
+            && target.is_finite()
+            && target > current_s
+        {
+            proposed = target - current_s;
+        }
+    }
+    native_fem_physical_event_dt(current_s, proposed, events, None)
+}
+
+#[cfg(feature = "fem-native")]
+pub(crate) fn native_fem_output_resume_bounds(plan: &fullmag_ir::FemPlanIR) -> Option<(f64, f64)> {
+    let policy = plan.adaptive_timestep.as_ref()?;
+    if plan.relaxation.is_some()
+        || plan.temperature.is_some_and(|t| t > 0.0)
+        || plan.mechanics.is_some()
+        || plan.magnetoelastic.is_some()
+    {
+        return None;
+    }
+    Some((policy.dt_min, policy.dt_max?))
+}
+
+/// Keep the native decision and PI history. Only the next proposal can recover
+/// the length lost to an output event on the first accepted attempt.
+#[cfg(any(feature = "fem-native", test))]
+pub(crate) fn native_fem_next_dt(
+    current_s: f64,
+    proposed_s: f64,
+    requested_s: f64,
+    accepted: &crate::types::StepStats,
+    events: &[f64],
+    drive_edges: &[f64],
+    resume_bounds: Option<(f64, f64)>,
+) -> Option<f64> {
+    let next = accepted.dt_suggested?;
+    let Some((min, max)) = resume_bounds else {
+        return Some(next);
+    };
+    if requested_s >= proposed_s
+        || accepted.dt != requested_s
+        || accepted.rejected_attempts != 0
+        || next < requested_s
+        || next == min
+        || !next.is_finite()
+    {
+        return Some(next);
+    }
+    let index = events.partition_point(|&t| t <= current_s || same_physical_time(t, current_s));
+    // A cut can also leave room for dt_min without reaching the event.
+    if index + 1 >= events.len()
+        || events[index] - current_s != requested_s
+        || !same_physical_time(accepted.time, events[index])
+        || drive_edges.iter().any(|&t| same_physical_time(t, events[index]))
+    {
+        return Some(next);
+    }
+    Some(next.max(proposed_s).min(max))
 }
 
 /// Select the duration of a real native step ending at or before the next physical event.
@@ -287,7 +415,7 @@ pub(crate) fn native_fem_physical_event_dt(
     adaptive_bounds: Option<(f64, f64)>,
 ) -> Result<f64, String> {
     native_fem_physical_event_dt_with_terminal(
-        current_s, proposed_dt_s, events, adaptive_bounds, None,
+        current_s, proposed_dt_s, events, &[], adaptive_bounds, None,
     )
 }
 
@@ -298,11 +426,11 @@ pub(crate) fn native_fem_physical_event_dt_with_terminal(
     current_s: f64,
     proposed_dt_s: f64,
     events: &[f64],
+    physical_boundaries: &[f64],
     adaptive_bounds: Option<(f64, f64)>,
     terminal_rk45_s: Option<f64>,
 ) -> Result<f64, String> {
-    let next_index =
-        events.partition_point(|&time| time <= current_s || same_physical_time(time, current_s));
+    let next_index = next_fem_event_index(events, current_s);
     let Some(&next_s) = events.get(next_index) else {
         return Ok(proposed_dt_s);
     };
@@ -318,14 +446,28 @@ pub(crate) fn native_fem_physical_event_dt_with_terminal(
             .is_some_and(|end| same_physical_time(next_s, end));
         let reaches_terminal = same_physical_time(current_s + dt, next_s);
         if terminal_interval && (dt >= dt_min || reaches_terminal) {
-            // Keep the ordinary maximum and let the bounded RK45 ABI assess
-            // any final subminimum remainder under the same error tests.
-            dt = dt.min(dt_max);
+            // A step within two ULPs of the end can publish the final sample.
+            // Split that interval if possible. RK45 can take any real remainder.
+            let half = 0.5 * remaining_s;
+            let capped_end = current_s + dt_max;
+            dt = if dt > dt_max && capped_end < next_s && same_physical_time(capped_end, next_s)
+                && half >= dt_min && half <= dt_max
+            {
+                half
+            } else {
+                dt.min(dt_max)
+            };
         } else {
+            // A sample can be two ULPs early. The next interval needs the exact field.
+            let misses_boundary = |bounded: f64| {
+                current_s + bounded != next_s
+                    && physical_boundaries.binary_search_by(|t| t.total_cmp(&next_s)).is_ok()
+            };
             let candidate_end = current_s + dt;
-            if candidate_end < next_s
-                && !same_physical_time(candidate_end, next_s)
-                && next_s - candidate_end < dt_min
+            if (dt > dt_max && misses_boundary(dt_max))
+                || (candidate_end < next_s
+                    && !same_physical_time(candidate_end, next_s)
+                    && next_s - candidate_end < dt_min)
             {
                 // Avoid leaving a remainder that the controller cannot integrate.
                 // If two legal steps do not fit, attempt the event in one step.
@@ -333,7 +475,9 @@ pub(crate) fn native_fem_physical_event_dt_with_terminal(
                 dt = if half >= dt_min { half } else { remaining_s };
             }
             let bounded = dt.clamp(dt_min, dt_max);
-            if bounded != dt && !same_physical_time(current_s + bounded, next_s) {
+            if bounded != dt
+                && (misses_boundary(bounded) || !same_physical_time(current_s + bounded, next_s))
+            {
                 return Err(format!(
                     "native FEM cannot reach physical event {next_s:e} s from {current_s:e} s within adaptive timestep bounds [{dt_min:e}, {dt_max:e}] s"
                 ));
@@ -501,16 +645,210 @@ mod tests {
     };
 
     #[test]
+    fn fixed_fem_clock_hits_output_ticks_without_roundoff_steps() {
+        for (start, dt, period, steps_per_tick, ticks) in [
+            (0.0, 0.5e-12, 20e-12, 40, 100),
+            (20e-12, 0.5e-12, 20e-12, 40, 1),
+            (0.0, 2.5e-12, 100e-12, 40, 10),
+            (1e-6, 2.5e-12, 180e-12, 72, 100),
+        ] {
+            let events: Vec<_> = (0..=ticks).map(|k| start + k as f64 * period).collect();
+            let mut now = start;
+            for &tick in &events[1..] {
+                for _ in 0..steps_per_tick {
+                    let requested = native_fem_fixed_event_dt(now, dt, &events).unwrap();
+                    assert!((requested / dt - 1.0).abs() < 1e-8);
+                    now += requested;
+                }
+                assert_eq!(now, tick);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_fem_clock_keeps_real_edges_partial_steps_and_a_restored_cursor() {
+        let start = 20e-12_f64;
+        let dt = 0.5e-12;
+        let edge = start + 2.3 * dt;
+        let next = edge.next_up().next_up().next_up();
+        let end = next + 1.25 * dt;
+        let events = [start, edge, next, end];
+        let mut now = start;
+        for expected in [start + dt, start + 2.0 * dt, edge, next, next + dt, end] {
+            now += native_fem_fixed_event_dt(now, dt, &events).unwrap();
+            assert_eq!(now, expected);
+        }
+        let restored = start + dt;
+        assert_eq!(
+            restored + native_fem_fixed_event_dt(restored, dt, &events).unwrap(),
+            start + 2.0 * dt,
+        );
+        let off_grid = start + 0.25 * dt;
+        assert_eq!(native_fem_fixed_event_dt(off_grid, dt, &events).unwrap(), dt);
+    }
+
+    #[test]
+    fn adaptive_fem_resumes_only_after_an_accepted_output_cut() {
+        let mut stats = crate::types::StepStats {
+            time: 4.0,
+            dt: 2.0,
+            dt_suggested: Some(3.0),
+            ..Default::default()
+        };
+        let ticks = [0.0, 4.0, 10.0];
+        let bounds = Some((1.0, 8.0));
+        let next = |step: &crate::types::StepStats, events: &[f64], drives: &[f64]| {
+            native_fem_next_dt(2.0, 6.0, 2.0, step, events, drives, bounds)
+        };
+        assert_eq!(next(&stats, &ticks, &[]), Some(6.0));
+        assert_eq!(stats.dt_suggested, Some(3.0));
+        assert_eq!(next(&stats, &ticks, &[4.0_f64.next_up()]), Some(3.0));
+        assert_eq!(next(&stats, &ticks[..2], &[]), Some(3.0));
+        assert_eq!(next(&stats, &[0.0, 6.0, 10.0], &[]), Some(3.0));
+        assert_eq!(native_fem_next_dt(2.0, 6.0, 2.0, &stats, &ticks, &[], None), Some(3.0));
+        assert_eq!(native_fem_next_dt(2.0, 9.0, 2.0, &stats, &ticks, &[], bounds), Some(8.0));
+        stats.rejected_attempts = 1;
+        assert_eq!(next(&stats, &ticks, &[]), Some(3.0));
+        stats.rejected_attempts = 0;
+        stats.time = 3.9;
+        assert_eq!(next(&stats, &ticks, &[]), Some(3.0));
+        stats.time = 4.0;
+        stats.dt = 1.5;
+        assert_eq!(next(&stats, &ticks, &[]), Some(3.0));
+        stats.dt = 2.0;
+        stats.dt_suggested = Some(1.8);
+        assert_eq!(next(&stats, &ticks, &[]), Some(1.8));
+        stats.dt_suggested = Some(2.0);
+        assert_eq!(next(&stats, &ticks, &[]), Some(6.0));
+        assert_eq!(
+            native_fem_next_dt(2.0, 6.0, 2.0, &stats, &ticks, &[], Some((2.0, 8.0))),
+            Some(2.0),
+        );
+        stats.dt_suggested = Some(7.0);
+        assert_eq!(next(&stats, &ticks, &[]), Some(7.0));
+        stats.dt_suggested = None;
+        assert_eq!(next(&stats, &ticks, &[]), None);
+    }
+
+    #[test]
+    fn native_fem_preserves_a_drive_just_before_the_stage_end() {
+        let start = 150e-12;
+        let end = start + 200e-12;
+        let edge = 350e-12;
+        assert!(edge < end && same_physical_time(edge, end));
+        let mut events = vec![start, edge, end];
+        coalesce_native_fem_events(&mut events, start, end, &[edge]);
+        assert_eq!(events, [start, edge]);
+        assert_eq!(native_fem_event_end(start, end, &events), edge);
+        assert_eq!(native_fem_event_end(start, end, &[start, edge, end]), edge);
+        assert_eq!(native_fem_event_end(start, end, &[start, end]), end);
+
+        let mut short = vec![edge, edge, end];
+        coalesce_native_fem_events(&mut short, edge, end, &[]);
+        assert_eq!(short, [edge, end]);
+        assert_eq!(native_fem_event_end(edge, end, &short), end);
+    }
+
+    #[test]
+    fn adaptive_fem_respects_the_final_boundary_at_the_upper_step_limit() {
+        let (now, max, end) = (5e-12, 1e-12_f64, 6e-12);
+        let events = [0.0, end];
+        let step = |at: f64, min, terminal| native_fem_physical_event_dt_with_terminal(
+            at, max.min(end - at), &events, &events, Some((min, max)), terminal,
+        ).unwrap();
+        for terminal in [None, Some(end)] {
+            let middle = now + step(now, 1e-16, terminal);
+            assert!(middle - now >= 1e-16 && end - middle >= 1e-16);
+            assert_eq!(middle + step(middle, 1e-16, terminal), end);
+        }
+        let before = now + step(now, max, Some(end));
+        assert!(before < end && same_physical_time(before, end));
+        assert_eq!(step(before, max, Some(end)), end - before);
+    }
+
+    #[test]
+    fn native_fem_targets_the_last_tick_of_each_output_group() {
+        let periods = [10e-12, 100e-12];
+        let outputs = periods.map(|every_seconds| OutputIR::Scalar {
+            name: "mx".into(), every_seconds,
+        });
+        let events = build_native_fem_stage_event_schedule(
+            &[], &[], &TimeStageContextIR::default(), 450e-12, &outputs, true,
+        ).unwrap().times_s;
+        assert!(10.0 * periods[0] < periods[1]);
+        assert_eq!(events[10], periods[1]);
+        assert_eq!(events[20], 2.0 * periods[1]);
+
+        let a = periods[1];
+        let b = physical_time_upper_bound(a);
+        let c = physical_time_upper_bound(b);
+        let mut ticks = vec![a, b, c];
+        coalesce_native_fem_events(&mut ticks, 0.0, 2.0 * a, &[]);
+        assert_eq!(ticks, [a, c]);
+        let mut at_edge = vec![a, b, c];
+        coalesce_native_fem_events(&mut at_edge, 0.0, 2.0 * a, &[b]);
+        assert_eq!(at_edge, [b]);
+    }
+
+    #[test]
+    fn native_fem_keeps_exact_pulse_edges_at_rounded_output_ticks() {
+        let mut drive = pulse(FieldTimeOriginIR::StageLocal, DriveActivationIR::AllTimeEvolution {});
+        let (on, off, end) = (100e-12, 200e-12, 300e-12);
+        drive.waveform = TimeDependenceIR::Pulse { t_on: on, t_off: off };
+        let period = 20e-12;
+        assert!(5.0 * period < on && 10.0 * period < off);
+        let outputs = [OutputIR::Scalar { name: "mx".into(), every_seconds: period }];
+        let schedule = build_native_fem_stage_event_schedule(
+            &[drive], &[], &TimeStageContextIR::default(), end, &outputs, true,
+        ).unwrap();
+        let times = schedule.times_s;
+        assert_eq!(times.len(), 16);
+        assert_eq!((times[5], times[10], times[15]), (on, off, end));
+    }
+
+    #[test]
+    fn native_fem_keeps_adjacent_pulse_edges() {
+        let first = 5.0 * 20e-12_f64;
+        let second = 100e-12;
+        assert_eq!(first.next_up(), second);
+        let edges = [first, second];
+        for start in [0.0, first] {
+            let mut events = vec![start, first, second, 2e-10];
+            coalesce_native_fem_events(&mut events, start, 2e-10, &edges);
+            assert!(events.ends_with(&[first, second, 2e-10]));
+            assert_eq!(native_fem_fixed_event_dt(first, 1e-12, &events).unwrap(), second - first);
+            assert!(native_fem_physical_event_dt_with_terminal(
+                first, 1e-12, &events, &edges, Some((1e-16, 1e-12)), Some(2e-10),
+            ).is_err());
+        }
+    }
+
+    #[test]
+    fn adaptive_fem_reaches_drive_edge_beyond_rounded_maximum() {
+        let (now, edge, end) = (5e-12, 6e-12, 18e-12);
+        let max = 1e-12;
+        assert!(now + max < edge && same_physical_time(now + max, edge));
+        let step = |at, min, edges: &[f64]| native_fem_physical_event_dt_with_terminal(
+            at, max, &[0.0, edge, end], edges, Some((min, max)), Some(end),
+        );
+        let middle = now + step(now, 1e-16, &[edge]).unwrap();
+        assert!(middle < edge && edge - middle >= 1e-16);
+        assert_eq!(middle + step(middle, 1e-16, &[edge]).unwrap(), edge);
+        assert!(step(now, max, &[edge]).is_err());
+        assert_eq!(step(now, max, &[]).unwrap(), max);
+    }
+
+    #[test]
     fn terminal_rk45_may_finish_with_a_subminimum_step() {
         let bounds = Some((1.0e-15, 1.0e-15));
         let end = 1.5e-15;
         let events = [end];
         let first = native_fem_physical_event_dt_with_terminal(
-            0.0, 1.0e-15, &events, bounds, Some(end),
+            0.0, 1.0e-15, &events, &[], bounds, Some(end),
         ).unwrap();
         assert_eq!(first, 1.0e-15);
         let last = native_fem_physical_event_dt_with_terminal(
-            first, 1.0e-15, &events, bounds, Some(end),
+            first, 1.0e-15, &events, &[], bounds, Some(end),
         ).unwrap();
         assert!((first + last - end).abs() < 1.0e-30);
         assert!(last < 1.0e-15);
@@ -521,10 +859,10 @@ mod tests {
         let bounds = Some((1.0e-15, 1.0e-15));
         let events = [1.5e-15, 3.0e-15];
         assert!(native_fem_physical_event_dt_with_terminal(
-            0.0, 1.0e-15, &events, bounds, Some(3.0e-15),
+            0.0, 1.0e-15, &events, &[], bounds, Some(3.0e-15),
         ).is_err());
         assert!(native_fem_physical_event_dt_with_terminal(
-            1.0e-15, 0.5e-15, &events, bounds, Some(3.0e-15),
+            1.0e-15, 0.5e-15, &events, &[], bounds, Some(3.0e-15),
         ).is_err());
         assert!(native_fem_physical_event_dt(
             1.0e-15, 0.5e-15, &[1.5e-15], bounds,

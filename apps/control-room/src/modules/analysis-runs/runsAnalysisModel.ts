@@ -880,7 +880,7 @@ export async function resolveDirectoryDialogSelection(
     const source = buildStandaloneSourceFromPath(targetPath, format);
     return {
       source,
-      moduleId: "analysis.postprocess",
+      moduleId: "analysis.fft-spectrum",
     };
   }
 

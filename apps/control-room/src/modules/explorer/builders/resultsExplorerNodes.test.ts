@@ -805,6 +805,37 @@ describe("physicsFirstResultsSnapshotFromResources", () => {
     });
   });
 
+  it("publishes a standalone modal dispersion table only for its own run and stage", () => {
+    const dispersion = {
+      status: "ready", run_id: "r", stage_id: "modes",
+      text: "sample_index,frequency_hz\n0,1000000000\n1,2000000000",
+    };
+    const kinds = (patch: Partial<typeof dispersion>) => {
+      const { snapshot } = physicsFirstResultsSnapshotFromResources({
+        currentRun: { revision: 1, run_id: "r" },
+        dispersion: { ...dispersion, ...patch },
+        manifest: {
+          result_manifest: {
+            status: "ready", run_id: "r",
+            payload: {
+              equilibrium_identity: "eq-path", stage_id: "modes", study_product: "modal_eigen",
+              requested_execution: {
+                boundary_context: "floquet_periodic",
+                k_sampling: { kind: "path", points: [{ label: "Γ" }, { label: "X" }], samples_per_segment: [1] },
+              },
+            },
+          },
+        },
+      });
+      return flattenExplorerNodes(buildPhysicsFirstResultsTree(snapshot)).map(node => node.kind);
+    };
+    expect(kinds({})).toContain("results.dispersion.modal.relation");
+    expect(kinds({})).not.toContain("results.dispersion.modal.modes_at_k");
+    for (const patch of [{ text: " " }, { status: "unavailable" }, { run_id: "other" }, { stage_id: "other" }]) {
+      expect(kinds(patch)).not.toContain("results.dispersion.root");
+    }
+  });
+
   it("publishes exact path sample identity for a canonical mode-at-k target", () => {
     const adapted = physicsFirstResultsSnapshotFromResources({
       currentRun: { revision: 18, run_id: "runtime-run-18" },

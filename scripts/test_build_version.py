@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -205,6 +206,30 @@ class BuildVersionTests(unittest.TestCase):
                 f".dirty.s{first['source_snapshot_sha256'][:12]}"
             )
         )
+
+    def test_staging_same_dirty_bytes_keeps_the_compiled_version_bound_to_its_capture(self):
+        try:
+            from scripts.capture_source_snapshot_identity import capture
+        except ModuleNotFoundError:
+            from capture_source_snapshot_identity import capture
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+        git("init", "-q")
+        git("add", "Cargo.toml")
+        git("-c", "user.email=dev@example.invalid", "-c", "user.name=DEV", "commit", "-qm", "base")
+        (self.root / "main.rs").write_text("fn main() {}\n")
+        producer = capture(self.root, ignore_non_runtime_dirty=True)
+        git("add", "main.rs")
+        checkout = capture(self.root, ignore_non_runtime_dirty=True)
+        self.assertEqual(producer["head_commit_full"], checkout["head_commit_full"])
+        self.assertTrue(producer["source_snapshot_dirty"] and checkout["source_snapshot_dirty"])
+        self.assertNotEqual(producer["source_snapshot_sha256"], checkout["source_snapshot_sha256"])
+        self.identity_path.write_bytes(canonical_json_bytes(producer))
+        record = build_version_record(self.root, self.identity_path, source_date_epoch=self.epoch(2026, 10, 3))
+        self.assertEqual(record["source_snapshot_sha256"], producer["source_snapshot_sha256"])
+        self.assertIn(".dirty.s" + producer["source_snapshot_sha256"][:12], record["version"])
 
     def test_captured_older_commit_is_used_without_consulting_current_git(self) -> None:
         older_commit = "1234" * 10

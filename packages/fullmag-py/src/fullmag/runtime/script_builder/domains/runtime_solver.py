@@ -822,10 +822,10 @@ def _render_runtime(
                 universe_kwargs.append(f"size={_py_lattice_tuple(size)}")
             center = _optional_vec3(universe.get("center"))
             if center is not None:
-                universe_kwargs.append(f"center={_py_tuple3(center)}")
+                universe_kwargs.append(f"center={_py_lattice_tuple(center)}")
             padding = _optional_vec3(universe.get("padding"))
             if padding is not None:
-                universe_kwargs.append(f"padding={_py_tuple3(padding)}")
+                universe_kwargs.append(f"padding={_py_lattice_tuple(padding)}")
             airbox_hmax = universe.get("airbox_hmax")
             airbox_hmin = universe.get("airbox_hmin")
             airbox_growth_rate = universe.get("airbox_growth_rate")
@@ -834,15 +834,15 @@ def _render_runtime(
             universe_mesh_kwargs: list[str] = []
             if airbox_hmax is not None:
                 universe_mesh_kwargs.append(
-                    f"maximum_element_size={_py_number(float(airbox_hmax))}"
+                    f"maximum_element_size={format_compact_roundtrip(float(airbox_hmax))}"
                 )  # type: ignore[arg-type]
             if airbox_hmin is not None:
                 universe_mesh_kwargs.append(
-                    f"minimum_element_size={_py_number(float(airbox_hmin))}"
+                    f"minimum_element_size={format_compact_roundtrip(float(airbox_hmin))}"
                 )  # type: ignore[arg-type]
             if airbox_growth_rate is not None:
                 universe_mesh_kwargs.append(
-                    f"growth_rate={_py_number(float(airbox_growth_rate))}"
+                    f"growth_rate={format_compact_roundtrip(float(airbox_growth_rate))}"
                 )  # type: ignore[arg-type]
             if isinstance(airbox_grading, str) and airbox_grading:
                 universe_mesh_kwargs.append(f"grading={_py_repr(airbox_grading)}")

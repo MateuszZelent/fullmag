@@ -1,0 +1,57 @@
+{
+  "request": {
+    "operation": "reserve_cpu_mpi",
+    "request_id": "9ed25cb0-eda3-45a1-88c9-eab60fa246b7",
+    "duration_minutes": 10,
+    "spec": {
+      "mode": "pcss_runner",
+      "project_id": null,
+      "partition": "standard",
+      "max_workers": 1,
+      "allocation": {
+        "schema": "fullmag.microlab.cpu_mpi.v1",
+        "nodes": 2,
+        "ranks_per_node": 2,
+        "threads_per_rank": 8,
+        "memory_mib_per_node": 65536,
+        "fabric": "infiniband_required"
+      },
+      "num_gpus": 0
+    }
+  },
+  "reply": {
+    "operation": "reserve_cpu_mpi",
+    "request_id": "9ed25cb0-eda3-45a1-88c9-eab60fa246b7",
+    "duration_minutes": 10,
+    "spec": {
+      "mode": "pcss_runner",
+      "project_id": null,
+      "partition": "standard",
+      "max_workers": 1,
+      "allocation": {
+        "schema": "fullmag.microlab.cpu_mpi.v1",
+        "nodes": 2,
+        "ranks_per_node": 2,
+        "threads_per_rank": 8,
+        "memory_mib_per_node": 65536,
+        "fabric": "infiniband_required"
+      },
+      "num_gpus": 0
+    },
+    "allocation_sha256": "d153f4f41de9c0ab29397f7660fd39254d72869ee0c9bccef89ac2df5c6257c7",
+    "can_submit": false,
+    "reservations": [
+      {
+        "task_id": 17,
+        "attempt_id": "d21335c45e79456ea64381c10d1c4859",
+        "slurm_job_id": "1234",
+        "status": "RUNNING",
+        "control_host": "node02",
+        "allocated_hosts": [
+          "node01",
+          "node02"
+        ]
+      }
+    ]
+  }
+}

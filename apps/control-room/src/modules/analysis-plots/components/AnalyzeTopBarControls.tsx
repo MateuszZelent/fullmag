@@ -5,12 +5,20 @@ import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 
 import {
   ANALYZE_MODULE_REGISTRY,
+  selectActiveAnalyticalModel,
+  selectActiveFolder,
+  selectActiveInstance,
+  selectActiveSolverResult,
+  selectActiveSource,
   useAnalysisContextSelector,
   useAnalysisContextStore,
+  useAnalyzeWorkspaceSelector,
+  useAnalyzeWorkspaceStore,
   type AnalysisContextStore,
   type AnalyzeModuleRegistry,
   type AnalyzeSplitMode,
   type AnalyzeViewSurface,
+  type AnalyzeWorkspaceStore,
 } from "@/kernel/analysis";
 import {
   DropdownMenu,
@@ -37,6 +45,7 @@ export {
 
 export interface AnalyzeTopBarControlsProps {
   readonly store?: AnalysisContextStore;
+  readonly workspaceStore?: AnalyzeWorkspaceStore;
   readonly registry?: AnalyzeModuleRegistry;
   readonly className?: string;
   readonly onViewSurfaceChange?: (surface: AnalyzeViewSurface) => void;
@@ -53,14 +62,25 @@ export interface AnalyzeTopBarControlsProps {
  */
 export function AnalyzeTopBarControls({
   store: explicitStore,
+  workspaceStore: explicitWorkspaceStore,
   registry = ANALYZE_MODULE_REGISTRY,
   className,
   onViewSurfaceChange,
   onSplitModeChange,
 }: AnalyzeTopBarControlsProps = {}) {
   const store = useAnalysisContextStore(explicitStore);
+  const workspace = useAnalyzeWorkspaceStore(explicitWorkspaceStore);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
-  const activeModuleId = useAnalysisContextSelector((s) => s.activeModuleId, { store });
+  const workspaceState = useAnalyzeWorkspaceSelector((s) => s, { store: workspace });
+  const selectedInstance = selectActiveInstance(workspaceState);
+  const selectedSolverStage = selectActiveSolverResult(workspaceState)?.stage ?? null;
+  const activeResultFieldRef = useAnalysisContextSelector((s) => s.activeResultFieldRef, { store });
+  const selectedSource =
+    workspaceState.selection.kind === "source" ? selectActiveSource(workspaceState) : null;
+  const selectedModel = selectActiveAnalyticalModel(workspaceState);
+  const selectedFolder = selectActiveFolder(workspaceState);
+  const contextModuleId = useAnalysisContextSelector((s) => s.activeModuleId, { store });
+  const activeModuleId = selectedInstance?.moduleId ?? contextModuleId;
   const viewSurface = useAnalysisContextSelector((s) => s.viewSurface, { store });
   const splitMode = useAnalysisContextSelector((s) => s.splitMode, { store });
 
@@ -71,9 +91,18 @@ export function AnalyzeTopBarControls({
   );
 
   const resolved = useMemo(
-    () => resolveAnalyzeTopBarState({ activeModuleId, viewSurface, splitMode }, manifest),
-    [activeModuleId, viewSurface, splitMode, manifest],
+    () => resolveAnalyzeTopBarState(
+      { activeModuleId, viewSurface, splitMode, activeResultFieldRef }, manifest, selectedSolverStage,
+    ),
+    [activeModuleId, viewSurface, splitMode, activeResultFieldRef, manifest, selectedSolverStage],
   );
+  const pillLabel =
+    selectedInstance?.label ??
+    selectedSolverStage?.label ??
+    selectedModel?.label ??
+    selectedSource?.label ??
+    selectedFolder?.label ??
+    resolved.activeModuleLabel;
 
   const onToolbarKeyDown = useToolbarRovingFocus(toolbarRef, {
     orientation: "horizontal",
@@ -118,12 +147,12 @@ export function AnalyzeTopBarControls({
       role="toolbar"
     >
       <span
-        aria-label={`Active analysis module: ${resolved.activeModuleLabel}`}
+        aria-label={`Active analysis node: ${pillLabel}`}
         className="fm-analyze-topbar__module-pill"
-        title={resolved.activeModuleLabel}
+        title={pillLabel}
       >
         <ModuleIcon aria-hidden="true" size={13} strokeWidth={2} />
-        <span className="fm-analyze-topbar__module-label">{resolved.activeModuleLabel}</span>
+        <span className="fm-analyze-topbar__module-label">{pillLabel}</span>
       </span>
 
       <span aria-hidden="true" className="fm-analyze-topbar__divider" />

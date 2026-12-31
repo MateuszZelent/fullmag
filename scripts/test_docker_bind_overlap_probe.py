@@ -846,6 +846,21 @@ class WorktreeForeignAliasProbeTests(unittest.TestCase):
         ]
         return stack
 
+    def test_only_exact_foreign_not_found_can_trigger_a_fresh_inventory(self):
+        identifier = "b" * 64
+        missing = "error: no such object: " + identifier
+        for label, detail in (("worktree foreign consumer", missing),
+                              ("selected worktree backend", missing),
+                              ("worktree foreign consumer", "permission denied"),
+                              ("worktree foreign consumer", missing + " additional failure"),
+                              ("worktree foreign consumer", "error: no such object: " + "c"*64)):
+            with self.subTest(label=label, detail=detail), \
+                 patch.object(overlap, "docker_capture", side_effect=BuildControlError(detail)), \
+                 self.assertRaises(BuildControlError) as failure:
+                overlap._inspect_exact_container(identifier, label)
+            self.assertEqual(isinstance(failure.exception, overlap.ForeignConsumerDisappeared),
+                             label == "worktree foreign consumer" and detail == missing)
+
     def test_wsl_library_overlay_may_be_writable_on_the_host_only_with_known_backing_paths(self):
         manifest = (b"82 85 0:36 / /usr/lib/wsl/drivers ro,nosuid,nodev - 9p drivers ro,aname=drivers\n"
                     b"113 85 0:57 / /usr/lib/wsl/lib rw,nosuid,nodev - overlay none "

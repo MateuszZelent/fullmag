@@ -191,8 +191,26 @@ pub(crate) fn copy_cuda_live_preview_field(
     active_mask: Option<&[bool]>,
     time_seconds: f64,
 ) -> Result<LivePreviewField, RunError> {
+    copy_cuda_live_preview_field_with(
+        plan,
+        request,
+        original_grid,
+        active_mask,
+        time_seconds,
+        || backend.copy_live_preview_field(request, original_grid, active_mask),
+    )
+}
+
+fn copy_cuda_live_preview_field_with(
+    plan: &FdmPlanIR,
+    request: &LivePreviewRequest,
+    original_grid: [u32; 3],
+    active_mask: Option<&[bool]>,
+    time_seconds: f64,
+    copy_native: impl FnOnce() -> Result<LivePreviewField, RunError>,
+) -> Result<LivePreviewField, RunError> {
     if !is_host_resolved_field_quantity(&request.quantity) {
-        return backend.copy_live_preview_field(request, original_grid, active_mask);
+        return copy_native();
     }
     let cell_count = original_grid
         .into_iter()
@@ -209,8 +227,7 @@ pub(crate) fn copy_cuda_live_preview_field(
         .quantity
         .split_once('.')
         .map_or(request.quantity.as_str(), |(base, _)| base);
-    let values =
-        copy_cuda_field_snapshot_with_plan(backend, plan, base_quantity, cell_count, time_seconds)?;
+    let values = copy_resolved_host_field(plan, base_quantity, cell_count, time_seconds)?;
     let mut preview_request = request.clone();
     if let Some((base, component)) = request.quantity.split_once('.') {
         preview_request.quantity = base.to_string();
@@ -782,6 +799,61 @@ pub(crate) fn copy_cuda_field_snapshot_with_plan(
 mod tests {
     use super::*;
     use fullmag_ir::{ResolvedAntennaZeemanMaskIR, TimeDependenceIR};
+
+    #[test]
+    fn terminal_preview_resolves_regional_drive_without_native_observable() {
+        use fullmag_ir::{
+            DriveActivationIR, FieldDriveKindIR, FieldSpatialProfileIR, FieldTargetIR,
+            FieldTimeOriginIR, RegionalFieldDriveIR, ResolvedRegionalFieldDriveBasisIR, StudyKindIR,
+        };
+
+        let mut plan = FdmPlanIR::default();
+        plan.time_stage.study_kind = StudyKindIR::TimeEvolution;
+        plan.time_stage.start_time_s = 10.0;
+        plan.time_stage.waveform_origin_time_s = Some(10.0);
+        let drive = RegionalFieldDriveIR {
+            id: "regional".into(),
+            name: "Regional".into(),
+            kind: FieldDriveKindIR::Regional,
+            enabled: true,
+            target: FieldTargetIR::Global {},
+            amplitude_b_t: 1.0e-3,
+            direction: [0.0, 1.0, 0.0],
+            spatial_profile: FieldSpatialProfileIR::Uniform {},
+            waveform: TimeDependenceIR::Pulse {
+                t_on: 0.2,
+                t_off: 0.4,
+            },
+            time_origin: FieldTimeOriginIR::StageLocal,
+            activation: DriveActivationIR::AllTimeEvolution {},
+            migration: None,
+        };
+        plan.field_drives = vec![drive.clone()];
+        plan.regional_field_drive_bases = vec![ResolvedRegionalFieldDriveBasisIR {
+            drive,
+            field_xyz: vec![[0.0, 2.0, 0.0], [0.0, 3.0, 0.0]],
+            projection_signature: "test".into(),
+        }];
+        let request = LivePreviewRequest {
+            quantity: "H_drive".into(),
+            all_layers: true,
+            every_n: 1,
+            auto_scale_enabled: false,
+            max_points: 0,
+            ..LivePreviewRequest::default()
+        };
+        for (time, expected) in [
+            (0.1, [0.0; 6]),
+            (0.25, [0.0, 2.0, 0.0, 0.0, 3.0, 0.0]),
+        ] {
+            let field = copy_cuda_live_preview_field_with(&plan, &request, [2, 1, 1], None, time, || {
+                panic!("H_drive has no native CUDA observable")
+            })
+            .expect("resolve the drive for a terminal GPU preview");
+            assert_eq!(field.quantity, "H_drive");
+            assert_eq!(field.vector_field_values, expected);
+        }
+    }
 
     #[test]
     fn accepted_step_table_snapshot_wins_when_output_scalar_is_also_due() {

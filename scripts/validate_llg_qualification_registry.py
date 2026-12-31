@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 if __package__:
+    from .validate_llg_rk45_algebra_bundle import (SCHEMA as ALGEBRA_BUNDLE_SCHEMA, validate_bundle, validate_entry as validate_algebra_entry, strict_json)
     from .compare_fem_llg_time_domain_qualification import validate_gpu_execution_receipt
     from .validate_fem_llg_time_domain_qualification import validate as validate_fem
 else:
+    from validate_llg_rk45_algebra_bundle import (SCHEMA as ALGEBRA_BUNDLE_SCHEMA, validate_bundle, validate_entry as validate_algebra_entry, strict_json)
     from compare_fem_llg_time_domain_qualification import validate_gpu_execution_receipt
     from validate_fem_llg_time_domain_qualification import validate as validate_fem
 
@@ -102,7 +104,7 @@ def required_gates(state: str) -> set[str]:
     }[state]
 
 
-def validate_promoted_entry(entry: Mapping[str, Any], repo_root: Path) -> None:
+def validate_promoted_entry(entry: Mapping[str, Any], repo_root: Path, validated_bundles: set[str] | None = None) -> bool | None:
     key = entry["key"]
     state = entry["validation_state"]
     require(
@@ -119,10 +121,20 @@ def validate_promoted_entry(entry: Mapping[str, Any], repo_root: Path) -> None:
         "artifact_sha256 does not match the qualification artifact",
     )
     try:
-        artifact_document = json.loads(payload)
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        artifact_document = strict_json(payload)
+    except (OSError, UnicodeError, ValueError, RuntimeError) as error:
         raise RegistryError(f"qualification artifact is not valid JSON: {error}") from error
     require(isinstance(artifact_document, dict), "qualification artifact root must be an object")
+    if artifact_document.get("schema_version") == ALGEBRA_BUNDLE_SCHEMA:
+        try:
+            validate_algebra_entry(entry, artifact_document)
+            if validated_bundles is None or expected_artifact_hash not in validated_bundles:
+                validate_bundle(artifact_document, repo_root, for_promotion=False)
+                if validated_bundles is not None:
+                    validated_bundles.add(expected_artifact_hash)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+            raise RegistryError(f"RK45 algebra evidence failed: {error}") from error
+        return True
     require(
         artifact_document.get("schema_version") == QUALIFICATION_ARTIFACT_SCHEMA,
         "qualification artifact schema is unsupported",
@@ -222,6 +234,8 @@ def validate_registry(document: Any, repo_root: Path) -> None:
     entries = document.get("entries")
     require(isinstance(entries, list), "registry entries must be an array")
     seen: set[str] = set()
+    validated_bundles: set[str] = set()
+    algebra_groups: dict[tuple[str, str], set[str]] = {}
     for index, entry in enumerate(entries):
         require(isinstance(entry, dict), f"entries[{index}] must be an object")
         require(
@@ -272,7 +286,9 @@ def validate_registry(document: Any, repo_root: Path) -> None:
         state = entry.get("validation_state")
         require(isinstance(state, str) and state in STATES, f"entries[{index}].validation_state is unknown")
         if state != "unvalidated":
-            validate_promoted_entry(entry, repo_root)
+            if validate_promoted_entry(entry, repo_root, validated_bundles):
+                group = (entry["artifact_path"], entry["artifact_sha256"])
+                algebra_groups.setdefault(group, set()).add(key["qualification_id"])
         else:
             require(
                 all(
@@ -295,6 +311,10 @@ def validate_registry(document: Any, repo_root: Path) -> None:
                 isinstance(entry.get("reason"), str) and entry["reason"],
                 f"entries[{index}] unvalidated entries require a reason",
             )
+
+    for group, ids in algebra_groups.items():
+        require(ids == set(QUALIFICATION_LANES),
+                f"RK45 algebra bundle must qualify all ten registry lanes together: {group[0]}")
 
 
 def resolve_validation_state(

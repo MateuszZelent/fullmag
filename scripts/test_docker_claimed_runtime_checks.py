@@ -12,6 +12,17 @@ import docker_claimed_runtime_checks as checks
 
 
 class ClaimedRuntimeChecksTests(unittest.TestCase):
+    def test_live_backend_uses_joined_inspection_and_lease_helper_keeps_name_lookup(self) -> None:
+        import docker_dev_codegen as codegen
+        from unittest.mock import patch
+        helper = "fullmag-control-" + "0" * 32
+        with patch.object(checks, "docker_capture") as capture, patch.object(codegen, "_inspect") as inspect:
+            capture.return_value.stdout = b'[{"Id": "helper"}]'
+            self.assertEqual(checks.inspect_one("container", helper), {"Id": "helper"})
+            inspect.assert_not_called()
+            self.assertIs(checks.inspect_one("container", "f" * 64), inspect.return_value)
+            inspect.assert_called_once_with("f" * 64)
+
     def test_cargo_argv_is_two_fixed_commands(self) -> None:
         self.assertEqual(
             checks.CARGO_TEST_COMMANDS,
@@ -52,7 +63,8 @@ class ClaimedRuntimeChecksTests(unittest.TestCase):
             node.func.id for node in ast.walk(runtime)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
         }
-        self.assertTrue({"runtime_locks", "claimed_build_locks", "pinned_evidence"} <= called_names)
+        self.assertTrue({"runtime_locks", "claimed_build_locks", "pinned_evidence",
+                         "apply_qa_environment"} <= called_names)
         self.assertIn("pinned_evidence", called_names)
         called_attributes = {
             node.func.attr for node in ast.walk(runtime)

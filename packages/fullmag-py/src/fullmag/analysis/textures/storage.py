@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
+import sys
+import tempfile
+import warnings
+import zipfile
+from contextlib import contextmanager
+from dataclasses import replace
+from uuid import uuid4
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -17,11 +27,13 @@ from .models import (
     TextureConfigV1,
     TextureDetectionV1,
     TextureEventV1,
+    TextureFrameV1,
     TextureFrameResultV1,
     TextureResultV1,
     TextureSourceV1,
     TextureSupportV1,
     TextureTrackSampleV1,
+    array_sha256,
     canonical_sha256,
 )
 from .tracking import TextureTrackerState
@@ -52,6 +64,8 @@ def resolve_textures_output_path(
     src_resolved = _validate_safe_path(source_path, role="source") if source_path is not None else None
 
     if output_path is not None:
+        if Path(output_path).is_symlink():
+            raise ValueError(f"Refusing symbolic link output path: {output_path}")
         out_resolved = _validate_safe_path(output_path, role="output")
     else:
         if src_resolved is None:
@@ -63,14 +77,126 @@ def resolve_textures_output_path(
                 break
         else:
             stem = src_resolved.stem
-        out_resolved = (src_resolved.parent / f"{stem}.textures.zarr").resolve()
+        candidate = src_resolved.parent / f"{stem}.textures.zarr"
+        if candidate.is_symlink():
+            raise ValueError(f"Refusing symbolic link output path: {candidate}")
+        out_resolved = candidate.resolve()
 
     if src_resolved is not None:
-        if out_resolved == src_resolved or src_resolved in out_resolved.parents:
+        if (out_resolved == src_resolved or src_resolved in out_resolved.parents
+                or out_resolved in src_resolved.parents):
             raise ValueError(
                 f"Refusing to write texture analysis inside source archive {src_resolved}"
             )
     return out_resolved
+
+
+_DirectoryIdentity = tuple[int, int]
+
+
+def _directory_identity(info: os.stat_result) -> _DirectoryIdentity:
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Expected a directory without a symbolic link")
+    return (info.st_dev, info.st_ino)
+
+
+def _path_identity(path: Path) -> _DirectoryIdentity | None:
+    try:
+        return _directory_identity(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
+def _entry_identity(parent_fd: int | None, path: Path) -> _DirectoryIdentity | None:
+    try:
+        info = (os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if parent_fd is not None else path.lstat())
+        return (info.st_dev, info.st_ino)
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def _owned_parent(path: Path, expected: _DirectoryIdentity):
+    """Anchor operations to the directory originally selected by the writer."""
+    if os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if _directory_identity(os.fstat(fd)) != expected:
+                raise ValueError("Texture output parent changed during analysis")
+            yield fd
+        finally:
+            os.close(fd)
+    else:
+        if _path_identity(path) != expected:
+            raise ValueError("Texture output parent changed during analysis")
+        yield None
+
+
+def _rename_atomic(parent_fd: int | None, source: Path, destination: Path, *, exchange: bool) -> None:
+    """Never emulate exchange with a sequence of renames."""
+    if sys.platform.startswith("linux") and parent_fd is not None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        rename = getattr(libc, "renameat2", None)
+        if rename is None:
+            raise OSError(errno.ENOTSUP, "Atomic directory publication requires renameat2")
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        # Linux RENAME_EXCHANGE and RENAME_NOREPLACE.
+        flags = 2 if exchange else 1
+        if rename(parent_fd, os.fsencode(source.name), parent_fd, os.fsencode(destination.name), flags):
+            code = ctypes.get_errno()
+            raise OSError(code, f"Atomic texture publication failed: {os.strerror(code)}")
+        return
+    if os.name == "nt" and parent_fd is None and not exchange:
+        # Windows rename fails if the destination already exists.
+        os.rename(source, destination)
+        return
+    raise OSError(errno.ENOTSUP, "Atomic texture directory exchange is unavailable on this platform")
+
+
+def _remove_directory_contents(fd: int) -> None:
+    """Remove entries through an opened directory, never following links."""
+    for name in os.listdir(fd):
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                if _directory_identity(os.fstat(child)) != _directory_identity(info):
+                    raise ValueError("Texture directory changed during cleanup")
+                _remove_directory_contents(child)
+                current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if _directory_identity(current) != _directory_identity(info):
+                    raise ValueError("Texture directory changed during cleanup")
+                os.rmdir(name, dir_fd=fd)
+            finally:
+                os.close(child)
+        else:
+            os.unlink(name, dir_fd=fd)
+
+
+def _remove_owned_directory(parent_fd: int | None, path: Path, expected: _DirectoryIdentity) -> None:
+    """Preserve any unexpected directory and leave it available for inspection."""
+    try:
+        if parent_fd is None or not hasattr(os, "O_NOFOLLOW"):
+            raise OSError(errno.ENOTSUP, "Safe directory cleanup is unavailable")
+        fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            if _directory_identity(os.fstat(fd)) != expected:
+                raise ValueError("Texture directory changed before cleanup")
+            _remove_directory_contents(fd)
+            if _entry_identity(parent_fd, path) != expected:
+                raise ValueError("Texture directory changed during cleanup")
+            os.rmdir(path.name, dir_fd=parent_fd)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        warnings.warn(f"Preserving texture directory {path}: {exc}", RuntimeWarning, stacklevel=2)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -93,6 +219,26 @@ def _pack_contours(
         offsets.append(total)
     pts_all = np.vstack(chunks) if chunks else np.empty((0, 2), dtype=np.float64)
     return np.asarray(offsets, dtype=np.int64), pts_all
+
+
+def _topology_sha256(arrays: Mapping[str, Any]) -> str:
+    """Hash optional topology blocks with their canonical storage dtypes."""
+    dtypes = {"active_mask": np.bool_, "vertices_uv_m": np.float64,
+              "vertices_xyz_m": np.float64, "triangles": np.int64}
+    return canonical_sha256({
+        name: array_sha256(np.asarray(arrays[name], dtype=dtype))
+        if arrays.get(name) is not None else None
+        for name, dtype in dtypes.items()
+    })
+
+
+def _contours_sha256(c_off: Any, c_pts: Any, ic_off: Any, ic_pts: Any) -> str:
+    return canonical_sha256(
+        array_sha256(np.asarray(c_off, dtype=np.int64)),
+        array_sha256(np.asarray(c_pts, dtype=np.float64)),
+        array_sha256(np.asarray(ic_off, dtype=np.int64)),
+        array_sha256(np.asarray(ic_pts, dtype=np.float64)),
+    )
 
 
 def _write_bytes_dataset(group: Any, name: str, raw: bytes) -> str:
@@ -124,6 +270,21 @@ def _read_verified_bytes_dataset(group: Any, name: str, *, label: str) -> bytes:
     return raw
 
 
+def texture_frame_input_fingerprint(frame: TextureFrameV1) -> str:
+    """Bind every input used by the detector to a resumable checkpoint."""
+    values_hash = (None if frame.magnetization is None else
+                   array_sha256(np.asarray(frame.magnetization, dtype=np.float64)))
+    xyz_hash = (None if frame.support.vertices_xyz_m is None else
+                array_sha256(np.asarray(frame.support.vertices_xyz_m, dtype=np.float64)))
+    return canonical_sha256(
+        "texture-frame-input.v1", frame.frame_id, frame.sequence, frame.source_id,
+        frame.source_step, frame.source_time_s, frame.time_kind, frame.field_revision,
+        frame.mesh_revision, frame.storage_index, frame.units, frame.quality,
+        frame.reason_codes, frame.energy_J, values_hash, frame.support.space_fingerprint(),
+        frame.support.to_dict(include_geometry=False), xyz_hash,
+    )
+
+
 class IncrementalTextureStore:
     """Chunked incremental writer with checkpointing and atomic completion."""
 
@@ -146,14 +307,26 @@ class IncrementalTextureStore:
         self.config = config
         self.provenance = dict(provenance or {})
 
-        # Protect any pre-existing completed result from partial/failed overwrites!
+        # Capture the identity before reading the result, and check it again
+        # before publication. Concurrent writers must not replace each other.
+        self.final_path.parent.mkdir(parents=True, exist_ok=True)
+        self._parent_identity = _directory_identity(self.final_path.parent.lstat())
+        self._final_identity = _path_identity(self.final_path)
+        self._existing_analysis_id = None
         has_existing_complete = False
-        if self.final_path.exists():
+        if self._final_identity is not None:
+            if not self.final_path.is_dir():
+                raise ValueError(f"Refusing to replace non-result path {self.final_path}")
             try:
                 existing_grp = _require_zarr().open_group(str(self.final_path), mode="r")
+                if existing_grp.attrs.get("schema") != TEXTURE_SCHEMA_V1:
+                    raise ValueError("not a magnetic texture result")
                 has_existing_complete = bool(existing_grp.attrs.get("complete") is True)
-            except Exception:
-                has_existing_complete = False
+                self._existing_analysis_id = existing_grp.attrs.get("analysis_id")
+                if _path_identity(self.final_path) != self._final_identity:
+                    raise ValueError("Texture result changed while opening")
+            except Exception as exc:
+                raise ValueError(f"Refusing to replace non-result directory {self.final_path}") from exc
 
         self.frame_summaries: list[TextureFrameResultV1] = []
         self.detections: list[TextureDetectionV1] = []
@@ -161,20 +334,35 @@ class IncrementalTextureStore:
         self.events: list[TextureEventV1] = []
         self.gaps: list[dict[str, Any]] = []
         self.resumed_state: TextureTrackerState | None = None
+        self.frame_input_hashes: dict[str, str] = {}
 
-        if resume and self.final_path.exists() and not has_existing_complete:
-            self._work_path = self.final_path
-            self._using_staging = False
-            self._load_checkpoint()
-        else:
-            self._work_path = self.final_path.parent / f".{self.final_path.name}.staging.{os.getpid()}"
-            self._using_staging = True
-            if self._work_path.exists():
-                shutil.rmtree(self._work_path)
-            self._init_store()
+        self._work_path = self.final_path.parent / f".{self.final_path.name}.staging.{uuid4().hex}"
+        self._using_staging = True
+        if resume and (self._final_identity is None or has_existing_complete):
+            raise ValueError("Resume requires an existing incomplete texture result")
+        with _owned_parent(self.final_path.parent, self._parent_identity) as parent_fd:
+            if parent_fd is None:
+                self._work_path.mkdir(mode=0o700)
+            else:
+                os.mkdir(self._work_path.name, mode=0o700, dir_fd=parent_fd)
+            self._work_identity = _entry_identity(parent_fd, self._work_path)
+        assert self._work_identity is not None
+        try:
+            if resume:
+                # A crash while copying or writing cannot damage the published checkpoint.
+                shutil.copytree(self.final_path, self._work_path, dirs_exist_ok=True, symlinks=True)
+                for root, dirs, files in os.walk(self._work_path, followlinks=False):
+                    if any((Path(root) / name).is_symlink() for name in dirs + files):
+                        raise ValueError("Refusing symbolic links in a texture checkpoint")
+                self._load_checkpoint()
+            else:
+                self._init_store()
+        except BaseException:
+            self.abort_staging()
+            raise
 
     def _init_store(self) -> None:
-        root = _require_zarr().open_group(str(self._work_path), mode="w")
+        root = _require_zarr().open_group(str(self._work_path), mode="a")
         root.attrs.update(
             {
                 "schema": TEXTURE_SCHEMA_V1,
@@ -203,6 +391,13 @@ class IncrementalTextureStore:
         root = _require_zarr().open_group(str(self._work_path), mode="r")
         if root.attrs.get("schema") != TEXTURE_SCHEMA_V1:
             raise ValueError(f"Invalid checkpoint store schema in {self._work_path}")
+        if root.attrs.get("algorithm_version") != ALGORITHM_VERSION_V1:
+            raise ValueError("Algorithm version changed; refusing stale checkpoint")
+        if TextureConfigV1.from_dict(root.attrs.get("config")).config_hash() != self.config.config_hash():
+            raise ValueError("Texture configuration changed; refusing stale checkpoint")
+        stored_support = _read_store_records(root, store_path=self._work_path).support
+        if stored_support.space_fingerprint() != self.support.space_fingerprint():
+            raise ValueError("Texture support changed; refusing stale checkpoint")
         stored_src = TextureSourceV1.from_dict(root.attrs["source"])
         if (
             self.source.ownership_epoch is not None
@@ -218,12 +413,54 @@ class IncrementalTextureStore:
                 f"Source identity mismatch on resume ({stored_src.source_id} != {self.source.source_id})"
             )
 
+        portable_version = self.source.manifest_meta.get("portable_identity_version")
+        stored_version = stored_src.manifest_meta.get("portable_identity_version")
+        if portable_version is None and stored_version is None:
+            identity_fields = ("source_kind", "run_id", "case_id", "stage_id", "task_id", "attempt_id",
+                               "ownership_epoch", "session_generation", "dataset_id", "dataset_revision")
+            if any(getattr(self.source, field) != getattr(stored_src, field) for field in identity_fields):
+                raise ValueError("Source identity changed; refusing stale checkpoint")
+            for key in ("source_execution_provenance", "physics_sha256"):
+                if self.source.manifest_meta.get(key) != stored_src.manifest_meta.get(key):
+                    raise ValueError("Source execution provenance changed; refusing stale checkpoint")
+
+        if portable_version is not None or stored_version is not None:
+            if portable_version != "zarr-content.v1" or stored_version != portable_version:
+                raise ValueError("Portable source identity version changed; refusing stale checkpoint")
+            if self.source.source_kind not in ("zarr", "zarr_zip"):
+                raise ValueError("Portable identity requires an archived Zarr source")
+            # An ID alone is insufficient if a caller supplied a modified source record.
+            fields = ("source_id", "source_kind", "run_id", "case_id", "stage_id", "task_id",
+                      "attempt_id", "ownership_epoch", "session_generation", "dataset_id",
+                      "dataset_revision", "content_hash")
+            if any(getattr(self.source, field) != getattr(stored_src, field) for field in fields):
+                raise ValueError("Portable source identity changed; refusing stale checkpoint")
+            current_meta = dict(self.source.manifest_meta)
+            previous_meta = dict(stored_src.manifest_meta)
+            locations = previous_meta.pop("portable_locations", [])
+            current_meta.pop("portable_locations", None)
+            if current_meta != previous_meta:
+                raise ValueError("Portable source provenance changed; refusing stale checkpoint")
+            # Keep the original location and record subsequent verified relocations.
+            paths = list(dict.fromkeys(p for p in [*locations, stored_src.path, self.source.path] if p))
+            self.source = replace(self.source, path=stored_src.path,
+                                  manifest_meta={**current_meta, "portable_locations": paths})
+
         ckpt_grp = root["checkpoints"]
         ckpt_raw = _read_verified_bytes_dataset(ckpt_grp, "state_json", label=str(self._work_path))
         ckpt_obj = json.loads(ckpt_raw.decode("utf-8"))
         self.resumed_state = TextureTrackerState.from_dict(ckpt_obj["tracker_state"])
+        # Preserve the identity of the in-progress analysis while accepting verified appended frames.
+        self.analysis_id = self.resumed_state.analysis_id
 
         partial_res = _read_store_records(root, store_path=self._work_path)
+        hashes = ckpt_obj.get("frame_input_hashes")
+        expected_keys = {str(f.sequence) for f in partial_res.frame_summaries}
+        if (not isinstance(hashes, dict) or set(hashes) != expected_keys
+                or any(not isinstance(v, str) or len(v) != 64
+                       or any(c not in "0123456789abcdef" for c in v) for v in hashes.values())):
+            raise ValueError("Checkpoint lacks verified frame inputs; refusing stale checkpoint")
+        self.frame_input_hashes = dict(hashes)
         self.frame_summaries = list(partial_res.frame_summaries)
         self.detections = list(partial_res.detections)
         self.tracks = list(partial_res.tracks)
@@ -239,8 +476,12 @@ class IncrementalTextureStore:
         events: Sequence[TextureEventV1],
         gaps: Sequence[Mapping[str, Any]],
         tracker_state: TextureTrackerState,
+        frame_input_hashes: Mapping[str, str],
     ) -> None:
         """Persist an incremental chunk and update the verified checkpoint atomically."""
+        if set(frame_input_hashes) != {str(f.sequence) for f in frame_summaries}:
+            raise ValueError("Checkpoint input hashes do not match the committed frames")
+        self.frame_input_hashes.update(frame_input_hashes)
         self.frame_summaries.extend(frame_summaries)
         self.detections.extend(detections)
         self.tracks.extend(tracks)
@@ -248,42 +489,66 @@ class IncrementalTextureStore:
         self.gaps.extend(dict(g) for g in gaps)
         self._flush_tables(tracker_state=tracker_state, complete=False)
 
-    def finalize(self, *, tracker_state: TextureTrackerState | None = None) -> TextureResultV1:
-        """Write final manifest + checksums and atomically publish ``<stem>.textures.zarr``."""
-        result = self._flush_tables(tracker_state=tracker_state, complete=True)
-        if self._using_staging:
-            backup_path = self.final_path.parent / f".{self.final_path.name}.old.{os.getpid()}"
-            if backup_path.exists():
-                shutil.rmtree(backup_path)
-            if self.final_path.exists():
-                os.replace(self.final_path, backup_path)
-            try:
-                os.replace(self._work_path, self.final_path)
-            finally:
-                if backup_path.exists():
-                    shutil.rmtree(backup_path)
+    def _publish_staging(self) -> None:
+        """Atomically publish or leave both directories intact on failure."""
+        with _owned_parent(self.final_path.parent, self._parent_identity) as parent_fd:
+            if _entry_identity(parent_fd, self._work_path) != self._work_identity:
+                raise ValueError("Texture staging directory changed before publication")
+            if _entry_identity(parent_fd, self.final_path) != self._final_identity:
+                raise ValueError("Texture output directory changed before publication")
+            if self._final_identity is not None:
+                existing = _require_zarr().open_group(str(self.final_path), mode="r")
+                if (existing.attrs.get("schema") != TEXTURE_SCHEMA_V1
+                        or existing.attrs.get("analysis_id") != self._existing_analysis_id
+                        or _entry_identity(parent_fd, self.final_path) != self._final_identity):
+                    raise ValueError("Texture output ownership changed before publication")
+            _rename_atomic(parent_fd, self._work_path, self.final_path,
+                           exchange=self._final_identity is not None)
+            # If a non-cooperating process replaced the destination between the
+            # check and exchange, retain its directory and try to restore it.
+            published = _entry_identity(parent_fd, self.final_path)
+            displaced = _entry_identity(parent_fd, self._work_path)
+            if published != self._work_identity or displaced != self._final_identity:
+                if (self._final_identity is not None and published is not None and displaced is not None
+                        and (published == self._work_identity or displaced == self._final_identity)
+                        and _entry_identity(parent_fd, self.final_path) == published
+                        and _entry_identity(parent_fd, self._work_path) == displaced):
+                    _rename_atomic(parent_fd, self._work_path, self.final_path, exchange=True)
+                raise ValueError("Texture output changed during atomic publication")
+            old_path = self._work_path
             self._using_staging = False
             self._work_path = self.final_path
+            if parent_fd is not None:
+                os.fsync(parent_fd)
+            if self._final_identity is not None:
+                _remove_owned_directory(parent_fd, old_path, self._final_identity)
+
+    def finalize(self, *, tracker_state: TextureTrackerState | None = None, complete: bool = True) -> TextureResultV1:
+        """Write the final manifest and publish without losing the previous result on failure."""
+        result = self._flush_tables(tracker_state=tracker_state, complete=complete)
+        if self._using_staging:
+            self._publish_staging()
         return result.with_store_path(self.final_path)
 
     def abort_staging(self) -> None:
-        """Clean up uncommitted staging directory on failure without touching any completed result."""
-        if self._using_staging and self._work_path.exists():
-            shutil.rmtree(self._work_path, ignore_errors=True)
+        """Remove only the directory created by this writer."""
+        if self._using_staging:
+            try:
+                with _owned_parent(self.final_path.parent, self._parent_identity) as parent_fd:
+                    _remove_owned_directory(parent_fd, self._work_path, self._work_identity)
+            except (OSError, ValueError) as exc:
+                warnings.warn(f"Preserving texture staging directory {self._work_path}: {exc}",
+                              RuntimeWarning, stacklevel=2)
 
     def persist_checkpoint_for_resume(self) -> Path:
-        """Publish an incomplete checkpoint store when no completed result exists (for resume tests/jobs)."""
+        """Publish an incomplete checkpoint without replacing a completed result."""
         if self._using_staging:
             if self.final_path.exists():
                 existing = _require_zarr().open_group(str(self.final_path), mode="r")
                 if existing.attrs.get("complete") is True:
-                    # Never overwrite an already completed result with a partial checkpoint!
                     self.abort_staging()
                     return self.final_path
-                shutil.rmtree(self.final_path)
-            os.replace(self._work_path, self.final_path)
-            self._using_staging = False
-            self._work_path = self.final_path
+            self._publish_staging()
         return self.final_path
 
     def _flush_tables(
@@ -395,6 +660,7 @@ class IncrementalTextureStore:
                     "committed_frames": n_f,
                     "last_sequence": tracker_state.last_sequence,
                     "tracker_state": tracker_state.to_dict(),
+                    "frame_input_hashes": self.frame_input_hashes,
                 },
                 separators=(",", ":"),
                 allow_nan=False,
@@ -418,6 +684,15 @@ class IncrementalTextureStore:
             "tracks_sha256": tracks_sha,
             "events_sha256": events_sha,
         }
+        geometry_hashes = {
+            "contours_sha256": _contours_sha256(c_off, c_pts, ic_off, ic_pts),
+            "topology_sha256": _topology_sha256({
+                "active_mask": self.support.active_mask,
+                "vertices_uv_m": self.support.vertices_uv_m,
+                "vertices_xyz_m": self.support.vertices_xyz_m,
+                "triangles": self.support.triangles,
+            }),
+        }
         manifest_sha = canonical_sha256(
             TEXTURE_SCHEMA_V1,
             ALGORITHM_VERSION_V1,
@@ -437,6 +712,10 @@ class IncrementalTextureStore:
                 "complete": bool(complete),
                 "committed_frames": n_f,
                 "manifest_sha256": manifest_sha,
+                "geometry_hashes": geometry_hashes,
+                "manifest_extended_sha256": canonical_sha256(
+                    manifest_sha, n_f, self.provenance, self.gaps, geometry_hashes
+                ),
                 "source": self.source.to_dict(),
                 "support": self.support.to_dict(include_geometry=False),
                 "config": self.config.to_dict(),
@@ -495,14 +774,39 @@ def _read_store_records(root: Any, *, store_path: Path) -> TextureResultV1:
         if expected is not None and _sha256_bytes(actual_raw) != expected:
             raise ValueError(f"Manifest hash mismatch for '{key}' in {label}")
 
+    manifest_sha = canonical_sha256(
+        root.attrs.get("schema"), root.attrs.get("algorithm_version"),
+        root.attrs.get("analysis_id"), root.attrs.get("source"),
+        root.attrs.get("support"), root.attrs.get("config"), data_hashes,
+        root.attrs.get("coverage"), root.attrs.get("complete"),
+    )
+    if root.attrs.get("manifest_sha256") != manifest_sha:
+        raise ValueError(f"Manifest hash mismatch in {label}")
+    extended_sha = root.attrs.get("manifest_extended_sha256")
+    if extended_sha is None and root.attrs.get("geometry_hashes") is not None:
+        raise ValueError(f"Missing extended manifest hash in {label}")
+    if extended_sha is not None and extended_sha != canonical_sha256(
+        manifest_sha, root.attrs.get("committed_frames"),
+        root.attrs.get("provenance"), root.attrs.get("gaps"), root.attrs.get("geometry_hashes"),
+    ):
+        raise ValueError(f"Extended manifest hash mismatch in {label}")
+
     c_off = np.asarray(d_grp["contour_offsets"][...], dtype=np.int64)
     c_pts = np.asarray(d_grp["contour_points"][...], dtype=np.float64)
     ic_off = np.asarray(d_grp["inner_contour_offsets"][...], dtype=np.int64)
     ic_pts = np.asarray(d_grp["inner_contour_points"][...], dtype=np.float64)
 
+    geometry_hashes = dict(root.attrs.get("geometry_hashes") or {})
+    if ("contours_sha256" in geometry_hashes and
+        geometry_hashes["contours_sha256"] != _contours_sha256(c_off, c_pts, ic_off, ic_pts)):
+        raise ValueError(f"Contour hash mismatch in {label}")
     det_dicts = json.loads(dets_raw.decode("utf-8"))
-    if len(c_off) != len(det_dicts) + 1 or len(ic_off) != len(det_dicts) + 1:
-        raise ValueError(f"Corrupted contour offset index in {label}")
+    for offsets, points in ((c_off, c_pts), (ic_off, ic_pts)):
+        if (offsets.ndim != 1 or len(offsets) != len(det_dicts) + 1
+                or points.ndim != 2 or points.shape[1] != 2
+                or offsets[0] != 0 or offsets[-1] != len(points)
+                or np.any(np.diff(offsets) < 0)):
+            raise ValueError(f"Corrupted contour offset index in {label}")
 
     detections: list[TextureDetectionV1] = []
     for i, dd in enumerate(det_dicts):
@@ -524,6 +828,10 @@ def _read_store_records(root: Any, *, store_path: Path) -> TextureResultV1:
             sup_dict["vertices_xyz_m"] = np.asarray(topo["vertices_xyz_m"][...], dtype=np.float64)
         if "triangles" in topo:
             sup_dict["triangles"] = np.asarray(topo["triangles"][...], dtype=np.int64)
+
+    if ("topology_sha256" in geometry_hashes and
+        geometry_hashes["topology_sha256"] != _topology_sha256(sup_dict)):
+        raise ValueError(f"Topology hash mismatch in {label}")
 
     frame_summaries = tuple(
         TextureFrameResultV1.summary_from_dict(item)
@@ -581,7 +889,7 @@ def save_texture_result(
         writer.tracks = list(result.tracks)
         writer.events = list(result.events)
         writer.gaps = list(result.gaps)
-        writer.finalize()
+        writer.finalize(complete=result.complete)
     except Exception:
         writer.abort_staging()
         raise
@@ -593,5 +901,64 @@ def load_texture_result(path: str | Path) -> TextureResultV1:
     resolved = _validate_safe_path(path, role="result")
     if not resolved.exists():
         raise FileNotFoundError(f"Texture result store does not exist: {resolved}")
+    if resolved.is_file() and resolved.name.lower().endswith(".zip"):
+        from .sources import _open_zarr_root_and_closer
+
+        root, close, _ = _open_zarr_root_and_closer(resolved)
+        try:
+            return _read_store_records(root, store_path=resolved)
+        finally:
+            close()
     root = _require_zarr().open_group(str(resolved), mode="r")
     return _read_store_records(root, store_path=resolved)
+
+
+def export_texture_result_zip(
+    source: str | Path, output_path: str | Path, *, overwrite: bool = False,
+) -> Path:
+    """Publish a verified, portable ZIP of a completed or checkpointed texture store."""
+    raw_source, raw_output = Path(source), Path(output_path)
+    if raw_source.is_symlink() or raw_output.is_symlink():
+        raise ValueError("Texture ZIP source and output must not be symbolic links")
+    source_path = _validate_safe_path(raw_source, role="source")
+    destination = _validate_safe_path(raw_output, role="output")
+    if not source_path.is_dir() or not destination.name.lower().endswith(".zip"):
+        raise ValueError("Texture ZIP requires a result directory and a .zip output")
+    if destination == source_path or source_path in destination.parents:
+        raise ValueError("Texture ZIP output must be outside the source store")
+    if destination.exists() and not overwrite:
+        raise FileExistsError(destination)
+    source_identity = _path_identity(source_path)
+    original = load_texture_result(source_path).to_dict(include_records=False)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".texture-export-", suffix=".zip", dir=destination.parent)
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+            for directory, dirs, files in os.walk(source_path, followlinks=False):
+                dirs.sort()
+                files.sort()
+                parent = Path(directory)
+                if any((parent / entry).is_symlink() for entry in dirs + files):
+                    raise ValueError("Symbolic links are not allowed in texture ZIP exports")
+                for entry in files:
+                    member = parent / entry
+                    fd = os.open(member, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    with os.fdopen(fd, "rb") as stream:
+                        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                            raise ValueError("Texture ZIP members must be regular files")
+                        with archive.open(member.relative_to(source_path).as_posix(), "w", force_zip64=True) as target:
+                            shutil.copyfileobj(stream, target)
+        archived = load_texture_result(temporary).to_dict(include_records=False)
+        if _path_identity(source_path) != source_identity or archived != original:
+            raise ValueError("Texture result changed during ZIP export")
+        if overwrite:
+            if destination.is_symlink():
+                raise ValueError("Texture ZIP output became a symbolic link")
+            os.replace(temporary, destination)
+        else:
+            os.link(temporary, destination)
+        return destination
+    finally:
+        temporary.unlink(missing_ok=True)

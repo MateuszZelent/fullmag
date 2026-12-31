@@ -19,6 +19,13 @@ sample to check the shape, or clip it to see inside.
 :width: 100%
 ```
 
+When an airbox makes the sample look small, select the object in the model
+tree and click **Fit view to selection** in the Inspector. This centres the
+camera on the selected bounds in perspective or orthographic view. Use
+**Fit view** on the 3D toolbar to return to the whole scene. The Inspector
+also fits the whole scene if the selection has no usable bounds. These
+camera actions leave the mesh and the physical model unchanged.
+
 ## Inspect the mesh
 
 For FDM, check the active cells and region boundaries. For FEM, **Wireframe

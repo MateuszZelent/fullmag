@@ -1076,19 +1076,32 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
     pbc_ir = scene_pbc_to_ir(study.get("pbc")) if "pbc" in study else None
     name = str(scene_meta.get("name") or study.get("name") or "study")
 
+    # SceneDocument stores shared size settings separately from the source.
+    # AuthoringDoc uses shared_domain_mesh for the typed source alone.
+    shared = study.get("shared_domain_mesh")
+    source = study.get("shared_domain_mesh_source")
+    if isinstance(shared, Mapping) and "kind" in shared:
+        # Older drafts may already carry the source under the AuthoringDoc key.
+        if source is not None and source != shared:
+            raise ValueError("conflicting shared domain mesh sources")
+        source, shared = shared, None
+    defaults = study.get("mesh_defaults")
+    settings = shared or defaults
+    global_mesh = copy.deepcopy(dict(settings)) if isinstance(settings, Mapping) else {}
+    if not global_mesh.get("periodic_pair_ids") and isinstance(defaults, Mapping) and defaults.get("periodic_pair_ids"):
+        global_mesh["periodic_pair_ids"] = copy.deepcopy(defaults["periodic_pair_ids"])
     mesh: dict[str, object] = {
-        "global_mesh": copy.deepcopy(dict(study["mesh_defaults"]))
-        if isinstance(study.get("mesh_defaults"), Mapping)
-        else {},
+        "global_mesh": global_mesh,
         "per_object": _extract_per_object_mesh(objects),
     }
+    if source is not None:
+        mesh["shared_domain_mesh"] = copy.deepcopy(source)
     if scene_map.get("universe") is not None:
         mesh["universe"] = copy.deepcopy(scene_map["universe"])
     if study.get("automatic_mesh") is not None:
         mesh["automatic"] = copy.deepcopy(study["automatic_mesh"])
     for key in (
         "universe_mesh",
-        "shared_domain_mesh",
         "fem_domain_mesh",
         "mesh_interfaces",
         "fdm",
@@ -1130,6 +1143,10 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
         "table_autosave": copy.deepcopy(study.get("table_autosave")),
         "output_storage": copy.deepcopy(study.get("output_storage")),
         "monitors": planar_monitors,
+        "texture_monitors": (
+            _copy_dict_list(raw_monitors.get("textures"))
+            if isinstance(raw_monitors, Mapping) else []
+        ),
         "selections": _copy_dict_list(scene_map.get("selections")),
         "magnetization_constraints": _copy_dict_list(
             scene_map.get("magnetization_constraints")
@@ -1338,6 +1355,7 @@ def authoring_doc_from_builder_draft(
         "table_autosave": copy.deepcopy(merged.get("table_autosave")),
         "output_storage": copy.deepcopy(merged.get("output_storage")),
         "monitors": draft_monitors,
+        "texture_monitors": _copy_dict_list(merged.get("texture_monitors")),
         "selections": _copy_dict_list(merged.get("selections")),
         "magnetization_constraints": _copy_dict_list(
             merged.get("magnetization_constraints")

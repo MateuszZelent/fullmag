@@ -267,6 +267,49 @@ fn evaluate_resident_bb(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectMinimizerStop {
+    Torque,
+    Energy,
+}
+
+/// A stop can be satisfied by energy before three torque samples agree.
+fn observe_accepted_stop(
+    confirmation: &mut RelaxationTorqueConfirmation,
+    control: &RelaxationControlIR,
+    energy_plateau: Option<EnergyPlateauRangeJ>,
+    torque_apm: f64,
+    accepted_step: u64,
+) -> Option<DirectMinimizerStop> {
+    confirmation
+        .observe_at_accepted_step(control, energy_plateau, torque_apm, accepted_step)
+        .then(|| {
+            if confirmation.confirmed() {
+                DirectMinimizerStop::Torque
+            } else {
+                DirectMinimizerStop::Energy
+            }
+        })
+}
+
+/// Completes the shared three-sample torque confirmation with fresh fields of
+/// the unchanged accepted state. These evaluations do not enter the energy window.
+fn confirm_resident_torque(
+    backend: &mut NativeFdmBackend,
+    packed: &mut [f64; SINGLE_LAYER_BB_SCALAR_COUNT],
+    control: &RelaxationControlIR,
+    torque_confirmation: &mut RelaxationTorqueConfirmation,
+    current_eval: &mut ResidentSingleLayerBbEval,
+) -> Result<bool, RunError> {
+    for _ in 0..2 {
+        *current_eval = evaluate_resident_bb(backend, packed)?;
+        if torque_confirmation.observe(control, None, current_eval.max_torque_apm) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn restore_resident_state(
     backend: &mut NativeFdmBackend,
     packed: &mut [f64; SINGLE_LAYER_BB_SCALAR_COUNT],
@@ -436,7 +479,7 @@ fn execute_resident_projected_gradient_bb(
                 .as_ref()
                 .is_some_and(display_is_global_scalar);
             let heavy_payload_due = current_stats.step > 0
-                && live.field_cadence.heavy_payload_due(current_stats.step);
+                && live.field_cadence.heavy_payload_due_at(current_stats.step, None);
             let full_fields_due =
                 heavy_payload_due && live.field_cadence.publishes_full_catalog();
             if display_selection.is_some() || heavy_payload_due {
@@ -557,32 +600,28 @@ fn execute_resident_projected_gradient_bb(
             });
         }
         let current_torque_apm = current_eval.max_torque_apm;
-        if torque_confirmation.observe_at_accepted_step(
+        if let Some(stop) = observe_accepted_stop(
+            &mut torque_confirmation,
             control,
             energy_plateau.range(),
             current_torque_apm,
             accepted_steps,
         ) {
-            torque_confirmed = true;
+            torque_confirmed = stop == DirectMinimizerStop::Torque;
             break;
         }
         if direct_minimizer_gradient_degenerate(weighted_gradient_norm_sq) {
             if control.stop.torque_tolerance_apm.is_some_and(|threshold| {
                 current_torque_apm.is_finite() && current_torque_apm <= threshold
             }) {
-                for _ in 0..2 {
-                    let fresh = evaluate_resident_bb(backend, &mut packed)?;
-                    let range = energy_plateau
-                        .record(fresh.objective_j)
-                        .or(Some(EnergyPlateauRangeJ { value: 0.0 }));
-                    if torque_confirmation.observe(control, range, fresh.max_torque_apm) {
-                        torque_confirmed = true;
-                        break;
-                    }
-                }
-                if !torque_confirmed {
-                    numerical_stagnation = true;
-                }
+                torque_confirmed = confirm_resident_torque(
+                    backend,
+                    &mut packed,
+                    control,
+                    &mut torque_confirmation,
+                    &mut current_eval,
+                )?;
+                numerical_stagnation = !torque_confirmed;
                 break;
             }
             numerical_stagnation = true;
@@ -704,42 +743,19 @@ fn execute_resident_projected_gradient_bb(
                 current_eval.max_torque_apm.is_finite()
                     && current_eval.max_torque_apm <= threshold
             });
-            // Match CPU direct-minimizer energy-precision-floor behavior: if the
-            // restored accepted state already satisfies the torque threshold and
-            // energy plateau tolerance (including zero ULP delta at the FP64
-            // precision floor), confirm stationary torque rather than failing
-            // Armijo at the floating-point floor.
-            let trial_delta_e_j = if last_trial_energy_j.is_finite()
-                && current_eval.objective_j.is_finite()
-            {
-                Some((last_trial_energy_j - current_eval.objective_j).abs())
-            } else {
-                None
-            };
-            let energy_plateau_satisfied = match control.stop.energy_tolerance_j {
-                None => true,
-                Some(e_tol) => {
-                    energy_plateau
-                        .range()
-                        .is_some_and(|range| range.value.is_finite() && range.value <= e_tol)
-                        || trial_delta_e_j.is_some_and(|delta| delta <= e_tol)
-                }
-            };
-            if torque_below_threshold && energy_plateau_satisfied {
-                for _ in 0..2 {
-                    let fresh = evaluate_resident_bb(backend, &mut packed)?;
-                    current_eval = fresh;
-                    let range = energy_plateau
-                        .record(fresh.objective_j)
-                        .or_else(|| trial_delta_e_j.map(|value| EnergyPlateauRangeJ { value }));
-                    if torque_confirmation.observe(control, range, fresh.max_torque_apm) {
-                        torque_confirmed = true;
-                        break;
-                    }
-                }
-                if !torque_confirmed {
-                    numerical_stagnation = true;
-                }
+            // At the energy precision floor the restored accepted state may
+            // already satisfy the torque tolerance: confirm it instead of
+            // failing Armijo. The energy criterion is independent and must not
+            // veto torque.
+            if torque_below_threshold {
+                torque_confirmed = confirm_resident_torque(
+                    backend,
+                    &mut packed,
+                    control,
+                    &mut torque_confirmation,
+                    &mut current_eval,
+                )?;
+                numerical_stagnation = !torque_confirmed;
                 break;
             }
             if unrepresentable {
@@ -809,13 +825,14 @@ fn execute_resident_projected_gradient_bb(
         current_stats = accepted_stats;
 
         let energy_plateau_range = energy_plateau.record(current_eval.objective_j);
-        if torque_confirmation.observe_at_accepted_step(
+        if let Some(stop) = observe_accepted_stop(
+            &mut torque_confirmation,
             control,
             energy_plateau_range,
             current_eval.max_torque_apm,
             accepted_steps,
         ) {
-            torque_confirmed = true;
+            torque_confirmed = stop == DirectMinimizerStop::Torque;
             break;
         }
     }
@@ -868,7 +885,7 @@ fn execute_resident_nonlinear_cg(
                 .as_ref()
                 .is_some_and(display_is_global_scalar);
             let heavy_payload_due = current_stats.step > 0
-                && live.field_cadence.heavy_payload_due(current_stats.step);
+                && live.field_cadence.heavy_payload_due_at(current_stats.step, None);
             let full_fields_due =
                 heavy_payload_due && live.field_cadence.publishes_full_catalog();
             if display_selection.is_some() || heavy_payload_due {
@@ -989,32 +1006,28 @@ fn execute_resident_nonlinear_cg(
             });
         }
         let current_torque_apm = current_eval.max_torque_apm;
-        if torque_confirmation.observe_at_accepted_step(
+        if let Some(stop) = observe_accepted_stop(
+            &mut torque_confirmation,
             control,
             energy_plateau.range(),
             current_torque_apm,
             accepted_steps,
         ) {
-            torque_confirmed = true;
+            torque_confirmed = stop == DirectMinimizerStop::Torque;
             break;
         }
         if direct_minimizer_gradient_degenerate(weighted_gradient_norm_sq) {
             if control.stop.torque_tolerance_apm.is_some_and(|threshold| {
                 current_torque_apm.is_finite() && current_torque_apm <= threshold
             }) {
-                for _ in 0..2 {
-                    let fresh = evaluate_resident_bb(backend, &mut packed)?;
-                    let range = energy_plateau
-                        .record(fresh.objective_j)
-                        .or(Some(EnergyPlateauRangeJ { value: 0.0 }));
-                    if torque_confirmation.observe(control, range, fresh.max_torque_apm) {
-                        torque_confirmed = true;
-                        break;
-                    }
-                }
-                if !torque_confirmed {
-                    numerical_stagnation = true;
-                }
+                torque_confirmed = confirm_resident_torque(
+                    backend,
+                    &mut packed,
+                    control,
+                    &mut torque_confirmation,
+                    &mut current_eval,
+                )?;
+                numerical_stagnation = !torque_confirmed;
                 break;
             }
             numerical_stagnation = true;
@@ -1195,37 +1208,19 @@ fn execute_resident_nonlinear_cg(
                 current_eval.max_torque_apm.is_finite()
                     && current_eval.max_torque_apm <= threshold
             });
-            let trial_delta_e_j = if last_trial_energy_j.is_finite()
-                && current_eval.objective_j.is_finite()
-            {
-                Some((last_trial_energy_j - current_eval.objective_j).abs())
-            } else {
-                None
-            };
-            let energy_plateau_satisfied = match control.stop.energy_tolerance_j {
-                None => true,
-                Some(e_tol) => {
-                    energy_plateau
-                        .range()
-                        .is_some_and(|range| range.value.is_finite() && range.value <= e_tol)
-                        || trial_delta_e_j.is_some_and(|delta| delta <= e_tol)
-                }
-            };
-            if torque_below_threshold && energy_plateau_satisfied {
-                for _ in 0..2 {
-                    let fresh = evaluate_resident_bb(backend, &mut packed)?;
-                    current_eval = fresh;
-                    let range = energy_plateau
-                        .record(fresh.objective_j)
-                        .or_else(|| trial_delta_e_j.map(|value| EnergyPlateauRangeJ { value }));
-                    if torque_confirmation.observe(control, range, fresh.max_torque_apm) {
-                        torque_confirmed = true;
-                        break;
-                    }
-                }
-                if !torque_confirmed {
-                    numerical_stagnation = true;
-                }
+            // At the energy precision floor the restored accepted state may
+            // already satisfy the torque tolerance: confirm it instead of
+            // failing Armijo. The energy criterion is independent and must not
+            // veto torque.
+            if torque_below_threshold {
+                torque_confirmed = confirm_resident_torque(
+                    backend,
+                    &mut packed,
+                    control,
+                    &mut torque_confirmation,
+                    &mut current_eval,
+                )?;
+                numerical_stagnation = !torque_confirmed;
                 break;
             }
             if unrepresentable {
@@ -1291,13 +1286,14 @@ fn execute_resident_nonlinear_cg(
         current_stats = accepted_stats;
 
         let energy_plateau_range = energy_plateau.record(current_eval.objective_j);
-        if torque_confirmation.observe_at_accepted_step(
+        if let Some(stop) = observe_accepted_stop(
+            &mut torque_confirmation,
             control,
             energy_plateau_range,
             current_eval.max_torque_apm,
             accepted_steps,
         ) {
-            torque_confirmed = true;
+            torque_confirmed = stop == DirectMinimizerStop::Torque;
             break;
         }
     }
@@ -1401,7 +1397,7 @@ pub(crate) fn execute_direct_minimizer(
                 .as_ref()
                 .is_some_and(display_is_global_scalar);
             let heavy_payload_due = current_stats.step > 0
-                && live.field_cadence.heavy_payload_due(current_stats.step);
+                && live.field_cadence.heavy_payload_due_at(current_stats.step, None);
             let full_fields_due =
                 heavy_payload_due && live.field_cadence.publishes_full_catalog();
             if display_selection.is_some() || heavy_payload_due {
@@ -1526,20 +1522,20 @@ pub(crate) fn execute_direct_minimizer(
             &state.magnetization,
             &state.h_eff,
         );
-        if torque_confirmation.observe_at_accepted_step(
+        if let Some(stop) = observe_accepted_stop(
+            &mut torque_confirmation,
             control,
             energy_plateau.range(),
             current_torque_apm,
             state.accepted_steps,
         ) {
-            torque_confirmed = true;
+            torque_confirmed = stop == DirectMinimizerStop::Torque;
             break;
         }
         if direct_minimizer_gradient_degenerate(weighted_gradient_norm_sq) {
             if control.stop.torque_tolerance_apm.is_some_and(|threshold| {
                 current_torque_apm.is_finite() && current_torque_apm <= threshold
-            }) && control.stop.energy_tolerance_j.is_none()
-            {
+            }) {
                 for _ in 0..2 {
                     backend.refresh_observables()?;
                     let mut fresh_h_eff = backend.copy_h_eff(cell_count)?;
@@ -1549,11 +1545,7 @@ pub(crate) fn execute_direct_minimizer(
                         &fresh_h_eff,
                     );
                     state.h_eff = fresh_h_eff;
-                    if torque_confirmation.observe(
-                        control,
-                        energy_plateau.range(),
-                        fresh_torque_apm,
-                    ) {
+                    if torque_confirmation.observe(control, None, fresh_torque_apm) {
                         torque_confirmed = true;
                         break;
                     }
@@ -1612,26 +1604,11 @@ pub(crate) fn execute_direct_minimizer(
             let torque_below_threshold = control.stop.torque_tolerance_apm.is_some_and(|threshold| {
                 current_torque_apm.is_finite() && current_torque_apm <= threshold
             });
-            let trial_delta_e_j = if last_trial_energy_j.is_finite() && state.energy_j.is_finite() {
-                Some((last_trial_energy_j - state.energy_j).abs())
-            } else {
-                None
-            };
-            let energy_plateau_satisfied = match control.stop.energy_tolerance_j {
-                None => true,
-                Some(e_tol) => {
-                    energy_plateau
-                        .range()
-                        .is_some_and(|range| range.value.is_finite() && range.value <= e_tol)
-                        || trial_delta_e_j.is_some_and(|delta| delta <= e_tol)
-                }
-            };
             // Match resident CUDA PG-BB and CPU reference direct-minimizer
             // energy-precision-floor behavior: if the accepted state already
-            // satisfies the torque threshold and energy plateau tolerance,
-            // restore the accepted state and confirm stationary torque rather
-            // than failing Armijo at the floating-point floor.
-            if torque_below_threshold && energy_plateau_satisfied {
+            // satisfies the torque threshold, restore it and confirm stationary
+            // torque rather than failing Armijo at the floating-point floor.
+            if torque_below_threshold {
                 backend.upload_magnetization(&state.magnetization)?;
                 for _ in 0..2 {
                     backend.refresh_observables()?;
@@ -1642,10 +1619,7 @@ pub(crate) fn execute_direct_minimizer(
                         &fresh_h_eff,
                     );
                     state.h_eff = fresh_h_eff;
-                    let range = energy_plateau
-                        .record(state.energy_j)
-                        .or_else(|| trial_delta_e_j.map(|value| EnergyPlateauRangeJ { value }));
-                    if torque_confirmation.observe(control, range, fresh_torque_apm) {
+                    if torque_confirmation.observe(control, None, fresh_torque_apm) {
                         torque_confirmed = true;
                         break;
                     }
@@ -1750,13 +1724,14 @@ pub(crate) fn execute_direct_minimizer(
         current_stats = accepted_stats;
 
         let energy_plateau_range = energy_plateau.record(state.energy_j);
-        if torque_confirmation.observe_at_accepted_step(
+        if let Some(stop) = observe_accepted_stop(
+            &mut torque_confirmation,
             control,
             energy_plateau_range,
             torque_apm,
             state.accepted_steps,
         ) {
-            torque_confirmed = true;
+            torque_confirmed = stop == DirectMinimizerStop::Torque;
             break;
         }
     }
@@ -1772,6 +1747,56 @@ pub(crate) fn execute_direct_minimizer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn energy_stop_does_not_confirm_a_single_torque_sample() {
+        use crate::relaxation::{resolve_stage_completion, RelaxationCompletionMetrics};
+        use crate::types::RunStatus;
+        use fullmag_ir::{RelaxStopIR, RelaxationAlgorithmIR, StageStopReason};
+
+        let control = RelaxationControlIR {
+            algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+            stop: RelaxStopIR {
+                torque_tolerance_apm: Some(2.0),
+                energy_tolerance_j: Some(0.5),
+                max_steps: Some(100),
+                max_relaxation_time_s: None,
+            },
+        };
+        let plateau = Some(EnergyPlateauRangeJ { value: 0.25 });
+        let mut confirmation = RelaxationTorqueConfirmation::default();
+        let stop = observe_accepted_stop(&mut confirmation, &control, plateau, 1.0, 50);
+        assert_eq!(stop, Some(DirectMinimizerStop::Energy));
+        assert!(!confirmation.confirmed());
+        let completion = resolve_stage_completion(
+            RunStatus::Completed,
+            Some(&control),
+            RelaxationCompletionMetrics {
+                max_torque_apm: Some(1.0),
+                torque_confirmed: stop == Some(DirectMinimizerStop::Torque),
+                accepted_energy_plateau_range_j: plateau,
+                steps: 50,
+                relaxation_time_s: None,
+                numerical_stagnation: false,
+            },
+        );
+        assert!(completion.converged);
+        assert_eq!(completion.reason, Some(StageStopReason::Energy));
+
+        let mut confirmation = RelaxationTorqueConfirmation::default();
+        assert_eq!(
+            observe_accepted_stop(&mut confirmation, &control, None, 1.0, 48),
+            None
+        );
+        assert_eq!(
+            observe_accepted_stop(&mut confirmation, &control, None, 1.0, 49),
+            None
+        );
+        assert_eq!(
+            observe_accepted_stop(&mut confirmation, &control, plateau, 1.0, 50),
+            Some(DirectMinimizerStop::Torque)
+        );
+    }
 
     #[test]
     fn resident_bb_resolves_roundoff_with_the_gradient_secant() {

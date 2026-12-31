@@ -786,6 +786,8 @@ void test_physical_macrospin_dc_kittel_anisotropy_exchange_and_dmi_cpu()
                   "ABI v15 must report volume_weighted=true when node volumes are provided");
             check(contains(sweep.c_str(), "\"excitation_provenance\":{\"kind\":\"spatial_rf_profile\""),
                   "ABI v15 must forward excitation_kind into excitation_provenance");
+            check(contains(sweep.c_str(), "\"excitation_kind\":\"spatial_rf_profile\""),
+                  "ABI v15 must identify the spatial excitation in the sweep header");
 
             double dc_q1_re = 0.0, dc_q1_im = 0.0;
             check(read_first_q1_from_sweep(tmp_dir, dc_q1_re, dc_q1_im),

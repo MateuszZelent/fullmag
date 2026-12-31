@@ -403,7 +403,7 @@ bool gpu_rk_run_accepted_attempt_loop(
                             n,
                             rk_stage_time(ctx, active_dt),
                             "launch GPU RK Barnett endpoint dm/dt",
-                            reason)) {
+                            reason, false, /*incoming=*/true)) {
                         return false;
                     }
                     out_dm_dt_next = &scratch_view;

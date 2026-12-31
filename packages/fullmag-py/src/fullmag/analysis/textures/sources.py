@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import gzip
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Literal
 import zipfile
@@ -173,6 +174,32 @@ class TextureFrameStream:
     support: TextureSupportV1
     frame_count: int | None
     _factory: Any
+    # Keep the digest of the decoded frames, never a second copy of the field.
+    _zarr_binding: tuple[tuple[int, ...], str, tuple[float, ...]] | None = None
+
+    def zarr_location_proof(self, recorded_path: str) -> dict[str, str | None]:
+        """Recompute a worker's path-bound identity for an independently pinned mount.
+
+        This does not open the recorded path or change this stream's identity.
+        The caller must separately authenticate the archive and its mount mapping.
+        """
+        if self._zarr_binding is None:
+            raise ValueError("A location-bound structured Zarr stream is required")
+        if not recorded_path or "\x00" in recorded_path:
+            raise ValueError("Missing or invalid recorded Zarr location")
+        shape, field_digest, times = self._zarr_binding
+        src = self.source
+        dataset = src.dataset_id
+        support = self.support.space_fingerprint()
+        digest = canonical_sha256(recorded_path, dataset, shape, field_digest, times, support)
+        return {
+            "source_id": deterministic_id(
+                "src", src.source_kind, recorded_path, dataset, src.run_id, src.stage_id, support,
+            ),
+            "content_hash": _execution_content_hash(digest, src.manifest_meta),
+            "stage_id": src.stage_id,
+            "dataset_id": dataset,
+        }
 
     def __iter__(self) -> Iterator[TextureFrameV1]:
         return iter(self._factory())
@@ -425,6 +452,205 @@ def _is_zarr_v3_path(path: Path) -> bool:
 # ---------------------------------------------------------------------------
 # Plane extraction & support metadata builders
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _NativeFdmSelection:
+    grid: tuple[int, int, int]
+    spacing: tuple[float, float, float]
+    origin: tuple[float, float, float]
+    object_id: str
+    mask: NDArray[np.bool_] | None
+    periodic_axes: tuple[bool, bool, bool]
+    offset: int
+    count: int
+    evidence: Mapping[str, Any]
+
+
+def _native_layout(attrs: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    layout = attrs.get("layout")
+    if not isinstance(layout, Mapping):
+        provenance = attrs.get("provenance")
+        if isinstance(provenance, str):
+            try:
+                provenance = json.loads(provenance)
+            except ValueError:
+                provenance = None
+        layout = provenance.get("layout") if isinstance(provenance, Mapping) else None
+    if isinstance(layout, Mapping) and layout.get("backend") in ("fdm", "fdm_multilayer"):
+        return layout
+    # Older stage writers stored the geometry directly on the array. This does
+    # not establish ownership, mask or periodicity. The caller must provide
+    # any missing support explicitly.
+    if "grid_cells" in attrs and "cell_size_m" in attrs:
+        return {"backend": "fdm", "grid_cells": attrs["grid_cells"],
+                "cell_size": attrs["cell_size_m"], "origin_m": attrs.get("origin_m", (0., 0., 0.)),
+                **{k: attrs[k] for k in ("magnetic_object_id", "object_ids", "active_mask",
+                   "active_mask_lsb0", "periodic_axes", "region_legend", "region_mask_runs") if k in attrs}}
+    return None
+
+
+def _unpack_fdm_mask(raw: object, count: int) -> NDArray[np.bool_]:
+    if not isinstance(raw, Mapping) or raw.get("encoding") != "lsb0_hex_v1" or raw.get("cell_count") != count:
+        raise ValueError("ERR_CODE:invalid_support: invalid native FDM mask descriptor")
+    encoded = raw.get("bytes_hex")
+    if not isinstance(encoded, str) or len(encoded) != 2 * ((count + 7) // 8):
+        raise ValueError("ERR_CODE:invalid_support: native FDM mask length mismatch")
+    try:
+        data = bytes.fromhex(encoded)
+        if len(data) * 2 != len(encoded):
+            raise ValueError("Whitespace in packed mask")
+    except ValueError as exc:
+        raise ValueError("ERR_CODE:invalid_support: invalid native FDM mask hex") from exc
+    if hashlib.sha256(data).hexdigest() != raw.get("sha256"):
+        raise ValueError("ERR_CODE:invalid_support: native FDM mask digest mismatch")
+    bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8), bitorder="little")
+    if np.any(bits[count:]):
+        raise ValueError("ERR_CODE:invalid_support: nonzero FDM mask padding")
+    return bits[:count].astype(bool)
+
+
+def _select_native_fdm(
+    layout: Mapping[str, Any], *, requested_object: str | None,
+    supplied_mask: NDArray[np.bool_] | None, supplied_periodic: tuple[bool, bool] | None,
+    plane: str, orientation_sign: int, total_values: int,
+) -> _NativeFdmSelection:
+    """Resolve the magnetic owner independently of region and transport IDs."""
+    def grid3(raw: object) -> tuple[int, int, int]:
+        if isinstance(raw, np.ndarray):
+            raw = raw.tolist()
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3 or any(
+            isinstance(x, bool) or not isinstance(x, (int, np.integer)) or x <= 0 for x in raw
+        ):
+            raise ValueError("ERR_CODE:invalid_support: invalid native FDM grid")
+        return tuple(int(x) for x in raw)  # type: ignore[return-value]
+
+    def vec3(raw: object, positive: bool = False) -> tuple[float, float, float]:
+        if isinstance(raw, np.ndarray):
+            raw = raw.tolist()
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+            raise ValueError("ERR_CODE:invalid_support: native FDM geometry is missing")
+        values = tuple(float(x) for x in raw)
+        if not all(math.isfinite(x) and (not positive or x > 0) for x in values):
+            raise ValueError("ERR_CODE:invalid_support: invalid native FDM geometry")
+        return values  # type: ignore[return-value]
+
+    offset = 0
+    raw_mask = None
+    layer = None
+    if requested_object is not None and (not isinstance(requested_object, str) or not requested_object.strip()):
+        raise ValueError("ERR_CODE:ambiguous_object: object_id must be nonempty")
+    if layout.get("backend") == "fdm_multilayer":
+        layers = layout.get("layers")
+        if not isinstance(layers, list) or not layers or any(not isinstance(x, Mapping) for x in layers):
+            raise ValueError("ERR_CODE:invalid_support: native FDM layers are missing")
+        candidates = [x for x in layers if x.get("object_id") == requested_object] if requested_object else layers
+        if (len(candidates) != 1 or not isinstance(candidates[0].get("object_id"), str)
+                or not candidates[0]["object_id"].strip()):
+            raise ValueError("ERR_CODE:ambiguous_object: select one native FDM layer object_id")
+        layer = candidates[0]
+        object_id = str(layer["object_id"])
+        grid = grid3(layer.get("native_grid"))
+        spacing = vec3(layer.get("native_cell_size"), True)
+        origin = vec3(layer.get("native_origin"))
+        raw_offset = layer.get("value_offset")
+        raw_count = layer.get("value_count")
+        if type(raw_offset) is not int or type(raw_count) is not int:
+            raise ValueError("ERR_CODE:invalid_support: native FDM layer range is invalid")
+        offset = raw_offset
+        count = math.prod(grid)
+        if offset < 0 or raw_count != count or offset + count > total_values:
+            raise ValueError("ERR_CODE:invalid_support: native FDM layer range is invalid")
+        packed = layer.get("native_active_mask_lsb0")
+        mask_known = "native_active_mask_lsb0" in layer
+        if mask_known and packed is None and layer.get("active_mask_present") is True:
+            raise ValueError("ERR_CODE:invalid_support: native FDM layer mask is missing")
+        owner_evidence = "source"
+    else:
+        grid = grid3(layout.get("grid_cells"))
+        spacing = vec3(layout.get("cell_size"), True)
+        origin = vec3(layout.get("origin_m"))
+        count = math.prod(grid)
+        if count != total_values:
+            raise ValueError("ERR_CODE:invalid_support: native FDM grid size differs from field")
+        owner = layout.get("magnetic_object_id")
+        # object_ids also contains transport objects and cannot prove ownership.
+        if not isinstance(owner, str) or not owner.strip():
+            owner = None
+        owner_evidence = "source"
+        if owner is None:
+            if not requested_object or supplied_mask is None:
+                raise ValueError("ERR_CODE:ambiguous_object: legacy FDM requires an explicit object_id and mask")
+            owner = requested_object
+            owner_evidence = "operator_declared"
+        if requested_object is not None and requested_object != owner:
+            raise ValueError("ERR_CODE:object_mismatch: requested object does not own native FDM magnetization")
+        object_id = str(owner)
+        packed = layout.get("active_mask_lsb0")
+        if layout.get("active_mask_present") is True and packed is None and layout.get("active_mask") is None:
+            raise ValueError("ERR_CODE:invalid_support: native FDM active mask is missing")
+        mask_known = "active_mask_lsb0" in layout or "active_mask" in layout
+        if "active_mask" in layout:
+            raw = layout.get("active_mask")
+            if raw is not None:
+                raw_mask = np.asarray(raw)
+                if raw_mask.shape != (count,) or raw_mask.dtype != np.bool_:
+                    raise ValueError("ERR_CODE:invalid_support: invalid native FDM active mask")
+            else:
+                raw_mask = None
+            if layout.get("active_mask_present") is True and raw_mask is None:
+                raise ValueError("ERR_CODE:invalid_support: native FDM active mask is missing")
+        else:
+            raw_mask = None
+    resolved_plane, _, _, _, _ = canonical_plane_frame(
+        plane, extents_xyz_m=tuple(grid[i] * spacing[i] for i in range(3)), orientation_sign=orientation_sign
+    )
+    uv = {"xy": (0, 1), "xz": (0, 2), "yz": (1, 2)}[resolved_plane]
+    if orientation_sign == -1:
+        uv = (uv[1], uv[0])
+    axes = layout.get("periodic_axes")
+    if not isinstance(axes, (list, tuple)) or len(axes) != 3 or any(type(x) is not bool for x in axes):
+        axes = None
+    if axes is None:
+        if supplied_periodic is None:
+            raise ValueError("ERR_CODE:missing_pbc: native FDM periodicity is unknown")
+        axes = [False, False, False]
+        axes[uv[0]], axes[uv[1]] = supplied_periodic
+        pbc_evidence = "operator_declared"
+    else:
+        pbc_evidence = "source"
+    if supplied_periodic is not None and tuple(axes[i] for i in uv) != tuple(supplied_periodic):
+        raise ValueError("ERR_CODE:support_mismatch: requested periodicity differs from native FDM")
+
+    mask = _unpack_fdm_mask(packed, count) if packed is not None else raw_mask
+    mask_evidence = "source"
+    if not mask_known:
+        if supplied_mask is None:
+            raise ValueError("ERR_CODE:missing_mask: legacy FDM requires an explicit active mask")
+        mask = np.asarray(supplied_mask, dtype=bool).reshape(-1)
+        mask_evidence = "operator_declared"
+    if supplied_mask is not None:
+        supplied = np.asarray(supplied_mask, dtype=bool).reshape(-1)
+        if supplied.size != count or (mask is not None and not np.array_equal(mask, supplied)) or (
+            mask is None and not np.all(supplied)
+        ):
+            raise ValueError("ERR_CODE:support_mismatch: supplied mask differs from native FDM")
+    if mask is not None and mask.size != count:
+        raise ValueError("ERR_CODE:invalid_support: native FDM mask size differs from grid")
+    if mask is not None:
+        mask = mask.reshape((grid[2], grid[1], grid[0]))
+    regions = layer.get("native_region_mask_runs") if layer is not None else layout.get("region_mask_runs")
+    evidence_axes: list[bool | None] = list(axes)
+    if pbc_evidence == "operator_declared":
+        evidence_axes[next(i for i in range(3) if i not in uv)] = None
+    evidence = {"object_id": object_id, "ownership": owner_evidence, "periodicity": pbc_evidence,
+                "periodic_axes": evidence_axes, "mask": mask_evidence,
+                "grid_fingerprint": layer.get("native_grid_fingerprint") if layer is not None else layout.get("grid_fingerprint"),
+                "layer_offset": offset, "layer_cell_count": count,
+                "active_mask_sha256": array_sha256(mask) if mask is not None else None,
+                "region_mask_sha256": canonical_sha256(regions) if regions is not None else None,
+                "region_legend": layer.get("native_region_legend") if layer is not None else layout.get("region_legend")}
+    return _NativeFdmSelection(grid, spacing, origin, object_id, mask, tuple(axes), offset, count, evidence)
 
 
 def _build_fdm_support_metadata(
@@ -709,9 +935,9 @@ def open_texture_frames_from_array(
         orientation_sign=orientation_sign,
     )
 
-    c_hash = canonical_sha256(source_label, vol_tzyxc.shape, array_sha256(vol_tzyxc[0]), t_list)
+    c_hash = canonical_sha256(source_label, vol_tzyxc.shape, array_sha256(vol_tzyxc), t_list)
     src = TextureSourceV1(
-        source_id=deterministic_id("src", "memory", source_label, c_hash, run_id, stage_id),
+        source_id=deterministic_id("src", "memory", source_label, array_sha256(vol_tzyxc[0]), run_id, stage_id),
         source_kind="memory",
         run_id=run_id,
         stage_id=stage_id,
@@ -858,6 +1084,285 @@ def _open_zarr_root_and_closer(
     return root, (lambda: None), source_kind
 
 
+def _stage_identity(name: str, node: Any, directory: Path) -> str:
+    manifest = directory / "manifest.json"
+    if manifest.is_file():
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        if payload.get("stage_id"):
+            return str(payload["stage_id"])
+    attrs = attrs_to_dict(getattr(node, "attrs", {}))
+    if attrs.get("stage_id"):
+        return str(attrs["stage_id"])
+    match = re.fullmatch(r"(?:stage_)?[0-9]+_(.+)", name)
+    return match.group(1) if match else name
+
+
+def _dataset_stage_identity(root: Any, path: Path, dataset_path: str) -> str | None:
+    parts = dataset_path.strip("/").split("/")
+    if "stages" in parts:
+        pos = parts.index("stages")
+        if len(parts) > pos + 1 and (pos == 0 or parts[pos - 1] == "main.zarr"):
+            key = "/".join(parts[:pos + 2])
+            return _stage_identity(parts[pos + 1], root[key], path / key)
+    return attrs_to_dict(getattr(root, "attrs", {})).get("stage_id")
+
+
+def _accepted_stage_field(path: Path, stage_id: str | None, dataset: str | None) -> str | None:
+    """Select a complete physical stage inside a managed script output bundle."""
+    if not path.is_dir() or (path / "stages").is_dir():
+        return None
+    requested = (dataset or "fields/m").strip("/")
+    if ".." in requested.split("/"):
+        raise ValueError("Unsafe dataset selection")
+    runs = [p for p in path.glob("run-live-*") if p.is_dir()]
+    if runs:
+        if requested.startswith("run-live-"):
+            runs = [p for p in runs if p.name == requested.split("/")[0]]
+        if len(runs) != 1:
+            raise ValueError("Missing or ambiguous managed run. Select an exact run or dataset")
+        run = runs[0]
+    elif path.name.startswith("run-live-"):
+        run = path
+    elif (path / "main.zarr" / "stages").is_dir() and "-attempt-" in path.name:
+        run = path
+    else:
+        return None
+    attempts = [run] if run == path and (run / "main.zarr").is_dir() else run.glob("*-attempt-*")
+    matches = []
+    for attempt in attempts:
+        if run.is_symlink() or attempt.is_symlink():
+            raise ValueError("Linked run directories cannot identify a managed stage")
+        for manifest in (attempt / "main.zarr" / "stages").glob("*/manifest.json"):
+            manifest.resolve().relative_to(path.resolve())
+            meta = json.loads(manifest.read_bytes())
+            if stage_id is not None and meta.get("stage_id") != stage_id:
+                continue
+            prefix = manifest.parent.relative_to(path).as_posix()
+            if "stages" in requested.split("/"):
+                if not (requested.startswith(prefix + "/") or
+                        (requested.startswith("stages/") and
+                         requested.startswith("stages/" + manifest.parent.name + "/"))):
+                    continue
+                suffix = requested.split("/" + manifest.parent.name + "/", 1)[1]
+            else:
+                suffix = requested
+            field = manifest.parent / suffix
+            if not field.is_dir():
+                continue
+            field.resolve().relative_to(path.resolve())
+            if meta.get("complete") is not True:
+                raise ValueError(f"Incomplete managed stage {meta.get('stage_id')!r}")
+            matches.append(f"{prefix}/{suffix}")
+    if len(matches) != 1:
+        raise ValueError(f"Missing or ambiguous managed stage {stage_id!r}. Select an exact stage and attempt")
+    return matches[0]
+
+
+def _resolve_field_dataset(root: Any, path: Path, *, stage_id: str | None,
+                           dataset: str | None) -> str:
+    """Resolve an exact stage and dataset, rejecting ambiguous or conflicting selections."""
+    def exists(key: str) -> bool:
+        try:
+            return hasattr(root[key], "shape")
+        except (KeyError, ValueError, IndexError):
+            return False
+
+    try:
+        stages = root["stages"] if not hasattr(root, "shape") else None
+    except (KeyError, ValueError, IndexError):
+        stages = None
+    prefix = ""
+    if stages is not None and (hasattr(stages, "keys") or hasattr(stages, "visititems")):
+        if hasattr(stages, "keys"):
+            names = sorted(stages.keys())
+        else:
+            names = []
+            stages.visititems(lambda name, node: names.append(name)
+                              if "/" not in name else None)
+            names.sort()
+        matches = [(name, _stage_identity(name, stages[name], path / "stages" / name))
+                   for name in names if not hasattr(stages[name], "shape")]
+        if stage_id is not None:
+            selected = [name for name, sid in matches if sid == stage_id]
+            if len(selected) != 1:
+                raise ValueError(f"Stage {stage_id!r} is {'ambiguous' if selected else 'missing'} in {path}")
+            prefix = f"stages/{selected[0]}/"
+        elif dataset is None and len(matches) > 1:
+            raise ValueError(f"Multiple stages in {path}; select stage_id or an explicit dataset")
+    elif stage_id is not None:
+        declared = _stage_identity(path.name, root, path)
+        if declared != stage_id:
+            raise ValueError(f"Stage {stage_id!r} does not match {declared!r} in {path}")
+
+    key = (dataset or "fields/m").strip("/") if prefix else (dataset or "").strip("/")
+    if prefix:
+        if key.startswith("stages/"):
+            if not key.startswith(prefix):
+                raise ValueError(f"Dataset {dataset!r} does not belong to stage {stage_id!r}")
+        else:
+            key = prefix + key
+    if key:
+        if not exists(key):
+            raise ValueError(f"Magnetization dataset {key!r} not found in {path}")
+        return key
+    found = find_zarr_state_dataset(root, path, vector_only=True)
+    if found is None:
+        raise ValueError(f"No vector magnetization dataset found in {path}")
+    return found
+
+
+def _execution_evidence(attrs: Mapping[str, Any], provenance: Mapping[str, Any],
+                        path: str, attribute_format: str) -> dict[str, Any] | None:
+    """Retain the solver's recorded execution resolution and its attribute location."""
+    resolution = provenance.get("execution_resolution")
+    if not isinstance(resolution, Mapping):
+        return None
+    # Keep only bounded, documented fields. An incomplete receipt remains incomplete.
+    lanes: dict[str, Any] = {}
+    for key in ("authored_request", "effective_request", "resolved_execution"):
+        lane = resolution.get(key)
+        if isinstance(lane, Mapping):
+            lanes[key] = {k: v for k in ("backend", "device", "precision", "mode")
+                          if isinstance((v := lane.get(k)), str) and 0 < len(v) <= 128}
+    for key in ("fallback_occurred", "lossy_fallback_used"):
+        if type(resolution.get(key)) is bool:
+            lanes[key] = resolution[key]
+    for key in ("resolution_mode", "fallback_reason"):
+        value = resolution.get(key)
+        if value is None or isinstance(value, str) and len(value) <= 1024:
+            if key in resolution:
+                lanes[key] = value
+    if attribute_format == "hdf5":
+        attribute_path = f"/{path}@provenance"
+    else:
+        filename = "zarr.json" if attribute_format == "zarr_v3" else ".zattrs"
+        attribute_path = f"{path}/{filename}" if path else filename
+    evidence: dict[str, Any] = {
+        "schema": "fullmag.texture_source_execution.v1",
+        "attribute_path": attribute_path,
+        "execution_resolution": lanes,
+    }
+    for key in ("execution_engine", "device_name"):
+        value = provenance.get(key)
+        if isinstance(value, str) and len(value) <= 256:
+            evidence[key] = value
+    identity = provenance.get("build_identity")
+    if isinstance(identity, Mapping):
+        evidence["build_identity"] = {
+            k: v for k in ("git_commit", "source_snapshot_sha256", "worktree_state", "built_at_utc")
+            if isinstance((v := identity.get(k)), str) and len(v) <= 256
+        }
+    stage = attrs.get("completion_stage_identity")
+    if isinstance(stage, Mapping) and isinstance(stage.get("stage_id"), str):
+        evidence["stage_id"] = stage["stage_id"]
+    return evidence
+
+
+def execution_provenance_from_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """Project recorded solver lanes without deriving execution from the filename or engine."""
+    evidence = meta.get("source_execution_provenance")
+    if not isinstance(evidence, Mapping):
+        return {}
+    result: dict[str, Any] = {"source_execution_provenance": dict(evidence)}
+    resolution = evidence.get("execution_resolution")
+    if not isinstance(resolution, Mapping):
+        return result
+    fields = ("backend", "device", "precision", "mode")
+
+    def lane(key: str) -> dict[str, Any] | None:
+        value = resolution.get(key)
+        if not isinstance(value, Mapping) or any(
+            not isinstance(value.get(k), str) or not value[k] or value[k] == "unknown" for k in fields
+        ):
+            return None
+        return {k: value[k] for k in fields}
+
+    requested = lane("authored_request")
+    if requested is not None:
+        result["requested_execution"] = {**requested, "lossy_fallback_used": False}
+    resolved = lane("resolved_execution")
+    fallback = resolution.get("fallback_occurred")
+    lossiness = resolution.get("lossy_fallback_used")
+    # A fallback does not by itself establish whether precision or fidelity was lost.
+    if resolved is not None and type(fallback) is bool and (
+        not fallback or type(lossiness) is bool
+    ):
+        result["resolved_execution"] = {
+            **resolved, "lossy_fallback_used": lossiness if fallback else False,
+        }
+    return result
+
+
+def _source_manifest_meta(root: Any, dataset_path: str, *, layout: str, shape: Sequence[int],
+                          attribute_format: str | None = None) -> dict[str, Any]:
+    """Read the selected dataset's declared physics identity, including stage attributes."""
+    meta: dict[str, Any] = {"layout": layout, "shape": list(shape)}
+    if attribute_format is None:
+        attribute_format = "zarr_v3" if isinstance(root, (_ZarrV3GroupProxy, _ZarrV3ArrayProxy)) else "zarr_v2"
+    paths = [""]
+    parts = dataset_path.strip("/").split("/") if dataset_path else []
+    paths.extend("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    stage_name = None
+    if "stages" in parts and parts.index("stages") + 1 < len(parts):
+        stage_part = parts[parts.index("stages") + 1]
+        match = re.fullmatch(r"(?:stage_)?[0-9]+_(.+)", stage_part)
+        stage_name = match.group(1) if match else stage_part
+    stage_prefix = "/".join(parts[:parts.index("stages") + 2]) if stage_name is not None else None
+    for path in paths:
+        node = root[path] if path else root
+        attrs = attrs_to_dict(getattr(node, "attrs", {}))
+        provenance = attrs.get("provenance")
+        if isinstance(provenance, str):
+            try:
+                provenance = json.loads(provenance)
+            except ValueError:
+                provenance = None
+        if isinstance(provenance, Mapping):
+            stage_identity = attrs.get("completion_stage_identity")
+            if isinstance(stage_identity, str):
+                try:
+                    stage_identity = json.loads(stage_identity)
+                except ValueError:
+                    stage_identity = None
+            recorded_stage = stage_identity.get("stage_id") if isinstance(stage_identity, Mapping) else None
+            within_stage = stage_prefix is not None and (path == stage_prefix or path.startswith(stage_prefix + "/"))
+            # A continuous root can describe a different, more recently written stage.
+            eligible = stage_name is None or within_stage or recorded_stage == stage_name
+            if within_stage and recorded_stage is not None and recorded_stage != stage_name:
+                raise ValueError("Execution provenance stage identity does not match the selected dataset")
+            if eligible:
+                evidence = _execution_evidence(attrs, provenance, path, attribute_format)
+                if evidence is not None:
+                    meta["source_execution_provenance"] = evidence
+        for values in (provenance, attrs):
+            if not isinstance(values, Mapping):
+                continue
+            digest = values.get("resolved_physics_sha256") or values.get("physics_sha256")
+            if isinstance(digest, str) and digest:
+                meta["physics_sha256"] = digest
+    return meta
+
+
+def _execution_content_hash(content_hash: str, meta: Mapping[str, Any]) -> str:
+    """Bind the recorded execution evidence to the source content identity."""
+    evidence = meta.get("source_execution_provenance")
+    return canonical_sha256(content_hash, evidence) if evidence is not None else content_hash
+
+
+def _field_series_digest(
+    target: Any, *, array_attrs: Mapping[str, Any], store_attrs: Mapping[str, Any],
+    frame_count: int, label: str,
+) -> str:
+    """Hash every decoded sample without materializing the whole series."""
+    digest = hashlib.sha256()
+    for idx in range(frame_count):
+        decoded = read_structured_zarr_state(
+            target, array_attrs=array_attrs, store_attrs=store_attrs, sample=idx, label=label,
+        )
+        digest.update(array_sha256(np.asarray(decoded.values, dtype=np.float64)).encode("ascii"))
+    return digest.hexdigest()
+
+
 def open_texture_frames_from_zarr(
     path: str | Path,
     *,
@@ -866,7 +1371,7 @@ def open_texture_frames_from_zarr(
     plane: str = "xy",
     layer: int | None = None,
     slice_coordinate_m: float | None = None,
-    object_id: str = "default",
+    object_id: str | None = None,
     cell_size_m: Sequence[float] | None = None,
     origin_m: Sequence[float] | None = None,
     active_mask: NDArray[np.bool_] | None = None,
@@ -875,8 +1380,9 @@ def open_texture_frames_from_zarr(
     roi_bounds_uv_m: tuple[float, float, float, float] | None = None,
     orientation_sign: Literal[1, -1] = 1,
     time_kind: TimeKind | None = None,
+    portable_identity: bool = False,
 ) -> TextureFrameStream:
-    """Stream frames from a Zarr v2 directory, Zarr v3 directory, or Zarr ZIP archive."""
+    """Stream Zarr frames. Opt in to content-bound identity for relocated FDM stores."""
     resolved_path = Path(path).resolve()
     if not resolved_path.exists():
         raise FileNotFoundError(f"Zarr path does not exist: {resolved_path}")
@@ -884,34 +1390,12 @@ def open_texture_frames_from_zarr(
     store_path, array_path = split_zarr_array_path(resolved_path)
     root, closer, source_kind = _open_zarr_root_and_closer(store_path)
     try:
-        if array_path is not None:
-            ds_path = array_path
-        elif dataset is not None:
-            ds_path = dataset
-        elif stage_id is not None and not hasattr(root, "shape"):
-            # Locate stage_<idx>_<stage_id>/fields/m
-            ds_path = f"stages/{stage_id}/fields/m"
-            try:
-                _ = root[ds_path]
-            except Exception:
-                matched = None
-                if hasattr(root, "visititems"):
-                    candidates: list[str] = []
-                    root.visititems(
-                        lambda name, obj: candidates.append(name)
-                        if hasattr(obj, "shape") and name.endswith("/fields/m") and stage_id in name.split("/")
-                        else None
-                    )
-                    if candidates:
-                        matched = sorted(candidates)[0]
-                if matched is None:
-                    raise ValueError(f"Stage {stage_id!r} not found in {resolved_path}")
-                ds_path = matched
-        else:
-            found = find_zarr_state_dataset(root, resolved_path, vector_only=True)
-            if found is None:
-                raise ValueError(f"No vector magnetization dataset found in {resolved_path}")
-            ds_path = found
+        if array_path is not None and dataset is not None and array_path.strip("/") != dataset.strip("/"):
+            raise ValueError("The array path and dataset selection disagree")
+        selected_dataset = array_path if array_path is not None else dataset
+        ds_path = _accepted_stage_field(store_path, stage_id, selected_dataset)
+        if ds_path is None:
+            ds_path = _resolve_field_dataset(root, store_path, stage_id=stage_id, dataset=selected_dataset)
 
         target = root[ds_path] if ds_path else root
         store_attrs = attrs_to_dict(getattr(root, "attrs", {}))
@@ -951,9 +1435,53 @@ def open_texture_frames_from_zarr(
             sample=0,
             label=str(ds_path or resolved_path.name),
         )
-        grid_shape = first_state.grid_shape
-        spacing = tuple(float(v) for v in cell_size_m) if cell_size_m is not None else first_state.grid_spacing  # type: ignore[assignment]
-        origin = tuple(float(v) for v in origin_m) if origin_m is not None else (first_state.grid_origin or (0.0, 0.0, 0.0))  # type: ignore[assignment]
+        if array_attrs.get("location") == "node":
+            if portable_identity:
+                raise ValueError("Portable Zarr identity is currently supported only for FDM fields")
+            if (ds_path.rsplit("/", 1)[-1] not in ("m", "m_t", "magnetization")
+                    or layer is not None or cell_size_m is not None or origin_m is not None
+                    or active_mask is not None):
+                raise ValueError("Native FEM requires magnetization, a physical slice and mesh ownership")
+            if layout != LAYOUT_FULLMAG_STAGE_AUTOSAVE:
+                raise ValueError("Native FEM requires a stage-autosave nodal array")
+            from .native_fem_source import open_native_fem_zarr
+            times_list, resolved_time_kind = _extract_times_and_kind_from_attrs(
+                merged_attrs, frame_count, override_time_kind=time_kind,
+            )
+            digest = _field_series_digest(target, array_attrs=array_attrs, store_attrs=store_attrs,
+                                          frame_count=frame_count, label=ds_path)
+            return open_native_fem_zarr(
+                store=store_path, dataset_path=ds_path, array_attrs=array_attrs, store_attrs=store_attrs,
+                shape=shape, source_kind=source_kind,
+                stage_id=stage_id or _dataset_stage_identity(root, store_path, ds_path),
+                plane=plane, slice_coordinate_m=slice_coordinate_m, object_id=object_id,
+                orientation_sign=orientation_sign, periodic_axes=periodic_axes,
+                period_vectors_uv_m=period_vectors_uv_m, roi_bounds_uv_m=roi_bounds_uv_m,
+                time_kind=time_kind, read_array=first_state.values, digest=digest,
+                times=times_list, resolved_time_kind=resolved_time_kind,
+                manifest_meta=_source_manifest_meta(root, ds_path, layout=layout, shape=shape),
+            )
+        # A continuous store's root describes the most recently written stage.
+        # It cannot establish the support of an individual stage's field.
+        native_attrs = array_attrs if "stages" in ds_path.split("/") else merged_attrs
+        native_layout = _native_layout(native_attrs)
+        native = None
+        if native_layout is not None:
+            native = _select_native_fdm(
+                native_layout, requested_object=object_id, supplied_mask=active_mask,
+                supplied_periodic=periodic_axes, plane=plane, orientation_sign=orientation_sign,
+                total_values=len(first_state.values),
+            )
+            if cell_size_m is not None and tuple(cell_size_m) != native.spacing:
+                raise ValueError("ERR_CODE:support_mismatch: cannot override native FDM cell size")
+            if origin_m is not None and tuple(origin_m) != native.origin:
+                raise ValueError("ERR_CODE:support_mismatch: cannot override native FDM origin")
+            object_id, active_mask = native.object_id, native.mask
+        elif layout in (LAYOUT_FULLMAG_STAGE_AUTOSAVE, LAYOUT_FULLMAG_FIELD_SERIES):
+            raise ValueError("ERR_CODE:missing_support: native field has no certified FDM layout")
+        grid_shape = native.grid if native else first_state.grid_shape
+        spacing = native.spacing if native else (tuple(float(v) for v in cell_size_m) if cell_size_m is not None else first_state.grid_spacing)  # type: ignore[assignment]
+        origin = native.origin if native else (tuple(float(v) for v in origin_m) if origin_m is not None else (first_state.grid_origin or (0.0, 0.0, 0.0)))  # type: ignore[assignment]
         if grid_shape is None or spacing is None:
             raise ValueError(
                 f"Zarr dataset {ds_path!r} in {resolved_path} does not specify FDM grid_shape and cell_size_m"
@@ -988,10 +1516,12 @@ def open_texture_frames_from_zarr(
         res_plane, _, _, _, _ = canonical_plane_frame(
             plane, extents_xyz_m=extents, orientation_sign=orientation_sign
         )
+        uv_axes = {"xy": (0, 1), "xz": (0, 2), "yz": (1, 2)}[res_plane]
+        if orientation_sign == -1:
+            uv_axes = (uv_axes[1], uv_axes[0])
         resolved_pbc = (
-            periodic_axes
-            if periodic_axes is not None
-            else _extract_periodic_from_attrs(merged_attrs, res_plane)
+            tuple(native.periodic_axes[i] for i in uv_axes) if native else
+            (periodic_axes if periodic_axes is not None else _extract_periodic_from_attrs(merged_attrs, res_plane))
         )
 
         support, resolved_layer = _build_fdm_support_metadata(
@@ -1001,7 +1531,7 @@ def open_texture_frames_from_zarr(
             plane=plane,
             layer=layer,
             slice_coordinate_m=slice_coordinate_m,
-            object_id=object_id,
+            object_id=object_id or "default",
             active_mask=active_mask,
             periodic_axes=resolved_pbc,
             period_vectors_uv_m=period_vectors_uv_m,
@@ -1009,23 +1539,41 @@ def open_texture_frames_from_zarr(
             orientation_sign=orientation_sign,
         )
 
-        c_hash = canonical_sha256(
-            str(resolved_path),
-            ds_path,
-            shape,
-            array_sha256(np.asarray(first_state.values, dtype=np.float64)),
-            times_list,
-        )
+        field_digest = _field_series_digest(target, array_attrs=array_attrs, store_attrs=store_attrs,
+                                            frame_count=frame_count, label=str(ds_path))
+        source_meta = _source_manifest_meta(root, ds_path, layout=layout, shape=shape)
+        if native:
+            source_meta["fdm_support"] = dict(native.evidence)
+        if portable_identity:
+            # Bind every decoded frame, physical clock, selected geometry and source evidence.
+            c_hash = canonical_sha256(
+                "portable-zarr-v1", ds_path, shape, field_digest, times_list,
+                support.space_fingerprint(), source_meta,
+            )
+        else:
+            c_hash = canonical_sha256(
+                str(resolved_path), ds_path, shape, field_digest, times_list, support.space_fingerprint(),
+            )
         src = TextureSourceV1.create_standalone(
             source_kind=source_kind,
             label=resolved_path.name,
-            content_hash=c_hash,
-            stage_id=stage_id or merged_attrs.get("stage_id"),
+            content_hash=_execution_content_hash(c_hash, source_meta),
+            stage_id=stage_id or _dataset_stage_identity(root, resolved_path, ds_path) or merged_attrs.get("stage_id"),
             dataset_id=ds_path or "root",
-            run_id=merged_attrs.get("run_id"),
+            run_id=next((x for x in (store_path.name, *ds_path.split("/"))
+                         if x.startswith("run-live-")), merged_attrs.get("run_id")),
             path=str(resolved_path),
-            manifest_meta={"layout": layout, "shape": list(shape)},
+            manifest_meta={**source_meta, **({"fdm_support": dict(native.evidence)} if native else {})},
         )
+        if portable_identity:
+            src = replace(src, source_id="src_portable_" + canonical_sha256(
+                "portable-zarr-v1", source_kind, src.run_id, src.stage_id, ds_path,
+                src.content_hash, support.space_fingerprint(),
+            ), manifest_meta={**src.manifest_meta, "portable_identity_version": "zarr-content.v1"})
+        else:
+            src = replace(src, source_id=deterministic_id(
+                "src", source_kind, str(resolved_path), ds_path, src.run_id, src.stage_id, support.space_fingerprint(),
+            ))
     finally:
         closer()
 
@@ -1034,6 +1582,9 @@ def open_texture_frames_from_zarr(
         try:
             arr_node = rt[ds_path] if ds_path else rt
             nx, ny, nz = grid_shape
+            # Reopening must verify the same decoded fields used to bind the source,
+            # regardless of whether its identity is portable or path-bound.
+            streamed_digest = hashlib.sha256()
             for idx in range(frame_count):
                 decoded = read_structured_zarr_state(
                     arr_node,
@@ -1042,7 +1593,11 @@ def open_texture_frames_from_zarr(
                     sample=idx,
                     label=str(ds_path or resolved_path.name),
                 )
-                vol = np.asarray(decoded.values, dtype=np.float64).reshape((nz, ny, nx, 3))
+                values = np.asarray(decoded.values, dtype=np.float64)
+                streamed_digest.update(_live_array_sha256(values).encode("ascii"))
+                if native is not None:
+                    values = values[native.offset:native.offset + native.count]
+                vol = values.reshape((nz, ny, nx, 3))
                 plane_arr = _extract_fdm_plane_from_zyxc(vol, support, resolved_layer)
                 yield TextureFrameV1.build(
                     sequence=idx,
@@ -1055,10 +1610,15 @@ def open_texture_frames_from_zarr(
                     storage_index=idx,
                     energy_J=energies_list[idx],
                 )
+            if streamed_digest.hexdigest() != field_digest:
+                raise ValueError("Zarr source changed while reading; refusing stale content")
         finally:
             close_fn()
 
-    return TextureFrameStream(source=src, support=support, frame_count=frame_count, _factory=_iter)
+    return TextureFrameStream(
+        source=src, support=support, frame_count=frame_count, _factory=_iter,
+        _zarr_binding=None if portable_identity or not ds_path else (tuple(shape), field_digest, tuple(times_list)),
+    )
 
 
 def open_texture_frames_from_hdf5(
@@ -1069,7 +1629,7 @@ def open_texture_frames_from_hdf5(
     plane: str = "xy",
     layer: int | None = None,
     slice_coordinate_m: float | None = None,
-    object_id: str = "default",
+    object_id: str | None = None,
     cell_size_m: Sequence[float] | None = None,
     origin_m: Sequence[float] | None = None,
     active_mask: NDArray[np.bool_] | None = None,
@@ -1090,25 +1650,7 @@ def open_texture_frames_from_hdf5(
         raise FileNotFoundError(f"HDF5 file does not exist: {resolved_path}")
 
     with h5py.File(resolved_path, "r") as handle:
-        if dataset is not None:
-            ds_path = dataset
-        elif stage_id is not None:
-            candidates: list[str] = []
-            handle.visititems(
-                lambda name, obj: candidates.append(name)
-                if isinstance(obj, h5py.Dataset)
-                and name.endswith("/fields/m")
-                and stage_id in name.split("/")
-                else None
-            )
-            if not candidates:
-                raise ValueError(f"Stage {stage_id!r} not found in HDF5 {resolved_path}")
-            ds_path = sorted(candidates)[0]
-        else:
-            found = find_zarr_state_dataset(handle, resolved_path, vector_only=True)
-            if found is None:
-                raise ValueError(f"No vector magnetization dataset found in HDF5 {resolved_path}")
-            ds_path = found
+        ds_path = _resolve_field_dataset(handle, resolved_path, stage_id=stage_id, dataset=dataset)
 
         dset = handle[ds_path]
         if not isinstance(dset, h5py.Dataset):
@@ -1140,9 +1682,27 @@ def open_texture_frames_from_hdf5(
             sample=0,
             label=str(ds_path),
         )
-        grid_shape = first_state.grid_shape
-        spacing = tuple(float(v) for v in cell_size_m) if cell_size_m is not None else first_state.grid_spacing  # type: ignore[assignment]
-        origin = tuple(float(v) for v in origin_m) if origin_m is not None else (first_state.grid_origin or (0.0, 0.0, 0.0))  # type: ignore[assignment]
+        # A continuous store's root describes the most recently written stage.
+        # It cannot establish the support of an individual stage's field.
+        native_attrs = array_attrs if "stages" in ds_path.split("/") else merged_attrs
+        native_layout = _native_layout(native_attrs)
+        native = None
+        if native_layout is not None:
+            native = _select_native_fdm(
+                native_layout, requested_object=object_id, supplied_mask=active_mask,
+                supplied_periodic=periodic_axes, plane=plane, orientation_sign=orientation_sign,
+                total_values=len(first_state.values),
+            )
+            if cell_size_m is not None and tuple(cell_size_m) != native.spacing:
+                raise ValueError("ERR_CODE:support_mismatch: cannot override native FDM cell size")
+            if origin_m is not None and tuple(origin_m) != native.origin:
+                raise ValueError("ERR_CODE:support_mismatch: cannot override native FDM origin")
+            object_id, active_mask = native.object_id, native.mask
+        elif layout in (LAYOUT_FULLMAG_STAGE_AUTOSAVE, LAYOUT_FULLMAG_FIELD_SERIES):
+            raise ValueError("ERR_CODE:missing_support: native field has no certified FDM layout")
+        grid_shape = native.grid if native else first_state.grid_shape
+        spacing = native.spacing if native else (tuple(float(v) for v in cell_size_m) if cell_size_m is not None else first_state.grid_spacing)  # type: ignore[assignment]
+        origin = native.origin if native else (tuple(float(v) for v in origin_m) if origin_m is not None else (first_state.grid_origin or (0.0, 0.0, 0.0)))  # type: ignore[assignment]
         if grid_shape is None or spacing is None:
             raise ValueError(
                 f"HDF5 dataset {ds_path!r} in {resolved_path} does not specify FDM grid_shape and cell_size_m"
@@ -1176,10 +1736,12 @@ def open_texture_frames_from_hdf5(
         res_plane, _, _, _, _ = canonical_plane_frame(
             plane, extents_xyz_m=extents, orientation_sign=orientation_sign
         )
+        uv_axes = {"xy": (0, 1), "xz": (0, 2), "yz": (1, 2)}[res_plane]
+        if orientation_sign == -1:
+            uv_axes = (uv_axes[1], uv_axes[0])
         resolved_pbc = (
-            periodic_axes
-            if periodic_axes is not None
-            else _extract_periodic_from_attrs(merged_attrs, res_plane)
+            tuple(native.periodic_axes[i] for i in uv_axes) if native else
+            (periodic_axes if periodic_axes is not None else _extract_periodic_from_attrs(merged_attrs, res_plane))
         )
 
         support, resolved_layer = _build_fdm_support_metadata(
@@ -1189,7 +1751,7 @@ def open_texture_frames_from_hdf5(
             plane=plane,
             layer=layer,
             slice_coordinate_m=slice_coordinate_m,
-            object_id=object_id,
+            object_id=object_id or "default",
             active_mask=active_mask,
             periodic_axes=resolved_pbc,
             period_vectors_uv_m=period_vectors_uv_m,
@@ -1197,28 +1759,32 @@ def open_texture_frames_from_hdf5(
             orientation_sign=orientation_sign,
         )
 
+        field_digest = _field_series_digest(dset, array_attrs=array_attrs, store_attrs=store_attrs,
+                                            frame_count=frame_count, label=str(ds_path))
         c_hash = canonical_sha256(
-            str(resolved_path),
-            ds_path,
-            shape,
-            array_sha256(np.asarray(first_state.values, dtype=np.float64)),
-            times_list,
+            str(resolved_path), ds_path, shape, field_digest,
+            times_list, support.space_fingerprint(),
         )
+        source_meta = _source_manifest_meta(handle, ds_path, layout=layout, shape=shape, attribute_format="hdf5")
         src = TextureSourceV1.create_standalone(
             source_kind="hdf5",
             label=resolved_path.name,
-            content_hash=c_hash,
-            stage_id=stage_id or merged_attrs.get("stage_id"),
+            content_hash=_execution_content_hash(c_hash, source_meta),
+            stage_id=stage_id or _dataset_stage_identity(handle, resolved_path, ds_path) or merged_attrs.get("stage_id"),
             dataset_id=ds_path,
             run_id=merged_attrs.get("run_id"),
             path=str(resolved_path),
-            manifest_meta={"layout": layout, "shape": list(shape)},
+            manifest_meta={**source_meta, **({"fdm_support": dict(native.evidence)} if native else {})},
         )
+        src = replace(src, source_id=deterministic_id(
+            "src", "hdf5", str(resolved_path), ds_path, src.run_id, src.stage_id, support.space_fingerprint(),
+        ))
 
     def _iter() -> Iterator[TextureFrameV1]:
         with h5py.File(resolved_path, "r") as h5f:
             dset_live = h5f[ds_path]
             nx, ny, nz = grid_shape
+            streamed_digest = hashlib.sha256()
             for idx in range(frame_count):
                 decoded = read_structured_zarr_state(
                     dset_live,
@@ -1227,7 +1793,11 @@ def open_texture_frames_from_hdf5(
                     sample=idx,
                     label=str(ds_path),
                 )
-                vol = np.asarray(decoded.values, dtype=np.float64).reshape((nz, ny, nx, 3))
+                values = np.asarray(decoded.values, dtype=np.float64)
+                streamed_digest.update(_live_array_sha256(values).encode("ascii"))
+                if native is not None:
+                    values = values[native.offset:native.offset + native.count]
+                vol = values.reshape((nz, ny, nx, 3))
                 plane_arr = _extract_fdm_plane_from_zyxc(vol, support, resolved_layer)
                 yield TextureFrameV1.build(
                     sequence=idx,
@@ -1240,78 +1810,266 @@ def open_texture_frames_from_hdf5(
                     storage_index=idx,
                     energy_J=energies_list[idx],
                 )
+            if streamed_digest.hexdigest() != field_digest:
+                raise ValueError("HDF5 source changed while reading; refusing stale content")
 
     return TextureFrameStream(source=src, support=support, frame_count=frame_count, _factory=_iter)
 
 
+def _live_array_sha256(array: NDArray[Any]) -> str:
+    """Match array_sha256 without making a full bytes copy of a live frame."""
+    contiguous = np.ascontiguousarray(array)
+    digest = hashlib.sha256(f"{contiguous.dtype}:{contiguous.shape}:".encode("ascii"))
+    digest.update(memoryview(contiguous).cast("B"))
+    return digest.hexdigest()
+
+
+def _snapshot_identity(snapshot: Mapping[str, Any], support: TextureSupportV1,
+                       arrays: Mapping[str, NDArray[Any]] | None = None) -> TextureSourceV1:
+    """Identify a live stream and hash numeric payloads without serializing them as JSON."""
+    study = snapshot.get("study_result_identity")
+    session_id = snapshot.get("session_id")
+    epoch = snapshot.get("session_epoch")
+    if study is not None:
+        required = ("project_id", "run_id", "task_id", "step_id", "case_id", "attempt_id",
+                    "ownership_epoch", "artifact_id", "artifact_sha256")
+        if not isinstance(study, Mapping) or any(k not in study for k in required):
+            raise ValueError("Incomplete saved Study identity")
+        if snapshot.get("stage_id") != study["step_id"]:
+            raise ValueError("Saved Study stage identity mismatch")
+    elif not session_id or epoch is None:
+        raise ValueError("Active snapshot requires session_id and session_epoch")
+    selection = (session_id, epoch, snapshot.get("stage_id"), snapshot.get("monitor_id"),
+                 support.object_id, support.plane, support.layer_index, support.slice_coordinate_m)
+    # Saving review annotations advances the scene without changing the
+    # measured field. The API still fences requests by scene revision. For
+    # measured IDs keep the field, mesh, ownership and full numeric payload.
+    identity = dict(snapshot)
+    if study is None and all(identity.get(k) is not None for k in ("field_revision", "mesh_revision")):
+        identity.pop("scene_revision", None)
+    if arrays is None:
+        content = canonical_sha256(identity, support.space_fingerprint())
+    else:
+        metadata = {k: v for k, v in identity.items() if k not in arrays}
+        content = canonical_sha256(metadata, {k: _live_array_sha256(v) for k, v in arrays.items()},
+                                   support.space_fingerprint())
+    if study is not None:
+        return TextureSourceV1(
+            source_id=f"study:{study['project_id']}:{study['run_id']}:{study['artifact_id']}",
+            source_kind="saved_study", run_id=study["run_id"], stage_id=study["step_id"],
+            task_id=study["task_id"], attempt_id=study["attempt_id"],
+            ownership_epoch=int(study["ownership_epoch"]), dataset_id=study["artifact_id"],
+            dataset_revision="sha256:" + study["artifact_sha256"], content_hash=content,
+            manifest_meta={"study_result_identity": dict(study)},
+        )
+    return TextureSourceV1(
+        source_id=deterministic_id("src", "live", *selection),
+        source_kind="live_session", stage_id=snapshot.get("stage_id"),
+        ownership_epoch=int(epoch), content_hash=content,
+        dataset_revision=snapshot.get("field_revision"),
+        manifest_meta={"session_id": session_id, "monitor_id": snapshot.get("monitor_id"),
+                       "scene_revision": snapshot.get("scene_revision")},
+    )
+
+
 def _open_active_session_snapshot_frames(
-    snapshot: Mapping[str, Any],
-    **kwargs: Any,
+    snapshot: Mapping[str, Any], **kwargs: Any,
 ) -> TextureFrameStream:
-    """Build a ``TextureFrameStream`` from an API v2 ``active_session_snapshot`` mapping."""
+    """Read an FDM snapshot only with explicit geometry and object ownership."""
     raw_mag = snapshot.get("latest_magnetization")
     if raw_mag is None:
         raise ValueError("ERR_CODE:missing_frame:active_session_snapshot has no latest_magnetization")
-
     grid = snapshot.get("grid")
-    grid_map = dict(grid) if isinstance(grid, Mapping) else {}
-    nx = int(grid_map.get("nx", grid_map.get("Nx", 0)) or 0)
-    ny = int(grid_map.get("ny", grid_map.get("Ny", 0)) or 0)
-    nz = int(grid_map.get("nz", grid_map.get("Nz", 1)) or 1)
-    dx = float(grid_map.get("dx", 2.0e-9) or 2.0e-9)
-    dy = float(grid_map.get("dy", 2.0e-9) or 2.0e-9)
-    dz = float(grid_map.get("dz", 2.0e-9) or 2.0e-9)
-
-    mag_arr = np.asarray(raw_mag, dtype=np.float64)
-    if mag_arr.size == 0:
-        raise ValueError("ERR_CODE:missing_frame:active_session_snapshot latest_magnetization is empty")
-
-    if mag_arr.ndim == 1:
-        if mag_arr.size % 3 != 0:
-            raise ValueError(
-                f"active_session_snapshot flat magnetization length {mag_arr.size} is not divisible by 3"
-            )
-        n_cells = mag_arr.size // 3
-        if nx > 0 and ny > 0 and nz > 0 and nx * ny * nz == n_cells:
-            mag_arr = mag_arr.reshape((1, nz, ny, nx, 3))
-        elif nx > 0 and ny > 0 and nx * ny == n_cells:
-            mag_arr = mag_arr.reshape((1, 1, ny, nx, 3))
-        else:
-            side = max(1, int(round(math.sqrt(n_cells))))
-            if side * side != n_cells:
-                raise ValueError(
-                    f"Cannot infer 2D/3D grid shape for {n_cells} cells without explicit grid nx/ny/nz"
-                )
-            mag_arr = mag_arr.reshape((1, 1, side, side, 3))
-    elif mag_arr.ndim == 2 and mag_arr.shape[1] == 3:
-        n_cells = mag_arr.shape[0]
-        if nx > 0 and ny > 0 and nz > 0 and nx * ny * nz == n_cells:
-            mag_arr = mag_arr.reshape((1, nz, ny, nx, 3))
-        elif nx > 0 and ny > 0 and nx * ny == n_cells:
-            mag_arr = mag_arr.reshape((1, 1, ny, nx, 3))
-        else:
-            raise ValueError(
-                f"Cannot reshape (N={n_cells}, 3) active_session_snapshot magnetization without matching grid"
-            )
-
-    call_kwargs = dict(kwargs)
-    call_kwargs.setdefault("cell_size_m", (dx, dy, dz))
-    t_raw = snapshot.get("time_s")
-    t_kind_raw = snapshot.get("time_kind")
-    if t_raw is not None and "times_s" not in call_kwargs:
-        call_kwargs["times_s"] = [float(t_raw)]
-        call_kwargs.setdefault(
-            "time_kind",
-            str(t_kind_raw) if t_kind_raw in ("physical_s", "static", "relaxation_iteration", "assumed_1ps") else "physical_s",
+    if not isinstance(grid, Mapping):
+        raise ValueError("Active snapshot requires grid={nx,ny,nz}")
+    try:
+        raw_dims = tuple(grid[k] for k in ("nx", "ny", "nz"))
+    except KeyError as exc:
+        raise ValueError("Active snapshot requires grid={nx,ny,nz}") from exc
+    if not all(isinstance(n, int) and not isinstance(n, bool) for n in raw_dims):
+        raise ValueError("Active grid dimensions must be integers")
+    dims = raw_dims
+    if any(n <= 0 for n in dims):
+        raise ValueError("Active grid dimensions must be positive")
+    try:
+        cell = tuple(float(v) for v in snapshot["cell_size_m"])
+        origin = tuple(float(v) for v in snapshot["origin_m"])
+        axes = tuple(snapshot["periodic_axes"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Active snapshot requires cell_size_m, origin_m and periodic_axes") from exc
+    if (len(cell) != 3 or len(origin) != 3 or not all(math.isfinite(v) and v > 0 for v in cell)
+            or not all(math.isfinite(v) for v in origin) or len(axes) != 2
+            or not all(isinstance(v, bool) for v in axes)):
+        raise ValueError("Invalid active snapshot geometry")
+    mag = np.asarray(raw_mag, dtype=np.float64)
+    nx, ny, nz = dims
+    if mag.size != nx * ny * nz * 3 or not np.all(np.isfinite(mag)):
+        raise ValueError("Active magnetization does not match the grid")
+    mag = mag.reshape((1, nz, ny, nx, 3))
+    object_id = str(snapshot.get("object_id") or "")
+    if not object_id:
+        raise ValueError("Active snapshot requires object_id")
+    mask_raw = snapshot.get("active_mask")
+    if mask_raw is None and not snapshot.get("object_is_full_grid", False):
+        raise ValueError("Active snapshot requires active_mask or explicit object_is_full_grid")
+    mask = None if mask_raw is None else np.asarray(mask_raw, dtype=bool)
+    if mask is not None:
+        if mask.size == nx * ny * nz:
+            mask = mask.reshape((nz, ny, nx))
+        elif mask.ndim != 2:
+            raise ValueError("Active mask must cover the grid or selected plane")
+    plane = str(snapshot.get("plane", ""))
+    if plane not in ("xy", "xz", "yz"):
+        raise ValueError("Active snapshot requires plane=xy, xz or yz")
+    layer = snapshot.get("layer")
+    if not isinstance(layer, int) or isinstance(layer, bool):
+        raise ValueError("Active snapshot requires an explicit integer layer")
+    normal_n = {"xy": nz, "xz": ny, "yz": nx}[plane]
+    if not 0 <= int(layer) < normal_n:
+        raise ValueError("Active layer is outside the grid")
+    time = snapshot.get("time_s")
+    kind = snapshot.get("time_kind", "physical_s" if time is not None else "static")
+    if kind not in ("physical_s", "static", "relaxation_iteration", "assumed_1ps"):
+        raise ValueError("Invalid active snapshot time_kind")
+    if kind == "physical_s" and (time is None or not math.isfinite(float(time))):
+        raise ValueError("Physical active snapshot requires a finite time_s")
+    options = dict(kwargs)
+    requested_stage = options.pop("stage_id", None)
+    requested_dataset = options.pop("dataset", None)
+    if requested_stage is not None and requested_stage != snapshot.get("stage_id"):
+        raise ValueError("Active snapshot stage does not match the requested stage")
+    if requested_dataset is not None:
+        raise ValueError("Active snapshots do not expose a selectable dataset")
+    if options:
+        raise ValueError(f"Unexpected active snapshot overrides: {sorted(options)}")
+    pvecs_raw = snapshot.get("period_vectors_uv_m")
+    pvecs = (None, None) if pvecs_raw is None else tuple(
+        None if v is None else tuple(float(x) for x in v) for v in pvecs_raw
+    )
+    roi_raw = snapshot.get("roi_bounds_uv_m")
+    roi = None if roi_raw is None else tuple(float(v) for v in roi_raw)
+    if roi is not None and (len(roi) != 4 or not all(math.isfinite(v) for v in roi)
+                            or roi[0] >= roi[1] or roi[2] >= roi[3]):
+        raise ValueError("Invalid active ROI bounds")
+    flip = snapshot.get("flip_normal", False)
+    if not isinstance(flip, bool):
+        raise ValueError("flip_normal must be boolean")
+    support, resolved_layer = _build_fdm_support_metadata(
+        grid_shape_xyz=(nx, ny, nz), cell_size_xyz_m=cell, origin_xyz_m=origin,
+        plane=plane, layer=int(layer), slice_coordinate_m=snapshot.get("slice_coordinate_m"),
+        object_id=object_id, active_mask=mask,
+        periodic_axes=axes, period_vectors_uv_m=pvecs, roi_bounds_uv_m=roi,
+        orientation_sign=-1 if flip else 1,
+    )
+    requested_slice = snapshot.get("slice_coordinate_m")
+    if requested_slice is not None and not math.isclose(
+        float(requested_slice), support.slice_coordinate_m, rel_tol=1e-10,
+        abs_tol=min(cell) * 1e-6,
+    ):
+        raise ValueError("Active slice_coordinate_m does not match selected grid layer")
+    if any(axes) and any(axes[i] and support.period_vectors_uv_m[i] is None for i in range(2)):
+        raise ValueError("Periodic active snapshot requires physical period vectors")
+    arrays = {"latest_magnetization": mag}
+    if mask is not None:
+        arrays["active_mask"] = mask
+    src = _snapshot_identity(snapshot, support, arrays)
+    def _iter() -> Iterator[TextureFrameV1]:
+        plane_arr = _extract_fdm_plane_from_zyxc(mag[0], support, resolved_layer)
+        yield TextureFrameV1.build(
+            sequence=int(snapshot.get("sequence", 0)), magnetization=plane_arr, support=support,
+            source_id=src.source_id, source_step=snapshot.get("step"),
+            source_time_s=time, time_kind=kind,
+            field_revision=snapshot.get("field_revision"), mesh_revision=snapshot.get("mesh_revision"),
         )
-    elif t_kind_raw in ("physical_s", "static", "relaxation_iteration", "assumed_1ps"):
-        call_kwargs.setdefault("time_kind", str(t_kind_raw))
-    if snapshot.get("stage_id") is not None and call_kwargs.get("stage_id") is None:
-        call_kwargs.pop("stage_id", None)
-    else:
-        call_kwargs.pop("stage_id", None)
-    call_kwargs.pop("dataset", None)
-    return open_texture_frames_from_array(mag_arr, **call_kwargs)
+    return TextureFrameStream(source=src, support=support, frame_count=1, _factory=_iter)
+
+
+def _snapshot_period_vectors(snapshot: Mapping[str, Any]) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
+    raw = snapshot.get("period_vectors_uv_m") or (None, None)
+    if len(raw) != 2:
+        raise ValueError("Expected two physical period vectors")
+    vectors = tuple(None if v is None else tuple(float(x) for x in v) for v in raw)
+    axes = snapshot.get("periodic_axes") or (False, False)
+    if len(axes) != 2 or any(axes[i] and (vectors[i] is None or len(vectors[i]) != 2
+            or not all(math.isfinite(x) for x in vectors[i])
+            or math.hypot(*vectors[i]) == 0) for i in range(2)):
+        raise ValueError("Periodic FEM snapshot requires explicit finite period vectors")
+    if all(axes) and abs(float(np.linalg.det(np.asarray(vectors)))) <= 1e-30:
+        raise ValueError("Period vectors must be linearly independent")
+    return vectors  # type: ignore[return-value]
+
+
+def _open_active_fem_snapshot_frames(snapshot: Mapping[str, Any], **kwargs: Any) -> TextureFrameStream:
+    """Cut the selected object from an explicit Tet4 P1 field."""
+    from .support import build_fem_support_triangulation, cut_fem_p1_plane
+    requested_stage = kwargs.pop("stage_id", None)
+    requested_dataset = kwargs.pop("dataset", None)
+    if requested_stage is not None and requested_stage != snapshot.get("stage_id"):
+        raise ValueError("Active snapshot stage does not match the requested stage")
+    if requested_dataset is not None:
+        raise ValueError("Active snapshots do not expose a selectable dataset")
+    if kwargs:
+        raise ValueError(f"Unexpected active FEM snapshot overrides: {sorted(kwargs)}")
+    axes = snapshot.get("periodic_axes")
+    if not isinstance(axes, (tuple, list)) or len(axes) != 2 or not all(isinstance(v, bool) for v in axes):
+        raise ValueError("Active FEM snapshot requires two boolean periodic_axes")
+    for key in ("nodes_world_m", "elements", "magnetization", "object_id", "plane", "periodic_axes"):
+        if key not in snapshot:
+            raise ValueError(f"Active FEM snapshot requires {key}")
+    if not isinstance(snapshot["object_id"], str) or not snapshot["object_id"].strip():
+        raise ValueError("Active FEM snapshot requires a non-empty object_id")
+    if snapshot["plane"] not in ("xy", "xz", "yz"):
+        raise ValueError("Active FEM snapshot requires an explicit plane")
+    if not isinstance(snapshot.get("flip_normal", False), bool):
+        raise ValueError("flip_normal must be boolean")
+    coord = snapshot.get("slice_coordinate_m")
+    if coord is not None and not math.isfinite(float(coord)):
+        raise ValueError("Active FEM slice_coordinate_m must be finite")
+    ids = snapshot.get("element_object_ids")
+    if ids is None and not snapshot.get("object_is_full_grid", False):
+        raise ValueError("Active FEM snapshot requires element_object_ids or explicit object_is_full_grid")
+    time = snapshot.get("time_s")
+    kind = snapshot.get("time_kind", "physical_s" if time is not None else "static")
+    if kind not in ("physical_s", "static", "relaxation_iteration", "assumed_1ps"):
+        raise ValueError("Invalid active FEM snapshot time_kind")
+    if kind == "physical_s" and (time is None or not math.isfinite(float(time))):
+        raise ValueError("Physical active FEM snapshot requires a finite time_s")
+    cut = cut_fem_p1_plane(
+        nodes_xyz_m=np.asarray(snapshot["nodes_world_m"], dtype=np.float64),
+        elements=np.asarray(snapshot["elements"]),
+        nodal_magnetization=np.asarray(snapshot["magnetization"], dtype=np.float64),
+        object_id=str(snapshot["object_id"]), element_object_ids=ids,
+        plane=str(snapshot["plane"]), slice_coordinate_m=snapshot.get("slice_coordinate_m"),
+        mesh_revision=snapshot.get("mesh_revision"), source_time_s=time, time_kind=kind,
+        orientation_sign=-1 if snapshot.get("flip_normal", False) else 1,
+    )
+    roi_raw = snapshot.get("roi_bounds_uv_m")
+    roi = None if roi_raw is None else tuple(float(v) for v in roi_raw)
+    if roi is not None and (len(roi) != 4 or not all(math.isfinite(v) for v in roi)
+                            or roi[0] >= roi[1] or roi[2] >= roi[3]):
+        raise ValueError("Invalid active ROI bounds")
+    if any(snapshot.get("periodic_axes") or ()) or roi is not None:
+        cut = replace(cut, support=replace(
+            cut.support, periodic_axes=tuple(snapshot["periodic_axes"]),
+            period_vectors_uv_m=_snapshot_period_vectors(snapshot), roi_bounds_uv_m=roi,
+        ))
+    if any(cut.support.periodic_axes):
+        build_fem_support_triangulation(cut.support, cut.frame.magnetization)
+    # Both legacy JSON and binary IPC use the same numeric identity. Avoid
+    # attempting to serialize a NumPy array as JSON for binary snapshots.
+    identity_snapshot = {k: v for k, v in snapshot.items() if k != "latest_magnetization"}
+    src = _snapshot_identity(identity_snapshot, cut.support, {
+        "magnetization": np.asarray(snapshot["magnetization"], dtype=np.float64),
+    })
+    def _iter() -> Iterator[TextureFrameV1]:
+        yield TextureFrameV1.build(
+            sequence=int(snapshot.get("sequence", 0)), magnetization=cut.frame.magnetization, support=cut.support,
+            source_id=src.source_id, source_step=snapshot.get("step"),
+            source_time_s=time, time_kind=kind, field_revision=snapshot.get("field_revision"),
+            mesh_revision=snapshot.get("mesh_revision"), quality=cut.frame.quality,
+            reason_codes=cut.frame.reason_codes,
+        )
+    return TextureFrameStream(source=src, support=cut.support, frame_count=1, _factory=_iter)
 
 
 def open_texture_source(
@@ -1324,6 +2082,8 @@ def open_texture_source(
     if isinstance(source, Mapping):
         if source.get("kind") == "active_session_snapshot":
             return _open_active_session_snapshot_frames(source, **kwargs)
+        if source.get("kind") == "active_fem_snapshot":
+            return _open_active_fem_snapshot_frames(source, **kwargs)
         raise ValueError(
             f"Unsupported mapping source kind {source.get('kind')!r} for frame stream; "
             "expected kind='active_session_snapshot'"
@@ -1393,6 +2153,14 @@ def import_skyrmion_v1_report(
     raw_samples = payload.get("samples")
     if not isinstance(raw_samples, list):
         raise ValueError("skyrmion.v1 'samples' must be a list")
+    time_kind = payload.get("time_kind", "physical_s")
+    # Older API clients used physical_time_s for an explicitly sampled clock.
+    if time_kind == "physical_time_s":
+        if not raw_samples or any(not isinstance(row, Mapping) or row.get("time_s") is None for row in raw_samples):
+            raise ValueError("physical_time_s requires explicit time_s for every sample")
+        time_kind = "physical_s"
+    if time_kind not in ("physical_s", "assumed_1ps"):
+        raise ValueError(f"Unsupported skyrmion.v1 time_kind: {time_kind!r}")
 
     src = TextureSourceV1.create_standalone(
         source_kind="skyrmion_v1",
@@ -1429,10 +2197,14 @@ def import_skyrmion_v1_report(
     prev_det_id: str | None = None
     was_active = False
 
+    previous_time: float | None = None
     for seq, row in enumerate(raw_samples):
+        if not isinstance(row, Mapping) or row.get("time_s") is None:
+            raise ValueError(f"Sample {seq} requires an explicit time_s")
         t_s = float(row["time_s"])
-        if not math.isfinite(t_s):
-            raise ValueError(f"Non-finite time_s at sample {seq}")
+        if not math.isfinite(t_s) or (previous_time is not None and t_s <= previous_time):
+            raise ValueError(f"time_s must be finite and strictly increasing at sample {seq}")
+        previous_time = t_s
         q_val = float(row["q"]) if row.get("q") is not None else None
         x_val = float(row["x_m"]) if row.get("x_m") is not None else None
         y_val = float(row["y_m"]) if row.get("y_m") is not None else None
@@ -1526,7 +2298,7 @@ def import_skyrmion_v1_report(
                 frame_id=frame_id,
                 sequence=seq,
                 time_s=t_s,
-                time_kind="physical_s",
+                time_kind=time_kind,
                 object_id=object_id,
                 scene_class="localized_textures" if has_pos else ("invalid" if status == "invalid" else "uniform"),
                 q_total=q_val,
