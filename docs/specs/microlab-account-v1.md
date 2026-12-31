@@ -121,6 +121,14 @@ W **Diagnostics** sprawdź stan alokacji, kod zakończenia i dziennik Fullmaga.
 Kod 0 dotyczy alokacji. Proces obliczeń mógł wcześniej zgłosić błąd.
 Przy anulowaniu przed startem Inspector pozostawia niewykonane kroki bez potwierdzenia.
 
+Gdy zapis Zarr kończy się błędem, odszukaj w dzienniku numer etapu
+(`stage index` liczony od zera) i nazwę operacji. `publish table` oznacza
+zapis tabeli, `publish continuous index` publikację indeksu, a `publish stage
+manifest` publikację metadanych etapu. Przy atomowym zapisie metadanych
+komunikat zawiera też nazwę pliku oraz operację, np. `sync file` lub
+`replace destination`. Zachowaj pełny komunikat z kodem systemowym.
+Sam kod wejścia/wyjścia nie identyfikuje uszkodzonego podzespołu.
+
 W **Files** kliknij **Check published files**. Fullmag pobiera pierwszą stronę
 listy wyników dla tego zadania. Nie wybiera katalogu, nie pobiera zawartości
 plików i nie uruchamia obliczeń. Gdy są kolejne strony, liczba jest dolną

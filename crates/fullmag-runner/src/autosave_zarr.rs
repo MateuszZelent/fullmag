@@ -1551,8 +1551,12 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
                 return Err("Orbit completion differs from the claimed stage or its frames".into());
             }
         }
+        let context = |part: &str, error: String| {
+            format!("Zarr stage index {}: {part}: {error}", manifest.stage_index)
+        };
         shrink_single_field_chunks(current);
-        flush_field_metadata_at(current, Instant::now())?;
+        flush_field_metadata_at(current, Instant::now())
+            .map_err(|error| context("flush field metadata", error))?;
         if self.claimed_orbit.is_some() {
             // The first field sync commits the chunks. The final .zarray
             // rename happens later and must precede the complete manifest.
@@ -1560,8 +1564,10 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             sync_directory(&fields.join("m"))?;
             sync_directory(&fields)?;
         }
-        publish_table(&root, current, &effective_manifest)?;
-        publish_continuous_index(&root, current, &effective_manifest)?;
+        publish_table(&root, current, &effective_manifest)
+            .map_err(|error| context("publish table", error))?;
+        publish_continuous_index(&root, current, &effective_manifest)
+            .map_err(|error| context("publish continuous index", error))?;
         remove_empty_staging_dirs(&root, &current.table_pending_path);
         let stage_path = current.path.join("manifest.json");
         if let Some(target) = &self.claimed_orbit {
@@ -1573,7 +1579,8 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             // Only a sealed per-stage manifest can become a Floquet source.
             // Publish the artifact index first so an unreadable index or a
             // failed sync cannot leave a seemingly certified orbit behind.
-            update_artifact_manifest(&root, &effective_manifest)?;
+            update_artifact_manifest(&root, &effective_manifest)
+                .map_err(|error| context("update autosave manifest", error))?;
             let artifact = root.join(format!("{target}.autosave.json"));
             let seal = || -> Result<(), String> {
                 OpenOptions::new()
@@ -1598,8 +1605,10 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
                 return Err(failure);
             }
         } else {
-            write_json(&stage_path, &effective_manifest)?;
-            update_artifact_manifest(&root, &effective_manifest)?;
+            write_json(&stage_path, &effective_manifest)
+                .map_err(|error| context("publish stage manifest", error))?;
+            update_artifact_manifest(&root, &effective_manifest)
+                .map_err(|error| context("update autosave manifest", error))?;
         }
         self.current = None;
         Ok(())
@@ -1810,17 +1819,26 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    let file = fs::File::create(&temporary).map_err(|error| error.to_string())?;
+    // Identify the failing operation without exposing the host directory tree.
+    let context = |operation: &str, error: String| {
+        let name = path.file_name().unwrap_or_default();
+        format!("atomic write {name:?}: {operation}: {error}")
+    };
+    let file = fs::File::create(&temporary)
+        .map_err(|error| context("create temporary file", error.to_string()))?;
     let mut writer = BufWriter::new(file);
-    writer.write_all(bytes).map_err(|error| error.to_string())?;
-    writer.flush().map_err(|error| error.to_string())?;
+    writer
+        .write_all(bytes)
+        .map_err(|error| context("write bytes", error.to_string()))?;
+    writer
+        .flush()
+        .map_err(|error| context("flush buffer", error.to_string()))?;
     writer
         .get_ref()
         .sync_all()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| context("sync file", error.to_string()))?;
     drop(writer);
-    replace_file_atomically(&temporary, path)?;
-    Ok(())
+    replace_file_atomically(&temporary, path).map_err(|error| context("replace destination", error))
 }
 
 #[cfg(not(windows))]
@@ -2328,7 +2346,7 @@ fn publish_continuous_index(
     if current.continuous_index_published {
         if current.continuous_index_pending_path.exists() {
             fs::remove_file(&current.continuous_index_pending_path)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| format!("remove staged continuous index: {error}"))?;
             remove_empty_staging_dirs(root, &current.continuous_index_pending_path);
         }
         return Ok(());
@@ -2351,7 +2369,7 @@ fn publish_continuous_index(
             .create(true)
             .append(true)
             .open(&index_path)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("open continuous/index.jsonl: {error}"))?;
         index_file
             .sync_all()
             .map_err(|error| format!("failed to sync empty continuous index: {error}"))?;
@@ -2380,19 +2398,22 @@ fn publish_continuous_index(
     pending
         .sync_all()
         .map_err(|error| format!("failed to sync staged continuous index: {error}"))?;
-    let pending_size = pending.metadata().map_err(|error| error.to_string())?.len();
+    let pending_size = pending
+        .metadata()
+        .map_err(|error| format!("stat staged continuous index: {error}"))?
+        .len();
     drop(pending);
 
     let previous_size = match fs::metadata(&index_path) {
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(format!("stat continuous/index.jsonl: {error}")),
     };
     let index_file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&index_path)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("open continuous/index.jsonl: {error}"))?;
     let mut output = BufWriter::with_capacity(ZARR_STAGE_BUFFER_CAPACITY_BYTES, index_file);
     let append_result = (|| {
         let mut input = fs::File::open(&current.continuous_index_pending_path)
@@ -2428,7 +2449,8 @@ fn publish_continuous_index(
     }
 
     current.continuous_index_published = true;
-    fs::remove_file(&current.continuous_index_pending_path).map_err(|error| error.to_string())?;
+    fs::remove_file(&current.continuous_index_pending_path)
+        .map_err(|error| format!("remove staged continuous index: {error}"))?;
     remove_empty_staging_dirs(root, &current.continuous_index_pending_path);
     Ok(())
 }
@@ -2460,6 +2482,26 @@ mod tests {
 
     fn temp_root() -> PathBuf {
         std::env::temp_dir().join(format!("fullmag-autosave-zarr-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn atomic_metadata_errors_distinguish_creation_and_replacement() {
+        let root = temp_root();
+        let path = root.join(".zattrs");
+        let failure = write_bytes_atomic(&path, b"{}").unwrap_err();
+        assert!(failure.contains("create temporary file"), "{failure}");
+        assert!(failure.contains(".zattrs"), "{failure}");
+        assert!(
+            !failure.contains(root.to_string_lossy().as_ref()),
+            "{failure}"
+        );
+
+        fs::create_dir_all(&path).unwrap();
+        let failure = write_bytes_atomic(&path, b"{}").unwrap_err();
+        assert!(failure.contains("replace destination"), "{failure}");
+        assert!(failure.contains(".zattrs"), "{failure}");
+        assert!(path.is_dir());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3280,6 +3322,64 @@ mod tests {
     }
 
     #[test]
+    fn zarr_finish_distinguishes_table_and_index_failures_without_sealing_the_stage() {
+        let root = temp_root();
+        let mut writer = ZarrAutosaveWriter::new(&root);
+        let mut state = AutosaveTargetState::new("main");
+        state
+            .begin_stage(
+                &mut writer,
+                "relax",
+                AutosaveLayoutIR::Continuous,
+                AutosaveFormatIR::Zarr,
+                vec!["mx".into()],
+                vec![],
+            )
+            .unwrap();
+        state
+            .append_table_row(
+                &mut writer,
+                StageSampleCoordinate::AcceptedStep { accepted_step: 9 },
+                &[0.75],
+            )
+            .unwrap();
+        let store = root.join("main.zarr");
+        let stage = store.join("stages/stage_0000_relax");
+        let table = stage.join("table/.zarray");
+        let index = store.join("continuous/index.jsonl");
+        let manifest = || {
+            let bytes = fs::read(stage.join("manifest.json")).unwrap();
+            serde_json::from_slice::<StageManifest>(&bytes).unwrap()
+        };
+
+        // Block one publication at a time in this test's private store.
+        fs::remove_file(&table).unwrap();
+        fs::create_dir(&table).unwrap();
+        let failure = state.finish_stage(&mut writer).unwrap_err();
+        assert!(failure.contains("publish table"), "{failure}");
+        assert!(failure.contains("replace destination"), "{failure}");
+        assert!(failure.contains(".zarray"), "{failure}");
+        assert!(!manifest().complete);
+        assert!(!index.exists());
+        fs::remove_dir(&table).unwrap();
+
+        fs::create_dir(&index).unwrap();
+        let failure = state.finish_stage(&mut writer).unwrap_err();
+        assert!(failure.contains("stage index 0"), "{failure}");
+        assert!(failure.contains("open continuous/index.jsonl"), "{failure}");
+        assert!(state.recover_incomplete_stage().is_some());
+        assert!(!manifest().complete);
+        fs::remove_dir(&index).unwrap();
+
+        assert!(state.finish_stage(&mut writer).unwrap().complete);
+        assert!(manifest().complete);
+        assert_eq!(read_logical_index(&store).unwrap().len(), 1);
+        let chunk = fs::read(stage.join("table/0.0")).unwrap();
+        assert_eq!(chunk, 0.75_f64.to_le_bytes());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn zarr_finish_retry_after_artifact_manifest_failure_does_not_duplicate_index() {
         let root = temp_root();
         let mut writer = ZarrAutosaveWriter::new(&root);
@@ -3305,7 +3405,8 @@ mod tests {
         let artifact_path = root.join("main.autosave.json");
         let incomplete_artifact = fs::read(&artifact_path).unwrap();
         fs::write(&artifact_path, b"{").unwrap();
-        assert!(state.finish_stage(&mut writer).is_err());
+        let failure = state.finish_stage(&mut writer).unwrap_err();
+        assert!(failure.contains("autosave manifest"), "{failure}");
         assert!(state.recover_incomplete_stage().is_some());
 
         let store = root.join("main.zarr");
