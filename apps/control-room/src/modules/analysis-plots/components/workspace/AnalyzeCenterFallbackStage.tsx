@@ -1,5 +1,6 @@
 "use client";
 
+import { useSignalSetup } from "./SignalSetupDialog";
 import {
   AlertTriangle,
   Atom,
@@ -106,6 +107,7 @@ export function AnalyzeCenterFallbackStage({
     store: contextStore,
   });
   const activeEntrySource = selectedSource ?? resolveAnalyzeSource(state, contextSourceId);
+  const { configure, dialog } = useSignalSetup(workspace);
   const [archiveOpenerOpen, setArchiveOpenerOpen] = useState(false);
   const [archivePathInput, setArchivePathInput] = useState("");
 
@@ -324,6 +326,7 @@ export function AnalyzeCenterFallbackStage({
       className="fm-analyze-stage fm-analyze-entry"
       data-analyze-center-stage={selectedSource ? "source-overview" : "empty"}
     >
+      {dialog}
       {renderOpenNotice()}
       <section
         aria-label="Shared Data Source selector"
@@ -522,17 +525,17 @@ export function AnalyzeCenterFallbackStage({
                   type="button"
                   variant="secondary"
                   onClick={() =>
-                    createAnalyzeDraftInstance(
+                    configure(
                       {
                         moduleId: def.id,
                         source: def.inputContract === "none" ? null : activeEntrySource,
                       },
-                      {
+                      input => createAnalyzeDraftInstance(input, {
                         analyzeWorkspace: workspace,
                         analysisContext: contextStore,
                         moduleRegistry: registry,
                         layout: kernel?.layout,
-                      },
+                      }),
                     )
                   }
                 >

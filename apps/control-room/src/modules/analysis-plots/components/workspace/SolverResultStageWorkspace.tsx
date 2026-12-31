@@ -1,5 +1,6 @@
 "use client";
 
+import { useSignalSetup } from "./SignalSetupDialog";
 import {
   AlertCircle,
   Atom,
@@ -150,6 +151,7 @@ export function SolverResultStageWorkspace({
   const contextKernel = useOptionalKernel();
   const kernel = explicitKernel ?? contextKernel;
 
+  const { configure, dialog } = useSignalSetup(workspace);
   const activeProduct: SolverResultProductDescriptor | null = useMemo(() => {
     if (activeProductId) {
       const exact = stage.products.find((p) => p.productId === activeProductId);
@@ -275,6 +277,7 @@ export function SolverResultStageWorkspace({
       data-solver-stage-id={stage.stageId}
       data-solver-stage-status={stage.status}
     >
+      {dialog}
       <div className="fm-analyze-stage__card fm-analyze-stage__card--wide">
         <div className="fm-analyze-stage__eyebrow">
           {isEigenStage ? (
@@ -326,11 +329,11 @@ export function SolverResultStageWorkspace({
                 size="sm"
                 type="button"
                 variant="secondary"
-                onClick={() => createAnalyzeDraftInstance(fftDraft, {
+                onClick={() => configure(fftDraft, input => createAnalyzeDraftInstance(input, {
                   analyzeWorkspace: workspace,
                   analysisContext: contextStore,
                   moduleRegistry: registry,
-                })}
+                }))}
               >
                 <Plus aria-hidden="true" data-icon="inline-start" size={14} />
                 <span>Add FFT Spectrum</span>

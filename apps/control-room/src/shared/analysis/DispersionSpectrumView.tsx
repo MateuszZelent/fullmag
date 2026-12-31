@@ -7,12 +7,13 @@ import {
   type AnalysisInstance, type DerivedDataset,
 } from "@/kernel/analysis";
 import { useOptionalKernel } from "@/kernel/KernelContext";
-import { createTrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import { createTrajectoryPostprocessingClient, type TrajectoryComponent } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Button } from "@/shared/ui/Button";
 
 import { dispersionSample, type FieldSample } from "./dispersionMode";
 import { extractFftFieldView, fftFieldViewId, readFftField } from "./fftFieldOutput";
 import { FftSpatialModeView, type FftSpatialPayload } from "./FftSpatialModeView";
+import { ModeSetupButton } from "./ModeSetupButton";
 import { SpaceTimeSpectrum } from "./SpaceTimeSpectrum";
 import type { SpaceTimeSpectrumData, WavevectorBins } from "./spaceTimeSpectrumMap";
 
@@ -53,9 +54,10 @@ export function DispersionSpectrumView({ output, producer, parent, linked, child
     else if (producer) workspace.selectInstanceView(producer.instanceId, id);
   };
 
-  const open = async (sample: FieldSample, asVolume: boolean) => {
+  const open = async (sample: FieldSample, asVolume: boolean, component?: TrajectoryComponent) => {
     if (!kernel?.api || !producer || !parent || !canExtract || extracting) return;
-    const id = fftFieldViewId(sample.sampleId, asVolume);
+    const channel = component !== parent.recipe.spec.component ? component : undefined;
+    const id = fftFieldViewId(sample.sampleId, asVolume, channel);
     if (cached(id)) return select(id);
     const selection = workspace.get().selection;
     setError(null);
@@ -64,7 +66,7 @@ export function DispersionSpectrumView({ output, producer, parent, linked, child
       const client = createTrajectoryPostprocessingClient({
         api: kernel.api, sessionless: parent.parentSourceKind !== "active-study", fallbackToLocal: false,
       });
-      await extractFftFieldView(workspace, registry, producer, parent, client, sample, false, sample.kBins ? volume : asVolume);
+      await extractFftFieldView(workspace, registry, producer, parent, client, sample, false, sample.kBins ? volume : asVolume, channel);
       const state = workspace.get();
       const current = state.instances.find((row) => row.instanceId === producer.instanceId);
       const saved = current?.views.find((row) => row.viewId === id);
@@ -81,7 +83,19 @@ export function DispersionSpectrumView({ output, producer, parent, linked, child
   const sampleAt = (bin: number, bins?: WavevectorBins) => dispersionSample(bin, output.result.frequencies_hz[bin], bins);
   const renderActions = (bin: number, bins?: WavevectorBins) => {
     const action = (label: string, sample: FieldSample, asVolume = false) => {
-      const saved = cached(fftFieldViewId(sample.sampleId, asVolume));
+      const viewId = fftFieldViewId(sample.sampleId, asVolume);
+      const saved = cached(viewId);
+      if (parent && !sample.kBins && !saved) {
+        return (
+          <ModeSetupButton
+            key={viewId} parent={parent} frequencyHz={sample.frequencyHz}
+            supportsVolume={volume} initialVolume={asVolume} disabled={extracting}
+            onCompute={(showVolume, component) => void open(sample, showVolume, component)}
+          >
+            Extract {label}
+          </ModeSetupButton>
+        );
+      }
       return (
         <Button
           size="sm" disabled={extracting} variant={sample.kBins ? "primary" : "secondary"}
@@ -93,11 +107,13 @@ export function DispersionSpectrumView({ output, producer, parent, linked, child
         </Button>
       );
     };
+    const profileAction = (asVolume: boolean) => action(asVolume ? "3D volume · all k" : "profile · all k", sampleAt(bin), asVolume);
+    const preferVolume = volume && producer?.committedSnapshot?.params.extractMode3d === true;
     return (
       <div className="flex flex-wrap items-center gap-fm-2 text-xs">
         {bins && action(depth ? "mode · 2D + 3D" : "mode · 2D", sampleAt(bin, bins))}
-        {action("profile · all k", sampleAt(bin))}
-        {volume && action("3D volume · all k", sampleAt(bin), true)}
+        {profileAction(preferVolume)}
+        {volume && profileAction(!preferVolume)}
         {extracting && <span role="status">Extracting field…</span>}
       </div>
     );

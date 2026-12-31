@@ -1,5 +1,6 @@
 "use client";
 
+import { signalSettingsProblem } from "@/shared/domain/analysis/signalSettings";
 import type { EChartsOption } from "echarts";
 import {
   Activity,
@@ -102,6 +103,7 @@ import { Switch } from "@/shared/ui/Switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 import { cn } from "@/shared/utils/className";
 
+import { ModeSetupButton } from "@/shared/analysis/ModeSetupButton";
 import { extractFftFieldView, fftFieldViewId, readFftField } from "@/shared/analysis/fftFieldOutput";
 import { FftSpatialModeView, type FftSpatialPayload } from "@/shared/analysis/FftSpatialModeView";
 import { FFT_SPECTRUM_ACCEPTED_REFERENCE_QUANTITIES } from "./fftMetadata";
@@ -1067,7 +1069,7 @@ export interface WorkspaceBoundFftSpectrumCenterProps {
  *
  * - Keeps every `instanceId` (e.g. `FFT · Full` vs `FFT · Free Layer`) strictly isolated.
  * - Switching `Spectrum` / `Peaks` tabs or clicking peaks executes **0** compute calls.
- * - Clicking `Compute` or `＋ Extract Spatial Mode (Compute)` executes **exactly 1** backend call.
+ * - Only explicit Compute and Compute mode actions may request a new calculation.
  * - Renders live `Link` / `Copy` / `Pin` `f0_scalar` markers and reflects `Stale` status immediately.
  */
 export function WorkspaceBoundFftSpectrumCenter({
@@ -1292,6 +1294,13 @@ export function WorkspaceBoundFftSpectrumCenter({
       return;
     }
 
+    const problem = signalSettingsProblem(
+      workspaceInstance.moduleId, workspaceInstance.draftParams, workspaceInstance.targetScope, sourceInspection,
+    );
+    if (problem) {
+      setLocalError(problem);
+      return;
+    }
     const validation = validateTargetScope(
       workspaceInstance.targetScope,
       targetCatalog,
@@ -1413,10 +1422,12 @@ export function WorkspaceBoundFftSpectrumCenter({
   const isFemNodal = Boolean(result?.fem_nodal) ||
     isFemNodalCatalog(targetCatalog, sourceInspection?.isFemNodalTrajectory ? "fem_nodal" : undefined);
   const supportsVolume = !isFemNodal && (result?.effective_grid_shape?.[2] ?? 0) > 1;
-  const handleExtractSpatialMode = async (peakSampleId: string, volume = false): Promise<void> => {
+  const handleExtractSpatialMode = async (
+    peakSampleId: string, volume: boolean, component?: TrajectoryComponent,
+  ): Promise<void> => {
     const peak = peaks.find((p) => p.sampleId === peakSampleId);
     if (!result || !peak || !spectrum || !snapshot || extractingPeakId || extractionDisabledReason) return;
-    const viewId = fftFieldViewId(peakSampleId, volume);
+    const viewId = fftFieldViewId(peakSampleId, volume, component);
     if (modeDatasets.has(viewId)) {
       workspace.selectInstanceView(workspaceInstance.instanceId, viewId);
       return;
@@ -1425,7 +1436,7 @@ export function WorkspaceBoundFftSpectrumCenter({
     setExtractingPeakId(peakSampleId);
     setModeExtractError(null);
     try {
-      await extractFftFieldView(workspace, derivedRegistry, workspaceInstance, spectrum, createClient(), peak, isFemNodal, volume);
+      await extractFftFieldView(workspace, derivedRegistry, workspaceInstance, spectrum, createClient(), peak, isFemNodal, volume, component);
     } catch (error) {
       if (derivedRegistry.get(spectrum.id) === spectrum) {
         setModeExtractError(error instanceof Error ? error.message : String(error));
@@ -1436,7 +1447,9 @@ export function WorkspaceBoundFftSpectrumCenter({
   };
 
   const selectedPeak = peaks.find((p) => p.sampleId === effectiveSelectedPeakId) ?? null;
-  const hasCachedModeForCurrentRev = selectedPeak != null && modeDatasets.has(fftFieldViewId(selectedPeak.sampleId));
+  const preferVolume = supportsVolume && snapshot?.params.extractMode3d === true;
+  const hasCachedModeForCurrentRev = selectedPeak != null &&
+    modeDatasets.has(fftFieldViewId(selectedPeak.sampleId, preferVolume));
   const modeView = workspaceInstance.views.find((v) =>
     v.kind === "spatial-mode" && v.viewId === workspaceInstance.activeViewId,
   );
@@ -1713,50 +1726,36 @@ export function WorkspaceBoundFftSpectrumCenter({
                   </span>
                 </div>
 
-                {hasCachedModeForCurrentRev ? (
-                  <div className="flex items-center gap-fm-1.5">
-                    <Badge variant="success">
-                      Mode field ready (rev {workspaceInstance.resultRevision})
-                    </Badge>
-                    <Button
-                      onClick={() =>
-                        workspace.selectInstanceView(
-                          workspaceInstance.instanceId,
-                          `mode:${selectedPeak.sampleId}`,
-                        )
-                      }
-                      size="sm"
-                      variant="secondary"
+                {hasCachedModeForCurrentRev && (
+                  <Badge variant="success">Mode field ready (rev {workspaceInstance.resultRevision})</Badge>
+                )}
+                {spectrum && [preferVolume, ...(supportsVolume ? [!preferVolume] : [])].map((volume, index) => {
+                  const viewId = fftFieldViewId(selectedPeak.sampleId, volume);
+                  if (modeDatasets.has(viewId)) {
+                    return (
+                      <Button key={viewId} size="sm" variant="secondary"
+                        onClick={() => workspace.selectInstanceView(workspaceInstance.instanceId, viewId)}>
+                        {volume ? "Open 3D volume" : `Open cached Mode · ${(selectedPeak.frequencyHz / 1e9).toFixed(2)} GHz`}
+                      </Button>
+                    );
+                  }
+                  return (
+                    <ModeSetupButton
+                      key={`${spectrum.id}:${viewId}`}
+                      parent={spectrum} frequencyHz={selectedPeak.frequencyHz}
+                      fem={isFemNodal} supportsVolume={supportsVolume} initialVolume={volume}
+                      primary={index === 0} disabled={extractingPeakId !== null || !!extractionDisabledReason}
+                      disabledReason={extractionDisabledReason}
+                      onCompute={(showVolume, component) =>
+                        void handleExtractSpatialMode(selectedPeak.sampleId, showVolume, component)}
                     >
-                      Open cached Mode · {(selectedPeak.frequencyHz / 1e9).toFixed(2)} GHz
-                    </Button>
-                  </div>
-                ) : (
-                  <Button
-                    disabled={extractingPeakId !== null || !!extractionDisabledReason}
-                    disabledReason={extractionDisabledReason}
-                    onClick={() => void handleExtractSpatialMode(selectedPeak.sampleId)}
-                    size="sm"
-                    variant="primary"
-                  >
-                    <Sparkles size={12} data-icon="inline-start" aria-hidden="true" />
-                    {extractingPeakId === selectedPeak.sampleId
-                      ? "Extracting Spatial Mode…"
-                      : "＋ Extract Spatial Mode (Compute)"}
-                  </Button>
-                )}
-                {supportsVolume && (
-                  <Button
-                    disabled={extractingPeakId !== null || !!extractionDisabledReason}
-                    disabledReason={extractionDisabledReason}
-                    onClick={() => void handleExtractSpatialMode(selectedPeak.sampleId, true)}
-                    size="sm"
-                    variant="secondary"
-                  >
-                    {modeDatasets.has(fftFieldViewId(selectedPeak.sampleId, true))
-                      ? "Open 3D volume" : "Extract 3D volume"}
-                  </Button>
-                )}
+                      <Sparkles size={12} data-icon="inline-start" aria-hidden="true" />
+                      {extractingPeakId === selectedPeak.sampleId ? "Extracting Spatial Mode…"
+                        : index === 0 ? (volume ? "＋ Extract Spatial Mode · 3D" : "＋ Extract Spatial Mode")
+                        : volume ? "Extract 3D volume" : "Extract 2D profile"}
+                    </ModeSetupButton>
+                  );
+                })}
               </div>
             ) : null}
 

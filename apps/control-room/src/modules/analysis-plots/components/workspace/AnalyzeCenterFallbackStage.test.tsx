@@ -129,9 +129,26 @@ describe("Analyze entry and catalog", () => {
         '[data-entry-postprocess-module="analysis.fft-spectrum"] button',
       );
       expect(addFft?.disabled).toBe(false);
+      const dialog = () => document.querySelector<HTMLElement>('[data-signal-setup="analysis.fft-spectrum"]');
+      const press = async (label: string) => {
+        const button = Array.from(dialog()!.querySelectorAll("button")).find(el => el.textContent === label);
+        expect(button).toBeDefined();
+        await act(async () => button!.click());
+      };
       await act(async () => addFft!.click());
+      expect(dialog()?.textContent).toContain("Frequency filter");
+      await press("mx");
+      await press("Cancel");
+      expect(workspace.get().instances).toHaveLength(0);
+      expect(workspace.get().selection).toEqual({ kind: "source", sourceId: archive.id });
+
+      await act(async () => addFft!.click());
+      expect(dialog()?.querySelector('[data-value="mz"]')?.getAttribute("aria-checked")).toBe("true");
+      await press("my");
+      await press("Create analysis");
+      expect(dialog()).toBeNull();
       expect(workspace.get().instances).toMatchObject([
-        { moduleId: "analysis.fft-spectrum", sourceId: archive.id, status: "draft" },
+        { moduleId: "analysis.fft-spectrum", sourceId: archive.id, status: "draft", draftParams: { component: "my" } },
       ]);
       expect(resolveAnalyzeSource(workspace.get(), context.get().activeSource?.id ?? null))
         .toEqual(archive);

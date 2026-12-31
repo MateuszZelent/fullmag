@@ -59,6 +59,39 @@ function setup(change?: Partial<SourceInspectionRecord>, gridShape: [number, num
 }
 
 describe("Space-Time FFT in the Analyze tree", () => {
+  it("honours the selected time, passband, component and transverse power reduction", async () => {
+    const { workspace, id, run } = setup();
+    workspace.patchInstanceDraftParams(id, {
+      component: "mx_my", tStartS: 2e-12, tEndS: 48e-12, detrend: "linear",
+      removeDcBin: true, fMinHz: 2e9, fMaxHz: 70e9, orthAvgMode: "incoherent_power",
+    });
+    const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);
+    await run({ runPipeline });
+    expect(runPipeline.mock.calls[0]?.[0]).toMatchObject({
+      component: "mx_my", t_start_s: 2e-12, t_end_s: 48e-12, detrend: "linear",
+      remove_dc_bin: true, f_min_hz: 2e9, f_max_hz: 70e9, orth_avg_mode: "incoherent_power",
+    });
+  });
+
+  it("resolves the propagation direction after cropping and refuses a missing axis or empty band", async () => {
+    const { workspace, id, run, instance } = setup({ targetCatalog: catalog });
+    workspace.updateInstanceDraft(id, { targetScope: { kind: "spatial_roi", roiBox: [2, 3, 0, 4] } });
+    const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);
+    await run({ runPipeline });
+    expect(runPipeline.mock.calls[0]?.[0]).toMatchObject({ axis_angle_deg: 90, roi_box: [2, 3, 0, 4] });
+    for (const edit of [
+      { axisAngleDeg: 0 }, { axisAngleDeg: 45 },
+      { axisAngleDeg: 90, fMinHz: 10e9, fMaxHz: 5e9 },
+      { fMinHz: 1e9, fMaxHz: 300e9 },
+      { fMinHz: null, fMaxHz: null, methodId: "dispersion_3d" },
+    ]) {
+      workspace.patchInstanceDraftParams(id, edit);
+      await run({ runPipeline });
+      expect(instance().status).toBe("failed");
+    }
+    expect(runPipeline).toHaveBeenCalledTimes(1);
+  });
+
   it("chooses the sampled axis after clipping the ROI, without committing it as a manual angle", async () => {
     const { workspace, id, run, instance } = setup({ targetCatalog: catalog });
     const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);

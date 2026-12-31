@@ -323,6 +323,10 @@ export function buildTrajectoryPipelineSpecForInstance(
     roi_box: indexRoi.roi_box,
     z_range: indexRoi.z_range,
     window: asTrajectoryWindow(params.window),
+    ...(operation === "stft" ? {
+      stft_window_samples: typeof params.stftWindowSamples === "number" ? params.stftWindowSamples : null,
+      stft_hop_samples: typeof params.stftHopSamples === "number" ? params.stftHopSamples : null,
+    } : {}),
     remove_dc_bin: params.removeDcBin !== false,
     f_min_hz: typeof params.fMinHz === "number" ? params.fMinHz : null,
     f_max_hz: typeof params.fMaxHz === "number" ? params.fMaxHz : null,

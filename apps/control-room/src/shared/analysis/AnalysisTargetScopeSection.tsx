@@ -46,6 +46,7 @@ export interface AnalysisTargetScopeSectionProps {
   readonly onChange: (next: AnalysisTargetScope) => void;
   readonly catalog: TrajectoryTargetCatalogWire | null | undefined;
   readonly operation?: TrajectoryOperation;
+  readonly gridShape?: readonly [number, number, number];
   readonly axisOrder?: string | null;
   readonly resolvedTarget?: ResolvedTargetScopeSummaryWire | null;
   readonly simulationProvenance?: SimulationExecutionProvenanceWire | null;
@@ -88,6 +89,7 @@ export function AnalysisTargetScopeSection({
   onChange,
   catalog,
   operation = "temporal_fft",
+  gridShape,
   axisOrder,
   resolvedTarget,
   simulationProvenance,
@@ -158,7 +160,7 @@ export function AnalysisTargetScopeSection({
       case "spatial_roi":
         onChange({
           kind: "spatial_roi",
-          roiBox: [0, 16, 0, 16],
+          roiBox: [0, gridShape?.[0] ?? 16, 0, gridShape?.[1] ?? 16],
           zRange: null,
           ...(fp ? { topologyFingerprint: fp } : {}),
           weightRule: "auto",
@@ -497,7 +499,7 @@ export function AnalysisTargetScopeSection({
               onCheckedChange={(checked) =>
                 onChange({
                   ...value,
-                  zRange: checked ? [0, 1] : null,
+                  zRange: checked ? [0, gridShape?.[2] ?? 1] : null,
                 })
               }
             />

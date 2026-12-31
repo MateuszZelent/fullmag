@@ -56,6 +56,21 @@ function output(plane: boolean, overrides: Partial<TrajectoryPostprocessResult> 
   };
 }
 
+it("shows the recorded STFT time grid in ns, preserving frequency-major power and excluding k views", () => {
+  const { result } = output(false, {
+    operation: "stft", stft_times_s: [1e-9, 3e-9], k_axis_rad_per_m: [],
+    heatmap_2d: { shape: [3, 2], values: [1, 2, 7, 4, 5, 6] },
+  });
+  const data = { outputKind: "stft", result } as const;
+  const map = buildSpectrumMap(data, "power");
+  expect(map?.xTicks).toEqual([1, 3]);
+  expect(map?.cells[map.peakIndex]).toEqual({ x: 1, y: 2, value: 7 });
+  expect(buildSpectrumMap(data, "folded")).toBeNull();
+  expect(buildSpectrumMap(data, "ridge")).toBeNull();
+  expect(buildSpectrumMap({ ...data, result: { ...result, stft_times_s: [1e-9] } }, "power")).toBeNull();
+  expect(buildSpectrumMap({ ...data, result: { ...result, operation: "dispersion_1d" } }, "power")).toBeNull();
+});
+
 it("reads non-square [f, k] rows, with a separate folded axis when published", () => {
   const line = output(false, {
     folded_k_axis_rad_per_m: [-1e6],

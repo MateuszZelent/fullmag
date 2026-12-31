@@ -62,6 +62,7 @@ function buildInstanceSpec(
     component: time.component,
     baseline: time.baseline,
     detrend: time.detrend,
+    removeDcBin: time.removeDcBin,
     window: time.window,
     zeroPadFactor: time.zeroPadFactor,
     spaceWindow: normalizeFftDraftParams({ window: raw.spaceWindow }).window,
@@ -77,6 +78,7 @@ function buildInstanceSpec(
   }, {
     discretization: catalog?.discretization === "fdm_multilayer" ? "fdm_multilayer" : "fdm",
     gridShape: meta.grid_shape,
+    nyquistHz: meta.nyquist_hz,
     targetCatalog: catalog,
     uniformSamplingHint: meta.uniform_sampling,
   });

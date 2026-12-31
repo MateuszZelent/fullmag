@@ -3,6 +3,9 @@ import { describe, expect, it } from "vitest";
 
 import { createAnalyzeWorkspaceStore } from "@/kernel/analysis";
 
+import { signalSettingsProblem } from "@/shared/domain/analysis/signalSettings";
+
+import { buildTrajectoryPipelineSpecForInstance } from "./analyzeStudioInspectorHelpers";
 import { AnalyzeStudioInspector } from "./AnalyzeStudioInspector";
 
 describe("AnalyzeStudioInspector (unified InspectorTemplate)", () => {
@@ -129,6 +132,45 @@ describe("AnalyzeStudioInspector (unified InspectorTemplate)", () => {
     });
     store.updateInstancePresentation(inst.instanceId, { yScale: "log" });
     expect(store.get().instances[0]?.status).toBe("ready");
+  });
+
+  it("limits STFT to supported signals and validates the window and hop before dispatch", () => {
+    const store = createAnalyzeWorkspaceStore();
+    const params = { component: "my", stftWindowSamples: 32, stftHopSamples: 8, fMinHz: 20e9, fMaxHz: 65e9 };
+    const instance = store.createDraftInstance({
+      moduleId: "analysis.stft", label: "Local STFT", draftParams: params, targetScope: { kind: "all_recorded_samples" },
+    });
+    const check = (patch: Record<string, unknown>) =>
+      signalSettingsProblem(instance.moduleId, { ...params, ...patch }, instance.targetScope);
+    expect(check({})).toBeNull();
+    for (const patch of [{ component: "all" }, { component: "mx_my" }, { computeDevice: "gpu" },
+      { stftWindowSamples: 3 }, { stftHopSamples: 0 }, { stftHopSamples: 33 }]) {
+      expect(check(patch)).toBeTruthy();
+    }
+    expect(buildTrajectoryPipelineSpecForInstance(instance, "m.zarr", undefined)).toMatchObject({
+      operation: "stft", component: "my", stft_window_samples: 32, stft_hop_samples: 8,
+      f_min_hz: 20e9, f_max_hz: 65e9,
+    });
+  });
+
+  it("offers signal settings before computing and describes which direction is averaged", () => {
+    const store = createAnalyzeWorkspaceStore();
+    const id = store.createDraftInstance({
+      moduleId: "analysis.space-time-fft", label: "Waveguide",
+      draftParams: { operation: "dispersion_1d", axisAngleDeg: 90 },
+    }).instanceId;
+    const render = () => renderToStaticMarkup(
+      <AnalyzeStudioInspector catalogManifests={[]} workspaceStore={store} />,
+    );
+    const html = render();
+    for (const label of ["Start time", "End time", "Detrend", "Minimum frequency",
+      "Maximum frequency", "Remove DC", "Across X and Z", "Mode profile"]) {
+      expect(html).toContain(label);
+    }
+    store.patchInstanceDraftParams(id, { axisAngleDeg: 35 });
+    expect(render()).toContain("Across Z");
+    expect(render()).not.toContain("Across X and Z");
+    expect(store.get().instances[0]?.status).toBe("draft");
   });
 
   it("renders Analytical Model, Folder, Reference, and Empty selections through InspectorTemplate", () => {

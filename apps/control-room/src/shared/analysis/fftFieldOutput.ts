@@ -7,12 +7,12 @@ import {
   extractFftSpatialField,
   normalizeFftDraftParams,
 } from "@/shared/domain/analysis/fftSpectrumModel";
-import type { TrajectoryPostprocessingClient, TrajectoryPostprocessResult } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import type { TrajectoryComponent, TrajectoryPostprocessingClient, TrajectoryPostprocessResult } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 import { modeLabel, resolveModeWavevector, type FieldSample } from "./dispersionMode";
 
-export function fftFieldViewId(sampleId: string, volume = false) {
-  return `mode:${sampleId}${volume ? ":volume" : ""}`;
+export function fftFieldViewId(sampleId: string, volume = false, channel?: TrajectoryComponent) {
+  return `mode:${sampleId}${volume ? ":volume" : ""}${channel ? `:${channel}` : ""}`;
 }
 
 export function readFftField(
@@ -26,8 +26,9 @@ export function readFftField(
       parent.id !== instance.resultDatasetId || parent.parentSourceId !== instance.sourceId ||
       parent.producerInstanceId !== instance.instanceId || parent.outputRevision !== instance.resultRevision) return null;
   const child = registry.get(view.datasetId);
+  const channel = child?.recipe.spec.component !== parent.recipe.spec.component ? child?.recipe.spec.component : undefined;
   if (Boolean(child?.recipe.spec.mode_wavevector_rad_per_m) !== view.sampleId.includes(":k-bin:") ||
-      view.viewId !== fftFieldViewId(view.sampleId, view.viewId.endsWith(":volume"))) return null;
+      (view.viewId !== fftFieldViewId(view.sampleId, false, channel) && view.viewId !== fftFieldViewId(view.sampleId, true, channel))) return null;
   return child?.datasetKind === "fft_spatial_mode" && child.producerInstanceId === instance.instanceId &&
     child.outputId === view.viewId && child.outputRevision === instance.resultRevision &&
     child.parentSourceId === parent.parentSourceId && !child.isSynthetic && child.hasSpatialModeSlice &&
@@ -46,6 +47,7 @@ export async function extractFftFieldView(
   sample: FieldSample,
   fem: boolean,
   volume?: boolean,
+  component?: TrajectoryComponent,
 ): Promise<void> {
   const snapshot = instance.committedSnapshot;
   const { instanceId, resultRevision } = instance;
@@ -75,8 +77,18 @@ export async function extractFftFieldView(
     throw new Error("Select a point on the current dispersion map.");
   }
   const requestVolume = !fem && (volume ?? normalizeFftDraftParams(snapshot.params).extractMode3d);
+  const channel = !fem && !wavevector && component !== parent.recipe.spec.component ? component : undefined;
+  const initialId = fftFieldViewId(sample.sampleId, requestVolume && !wavevector, channel);
+  const existing = instance.views.find((view) => view.viewId === initialId && view.frequencyHz === sample.frequencyHz);
+  if (existing && readFftField(registry, parent, instance, existing)) {
+    if (selection.kind === "analysis-instance" && selection.instanceId === instanceId) {
+      workspace.selectInstanceView(instanceId, initialId);
+    }
+    return;
+  }
   const spec = {
     ...parent.recipe.spec,
+    component: channel ?? parent.recipe.spec.component,
     operation: "temporal_fft" as const,
     focus_frequency_hz: sample.frequencyHz,
     focus_frequencies_hz: [],
@@ -106,7 +118,7 @@ export async function extractFftFieldView(
   }
 
   const publish = (asVolume: boolean, activate: boolean) => {
-    const viewId = fftFieldViewId(sample.sampleId, asVolume);
+    const viewId = fftFieldViewId(sample.sampleId, asVolume, channel);
     const id = `${parent.id}:${viewId}`;
     const base = buildFftSpatialModeView(mode, id);
     const profileLabel = spatial
@@ -114,7 +126,7 @@ export async function extractFftFieldView(
       : base.label;
     const label = wavevector
       ? `${modeLabel(wavevector, sample.frequencyHz)} · ${asVolume ? "3D" : "2D"}`
-      : asVolume ? `${profileLabel} · 3D` : profileLabel;
+      : [profileLabel, asVolume && "3D", channel].filter(Boolean).join(" · ");
     const view = { ...base, viewId, label };
     const child = registry.register({
       id, ownerKey: parent.ownerKey, payloadLeaseId: `lease:${id}`,

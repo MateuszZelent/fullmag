@@ -1,5 +1,6 @@
 "use client";
 
+import { signalSettingsProblem } from "@/shared/domain/analysis/signalSettings";
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import {
@@ -549,6 +550,11 @@ function AnalyzeStudioInspectorBody({
       const inspection = instance.sourceId
         ? latestState.sourceInspections[instance.sourceId] ?? null
         : null;
+      const issue = signalSettingsProblem(instance.moduleId, instance.draftParams, instance.targetScope, inspection);
+      if (issue) {
+        workspace.markInstanceFailed(instance.instanceId, { error: issue });
+        return;
+      }
       const isFft = instance.moduleId === "analysis.fft-spectrum";
       if (isFft) {
         const validation = validateTargetScope(
@@ -709,6 +715,7 @@ function AnalyzeStudioInspectorBody({
             <AnalysisTargetScopeSection
               analysisTelemetry={resultPayload?.compute_telemetry ?? null}
               axisOrder={axisOrder}
+              gridShape={inspection?.trajectoryInspect?.grid_shape}
               catalog={inspection?.targetCatalog ?? null}
               operation={resolveOperationForInstance(instance)}
               resolvedTarget={resultPayload?.resolved_target ?? null}

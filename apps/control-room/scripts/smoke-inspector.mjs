@@ -3548,6 +3548,17 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
         pageErrors.length === 0,
         `${resultCase.label}: browser page errors: ${pageErrors.join("\n")}`,
       );
+      // In a one-point sweep the current frequency equals the whole range.
+      const progressChips = await page.locator(
+        ".fm-footer-telemetry__freq-strip:visible",
+      ).evaluateAll((strips) => strips.map((strip) =>
+        Array.from(strip.querySelectorAll(".fm-footer-telemetry__freq-strip-chip"), (chip) => chip.textContent),
+      ));
+      assert(
+        progressChips.every((labels) => new Set(labels).size === labels.length) &&
+          !consoleErrors.some((text) => text.includes("two children with the same key")),
+        `${resultCase.label}: duplicated frequency progress labels: ${JSON.stringify(progressChips)}`,
+      );
       const expectedCancelAbsenceCount =
         resultCase.id === "driven-frequency-points" ? 1 : 0;
       assert(
@@ -5324,6 +5335,28 @@ async function installInspectorFixtureApi(page, fixture) {
     }
     if (path === "/v2/workspace/items" && request.method() === "GET") {
       return fulfillJson(route, { items: [], outcome: { state: "ready" } });
+    }
+    if (path === "/v2/workspace/analytical-models" && request.method() === "GET") {
+      return fulfillJson(route, {
+        revision: 1,
+        contract_version: "fullmag.analytical_model_contract.v2",
+        implementation_version: "fullmag-analytical-models/0.2.0",
+        models: [],
+        user_models: [],
+      });
+    }
+    if (path === "/v2/analysis/runs/inspector-run/datasets" && request.method() === "GET") {
+      // The fixture publishes frequency artifacts but no indexed datasets.
+      return fulfillJson(route, {
+        schema_version: "fullmag.analysis.result_dataset_index.v1",
+        run_id: "inspector-run",
+        revision: "inspector-run-datasets-v1",
+        status: "unsupported",
+        items: [],
+        next_cursor: null,
+        total_count: 0,
+        unsupported_reason: "no validated result dataset artifacts are published",
+      });
     }
     if (path === "/v2/analysis/runs" && request.method() === "GET") {
       return fulfillJson(route, {

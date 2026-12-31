@@ -1,5 +1,6 @@
 "use client";
 
+import { useSignalSetup } from "./SignalSetupDialog";
 import {
   AlertCircle,
   BookOpen,
@@ -160,6 +161,7 @@ function AnalyzeCatalogPanelBody({
   const derivedRev = useRegistryRevision(derived);
   const [chosenInputs, setChosenInputs] = useState<Record<string, string>>({});
 
+  const { configure, dialog } = useSignalSetup(workspace);
   const [tab, setTab] = useState<"modules" | "templates" | "models">(initialTab);
   const [searchQuery, setSearchQuery] = useState("");
   // Local source selector strictly scoped to catalog preview (never mutates existing instances).
@@ -270,27 +272,26 @@ function AnalyzeCatalogPanelBody({
       if (workspace.get() !== state || derived.getRevision() !== derivedRev) return;
       const choice = catalogSpectrumChoices(definition, availabilityContext).find((row) => row.id === choiceId);
       if (choiceId && !choice) return;
-      const input = choice?.input ?? {
+      const draft = choice?.input ?? {
         moduleId: definition.id, source: definition.inputContract === "none" ? null : resolvedPreviewSource,
       };
-      if (kernel?.commands?.get?.(ANALYZE_CREATE_DRAFT_INSTANCE_COMMAND_ID)) {
-        void kernel.commands.execute(
-          ANALYZE_CREATE_DRAFT_INSTANCE_COMMAND_ID,
-          createCommandContext("analysis-plots", kernel, { input }),
-        );
-        return;
-      }
-      createAnalyzeDraftInstance(
-        input,
-        {
+      configure(draft, input => {
+        if (kernel?.commands?.get?.(ANALYZE_CREATE_DRAFT_INSTANCE_COMMAND_ID)) {
+          void kernel.commands.execute(
+            ANALYZE_CREATE_DRAFT_INSTANCE_COMMAND_ID,
+            createCommandContext("analysis-plots", kernel, { input }),
+          );
+          return;
+        }
+        createAnalyzeDraftInstance(input, {
           analyzeWorkspace: workspace,
           analysisContext: contextStore,
           moduleRegistry: registry,
           layout: kernel?.layout,
-        },
-      );
+        });
+      });
     },
-    [availabilityContext, contextStore, derived, derivedRev, kernel, registry, resolvedPreviewSource, state, workspace],
+    [availabilityContext, configure, contextStore, derived, derivedRev, kernel, registry, resolvedPreviewSource, state, workspace],
   );
 
   const handleInstantiateTemplate = useCallback(
@@ -358,6 +359,7 @@ function AnalyzeCatalogPanelBody({
 
   return (
     <div className="fm-analyze-catalog" data-analyze-catalog-panel="true">
+      {dialog}
       <div className="fm-analyze-catalog__header">
         <div className="fm-analyze-catalog__title-row">
           <h2 className="fm-analyze-catalog__title">Add Analysis</h2>

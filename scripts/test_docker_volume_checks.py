@@ -660,6 +660,24 @@ class FrontendImportCheckTests(unittest.TestCase):
         self.assertEqual(logs['verification/frontend-import-checks/typecheck.stdout.log'], b'compiler diagnostic')
         self.assertEqual(logs['verification/frontend-import-checks/typecheck.stderr.log'], b'wrapper failure')
 
+    def test_analyze_settings_check_pins_the_forms_and_actual_workspace_tests(self):
+        for name in checks.ANALYZE_FILES:
+            path = self.root / 'apps/control-room' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('fixture')
+        result, receipt = self.run_checks('frontend-analyze')
+        self.assertEqual(result, 0)
+        self.assertEqual([x['name'] for x in receipt['commands']],
+                         ['prepare', 'typecheck', 'vitest', 'eslint', 'architecture', 'api-hygiene'])
+        tests = receipt['commands'][2]['arguments']
+        self.assertIn('--maxWorkers=1', tests)
+        self.assertIn('src/modules/analysis-fft/fftSpectrum.test.tsx', tests)
+        self.assertIn('src/shared/analysis/ModeSetupButton.tsx', receipt['selected_frontend_input_hashes'])
+        self.assertIn('/attempts/', receipt['receipt_path'])
+        self.assertEqual(receipt['services_before'], receipt['services_after'])
+        _, retry = self.run_checks('frontend-analyze')
+        self.assertNotEqual(receipt['receipt_path'], retry['receipt_path'])
+
     def test_telemetry_source_scope_runs_gates_without_unit_builds(self):
         result, receipt = self.run_checks('frontend-telemetry-source')
         self.assertEqual(result, 0)
@@ -1239,6 +1257,14 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                                                 'frontend-field-map-source-extra'))
         self.assertEqual(rejected.returncode, 2)
         self.assertFalse(rejected.stdout.strip())
+
+    def test_dispatches_only_fixed_frontend_analyze_suite(self):
+        recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
+                  "--source-root '/selected' --scope 'frontend-analyze'")
+        self.assertEqual(self.dispatch(recipe).returncode, 0)
+        for invalid in (recipe + " --files 'extra.ts'", recipe + "; true",
+                        recipe.replace('frontend-analyze', 'frontend-analyze-extra')):
+            self.assertEqual(self.dispatch(invalid).returncode, 2)
 
     def test_dispatches_only_exact_telemetry_source_scope(self):
         recipe = ('python "/ignored/scripts/docker_volume_checks.py" '

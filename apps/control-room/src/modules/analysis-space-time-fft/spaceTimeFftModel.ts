@@ -6,6 +6,8 @@ import {
 import {
   defaultWavevectorAngleDeg,
   effectiveSpaceTimeGridShape,
+  dispersionGridProblem,
+  signalRangeProblem,
   inspectTimeSamplingUniformity,
   serializeTargetScopeForPipeline,
   type TargetScopeWirePayload,
@@ -48,6 +50,7 @@ export interface SpaceTimeFftInstanceParams {
   readonly kZeroPadFactor: 1 | 2 | 4;
   /** Omit to use the first sampled in-plane axis of the selected target. */
   readonly axisAngleDeg?: number;
+  readonly removeDcBin?: boolean;
   readonly orthAvgMode: TrajectoryOrthAvgMode;
   readonly foldPeriodM: number | null;
   readonly foldAgg: TrajectoryFoldAgg;
@@ -85,6 +88,7 @@ export interface SpaceTimeFftPreflightInput {
   readonly gridShape: readonly [number, number, number];
   readonly targetCatalog?: TrajectoryTargetCatalogWire | null;
   readonly timeSamplesS?: readonly number[];
+  readonly nyquistHz?: number;
   readonly uniformSamplingHint?: boolean;
 }
 
@@ -163,6 +167,8 @@ export function buildSpaceTimeFftSpec(
     }
   }
 
+  const rangeProblem = signalRangeProblem(params, preflight.nyquistHz);
+  if (rangeProblem) return { ok: false, code: "invalid_time_window", message: rangeProblem };
   const grid = effectiveSpaceTimeGridShape(preflight.gridShape, params.targetScope, preflight.targetCatalog);
   if (!grid || (preflight.discretization === "fdm_multilayer" &&
       preflight.targetCatalog?.discretization !== "fdm_multilayer")) {
@@ -193,23 +199,8 @@ export function buildSpaceTimeFftSpec(
   }
 
   const axisAngleDeg = params.axisAngleDeg ?? defaultWavevectorAngleDeg(grid);
-  if (params.mode === "dispersion_1d") {
-    const angle = (axisAngleDeg * Math.PI) / 180;
-    // The native cardinal-axis FFT uses increasing coordinates. A reversed
-    // cardinal direction would silently report the opposite sign of k.
-    const alongX = Math.abs(Math.sin(angle)) < 1e-5;
-    const alongY = Math.abs(Math.cos(angle)) < 1e-5;
-    if (!Number.isFinite(angle) || (alongX && Math.cos(angle) < 0) || (alongY && Math.sin(angle) < 0) ||
-        (nx === 1 && !alongY) || (ny === 1 && !alongX)) {
-      return {
-        ok: false,
-        code: "invalid_wavevector_angle",
-        message: nx === 1 ? "Select 90° for a grid sampled only along Y."
-          : ny === 1 ? "Select 0° for a grid sampled only along X."
-          : "Use 0° or 90° for a signed spectrum along a grid axis, or select a finite oblique angle.",
-      };
-    }
-  }
+  const error = dispersionGridProblem(grid, params.mode, axisAngleDeg, params.spaceWindow);
+  if (error) return { ok: false, code: "invalid_wavevector_angle", message: error };
 
   const serializedTarget = serializeTargetScopeForPipeline(
     params.targetScope,
@@ -241,6 +232,7 @@ export function buildSpaceTimeFftSpec(
     component: params.component,
     operation: params.mode,
     axis_angle_deg: axisAngleDeg,
+    remove_dc_bin: params.removeDcBin ?? false,
     orth_avg_mode: params.orthAvgMode,
     ...(params.foldPeriodM !== null && params.foldPeriodM > 0
       ? { fold_period_m: params.foldPeriodM, fold_agg: params.foldAgg }
