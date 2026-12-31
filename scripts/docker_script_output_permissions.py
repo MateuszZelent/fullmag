@@ -224,7 +224,7 @@ def _identity(metadata):
 def _walk_output_tree(root: Path, root_descriptor: int, *, max_directories: int, max_entries: int,
                       runtime_uid=RUNTIME_UID, readonly=False):
     root_info = os.fstat(root_descriptor)
-    root_mount = _mount_id(root_descriptor) if readonly else None
+    root_mount = _mount_id(root_descriptor)
     if not stat.S_ISDIR(root_info.st_mode):
         raise ScriptOutputPermissionError("selected script-output path is not a directory")
     records = [{"fd": root_descriptor, "parent": None, "name": None,
@@ -280,15 +280,15 @@ def _walk_output_tree(root: Path, root_descriptor: int, *, max_directories: int,
                 try:
                     child_fd = os.open(name, _OPEN_DIRECTORY | _OPEN_NOFOLLOW, dir_fd=descriptor)
                 except PermissionError as error:
-                    if (not readonly and error.errno == errno.EACCES and metadata.st_uid == runtime_uid
+                    if (error.errno == errno.EACCES and metadata.st_uid == runtime_uid
                             and stat.S_IMODE(metadata.st_mode) == 0o700
                             and records[index]["path"].name == ".fullmag-tmp"
                             and re.fullmatch(r"fullmag-[a-f0-9]{16}-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", name)):
                         raise ProtectedScratch(root_info) from error
                     raise
                 try:
-                    if readonly and _mount_id(child_fd) != root_mount:
-                        raise ScriptOutputPermissionError("nested mount in namespace verification")
+                    if _mount_id(child_fd) != root_mount:
+                        raise ScriptOutputPermissionError("nested mount in output directory")
                     child_info = os.fstat(child_fd)
                     if _identity(child_info) != _identity(metadata):
                         raise ScriptOutputPermissionError("script-output directory changed during validation")

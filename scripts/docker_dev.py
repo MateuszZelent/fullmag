@@ -3053,6 +3053,7 @@ def _parser() -> argparse.ArgumentParser:
                                  help="exact reconciled failure of this same-store recovery bridge")
     recreate_volume.add_argument("--recovery-network-failure-sha256",
                                  help="SHA-256 of that confirmed network failure terminal")
+    recreate_volume.add_argument("--failed-terminal-start-sha256", help="Pin one unpublished terminal restore after a completed removal")
     recreate_volume.add_argument("--completed-recreation-attempt", help="Continue this exact succeeded removal without repeating rm")
     recreate_volume.add_argument("--completed-recreation-sha256", help="SHA-256 of the completed removal terminal receipt")
     recreate_volume.add_argument("--drained-successor-proof", help="Exact control-volume proof of a later successful managed drain")
@@ -3487,6 +3488,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise _fail("Choose one terminal observation source")
             if (args.terminal_observation_proof or args.terminal_observation_stop) and any((args.fresh_state, args.recovery_authorization, args.resume_recreation, args.completed_recreation_attempt, args.drained_successor_proof)):
                 raise _fail("Terminal observation requires plain retained recreation without another restore or recovery request")
+            if args.failed_terminal_start_sha256 and not args.completed_recreation_attempt:
+                raise _fail("a failed terminal start requires the exact completed recreation pins")
             if bool(args.completed_recreation_attempt) != bool(args.completed_recreation_sha256):
                 raise _fail("completed recreation requires both attempt and terminal SHA-256")
             if args.completed_recreation_attempt and (args.fresh_state or args.recovery_authorization or args.resume_recreation):

@@ -178,6 +178,12 @@ class ScriptOutputPermissionTests(unittest.TestCase):
             with self.assertRaisesRegex(permissions.ScriptOutputPermissionError, "symlink"):
                 permissions.prepare_output_tree(self.output, verify_pin=pin)
 
+    def test_same_device_nested_mount_is_rejected_before_writing_acls(self):
+        with patch.object(permissions, "_mount_id", side_effect=[11, 12]), \
+                patch.object(permissions, "_write_acl", side_effect=AssertionError):
+            with self.assertRaisesRegex(permissions.ScriptOutputPermissionError, "nested mount"):
+                permissions.prepare_output_tree(self.output)
+
     def test_namespace_retry_only_for_protected_fullmag_scratch(self):
         scratch = self.output / ".fullmag-tmp"
         scratch.mkdir()

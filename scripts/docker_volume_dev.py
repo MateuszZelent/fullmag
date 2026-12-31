@@ -67,7 +67,7 @@ def _pin_runtime_user_namespace(document):
     _validate_runtime_user_namespace(document)
 
 
-def _prepare_script_output_permissions(document):
+def _prepare_script_output_permissions(document, *, verify_retained=False):
     """Grant UID 65532 access only to the explicitly opted-in Linux output tree."""
     from docker_script_output_mounts import OUTPUT_ROOT
 
@@ -101,6 +101,10 @@ def _prepare_script_output_permissions(document):
         from linux_native_host import resolve_runtime_host_uid
         runtime_uid = resolve_runtime_host_uid()
         try:
+            if verify_retained and container_engine() == "podman":
+                info = output_directory.lstat()
+                return permissions.prepare_output_tree(
+                    output_directory, runtime_uid=runtime_uid, verify_pin=(info.st_dev, info.st_ino))
             return permissions.prepare_output_tree(output_directory, runtime_uid=runtime_uid)
         except permissions.ProtectedScratch as error:
             if container_engine() != "podman":
@@ -2736,6 +2740,11 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
             "attempt": args.completed_recreation_attempt,
             "terminal_sha256": args.completed_recreation_sha256,
         }
+        if getattr(args, "failed_terminal_start_sha256", None):
+            operation_inputs["completed_recreation"].update(
+                failed_start_sha256=args.failed_terminal_start_sha256,
+                failed_start_attempt=reuse_state["failed_start_attempt"],
+            )
     if helper_source_binding is not None:
         operation_inputs["helper_source"] = helper_source_binding
     if previous_config_sha256 is not None:
@@ -2814,7 +2823,10 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
             current = _completed_recreation_start_context(control, args, selected, layout)
             expected = {"previous_config_sha256": previous_config_sha256,
                         "retained_device_access": retained_device_access}
-            if validated_startup_diagnostic_restart is not None:
+            if terminal_observation is not None:
+                expected = {"terminal_observation": terminal_observation,
+                            "retained_device_access": retained_device_access}
+            elif validated_startup_diagnostic_restart is not None:
                 expected["startup_diagnostic_restart"] = validated_startup_diagnostic_restart
             else:
                 expected["native_restart_metadata"] = validated_native_restart_metadata
@@ -3234,11 +3246,14 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
             service["logging"] = compose_service_logging()
         readonly_archive.configure(document, control, selected, archive_pins)
         from docker_script_output_mounts import configure as configure_script_output, validate as validate_script_output
-        configure_script_output(document, selected)
+        if reuse_state is not None and "terminal_output_grant" in reuse_state:
+            configure_script_output(document, selected, configured=reuse_state["terminal_output_grant"])
+        else:
+            configure_script_output(document, selected)
         validate_script_output(document)
         validate_compose_binds(document)
         _pin_runtime_user_namespace(document)
-        _prepare_script_output_permissions(document)
+        _prepare_script_output_permissions(document, verify_retained=terminal_observation is not None)
         # All writable bind destinations are runtime/user stores, never build data.
         for service in (backend, frontend):
             for mount in service["volumes"]:
@@ -7292,7 +7307,14 @@ def _validate_removed_recreation_proof(
     # start guard below still rejects every remaining group container.
     absence_proof = {}
     for service in ("backend", "frontend"):
-        inspected = docker_capture("inspect", ids[service], allow_failure=True, timeout=60)
+        binding = current_engine()
+        podman = binding is not None and binding.engine == "podman"
+        if podman:
+            binding.recheck()
+            if bounded_capture(binding.native_argv("container", "exists", ids[service]), timeout=60).returncode != 1:
+                raise BuildControlError("Native Podman did not confirm the exact container absence")
+        command = ("container", "inspect") if podman else ("inspect",)
+        inspected = docker_capture(*command, ids[service], allow_failure=True, timeout=60)
         if inspected.returncode == 0:
             raise BuildControlError("A retained app-container ID is still inspectable in Docker")
         detail = (inspected.stderr + inspected.stdout).decode("utf-8", "replace")
@@ -7301,6 +7323,10 @@ def _validate_removed_recreation_proof(
             detail,
             re.IGNORECASE,
         )
+        if podman:
+            not_found = re.fullmatch(
+                r'Error response from daemon: no container with name or ID "' + ids[service]
+                + r'" found: no such container', inspected.stderr.decode("utf-8", "replace").strip())
         if not_found is None:
             raise BuildControlError("Docker inspect did not authoritatively confirm removed app-container absence")
         absence_result = docker_capture(
@@ -8200,6 +8226,107 @@ def refresh_frontend(args):
     return _retained_operation(args, recreate_services=False, refresh_frontend_service=True)
 
 
+def _terminal_output_grant(document, selected):
+    """Retain the exact previous writable alias even if its process override is gone."""
+    import docker_script_output_mounts as outputs
+
+    outputs.validate(document)
+    backend = document["services"]["backend"]
+    relative = backend.get("x-fullmag-script-output", {}).get("source_relative", "")
+    if bool(relative) != any(m.get("target") == outputs.OUTPUT_ROOT for m in backend["volumes"]):
+        raise BuildControlError("Retained terminal script-output descriptor differs")
+    directory = outputs.selected_directory(selected, configured=relative)
+    requested = outputs.selected_directory(selected)
+    if requested is not None and requested != directory:
+        raise BuildControlError("Terminal observation must preserve the previous script-output grant")
+    if directory is not None and not any(
+            mount.get("target") == outputs.OUTPUT_ROOT and Path(mount["source"]) == directory
+            for mount in backend["volumes"]):
+        raise BuildControlError("Retained terminal script-output source differs")
+    return relative
+
+
+def _failed_observation_start(control, args, current_raw, previous, completed, *, parent=None, depth=0):
+    """Authenticate exactly one unpublished Linux start after a completed removal."""
+    from docker_volume_stop_unadmitted import _control_bytes
+    import podman_admission as admission
+
+    binding = current_engine()
+    if depth > 16:
+        raise BuildControlError("Terminal pre-start history exceeds verification bound")
+    digest = (parent["failed_start_sha256"] if parent is not None
+              else getattr(args, "failed_terminal_start_sha256", None))
+    if (binding is None or binding.engine != "podman" or not isinstance(digest, str)
+            or hashlib.sha256(current_raw).hexdigest() != digest):
+        raise BuildControlError("A newer or inconsistent development authority superseded this continuation")
+    current = json.loads(current_raw)
+    if not isinstance(current, dict) or canonical(current) + b"\n" != current_raw:
+        raise BuildControlError("Terminal observation pre-start receipt is not canonical")
+    identifier = current.get("attempt")
+    observation = completed.get("terminal_observation")
+    if not isinstance(current.get("inputs"), dict):
+        raise BuildControlError("Terminal pre-start inputs are missing")
+    inputs = dict(current["inputs"])
+    image = inputs.get("image_id")
+    prior = inputs.pop("completed_recreation", None)
+    if (not isinstance(identifier, str) or not _RECOVERY_ATTEMPT.fullmatch(identifier)
+            or (parent is not None and identifier != parent["failed_start_attempt"])
+            or not admission.RECEIPT_FIELDS.issubset(current)
+            or identifier in (args.attempt, completed.get("attempt"))
+            or current.get("schema") != "fullmag.docker-build-operation.v1"
+            or current.get("phase") != "development" or current.get("state") != "failed-confirmed"
+            or current.get("compose_project") != control.project or current.get("control_volume") != control.volume
+            or not isinstance(observation, dict) or current.get("terminal_observation") != observation
+            or not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image)
+            or inputs != dict(previous["inputs"], image_id=image, terminal_observation=observation)
+            or not str(current.get("error")).startswith(
+                "Cannot safely admit the opted-in script-output directory to backend UID 65532: ")
+            or any(key in current for key in ("config_sha256", "backend_container", "frontend_container"))
+            or any(current.get(key) != previous.get(key) for key in
+                   ("state_root", "frontend_volume", "backend_volumes", "shared_storage",
+                    "private_group_storage", "ui_mode", "operator_probe_environment"))
+            or any(type(value) not in (int, float) for value in
+                   (completed.get("finished_at"), current.get("started_at"), current.get("finished_at")))
+            or not (completed["finished_at"] <= current["started_at"] <= current["finished_at"])):
+        raise BuildControlError("Terminal observation pre-start successor identity or boundary differs")
+    root = "development/attempts/" + identifier
+    if (any(_control_bytes(control, root + suffix) != current_raw for suffix in ("/terminal.json", "/receipt.json"))
+            or _control_bytes(control, root + "/compose.json", optional=True) is not None):
+        raise BuildControlError("Terminal observation successor changed or already published Compose")
+    admission.validate_reservation(binding, current)
+    if prior is not None:
+        if (not isinstance(prior, dict)
+                or set(prior) != {"attempt", "terminal_sha256", "failed_start_sha256", "failed_start_attempt"}
+                or prior["attempt"] != args.completed_recreation_attempt
+                or prior["terminal_sha256"] != args.completed_recreation_sha256
+                or not isinstance(prior["failed_start_attempt"], str)
+                or not _RECOVERY_ATTEMPT.fullmatch(prior["failed_start_attempt"])):
+            raise BuildControlError("Terminal observation retry changed the removal pins")
+        prior_raw = _control_bytes(control, "development/attempts/" + prior["failed_start_attempt"] + "/terminal.json")
+        _failed_observation_start(control, args, prior_raw, previous, completed, parent=prior, depth=depth + 1)
+        if json.loads(prior_raw)["finished_at"] > current["started_at"]:
+            raise BuildControlError("Terminal observation pre-start attempts overlap")
+    return image
+
+
+def _continued_observation(control, args, state, selected, retained, metadata):
+    from docker_volume_terminal_observation import (
+        REQUEST_ENV, REQUEST_SHA_ENV, revalidate_context, validate_context,
+    )
+    context = validate_context({"metadata": metadata, "environment": {
+        REQUEST_ENV: "terminal-observation/" + metadata["proof_sha256"] + "/request.json",
+        REQUEST_SHA_ENV: metadata["request_sha256"],
+    }})
+    successor = revalidate_context(
+        control, context, store_root=storage.validate_path(
+            state / "runs" / "docker-all" / "session-store", state, "retained accepted session store"),
+        source_root=str(selected), attempt=args.attempt, config_sha256=args.config_sha256, actual=retained,
+    )
+    if successor is not None:
+        raise BuildControlError("Terminal continuation cannot combine a diagnostic successor")
+    return context
+
+
 def _completed_recreation_start_context(control, args, selected, layout):
     """Continue one exact completed removal; never repeat container deletion."""
     from docker_volume_stop_unadmitted import _control_bytes
@@ -8220,9 +8347,15 @@ def _completed_recreation_start_context(control, args, selected, layout):
             raise BuildControlError("Completed recreation terminal/current/verified CAS differs")
     previous_base = "development/attempts/" + args.attempt
     previous_raw = _control_bytes(control, previous_base + "/terminal.json")
-    if any(_control_bytes(control, path) != previous_raw for path in ("development/current.json", "development/verified.json")):
+    if _control_bytes(control, "development/verified.json") != previous_raw:
         raise BuildControlError("A newer or inconsistent development authority superseded this continuation")
     previous = json.loads(previous_raw)
+    current_raw = _control_bytes(control, "development/current.json")
+    failed_image = None
+    if current_raw != previous_raw:
+        failed_image = _failed_observation_start(control, args, current_raw, previous, completed)
+    elif getattr(args, "failed_terminal_start_sha256", None) or completed.get("terminal_observation") is not None:
+        raise BuildControlError("Terminal observation continuation requires the exact failed start")
     document_raw = _control_bytes(control, previous_base + "/compose.json")
     document = json.loads(document_raw)
     image = previous.get("inputs", {}).get("image_id")
@@ -8246,15 +8379,18 @@ def _completed_recreation_start_context(control, args, selected, layout):
         raise BuildControlError("Completed recreation removal/state/cache proof differs")
     if completed.get("accepted_reattach") is not None or completed.get("activation_reconciliation") is not None:
         raise BuildControlError("Completed recreation with accepted-run reattach requires its retained handoff; continuation refused")
-    for identifier in ids:
-        _assert_container_absent(identifier)
+    binding = current_engine()
+    if binding is None or binding.engine != "podman":
+        for identifier in ids:
+            _assert_container_absent(identifier)
     state = storage.validate_path(Path(previous["state_root"]), layout["runtime_root"], "retained sessions")
     host = _session_host()
     certificate_path = _certificate_path(state)
     owner_marker = state / host.OWNER_NAME
     certificate = json.loads(host.read_owned_regular(certificate_path))
     if (canonical(json.loads(host.read_owned_regular(owner_marker))) != canonical(certificate)
-            or certificate.get("image_id") != image or certificate.get("restart_verified") is not True
+            or certificate.get("image_id") != (failed_image or image)
+            or certificate.get("restart_verified") is not (failed_image is None)
             or document["services"]["backend"]["environment"].get("FULLMAG_STARTUP_ENABLED") == "1"):
         raise BuildControlError("Completed recreation session owner/admission/startup differs")
     if str(args.port) != document["services"]["frontend"]["environment"].get("FULLMAG_FRONTEND_HOST_PORT"):
@@ -8271,14 +8407,24 @@ def _completed_recreation_start_context(control, args, selected, layout):
     )
     from docker_volume_drained_successor import DrainedSuccessorContext
     from docker_volume_startup_diagnostic_restart import StartupDiagnosticStopContext
-    if (not isinstance(recovery, (DrainedSuccessorContext, StartupDiagnosticStopContext))
+    if failed_image is not None:
+        if recovery or getattr(args, "script", None) is not None:
+            raise BuildControlError("Terminal continuation conflicts with another recovery or activation")
+        recovery = {"terminal_observation": _continued_observation(
+            control, args, state, selected, retained, completed["terminal_observation"])}
+    elif (not isinstance(recovery, (DrainedSuccessorContext, StartupDiagnosticStopContext))
             and (not recovery.get("previous_config_sha256") or not recovery.get("native_restart_metadata")
                  or recovery.get("recovery_environment") or recovery.get("recovery_metadata"))):
         raise BuildControlError("Completed recreation requires the exact managed failed-owner restart proof")
     reuse = {"state": state, "host_certificate": certificate_path,
-        "owner_marker": owner_marker, "receipt": {"image_id": image},
+        "owner_marker": owner_marker, "receipt": {"image_id": failed_image or image},
         "operator_probe_environment_record": operator_probe_record,
         "removed_recreation_proof_sha256": hashlib.sha256(canonical(removed_proof)).hexdigest()}
+    if failed_image is not None:
+        reuse["failed_start_attempt"] = json.loads(current_raw)["attempt"]
+        reuse["terminal_output_grant"] = _terminal_output_grant(document, selected)
+        reuse["certificate_sha256"] = hashlib.sha256(canonical(certificate)).hexdigest()
+        _prepare_script_output_permissions(document, verify_retained=True)
     return {"reuse_state": reuse,
             "retained_device_access": _retained_device_access(previous, document),
             **{key: value for key, value in recovery.items()
@@ -9632,6 +9778,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 "store_root": store_root, "source_root": str(selected), "attempt": args.attempt,
                 "config_sha256": args.config_sha256, "actual": actual,
             }
+            terminal_output_grant = _terminal_output_grant(document, selected)
+            _prepare_script_output_permissions(document, verify_retained=True)
             if observation_stop:
                 terminal_observation = prepare_captured_context(
                     control, stop_attempt=observation_stop, **observation_context,
@@ -10402,6 +10550,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
             "operator_probe_environment_record": operator_probe_record}
         if reuse is not None and helper_source_binding is not None:
             reuse["helper_source_binding"] = helper_source_binding
+        if reuse is not None and terminal_observation is not None:
+            reuse["terminal_output_grant"] = terminal_output_grant
         recovery_context.update(accepted_reattach_context)
         if retained_restore_pin is not None and not fresh_state:
             recovery_context["cold_budget_restore"] = retained_restore_pin

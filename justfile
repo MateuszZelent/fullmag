@@ -353,6 +353,9 @@ docker-dev-recreate-native-terminal attempt config_sha256 source_root stop_attem
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" recreate-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --fresh-state --native-terminal-stop {{quote(stop_attempt)}} --native-terminal-stop-sha256 {{quote(stop_sha256)}}
 
 # Recreate the pinned group and restore the exact capture from the stop receipt.
+docker-dev-continue-terminal attempt config_sha256 source_root recreation_attempt recreation_sha256 failed_start_sha256 port="3197":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" recreate-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --completed-recreation-attempt {{quote(recreation_attempt)}} --completed-recreation-sha256 {{quote(recreation_sha256)}} --failed-terminal-start-sha256 {{quote(failed_start_sha256)}}
+
 docker-dev-restore-terminal attempt config_sha256 source_root stop_attempt port="3197":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" recreate-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --terminal-observation-stop {{quote(stop_attempt)}}
 
