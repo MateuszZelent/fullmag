@@ -1,14 +1,88 @@
-<nav class="fm-ecosystem-bar" aria-label="FullMag sites">
-  <div class="fm-ecosystem-bar__inner wrap">
-    <a class="fm-ecosystem-bar__brand" href="https://fullmag.mzelent.pl/">
-      FullMag
+<svg width="0" height="0" aria-hidden="true" style="position: absolute">
+  <defs>
+    <symbol id="fm-icon-sun" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42" />
+    </symbol>
+    <symbol id="fm-icon-moon" viewBox="0 0 24 24">
+      <path d="M21 13.4A9 9 0 0 1 10.6 3a9 9 0 1 0 10.4 10.4z" />
+    </symbol>
+    <symbol id="fm-icon-menu" viewBox="0 0 24 24">
+      <path d="M3 6h18M3 12h18M3 18h18" />
+    </symbol>
+    <symbol id="fm-icon-close" viewBox="0 0 24 24">
+      <path d="m5 5 14 14m0-14L5 19" />
+    </symbol>
+    <symbol id="fm-icon-up" viewBox="0 0 24 24">
+      <path d="M5 19 19 5M6 5h13v13" />
+    </symbol>
+    <symbol id="fm-icon-source" viewBox="0 0 24 24">
+      <path d="M8 21c-6 1.5-4-3-7-3m14 4v-3.9a3.4 3.4 0 0 0-1-2.6c3.3-.4 6.8-1.6 6.8-7A5.4 5.4 0 0 0 19.3 5a5 5 0 0 0-.1-3.5S18 1.1 15 2.9a13.6 13.6 0 0 0-7 0C5 1.1 3.8 1.5 3.8 1.5A5 5 0 0 0 3.7 5a5.4 5.4 0 0 0-1.5 3.5c0 5.4 3.5 6.6 6.8 7a3.4 3.4 0 0 0-1 2.6V22" />
+    </symbol>
+    <symbol id="fm-icon-arrow" viewBox="0 0 24 24">
+      <path d="M4 12h16m-7-7 7 7-7 7" />
+    </symbol>
+  </defs>
+</svg>
+<header class="header fm-product-header">
+  <div class="shell header-inner">
+    <a class="brand" href="https://fullmag.mzelent.pl/#top" aria-label="FullMag home">
+      <span class="brand-mark" aria-hidden="true"></span>FullMag
     </a>
-    <div class="fm-ecosystem-bar__links">
-      <a href="https://fullmag.mzelent.pl/">Website</a>
-      <a href="https://docs.fullmag.mzelent.pl/">Documentation</a>
+    <button
+      class="menu-toggle"
+      type="button"
+      aria-label="Menu"
+      aria-expanded="false"
+      aria-controls="fm-forum-navigation"
+    >
+      <svg class="icon menu-icon" aria-hidden="true">
+        <use href="#fm-icon-menu"></use>
+      </svg>
+      <svg class="icon close-icon" aria-hidden="true">
+        <use href="#fm-icon-close"></use>
+      </svg>
+    </button>
+    <nav id="fm-forum-navigation" aria-label="Main navigation">
+      <a href="https://fullmag.mzelent.pl/#showcase">Applications</a>
+      <a href="https://fullmag.mzelent.pl/#validation">Validation</a>
+      <a href="https://fullmag.mzelent.pl/#engines">Methods</a>
+      <a href="https://fullmag.mzelent.pl/#capabilities">Research</a>
+      <a href="https://fullmag.mzelent.pl/#workspace">Control Room</a>
+      <a href="https://fullmag.mzelent.pl/#benchmarks">Benchmarks</a>
       <a href="https://fullmag.mzelent.pl/authors">Authors</a>
-      <a href="https://github.com/MateuszZelent/fullmag">GitHub</a>
-      <a href="https://fullmag.mzelent.pl/privacy#forum">Privacy &amp; ORCID</a>
-    </div>
+      <a href="https://docs.fullmag.mzelent.pl/">Documentation
+        <svg class="icon up" aria-hidden="true">
+          <use href="#fm-icon-up"></use>
+        </svg>
+      </a>
+      <a href="/" aria-current="page">Forum</a>
+      <a class="mobile-start" href="https://fullmag.mzelent.pl/#get-started">Get started</a>
+    </nav>
+    <a
+      class="source-link"
+      href="https://github.com/MateuszZelent/fullmag"
+      aria-label="FullMag on GitHub"
+    >
+      <svg class="icon source" aria-hidden="true">
+        <use href="#fm-icon-source"></use>
+      </svg>
+      <span>GitHub</span>
+    </a>
+    <button type="button" class="theme-toggle" data-fullmag-forum-theme-toggle hidden>
+      <svg class="icon" data-theme-icon="light" aria-hidden="true">
+        <use href="#fm-icon-sun"></use>
+      </svg>
+      <svg class="icon" data-theme-icon="dark" aria-hidden="true">
+        <use href="#fm-icon-moon"></use>
+      </svg>
+      <span class="sr-only"></span>
+    </button>
+    <a class="button small" href="https://fullmag.mzelent.pl/#get-started">
+      Get started
+      <svg class="icon arrow" aria-hidden="true">
+        <use href="#fm-icon-arrow"></use>
+      </svg>
+    </a>
   </div>
-</nav>
+</header>

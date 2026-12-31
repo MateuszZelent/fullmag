@@ -18,7 +18,7 @@ class ProvisionCommandTests(unittest.TestCase):
             "ORCID_ENV=sandbox\nORCID_CLIENT_ID=APP-SANDBOX\n"
             "ORCID_CLIENT_SECRET='literal $key=word with spaces'\n"
             "DISCOURSE_SMTP_PASSWORD=do-not-pass\nPATH=ignore-me\n"
-            "REQUIRE_TUTORIAL_APPROVAL=true\n",
+            "REQUIRE_TUTORIAL_APPROVAL=true\nENABLE_AI_MODERATION=true\n",
             encoding="utf-8",
         )
         self.path.chmod(0o600)
@@ -40,6 +40,7 @@ class ProvisionCommandTests(unittest.TestCase):
         self.assertEqual(env["ORCID_ENV"], "sandbox")
         self.assertEqual(env["REQUIRE_TUTORIAL_APPROVAL"], "true")
         self.assertEqual(env["ENABLE_DOCS_EMBED"], "false")
+        self.assertEqual(env["ENABLE_AI_MODERATION"], "true")
         self.assertNotIn("DISCOURSE_SMTP_PASSWORD", env)
         self.assertNotEqual(env.get("PATH"), "ignore-me")
         self.assertFalse(kwargs.get("shell"))
@@ -59,6 +60,16 @@ class ProvisionCommandTests(unittest.TestCase):
             link.symlink_to(self.path)
             with self.assertRaises(ValueError):
                 provision(link)
+            run.assert_not_called()
+
+
+    def test_invalid_moderation_flag_does_not_launch(self):
+        from run_provision import provision
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write("ENABLE_AI_MODERATION=maybe\n")
+        with patch("run_provision.subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "ENABLE_AI_MODERATION"):
+                provision(self.path)
             run.assert_not_called()
 
 

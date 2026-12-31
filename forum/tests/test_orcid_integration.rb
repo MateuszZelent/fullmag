@@ -23,8 +23,14 @@ class User
   def save_custom_fields(*) = true
 end
 
+class DistributedMutex
+  def self.synchronize(*)
+    yield
+  end
+end
+
 class UserField
-  attr_accessor :id, :editable, :show_on_signup, :show_on_profile, :show_on_user_card
+  attr_accessor :id, :editable, :show_on_signup, :show_on_profile, :show_on_user_card, :searchable
   class << self
     attr_accessor :field
     def find_by(**) = field
@@ -33,7 +39,7 @@ class UserField
 
       self.field = new
       field.id = 1
-      field.update!(**attributes.slice(:editable, :show_on_signup, :show_on_profile, :show_on_user_card))
+      field.update!(**attributes.slice(:editable, :show_on_signup, :show_on_profile, :show_on_user_card, :searchable))
       field
     end
   end
@@ -92,8 +98,11 @@ class TestOrcidIntegration < Minitest::Test
     )
   end
 
-  def serialize(name, attribute, object)
+  def serialize(name, attribute, object, topic_fields: nil)
     context = OpenStruct.new(object: object)
+    context.instance_variable_set(:@topic_view, OpenStruct.new(user_custom_fields: topic_fields)) if topic_fields
+    # UserSerializer inherits the UserCardSerializer attributes in Discourse.
+    name = :user_card if name == :user
     context.instance_exec(&PLUGIN.serializers.fetch([name, attribute]))
   end
 
@@ -103,8 +112,9 @@ class TestOrcidIntegration < Minitest::Test
     assert_equal ID, @user.custom_fields["user_field_1"]
     refute UserField.field.editable
     refute UserField.field.show_on_signup
-    assert UserField.field.show_on_profile
-    assert UserField.field.show_on_user_card
+    refute UserField.field.show_on_profile
+    refute UserField.field.show_on_user_card
+    assert UserField.field.searchable
     %i[user user_card].each do |serializer|
       assert_equal ID, serialize(serializer, :orcid_id, @user)
       assert_equal "https://orcid.org/#{ID}", serialize(serializer, :orcid_url, @user)
@@ -143,8 +153,31 @@ class TestOrcidIntegration < Minitest::Test
     FullmagOrcid.ensure_user_field!
     refute field.editable
     refute field.show_on_signup
-    assert field.show_on_profile
-    assert field.show_on_user_card
+    refute field.show_on_profile
+    refute field.show_on_user_card
+    assert field.searchable
+  end
+
+  def test_preloaded_post_fields_require_matching_issuer
+    post = OpenStruct.new(user_id: 42, user: nil)
+    fields = { 42 => { "fullmag_verified_orcid_id" => ID, "fullmag_verified_orcid_issuer" => "https://orcid.org" } }
+    assert_equal ID, serialize(:post, :user_orcid_id, post, topic_fields: fields)
+    assert_equal "https://orcid.org/#{ID}", serialize(:post, :user_orcid_url, post, topic_fields: fields)
+    fields[42]["fullmag_verified_orcid_issuer"] = "https://sandbox.orcid.org"
+    assert_nil serialize(:post, :user_orcid_id, post, topic_fields: fields)
+    assert_nil serialize(:post, :user_orcid_url, post, topic_fields: fields)
+  end
+
+  def test_removed_or_mismatched_association_clears_managed_fields
+    assert_equal ID, FullmagOrcid.sync_user_orcid!(@user)
+    UserAssociatedAccount.account = nil
+    assert_nil FullmagOrcid.sync_user_orcid!(@user)
+    assert_empty @user.custom_fields
+    UserAssociatedAccount.account = OpenStruct.new(
+      user_id: 42, provider_name: "oidc", provider_uid: ID,
+      extra: { "id_token_info" => { "iss" => "https://orcid.org", "sub" => "0000-0002-1948-0652" } }
+    )
+    assert_nil FullmagOrcid.sync_user_orcid!(@user)
   end
 
   def test_sandbox_requires_matching_discovery_and_uses_sandbox_url

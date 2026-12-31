@@ -24,23 +24,33 @@ after_initialize do
     end
 
     def self.ensure_user_field!
-      field = UserField.find_by(name: USER_FIELD_NAME)
-      if field.nil?
-        field = UserField.create!(
-          name: USER_FIELD_NAME,
-          description: "Verified ORCID researcher identifier populated automatically on ORCID sign-in.",
-          field_type: "text",
-          editable: false,
-          show_on_signup: false,
-          show_on_profile: true,
-          show_on_user_card: true,
-          searchable: true
-        )
-      elsif field.editable || field.show_on_signup || !field.show_on_profile || !field.show_on_user_card
-        # Keep the field read-only, hidden at signup, and visible on profiles and cards.
-        field.update!(editable: false, show_on_signup: false, show_on_profile: true, show_on_user_card: true)
+      create_or_enforce = lambda do
+        field = UserField.find_by(name: USER_FIELD_NAME)
+        if field.nil?
+          field = UserField.create!(
+            name: USER_FIELD_NAME,
+            description: "Verified ORCID researcher identifier populated automatically on ORCID sign-in.",
+            field_type: "text",
+            editable: false,
+            show_on_signup: false,
+            # The Glimmer badge displays the identifier on profiles and cards.
+            show_on_profile: false,
+            show_on_user_card: false,
+            searchable: true
+          )
+        elsif field.editable || field.show_on_signup || field.show_on_profile || field.show_on_user_card || !field.searchable
+          field.update!(
+            editable: false,
+            show_on_signup: false,
+            show_on_profile: false,
+            show_on_user_card: false,
+            searchable: true
+          )
+        end
+        field
       end
-      field
+
+      ::DistributedMutex.synchronize("fullmag_orcid_user_field", &create_or_enforce)
     end
 
     def self.trusted_issuer
@@ -50,12 +60,25 @@ after_initialize do
       issuer if SiteSetting.openid_connect_discovery_document == "#{issuer}/.well-known/openid-configuration"
     end
 
-    def self.verified_orcid_for_user(user)
+    def self.extract_from_custom_fields(custom_fields)
       issuer = trusted_issuer
-      return nil unless user && issuer && user.custom_fields[ISSUER_FIELD_NAME] == issuer
+      return nil unless issuer && custom_fields.is_a?(Hash) && custom_fields[ISSUER_FIELD_NAME] == issuer
 
-      raw = user.custom_fields[CUSTOM_FIELD_NAME]
-      Identifier.extract(raw, allow_sandbox: sandbox_mode?)
+      Identifier.extract(custom_fields[CUSTOM_FIELD_NAME], allow_sandbox: sandbox_mode?)
+    end
+
+    def self.verified_orcid_for_user(user)
+      extract_from_custom_fields(user.custom_fields) if user
+    end
+
+    def self.clear_user_orcid!(user)
+      return unless user.custom_fields[CUSTOM_FIELD_NAME] || user.custom_fields[ISSUER_FIELD_NAME]
+
+      field = UserField.find_by(name: USER_FIELD_NAME)
+      user.custom_fields.delete(CUSTOM_FIELD_NAME)
+      user.custom_fields.delete(ISSUER_FIELD_NAME)
+      user.custom_fields.delete("user_field_#{field.id}") if field
+      user.save_custom_fields(true)
     end
 
     def self.sync_user_orcid!(user)
@@ -63,25 +86,28 @@ after_initialize do
       issuer = trusted_issuer
       return nil unless user && issuer
 
-      associated = UserAssociatedAccount.find_by(
-        user_id: user.id,
-        provider_name: OIDC_PROVIDER_NAME
-      )
-      return nil unless associated
-
+      associated = UserAssociatedAccount.find_by(user_id: user.id, provider_name: OIDC_PROVIDER_NAME)
       # Discourse stores the validated OIDC token claims in the association's extra data.
-      # Old associations may have been created with a different OIDC issuer.
-      claims = associated.extra["id_token_info"] if associated.extra.is_a?(Hash)
-      return nil unless claims.is_a?(Hash) && claims["iss"] == issuer &&
-        claims["sub"] == associated.provider_uid
+      claims = associated.extra["id_token_info"] if associated&.extra.is_a?(Hash)
+      if !claims.is_a?(Hash) || claims["iss"] != issuer || claims["sub"] != associated.provider_uid
+        clear_user_orcid!(user)
+        return nil
+      end
 
       orcid_id = Identifier.extract(claims["sub"], allow_sandbox: sandbox_mode?)
-      return nil unless orcid_id
+      unless orcid_id
+        clear_user_orcid!(user)
+        return nil
+      end
 
       field = ensure_user_field!
+      field_key = "user_field_#{field.id}"
+      return orcid_id if user.custom_fields[CUSTOM_FIELD_NAME] == orcid_id &&
+        user.custom_fields[ISSUER_FIELD_NAME] == issuer && user.custom_fields[field_key] == orcid_id
+
       user.custom_fields[CUSTOM_FIELD_NAME] = orcid_id
       user.custom_fields[ISSUER_FIELD_NAME] = issuer
-      user.custom_fields["user_field_#{field.id}"] = orcid_id
+      user.custom_fields[field_key] = orcid_id
       user.save_custom_fields(true)
       orcid_id
     rescue StandardError => e
@@ -92,7 +118,9 @@ after_initialize do
 
   User.register_custom_field_type(::FullmagOrcid::CUSTOM_FIELD_NAME, :string)
   User.register_custom_field_type(::FullmagOrcid::ISSUER_FIELD_NAME, :string)
+  # Both values are public identity metadata and must be preloaded for topic streams.
   allow_public_user_custom_field(::FullmagOrcid::CUSTOM_FIELD_NAME)
+  allow_public_user_custom_field(::FullmagOrcid::ISSUER_FIELD_NAME)
 
   on(:user_created) do |user|
     ::FullmagOrcid.sync_user_orcid!(user)
@@ -104,28 +132,22 @@ after_initialize do
 
   reloadable_patch do
     UserAssociatedAccount.class_eval do
-      after_commit :fullmag_sync_orcid_field, on: %i[create update]
+      after_commit :fullmag_sync_orcid_field, on: %i[create update destroy]
 
       private
 
       def fullmag_sync_orcid_field
         return unless provider_name == ::FullmagOrcid::OIDC_PROVIDER_NAME
-        return unless user
 
-        ::FullmagOrcid.sync_user_orcid!(user)
+        target_user = user || User.find_by(id: user_id)
+        return unless target_user
+
+        ::FullmagOrcid.sync_user_orcid!(target_user)
       end
     end
   end
 
-  add_to_serializer(:user, :orcid_id, respect_plugin_enabled: true) do
-    ::FullmagOrcid.verified_orcid_for_user(object)
-  end
-
-  add_to_serializer(:user, :orcid_url, respect_plugin_enabled: true) do
-    orcid_id = ::FullmagOrcid.verified_orcid_for_user(object)
-    orcid_id ? ::FullmagOrcid::Identifier.profile_url(orcid_id, sandbox: ::FullmagOrcid.sandbox_mode?) : nil
-  end
-
+  # UserSerializer inherits from UserCardSerializer.
   add_to_serializer(:user_card, :orcid_id, respect_plugin_enabled: true) do
     ::FullmagOrcid.verified_orcid_for_user(object)
   end
@@ -135,12 +157,24 @@ after_initialize do
     orcid_id ? ::FullmagOrcid::Identifier.profile_url(orcid_id, sandbox: ::FullmagOrcid.sandbox_mode?) : nil
   end
 
+  # TopicView batches public user custom fields for the post stream.
   add_to_serializer(:post, :user_orcid_id, respect_plugin_enabled: true) do
-    ::FullmagOrcid.verified_orcid_for_user(object.user)
+    topic_fields = @topic_view&.user_custom_fields
+    if topic_fields.is_a?(Hash)
+      ::FullmagOrcid.extract_from_custom_fields(topic_fields[object.user_id])
+    else
+      ::FullmagOrcid.verified_orcid_for_user(object.user)
+    end
   end
 
   add_to_serializer(:post, :user_orcid_url, respect_plugin_enabled: true) do
-    orcid_id = ::FullmagOrcid.verified_orcid_for_user(object.user)
+    topic_fields = @topic_view&.user_custom_fields
+    orcid_id =
+      if topic_fields.is_a?(Hash)
+        ::FullmagOrcid.extract_from_custom_fields(topic_fields[object.user_id])
+      else
+        ::FullmagOrcid.verified_orcid_for_user(object.user)
+      end
     orcid_id ? ::FullmagOrcid::Identifier.profile_url(orcid_id, sandbox: ::FullmagOrcid.sandbox_mode?) : nil
   end
 end

@@ -25,7 +25,7 @@ for dir in config plugins scripts theme; do
     exit 1
   fi
 done
-for file in config/forum-manifest.json scripts/provision.rb; do
+for file in config/forum-manifest.json scripts/provision.rb theme/fullmag-discourse-theme.zip; do
   if [[ -L "${TARGET_DIR}/${file}" ]]; then
     echo "Refusing symlink destination file: ${TARGET_DIR}/${file}" >&2
     exit 1
@@ -50,12 +50,18 @@ trap finish_sync EXIT
 cp -- "${FORUM_ROOT}/config/forum-manifest.json" "${STAGING_DIR}/forum-manifest.json"
 cp -- "${FORUM_ROOT}/scripts/provision.rb" "${STAGING_DIR}/provision.rb"
 cp -R -- "${FORUM_ROOT}/plugins/discourse-fullmag-orcid" "${STAGING_DIR}/discourse-fullmag-orcid"
-cp -R -- "${FORUM_ROOT}/theme/fullmag-discourse-theme" "${STAGING_DIR}/fullmag-discourse-theme"
+python3 -B "${FORUM_ROOT}/scripts/package_theme.py" --output-dir "${STAGING_DIR}/fullmag-discourse-theme"
+python3 -B "${FORUM_ROOT}/scripts/package_theme.py" --output-zip "${STAGING_DIR}/fullmag-discourse-theme.zip"
+# Discourse must be able to read these public assets even under a restrictive umask.
+chmod -R a+rX -- "${STAGING_DIR}/forum-manifest.json" "${STAGING_DIR}/provision.rb" \
+  "${STAGING_DIR}/discourse-fullmag-orcid" "${STAGING_DIR}/fullmag-discourse-theme" \
+  "${STAGING_DIR}/fullmag-discourse-theme.zip"
 
 # Rename files instead of following existing hard links. Keep old directories
 # in staging until all replacements have succeeded.
 mv -T -- "${STAGING_DIR}/forum-manifest.json" "${TARGET_DIR}/config/forum-manifest.json"
 mv -T -- "${STAGING_DIR}/provision.rb" "${TARGET_DIR}/scripts/provision.rb"
+mv -T -- "${STAGING_DIR}/fullmag-discourse-theme.zip" "${TARGET_DIR}/theme/fullmag-discourse-theme.zip"
 for entry in plugins/discourse-fullmag-orcid theme/fullmag-discourse-theme; do
   name="${entry##*/}"
   if [[ -e "${TARGET_DIR}/${entry}" || -L "${TARGET_DIR}/${entry}" ]]; then

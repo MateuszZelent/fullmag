@@ -92,9 +92,32 @@ jobs:
           FULLMAG_DOCS_VERSION: ${{ github.ref_name }}
           FULLMAG_DOCS_BUILD_TIME: ${{ steps.build-time.outputs.value }}
           FULLMAG_FORUM_URL: ${{ vars.FULLMAG_FORUM_URL }}
-        run: >-
-          sphinx-build -b html -W -n --keep-going
-          public_docs/site public_docs/site/_build/html
+        run: |
+          set -euo pipefail
+          sphinx-build -b html -W -n --keep-going \
+            public_docs/site public_docs/site/_build/html
+          if grep -rnF --include='*.html' '@@FORUM_NAV@@' public_docs/site/_build/html; then
+            exit 1
+          fi
+
+      - name: Verify live forum templates in Sphinx
+        env:
+          FULLMAG_DOCS_VERSION: ${{ github.ref_name }}
+          FULLMAG_DOCS_BUILD_TIME: ${{ steps.build-time.outputs.value }}
+          FULLMAG_FORUM_URL: https://forum.fullmag.mzelent.pl
+        run: |
+          set -euo pipefail
+          tmp_out="$(mktemp -d)"
+          trap 'rm -rf "$tmp_out"' EXIT
+          sphinx-build -b html -W -n --keep-going \
+            public_docs/site "$tmp_out"
+          grep -q 'href="https://forum.fullmag.mzelent.pl/"' "$tmp_out/index.html"
+          grep -q 'fm-doc-forum-callout' "$tmp_out/tutorials/vortex-mtj-inl-vpw34.html"
+          test -s "$tmp_out/tutorials/index.html"
+          if grep -qF 'fm-doc-forum-callout' "$tmp_out/tutorials/index.html" ||
+             grep -rnF --include='*.html' '@@FORUM_NAV@@' "$tmp_out"; then
+            exit 1
+          fi
 
       - name: Build Sphinx version-change index
         env:
@@ -115,6 +138,7 @@ jobs:
           cp "$changes_dir/changes.html" "$published_dir/index.html"
           grep --fixed-strings --quiet "development" "$published_dir/changes.html"
           grep --fixed-strings --quiet "Automatically generated list of changes" "$published_dir/index.html"
+          ! grep -rn "@@FORUM_NAV@@" "$published_dir"
 
       - name: Validate rendered scientific documentation
         run: >-

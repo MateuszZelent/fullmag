@@ -4,34 +4,38 @@
   "license_url": "https://github.com/MateuszZelent/fullmag/blob/master/LICENSE",
   "component": false,
   "minimum_discourse_version": "3.3.0",
+  "assets": {
+    "inter-variable": "assets/InterVariable-v4.1.woff2",
+    "fullmag-logo": "assets/fullmag-favicon.svg"
+  },
   "color_schemes": {
     "FullMag Light": {
       "primary": "101d31",
       "secondary": "ffffff",
       "tertiary": "104dca",
       "quaternary": "0b3c9f",
-      "header_background": "ffffff",
+      "header_background": "f2f6fa",
       "header_primary": "101d31",
       "highlight": "e1edfc",
       "danger": "c81e1e",
       "success": "15803d",
       "love": "c026d3",
-      "hover": "f2f6fa",
-      "selected": "e8effb"
+      "hover": "e8effb",
+      "selected": "e1edfc"
     },
     "FullMag Dark": {
       "primary": "e5edf8",
       "secondary": "0d1523",
       "tertiary": "8ab8ff",
       "quaternary": "2862d4",
-      "header_background": "0d1523",
+      "header_background": "131f30",
       "header_primary": "e5edf8",
       "highlight": "1c3659",
       "danger": "f87171",
       "success": "4ade80",
       "love": "e879f9",
-      "hover": "131f30",
-      "selected": "1b2b40"
+      "hover": "243b56",
+      "selected": "1c3659"
     }
   }
 }

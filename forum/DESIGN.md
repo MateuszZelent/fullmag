@@ -75,25 +75,32 @@ forum/
 ├── plugins/
 │   └── discourse-fullmag-orcid/               # Lekki plugin: walidacja ORCID ISO 7064, pole RO, badge i etykiety
 │       ├── plugin.rb
+│       ├── lib/fullmag_orcid/identifier.rb
 │       ├── config/
 │       │   ├── settings.yml
 │       │   └── locales/{client.en.yml, server.en.yml}
 │       └── assets/
-│           ├── javascripts/discourse/initializers/fullmag-orcid-badge.gjs
+│           ├── javascripts/discourse/{api-initializers,components,connectors}/
 │           └── stylesheets/fullmag-orcid.scss
 ├── theme/
-│   └── fullmag-discourse-theme/               # Komponent motywu Discourse spójny z website/site/theme.css
-│       ├── about.json
-│       ├── common/{head_tag.html, header.html, common.scss}
+│   └── fullmag-discourse-theme/               # Komponent motywu Discourse spójny z website/ i public_docs/
+│       ├── about.json                         # Paleta FullMag Light/Dark + self-hosted Inter + logo FullMag
+│       ├── common/{head_tag.html, header.html, footer.html, common.scss, color_definitions.scss}
 │       ├── javascripts/discourse/api-initializers/fullmag-color.js
 │       └── locales/en.yml
 ├── scripts/
-│   ├── render_app_yml.py                      # Generator i walidator containers/app.yml z .env (fail-closed)
-│   ├── run_provision.py                      # Przekazuje wybrane ustawienia z pliku prywatnego do procesu Rails
+│   ├── render_app_yml.py                      # Generator i walidator containers/app.yml z .env (fail-closed, 0600)
+│   ├── package_theme.py                       # Pakowanie motywu Discourse (.zip) z kanonicznym fontem Inter i logo
+│   ├── run_provision.py                      # Przekazuje wybrane ustawienia do Rails
+│   ├── sync_forum_assets.sh                   # Synchronizacja pluginu, motywu i skryptów na host Discourse
 │   └── provision.rb                           # Idempotentny skrypt rails runner konfigurujący OIDC, kategorie i polityki
 └── tests/
     ├── test_forum_package.py                  # Testy generatora app.yml, manifestu, szablonów, JSON/YAML i sekretów
-    └── test_orcid_plugin.rb                   # Testy jednostkowe walidatora ORCID ISO 7064 Mod 11-2 i ekstrakcji sub
+    ├── test_orcid_plugin.rb                   # Walidator ORCID ISO 7064 Mod 11-2
+    ├── test_orcid_integration.rb              # Powiązanie zweryfikowanej tożsamości i widoczność odznaki
+    ├── test_provision.rb                      # Konfiguracja logowania i kategorii
+    ├── test_run_provision.py                  # Odczyt ustawień bez wykonywania poleceń powłoki
+    └── test_theme_output.py                   # Ochrona plików przy pakowaniu motywu
 ```
 
 #### Kluczowe decyzje techniczne w `forum/`
@@ -111,17 +118,18 @@ forum/
   5. `showcase` — **Showcase & Publications** (publikacje, benchmarki, linki DOI/Zenodo/arXiv).
 - Discourse zawiera już `discourse-math`, `discourse-solved`, `discourse-openid-connect` i `discourse-ai`. Instalujemy lokalną wtyczkę `discourse-fullmag-orcid`. Włączenie moderacji AI wymaga osobnej decyzji operatora.
 - Motyw używa usługi `interface-color` w Discourse. Inicjalizator `fullmag-color.js` odczytuje preferencję `__Secure-fullmag-theme` podczas wejścia na forum i po powrocie do karty. Wybór użytkownika zapisuje dla domeny `fullmag.mzelent.pl`. Tryb automatyczny Discourse odpowiada wartości `system`.
+- `package_theme.py` dołącza pliki logo i fontu Inter. Nawigacja `.fm-product-header` wyróżnia link do forum. Przy braku drugiej palety Discourse przycisk zmiany kolorów pozostaje ukryty, a menu działa także z klawiatury.
 
 ### 5.2. Integracja z witryną publiczną (`website/`)
 - **Przełącznik cutoveru w `website/build.py`:**
-  - Nowy parametr `--forum-state {hidden,live}` (domyślnie `hidden`, aby produkcyjny deploy nie wystawiał martwych linków przed startem serwera) oraz opcjonalny `--forum-url` (domyślnie i walidacyjnie ograniczony do `https://forum.fullmag.mzelent.pl`).
+  - Nowy parametr `--forum-state {hidden,live}` (domyślnie `hidden`, aby produkcyjny deploy nie wystawiał martwych linków przed startem serwera) oraz walidacja adresu `https://forum.fullmag.mzelent.pl` w funkcji `build()`.
   - W trybie `hidden`: placeholdery `@@FORUM_NAV@@`, `@@FORUM_FOOTER_LINK@@`, `@@FORUM_HOME_SECTION@@` renderują się jako pusty ciąg; `privacy.html` zachowuje obecny opis braku kont użytkowników.
   - W trybie `live`:
     - `website/header.html` dodaje pozycję `Forum ↗` (spójną z `Documentation ↗`).
     - `website/footer.html` dodaje link `Community forum ↗` w kolumnie *Project*.
     - `website/site/index.html` renderuje przed `#get-started` sekcję `#community` (*Research community*) z opisem kategorii (Tutorials & Workflows, Questions & Problems, Ideas & Roadmap, Showcase), czytelną informacją o publicznym odczycie i uwierzytelnianiu badaczy przez ORCID oraz przyciskami `Open the forum ↗` i `ORCID & privacy`.
     - `website/site/privacy.html` rozszerza opis o `forum.fullmag.mzelent.pl`, sekcję `#forum` (logowanie ORCID, przetwarzanie danych profilu i postów, SMTP, moderacja), nowych odbiorców danych (ORCID, dostawca serwera forum i SMTP) oraz niezbędne ciasteczka sesyjne Discourse (`_t`, `_forum_session`) i rozszerzenie zakresu `__Secure-fullmag-theme` o subdomenę `forum.fullmag.mzelent.pl`.
-- **Responsywność nagłówka (`website/site/product-chrome.css`):** Dostosowanie odstępów/breakpointu nawigacji tak, aby z dodatkową pozycją `Forum ↗` nagłówek nie przepełniał się w żadnej szerokości testowanej w `browser.mjs` (`320`–`1920 px`, szczególnie `1261 px`).
+- **Responsywność nagłówka (`website/site/product-chrome.css`):** Dostosowanie odstępów/breakpointu nawigacji tak, aby z dodatkową pozycją `Forum ↗` nagłówek nie przepełniał się w żadnej szerokości testowanej w `browser.mjs` (`320`–`2200 px`, szczególnie `1261 px`).
 
 ### 5.3. Integracja z dokumentacją Sphinx (`public_docs/`)
 - **`public_docs/site/_static/fullmag-theme-preference.js`:** Rozszerzenie listy hostów współdzielących ciasteczko `__Secure-fullmag-theme` o `forum.fullmag.mzelent.pl`.
@@ -133,9 +141,9 @@ forum/
 ### 5.4. CI i bezpieczny cutover (`.github/workflows/`)
 - **`.github/workflows/website.yml`:**
   - Dodanie ścieżki `forum/**` do triggerów PR/push.
-  - Nowy krok walidacji `forum/` (`python -B -m unittest discover -s forum/tests`, `ruby -c` na plikach Ruby + testy jednostkowe `forum/tests/test_orcid_plugin.rb`, `node --check` na JS motywu i pluginu).
+  - Walidacja pakietu obejmuje wszystkie testy Pythona i Ruby z `forum/tests`, składnię skryptów i sprawdzenie nagłówka w przeglądarce.
   - Walidacja witryny buduje i testuje **oba** tryby (`hidden` i `live`), w tym testy przeglądarkowe `browser.mjs` i `theme_sync.mjs` na wariancie `live` (aby nagłówek z 9 pozycjami i sekcja `#community` były zweryfikowane w prawdziwej przeglądarce przed cutoverem).
-  - W zadaniu `deploy` (`workflow_dispatch`) nowy przełącznik `enable_forum` (`default: false`): przed wdrożeniem trybu `live` sprawdza dostępność `https://forum.fullmag.mzelent.pl/srv/status`.
+  - Przy ręcznym wdrażaniu operator wybiera `forum_state`. W trybie `auto` obecność adresu w `FULLMAG_FORUM_URL` włącza forum. Tryb `live` wymaga odpowiedzi `ok` z `https://forum.fullmag.mzelent.pl/srv/status`. Tryb `hidden` ukrywa linki.
 - **`.github/workflows/documentation-build.yml` i `documentation.yml`:** Przekazanie opcjonalnej zmiennej repozytorium `vars.FULLMAG_FORUM_URL` do kroku `sphinx-build` (pusta do czasu cutoveru).
 
 ---

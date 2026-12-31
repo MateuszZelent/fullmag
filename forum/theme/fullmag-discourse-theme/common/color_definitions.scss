@@ -1,0 +1,36 @@
+// Exact palette parity with website/site/theme.css and public_docs/site/_static/fullmag-public.css
+$fm-ink: dark-light-choose(#101d31, #e5edf8);
+$fm-text: dark-light-choose(#445367, #aebed2);
+$fm-blue: dark-light-choose(#104dca, #8ab8ff);
+$fm-line: dark-light-choose(#d6e0ea, #2b3a4e);
+$fm-mist: dark-light-choose(#f2f6fa, #131f30);
+$fm-surface: dark-light-choose(#ffffff, #0d1523);
+$fm-header: dark-light-choose(#ffffffed, #0d1523e9);
+$fm-header-line: dark-light-choose(#18345818, #a6c5ed19);
+$fm-action: dark-light-choose(#104dca, #2862d4);
+$fm-action-hover: dark-light-choose(#0b3c9f, #2e69d9);
+$fm-secondary-line: dark-light-choose(#b7c5d5, #425774);
+$fm-glass: dark-light-choose(#ffffffaa, #142338aa);
+$fm-hero-glow: dark-light-choose(#e1edfc, #1c3659);
+$fm-hero-end: dark-light-choose(#f3f8fe, #101c2f);
+$fm-controls-hover: dark-light-choose(#e8effb, #243b56);
+$fm-footer-bg: dark-light-choose(#f5f8fc, #111d2d);
+
+:root {
+  --fm-ink: #{$fm-ink};
+  --fm-text: #{$fm-text};
+  --fm-blue: #{$fm-blue};
+  --fm-line: #{$fm-line};
+  --fm-mist: #{$fm-mist};
+  --fm-surface: #{$fm-surface};
+  --fm-header: #{$fm-header};
+  --fm-header-line: #{$fm-header-line};
+  --fm-action: #{$fm-action};
+  --fm-action-hover: #{$fm-action-hover};
+  --fm-secondary-line: #{$fm-secondary-line};
+  --fm-glass: #{$fm-glass};
+  --fm-hero-glow: #{$fm-hero-glow};
+  --fm-hero-end: #{$fm-hero-end};
+  --fm-controls-hover: #{$fm-controls-hover};
+  --fm-footer-bg: #{$fm-footer-bg};
+}

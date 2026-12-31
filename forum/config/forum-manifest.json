@@ -16,7 +16,7 @@
     "sandbox_profile_base_url": "https://sandbox.orcid.org/",
     "callback_path": "/auth/oidc/callback",
     "authorize_scope": "openid",
-    "token_scope": "openid",
+    "token_scope": "",
     "match_by_email": false,
     "allow_association_change": false,
     "overrides_email": false,
@@ -31,9 +31,16 @@
   },
   "plugins": {
     "core": [
-      "openid-connect",
+      "discourse-openid-connect",
       "discourse-math",
-      "discourse-solved"
+      "discourse-solved",
+      "discourse-ai"
+    ],
+    "official": [
+      {
+        "name": "docker_manager",
+        "repo": "https://github.com/discourse/docker_manager.git"
+      }
     ],
     "local": [
       {
@@ -49,7 +56,7 @@
       "color": "104DCA",
       "text_color": "FFFFFF",
       "position": 1,
-      "description": "Official FullMag releases, validation updates, workshops, and infrastructure notices from the maintainers.",
+      "description": "Official FullMag releases, validation updates, workshops, and infrastructure notices from the maintainers (staff create topics; ORCID-authenticated researchers may reply).",
       "permissions": {
         "staff": 1,
         "everyone": 2

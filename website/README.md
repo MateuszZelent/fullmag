@@ -56,5 +56,6 @@ If a cutover fails before permanent redirects, restore the previous GitHub Pages
 By default, `website/build.py` builds with `--forum-state hidden` so production deploys never expose broken links to `https://forum.fullmag.mzelent.pl/` before the self-hosted Discourse instance is online.
 
 1. Deploy and verify Discourse with ORCID-only OpenID Connect using [the forum deployment runbook](../forum/README.md). Confirm `https://forum.fullmag.mzelent.pl/srv/status` returns `ok`.
-2. Run the **Public website** workflow on `master` with `deploy=true` and `enable_forum=true`. The workflow verifies `https://forum.fullmag.mzelent.pl/srv/status`, packages the site with `--forum-state live`, and deploys the static assets to Cloudflare Workers.
-3. To enable the matching header, footer, and tutorial callout links on `docs.fullmag.mzelent.pl`, set the GitHub repository variable `FULLMAG_FORUM_URL` to `https://forum.fullmag.mzelent.pl` and trigger **Public documentation**.
+2. Set the GitHub repository variable `FULLMAG_FORUM_URL` to `https://forum.fullmag.mzelent.pl`.
+3. Run the **Public website** workflow on `master` with `deploy=true` and `forum_state=auto` (or `live`). The workflow verifies `https://forum.fullmag.mzelent.pl/srv/status`, packages the site with `--forum-state live`, and deploys the static assets to Cloudflare Workers.
+4. Trigger **Public documentation** to publish the matching header, footer, and tutorial callout links on `docs.fullmag.mzelent.pl`.

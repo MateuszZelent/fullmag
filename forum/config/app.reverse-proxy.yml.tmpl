@@ -1,7 +1,9 @@
 ## FullMag Discourse reverse-proxy container configuration (rendered from app.reverse-proxy.yml.tmpl)
 ## Intended for a Linux VM that already terminates TLS on ports 80/443 via Nginx or Caddy.
 ## Discourse listens on /var/discourse/shared/standalone/nginx.http.sock.
-## OpenID Connect, Math and Solved are bundled with current Discourse; do not clone them.
+## The host proxy validates Cloudflare source addresses. Do not add the Cloudflare
+## template here, since it would trust the raw CF-Connecting-IP at the Unix socket.
+## OpenID Connect, Math, Solved and AI are bundled with current Discourse.
 
 templates:
   - "templates/postgres.template.yml"
@@ -9,7 +11,6 @@ templates:
   - "templates/web.template.yml"
   - "templates/web.ratelimited.template.yml"
   - "templates/web.socketed.template.yml"
-  - "templates/cloudflare.template.yml"
 
 expose: []
 

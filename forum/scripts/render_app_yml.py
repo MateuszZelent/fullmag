@@ -46,30 +46,36 @@ FORBIDDEN_PLACEHOLDERS = {
 
 HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+RAW_SECRET_KEYS = frozenset({"DISCOURSE_SMTP_PASSWORD", "ORCID_CLIENT_SECRET"})
 SHARED_BUFFERS_RE = re.compile(r"^[1-9][0-9]*(?:MB|GB)$")
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
+    return parse_env_text(path.read_text(encoding="utf-8"), str(path))
+
+
+def parse_env_text(content: str, source: str = "environment") -> dict[str, str]:
     values: dict[str, str] = {}
-    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for lineno, raw_line in enumerate(content.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         if "=" not in line:
-            raise ValueError(f"{path}:{lineno}: expected KEY=VALUE syntax")
+            raise ValueError(f"{source}:{lineno}: expected KEY=VALUE syntax")
         key, value = line.split("=", 1)
         key = key.strip()
-        value = value.strip()
+        if key not in RAW_SECRET_KEYS:
+            value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
-            raise ValueError(f"{path}:{lineno}: invalid variable name {key!r}")
+            raise ValueError(f"{source}:{lineno}: invalid variable name {key!r}")
         values[key] = value
     return values
 
 
 def _yaml_double_quote_escape(value: str) -> str:
-    if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
+    if any(ord(char) < 32 or 127 <= ord(char) <= 159 or char in "\u2028\u2029" for char in value):
         raise ValueError("Environment values must be single-line strings without control characters")
     # JSON string escapes are also valid in YAML double-quoted scalars.
     return json.dumps(value, ensure_ascii=False)[1:-1]
@@ -135,6 +141,7 @@ def render_app_yml(
     validate_config(env)
 
     template = TEMPLATES[mode].read_text(encoding="utf-8")
+
     def replace_token(match: re.Match[str]) -> str:
         key = match.group(1)
         if key not in REQUIRED_KEYS:
