@@ -479,7 +479,9 @@ jobs:
           RUST_MIN_STACK: 16777216
         run: |
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::run_catalog::tests::
-          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::sessionless_data::tests::
+          # The folder discovery check measures a 150 ms endpoint budget.
+          # Keep concurrent fixture setup and router construction out of that interval.
+          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::sessionless_data::tests:: -- --test-threads=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::fields::tests::eigen_mode_metadata_returns_404_for_spectrum_only_mode_and_500_for_orphaned_payload -- --exact
 
       - name: Run shared accepted-inspection read contracts

@@ -907,13 +907,16 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
              'CARGO_INCREMENTAL=0',
              'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', 'CARGO_PROFILE_BACKEND_DEV_OPT_LEVEL=0',
-             'CARGO_BUILD_JOBS=6',
+             'CARGO_BUILD_JOBS=6', 'RUST_MIN_STACK=16777216',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', *target)
             for target in (
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker',
                  'texture', '--', '--test-threads=2'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api',
                  'session_scope', '--', '--test-threads=2'),
+                # Exercise the same source discovery path and latency budget as bootstrap-rust.
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api',
+                 'router_v2::handlers::analysis::sessionless_data::tests::', '--', '--test-threads=1'),
                 ('-p', 'fullmag-runner', '--test', 'texture_monitor_stream', '--test', 'texture_support'),
                 ('-p', 'fullmag-runner', '--lib', '--', 'live_field_cadence::tests',
                  'native_cuda_scalar_output_boundary_reduces_m_before_recording',
