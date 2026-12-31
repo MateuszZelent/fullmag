@@ -5,7 +5,7 @@
  * and 20px compact AppBar marks) directly from `fullmagLogoGeometry.ts`.
  */
 
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -56,12 +56,12 @@ const outputs = [
   // Primary transparent Dark Obsidian mark (replaces 1.0 MB bitmap auto-trace)
   [
     path.join(publicBrandDir, "fullmag-logo-vector.svg"),
-    buildStandaloneLogoSvg(darkScene, false, "mark-dark"),
+    buildStandaloneLogoSvg(darkScene, false, "mark-dark").replace(/[ \t]+$/gm, ""),
   ],
   // Dedicated Light Quartz transparent mark for Light Latte UI surfaces
   [
     path.join(publicBrandDir, "fullmag-logo-mark-light.svg"),
-    buildStandaloneLogoSvg(lightScene, false, "mark-light"),
+    buildStandaloneLogoSvg(lightScene, false, "mark-light").replace(/[ \t]+$/gm, ""),
   ],
   // Dedicated Dark Obsidian & Light Quartz Liquid-Glass App Icons
   [
@@ -79,23 +79,6 @@ const outputs = [
   ],
   [
     path.join(publicBrandDir, "fullmag-mark-compact-light.svg"),
-    buildCompactMarkSvg("light"),
-  ],
-  // Synced desktop Tauri splash copies (byte-identical to public/brand)
-  [
-    path.join(desktopFrontendBrandDir, "fullmag-logo-vector.svg"),
-    buildStandaloneLogoSvg(darkScene, false, "mark-dark"),
-  ],
-  [
-    path.join(desktopFrontendBrandDir, "fullmag-logo-mark-light.svg"),
-    buildStandaloneLogoSvg(lightScene, false, "mark-light"),
-  ],
-  [
-    path.join(desktopFrontendBrandDir, "fullmag-mark-compact-dark.svg"),
-    buildCompactMarkSvg("dark"),
-  ],
-  [
-    path.join(desktopFrontendBrandDir, "fullmag-mark-compact-light.svg"),
     buildCompactMarkSvg("light"),
   ],
   // Tight-cropped squircle SVG favicon (94% optical fill for browser tabs, docs, website)
@@ -128,19 +111,15 @@ for (const [targetPath, content] of outputs) {
   console.log(`Generated ${path.relative(repoRoot, targetPath)} (${kb} KB)`);
 }
 
-const hybridRendererSource = path.join(
-  publicBrandDir,
+// The desktop splash must work offline, including its animation renderer.
+for (const name of [
+  "fullmag-logo-vector.svg",
+  "fullmag-logo-mark-light.svg",
+  "fullmag-mark-compact-dark.svg",
+  "fullmag-mark-compact-light.svg",
   "hybrid-assembly-renderer.mjs",
-);
-if (existsSync(hybridRendererSource)) {
-  const desktopHybridRenderer = path.join(
-    desktopFrontendBrandDir,
-    "hybrid-assembly-renderer.mjs",
-  );
-  copyFileSync(hybridRendererSource, desktopHybridRenderer);
-  console.log(
-    `Synced ${path.relative(repoRoot, desktopHybridRenderer)} from ${path.relative(repoRoot, hybridRendererSource)}`,
-  );
+]) {
+  copyFileSync(path.join(publicBrandDir, name), path.join(desktopFrontendBrandDir, name));
 }
 
 console.log(
