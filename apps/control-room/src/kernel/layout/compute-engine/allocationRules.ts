@@ -11,7 +11,7 @@ function fields(raw: unknown): Record<string, unknown> {
   return raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
 }
 
-function studyResources(scene: unknown) {
+export function studyResources(scene: unknown) {
   const root = fields(scene);
   const study = fields(root.study ?? fields(root.scene).study ?? root);
   const resources = fields(study.compute_resources);

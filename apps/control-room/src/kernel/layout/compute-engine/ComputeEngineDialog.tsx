@@ -16,7 +16,7 @@ import {
 } from "@/shared/ui/Dialog";
 
 import { ComputeActivity, Reservations } from "./ComputeActivity";
-import { allocationProblem, matchesAllocation, studyMpiProblem, withStudyMpiDefaults } from "./allocationRules";
+import { allocationProblem, matchesAllocation, studyMpiProblem, studyResources, withStudyMpiDefaults } from "./allocationRules";
 import { matchIdleRunner } from "./matchIdleRunner";
 import { ComputeAllocation } from "./ComputeAllocation";
 import {
@@ -350,6 +350,7 @@ function computeFormState({ engine, routing, signedIn, stages, activeSweep, sess
 
   return {
     sessionId, stages, activeSweep, routing, signedIn, catalog, split, locked, accountLocked, issue, matchingLease,
+    distributedStudy: studyResources(scene).distributed,
     reserve, activity, mayApply, runnerResource, runnerChoices, selectedRunner, continuationRuns, runnerLoading,
   };
 }
@@ -423,6 +424,7 @@ function RoutingForm({ config, engine, connect, openMicroLab }: {
         <StudySweepPoolSection
           key={config.activeSweep.sweepNodeId}
           sweep={config.activeSweep}
+          distributedStudy={config.distributedStudy}
           sessionId={sessionId}
           signedIn={signedIn}
           defaults={p}
