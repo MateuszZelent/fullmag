@@ -207,6 +207,36 @@
       "responsibility": "Decide whether an endpoint can supply a modal equilibrium certificate."
     },
     {
+      "id": "llbLongitudinalField",
+      "path": "backends/fem/cpu/mfem/integrators/llb_integrator.cpp",
+      "symbol": "add_llb_longitudinal_field_aos",
+      "responsibility": "Add the LLB longitudinal field to the effective field on the CPU."
+    },
+    {
+      "id": "llbLongitudinalFieldGpu",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_llb_fp64.cu",
+      "symbol": "llb_add_longitudinal_field_kernel",
+      "responsibility": "Add the LLB longitudinal field to the effective field on the GPU."
+    },
+    {
+      "id": "llbEquilibriumIdentity",
+      "path": "crates/fullmag-runner/src/fem/equilibrium_identity.rs",
+      "symbol": "validate_supported_relax_source",
+      "responsibility": "Refuse equilibrium signatures for an LLB plan."
+    },
+    {
+      "id": "llbModalHandoff",
+      "path": "crates/fullmag-cli/src/orchestrator.rs",
+      "symbol": "needs_modal_relaxation_certificate",
+      "responsibility": "Skip modal artifact reads for an LLB producer."
+    },
+    {
+      "id": "llbModalHandoffTest",
+      "path": "crates/fullmag-cli/src/orchestrator.rs",
+      "symbol": "fem_llb_endpoint_has_no_llg_modal_certificate",
+      "responsibility": "Check LLB exclusion and the passive LLG control."
+    },
+    {
       "id": "relaxMarkerWriter",
       "path": "crates/fullmag-runner/src/artifacts.rs",
       "symbol": "fem_relaxation_producer_provenance_artifact",

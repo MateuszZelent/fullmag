@@ -2,7 +2,7 @@
 
 - Status: approved contract; implementation incomplete
 - Owners: Fullmag physics, planner, backend, API, and Control Room maintainers
-- Last updated: 2026-12-21
+- Last updated: 2026-12-29
 - Related ADRs: `docs/adr/0011-resource-first-api.md`
 - Related specs: `docs/specs/capability-matrix-v0.md`,
   `docs/specs/resource-first-control-room-api-v2.md`,
@@ -907,6 +907,19 @@ both ownership paths, including a conflicting P1 marker. Runtime evidence
 also requires a completed command and a readable final state in the
 producer's Zarr store.
 
+For a FEM stage with `FemPlanIR.llb`, preserve the final reduced
+magnetization without normalization. Its magnitude can change. The LLB
+effective field includes a longitudinal term in A/m (note 1070, section
+2.4). The LLG modal certificate assumes a unit direction and does not
+represent this term. Write the same unavailability record with the
+accepted step, time in seconds and reason. Do not construct a modal
+handoff from this state. A preceding LLG stage keeps its own eligibility.
+
+Verify a deterministic FEM LLB time run with and without a preceding
+LLG relaxation. The final state must agree with the last saved field,
+including its magnitude. Check that the LLB stage has no modal certificate
+and that a passive LLG control still produces one.
+
 ### 3.5 Same-tolerance CPU/GPU equilibrium parity
 
 Execution coverage and equilibrium parity are separate claims. A fixed-budget
@@ -1394,6 +1407,11 @@ from the current runs.
 | `crates/fullmag-runner/src/types.rs` | `CertifiedFemEquilibriumFields::from_fields` | Freezes the accepted FEM field snapshot as `CertifiedFemEquilibriumFields.v1` and computes its exact content digest. |
 | `crates/fullmag-runner/src/fem/relax/finalize.rs` | `finalize_native_fem_relaxation` | Writes the certified field bundle only from the final accepted native FEM state. |
 | `crates/fullmag-runner/src/fem_eigen.rs` | `validate_fem_relaxation_producer_source_scope` | Decide whether an endpoint can supply a modal equilibrium certificate. |
+| `backends/fem/cpu/mfem/integrators/llb_integrator.cpp` | `add_llb_longitudinal_field_aos` | Add the LLB longitudinal field to the effective field on the CPU. |
+| `backends/fem/gpu/cuda/integrators/rk/rk_llb_fp64.cu` | `llb_add_longitudinal_field_kernel` | Add the LLB longitudinal field to the effective field on the GPU. |
+| `crates/fullmag-runner/src/fem/equilibrium_identity.rs` | `validate_supported_relax_source` | Refuse equilibrium signatures for an LLB plan. |
+| `crates/fullmag-cli/src/orchestrator.rs` | `needs_modal_relaxation_certificate` | Skip modal artifact reads for an LLB producer. |
+| `crates/fullmag-cli/src/orchestrator.rs` | `fem_llb_endpoint_has_no_llg_modal_certificate` | Check LLB exclusion and the passive LLG control. |
 | `crates/fullmag-runner/src/artifacts.rs` | `fem_relaxation_producer_provenance_artifact` | Validate the exact marker against the accepted endpoint and exclude conflicting modal artifacts. |
 | `crates/fullmag-runner/src/artifacts.rs` | `p2_magnetization_relaxation_export_requires_exact_nonmodal_marker` | Check producer-bound P1 and P2 publication with positive and negative controls. |
 | `crates/fullmag-runner/src/fem_eigen.rs` | `AcceptedFemRelaxStageHandoff::from_completed_relax` | Current source owner of the handoff; it must migrate from the incompatible expanded v2 label to v3 and bind source-equilibrium signatures. |

@@ -3107,6 +3107,9 @@ fn needs_modal_relaxation_certificate(fem: &fullmag_ir::FemPlanIR, next_is_drive
     if fem.is_p2_magnetization() || (fem.mesh.quadratic_geometry.is_some() && next_is_driven_rf) {
         return false;
     }
+    if fem.llb.is_some() {
+        return false;
+    }
     // A mapped DG0 producer outside modal scope publishes only the
     // unavailability record. Never build an eigen handoff in its absence.
     let mapped_dg0 = fem.mesh.quadratic_geometry.is_some()
@@ -17010,6 +17013,30 @@ mod tests {
             !production.contains("_ => ContinuationSource::Fdm"),
             "wildcard source classification aliases FEM eigen/frequency and unsupported backends to FDM"
         );
+    }
+
+    #[test]
+    fn fem_llb_endpoint_has_no_llg_modal_certificate() {
+        let BackendPlanIR::Fem(mut fem) = tiny_fem_plan() else { unreachable!() };
+        fullmag_runner::validate_fem_relaxation_producer_source_scope(&fem).unwrap();
+        assert!(super::needs_modal_relaxation_certificate(&fem, false));
+
+        fem.llb = Some(fullmag_ir::ResolvedLlbPlanIR {
+            temperature_k: 50.0,
+            spin_s: 1.5,
+            lambda_damp: 0.02,
+            mu_at: 2.78e-23,
+            stochastic: false,
+            thermal_seed: None,
+            m_reg: 1.0e-12,
+            curie_temperature_k: 560.0,
+            curie_temperature_field: None,
+        });
+        let reason = fullmag_runner::validate_fem_relaxation_producer_source_scope(&fem)
+            .unwrap_err();
+        assert!(reason.message.contains("LLB longitudinal field"));
+        assert!(!super::needs_modal_relaxation_certificate(&fem, false));
+        assert!(!super::needs_modal_relaxation_certificate(&fem, true));
     }
 
     #[test]
