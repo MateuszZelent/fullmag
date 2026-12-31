@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 MAX_U64 = (1 << 64) - 1
+CUDSS_METHOD = "gpu_sparse_direct_cudss"
 
 
 def nonnegative_float_env(name: str, default: float) -> float:
@@ -453,14 +454,95 @@ def manifest_completed_frequency_point_count(manifest: dict) -> object:
     return diagnostics.get("completed_frequency_count")
 
 
-def require_excitation_provenance(point: dict, point_name: str) -> None:
+def require_response_resources(manifest: dict, interrupted: bool) -> None:
+    """Owned manifests retain artifact paths and clear aliases of the current session."""
+    resources = manifest.get("resources")
+    if not isinstance(resources, dict):
+        raise SystemExit("manifest.resources must be an object")
+    owned = "runtime_id" in manifest
+    if owned:
+        artifacts = manifest.get("artifacts")
+        if not isinstance(artifacts, dict):
+            raise SystemExit("manifest.artifacts must be an object")
+        for key in ("session_id", "run_id", "stage_id", "runtime_id"):
+            identity = require_non_empty_string(manifest.get(key), f"manifest.{key}")
+            token = identity.strip().lower()
+            if (token in ("current", "runtime:not_provided", "native-validation")
+                    or token.endswith(":current") or not identity.isprintable()):
+                raise SystemExit(f"manifest.{key} must name an exact artifact owner")
+        for version in ("v1", "v2"):
+            key = f"response_sweep_{version}_path"
+            require_equal(
+                artifacts.get(key), f"response/magnetic_response_sweep.{version}.json",
+                f"manifest.artifacts.{key}",
+            )
+    for key, route in (
+        ("response_sweep_resource_key", "magnetic-sweep"),
+        ("response_diagnostics_resource_key", "diagnostics/solver.v1"),
+        ("response_progress_resource_key", "progress.v1"),
+        ("response_cancel_requested_resource_key", "cancel-requested.v1" if interrupted else None),
+    ):
+        if route is not None and key not in resources:
+            raise SystemExit(f"manifest.resources.{key} is missing")
+        expected = None
+        if not owned and route is not None:
+            expected = f"/v2/sessions/current/analysis/frequency-domain/response/{route}"
+        require_equal(resources.get(key), expected, f"manifest.resources.{key}")
+
+
+def require_cudss_execution(manifest: dict, diagnostics: dict, completed: int) -> None:
+    resolved = manifest["resolved_execution"]
+    require_equal(resolved.get("backend_engine_id"), "native_fem_mfem", "resolved_execution.backend_engine_id")
+    if resolved.get("production_solver") is not True:
+        raise SystemExit("manifest.resolved_execution.production_solver must be true for cuDSS")
+    requested = diagnostics.get("requested_solver_method")
+    if requested not in ("auto", "gpu_sparse_direct"):
+        raise SystemExit("diagnostics.requested_solver_method does not admit cuDSS")
+    manifest_diagnostics = manifest.get("diagnostics")
+    if not isinstance(manifest_diagnostics, dict):
+        raise SystemExit("manifest.diagnostics must be an object")
+    for label, source in (("diagnostics", diagnostics), ("manifest.diagnostics", manifest_diagnostics)):
+        for key, expected in (
+            ("requested_solver_method", requested), ("resolved_solver_method", CUDSS_METHOD),
+            ("direct_solver_package", "nvidia_cudss"), ("matrix_type", "general_complex_f64"),
+            ("gpu_device_resident_solver", True), ("assembled_mfem_operator_solver", True),
+            ("matrix_free_solver", False), ("solver_fallback_reason", None),
+            ("symbolic_analysis_count", 1),
+        ):
+            actual = source.get(key)
+            if type(actual) is not type(expected) or actual != expected:
+                raise SystemExit(f"{label}.{key} must equal {expected!r} for cuDSS")
+        # Adaptive re-equilibration can require a second factorization.
+        count = source.get("numeric_factorization_count")
+        if type(count) is not int or count < completed:
+            raise SystemExit(f"{label}.numeric_factorization_count does not cover the sweep")
+        for key in ("estimated_peak_device_bytes", "device_budget_bytes"):
+            size = source.get(key)
+            if type(size) is not int or not 0 < size < 2**64:
+                raise SystemExit(f"{label}.{key} must be a positive uint64")
+        if source["estimated_peak_device_bytes"] > source["device_budget_bytes"]:
+            raise SystemExit(f"{label}.estimated_peak_device_bytes exceeds device_budget_bytes")
+        tolerance = require_positive_finite_number(
+            source.get("solver_relative_tolerance"), f"{label}.solver_relative_tolerance"
+        )
+        for key in ("max_magnetic_relative_residual_l2", "max_poisson_relative_residual_l2"):
+            require_non_negative_finite_number(source.get(key), f"{label}.{key}")
+            if source[key] > tolerance:
+                raise SystemExit(f"{label}.{key} exceeds solver_relative_tolerance")
+    for key in ("numeric_factorization_count", "estimated_peak_device_bytes", "device_budget_bytes",
+                "solver_relative_tolerance",
+                "max_magnetic_relative_residual_l2", "max_poisson_relative_residual_l2"):
+        require_equal(manifest_diagnostics[key], diagnostics[key], f"manifest.diagnostics.{key}")
+
+
+def require_excitation_provenance(point: dict, point_name: str, kind: str) -> None:
     provenance = point.get("excitation_provenance")
     if not isinstance(provenance, dict):
         raise SystemExit(
             "invalid frequency-domain runtime artifacts:\n"
             f"{point_name}.excitation_provenance must be an object"
         )
-    require_equal(provenance.get("kind"), "field", f"{point_name}.excitation_provenance.kind")
+    require_equal(provenance.get("kind"), kind, f"{point_name}.excitation_provenance.kind")
     phase_rad = provenance.get("phase_rad")
     if not isinstance(phase_rad, (int, float)) or not math.isfinite(float(phase_rad)):
         raise SystemExit(
@@ -887,7 +969,7 @@ def require_response_series(point: dict, point_name: str) -> None:
     require_non_empty_string(point.get("residual_source"), f"{point_name}.residual_source")
 
 
-def require_response_observables(point: dict, point_name: str) -> None:
+def require_response_observables(point: dict, point_name: str, *, rf_phase: str | None) -> None:
     require_complex_pair_list(point.get("susceptibility_tensor"), f"{point_name}.susceptibility_tensor")
     provenance = point.get("susceptibility_tensor_provenance")
     if not isinstance(provenance, dict):
@@ -903,23 +985,28 @@ def require_response_observables(point: dict, point_name: str) -> None:
     )
     susceptibility_kind = provenance.get("kind")
     weighted = provenance.get("basis") == "applied_field_a_per_m"
-    if weighted:
+    tangent_rf = rf_phase is not None and provenance.get("basis") == "local_tangent_h_rf"
+    if tangent_rf or weighted:
+        basis = "local_tangent_h_rf" if tangent_rf else "applied_field_a_per_m"
         require_equal(susceptibility_kind, "drive_projected_si_susceptibility", f"{point_name}.projection.kind")
         require_equal(provenance.get("component_pair_count"), 1, f"{point_name}.projection.component_pair_count")
         require_equal(provenance.get("volume_weighted"), True, f"{point_name}.projection.volume_weighted")
-        require_equal(provenance.get("spatial_reduction"), "magnetic_lumped_mass", f"{point_name}.projection.spatial_reduction")
-    elif provenance.get("volume_weighted") or provenance.get("spatial_reduction") is not None:
-        raise SystemExit(f"{point_name}.legacy susceptibility has unexpected magnetic weights")
+        reduction = None if tangent_rf else "magnetic_lumped_mass"
+        require_equal(provenance.get("spatial_reduction"), reduction, f"{point_name}.projection.spatial_reduction")
+    else:
+        basis = "local_tangent_drive"
+        if provenance.get("volume_weighted") or provenance.get("spatial_reduction") is not None:
+            raise SystemExit(f"{point_name}.legacy susceptibility has unexpected magnetic weights")
     if susceptibility_kind == "drive_projected_si_susceptibility":
         require_expected(
             {
                 f"{point_name}.susceptibility_tensor_provenance.basis": (
                     provenance.get("basis"),
-                    "applied_field_a_per_m" if weighted else "local_tangent_drive",
+                    basis,
                 ),
                 f"{point_name}.susceptibility_tensor_provenance.response_quantity": (
                     provenance.get("response_quantity"),
-                    "delta_M_over_h_drive",
+                    "delta_M_over_h_rf" if tangent_rf else "delta_M_over_h_drive",
                 ),
                 f"{point_name}.susceptibility_tensor_provenance.response_units": (
                     provenance.get("response_units"),
@@ -939,7 +1026,8 @@ def require_response_observables(point: dict, point_name: str) -> None:
                 ),
                 f"{point_name}.susceptibility_tensor_provenance.normalization": (
                     provenance.get("normalization"),
-                    "sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))" if weighted
+                    "sum(w*Ms*q*conj(h_rf))/sum(w*abs(h_rf)^2)" if tangent_rf
+                    else "sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))" if weighted
                     else "sum(Ms*response*conj(drive))/sum(abs(drive)^2)",
                 ),
             }
@@ -999,17 +1087,24 @@ def require_response_observables(point: dict, point_name: str) -> None:
         "mu0_ms_factor_applied" in absorbed_provenance or absorbed_provenance["ms_factor_applied"] is not False
     ):
         raise SystemExit(f"{point_name}.absorbed_power_density_provenance has ambiguous Ms factors")
-    if weighted != (absorbed_kind == "volume_averaged_absorbed_power_density"):
+    if (weighted != (absorbed_kind == "volume_averaged_absorbed_power_density")
+            or tangent_rf != (absorbed_kind == "physical_absorbed_power_density")):
         raise SystemExit(f"{point_name}.susceptibility and absorption use different magnetic measures")
-    if weighted:
+    if weighted or tangent_rf:
         require_equal(absorbed_provenance.get("ms_source"), provenance["ms_source"], f"{point_name}.power.ms_source")
-        require_equal(absorbed_provenance.get("spatial_reduction"), "magnetic_lumped_mass", f"{point_name}.power.spatial_reduction")
-    if absorbed_kind in {"drive_projected_absorbed_power_density", "volume_averaged_absorbed_power_density"}:
+        reduction = "volume_weighted_average" if tangent_rf else "magnetic_lumped_mass"
+        require_equal(absorbed_provenance.get("spatial_reduction"), reduction, f"{point_name}.power.spatial_reduction")
+    if tangent_rf:
+        require_equal(absorbed_provenance.get("phase_convention"), rf_phase, f"{point_name}.power.phase_convention")
+    if absorbed_kind in {
+        "drive_projected_absorbed_power_density", "volume_averaged_absorbed_power_density",
+        "physical_absorbed_power_density",
+    }:
         require_expected(
             {
                 f"{point_name}.absorbed_power_density_provenance.basis": (
                     absorbed_provenance.get("basis"),
-                    "applied_field_a_per_m" if weighted else "local_tangent_drive",
+                    basis,
                 ),
                 f"{point_name}.absorbed_power_density_provenance.physical_power_density": (
                     absorbed_provenance.get("physical_power_density"),
@@ -1029,7 +1124,8 @@ def require_response_observables(point: dict, point_name: str) -> None:
                 ),
                 f"{point_name}.absorbed_power_density_provenance.normalization": (
                     absorbed_provenance.get("normalization"),
-                    "-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)" if weighted
+                    "-0.5*conv_sign*mu0*omega*imag(sum(w*Ms*q*conj(h_rf)))/sum(w)" if tangent_rf
+                    else "-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)" if weighted
                     else "0.5*mu0*omega*volume_integral(imag(conj(h_drive)*delta_m*Ms))/magnetic_volume",
                 ),
                 f"{point_name}.absorbed_power_density_provenance.volume_weighted": (
@@ -5121,12 +5217,6 @@ def main() -> int:
                 manifest.get("artifacts", {}).get("response_cancel_requested_v1_path"),
                 "response/cancel_requested.v1.json",
             ),
-            "manifest.resources.response_cancel_requested_resource_key": (
-                manifest.get("resources", {}).get(
-                    "response_cancel_requested_resource_key"
-                ),
-                "/v2/sessions/current/analysis/frequency-domain/response/cancel-requested.v1",
-            ),
         }
         require_expected(cancel_expected)
         require_progress_json_checkpoint(cancel_requested, "cancel_requested")
@@ -5134,11 +5224,7 @@ def main() -> int:
     expected_cancel_requested_artifact_path = (
         "response/cancel_requested.v1.json" if interrupted else None
     )
-    expected_cancel_requested_resource_key = (
-        "/v2/sessions/current/analysis/frequency-domain/response/cancel-requested.v1"
-        if interrupted
-        else None
-    )
+    require_response_resources(manifest, interrupted)
     expected_execution_lane = "production_gpu" if require_production_gpu else "production_cpu"
     expected_lane_classification = (
         "fem_gpu_production" if require_production_gpu else "fem_cpu_production"
@@ -5153,10 +5239,23 @@ def main() -> int:
         or manifest.get("diagnostics", {}).get("periodic_airbox_coupled_block_solver") is True
         or manifest.get("resolved_execution", {}).get("periodic_airbox_coupled_block_solver") is True
     )
+    cudss = manifest.get("resolved_execution", {}).get("native_backend") == "native_mfem_gpu_cudss_direct"
+    if cudss:
+        if not require_production_gpu:
+            raise SystemExit("a production CPU request cannot use the GPU cuDSS solver")
+        require_cudss_execution(manifest, diagnostics, expected_completed_frequency_points)
+    elif any(
+        source.get("resolved_solver_method") == CUDSS_METHOD
+        or source.get("requested_solver_method") == "gpu_sparse_direct"
+        or source.get("direct_solver_package") == "nvidia_cudss"
+        for source in (diagnostics, manifest.get("diagnostics", {}))
+    ):
+        raise SystemExit("manifest.resolved_execution.native_backend does not confirm cuDSS")
+    sweep_model = CUDSS_METHOD if cudss else "matrix_free_gmres"
     expected_solver_model = (
         "periodic_airbox_mfem_phi_consistency_schur"
-        if schur_coupled_block
-        else "matrix_free_gmres"
+        if schur_coupled_block and not cudss
+        else sweep_model
     )
 
     expected = {
@@ -5170,7 +5269,7 @@ def main() -> int:
         ),
         "sweep_v1.solver_model": (
             sweep_v1.get("solver_model"),
-            "matrix_free_gmres",
+            sweep_model,
         ),
         "sweep_v1.damping_policy": (
             sweep_v1.get("damping_policy"),
@@ -5182,7 +5281,7 @@ def main() -> int:
         ),
         "sweep_v1.matrix_layout": (
             sweep_v1.get("matrix_layout"),
-            "matrix_free_block_real",
+            "assembled_sparse_csr_complex" if cudss else "matrix_free_block_real",
         ),
         "sweep_v1.excitation_kind": (
             sweep_v1.get("excitation_kind"),
@@ -5265,7 +5364,7 @@ def main() -> int:
         ),
         "diagnostics.assembled_mfem_operator_solver": (
             diagnostics.get("assembled_mfem_operator_solver"),
-            False,
+            cudss,
         ),
         "diagnostics.dense_block_real_solver": (
             diagnostics.get("dense_block_real_solver"),
@@ -5273,9 +5372,9 @@ def main() -> int:
         ),
         "diagnostics.matrix_free_solver": (
             diagnostics.get("matrix_free_solver"),
-            True,
+            not cudss,
         ),
-        "diagnostics.krylov_solver": (diagnostics.get("krylov_solver"), "gmres"),
+        "diagnostics.krylov_solver": (diagnostics.get("krylov_solver"), "none" if cudss else "gmres"),
         "diagnostics.completed_frequency_point_count": (
             diagnostics.get("completed_frequency_point_count"),
             expected_completed_frequency_points,
@@ -5313,7 +5412,7 @@ def main() -> int:
         ),
         "manifest.resolved_execution.native_backend": (
             manifest.get("resolved_execution", {}).get("native_backend"),
-            "native_mfem_matrix_free",
+            "native_mfem_gpu_cudss_direct" if cudss else "native_mfem_matrix_free",
         ),
         "manifest.resolved_execution.reference_or_production": (
             manifest.get("resolved_execution", {}).get("reference_or_production"),
@@ -5321,7 +5420,7 @@ def main() -> int:
         ),
         "manifest.resolved_execution.solver_library": (
             manifest.get("resolved_execution", {}).get("solver_library"),
-            "native_gmres",
+            "nvidia_cudss" if cudss else "native_gmres",
         ),
         "manifest.resolved_execution.solver_model": (
             manifest.get("resolved_execution", {}).get("solver_model"),
@@ -5343,10 +5442,6 @@ def main() -> int:
             manifest.get("capabilities", {}).get("validation_artifact"),
             False,
         ),
-        "manifest.resources.response_sweep_resource_key": (
-            manifest.get("resources", {}).get("response_sweep_resource_key"),
-            "/v2/sessions/current/analysis/frequency-domain/response/magnetic-sweep",
-        ),
         "manifest.artifacts.response_map_v1_path": (
             manifest.get("artifacts", {}).get("response_map_v1_path"),
             None,
@@ -5367,14 +5462,6 @@ def main() -> int:
             manifest.get("artifacts", {}).get("response_progress_v1_path"),
             "response/progress.v1.json",
         ),
-        "manifest.resources.response_diagnostics_resource_key": (
-            manifest.get("resources", {}).get("response_diagnostics_resource_key"),
-            "/v2/sessions/current/analysis/frequency-domain/response/diagnostics/solver.v1",
-        ),
-        "manifest.resources.response_progress_resource_key": (
-            manifest.get("resources", {}).get("response_progress_resource_key"),
-            "/v2/sessions/current/analysis/frequency-domain/response/progress.v1",
-        ),
         "manifest.resources.response_map_resource_key": (
             manifest.get("resources", {}).get("response_map_resource_key"),
             None,
@@ -5382,10 +5469,6 @@ def main() -> int:
         "manifest.artifacts.response_cancel_requested_v1_path": (
             manifest.get("artifacts", {}).get("response_cancel_requested_v1_path"),
             expected_cancel_requested_artifact_path,
-        ),
-        "manifest.resources.response_cancel_requested_resource_key": (
-            manifest.get("resources", {}).get("response_cancel_requested_resource_key"),
-            expected_cancel_requested_resource_key,
         ),
         "manifest.diagnostics.completed_frequency_point_count": (
             manifest_completed_frequency_point_count(manifest),
@@ -5590,6 +5673,17 @@ def main() -> int:
     if not sweep_v1_points and expected_completed_frequency_points != 0:
         raise SystemExit("invalid frequency-domain runtime artifacts:\nsweep_v1.points is empty")
     residual_sources = set()
+    # Current GPU requests carry the field kind via the native linearization
+    # payload. The older writer used "field" before that payload was supplied.
+    excitation_kind = "field"
+    if require_production_gpu and "excitation" in manifest:
+        excitation = manifest["excitation"]
+        if not isinstance(excitation, dict):
+            raise SystemExit("manifest.excitation must be an object")
+        require_equal(excitation.get("kind"), sweep_v1["excitation_kind"], "manifest.excitation.kind")
+        require_equal(excitation.get("has_spatial_profile"), False, "manifest.excitation.has_spatial_profile")
+        excitation_kind = excitation["kind"]
+    rf_phase = manifest["physics"]["phase_convention"] if require_production_gpu else None
     for index, point in enumerate(sweep_v1_points):
         if not isinstance(point, dict):
             raise SystemExit(
@@ -5597,7 +5691,7 @@ def main() -> int:
                 f"sweep_v1.points[{index}] must be an object"
             )
         residual_sources.add(point.get("residual_source"))
-        require_excitation_provenance(point, f"sweep_v1.points[{index}]")
+        require_excitation_provenance(point, f"sweep_v1.points[{index}]", excitation_kind)
         require_sweep_reuse(point, f"sweep_v1.points[{index}]")
     if expected_completed_frequency_points == 0:
         if residual_sources:
@@ -5605,11 +5699,11 @@ def main() -> int:
                 "invalid frequency-domain runtime artifacts:\n"
                 "sweep_v1.points must be empty when completed_frequency_points is 0"
             )
-    elif residual_sources != {"matrix_free_gmres"}:
+    elif residual_sources != {sweep_model}:
         raise SystemExit(
             "invalid frequency-domain runtime artifacts:\n"
             f"sweep_v1 residual_source values: got {sorted(residual_sources)!r}, "
-            "expected ['matrix_free_gmres']"
+            f"expected {[sweep_model]!r}"
         )
 
     completed_count = sweep.get("completed_frequency_point_count")
@@ -5801,7 +5895,7 @@ def main() -> int:
             point_value.get("absorbed_power_density"),
             f"sweep.points[{index}].absorbed_power_density",
         )
-        require_response_observables(point_value, f"sweep.points[{index}]")
+        require_response_observables(point_value, f"sweep.points[{index}]", rf_phase=rf_phase)
         require_response_series(point_value, f"sweep.points[{index}]")
         require_sweep_reuse(point_value, f"sweep.points[{index}]")
         require_finite_number(
@@ -5823,7 +5917,7 @@ def main() -> int:
                 f"expected {expected_payload_path!r}"
             )
         require_finite_number(point_value.get("phase_rad"), f"sweep.points[{index}].phase_rad")
-        require_excitation_provenance(point_value, f"sweep.points[{index}]")
+        require_excitation_provenance(point_value, f"sweep.points[{index}]", excitation_kind)
         point_artifact = load_json(root / expected_point_path)
         require_equal(
             point_artifact.get("schema_version"),
@@ -5835,9 +5929,20 @@ def main() -> int:
             index,
             f"{expected_point_path}.frequency_index",
         )
-        require_response_observables(point_artifact, expected_point_path)
+        if cudss:
+            for key in ("requested_solver_method", "resolved_solver_method", "direct_solver_package"):
+                require_equal(point_artifact.get(key), diagnostics[key], f"{expected_point_path}.{key}")
+            if point_artifact.get("gpu_device_resident_solver") is not True:
+                raise SystemExit(f"{expected_point_path}.gpu_device_resident_solver must be true for cuDSS")
+            require_equal(point_artifact.get("solver_fallback_reason"), None, f"{expected_point_path}.solver_fallback_reason")
+            require_equal(point_artifact.get("residual_source"), CUDSS_METHOD, f"{expected_point_path}.residual_source")
+            residual = point_artifact.get("relative_residual_l2_norm")
+            require_non_negative_finite_number(residual, f"{expected_point_path}.relative_residual_l2_norm")
+            if residual > diagnostics["solver_relative_tolerance"]:
+                raise SystemExit(f"{expected_point_path}.relative_residual_l2_norm exceeds solver_relative_tolerance")
+        require_response_observables(point_artifact, expected_point_path, rf_phase=rf_phase)
         require_response_series(point_artifact, expected_point_path)
-        require_excitation_provenance(point_artifact, expected_point_path)
+        require_excitation_provenance(point_artifact, expected_point_path, excitation_kind)
         require_sweep_reuse(point_artifact, expected_point_path)
         for observable_key in [
             "angular_frequency_rad_per_s",

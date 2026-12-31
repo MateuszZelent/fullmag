@@ -767,12 +767,29 @@ pub(crate) fn resolved_fdm_multilayer_airbox_field(
     Ok(field)
 }
 
+#[path = "transport_charge_zarr.rs"]
+mod transport_charge_zarr;
+
+pub(crate) enum TransportArtifactFrame {
+    Json { relative_path: String, latest_step: Option<u64> },
+    ChargeZarr { relative_path: String, attrs: serde_json::Value, expected: usize },
+}
+
+fn invalid_charge_series(error: anyhow::Error) -> ApiError {
+    ApiError::internal(format!("invalid stationary CUDA charge series: {error:#}"))
+}
+
 pub(crate) fn transport_artifact_frame(
     artifact_dir: &std::path::Path,
     quantity_id: &str,
-) -> Result<Option<(String, Option<u64>)>, ApiError> {
+) -> Result<Option<TransportArtifactFrame>, ApiError> {
     if !STEADY_TRANSPORT_FIELDS.contains(&quantity_id) {
         return Ok(None);
+    }
+    if matches!(quantity_id, "V_electric" | "J_charge")
+        && transport_charge_zarr::selected(artifact_dir).map_err(invalid_charge_series)?
+    {
+        return transport_charge_zarr::frame(artifact_dir, quantity_id).map_err(invalid_charge_series);
     }
     use fullmag_runner::frames_index::{FramesIndexDocument, FRAMES_INDEX_FILE, FRAMES_INDEX_SCHEMA};
 
@@ -795,7 +812,7 @@ pub(crate) fn transport_artifact_frame(
     let step = latest_step.unwrap_or(0);
     let relative_path = format!("fields/{quantity_id}/step_{step:06}.json");
     Ok(try_resolve_artifact_path(artifact_dir, &relative_path)?
-        .map(|_| (relative_path, latest_step)))
+        .map(|_| TransportArtifactFrame::Json { relative_path, latest_step }))
 }
 
 fn current_transport_artifact_dir(snapshot: &SessionStateResponse) -> Option<std::path::PathBuf> {
@@ -821,17 +838,33 @@ pub(super) fn has_saved_transport_field(snapshot: &SessionStateResponse, quantit
 fn canonical_transport_field_artifact(
     snapshot: &SessionStateResponse,
     quantity_id: &str,
-) -> Result<Option<(String, serde_json::Value)>, ApiError> {
+) -> Result<Option<(String, serde_json::Value, Vec<f64>)>, ApiError> {
     if !STEADY_TRANSPORT_FIELDS.contains(&quantity_id) {
         return Ok(None);
     }
     let Some(artifact_dir) = current_transport_artifact_dir(snapshot) else {
         return Ok(None);
     };
-    let Some((relative_path, latest_step)) = transport_artifact_frame(&artifact_dir, quantity_id)? else {
+    let Some(frame) = transport_artifact_frame(&artifact_dir, quantity_id)? else {
         return Ok(None);
     };
-    let artifact = read_json_artifact_value(&artifact_dir, &relative_path)?;
+    let (relative_path, latest_step, artifact, values) = match frame {
+        TransportArtifactFrame::Json { relative_path, latest_step } => {
+            let artifact = read_json_artifact_value(&artifact_dir, &relative_path)?;
+            let values = strict_flat_json_field_values(&artifact).ok_or_else(|| {
+                ApiError::internal(format!(
+                    "canonical transport field artifact '{relative_path}' values must be one flat array of finite JSON numbers"
+                ))
+            })?;
+            (relative_path, latest_step, artifact, values)
+        }
+        TransportArtifactFrame::ChargeZarr { relative_path, attrs, expected } => {
+            let values = transport_charge_zarr::read_values(
+                &artifact_dir, &relative_path, expected, quantity_id == "J_charge",
+            ).map_err(invalid_charge_series)?;
+            (relative_path, Some(0), attrs, values)
+        }
+    };
     if latest_step.is_some() && artifact.get("step").and_then(serde_json::Value::as_u64) != latest_step {
         return Err(ApiError::internal("saved transport field step differs from the frame index"));
     }
@@ -844,11 +877,6 @@ fn canonical_transport_field_artifact(
         .get("revision")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let values = strict_flat_json_field_values(&artifact).ok_or_else(|| {
-        ApiError::internal(format!(
-            "canonical transport field artifact '{relative_path}' values must be one flat array of finite JSON numbers"
-        ))
-    })?;
     if artifact
         .get("observable")
         .and_then(serde_json::Value::as_str)
@@ -861,7 +889,7 @@ fn canonical_transport_field_artifact(
             "canonical transport field artifact '{relative_path}' has invalid identity, shape, values, or revision"
         )));
     }
-    Ok(Some((relative_path, artifact)))
+    Ok(Some((relative_path, artifact, values)))
 }
 
 fn canonical_transport_field_artifact_revision(artifact: Option<&serde_json::Value>) -> u64 {
@@ -901,6 +929,14 @@ fn canonical_transport_artifact_provenance(
     };
     let device = provenance
         .get("device")
+        .or_else(|| {
+            if matches!(quantity_id, "V_electric" | "J_charge")
+                && provenance.get("execution_engine")?.as_str()? == "cuda_fdm_charge_only"
+            {
+                return provenance.get("charge_transport")?.get("resolved_device");
+            }
+            None
+        })
         .map(|value| {
             value
                 .as_str()
@@ -924,16 +960,11 @@ pub(super) fn resolve_transport_spatial_field<'a>(
     snapshot: &'a SessionStateResponse,
     quantity_id: &str,
 ) -> Result<Option<ResolvedSpatialField<'a>>, ApiError> {
-    let Some((relative_path, artifact)) = canonical_transport_field_artifact(snapshot, quantity_id)? else {
+    let Some((relative_path, artifact, values)) = canonical_transport_field_artifact(snapshot, quantity_id)? else {
         return Ok(None);
     };
     let spec = quantity_spec(quantity_id).ok_or_else(|| {
         ApiError::not_found(format!("unknown transport quantity '{quantity_id}'"))
-    })?;
-    let values = strict_flat_json_field_values(&artifact).ok_or_else(|| {
-        ApiError::internal(format!(
-            "canonical transport field artifact '{quantity_id}' has invalid values"
-        ))
     })?;
     let revision = canonical_transport_field_artifact_revision(Some(&artifact));
     let point_count = values.len() / usize::from(spec.n_comp);
@@ -12629,6 +12660,129 @@ mod tests {
         }
     }
 
+    fn stationary_charge_zarr_fixture() -> (tempfile::TempDir, crate::types::SessionStateResponse) {
+        use fullmag_runner::frames_index::FramesIndexWriter;
+        use serde_json::json;
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut snapshot = default_current_live_state(&serde_json::from_value(json!({
+            "session_id": "charge-zarr",
+        })).unwrap());
+        snapshot.run = Some(serde_json::from_value(json!({
+            "run_id": "run-live-charge", "session_id": "charge-zarr",
+            "status": "completed", "total_steps": 0, "artifact_dir": root,
+        })).unwrap());
+        fs::write(root.join("worker_execution_completed.v1.json"), json!({
+            "identity": { "claim": { "run_id": "run-live-charge" } },
+        }).to_string()).unwrap();
+        fs::write(root.join("field-storage.v1.json"), json!({
+            "schema_version": "fullmag_field_storage.v1", "storage": "zarr_v2_uncompressed",
+            "authoritative": true,
+        }).to_string()).unwrap();
+        let mut frames = FramesIndexWriter::new(root, Some("charge_only".into()));
+        for (quantity, unit, order, values) in [
+            ("V_electric", "V", json!(["scalar"]), vec![0.025_f64, 0.075]),
+            ("J_charge", "A/m^2", json!(["x","y","z"]), vec![1., 4., 2., 5., 3., 6.]),
+        ] {
+            let path = root.join(format!("fields/{quantity}.zarr"));
+            fs::create_dir_all(&path).unwrap();
+            let components = values.len() / 2;
+            fs::write(path.join(".zarray"), json!({
+                "zarr_format": 2, "shape": [1, components, 2], "chunks": [1, components, 2],
+                "order": "C", "dtype": "<f8", "compressor": null, "filters": null,
+                "dimension_separator": ".",
+            }).to_string()).unwrap();
+            fs::write(path.join(".zattrs"), json!({
+                "observable": quantity, "component_count": components, "unit": unit,
+                "axes": ["sample", "component", "cell"], "component_order": order,
+                "storage_layout": "soa_component_major", "location": "cell",
+                "scope": "module:charge", "sample_index_file": "samples.csv",
+                "layout": {"backend": "fdm", "grid_cells": [2, 1, 1]},
+                "provenance": {
+                    "execution_engine": "cuda_fdm_charge_only", "precision": "double",
+                    "executed_physics_module_ids": ["charge"],
+                    "lossy_fallback_used": false, "charge_transport": {
+                        "schema_version": "fullmag.fdm.gpu_charge_execution.v1", "module_id": "charge",
+                        "requested_backend": "fdm", "requested_execution_mode": "strict",
+                        "requested_device": "gpu", "requested_precision": "double",
+                        "resolved_device": "gpu", "resolved_precision": "double",
+                        "resolved_engine": "cuda_fdm_charge_only", "fallbacks_triggered": [],
+                        "accepted_sequence": 7, "snapshot_content_digest": "a".repeat(64),
+                    },
+                },
+            }).to_string()).unwrap();
+            fs::write(path.join("samples.csv"), concat!(
+                "sample,step,time,solver_dt,chunk_key,dtype,scalar_bytes,cell_count\n",
+                "0,0,1.000000000000000e-12,0.000000000000000e0,0.0.0,<f8,8,2\n",
+            )).unwrap();
+            let bytes = values.into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>();
+            fs::write(path.join("0.0.0"), bytes).unwrap();
+            frames.record_buffered(quantity, 0, 1e-12, format!("fields/{quantity}"), None).unwrap();
+        }
+        frames.finish().unwrap();
+        (dir, snapshot)
+    }
+
+    #[test]
+    fn fdm_gpu_charge_zarr_resolves_saved_fields_after_solve() {
+        let (_dir, mut snapshot) = stationary_charge_zarr_fixture();
+        let query = TargetFieldAvailabilityQuery { scope_kind: Some("full".into()), ..Default::default() };
+        for (quantity, expected) in [
+            ("V_electric", vec![0.025, 0.075]),
+            ("J_charge", vec![1., 2., 3., 4., 5., 6.]),
+        ] {
+            assert!(super::has_saved_transport_field(&snapshot, quantity));
+            let field = resolve_transport_spatial_field(&snapshot, quantity).unwrap().unwrap();
+            assert_eq!(field.values, expected);
+            assert_eq!(field.source_grid, Some([2, 1, 1]));
+            assert_eq!(field.quantity_revision, 7);
+            assert_eq!(field.provenance.device.as_deref(), Some("gpu"));
+            assert_eq!(field.provenance.backend.as_deref(), Some("cuda_fdm_charge_only"));
+            let available = resolve_target_field_availability(&snapshot, quantity, &query).unwrap();
+            assert!(available.supported && available.materialized);
+            assert_eq!(available.revision, Some(7));
+        }
+        assert!(!super::has_saved_transport_field(&snapshot, "torque_stt"));
+        snapshot.run.as_mut().unwrap().run_id = "run-live-other".into();
+        assert!(!super::has_saved_transport_field(&snapshot, "J_charge"));
+        assert!(resolve_transport_spatial_field(&snapshot, "J_charge").unwrap().is_none());
+    }
+
+    #[test]
+    fn fdm_gpu_charge_zarr_rejects_mismatched_metadata_or_payload() {
+        use std::fs;
+        let (dir, snapshot) = stationary_charge_zarr_fixture();
+        let array = dir.path().join("fields/J_charge.zarr");
+        let stale = dir.path().join("fields/J_charge");
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("step_000000.json"), serde_json::json!({
+            "observable": "J_charge", "step": 0, "component_count": 3,
+            "revision": 99, "values": [0., 0., 0., 0., 0., 0.],
+        }).to_string()).unwrap();
+        for (file, from, to) in [
+            (".zarray", "<f8", "<f4"),
+            (".zarray", "\"compressor\":null", "\"compressor\":\"gzip\""),
+            (".zattrs", "soa_component_major", "aos_interleaved"),
+            (".zattrs", "\"resolved_device\":\"gpu\"", "\"resolved_device\":\"cpu\""),
+            ("samples.csv", "0.0.0,<f8", "../bad,<f8"),
+            ("samples.csv", "0,0,1.0", "0,1,1.0"),
+        ] {
+            let path = array.join(file);
+            let original = fs::read_to_string(&path).unwrap();
+            assert!(original.contains(from));
+            fs::write(&path, original.replace(from, to)).unwrap();
+            assert!(resolve_transport_spatial_field(&snapshot, "J_charge").is_err(), "{from}");
+            fs::write(&path, original).unwrap();
+        }
+        let chunk = array.join("0.0.0");
+        for bad in [vec![0_u8; 47], f64::NAN.to_le_bytes().repeat(6)] {
+            fs::write(&chunk, bad).unwrap();
+            assert!(resolve_transport_spatial_field(&snapshot, "J_charge").is_err());
+        }
+    }
+
     #[test]
     fn saved_transport_requires_matching_lattice_for_geometric_scope() {
         let request = serde_json::from_value(serde_json::json!({
@@ -12760,7 +12914,7 @@ mod tests {
             ).unwrap();
         }
         frames.finish().unwrap();
-        let (path, artifact) = super::canonical_transport_field_artifact(&snapshot, "torque_stt")
+        let (path, artifact, _) = super::canonical_transport_field_artifact(&snapshot, "torque_stt")
             .unwrap().unwrap();
         assert_eq!(path, "fields/torque_stt/step_000005.json");
         assert_eq!(artifact["revision"].as_u64(), Some(15));

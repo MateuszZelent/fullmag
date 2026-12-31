@@ -556,6 +556,38 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         self.assertIn('storage', receipt['error'])
         self.assertIn('terminal_observation::tests::', ' '.join(receipt['commands'][-1]))
 
+    def test_storage_integrity_exercises_both_gpu_publication_contracts(self):
+        import docker_authoring_contract_checks as authoring
+
+        def passed(*names):
+            out = ''.join(f'test {name} ... ok\n' for name in names)
+            out += f'test result: ok. {len(names)} passed; 0 failed; 0 ignored;\n'
+            return subprocess.CompletedProcess([], 0, out.encode(), b'')
+
+        python = subprocess.CompletedProcess([], 0, b'', b'Ran 1 test in 1.0s\nOK\n')
+        required = authoring.STORAGE_TESTS
+        fem = 'frequency_response::accepted_artifacts::output_publication_tests::publishes_auto_gpu_cudss_with_native_solver_provenance'
+        fdm = 'accepted_study_worker::completion_receipt_tests::fdm_gpu_charge_receipt_reopens_without_magnetic_steps'
+        self.assertIn(fem, required['fullmag-runner'])
+        self.assertIn(fdm, required['fullmag-api'])
+        worker = 'worker_startup_gate::tests::runtime_children_reject_mixed_source_capsules'
+        fields = 'router_v2::handlers::data::fields::tests::fdm_gpu_charge_zarr_resolves_saved_fields_after_solve'
+        cudss = 'frequency_response::accepted_artifacts::output_publication_tests::rejects_cudss_point_and_sweep_provenance_drift'
+        self.assertIn(worker, required['fullmag-api'])
+        self.assertIn(fields, required['fullmag-api'])
+        self.assertIn(cudss, required['fullmag-runner'])
+        for missing in (None, fem, fdm, worker, fields, cudss):
+            with self.subTest(missing=missing):
+                results = [python] + [passed(*(n for n in required[crate] if n != missing))
+                                      for crate in ('fullmag-session', 'fullmag-runner', 'fullmag-api')]
+                receipt = self._check_authoring_scope('storage-integrity', results, int(missing is not None), native=False)
+                for command in receipt['commands'][1:]:
+                    self.assertIn('--exact', command)
+                    crate = command[command.index('-p') + 1]
+                    self.assertEqual(command[command.index('--exact') + 1:], list(required[crate]))
+                if missing:
+                    self.assertIn('Required storage', receipt['error'])
+
     def test_storage_integrity_only_extends_the_budget_for_cold_cargo_checks(self):
         import docker_authoring_contract_checks as authoring
 

@@ -25,6 +25,7 @@ const NATIVE_SWEEP_FIXED_OVERHEAD_BYTES: u64 = 64 << 10;
 const MAX_NATIVE_OBSERVABLE_PROVENANCE_BYTES: u64 = 2 << 10;
 const MAX_COMPACT_POINT_METADATA_BYTES: u64 = 64 << 10;
 const MAX_COMPACT_SWEEP_POINT_BYTES: u64 = 4 << 10;
+const CUDSS_METHOD: &str = "gpu_sparse_direct_cudss";
 const PLACEHOLDER_SHA256: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Resource ceilings supplied by admission before the native solve starts.
@@ -232,11 +233,12 @@ fn estimate_artifact_resources(
     if native_dense_json_bytes > limits.max_native_dense_json_bytes {
         return Err(invalid("native dense JSON aggregate exceeds the admitted limit"));
     }
+    let metadata_bytes = checked_add(1 << 20, periodic_pairs_bound(plan)?, "shared response metadata")?;
     let native_output_bytes = checked_add(
         checked_add(native_dense_json_bytes, native_field_bytes, "native artifact output")?,
         checked_add(
             checked_mul(frequency_count, 64 << 10, "native point metadata")?,
-            1 << 20,
+            metadata_bytes,
             "native metadata overhead",
         )?,
         "native artifact output",
@@ -246,7 +248,7 @@ fn estimate_artifact_resources(
         checked_add(plan_bytes, mesh_bytes, "frozen input mesh and plan")?,
         checked_add(
             checked_add(m0_bytes, map_bytes, "frozen input state and map")?,
-            checked_add(descriptor_bytes, 1 << 20, "input metadata and shared Zarr metadata")?,
+            checked_add(descriptor_bytes, metadata_bytes, "input and shared response metadata")?,
             "frozen input closure",
         )?,
         "global artifact closure",
@@ -431,10 +433,13 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             }
         }
     }
-    if let Some(periodic_path) = artifacts.get("periodic_pairs_v1_path").and_then(Value::as_str) {
-        if periodic_path != "mesh/periodic_pairs.v1.json" {
-            return Err(invalid("native periodic-pairs path is not a known writer path"));
-        }
+    let periodic = plan.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Free;
+    let periodic_path = match artifacts.get("periodic_pairs_v1_path") {
+        None | Some(Value::Null) if !periodic => None,
+        Some(Value::String(path)) if periodic && path == "mesh/periodic_pairs.v1.json" => Some(path.as_str()),
+        _ => return Err(invalid("native periodic_pairs_v1_path does not match the boundary condition")),
+    };
+    if let Some(periodic_path) = periodic_path {
         source_paths.insert(periodic_path.to_string());
     }
     let mut optional_fmr_paths = Vec::new();
@@ -462,16 +467,24 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         frequency_count,
     )?;
     let (sweep_v1, sweep_v1_sha256) = parse_hashed_json::<NativeSweepV1>(
-        &native_root.join(sweep_v1_path),
+        &native_root, sweep_v1_path,
         source_budget.file_len(sweep_v1_path)?,
         "native v1 sweep",
     )?;
     let (sweep_v2, sweep_v2_sha256) = parse_hashed_json::<NativeSweepV2>(
-        &native_root.join(sweep_v2_path),
+        &native_root, sweep_v2_path,
         source_budget.file_len(sweep_v2_path)?,
         "native v2 sweep",
     )?;
     validate_sweeps(&sweep_v1, &sweep_v2, &point_paths, frequencies)?;
+    let cudss = native_exec.executed_realization == CUDSS_METHOD;
+    if cudss != (sweep_v1.solver_model == CUDSS_METHOD)
+        || (cudss
+            && (sweep_v1.matrix_layout != "assembled_sparse_csr_complex"
+                || sweep_v1.lane_classification != "fem_gpu_production"))
+    {
+        return Err(invalid("native cuDSS sweep contradicts the production GPU manifest"));
+    }
 
     let solver_relative_tolerance = manifest
         .get("diagnostics")
@@ -581,25 +594,45 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
     let mut direct_solver_package: Option<String> = None;
     for relative in &diagnostic_paths {
         let bytes = source_budget.read(&native_root, relative, MAX_NATIVE_SMALL_JSON_BYTES, false)?;
-        validate_strict_json(&bytes, "native diagnostics")?;
         if relative == "response/diagnostics/solver.v1.json" {
-            if let Ok(diag_val) = serde_json::from_slice::<Value>(&bytes) {
-                resolved_solver_method = diag_val
-                    .get("resolved_solver_method")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                direct_solver_package = diag_val
-                    .get("direct_solver_package")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+            let diag = parse_unique_json(&bytes, "native solver diagnostics")?;
+            if cudss {
+                validate_cudss_diagnostics(&diag, plan)?;
+                let expected = &manifest["diagnostics"];
+                // Adaptive re-equilibration can add factorizations, but both records
+                // describe the same solve and must report the same count.
+                if diag["numeric_factorization_count"] != expected["numeric_factorization_count"]
+                    || diag["estimated_peak_device_bytes"] != expected["estimated_peak_device_bytes"]
+                    || diag["device_budget_bytes"] != expected["device_budget_bytes"]
+                    || diag["solver_relative_tolerance"].as_f64() != Some(solver_relative_tolerance)
+                {
+                    return Err(invalid("native cuDSS count, device memory or tolerance differs from the manifest"));
+                }
+                for key in ["max_magnetic_relative_residual_l2", "max_poisson_relative_residual_l2"] {
+                    let residual = diag[key].as_f64();
+                    if residual != expected[key].as_f64()
+                        || residual.is_none_or(|value| !(0.0..=solver_relative_tolerance).contains(&value))
+                    {
+                        return Err(invalid(format!("native cuDSS {key} is inconsistent or outside tolerance")));
+                    }
+                }
             }
-        }
-        let role = if relative.contains("diagnostic") {
-            AcceptedFrequencyResponseArtifactRole::Diagnostics
+            resolved_solver_method = diag.get("resolved_solver_method")
+                .and_then(Value::as_str).map(str::to_owned);
+            direct_solver_package = diag.get("direct_solver_package")
+                .and_then(Value::as_str).map(str::to_owned);
         } else {
-            AcceptedFrequencyResponseArtifactRole::Diagnostics
-        };
-        push_output(&mut global_files, &mut output_paths, &mut global_total, &mut output_total, limits, relative, role, bytes, false)?;
+            validate_strict_json(&bytes, "native diagnostics")?;
+        }
+        push_output(
+            &mut global_files, &mut output_paths, &mut global_total, &mut output_total,
+            limits, relative, AcceptedFrequencyResponseArtifactRole::Diagnostics, bytes, false,
+        )?;
+    }
+    if cudss != (resolved_solver_method.as_deref() == Some(CUDSS_METHOD))
+        || cudss != (direct_solver_package.as_deref() == Some("nvidia_cudss"))
+    {
+        return Err(invalid("native solver diagnostics disagree with the cuDSS manifest evidence"));
     }
     for &(_manifest_key, fmr_rel) in &optional_fmr_paths {
         let bytes = source_budget.read(&native_root, fmr_rel, MAX_NATIVE_SMALL_JSON_BYTES, false)?;
@@ -619,8 +652,8 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
     let progress_bytes = source_budget.read(&native_root, progress_path, MAX_NATIVE_SMALL_JSON_BYTES, false)?;
     validate_progress(&progress_bytes, frequency_count)?;
     push_output(&mut global_files, &mut output_paths, &mut global_total, &mut output_total, limits, progress_path, AcceptedFrequencyResponseArtifactRole::Diagnostics, progress_bytes, false)?;
-    if let Some(periodic_path) = artifacts.get("periodic_pairs_v1_path").and_then(Value::as_str) {
-        let bytes = source_budget.read(&native_root, periodic_path, MAX_NATIVE_SMALL_JSON_BYTES, false)?;
+    if let Some(periodic_path) = periodic_path {
+        let bytes = source_budget.read(&native_root, periodic_path, periodic_pairs_bound(plan)?, false)?;
         validate_strict_json(&bytes, "native periodic pairs")?;
         push_output(&mut global_files, &mut output_paths, &mut global_total, &mut output_total, limits, periodic_path, AcceptedFrequencyResponseArtifactRole::NativeMetadata, bytes, false)?;
     }
@@ -647,6 +680,21 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         {
             return Err(invalid(format!("native point frequency order mismatch at index {index}")));
         }
+        if cudss {
+            // Only the standalone point carries the runner's solver provenance.
+            let requested = manifest["diagnostics"]["requested_solver_method"].as_str();
+            if native_point.requested_solver_method.as_deref() != requested
+                || native_point.resolved_solver_method.as_deref() != Some(CUDSS_METHOD)
+                || native_point.direct_solver_package.as_deref() != Some("nvidia_cudss")
+                || native_point.gpu_device_resident_solver != Some(true)
+                || native_point.solver_fallback_reason.is_some()
+                || [&native_point, &sweep_v1.points[index], &sweep_v2.points[index]]
+                    .iter()
+                    .any(|point| point.residual_source.as_deref() != Some(CUDSS_METHOD))
+            {
+                return Err(invalid(format!("native cuDSS solver or residual source mismatch at point {index}")));
+            }
+        }
         let residual = native_point.relative_residual_l2_norm;
         if sweep_v1.points[index].relative_residual_l2_norm.to_bits() != residual.to_bits()
             || sweep_v2.points[index].relative_residual_l2_norm.to_bits() != residual.to_bits()
@@ -657,7 +705,7 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             return Err(invalid(format!("native point relative residual gate failed at index {index}")));
         }
         let moment = native_point.moment_residual.as_ref();
-        if moment.is_some_and(|m| !m.valid_for(plan, frequency_index, expected_frequency))
+        if moment.is_some_and(|m| !m.valid_for(plan, &native_exec.resolved_execution_lane, frequency_index, expected_frequency))
             || sweep_v1.points[index].moment_residual.as_ref() != moment
             || sweep_v2.points[index].moment_residual.as_ref() != moment
         {
@@ -1005,6 +1053,18 @@ fn pending_handoff_growth(plan: &FemFrequencyResponsePlanIR) -> Result<u64, RunE
     }
     let member = checked_add(digest, serialized_len(&key)?, "M0 handoff key")?;
     checked_add(member, 2, "M0 handoff punctuation")
+}
+
+fn periodic_pairs_bound(plan: &FemFrequencyResponsePlanIR) -> Result<u64, RunError> {
+    let pairs = &plan.mesh.periodic_node_pairs;
+    if pairs.is_empty() {
+        return Ok(0);
+    }
+    // The writer selects a subset of the mesh pairs. Include the encoded pair IDs
+    // plus room for markers, translations, phase and flux diagnostics per pair.
+    let records = checked_mul(pairs.len() as u64, 2 << 10, "periodic pair records")?;
+    let header = checked_add(JSON_OBJECT_SLOP_BYTES, serialized_len(pairs)?, "periodic pair IDs")?;
+    Ok(checked_add(header, records, "periodic pairs")?.min(MAX_NATIVE_SMALL_JSON_BYTES))
 }
 
 fn native_dense_point_json_upper_bound(native_nodes: u64) -> Result<u64, RunError> {
@@ -1379,7 +1439,7 @@ struct NativeMomentResidual {
 }
 
 impl NativeMomentResidual {
-    fn valid_for(&self, plan: &FemFrequencyResponsePlanIR, index: u64, hz: f64) -> bool {
+    fn valid_for(&self, plan: &FemFrequencyResponsePlanIR, resolved_lane: &str, index: u64, hz: f64) -> bool {
         let valid_source = match self.weight_source.as_str() {
             "control_moments_am2" => true,
             "uniform_ms_times_volume" => plan.dg0_material.is_none() && plan.material.ms_field.is_none(),
@@ -1389,7 +1449,7 @@ impl NativeMomentResidual {
             && plan.demag_realization.is_some_and(|d| d.is_poisson());
         let ratio = self.residual_w_norm / self.rhs_w_norm;
         self.schema_version == "fullmag.fem.frequency_response_moment_residual.v1"
-            && plan.requested_device != fullmag_ir::ExecutionDevice::Gpu
+            && resolved_lane == "production_cpu"
             && self.frequency_index == index && self.frequency_hz == hz && self.accepted
             && valid_source
             && self.rhs_w_norm.is_finite() && self.rhs_w_norm > 0.
@@ -1417,6 +1477,18 @@ struct NativePoint {
     response_phase: Option<f64>,
     #[serde(default)]
     residual_l2_norm: Option<f64>,
+    #[serde(default)]
+    residual_source: Option<String>,
+    #[serde(default)]
+    requested_solver_method: Option<String>,
+    #[serde(default)]
+    resolved_solver_method: Option<String>,
+    #[serde(default)]
+    direct_solver_package: Option<String>,
+    #[serde(default)]
+    gpu_device_resident_solver: Option<bool>,
+    #[serde(default)]
+    solver_fallback_reason: Option<String>,
     #[serde(default)]
     moment_residual: Option<NativeMomentResidual>,
     #[serde(default)]
@@ -1694,16 +1766,14 @@ impl<R: Read> Read for HashingReader<R> {
 }
 
 fn parse_hashed_json<T: DeserializeOwned>(
-    path: &Path,
+    root: &Path,
+    relative: &str,
     expected_length: u64,
     label: &str,
 ) -> Result<(T, String), RunError> {
-    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != expected_length {
-        return Err(invalid(format!("{label} path is a link, non-file, or changed size")));
-    }
-    let file = File::open(path).map_err(io_error)?;
-    let mut reader = HashingReader::new(BufReader::new(file));
+    let file = open_native_file(root, relative, expected_length)?;
+    let limit = checked_add(expected_length, 1, "native sweep read limit")?;
+    let mut reader = HashingReader::new(BufReader::new(file.take(limit)));
     let mut deserializer = Deserializer::from_reader(&mut reader);
     let parsed = T::deserialize(&mut deserializer)
         .map_err(|error| invalid(format!("{label} is invalid: {error}")))?;
@@ -1711,6 +1781,9 @@ fn parse_hashed_json<T: DeserializeOwned>(
         .end()
         .map_err(|error| invalid(format!("{label} has trailing JSON data: {error}")))?;
     drop(deserializer);
+    if reader.reader.get_ref().limit() != 1 {
+        return Err(invalid(format!("{label} changed size while it was read")));
+    }
     let digest = reader.finish();
     Ok((parsed, digest))
 }
@@ -2140,11 +2213,7 @@ impl SourceBudget {
         {
             return Err(invalid("native source aggregate exceeds its admitted read budget"));
         }
-        let (path, current_metadata) = safe_native_file(root, relative)?;
-        if current_metadata.len() != length {
-            return Err(invalid("native source file changed size after inventory"));
-        }
-        read_file_exact(&path, length, per_file_limit)
+        read_file_exact(root, relative, length, per_file_limit)
     }
 
     fn read_exact(
@@ -2162,13 +2231,24 @@ impl SourceBudget {
     }
 }
 
-fn read_file_exact(path: &Path, expected_length: u64, per_file_limit: u64) -> Result<Vec<u8>, RunError> {
+fn open_native_file(root: &Path, relative: &str, expected_length: u64) -> Result<File, RunError> {
+    // The inventory is a size estimate. Check the actual handle after a no-follow open.
+    let path = validate_relative_path(relative)?;
+    let file = crate::project_storage::open_verified_artifact(root, &path).map_err(invalid)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() || metadata.len() != expected_length {
+        return Err(invalid(format!("native file `{relative}` is not regular or changed size after inventory")));
+    }
+    Ok(file)
+}
+
+fn read_file_exact(root: &Path, relative: &str, expected_length: u64, per_file_limit: u64) -> Result<Vec<u8>, RunError> {
     if expected_length > per_file_limit {
         return Err(invalid("native artifact file exceeds its bounded read size"));
     }
     let capacity = usize::try_from(expected_length)
         .map_err(|_| invalid("native artifact file exceeds addressable memory"))?;
-    let mut file = File::open(path).map_err(io_error)?;
+    let mut file = open_native_file(root, relative, expected_length)?;
     let read_limit = expected_length
         .checked_add(1)
         .ok_or_else(|| invalid("native artifact read limit overflow"))?;
@@ -2411,6 +2491,36 @@ fn validate_boundary_and_k_contract(plan: &FemFrequencyResponsePlanIR) -> Result
     Ok(())
 }
 
+// The native writer records the actual method in diagnostics, even when
+// the request left method selection to the production GPU solver.
+fn validate_cudss_diagnostics(doc: &Value, plan: &FemFrequencyResponsePlanIR) -> Result<(), RunError> {
+    use fullmag_ir::FrequencyResponseSolverMethodIR::{Auto, GpuSparseDirect};
+    let method = plan.solver_policy.as_ref().and_then(|policy| policy.method).unwrap_or(Auto);
+    let frequency_count = plan.frequencies_hz.values_hz.len() as u64;
+    let peak = doc["estimated_peak_device_bytes"].as_u64().unwrap_or(0);
+    let budget = doc["device_budget_bytes"].as_u64().unwrap_or(0);
+    if !matches!(method, Auto | GpuSparseDirect)
+        || doc["requested_solver_method"] != super::frequency_response_solver_method_name(method)
+        || doc["resolved_solver_method"] != CUDSS_METHOD
+        || doc["direct_solver_package"] != "nvidia_cudss"
+        || doc["matrix_type"] != "general_complex_f64"
+        || doc["requested_execution_lane"] != "production_gpu"
+        || doc["resolved_execution_lane"] != "production_gpu"
+        || doc["validation_fallback_used"].as_bool() != Some(false)
+        || doc["gpu_device_resident_solver"].as_bool() != Some(true)
+        || doc["assembled_mfem_operator_solver"].as_bool() != Some(true)
+        || doc["matrix_free_solver"].as_bool() != Some(false)
+        || doc["completed_frequency_point_count"].as_u64() != Some(frequency_count)
+        || doc["symbolic_analysis_count"].as_u64() != Some(1)
+        || doc["numeric_factorization_count"].as_u64().is_none_or(|count| count < frequency_count)
+        || peak == 0 || peak > budget
+        || !doc["solver_fallback_reason"].is_null()
+    {
+        return Err(invalid("native cuDSS diagnostics do not confirm the requested production GPU solve"));
+    }
+    Ok(())
+}
+
 fn validate_native_manifest(
     manifest: &Value,
     identity: &FrequencyDomainArtifactIdentity,
@@ -2444,20 +2554,31 @@ fn validate_native_manifest(
         return Err(invalid("native manifest frequency count differs from the accepted plan"));
     }
     let resolved = object_field(manifest, "resolved_execution", "native manifest")?;
-    let backend = if plan.is_lagrange_consistent() {
-        if resolved.get("p2_formulation").and_then(Value::as_str) != Some("lagrange_consistent")
+    let backend = required_string(resolved, "native_backend", "resolved_execution")?;
+    let cudss = backend == "native_mfem_gpu_cudss_direct";
+    if plan.is_lagrange_consistent() {
+        if backend != "native_mfem_lagrange_p2"
+            || resolved.get("p2_formulation").and_then(Value::as_str) != Some("lagrange_consistent")
             || resolved.get("solver_method").and_then(Value::as_str) != Some("lagrange_direct_fp32")
             || resolved.get("resolved_execution_lane").and_then(Value::as_str) != Some("production_cpu")
         {
             return Err(invalid("Lagrange P2 RF requires its native CPU direct solver"));
         }
-        "native_mfem_lagrange_p2"
-    } else {
-        "native_mfem_matrix_free"
-    };
-    if resolved.get("native_backend").and_then(Value::as_str) != Some(backend)
-        || resolved.get("production_solver").and_then(Value::as_bool) != Some(true)
-    {
+    } else if cudss {
+        if plan.fe_order != 1
+            || resolved.get("backend_engine_id").and_then(Value::as_str) != Some("native_fem_mfem")
+            || resolved.get("requested_execution_lane").and_then(Value::as_str) != Some("production_gpu")
+            || resolved.get("resolved_execution_lane").and_then(Value::as_str) != Some("production_gpu")
+            || resolved.get("solver_library").and_then(Value::as_str) != Some("nvidia_cudss")
+            || resolved.get("solver_model").and_then(Value::as_str) != Some(CUDSS_METHOD)
+        {
+            return Err(invalid("native cuDSS response requires a production GPU direct solver"));
+        }
+        validate_cudss_diagnostics(&manifest["diagnostics"], plan)?;
+    } else if backend != "native_mfem_matrix_free" {
+        return Err(invalid("unknown native MFEM response backend"));
+    }
+    if resolved.get("production_solver").and_then(Value::as_bool) != Some(true) {
         return Err(invalid("native response was not produced by the production MFEM solver"));
     }
     let resolved_lane = resolved
@@ -2478,19 +2599,24 @@ fn validate_native_manifest(
     if diagnostics.get("validation_fallback_used").and_then(Value::as_bool) == Some(true) {
         return Err(invalid("native manifest reports a validation fallback"));
     }
+    let requested_method = plan.solver_policy.as_ref().and_then(|policy| policy.method);
+    if !cudss
+        && (requested_method == Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect)
+            || diagnostics.get("resolved_solver_method").and_then(Value::as_str) == Some(CUDSS_METHOD))
+    {
+        return Err(invalid("native backend does not confirm the GPU direct solver"));
+    }
     let executed_realization = resolved
         .get("solver_method")
         .or_else(|| resolved.get("resolved_solver_method"))
         .or_else(|| resolved.get("executed_realization"))
+        .or_else(|| diagnostics.get("resolved_solver_method"))
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| {
             if resolved_lane == "production_gpu" {
-                match plan.solver_policy.as_ref().and_then(|policy| policy.method) {
-                    Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect) => {
-                        "gpu_sparse_direct".to_string()
-                    }
+                match requested_method {
                     Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced) => {
                         "schur_reduced".to_string()
                     }
@@ -2506,6 +2632,9 @@ fn validate_native_manifest(
                 "production_cpu_host_gmres".to_string()
             }
         });
+    if cudss != (executed_realization == CUDSS_METHOD) {
+        return Err(invalid("native method and backend disagree about cuDSS execution"));
+    }
     let gpu_uuid = resolved
         .get("gpu_uuid")
         .or_else(|| resolved.get("device_uuid"))
@@ -3419,7 +3548,7 @@ mod output_publication_tests {
         plan.requested_device = fullmag_ir::ExecutionDevice::Cpu;
         let check = |value: &Value| {
             let item: NativeMomentResidual = serde_json::from_value(value.clone()).unwrap();
-            item.valid_for(&plan, 0, 1.0e9)
+            item.valid_for(&plan, "production_cpu", 0, 1.0e9)
         };
         // Its magnitude is diagnostic, not another convergence tolerance.
         assert!(check(&metric));
@@ -3435,6 +3564,87 @@ mod output_publication_tests {
         let (_temp, native, published) = temp_roots();
         rewrite_json(&native.join(POINT_PATHS[0]), |point| point["moment_residual"] = metric);
         expect_error_contains(&native, &published, "moment residual", default_limits());
+    }
+
+    #[test]
+    fn rejects_gpu_moment_residual_when_auto_resolves_to_gpu() {
+        let (_temp, native, published) = temp_roots();
+        let mut plan = fixture_plan();
+        plan.requested_device = fullmag_ir::ExecutionDevice::Auto;
+        use_native_gpu_cudss(&native, "auto");
+        let metric = json!({
+            "schema_version": "fullmag.fem.frequency_response_moment_residual.v1",
+            "frequency_index": 0, "frequency_hz": 1.0e9, "accepted": true,
+            "weight_source": "uniform_ms_times_volume",
+            "rhs_w_norm": 2., "residual_w_norm": 0.02, "relative_residual_w_norm": 0.01,
+            "dynamic_demag_apply_count": 12,
+        });
+        for version in ["v1", "v2"] {
+            rewrite_json(&native.join(format!("response/magnetic_response_sweep.{version}.json")), |doc| {
+                doc["points"][0]["moment_residual"] = metric.clone();
+            });
+        }
+        rewrite_json(&native.join(POINT_PATHS[0]), |point| point["moment_residual"] = metric);
+        let error = collect_publish_accepted_frequency_response_artifacts(
+            &plan, &fixture_identity(), &native, &published, default_limits(),
+        ).expect_err("the moment metric belongs to the CPU lane");
+        assert!(error.message.contains("moment residual"), "{}", error.message);
+        assert!(!published.exists());
+    }
+
+    #[test]
+    fn requires_periodic_pairs_and_budgets_their_publication() {
+        let mut plan = fixture_plan();
+        plan.mesh.nodes.push([1., 0., 0.]);
+        plan.equilibrium_magnetization.push([1., 0., 0.]);
+        let free = preflight_frequency_response_artifact_resources(&plan, default_limits()).unwrap();
+        plan.spin_wave_bc = fullmag_ir::SpinWaveBoundaryConditionIR::Legacy(
+            fullmag_ir::SpinWaveBoundaryKindIR::Periodic,
+        );
+        plan.mesh.periodic_node_pairs.push(fullmag_ir::MeshPeriodicNodePairIR {
+            pair_id: "x_faces".into(), node_a: 0, node_b: 1,
+        });
+        let periodic = preflight_frequency_response_artifact_resources(&plan, default_limits()).unwrap();
+        let pair_bytes = periodic.native_output_bytes_upper_bound - free.native_output_bytes_upper_bound;
+        assert!(pair_bytes > 0);
+        assert!(periodic.publisher_output_bytes_upper_bound >= free.publisher_output_bytes_upper_bound + pair_bytes);
+        let mut limits = default_limits();
+        limits.max_native_source_bytes = free.native_output_bytes_upper_bound;
+        assert!(preflight_frequency_response_artifact_resources(&plan, limits).is_err());
+
+        let (_temp, native, published) = temp_roots();
+        use_native_gpu_cudss(&native, "auto");
+        let path = native.join("frequency_domain/manifest.v1.json");
+        for value in [None, Some(Value::Null), Some(json!(false)), Some(json!("mesh/other.json"))] {
+            if let Some(value) = value {
+                rewrite_json(&path, |doc| doc["artifacts"]["periodic_pairs_v1_path"] = value);
+            }
+            let error = collect_publish_accepted_frequency_response_artifacts(
+                &plan, &fixture_identity(), &native, &published, default_limits(),
+            ).expect_err("periodic plans must preserve their pair file");
+            assert!(error.message.contains("periodic_pairs_v1_path"), "{}", error.message);
+            assert!(!published.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_replaced_links_in_verified_native_reads() {
+        use std::os::unix::fs::symlink;
+        let (_temp, native, _published) = temp_roots();
+        let relative = "response/magnetic_response_sweep.v1.json";
+        let (_, metadata) = safe_native_file(&native, relative).unwrap();
+        let length = metadata.len();
+        let parse = || parse_hashed_json::<NativeSweepV1>(&native, relative, length, "sweep");
+        let read = || read_file_exact(&native, relative, length, length);
+        parse().unwrap();
+        read().unwrap();
+        // Simulate a parent directory swapped for a link after the inventory check.
+        let moved = native.with_file_name("other-response");
+        fs::rename(native.join("response"), &moved).unwrap();
+        symlink(&moved, native.join("response")).unwrap();
+        assert!(parse().is_err());
+        assert!(read().is_err());
     }
 
     #[test]
@@ -3523,6 +3733,175 @@ mod output_publication_tests {
         expect_error_contains(&native, &published, "aggregate", limits);
     }
 
+    fn use_native_gpu_cudss(root: &Path, requested: &str) {
+        // Reuse the free GPU smoke's measured residuals for both fixture frequencies.
+        const RELATIVE_RESIDUAL: f64 = 8.185212105784865e-14;
+        let tolerance = if requested == "auto" { 1.0e-3 } else { 1.0e-8 };
+        let diagnostics = json!({
+            "direct_solver_package": "nvidia_cudss",
+            "requested_execution_lane": "production_gpu",
+            "resolved_execution_lane": "production_gpu",
+            "assembled_mfem_operator_solver": true,
+            "matrix_free_solver": false,
+            "matrix_type": "general_complex_f64",
+            "gpu_device_resident_solver": true,
+            "validation_fallback_used": false,
+            "completed_frequency_point_count": 2,
+            "solver_relative_tolerance": tolerance,
+            "symbolic_analysis_count": 1,
+            "numeric_factorization_count": 2,
+            "estimated_peak_device_bytes": 2_668_516,
+            "device_budget_bytes": 10_972_220_621_u64,
+            "max_magnetic_relative_residual_l2": RELATIVE_RESIDUAL,
+            "max_poisson_relative_residual_l2": 0
+        });
+        rewrite_json(&root.join("frequency_domain/manifest.v1.json"), |doc| {
+            doc["revision"] = json!("production-gpu-cudss-direct-v1");
+            let resolved = &mut doc["resolved_execution"];
+            resolved["requested_execution_lane"] = json!("production_gpu");
+            resolved["native_backend"] = json!("native_mfem_gpu_cudss_direct");
+            resolved["solver_library"] = json!("nvidia_cudss");
+            resolved["solver_model"] = json!("gpu_sparse_direct_cudss");
+        });
+        rewrite_json(&root.join("response/diagnostics/solver.v1.json"), |doc| {
+            doc["relative_residual_l2_norm"] = json!(RELATIVE_RESIDUAL);
+        });
+        rewrite_json(&root.join("response/magnetic_response_sweep.v1.json"), |doc| {
+            doc["solver_model"] = json!("gpu_sparse_direct_cudss");
+            doc["matrix_layout"] = json!("assembled_sparse_csr_complex");
+            doc["lane_classification"] = json!("fem_gpu_production");
+        });
+        for path in POINT_PATHS {
+            rewrite_json(&root.join(path), |point| {
+                point["residual_source"] = json!("gpu_sparse_direct_cudss");
+                point["residual_l2_norm"] = json!(2.976111920130512e-07);
+                point["relative_residual_l2_norm"] = json!(RELATIVE_RESIDUAL);
+            });
+        }
+        // The runner propagates residuals to both sweeps and solver fields to point files.
+        super::super::patch_frequency_response_solver_diagnostics_with_native_provenance(
+            root, None, None, Some(requested), Some("gpu_sparse_direct_cudss"), diagnostics.as_object(),
+        ).unwrap();
+    }
+
+    #[test]
+    fn publishes_auto_gpu_cudss_with_native_solver_provenance() {
+        let (_temp, native, published) = temp_roots();
+        use_native_gpu_cudss(&native, "auto");
+        let artifacts = collect_publish_accepted_frequency_response_artifacts(
+            &fixture_plan(), &fixture_identity(), &native, &published, default_limits(),
+        ).expect("the free GPU smoke selects cuDSS under auto");
+        assert_eq!(artifacts.resolved_execution_lane, "production_gpu");
+        assert_eq!(artifacts.executed_realization, "gpu_sparse_direct_cudss");
+        let read = |name: &str| -> Value {
+            let file = artifacts.global_files.iter().find(|f| f.relative_path == name).unwrap();
+            serde_json::from_slice(&file.bytes).unwrap()
+        };
+        let manifest = read("frequency_domain/manifest.v1.json");
+        assert_eq!(manifest["diagnostics"]["requested_solver_method"], "auto");
+        let sweep = read("response/magnetic_response_sweep.v3.json");
+        assert_eq!(sweep["resolved_solver_method"], "gpu_sparse_direct_cudss");
+        assert_eq!(sweep["direct_solver_package"], "nvidia_cudss");
+        assert_eq!(artifacts.points.len(), 2);
+    }
+
+    #[test]
+    fn rejects_inconsistent_gpu_cudss_evidence_before_publication() {
+        let manifest = "frequency_domain/manifest.v1.json";
+        for (path, pointer, value) in [
+            (manifest, "/resolved_execution/production_solver", json!(false)),
+            (manifest, "/resolved_execution/backend_engine_id", json!("runner_validation")),
+            (manifest, "/resolved_execution/resolved_execution_lane", json!("production_cpu")),
+            (manifest, "/resolved_execution/solver_library", json!("native_gmres")),
+            (manifest, "/diagnostics/validation_fallback_used", json!(true)),
+            (manifest, "/diagnostics/requested_solver_method", json!("gpu_operator_host_krylov")),
+            (manifest, "/diagnostics/resolved_solver_method", json!("gpu_operator_host_krylov")),
+            (manifest, "/diagnostics/gpu_device_resident_solver", json!(false)),
+            (manifest, "/diagnostics/numeric_factorization_count", json!(1)),
+            ("response/diagnostics/solver.v1.json", "/direct_solver_package", Value::Null),
+            ("response/magnetic_response_sweep.v1.json", "/matrix_layout", json!("matrix_free_block_real")),
+        ] {
+            let (_temp, native, published) = temp_roots();
+            use_native_gpu_cudss(&native, "auto");
+            rewrite_json(&native.join(path), |doc| *doc.pointer_mut(pointer).unwrap() = value);
+            let result = collect_publish_accepted_frequency_response_artifacts(
+                &fixture_plan(), &fixture_identity(), &native, &published, default_limits(),
+            );
+            assert!(result.is_err() && !published.exists(), "accepted {path} {pointer}");
+        }
+    }
+
+    #[test]
+    fn rejects_cudss_point_and_sweep_provenance_drift() {
+        for (path, pointer, value) in [
+            (POINT_PATHS[0], "/residual_source", json!("matrix_free_gmres")),
+            (POINT_PATHS[1], "/requested_solver_method", json!("gpu_sparse_direct")),
+            (POINT_PATHS[0], "/resolved_solver_method", json!("gpu_operator_host_krylov")),
+            (POINT_PATHS[1], "/direct_solver_package", Value::Null),
+            (POINT_PATHS[0], "/gpu_device_resident_solver", json!(false)),
+            ("response/magnetic_response_sweep.v1.json", "/points/1/residual_source", Value::Null),
+            ("response/magnetic_response_sweep.v2.json", "/points/0/residual_source", json!("matrix_free_gmres")),
+        ] {
+            let (_temp, native, published) = temp_roots();
+            use_native_gpu_cudss(&native, "auto");
+            rewrite_json(&native.join(path), |doc| *doc.pointer_mut(pointer).unwrap() = value);
+            expect_error_contains(&native, &published, "cuDSS", default_limits());
+            assert!(!published.exists(), "published {path} {pointer}");
+        }
+        let (_temp, native, published) = temp_roots();
+        use_native_gpu_cudss(&native, "auto");
+        rewrite_json(&native.join(POINT_PATHS[1]), |point| {
+            point["solver_fallback_reason"] = json!("vram_budget_exceeded");
+        });
+        expect_error_contains(&native, &published, "cuDSS", default_limits());
+        assert!(!published.exists());
+    }
+
+    #[test]
+    fn rejects_cudss_diagnostic_count_and_residual_drift() {
+        let manifest = "frequency_domain/manifest.v1.json";
+        let solver = "response/diagnostics/solver.v1.json";
+        for (key, value) in [
+            ("completed_frequency_point_count", json!(1)),
+            ("numeric_factorization_count", json!(3)),
+            ("estimated_peak_device_bytes", json!(123)),
+            ("device_budget_bytes", json!(5_000_000)),
+            ("solver_relative_tolerance", json!(1.0e-7)),
+            ("max_magnetic_relative_residual_l2", json!(1.0e-10)),
+            ("max_poisson_relative_residual_l2", json!(1.0e-10)),
+        ] {
+            let (_temp, native, published) = temp_roots();
+            use_native_gpu_cudss(&native, "auto");
+            rewrite_json(&native.join(solver), |doc| doc[key] = value);
+            expect_error_contains(&native, &published, "cuDSS", default_limits());
+            assert!(!published.exists(), "published conflicting {key}");
+        }
+        // Matching copies must still certify that the device budget covered factorization.
+        for (key, value) in [
+            ("estimated_peak_device_bytes", json!(0)),
+            ("estimated_peak_device_bytes", Value::Null),
+            ("device_budget_bytes", json!(1)),
+        ] {
+            let (_temp, native, published) = temp_roots();
+            use_native_gpu_cudss(&native, "auto");
+            rewrite_json(&native.join(solver), |doc| doc[key] = value.clone());
+            rewrite_json(&native.join(manifest), |doc| doc["diagnostics"][key] = value);
+            expect_error_contains(&native, &published, "cuDSS", default_limits());
+            assert!(!published.exists(), "published invalid {key}");
+        }
+        // Matching copies must still satisfy the residual gate independently.
+        for key in ["max_magnetic_relative_residual_l2", "max_poisson_relative_residual_l2"] {
+            for value in [Value::Null, json!(-1.0e-12), json!(1.0)] {
+                let (_temp, native, published) = temp_roots();
+                use_native_gpu_cudss(&native, "auto");
+                rewrite_json(&native.join(solver), |doc| doc[key] = value.clone());
+                rewrite_json(&native.join(manifest), |doc| doc["diagnostics"][key] = value);
+                expect_error_contains(&native, &published, "cuDSS", default_limits());
+                assert!(!published.exists(), "published invalid {key}");
+            }
+        }
+    }
+
     #[test]
     fn accepts_gpu_cudss_auto_pbc_and_relaxed_equilibrium_while_rejecting_gpu_to_cpu_fallback() {
         let (_temp, native, published) = temp_roots();
@@ -3549,6 +3928,10 @@ mod output_publication_tests {
             magnetostatic_bc: "open".to_string(),
             pbc_axes: Vec::new(),
         });
+        collect_publish_accepted_frequency_response_artifacts(
+            &plan, &fixture_identity(), &native, &published, default_limits(),
+        ).expect_err("a forced direct solve must reject a matrix-free result");
+        use_native_gpu_cudss(&native, "gpu_sparse_direct");
         let artifacts = collect_publish_accepted_frequency_response_artifacts(
             &plan,
             &fixture_identity(),
@@ -3558,7 +3941,7 @@ mod output_publication_tests {
         )
         .expect("GPU cuDSS relaxed-equilibrium fixture should publish");
         assert_eq!(artifacts.resolved_execution_lane, "production_gpu");
-        assert_eq!(artifacts.executed_realization, "gpu_sparse_direct");
+        assert_eq!(artifacts.executed_realization, "gpu_sparse_direct_cudss");
         assert!(artifacts.equilibrium_verified);
 
         // Forced GPU must never accept a production_cpu manifest (no silent fallback)

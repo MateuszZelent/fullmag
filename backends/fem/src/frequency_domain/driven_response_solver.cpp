@@ -15316,13 +15316,18 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
                 return result.status;
             }
 
-            const std::string cudss_fields =
+            std::string cudss_fields =
                 build_cudss_success_diagnostics_fields_json(request, cudss_outcome);
             const char *operator_source = "exported_poisson_demag_sparse_blocks_cudss";
             ResponseArtifactPath manifest_path{};
             char artifact_error[128]{};
-            const FrequencyDomainStatus artifact_status =
-                write_periodic_airbox_coupled_block_artifacts(
+            // Both airbox artifacts take the effective tolerance from the solver-specific fields.
+            const bool serialized = append_format(
+                cudss_fields, artifact_error, "\"solver_relative_tolerance\":%.17g,",
+                validation_result.solver_relative_tolerance);
+            const FrequencyDomainStatus artifact_status = !serialized
+                ? FrequencyDomainStatus::artifact_error
+                : write_periodic_airbox_coupled_block_artifacts(
                     request,
                     validation_result,
                     phi_gauge_diagnostics,

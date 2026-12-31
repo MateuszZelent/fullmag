@@ -689,19 +689,52 @@ def _relaxation_contracts_passed(output):
 
 
 STORAGE_TESTS = {
-    'fullmag-session': ('docker_desktop_storage::fem_library_tests::', (
-        'loaded_executable_mapping_matches_its_open_file',
-        'restore_crash_and_gc_during_hash_require_a_stable_final_read',
-        'no_retry_for_replaced_path_permission_change_tampering_or_remap',
-        'initial_size_hash_mapping_and_execution_mode_must_match',
-    )),
-    'fullmag-api': ('development_accepted_restore::terminal_observation::tests::', (
+    'fullmag-session': (
+        'docker_desktop_storage::tests::development_receipt_allows_large_packages_but_still_bounds_reads',
+        'docker_desktop_storage::fem_library_tests::loaded_executable_mapping_matches_its_open_file',
+        'docker_desktop_storage::fem_library_tests::restore_crash_and_gc_during_hash_require_a_stable_final_read',
+        'docker_desktop_storage::fem_library_tests::no_retry_for_replaced_path_permission_change_tampering_or_remap',
+        'docker_desktop_storage::fem_library_tests::initial_size_hash_mapping_and_execution_mode_must_match',
+    ),
+    'fullmag-runner': (
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'publishes_auto_gpu_cudss_with_native_solver_provenance',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'rejects_cudss_point_and_sweep_provenance_drift',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'rejects_cudss_diagnostic_count_and_residual_drift',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'rejects_gpu_moment_residual_when_auto_resolves_to_gpu',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'requires_periodic_pairs_and_budgets_their_publication',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'rejects_replaced_links_in_verified_native_reads',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'rejects_inconsistent_gpu_cudss_evidence_before_publication',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'accepts_gpu_cudss_auto_pbc_and_relaxed_equilibrium_while_rejecting_gpu_to_cpu_fallback',
+    ),
+    'fullmag-api': (
+        'development_accepted_restore::terminal_observation::tests::'
         'private_input_rejects_unknown_and_incomplete_controls',
+        'development_accepted_restore::terminal_observation::tests::'
         'process_receipt_allows_only_supported_optional_annotation_shapes',
+        'development_accepted_restore::terminal_observation::tests::'
         'historical_terminal_observation_annotation_accepts_producer_cas_bindings',
+        'development_accepted_restore::terminal_observation::tests::'
         'historical_compute_terminal_observation_annotation_accepts_producer_cas_bindings',
+        'development_accepted_restore::terminal_observation::tests::'
         'historical_terminal_observation_annotation_rejects_partial_tampered_and_foreign_pins',
-    )),
+        'accepted_study_worker::fdm_gpu_charge::tests::'
+        'fdm_gpu_charge_rejects_unverified_publication_and_retries_incomplete_staging',
+        'worker_startup_gate::tests::runtime_children_reject_mixed_source_capsules',
+        'development_accepted_restore::tests::target_build_identity_is_the_compiled_commit_and_snapshot',
+        'router_v2::handlers::data::fields::tests::fdm_gpu_charge_zarr_resolves_saved_fields_after_solve',
+        'router_v2::handlers::data::fields::tests::fdm_gpu_charge_zarr_rejects_mismatched_metadata_or_payload',
+        'live_accepted_execution::tests::fdm_gpu_charge_defaults_preserve_authored_outputs',
+        'accepted_study_worker::completion_receipt_tests::fdm_gpu_charge_receipt_reopens_without_magnetic_steps',
+        'accepted_study_worker::fdm_gpu_charge::tests::fdm_gpu_charge_publishes_only_solver_artifacts',
+    ),
 }
 
 
@@ -1033,14 +1066,16 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
              'test_backend_shared_store', 'test_backend_auto_maintenance', 'test_backend_package_metrics',
              'test_backend_package_trial',
              'test_docker_backend_dev.BackendPackageTests.test_make_default_and_direct_install_roots_are_distinct'),
-            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', 'CARGO_INCREMENTAL=0',
-             'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', '/root/.cargo/bin/cargo', 'test', '--locked',
-             '--profile', 'backend-dev', '-p', 'fullmag-session', '--lib', 'fem_library_tests::'),
-            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG',
-             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'CARGO_INCREMENTAL=0',
-             'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', '/root/.cargo/bin/cargo', 'test', '--locked',
-             '--profile', 'backend-dev', '-j1', '-p', 'fullmag-api', '--bin', 'fullmag-api',
-             'development_accepted_restore::terminal_observation::tests::', '--', '--test-threads=1'),
+            *(('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG',
+               'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'CARGO_INCREMENTAL=0',
+               'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', '/root/.cargo/bin/cargo', 'test', '--locked',
+               '--profile', 'backend-dev', '-j1', '-p', crate, *target,
+               '--', '--test-threads=1', '--exact', *STORAGE_TESTS[crate])
+              for crate, target in (
+                  ('fullmag-session', ('--lib',)),
+                  ('fullmag-runner', ('--lib',)),
+                  ('fullmag-api', ('--bin', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker')),
+              )),
         ),
         "accepted-runtime-ownership-contracts": tuple(
             # These tests allocate private native SessionStores under TMPDIR.
@@ -1271,9 +1306,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
                 harness_error = 'Selected Rust test harness did not execute tests'
                 break
             if scope == 'storage-integrity' and '/root/.cargo/bin/cargo' in command:
-                prefix, names = STORAGE_TESTS[command[command.index('-p') + 1]]
+                names = STORAGE_TESTS[command[command.index('-p') + 1]]
                 passed = set(output.splitlines())
-                if any(f'test {prefix}{name} ... ok' not in passed for name in names):
+                if any(f'test {name} ... ok' not in passed for name in names):
                     harness_error = 'Required storage integrity regressions did not all execute and pass'
                     break
             if models and command[-1].endswith('/check_analyze_models.py'):
