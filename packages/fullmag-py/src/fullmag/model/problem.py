@@ -4418,15 +4418,14 @@ class Problem:
         )
         if lagrange and isinstance(self.study, FrequencyResponse) and (
             self.study.equilibrium_source != "relax"
-            or len(self.study.frequencies_hz) != 1
             or self.study.excitation_spatial_profile is not None
             or self.study.excitation_phase_rad != 0.0
             or self.study.damping_policy != "include"
             or not self.study.include_demag
         ):
             raise ValueError(
-                "lagrange_consistent requires equilibrium_source='relax', a single uniform RF "
-                "frequency at zero phase, damping and demagnetization"
+                "lagrange_consistent requires equilibrium_source='relax', a uniform RF "
+                "drive at zero phase, damping and demagnetization"
             )
         # The workspace carries the staged Study until the Rust materializer
         # binds each physical stage. It is not itself a time integration.

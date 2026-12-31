@@ -3771,20 +3771,6 @@ fn prepare_live_accepted_with_session_dir(
             let device = &requested_execution.device;
             let unsupported = |error: String| ApiError::unprocessable_with_code(
                 "accepted_frequency_response_unsupported", error);
-            crate::accepted_fem_frequency_response_worker::validate_plan_scope(problem, execution_plan, device)
-                .map_err(|error| unsupported(error.to_string()))?;
-            let expected_native_device = match device.as_str() {
-                "cpu" => Some("cpu"),
-                "gpu" => Some("gpu"),
-                _ => None,
-            };
-            let resolved_fr_device =
-                crate::accepted_fem_frequency_response_worker::validate_native_runtime(
-                    problem,
-                    execution_plan,
-                    expected_native_device,
-                )
-                .map_err(|error| unsupported(error.to_string()))?;
             let step = study.steps.iter_mut().find(|step| step.step_id == execution_step.step_id)
                 .ok_or_else(|| ApiError::internal("missing response step for output binding"))?;
             if crate::accepted_fem_frequency_response_worker::requires_relaxation_proof(
@@ -3809,35 +3795,34 @@ fn prepare_live_accepted_with_session_dir(
                     "accepted driven response requires Any acceptance and its captured equilibrium M0 (provided or from a preceding Relax stage), without a time-domain initial-state selector, solver profile, CUDA trace or seed".into(),
                 ));
             }
-            // Size a private preflight plan for a predecessor that has not run.
-            // Neither placeholder values nor the provided marker reach the accepted plan.
-            let awaiting_relaxation =
-                plan.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
-            let expand_p2 = plan.fe_order == 2
-                && plan.equilibrium_magnetization.len() == plan.mesh.nodes.len()
-                && step.inputs.iter().any(|input| {
-                    input.required && matches!(
-                        &input.source,
-                        fullmag_authoring::StudyInputSource::StepOutput { port, .. }
-                            if port == "final_state"
-                    )
-                });
-            let preflight_plan = if awaiting_relaxation || expand_p2 {
-                let mut sizing_plan = plan.clone();
-                if awaiting_relaxation && !plan.is_lagrange_consistent() {
-                    sizing_plan.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
-                }
-                if expand_p2 {
-                    let space = fullmag_runner::p2_magnetization_space(&plan.mesh)
-                        .map_err(|error| unsupported(error.message))?;
-                    sizing_plan.equilibrium_magnetization =
-                        space.expand_initial(&plan.equilibrium_magnetization)
-                            .map_err(|error| unsupported(error.message))?;
-                }
-                std::borrow::Cow::Owned(sizing_plan)
-            } else {
-                std::borrow::Cow::Borrowed(plan)
+            // Scope and runtime resolution both inspect the P2 coefficient count.
+            // Use the same private layout as resource admission, after checking the dependency.
+            let preview = crate::accepted_fem_frequency_response_worker::live_preflight_plan(
+                execution_plan, &step.inputs,
+            ).map_err(|error| unsupported(error.to_string()))?;
+            crate::accepted_fem_frequency_response_worker::validate_plan_scope(problem, &preview, device)
+                .map_err(|error| unsupported(error.to_string()))?;
+            let expected_native_device = match device.as_str() {
+                "cpu" => Some("cpu"),
+                "gpu" => Some("gpu"),
+                _ => None,
             };
+            let resolved_fr_device =
+                crate::accepted_fem_frequency_response_worker::validate_native_runtime(
+                    problem,
+                    &preview,
+                    expected_native_device,
+                )
+                .map_err(|error| unsupported(error.to_string()))?;
+            let fullmag_ir::BackendPlanIR::FemFrequencyResponse(response) = &preview.backend_plan else {
+                return Err(ApiError::internal("missing response preview"));
+            };
+            let mut preflight_plan = std::borrow::Cow::Borrowed(response);
+            if response.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+                && !response.is_lagrange_consistent()
+            {
+                preflight_plan.to_mut().equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+            }
             let estimate = crate::accepted_fem_frequency_response_worker::preflight_live_resources(
                 &preflight_plan, &step.inputs,
             ).map_err(|error| unsupported(error.to_string()))?;
