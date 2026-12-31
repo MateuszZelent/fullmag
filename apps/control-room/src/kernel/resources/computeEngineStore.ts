@@ -14,6 +14,13 @@ interface RemoteEngineStoreEntry {
   version: number;
   snapshot: RemoteEngineStoreSnapshot;
   listeners: Set<() => void>;
+  poll?: {
+    readonly handle: string | null;
+    readonly interval: number;
+    readonly maxAttempts: number;
+    subscribers: number;
+    stop(): void;
+  };
 }
 
 export const DEFAULT_SNAPSHOT: RemoteEngineStoreSnapshot = {
@@ -33,6 +40,47 @@ export function getStoreEntry(api: object): RemoteEngineStoreEntry {
     remoteEngineStoreByApi.set(api, entry);
   }
   return entry;
+}
+
+// The header and the open dialog observe the same account. Keep one timer,
+// retry budget and in-flight read until the last observer leaves.
+export function subscribeToEnginePoll(
+  api: object, handle: string | null, interval: number, maxAttempts: number,
+  fetchSnapshot: (signal: AbortSignal) => Promise<void>,
+) {
+  const entry = getStoreEntry(api);
+  if (!entry.poll || entry.poll.handle !== handle || entry.poll.interval !== interval ||
+      entry.poll.maxAttempts !== maxAttempts) {
+    entry.poll?.stop();
+    const controller = new AbortController();
+    let attempts = 0;
+    let pending = false;
+    const timer = window.setInterval(async () => {
+      if (pending) return;
+      if (++attempts >= maxAttempts) window.clearInterval(timer);
+      pending = true;
+      try {
+        await fetchSnapshot(controller.signal);
+      } finally {
+        pending = false;
+      }
+    }, interval);
+    entry.poll = {
+      handle, interval, maxAttempts, subscribers: 0,
+      stop() {
+        window.clearInterval(timer);
+        controller.abort();
+      },
+    };
+  }
+  const poll = entry.poll;
+  poll.subscribers++;
+  return () => {
+    if (--poll.subscribers === 0 && entry.poll === poll) {
+      poll.stop();
+      delete entry.poll;
+    }
+  };
 }
 
 export function updateStoreEntry(api: object, patch: Partial<RemoteEngineStoreSnapshot>): void {

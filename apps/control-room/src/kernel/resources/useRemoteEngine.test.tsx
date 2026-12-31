@@ -137,6 +137,52 @@ describe("useRemoteEngine strict MicroLab opt-in", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("shares the two automatic account checks between the header and the open dialog", async () => {
+    vi.useFakeTimers();
+    microLabEnabledMock = true;
+    sessionHandle = "locked-session";
+    stateMock.mockResolvedValue({
+      policy: createDefaultRemoteEnginePolicy(FALLBACK_STAGE_CATALOG),
+      auth_preflight: { signed_in: false }, locked_sessions: ["study"], reservations: [], runs: [],
+    });
+    container = document.createElement("div");
+    root = createRoot(container);
+    await act(async () => root?.render(<><Probe label="chip" /><Probe label="dialog" /></>));
+    stateMock.mockClear();
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(stateMock).toHaveBeenCalledTimes(1);
+    await act(async () => root?.render(<Probe label="chip" />));
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(stateMock).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps a shared status read alive until its last subscriber leaves", async () => {
+    vi.useFakeTimers();
+    microLabEnabledMock = true;
+    sessionHandle = "shared-session";
+    stateMock.mockResolvedValue({
+      policy: createDefaultRemoteEnginePolicy(FALLBACK_STAGE_CATALOG),
+      auth_preflight: { signed_in: true }, reservations: [],
+      runs: [{ runner_id: "runner", status: "running", current_stage_status: "running" }],
+    });
+    container = document.createElement("div");
+    root = createRoot(container);
+    await act(async () => root?.render(<><Probe key="chip" label="chip" /><Probe key="dialog" label="dialog" /></>));
+    stateMock.mockClear().mockImplementation(() => new Promise(() => {}));
+    await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+    expect(stateMock).toHaveBeenCalledTimes(1);
+    const signal = stateMock.mock.calls[0][1] as AbortSignal;
+    await act(async () => root?.render(<><Probe key="dialog" label="dialog" /></>));
+    await act(async () => { await vi.advanceTimersByTimeAsync(24_000); });
+    expect(stateMock).toHaveBeenCalledTimes(1);
+    expect(signal.aborted).toBe(false);
+    await act(async () => root?.unmount());
+    root = null;
+    expect(signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("resumes polling after one anonymous state and drops the task on sign out", async () => {
     vi.useFakeTimers();
     microLabEnabledMock = true;

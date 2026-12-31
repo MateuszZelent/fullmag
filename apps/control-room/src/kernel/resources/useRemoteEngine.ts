@@ -31,6 +31,7 @@ import {
   DEFAULT_SNAPSHOT,
   getStoreEntry,
   isEngineRunActive,
+  subscribeToEnginePoll,
   updateStoreEntry,
 } from "./computeEngineStore";
 
@@ -65,6 +66,7 @@ function useEngineSnapshot(
 }
 
 function useActiveEnginePolling(
+  api: object | undefined,
   enabled: boolean,
   sessionHandle: string | null,
   state: RemoteEngineStateResource | null,
@@ -82,25 +84,9 @@ function useActiveEnginePolling(
   const interval = recheck ? 15_000 : onlyRunningRunners ? 12_000 : 3_500;
 
   useEffect(() => {
-    if (!enabled || (!active && !recheck)) return;
-    let attempts = 0;
-    const controller = new AbortController();
-    let pending = false;
-    const timer = window.setInterval(async () => {
-      if (pending) return;
-      if (recheck && ++attempts >= 2) window.clearInterval(timer);
-      pending = true;
-      try {
-        await fetchSnapshot(controller.signal);
-      } finally {
-        pending = false;
-      }
-    }, interval);
-    return () => {
-      window.clearInterval(timer);
-      controller.abort();
-    };
-  }, [active, enabled, fetchSnapshot, interval, recheck]);
+    if (!api || !enabled || (!active && !recheck)) return;
+    return subscribeToEnginePoll(api, sessionHandle, interval, recheck ? 2 : Infinity, fetchSnapshot);
+  }, [active, api, enabled, fetchSnapshot, interval, recheck, sessionHandle]);
 }
 
 export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
@@ -167,7 +153,9 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     return () => controller.abort();
   }, [enabled, remoteEngineApi, microLabEnabled, fetchSnapshot]);
 
-  useActiveEnginePolling(enabled && microLabEnabled && pollActive, sessionHandle, state, fetchSnapshot);
+  useActiveEnginePolling(
+    remoteEngineApi, enabled && microLabEnabled && pollActive, sessionHandle, state, fetchSnapshot,
+  );
 
   const updatePolicy = useCallback(
     async (policy: RemoteEnginePolicy): Promise<RemoteEngineStateResource | null> => {
