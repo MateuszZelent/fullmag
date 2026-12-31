@@ -1489,6 +1489,8 @@ describe("FooterTelemetry", () => {
           stages: [{
             converged: false, index: 0, kind: "frequency_response",
             label: "Stage 2", stage_id: "rf", status: state,
+            progress_percent: 42, progress_label: "solving frequency point",
+            progress_detail: "frequency point 2/3; completed=1; f=2.000000 GHz; GMRES iteration=4",
           }],
           total_stages: 1,
         },
@@ -1499,7 +1501,7 @@ describe("FooterTelemetry", () => {
     expect(completed.frequencyDomainProgress).toMatchObject({
       state: "completed", percent: 100, pointLabel: "point 1/1", frequencyLabel: "14.263 GHz",
     });
-    expect(completed.metrics.map((metric) => metric.value).join(" ")).not.toMatch(/waiting|running|pending/i);
+    expect(completed.metrics.map((metric) => metric.value).join(" ")).not.toMatch(/waiting|running|pending|solving|GMRES/i);
     const sweep = renderStage("completed", {
       ...result,
       payload: {
@@ -1510,12 +1512,15 @@ describe("FooterTelemetry", () => {
     expect(sweep.frequencyDomainProgress).toMatchObject({
       solutionLabel: "solution 3/3", frequencyLabel: null, rangeLabel: "2.000-4.000 GHz",
     });
-    const fresh = renderStage("completed", null, {
+    const previous = {
       ...progress, complete: true, state: "completed", completed_frequency_points: 4,
       total_frequency_points: 4, current_frequency_hz: 5e9, written_frequency_point_artifacts: 4,
+    };
+    const delayed = renderStage("completed", result, previous);
+    expect(delayed.frequencyDomainProgress).toMatchObject({
+      solutionLabel: "solution 1/1", frequencyLabel: "14.263 GHz", phaseLabel: null,
     });
-    expect(fresh.frequencyDomainProgress?.solutionLabel).toBe("solution 4/4");
-    expect(fresh.frequencyDomainProgress?.frequencyLabel).toBe("5.000 GHz");
+    expect(renderStage("completed", null, previous).frequencyDomainProgress?.frequencyLabel).toBeNull();
 
     for (const other of [
       null, { ...result, run_id: "previous" }, { ...result, stage_id: "other" },
@@ -1528,8 +1533,15 @@ describe("FooterTelemetry", () => {
       expect(strip?.detail).not.toMatch(/waiting|running|pending|14\.263/i);
     }
     for (const state of ["failed", "cancelled"]) {
-      const strip = renderStage(state, result).frequencyDomainProgress;
-      expect(strip).toMatchObject({ state, percent: null, pointLabel: null, frequencyLabel: null });
+      const model = renderStage(state, result, {
+        ...progress, state: "interrupted", completed_frequency_points: 1, total_frequency_points: 3,
+      });
+      const strip = model.frequencyDomainProgress;
+      expect(model.metrics.map((metric) => metric.value).join(" ")).not.toMatch(/solving|42%|GMRES/);
+      expect(strip).toMatchObject({
+        state, percent: null, pointLabel: "1/3 completed", frequencyLabel: null, solverLabel: null,
+      });
+      expect(strip?.detail).toContain("1/3 completed");
       expect(strip?.detail).not.toMatch(/waiting|running|pending|14\.263/i);
     }
   });

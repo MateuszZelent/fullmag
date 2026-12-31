@@ -779,7 +779,9 @@ function buildEigensolveTelemetry(
   nowMs: number | null,
   resolvedDevice: string | null = null,
 ) {
-  const { record } = stage;
+  const record = isFrequencyResponseStageKind(stage.kind) && isTerminalFooterSolverState(stage.record.status)
+    ? { ...stage.record, progress_label: null, progress_detail: null, progress_percent: null }
+    : stage.record;
   const state = record.status;
   const label = state.charAt(0).toUpperCase() + state.slice(1);
   const reason = record.state_transition_reason ?? record.reason ?? null;
@@ -1061,6 +1063,9 @@ function buildFrequencyDomainProgress({
     null;
   const stageIsFrequencyResponse = isFrequencyResponseStageKind(stageKind);
   const stageIsEigenmodes = isEigenmodesStageKind(stageKind);
+  if (stageIsFrequencyResponse && activeStage && isTerminalFooterSolverState(activeStage.status)) {
+    return terminalSweepProgress(activeStage, stageExecution, responseSweep);
+  }
   const responseHasProgress =
     responseProgress &&
     (responseProgress.total_frequency_points > 0 ||
@@ -1072,21 +1077,10 @@ function buildFrequencyDomainProgress({
   }
 
   const usesResponseProgress = stageIsFrequencyResponse || !stageIsEigenmodes;
-  // Stage execution and progress refresh independently. A late live sample
-  // must not reopen a terminal stage or describe a different sweep.
-  const terminalState = stageIsFrequencyResponse && activeStage && isTerminalFooterSolverState(activeStage.status)
-    ? activeStage.status
-    : null;
-  const activeResponseProgress =
-    usesResponseProgress && (!terminalState || responseProgress?.state === terminalState)
-      ? responseProgress
-      : null;
-  const published = terminalState === "completed" && !activeResponseProgress?.complete
-    ? completedSweepPoints(responseSweep, stageExecution, activeStage?.stage_id)
-    : null;
-  const activeResponseSweep = terminalState ? published : usesResponseProgress ? responseSweep : null;
-  const total = published?.frequencies_hz.length ?? activeResponseProgress?.total_frequency_points ?? null;
-  const completed = published?.frequencies_hz.length ?? activeResponseProgress?.completed_frequency_points ?? null;
+  const activeResponseProgress = usesResponseProgress ? responseProgress : null;
+  const activeResponseSweep = usesResponseProgress ? responseSweep : null;
+  const total = activeResponseProgress?.total_frequency_points ?? null;
+  const completed = activeResponseProgress?.completed_frequency_points ?? null;
   const parsedStageProgress = parseFrequencyResponseStageDetail(
     activeStage?.progress_detail,
   );
@@ -1108,11 +1102,9 @@ function buildFrequencyDomainProgress({
     typeof completed === "number" && typeof total === "number" && total > 0
       ? (completed / total) * 100
       : null;
-  const percent = terminalState === "completed"
-    ? 100
-    : stageIsFrequencyResponse
-      ? (jsonOverallPercent ?? stagePercent ?? completedOnlyPercent)
-      : (stagePercent ?? jsonOverallPercent ?? completedOnlyPercent);
+  const percent = stageIsFrequencyResponse
+    ? (jsonOverallPercent ?? stagePercent ?? completedOnlyPercent)
+    : (stagePercent ?? jsonOverallPercent ?? completedOnlyPercent);
   const activeDetail =
     activeStage?.progress_detail ?? activeStage?.progress_label ?? null;
   const pointLabel = stageIsEigenmodes
@@ -1122,7 +1114,7 @@ function buildFrequencyDomainProgress({
     : (parsedStageProgress.pointLabel ??
       (typeof completed === "number" && typeof total === "number" && total > 0
         ? `point ${Math.min(completed + 1, total)}/${total}`
-        : stageIsFrequencyResponse && !terminalState
+        : stageIsFrequencyResponse
           ? "waiting for first point"
           : null));
   const rangeLabel =
@@ -1133,13 +1125,11 @@ function buildFrequencyDomainProgress({
     typeof activeResponseProgress?.current_frequency_hz === "number" &&
     Number.isFinite(activeResponseProgress.current_frequency_hz)
       ? activeResponseProgress.current_frequency_hz
-      : published?.frequencies_hz.length === 1
-        ? published.frequencies_hz[0]
-        : parsedStageProgress.frequencyHz;
+      : parsedStageProgress.frequencyHz;
   const frequencyLabel =
     currentFrequencyHz !== null
       ? formatFrequencyGHz(currentFrequencyHz)
-      : stageIsFrequencyResponse && !terminalState
+      : stageIsFrequencyResponse
         ? "pending"
         : null;
   const solverLabel = stageIsEigenmodes
@@ -1167,7 +1157,7 @@ function buildFrequencyDomainProgress({
     parsedStageProgress.modeLabel ??
     frequencyProgressDemagModeLabel(activeResponseProgress) ??
     frequencyProgressJsonDemagModeLabel(activeResponseProgress?.progress_json);
-  const waitingDetail = stageIsFrequencyResponse && !terminalState
+  const waitingDetail = stageIsFrequencyResponse
     ? "waiting for first frequency point"
     : null;
   const normalizedActiveDetail =
@@ -1194,7 +1184,7 @@ function buildFrequencyDomainProgress({
       ].filter((part): part is string => Boolean(part));
 
   const resolvedState =
-    terminalState ?? activeResponseProgress?.state ?? activeStage?.status ?? "running";
+    activeResponseProgress?.state ?? activeStage?.status ?? "running";
   const effectivePercent =
     percent !== null
       ? Math.round(percent)
@@ -1217,7 +1207,7 @@ function buildFrequencyDomainProgress({
   return {
     detail:
       detailParts.join(" · ") ||
-      (resolvedState === "completed" ? "Completed" : terminalState ? fallbackStateLabel : "stage progress pending"),
+      (resolvedState === "completed" ? "Completed" : "stage progress pending"),
     frequencyLabel,
     modeLabel,
     modesLabel: parsedEigenProgress?.modesLabel ?? null,
@@ -1242,6 +1232,53 @@ function buildFrequencyDomainProgress({
         ? "Demag frequency sweep"
         : "Frequency response",
   };
+}
+
+// A stage can finish before the progress resource refreshes. The latter
+// carries no run or stage identity, so only use the published sweep here.
+function terminalSweepProgress(
+  stage: StageExecutionResource["stages"][number],
+  execution: StageExecutionResource | null | undefined,
+  sweep: unknown,
+): FooterFrequencyDomainProgress {
+  const state = stage.status;
+  const complete = state === "completed";
+  const published = complete ? completedSweepPoints(sweep, execution, stage.stage_id) : null;
+  const count = published?.frequencies_hz.length;
+  const rangeLabel = frequencyRangeLabel(published);
+  const frequencyLabel = published && count === 1
+    ? formatFrequencyGHz(published.frequencies_hz[0])
+    : null;
+  const pointLabel = count
+    ? `point ${count}/${count}`
+    : complete ? null : interruptedPointCount(stage.progress_detail);
+  const solutionLabel = frequencyProgressSolutionLabel(pointLabel);
+  const label = complete ? "Completed" : state === "cancelled" ? "Cancelled" : "Failed";
+  return {
+    detail: [label, solutionLabel ?? pointLabel, rangeLabel].filter(Boolean).join(" · "),
+    frequencyLabel,
+    modeLabel: null,
+    percent: complete ? 100 : null,
+    percentLabel: complete ? "100%" : label,
+    phaseLabel: null,
+    pointLabel,
+    rangeLabel,
+    residualLabel: null,
+    solutionLabel,
+    solveLabel: null,
+    solverLabel: null,
+    state,
+    title: "Frequency response",
+  };
+}
+
+function interruptedPointCount(detail: string | null | undefined): string | null {
+  // The live point index is an attempt, not a count of successful solves.
+  const total = Number(detail?.match(/frequency point\s+\d+\/(\d+)/i)?.[1]);
+  const done = Number(detail?.match(/\bcompleted=(\d+)\b/i)?.[1]);
+  return Number.isSafeInteger(done) && Number.isSafeInteger(total) && done < total
+    ? `${done}/${total} completed`
+    : null;
 }
 
 function completedSweepPoints(
