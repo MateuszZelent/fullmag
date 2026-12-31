@@ -9,6 +9,8 @@ można też wybrać **Add FMR field sweep** w etapach Study. Zmiana silnika na
 FEM P1 i przejście na tryb ścisły z podwójną precyzją wymagają potwierdzenia.
 
 W **Compute Engine → Study Sweep** wybiera się wykonanie lokalne albo PCSS.
+Po wyłączeniu MicroLab przycisk **Local sweep** na pasku narzędzi otwiera
+panel wykonania lokalnego dla sceny z aktywną pętlą.
 Podgląd planu podaje pasma, liczbę zadań i dopuszczoną współbieżność.
 Najpierw można policzyć jedno pole w trybie pilotowym. Pełny przebieg ma
 następujące zależności.
@@ -80,6 +82,29 @@ sesji. Dla tworzonych przez ten interfejs rezerwacji PCSS klient sprawdza
 zakresy 10–128 CPU i 24–1024 GiB. Komunikację sprawdzono na lokalnym
 serwerze HTTP. Mechanizm rezerwacji i opóźnienia rzeczywistej kolejki
 Slurm wymagają osobnego pomiaru na PCSS.
+
+### Planowanie po pilotażu
+
+Seria zlecana jako pula PCSS dopuszcza 10–256 CPU oraz 24–2048 GB na
+wykonawcę. To odrębne żądanie od rezerwacji pojedynczego `RemoteEngine`.
+Przed rezerwacją warto sprawdzić w planie liczbę pasm, węzłów i pamięć
+oraz uruchomić pierwsze pole jako pilota. Wykonuje on relaksację i wszystkie
+pasma pierwszej wizyty na jednym wykonawcy. Nie daje pomiaru czasu w kolejce.
+
+Dla mapy planista korzysta z osobnych czasów relaksacji i każdego pasma.
+Przydziela zadania w kolejności puli do najwcześniej wolnego wykonawcy
+z zachowaniem zależności. Nowe pole może rozpocząć relaksację zaraz po
+poprzedniej. Liczbę wykonawców ograniczają żądanie, graf i limit puli.
+Przy tym samym czasie planista wybiera mniejszą alokację. Lokalny pilot
+potwierdza tylko jeden slot. Bieżące możliwości równoległego wykonania
+lokalnego sprawdza ponownie pełny podgląd planu.
+
+Dla syntetycznego pilota z relaksacją 2 s i pasmami 10 s i 8 s oczekiwane
+czasy dla dwóch pól to 40, 22, 18 i 14 s przy limitach od 1 do 4 wykonawców.
+To kontrola algorytmu szacowania. Pomiary na PCSS wymagałyby osobnego
+uruchomienia. Oszacowanie zakłada podobny koszt kolejnych pól i pasm.
+Brak czasu zadania oraz przekroczenie limitu 1000 zadań w pełnej puli
+wykluczają rekomendację.
 
 ## Odczyt i wznowienie
 
@@ -196,6 +221,47 @@ Czasy pochodzą z różnicy znaczników utworzenia i zakończenia polecenia w AP
 Uwzględniają przygotowanie i publikację oraz obciążenie równoległą kompilacją.
 Pomiary nie wyznaczają przyspieszenia względem pojedynczego pasma.
 
+### Szerokość linii i faza
+
+| Pole w mT | Maksimum w GHz | FWHM w MHz | Moduł podatności w maksimum | Faza podatności w rad |
+|---:|---:|---:|---:|---:|
+| 30 | 1,85 | 50,67 | 219,30 | −1,479 |
+| 29 | 1,81 | 50,93 | 222,02 | −1,378 |
+
+Szerokość wyznaczono między przecięciami połowy mocy maksymalnej z odcinkami
+łączącymi sąsiednie próbki. Krok 10 MHz daje około pięciu punktów na szerokość
+linii. Różnicy 0,26 MHz nie należy interpretować jako wykazanej zmiany
+szerokości bez zagęszczenia siatki częstotliwości.
+
+Faza FMR jest argumentem podatności rzutowanej na wymuszenie.
+Pole `response_phase` oznacza fazę lokalnej składowej o największej
+amplitudzie. Ta składowa może się zmienić wraz z częstotliwością. Dla
+602 próbek odtworzono `response_phase` z wektorów zespolonych oraz
+potwierdzono zgodność mocy z częścią urojoną podatności przy polu 1 A/m.
+
+### Koszt czterech pasm na CPU
+
+W kolumnie „Szablon” podano liczbę próbek z ustawioną flagą
+`operator_template_reused`, a w kolumnie „Poprzednik” liczbę odwołań
+do poprzedniej częstotliwości w `sweep_reuse.warm_start`.
+W każdej z 598 referencji częstotliwość kątowa wskazuje poprzednią
+próbkę tego samego pasma. Flaga opisuje dostępny wektor początkowy.
+Solver może go odrzucić po sprawdzeniu reszty.
+
+| Pole w mT | Pasmo w GHz | Próbki | Iteracje GMRES | Maks. na próbkę | Szablon | Poprzednik | Wynik w bajtach |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 30 | 1,00–2,50 | 151 | 10187 | 116 | 151 | 150 | 12532893 |
+| 30 | 2,51–4,00 | 150 | 9474 | 117 | 150 | 149 | 12419683 |
+| 29 | 1,00–2,50 | 151 | 10312 | 116 | 151 | 150 | 12496127 |
+| 29 | 2,51–4,00 | 150 | 9394 | 117 | 150 | 149 | 12403065 |
+
+Łącznie wykonano 39 367 iteracji. Suma długości plików czterech katalogów
+wyników RF wynosi 49 851 768 bajtów. Zapisane stany przekazywane w CAS
+zajmują odpowiednio 360 367 i 367 216 bajtów. Te liczby nie obejmują
+narzutu transportu sieciowego. Dla tej samej liczby próbek binarny
+komunikat mapy ma tylko 7858 bajtów. Zawiera nagłówek, osie, moc i maskę.
+Pełne wektory magnetyzacji są nadal dostępne w wynikach solvera.
+
 ### Integracja sesji i planu
 
 Pierwsze zgłoszenie do lokalnej puli wykryło niezgodność kontraktu.
@@ -213,6 +279,98 @@ W kolejnej próbie worker odrzucił pojedynczy etap oznaczony jako
 planu worker otrzymuje samodzielny etap w formacie `study_pipeline.v1`,
 a autorski graf pozostaje w wersji v3. Próba zatrzymała się przed pierwszą
 relaksacją i mapa zachowała wszystkie 602 oznaczenia braku wyniku.
+
+### Wykonanie automatyczne i wznowienie z mapy częściowej
+
+W podglądzie działającego API pilot miał 3 zadania, a pełna mapa 6.
+Próbne podanie 100 000 węzłów i 8 GiB dało 12 pasm na pole i 26 zadań.
+Każdy podział zachował ciągłość wszystkich 301 indeksów. Podany rozmiar
+siatki służył do weryfikacji planu, nie był rozmiarem obliczanego modelu.
+
+Przy lokalnym żądaniu dwóch wykonawców budżet grupy pozwolił na jeden
+(`local_runtime_shared_cpu_or_budget`). Pula
+`6f84c845-b4d3-4869-8400-840a41b328cb` opublikowała kolejno 151 i 301
+zbieżnych próbek. Podczas odbioru drugiej relaksacji zapis w magazynie
+sesji zablokował natychmiastowy odczyt. W tej generacji pozostało 301
+prawidłowych próbek i 301 braków. Każdy brak miał maskę 0 oraz wartość NaN.
+
+Po zwolnieniu wykonawcy wywołano `POST …/runs/{pool_id}/retry` z pustym
+obiektem. Nowa pula `dd0711cb-39b5-4fbd-b8e0-309d792a9871` otrzymała
+tylko trzy zadania drugiej wizyty. Relaksacja trwała 18,5 s, a jej dwa
+pasma 84,4 i 91,5 s. Zakończyły się po jednej próbie. Wiersz pierwszej
+wizyty i jego manifest pozostały identyczne. Oryginalna mapa częściowa
+nie została nadpisana. Po wznowieniu wszystkie 602 próbki miały maskę 1.
+W obu generacjach pierwszego wiersza porównano też skróty danych.
+Osie, moce oraz maska z binarnego API odpowiadały dokładnie zapisowi Zarr.
+
+| Pole w mT | Maksimum FEM i wzoru w GHz | Moc FEM w MW/m³ | FWHM FEM w MHz | Faza w rad | Maks. błąd podatności | Maks. błąd mocy |
+|---:|---:|---:|---:|---:|---:|---:|
+| 50 | 1,43 | 2,76331 | 57,844 | −1,63546 | 0,00792% | 0,00614% |
+| 80 | 2,26 | 2,77146 | 91,086 | −1,61281 | 0,01142% | 0,01020% |
+
+Błędy w tabeli odniesiono do maksimum odpowiedniej wielkości we wzorze
+jednorodnym. Dla kontroli czasowej względne błędy zespolonej podatności
+wyniosły 0,00794% oraz 0,01138%. Oba maksima leżą na przewidzianych
+próbkach. Największa różnica szerokości połówkowej wyniosła 0,0094 MHz.
+
+W automatycznym teście porównano pliki sześciu zadań. Wszystkie 342
+wektory na wyjściu pierwszej relaksacji zgadzały się dokładnie z wejściem
+drugiej. Po zmianie pola stan końcowy uległ zmianie. Każde z czterech
+pasm otrzymało 342 wektory swojej równowagi, właściwe pole, skrót
+artefaktu i identyfikator producenta. Weryfikacja obejmuje mapę wznowioną
+w wersji `07b96fee3f797009e28a4cad2ce6c31acd484545`.
+
+Podczas odczytu zaakceptowanego wyniku serwer czeka teraz do 4 s
+na zwolnienie blokady zapisu. Czekanie odbywa się w wątku blokującym.
+Nie powoduje ponownego zlecenia obliczeń. Konflikt po upływie limitu
+i błąd uszkodzonego deskryptora pozostają widoczne w API.
+
+### Czy wynik zależy od miejsca podziału pasma
+
+Dla pierwszego pola modelu kontrolnego porównano 151 + 150 punktów
+z niezależnym pilotem `740545cb-0b50-4aac-a5dc-7af7722a6b5c`
+o podziale 76 + 75 + 75 + 75. Wykonano pięć zadań po jednej próbie.
+Osie, skrót równowagi i 342 wektory były identyczne. Identyfikatory
+wykonań były różne. Wszystkie 301 próbek pilota miały maskę 1.
+Odpowiedź binarna API była zgodna z Zarr.
+
+W dodatkowym teście przyjęto próg 0,2% maksimum **każdego pasma**
+w podziale 151 + 150. Dla każdej wielkości porównano największy moduł
+różnicy z największym modułem tej wielkości w danym zakresie.
+
+| Zakres w GHz | Różnica mocy względem maksimum | Różnica podatności względem maksimum | Największa różnica mocy względem wartości lokalnej |
+|---|---:|---:|---:|
+| 1,00–2,50 | 0,00287% | 0,00297% | 0,2534% |
+| 2,51–4,00 | **0,52922%** | 0,02814% | **0,8335%** |
+| 1,00–4,00 | 0,00287% | 0,00297% | 0,8335% |
+
+Przy domyślnym `solver_rtol=1e-3` słabsze pasmo **nie spełniło kryterium
+dla mocy**. Przy 3,26 GHz, na początku ostatniej części podziału,
+otrzymano 4086,249 i 4052,189 W/m³. Obie reszty względne, 0,000904
+oraz 0,000734, mieściły się w tolerancji. Przy 2,50 i 2,51 GHz
+różnice mocy względem maksimum całego wiersza wyniosły odpowiednio
+0,0000346% i 0%. Reszta układu liniowego nie daje bezpośrednio
+oszacowania względnego błędu mocy w słabym ogonie widma.
+
+### Kontrola w przeglądarce
+
+W zarządzanej próbie `43dced8fd94d497fbecd8670b3384f66` otwarto w Control
+Room lokalny plan i wznowioną mapę 2 × 301. Zaznaczenie kolejno 2,50
+i 2,51 GHz na drugim polu pokazało wartości mocy zgodne z binarnym API
+po zaokrągleniu do czterech cyfr znaczących. Przekroje zawierały 301
+i 2 punkty. Wszystkie 602 komórki miały status poprawny. Tożsamość
+sesji i model pozostały bez zmian. Ten sam widoczny canvas zachował
+kontekst WebGL2 i niezerowy bufor rysowania. Test korzystał z bieżącego
+frontendu i API z wersji `07b96fee3f797009e28a4cad2ce6c31acd484545`.
+Nie wysyłał zadań do obliczeń ani nie logował się do MicroLab.
+
+### Sprawdzenie operatorów CPU i GPU
+
+W zarządzanej próbie `4d4ada39affc48a2be31596998b2c263` przeszły
+testy wymuszonej odpowiedzi FEM na CPU i GPU, w tym cuDSS oraz projekcji
+Kryłowa w problemie Floqueta na RTX 4080 SUPER (CUDA `89-real`).
+Pełne mapy w tym raporcie obliczono na CPU. Testy operatora nie określają
+czasu przebiegu całej mapy na GPU ani przyspieszenia na wielu urządzeniach.
 
 ### Przypadek natywny i wektor początkowy
 
