@@ -2059,16 +2059,12 @@ fn fem_engine_kind(engine: dispatch::FemEngine) -> fem::engine::FemEngineKind {
 fn resolve_fem_frequency_response_use_gpu(
     problem: &ProblemIR,
     response: &fullmag_ir::FemFrequencyResponsePlanIR,
-) -> bool {
+) -> Result<bool, RunError> {
     match response.requested_device {
-        fullmag_ir::ExecutionDevice::Gpu => true,
-        fullmag_ir::ExecutionDevice::Cpu => false,
+        fullmag_ir::ExecutionDevice::Gpu => Ok(true),
+        fullmag_ir::ExecutionDevice::Cpu => Ok(false),
         fullmag_ir::ExecutionDevice::Auto => {
-            frequency_response::production_gpu_frequency_response_rejection_reason(response)
-                .is_none()
-                && dispatch::resolve_fem_engine_with_trail(problem)
-                    .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu))
-                    .unwrap_or(false)
+            dispatch::resolve_auto_frequency_response_use_gpu(problem, response)
         }
     }
 }
@@ -5258,10 +5254,10 @@ fn run_planned_problem_with_artifact_context(
                     .expect("FEM stage context");
             let coupled_resolution =
                 resolve_fem_coupled_frequency_response_engine(problem, response)?;
-            let resolved_use_gpu = coupled_resolution
-                .as_ref()
-                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu))
-                .or_else(|| Some(resolve_fem_frequency_response_use_gpu(problem, response)));
+            let resolved_use_gpu = Some(match &coupled_resolution {
+                Some(resolution) => resolution.engine == dispatch::FemEngine::NativeGpu,
+                None => resolve_fem_frequency_response_use_gpu(problem, response)?,
+            });
             let bound_gpu = if should_bind_fem_frequency_response_gpu(response, resolved_use_gpu) {
                 solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
             } else {
@@ -6041,10 +6037,10 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::FemFrequencyResponse(response) => {
             let coupled_resolution =
                 resolve_fem_coupled_frequency_response_engine(problem, response)?;
-            let resolved_use_gpu = coupled_resolution
-                .as_ref()
-                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu))
-                .or_else(|| Some(resolve_fem_frequency_response_use_gpu(problem, response)));
+            let resolved_use_gpu = Some(match &coupled_resolution {
+                Some(resolution) => resolution.engine == dispatch::FemEngine::NativeGpu,
+                None => resolve_fem_frequency_response_use_gpu(problem, response)?,
+            });
             let bound_gpu = if should_bind_fem_frequency_response_gpu(response, resolved_use_gpu) {
                 solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
             } else {
@@ -7066,10 +7062,10 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::FemFrequencyResponse(response) => {
             let coupled_resolution =
                 resolve_fem_coupled_frequency_response_engine(problem, response)?;
-            let resolved_use_gpu = coupled_resolution
-                .as_ref()
-                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu))
-                .or_else(|| Some(resolve_fem_frequency_response_use_gpu(problem, response)));
+            let resolved_use_gpu = Some(match &coupled_resolution {
+                Some(resolution) => resolution.engine == dispatch::FemEngine::NativeGpu,
+                None => resolve_fem_frequency_response_use_gpu(problem, response)?,
+            });
             let bound_gpu = if should_bind_fem_frequency_response_gpu(response, resolved_use_gpu) {
                 solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
             } else {
@@ -8381,7 +8377,7 @@ pub fn resolve_planned_runtime_engine(
             })
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
-            let use_gpu = resolve_fem_frequency_response_use_gpu(problem, response);
+            let use_gpu = resolve_fem_frequency_response_use_gpu(problem, response)?;
             let (engine_id, engine_label, accelerator) =
                 fem_frequency_response_runtime_engine_info(use_gpu);
             Ok(RuntimeEngineInfo {
@@ -8690,7 +8686,7 @@ pub fn resolve_planned_runtime_capabilities(
             Ok(fem_spectral_artifact_capabilities("fem_waveguide_orbit.v1"))
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
-            let engine = if resolve_fem_frequency_response_use_gpu(problem, response) {
+            let engine = if resolve_fem_frequency_response_use_gpu(problem, response)? {
                 dispatch::FemEngine::NativeGpu
             } else {
                 dispatch::FemEngine::CpuNative
@@ -9839,10 +9835,11 @@ mod tests {
     use std::fs;
     #[cfg(not(feature = "fem-gpu"))]
     use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::solver_runtime::selection::{
+        FemSelectionEnvGuard, FEM_SELECTION_ENV_LOCK as ENV_LOCK,
+    };
 
     fn relaxation_study(
         algorithm: fullmag_ir::RelaxationAlgorithmIR,
@@ -12167,6 +12164,7 @@ mod tests {
 
     #[test]
     fn fem_topology_guard_allows_tetrahedral_plan_at_capability_boundary() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
         let problem = fem_frequency_response_validation_problem(vec![1.0e9]);
         let mut plan = fullmag_plan::plan(&problem)
             .expect("tetrahedral FEM frequency-response fixture should plan");
@@ -14415,6 +14413,220 @@ mod tests {
         assert_eq!(fallback.reason, "native_fem_gpu_unavailable");
     }
 
+    /// A frequency response with `auto` in its plan that the production GPU
+    /// solver cannot run, because of its element order.
+    fn auto_frequency_response_without_gpu_support(
+    ) -> (fullmag_ir::ProblemIR, fullmag_ir::ExecutionPlanIR) {
+        let problem = fem_frequency_response_validation_problem(vec![1.0e9]);
+        let mut plan = fullmag_plan::plan(&problem).expect("frequency response should plan");
+        let response = topology_guard_frequency_plan_mut(&mut plan);
+        assert_eq!(response.requested_device, fullmag_ir::ExecutionDevice::Auto);
+        response.fe_order = 2;
+        (problem, plan)
+    }
+
+    /// What a route selects for a FEM plan when a GPU is usable. Only the
+    /// registry route names a runtime family.
+    fn selected_fem_gpu_engine(family: Option<&str>) -> dispatch::DispatchEngineResolution {
+        dispatch::DispatchEngineResolution {
+            engine: dispatch::DispatchEngine::Fem(dispatch::FemEngine::NativeGpu),
+            fallback: None,
+            runtime_family: family.map(str::to_string),
+            worker: family.map(str::to_string),
+            resolved_backend: "fem".to_string(),
+            resolved_device: "gpu".to_string(),
+            resolved_precision: "double".to_string(),
+            fem_crossover_decision: None,
+        }
+    }
+
+    const EXPLICIT_FEM_GPU_ENVIRONMENTS: [(&str, &str); 3] = [
+        ("FULLMAG_FEM_EXECUTION", "gpu"),
+        ("FULLMAG_FEM_EXECUTION", "cuda"),
+        ("FULLMAG_FEM_ALL_IN_GPU", "1"),
+    ];
+
+    #[test]
+    fn auto_frequency_response_takes_the_cpu_only_for_an_effective_auto_request() {
+        let (authored, mut plan) = auto_frequency_response_without_gpu_support();
+        let response = topology_guard_frequency_plan_mut(&mut plan);
+        let reason =
+            frequency_response::production_gpu_frequency_response_rejection_reason(response)
+                .expect("the production GPU solver supports P1 meshes only");
+        let assert_refused = |error: RunError, source: &str| {
+            for part in [source, reason, "fallback=none"] {
+                assert!(error.message.contains(part), "{part}: {}", error.message);
+            }
+        };
+
+        for mode in [
+            fullmag_ir::ExecutionMode::Strict,
+            fullmag_ir::ExecutionMode::Extended,
+            fullmag_ir::ExecutionMode::Hybrid,
+        ] {
+            let mut problem = authored.clone();
+            problem.validation_profile.execution_mode = mode;
+            let mut launched = problem.clone();
+            launched.problem_meta.runtime_metadata.insert(
+                "runtime_device_override".to_string(),
+                json!({"device": "gpu", "source": "managed_launcher"}),
+            );
+
+            // The registry route and the direct route end with the same step.
+            for family in [Some("fem-gpu"), None] {
+                {
+                    let _env = FemSelectionEnvGuard::pin(&[]);
+                    let resolved = dispatch::apply_frequency_response_gpu_limits(
+                        &problem,
+                        response,
+                        selected_fem_gpu_engine(family),
+                    )
+                    .expect("an effective auto request may use the CPU");
+                    assert_eq!(
+                        resolved.engine,
+                        dispatch::DispatchEngine::Fem(dispatch::FemEngine::CpuNative)
+                    );
+                    assert_eq!(resolved.resolved_device, "cpu");
+                    assert_eq!(resolved.runtime_family, None);
+                    assert_eq!(resolved.worker, None);
+                    let fallback = resolved.fallback.expect("the fallback must stay visible");
+                    assert!(fallback.occurred);
+                    assert_eq!(fallback.reason, reason);
+                    assert_eq!(
+                        fallback.original_engine,
+                        "fem_frequency_response_production_gpu"
+                    );
+                    assert_eq!(
+                        fallback.fallback_engine,
+                        "fem_frequency_response_production_cpu"
+                    );
+
+                    let error = dispatch::apply_frequency_response_gpu_limits(
+                        &launched,
+                        response,
+                        selected_fem_gpu_engine(family),
+                    )
+                    .expect_err("a launcher GPU request must not take the CPU");
+                    assert_refused(error, "launcher or execution plan (device=gpu)");
+                }
+                for variable in EXPLICIT_FEM_GPU_ENVIRONMENTS {
+                    let _env = FemSelectionEnvGuard::pin(&[variable]);
+                    let error = dispatch::apply_frequency_response_gpu_limits(
+                        &problem,
+                        response,
+                        selected_fem_gpu_engine(family),
+                    )
+                    .expect_err("a GPU environment must not take the CPU");
+                    assert_refused(
+                        error,
+                        "environment (FULLMAG_FEM_EXECUTION or FULLMAG_FEM_ALL_IN_GPU)",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frequency_response_run_never_turns_a_gpu_request_into_a_cpu_run() {
+        let (problem, mut plan) = auto_frequency_response_without_gpu_support();
+        let response = topology_guard_frequency_plan_mut(&mut plan);
+        {
+            let _env = FemSelectionEnvGuard::pin(&[]);
+            assert!(!resolve_fem_frequency_response_use_gpu(&problem, response)
+                .expect("an effective auto request may use the CPU"));
+        }
+        for variable in EXPLICIT_FEM_GPU_ENVIRONMENTS {
+            let _env = FemSelectionEnvGuard::pin(&[variable]);
+            response.fe_order = 2;
+            let error = resolve_fem_frequency_response_use_gpu(&problem, response)
+                .expect_err("the production GPU solver cannot run this plan");
+            assert!(
+                error.message.contains("cannot run this plan"),
+                "{}",
+                error.message
+            );
+            // The GPU solver supports this plan. Without a usable GPU the
+            // request is an error, with one the run uses it.
+            response.fe_order = 1;
+            assert!(!matches!(
+                resolve_fem_frequency_response_use_gpu(&problem, response),
+                Ok(false)
+            ));
+        }
+    }
+
+    #[test]
+    fn frequency_response_gpu_limits_keep_bound_and_coupled_plans() {
+        let (problem, mut plan) = auto_frequency_response_without_gpu_support();
+        let response = topology_guard_frequency_plan_mut(&mut plan);
+        let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", "gpu")]);
+
+        // The coupled solver has its own GPU lane and its own limits.
+        response.include_mechanics = true;
+        let resolved = dispatch::apply_frequency_response_gpu_limits(
+            &problem,
+            response,
+            selected_fem_gpu_engine(None),
+        )
+        .expect("the limits of the magnetic solver do not apply to a coupled plan");
+        assert_eq!(
+            resolved.engine,
+            dispatch::DispatchEngine::Fem(dispatch::FemEngine::NativeGpu)
+        );
+        // An `auto` coupled plan keeps the GPU too, so the report matches the run.
+        {
+            drop(_env);
+            let _auto = FemSelectionEnvGuard::pin(&[]);
+            let resolved = dispatch::apply_frequency_response_gpu_limits(
+                &problem,
+                response,
+                selected_fem_gpu_engine(None),
+            )
+            .expect("the limits of the magnetic solver do not apply to a coupled plan");
+            assert_eq!(
+                resolved.engine,
+                dispatch::DispatchEngine::Fem(dispatch::FemEngine::NativeGpu)
+            );
+            assert!(resolved.fallback.is_none());
+        }
+        let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", "gpu")]);
+        response.include_mechanics = false;
+
+        // The executor checks the limits of a plan that is bound to the GPU.
+        response.requested_device = fullmag_ir::ExecutionDevice::Gpu;
+        let resolved = dispatch::apply_frequency_response_gpu_limits(
+            &problem,
+            response,
+            selected_fem_gpu_engine(None),
+        )
+        .expect("a bound plan keeps its engine");
+        assert_eq!(
+            resolved.engine,
+            dispatch::DispatchEngine::Fem(dispatch::FemEngine::NativeGpu)
+        );
+        assert!(resolve_fem_frequency_response_use_gpu(&problem, response)
+            .expect("a plan bound to the GPU needs no probe"));
+        response.requested_device = fullmag_ir::ExecutionDevice::Cpu;
+        assert!(!resolve_fem_frequency_response_use_gpu(&problem, response)
+            .expect("a plan bound to the CPU needs no probe"));
+    }
+
+    #[test]
+    fn exported_request_of_a_bound_frequency_response_ignores_the_environment() {
+        let (mut problem, mut plan) = auto_frequency_response_without_gpu_support();
+        problem.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Extended;
+        for (device, environment, expected) in [
+            (fullmag_ir::ExecutionDevice::Gpu, "cpu", "gpu"),
+            (fullmag_ir::ExecutionDevice::Cpu, "gpu", "cpu"),
+            (fullmag_ir::ExecutionDevice::Auto, "cpu", "cpu"),
+        ] {
+            topology_guard_frequency_plan_mut(&mut plan).requested_device = device;
+            let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", environment)]);
+            let request = artifacts::effective_execution_request(&problem, &plan);
+            assert_eq!(request.device, expected, "{device:?} {environment}");
+        }
+    }
+
     #[test]
     fn resolved_fallback_is_attached_to_execution_provenance_before_artifacts() {
         let fallback = ResolvedFallback {
@@ -15112,6 +15324,7 @@ mod tests {
     #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_plan_runs_dense_validation_and_writes_response_bundle() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
         let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
         problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
@@ -15296,6 +15509,7 @@ mod tests {
     #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_planned_callback_reports_dense_validation_progress() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
         let mut problem = fem_frequency_response_validation_problem(vec![1.0e9, 2.0e9]);
         if let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut problem.study {
@@ -15335,6 +15549,7 @@ mod tests {
     #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_dmi_rejects_dense_validation_fallback() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
         let mut problem = fem_frequency_response_validation_problem(vec![1.0e9]);
         problem.energy_terms = vec![
             fullmag_ir::EnergyTermIR::Exchange,
@@ -15451,6 +15666,7 @@ mod tests {
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain support"]
     fn fem_frequency_response_exchange_zeeman_runs_native_production_cpu() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
         let mut problem = fem_frequency_response_validation_problem(vec![0.15915494309189535]);
         const MU0: f64 = 4.0 * std::f64::consts::PI * 1.0e-7;
         problem.energy_terms = vec![
@@ -15526,6 +15742,7 @@ mod tests {
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain DMI support"]
     fn fem_frequency_response_bulk_dmi_runs_native_production_cpu() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
         let mut problem = fem_frequency_response_validation_problem(vec![0.15915494309189535]);
         problem.energy_terms = vec![
             fullmag_ir::EnergyTermIR::Exchange,
@@ -15594,6 +15811,7 @@ mod tests {
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain DMI support"]
     fn fem_frequency_response_interfacial_dmi_runs_native_production_cpu() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
         let mut problem = fem_frequency_response_validation_problem(vec![0.15915494309189535]);
         problem.energy_terms = vec![
             fullmag_ir::EnergyTermIR::Exchange,
@@ -15671,6 +15889,7 @@ mod tests {
     #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_interrupt_before_first_point_writes_cancelled_manifest() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
         let mut problem = fem_frequency_response_validation_problem(vec![1.0e9, 2.0e9, 3.0e9]);
         if let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut problem.study {

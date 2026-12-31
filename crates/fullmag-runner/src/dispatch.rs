@@ -8,7 +8,14 @@
 //! Reads `FULLMAG_FEM_EXECUTION` env var:
 //! - `auto` (default): use native FEM GPU when available, else MFEM/libCEED/hypre CPU FEM
 //! - `cpu`: force MFEM/libCEED/hypre CPU FEM
-//! - `gpu`: force native FEM GPU, fail if unavailable
+//! - `gpu` (alias `cuda`): force native FEM GPU, fail if unavailable
+//!
+//! The effective device request decides. An effective GPU request runs on the
+//! GPU or fails, in every execution mode; only `auto` may resolve to the CPU
+//! (ADR 0021). In strict mode the GPU request of a FEM script wins over the
+//! environment. In extended and hybrid mode a live `FULLMAG_FEM_EXECUTION` of
+//! `cpu` or `auto` replaces that request, with a warning, unless the plan is
+//! bound to a device.
 
 use fullmag_ir::{
     BackendPlanIR, ExecutionMode, ExecutionPlanIR, FdmFftPlanIR, FdmPlanIR, FdmEigenPlanIR, FemEigenPlanIR,
@@ -58,10 +65,11 @@ use crate::solver_runtime::fem_crossover::resolve_auto_fem_plan_device;
 use crate::solver_runtime::selection::all_in_gpu_fem_required;
 pub(crate) use crate::solver_runtime::selection::{
     all_in_gpu_fem_env_requested, effective_fem_device_request,
-    effective_fem_device_request_for_plan, fem_gpu_execution_forced,
-    reject_frozen_spins_cuda_execution, reject_frozen_spins_cuda_plan_execution,
-    reject_frozen_spins_fem_execution, reject_frozen_spins_fem_plan_execution, resolve_fdm_engine,
-    resolve_fdm_engine_for_plan_with_trail, resolve_fdm_engine_with_trail,
+    effective_fem_device_request_for_plan, fem_device_requested_by_environment,
+    fem_gpu_execution_forced, frequency_response_bound_device, reject_frozen_spins_cuda_execution,
+    reject_frozen_spins_cuda_plan_execution, reject_frozen_spins_fem_execution,
+    reject_frozen_spins_fem_plan_execution, resolve_fdm_engine,
+    resolve_fdm_engine_for_plan_with_trail, resolve_fdm_engine_with_trail, runtime_device_override,
 };
 #[cfg(test)]
 pub(crate) use crate::solvers::fdm::execute::execute_fdm;
@@ -890,46 +898,90 @@ fn resolve_fem_engine_with_effective_request(
 ) -> Result<EngineResolution<FemEngine>, RunError> {
     apply_runtime_gpu_index(problem, "fem");
     let fe_order = runtime_fem_order(problem);
-    let (policy, env_override) = effective_fem_execution_policy(problem, policy);
+    let (policy, env_override) = effective_fem_execution_policy(problem, policy)?;
 
     let availability = native_fem::native_availability();
     resolve_fem_engine_with_availability(problem, &policy, env_override, fe_order, &availability)
 }
 
-fn effective_fem_execution_policy(problem: &ProblemIR, requested_policy: &str) -> (String, bool) {
-    let ir_policy = runtime_fem_policy(problem);
-    let strict_gpu = strict_fem_gpu_requested(problem);
-    match std::env::var("FULLMAG_FEM_EXECUTION") {
-        Ok(env_val) if strict_gpu && !fem_policy_requires_gpu(&env_val) => {
+/// Final device policy of a FEM run, and whether the environment selected it.
+///
+/// `requested_policy` is the canonical effective request. For an unbound run
+/// it already contains the environment, the managed launcher and the script.
+/// A certified mixed topology binds its plan to one device instead. A later
+/// change of the environment must not move such a plan to the other lane, so
+/// this function never applies the environment to it a second time.
+///
+/// Two explicit requests that contradict each other are an error: a launcher
+/// that selects the CPU for a GPU script, and a GPU environment for a plan
+/// that is bound to the CPU.
+fn effective_fem_execution_policy(
+    problem: &ProblemIR,
+    requested_policy: &str,
+) -> Result<(String, bool), RunError> {
+    crate::solver_runtime::selection::require_known_fem_environment()?;
+    let env_override = fem_device_requested_by_environment();
+    // Canonical live request: it maps the alias `cuda` to `gpu` and lets
+    // FULLMAG_FEM_ALL_IN_GPU win over FULLMAG_FEM_EXECUTION.
+    let live_policy = effective_fem_device_request(problem);
+    if strict_fem_gpu_requested(problem) {
+        if env_override && !fem_policy_requires_gpu(&live_policy) {
             runtime_warn_once(&format!(
-                "ignoring FULLMAG_FEM_EXECUTION={} because ProblemIR requests device=gpu in strict execution mode",
-                env_val
+                "ignoring FULLMAG_FEM_EXECUTION={live_policy} because ProblemIR requests device=gpu in strict execution mode"
             ));
-            ("gpu".to_string(), false)
         }
-        Ok(env_val) => {
-            if env_val != ir_policy {
-                let message = format!(
-                    "FULLMAG_FEM_EXECUTION={} overrides script runtime_selection.device={}",
-                    env_val, ir_policy
-                );
-                runtime_warn_once(&message);
-            }
-            (env_val, true)
-        }
-        Err(_) if all_in_gpu_fem_env_requested() => ("all_in_gpu".to_string(), true),
-        // `requested_policy` is already the canonical effective request. In
-        // the plan-aware path it includes a managed launcher override and,
-        // for a certified mixed-topology plan, the device bound to the plan.
-        // Falling back to the raw ProblemIR policy here silently discarded
-        // that request and could select the GPU lane for a CPU-bound stage.
-        Err(_) => (requested_policy.to_string(), false),
+        return Ok(("gpu".to_string(), false));
     }
+    // Only the live process environment may move a GPU script to the CPU.
+    if !env_override
+        && runtime_fem_policy(problem) == "gpu"
+        && runtime_device_override(problem) == Some("cpu")
+    {
+        return Err(RunError {
+            message: "execution_intent_conflict: script runtime_selection.device=gpu: FEM GPU execution was requested, but the launcher selected device=cpu (runtime_device_override); start the launcher with device=gpu, or set device=auto or device=cpu in the script; fallback=none".to_string(),
+        });
+    }
+    if requested_policy != "auto" && requested_policy != live_policy {
+        if fem_policy_requires_gpu(&live_policy) {
+            return Err(RunError {
+                message: format!(
+                    "{}: FEM GPU execution was requested, but the execution plan is bound to device={requested_policy}; fallback=none",
+                    explicit_fem_gpu_request_source(problem, env_override)
+                ),
+            });
+        }
+        if live_policy != "auto" {
+            runtime_warn_once(&format!(
+                "ignoring device={live_policy} because the execution plan is bound to device={requested_policy}"
+            ));
+        }
+        return Ok((requested_policy.to_string(), false));
+    }
+    let script_policy = runtime_fem_policy(problem);
+    if env_override && live_policy != script_policy {
+        runtime_warn_once(&format!(
+            "environment device={live_policy} (FULLMAG_FEM_EXECUTION or FULLMAG_FEM_ALL_IN_GPU) overrides script runtime_selection.device={script_policy}"
+        ));
+    }
+    Ok((live_policy, env_override))
 }
 
 fn strict_fem_gpu_requested(problem: &ProblemIR) -> bool {
     problem.validation_profile.execution_mode == fullmag_ir::ExecutionMode::Strict
         && runtime_device(problem).is_some_and(|device| matches!(device, "gpu" | "cuda"))
+}
+
+/// Name the source of an explicit FEM GPU request for a fail-closed error.
+fn explicit_fem_gpu_request_source(problem: &ProblemIR, env_override: bool) -> &'static str {
+    if strict_fem_gpu_requested(problem) {
+        "script runtime_selection.device=gpu (strict ProblemIR)"
+    } else if env_override {
+        "environment (FULLMAG_FEM_EXECUTION or FULLMAG_FEM_ALL_IN_GPU)"
+    } else if runtime_fem_policy(problem) == "gpu" {
+        "script runtime_selection.device=gpu"
+    } else {
+        "launcher or execution plan (device=gpu)"
+    }
 }
 
 fn native_fem_cpu_unavailable_error(
@@ -1012,45 +1064,31 @@ fn fem_plan_is_mtj_coupled(plan: &FemPlanIR) -> bool {
             .is_some_and(|cert| !cert.scalar_potential_tie_pairs.is_empty())
 }
 
-fn require_forced_mtj_fem_gpu_no_fallback(
+/// Last check of a FEM plan resolution: an explicit GPU request must not end
+/// on another engine, whichever branch selected that engine (ADR 0021).
+fn require_forced_fem_gpu_no_fallback(
     plan: Option<&FemPlanIR>,
-    requested_device: &str,
+    forced_gpu: bool,
     resolved_engine: FemEngine,
     fallback: Option<&ResolvedFallback>,
 ) -> Result<(), RunError> {
-    if plan.is_some_and(fem_plan_is_mtj_coupled)
-        && fem_plan_gpu_request_is_forced(requested_device)
-        && resolved_engine != FemEngine::NativeGpu
-    {
-        return Err(RunError {
-            message: format!(
-                "mtj_forced_gpu_fallback_forbidden: forced GPU requested for FEM MTJ plan cannot fall back to CPU ({})",
-                fallback
-                    .map(|f| f.message.as_str())
-                    .unwrap_or("native FEM GPU unavailable")
-            ),
-        });
+    if !forced_gpu || resolved_engine == FemEngine::NativeGpu {
+        return Ok(());
     }
-    Ok(())
-}
-
-fn fem_gpu_min_nodes_threshold() -> Option<usize> {
-    match std::env::var("FULLMAG_FEM_GPU_MIN_NODES") {
-        Ok(raw) => match raw.trim().parse::<usize>() {
-            Ok(0) => None,
-            Ok(value) => Some(value),
-            Err(_) => None,
-        },
-        Err(_) => None,
-    }
-}
-
-fn should_fallback_to_cpu_for_small_fem_gpu(plan: &FemPlanIR) -> Option<usize> {
-    if fem_gpu_execution_forced() {
-        return None;
-    }
-    let min_nodes = fem_gpu_min_nodes_threshold()?;
-    (plan.mesh.nodes.len() < min_nodes).then_some(min_nodes)
+    let reason = fallback
+        .map(|f| f.message.as_str())
+        .unwrap_or("native FEM GPU unavailable");
+    let message = if plan.is_some_and(fem_plan_is_mtj_coupled) {
+        format!(
+            "mtj_forced_gpu_fallback_forbidden: forced GPU requested for FEM MTJ plan cannot fall back to CPU ({reason})"
+        )
+    } else {
+        format!(
+            "native FEM GPU execution was requested, but the run resolved to {} ({reason}); fallback=none",
+            fem_engine_id(resolved_engine)
+        )
+    };
+    Err(RunError { message })
 }
 
 fn apply_fem_gpu_plan_constraints(
@@ -1104,41 +1142,19 @@ fn apply_fem_gpu_plan_constraints(
                 FEM_GPU_RK_PLAN_INELIGIBLE_FALLBACK_REASON,
                 message,
             ));
-            return Ok(FemPlanEngineResolution {
-                engine: resolution.engine,
-                fallback: resolution.fallback,
-                fem_crossover_decision,
-            });
         }
     }
 
-    // GPU admission policy must not invent or overwrite an already resolved CPU fallback.
-    if resolution.engine == FemEngine::NativeGpu {
-        if let Some(min_nodes) = should_fallback_to_cpu_for_small_fem_gpu(plan) {
-            if forced_gpu {
-                return Err(RunError {
-                    message: format!(
-                        "native FEM GPU execution was requested, but plan has {} nodes below FULLMAG_FEM_GPU_MIN_NODES={} (fallback_reason=fem_gpu_small_mesh_policy)",
-                        plan.mesh.nodes.len(),
-                        min_nodes
-                    ),
-                });
-            }
-            let message = format!(
-                "FEM plan has {} nodes, below FULLMAG_FEM_GPU_MIN_NODES={} — falling back to MFEM/libCEED/hypre CPU FEM engine",
-                plan.mesh.nodes.len(),
-                min_nodes
-            );
-            resolution.engine = FemEngine::CpuNative;
-            resolution.fallback = Some(runtime_fallback(
-                fem_engine_id(FemEngine::NativeGpu),
-                fem_engine_id(FemEngine::CpuNative),
-                "fem_gpu_small_mesh_policy",
-                message,
-            ));
-        }
-    }
-
+    // The published decision names the engine that runs, not the preferred one.
+    let resolved_device = match resolution.engine {
+        FemEngine::NativeGpu => "gpu",
+        FemEngine::CpuNative => "cpu",
+    };
+    let fem_crossover_decision = reconcile_pinned_fem_crossover_decision(
+        fem_crossover_decision,
+        resolved_device,
+        resolution.fallback.as_ref(),
+    );
     Ok(FemPlanEngineResolution {
         engine: resolution.engine,
         fallback: resolution.fallback,
@@ -1167,9 +1183,11 @@ fn resolve_fem_engine_with_availability(
     fe_order: u32,
     availability: &native_fem::GpuAvailability,
 ) -> Result<EngineResolution<FemEngine>, RunError> {
-    let strict_gpu = strict_fem_gpu_requested(problem);
-    let policy = if strict_gpu { "gpu" } else { policy };
-    let forced_gpu = env_override || strict_gpu;
+    let policy = if strict_fem_gpu_requested(problem) {
+        "gpu"
+    } else {
+        policy
+    };
     if has_any_antenna_field_source(problem) {
         if fem_policy_requires_gpu(policy) {
             return Err(RunError {
@@ -1210,38 +1228,19 @@ fn resolve_fem_engine_with_availability(
                 fallback: None,
             })
         }
+        // An explicit GPU request resolves to the GPU or fails, in every
+        // execution mode (ADR 0021). This arm must not return the CPU engine.
         "gpu" | "all_in_gpu" => {
             if !availability.native_fem_gpu_available {
-                if forced_gpu {
-                    Err(RunError {
-                        message: format!(
-                            "{} requested FEM GPU execution, but the native FEM GPU backend is not available: {}",
-                            if strict_gpu { "strict ProblemIR" } else { "FULLMAG_FEM_EXECUTION=gpu" },
-                            availability.reason,
-                        ),
-                    })
-                } else {
-                    if !availability.native_fem_cpu_available {
-                        return Err(native_fem_cpu_unavailable_error(
-                            availability,
-                            "non-forced FEM GPU fallback",
-                        ));
-                    }
-                    let message = format!(
-                        "script requested FEM GPU execution, but the native FEM GPU backend is not available: {} — falling back to MFEM/libCEED/hypre CPU FEM engine",
-                        availability.reason
-                    );
-                    runtime_warn_once(&message);
-                    Ok(EngineResolution {
-                        engine: FemEngine::CpuNative,
-                        fallback: Some(runtime_fallback(
-                            fem_engine_id(FemEngine::NativeGpu),
-                            fem_engine_id(FemEngine::CpuNative),
-                            "native_fem_gpu_unavailable",
-                            message,
-                        )),
-                    })
-                }
+                Err(RunError {
+                    message: format!(
+                        "{} requested FEM GPU execution, but the native FEM GPU backend is not available: {}; \
+                         an explicit GPU request never falls back to the CPU, \
+                         select device=cpu, or device=auto outside strict mode, to allow a CPU run",
+                        explicit_fem_gpu_request_source(problem, env_override),
+                        availability.reason,
+                    ),
+                })
             } else if !availability.native_fem_gpu_full_demag_available
                 && crate::solver_runtime::selection::fem_problem_uses_demag(problem)
             {
@@ -1252,37 +1251,15 @@ fn resolve_fem_engine_with_availability(
                     ),
                 })
             } else if fe_order != 1 {
-                if forced_gpu {
-                    Err(RunError {
-                        message: format!(
-                            "forced FEM GPU execution requested native FEM GPU execution, \
-                             but the current native backend supports fe_order=1 only \
-                             (requested order={}, fallback_reason=fem_gpu_fe_order_unsupported)",
-                            fe_order
-                        ),
-                    })
-                } else {
-                    if !availability.native_fem_cpu_available {
-                        return Err(native_fem_cpu_unavailable_error(
-                            availability,
-                            "FEM GPU fe_order fallback",
-                        ));
-                    }
-                    let message = format!(
-                        "native FEM GPU backend currently supports fe_order=1 only; falling back to MFEM/libCEED/hypre CPU FEM for requested fe_order={} (fallback_reason=fem_gpu_fe_order_unsupported)",
+                Err(RunError {
+                    message: format!(
+                        "{}: native FEM GPU execution was requested, but the current native backend \
+                         supports fe_order=1 only (requested order={}, \
+                         fallback_reason=fem_gpu_fe_order_unsupported)",
+                        explicit_fem_gpu_request_source(problem, env_override),
                         fe_order
-                    );
-                    runtime_warn_once(&message);
-                    Ok(EngineResolution {
-                        engine: FemEngine::CpuNative,
-                        fallback: Some(runtime_fallback(
-                            fem_engine_id(FemEngine::NativeGpu),
-                            fem_engine_id(FemEngine::CpuNative),
-                            "fem_gpu_fe_order_unsupported",
-                            message,
-                        )),
-                    })
-                }
+                    ),
+                })
             } else {
                 Ok(EngineResolution {
                     engine: FemEngine::NativeGpu,
@@ -1381,15 +1358,22 @@ fn resolve_fem_engine_with_registry(
     plan: Option<&FemPlanIR>,
     preview_enabled: bool,
 ) -> Result<DispatchEngineResolution, RunError> {
+    let requested_device = plan.map_or_else(
+        || effective_fem_device_request(problem),
+        |plan| effective_fem_device_request_for_plan(problem, plan),
+    );
+    resolve_fem_device_with_registry(problem, registry, requested_device, plan, preview_enabled)
+}
+
+fn resolve_fem_device_with_registry(
+    problem: &ProblemIR,
+    registry: &RuntimeRegistry,
+    requested_device: String,
+    plan: Option<&FemPlanIR>,
+    preview_enabled: bool,
+) -> Result<DispatchEngineResolution, RunError> {
     apply_runtime_gpu_index(problem, "fem");
-    let requested_device = if strict_fem_gpu_requested(problem) {
-        "gpu".to_string()
-    } else {
-        plan.map_or_else(
-            || effective_fem_device_request(problem),
-            |plan| effective_fem_device_request_for_plan(problem, plan),
-        )
-    };
+    let (requested_device, _) = effective_fem_execution_policy(problem, &requested_device)?;
     let forced_device = requested_device != "auto";
     let fem_crossover_decision = plan
         .filter(|_| !forced_device)
@@ -1591,7 +1575,12 @@ fn resolve_fem_engine_with_registry(
         }
     }
 
-    require_forced_mtj_fem_gpu_no_fallback(plan, &requested_device, engine, fallback.as_ref())?;
+    require_forced_fem_gpu_no_fallback(
+        plan,
+        fem_plan_gpu_request_is_forced(&requested_device),
+        engine,
+        fallback.as_ref(),
+    )?;
     let fem_crossover_decision = reconcile_pinned_fem_crossover_decision(
         fem_crossover_decision,
         &resolved.device,
@@ -1660,6 +1649,91 @@ fn planned_fem_eigen_dispatch_resolution(
         resolved_precision: precision.to_string(),
         fem_crossover_decision: None,
     })
+}
+
+/// CPU fallback of a FEM frequency response with `auto` in its plan, or `None`
+/// when the plan can stay on the GPU.
+///
+/// The planner writes `auto` when neither the script nor the launcher names a
+/// device. The environment can still ask for the GPU after that. The effective
+/// request decides (ADR 0021): a GPU request stops with the reason before the
+/// calculation, and only `auto` takes the CPU.
+fn auto_frequency_response_cpu_fallback(
+    problem: &ProblemIR,
+    response: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<Option<ResolvedFallback>, RunError> {
+    if response.requested_device != fullmag_ir::ExecutionDevice::Auto {
+        return Ok(None);
+    }
+    // The reasons below are limits of the magnetic production solver. A plan with
+    // mechanics runs on the coupled solver, which checks its own limits.
+    if response.include_mechanics || response.mechanical_plan.is_some() {
+        return Ok(None);
+    }
+    let Some(reason) =
+        crate::frequency_response::production_gpu_frequency_response_rejection_reason(response)
+    else {
+        return Ok(None);
+    };
+    let (policy, env_override) =
+        effective_fem_execution_policy(problem, &effective_fem_device_request(problem))?;
+    if !fem_policy_requires_gpu(&policy) {
+        return Ok(Some(runtime_fallback(
+            "fem_frequency_response_production_gpu",
+            "fem_frequency_response_production_cpu",
+            reason,
+            format!("Auto FEM frequency response fell back from GPU to CPU: {reason}"),
+        )));
+    }
+    Err(RunError {
+        message: format!(
+            "{}: FEM GPU execution was requested, but the production GPU frequency response cannot run this plan: {reason}; fallback=none",
+            explicit_fem_gpu_request_source(problem, env_override)
+        ),
+    })
+}
+
+/// Last step of the registry route and of the direct route of a FEM frequency
+/// response: the limits of the production GPU solver.
+pub(crate) fn apply_frequency_response_gpu_limits(
+    problem: &ProblemIR,
+    response: &fullmag_ir::FemFrequencyResponsePlanIR,
+    mut resolved: DispatchEngineResolution,
+) -> Result<DispatchEngineResolution, RunError> {
+    if resolved.engine != DispatchEngine::Fem(FemEngine::NativeGpu) {
+        return Ok(resolved);
+    }
+    if let Some(fallback) = auto_frequency_response_cpu_fallback(problem, response)? {
+        resolved.engine = DispatchEngine::Fem(FemEngine::CpuNative);
+        resolved.resolved_device = "cpu".to_string();
+        resolved.runtime_family = None;
+        resolved.worker = None;
+        if resolved.fallback.is_none() {
+            resolved.fallback = Some(fallback);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Whether a FEM frequency response with `auto` in its plan runs on the GPU.
+///
+/// An effective GPU request returns the error of the resolver. An effective
+/// `auto` takes the CPU after any such error, and the CPU solver then reports
+/// a missing CPU backend itself.
+pub(crate) fn resolve_auto_frequency_response_use_gpu(
+    problem: &ProblemIR,
+    response: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<bool, RunError> {
+    if auto_frequency_response_cpu_fallback(problem, response)?.is_some() {
+        return Ok(false);
+    }
+    let (policy, _) =
+        effective_fem_execution_policy(problem, &effective_fem_device_request(problem))?;
+    match resolve_fem_engine_with_trail(problem) {
+        Ok(resolution) => Ok(resolution.engine == FemEngine::NativeGpu),
+        Err(error) if fem_policy_requires_gpu(&policy) => Err(error),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Resolve the runtime against an already materialized execution plan.
@@ -1745,35 +1819,17 @@ pub(crate) fn resolve_with_registry_for_plan(
                 }
             }
             BackendPlanIR::FemFrequencyResponse(response) => {
-                let mut resolved = resolve_fem_engine_with_registry(
+                let requested_device = frequency_response_bound_device(response)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| effective_fem_device_request(problem));
+                let resolved = resolve_fem_device_with_registry(
                     problem,
                     registry,
-                    explicit_selection,
+                    requested_device,
                     None,
                     false,
                 )?;
-                if response.requested_device == fullmag_ir::ExecutionDevice::Auto
-                    && matches!(resolved.engine, DispatchEngine::Fem(FemEngine::NativeGpu))
-                {
-                    if let Some(reason) = crate::frequency_response::production_gpu_frequency_response_rejection_reason(response) {
-                        resolved.engine = DispatchEngine::Fem(FemEngine::CpuNative);
-                        resolved.resolved_device = "cpu".to_string();
-                        resolved.runtime_family = None;
-                        resolved.worker = None;
-                        if resolved.fallback.is_none() {
-                            resolved.fallback = Some(crate::types::ResolvedFallback {
-                                occurred: true,
-                                original_engine: "fem_frequency_response_production_gpu".to_string(),
-                                fallback_engine: "fem_frequency_response_production_cpu".to_string(),
-                                reason: reason.to_string(),
-                                message: format!(
-                                    "Auto FEM frequency response fell back from GPU to CPU: {reason}"
-                                ),
-                            });
-                        }
-                    }
-                }
-                Ok(resolved)
+                apply_frequency_response_gpu_limits(problem, response, resolved)
             }
             BackendPlanIR::FemWaveguideOrbit(_) => {
                 resolve_fem_nonlinear_orbit_runtime(problem, Some(registry))
@@ -1886,26 +1942,14 @@ pub(crate) fn resolve_with_registry_for_plan(
                 resolve_fem_nonlinear_orbit_runtime(problem, None)
             }
             BackendPlanIR::FemFrequencyResponse(response) => {
-                let mut resolution = resolve_fem_engine_with_trail(problem)?;
-                if response.requested_device == fullmag_ir::ExecutionDevice::Auto
-                    && resolution.engine == FemEngine::NativeGpu
-                {
-                    if let Some(reason) = crate::frequency_response::production_gpu_frequency_response_rejection_reason(response) {
-                        resolution.engine = FemEngine::CpuNative;
-                        if resolution.fallback.is_none() {
-                            resolution.fallback = Some(crate::types::ResolvedFallback {
-                                occurred: true,
-                                original_engine: "fem_frequency_response_production_gpu".to_string(),
-                                fallback_engine: "fem_frequency_response_production_cpu".to_string(),
-                                reason: reason.to_string(),
-                                message: format!(
-                                    "Auto FEM frequency response fell back from GPU to CPU: {reason}"
-                                ),
-                            });
-                        }
+                let resolution = match frequency_response_bound_device(response) {
+                    Some(device) => {
+                        reject_frozen_spins_fem_execution(problem)?;
+                        resolve_fem_engine_with_effective_request(problem, device)?
                     }
-                }
-                Ok(DispatchEngineResolution {
+                    None => resolve_fem_engine_with_trail(problem)?,
+                };
+                let resolved = DispatchEngineResolution {
                     engine: DispatchEngine::Fem(resolution.engine),
                     fallback: resolution.fallback,
                     runtime_family: None,
@@ -1917,7 +1961,8 @@ pub(crate) fn resolve_with_registry_for_plan(
                     },
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,
-                })
+                };
+                apply_frequency_response_gpu_limits(problem, response, resolved)
             }
             BackendPlanIR::FdmEigen(fdm_eigen) => {
                 crate::fdm::spectral::validate_fdm_eigen_execution_support(fdm_eigen)?;
@@ -2039,6 +2084,20 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     plan: &FemPlanIR,
     preview_enabled: bool,
 ) -> Result<FemPlanEngineResolution, RunError> {
+    resolve_fem_engine_for_plan_with_availability(
+        problem,
+        plan,
+        preview_enabled,
+        &native_fem::native_availability(),
+    )
+}
+
+fn resolve_fem_engine_for_plan_with_availability(
+    problem: &ProblemIR,
+    plan: &FemPlanIR,
+    preview_enabled: bool,
+    availability: &native_fem::GpuAvailability,
+) -> Result<FemPlanEngineResolution, RunError> {
     let requested_device = effective_fem_device_request_for_plan(problem, plan);
     if plan.mesh.quadratic_geometry.is_some()
         && (requested_device != "cpu" || fem_gpu_execution_forced() || strict_fem_gpu_requested(problem))
@@ -2059,7 +2118,7 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     }
     reject_frozen_spins_fem_execution(problem)?;
     reject_frozen_spins_fem_plan_execution(plan)?;
-    if !native_fem::is_cpu_available() {
+    if !availability.native_fem_cpu_available {
         return Err(RunError {
             message:
                 "time-domain FEM execution requires the MFEM/libCEED runtime stack, but this launcher \
@@ -2068,11 +2127,13 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
                     .to_string(),
         });
     }
-    if bidirectional_mechanics
-        && requested_device == "cpu"
-        && !fem_gpu_execution_forced()
-        && !strict_fem_gpu_requested(problem)
-    {
+    let (policy, env_override) = effective_fem_execution_policy(problem, &requested_device)?;
+    // One rule for every branch below: an explicit GPU request resolves to the
+    // GPU or fails (ADR 0021). It does not depend on the execution mode.
+    let explicit_gpu = strict_fem_gpu_requested(problem)
+        || fem_plan_gpu_request_is_forced(&requested_device)
+        || fem_plan_gpu_request_is_forced(&policy);
+    if bidirectional_mechanics && requested_device == "cpu" && !explicit_gpu {
         return Ok(FemPlanEngineResolution {
             engine: FemEngine::CpuNative,
             fallback: None,
@@ -2088,9 +2149,12 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
                     || !crate::fem::engine::explicit_cpu_oersted_basis(p))
         })
     {
-        if fem_gpu_execution_forced() || strict_fem_gpu_requested(problem) {
+        if explicit_gpu {
             return Err(RunError {
-                message: "FEM steady spin transport is qualified only for CPU-double; an explicit GPU execution request cannot fall back before provenance".to_string(),
+                message: format!(
+                    "{}: FEM steady spin transport is qualified only for CPU-double; an explicit GPU execution request cannot fall back before provenance",
+                    explicit_fem_gpu_request_source(problem, env_override)
+                ),
             });
         }
         return Ok(FemPlanEngineResolution {
@@ -2100,16 +2164,23 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
         });
     }
     let fem_crossover_decision =
-        (requested_device == "auto").then(|| resolve_auto_fem_plan_device(plan, preview_enabled));
+        (policy == "auto").then(|| resolve_auto_fem_plan_device(plan, preview_enabled));
+    apply_runtime_gpu_index(problem, "fem");
     let result = apply_fem_gpu_plan_constraints(
         plan,
-        resolve_fem_engine_with_effective_request(problem, &requested_device)?,
-        fem_plan_gpu_request_is_forced(&requested_device),
+        resolve_fem_engine_with_availability(
+            problem,
+            &policy,
+            env_override,
+            runtime_fem_order(problem),
+            availability,
+        )?,
+        explicit_gpu,
         fem_crossover_decision,
     )?;
-    require_forced_mtj_fem_gpu_no_fallback(
+    require_forced_fem_gpu_no_fallback(
         Some(plan),
-        &requested_device,
+        explicit_gpu,
         result.engine,
         result.fallback.as_ref(),
     )?;
@@ -5045,6 +5116,7 @@ fn partition_cuda_field_schedules(
 #[cfg(test)]
 mod tests {
     use crate::fem::test_support::*;
+    use crate::solver_runtime::selection::FemSelectionEnvGuard;
     use crate::solvers::fdm::interactions::capabilities::unsupported_cpu_fdm_terms;
 
     use super::*;
@@ -5172,7 +5244,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -5242,8 +5314,7 @@ mod tests {
     }
 
     fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        &crate::solver_runtime::selection::FEM_SELECTION_ENV_LOCK
     }
 
     fn legacy_fem_eigen_execution(engine: FemEngine) -> PlannedFemEigenExecution<'static> {
@@ -7945,28 +8016,365 @@ mod tests {
         assert!(err.message.contains("strict"));
     }
 
-    #[test]
-    fn requested_fem_gpu_without_backend_records_fallback_trail() {
+    const EXECUTION_MODES: [ExecutionMode; 3] = [
+        ExecutionMode::Strict,
+        ExecutionMode::Extended,
+        ExecutionMode::Hybrid,
+    ];
+
+    /// A FEM problem with the device and the execution mode of a script.
+    fn scripted_fem_problem(device: Option<&str>, mode: ExecutionMode) -> ProblemIR {
         let mut problem = fem_policy_problem();
-        problem.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Extended;
-        let resolution = resolve_fem_engine_with_availability(
-            &problem,
-            "auto",
-            false,
-            1,
-            &native_fem_availability_for_test(
-                true,
-                false,
-                "native FEM GPU backend is unavailable in this test",
-            ),
+        problem.validation_profile.execution_mode = mode;
+        let metadata = &mut problem.problem_meta.runtime_metadata;
+        match device {
+            Some(device) => {
+                metadata.insert(
+                    "runtime_selection".to_string(),
+                    serde_json::json!({"device": device, "precision": "double"}),
+                );
+            }
+            None => {
+                metadata.remove("runtime_selection");
+            }
+        }
+        problem
+    }
+
+    /// A FEM problem of a script that a managed launcher starts on `launcher`.
+    fn launched_fem_problem(script: &str, launcher: &str, mode: ExecutionMode) -> ProblemIR {
+        let mut problem = scripted_fem_problem(Some(script), mode);
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".to_string(),
+            serde_json::json!({"device": launcher, "source": "managed_launcher"}),
+        );
+        problem
+    }
+
+    /// A plan that a certified mixed topology binds to `device`.
+    fn fem_plan_bound_to(device: &str) -> FemPlanIR {
+        let mut plan = tiny_fem_plan();
+        plan.mesh_build_report = Some(
+            serde_json::from_value(serde_json::json!({
+                "build_mode": "shared_domain",
+                "mixed_topology_provenance": {
+                    "requested_topology": "mixed_p1",
+                    "resolved_topology": "mixed_p1",
+                    "accepted_certificate_fingerprint": "sha256:bound",
+                    "requested_device": device,
+                    "precision": "double",
+                    "capability_status": "implemented"
+                }
+            }))
+            .expect("minimal mixed topology build report must deserialize"),
+        );
+        plan
+    }
+
+    fn cpu_only_fem_registry(temp: &TempDirGuard) -> RuntimeRegistry {
+        let root = temp.path.join("runtimes");
+        let pack = root.join("fem-cpu");
+        fs::create_dir_all(pack.join("bin")).expect("create fem cpu runtime");
+        fs::write(pack.join("bin").join("fullmag-fem-cpu-bin"), b"stub")
+            .expect("write fem cpu worker");
+        fs::write(
+            pack.join("manifest.json"),
+            r#"{
+                "family": "fem-cpu",
+                "version": "0.1.0",
+                "worker": "bin/fullmag-fem-cpu-bin",
+                "engines": [{"backend":"fem","device":"cpu","precision":"double"}]
+            }"#,
         )
-        .expect("auto should use the available CPU lane");
-        assert_eq!(resolution.engine, FemEngine::CpuNative);
-        let fallback = resolution.fallback.expect("fallback should be present");
-        assert!(fallback.occurred);
-        assert_eq!(fallback.original_engine, "fem_native_gpu");
-        assert_eq!(fallback.fallback_engine, "fem_cpu_native");
-        assert_eq!(fallback.reason, "native_fem_gpu_unavailable");
+        .expect("write fem cpu manifest");
+        RuntimeRegistry::discover(&root)
+    }
+
+    /// A steady FEM transport plan that only the CPU lane can execute.
+    fn cpu_only_steady_transport_plan() -> fullmag_ir::ResolvedSpinTransportPlanIR {
+        serde_json::from_value(serde_json::json!({
+            "module_id": "transport",
+            "current_source_id": "drive",
+            "resolved_coupling": "one_way",
+            "requested_execution": {
+                "discretization": "fem",
+                "device": "cpu",
+                "precision": "double",
+                "execution_mode": "extended"
+            },
+            "resolved_discretization": "fem",
+            "resolved_device": "cpu",
+            "resolved_precision": "double",
+            "resolved_execution_mode": "extended",
+            "constitutive_version": "transport_constitutive.one_way.fullmag.v1",
+            "operator_version": "fem_charge_spin_conforming_h1_p1.transparent.v1",
+            "physical_residual_version": "test_residual.v1",
+            "capabilities": [],
+            "inserted_default_boundaries": []
+        }))
+        .expect("minimal CPU-only transport plan must deserialize")
+    }
+
+    #[test]
+    fn explicit_script_fem_gpu_without_backend_fails_in_every_execution_mode() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
+        let availability =
+            native_fem_availability_for_test(true, false, "no CUDA device in this test");
+        for mode in EXECUTION_MODES {
+            for device in ["gpu", "cuda"] {
+                let problem = scripted_fem_problem(Some(device), mode);
+                let error = resolve_fem_engine_for_plan_with_availability(
+                    &problem,
+                    &tiny_fem_plan(),
+                    false,
+                    &availability,
+                )
+                .expect_err("an explicit script GPU request must not resolve to the CPU");
+                for text in [
+                    "script runtime_selection.device=gpu",
+                    "native FEM GPU backend is not available",
+                    "no CUDA device in this test",
+                ] {
+                    assert!(
+                        error.message.contains(text),
+                        "{mode:?} {device}: {}",
+                        error.message
+                    );
+                }
+
+                let retained =
+                    crate::solver_runtime::fem_selection::resolve_fem_engine_with_availability(
+                        &problem,
+                        "gpu",
+                        false,
+                        1,
+                        &availability,
+                    )
+                    .expect_err("the retained resolver must reject the same request");
+                assert!(retained
+                    .message
+                    .contains("native FEM GPU backend is not available"));
+            }
+        }
+    }
+
+    #[test]
+    fn auto_and_absent_fem_device_without_backend_record_the_cpu_fallback() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
+        let availability =
+            native_fem_availability_for_test(true, false, "no CUDA device in this test");
+        for mode in EXECUTION_MODES {
+            for device in [Some("auto"), None] {
+                let resolution = resolve_fem_engine_for_plan_with_availability(
+                    &scripted_fem_problem(device, mode),
+                    &tiny_fem_plan(),
+                    false,
+                    &availability,
+                )
+                .expect("automatic selection may use the available CPU lane");
+                assert_eq!(resolution.engine, FemEngine::CpuNative);
+                let fallback = resolution
+                    .fallback
+                    .expect("the CPU choice must be recorded");
+                assert!(fallback.occurred);
+                assert_eq!(fallback.original_engine, "fem_native_gpu");
+                assert_eq!(fallback.fallback_engine, "fem_cpu_native");
+                assert_eq!(fallback.reason, "native_fem_gpu_unavailable");
+                let decision = resolution
+                    .fem_crossover_decision
+                    .expect("automatic selection must publish its decision");
+                assert_eq!(decision.requested, "auto");
+                assert_eq!(decision.resolved, "cpu");
+                assert_eq!(decision.reason, "native_fem_gpu_unavailable");
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_fem_gpu_request_without_backend_fails_and_names_its_source() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
+        for mode in EXECUTION_MODES {
+            let error = resolve_fem_engine_for_plan_with_availability(
+                &launched_fem_problem("auto", "gpu", mode),
+                &tiny_fem_plan(),
+                false,
+                &native_fem_availability_for_test(true, false, "no CUDA device in this test"),
+            )
+            .expect_err("an explicit launcher GPU request must not resolve to the CPU");
+            assert!(
+                error.message.contains("launcher or execution plan")
+                    && error
+                        .message
+                        .contains("native FEM GPU backend is not available"),
+                "{mode:?}: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_fem_gpu_request_never_ends_on_the_cpu_engine() {
+        let plan = tiny_fem_plan();
+        let check = |forced_gpu: bool, engine: FemEngine| {
+            require_forced_fem_gpu_no_fallback(Some(&plan), forced_gpu, engine, None)
+        };
+        let error = check(true, FemEngine::CpuNative)
+            .expect_err("no branch may turn an explicit GPU request into a CPU run");
+        assert!(
+            error
+                .message
+                .contains("GPU execution was requested, but the run resolved to fem_cpu_native"),
+            "{}",
+            error.message
+        );
+        check(true, FemEngine::NativeGpu).expect("an explicit GPU request may use the GPU");
+        check(false, FemEngine::CpuNative).expect("auto and cpu may use the CPU");
+    }
+
+    #[test]
+    fn explicit_script_fem_gpu_rejects_unsupported_element_order_in_every_execution_mode() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
+        let availability =
+            native_fem_availability_for_test(true, true, "test CPU/GPU availability");
+        for mode in EXECUTION_MODES {
+            let resolve = |device: &str| {
+                let mut problem = scripted_fem_problem(Some(device), mode);
+                problem
+                    .backend_policy
+                    .discretization_hints
+                    .as_mut()
+                    .and_then(|hints| hints.fem.as_mut())
+                    .expect("FEM hints")
+                    .order = 2;
+                resolve_fem_engine_for_plan_with_availability(
+                    &problem,
+                    &tiny_fem_plan(),
+                    false,
+                    &availability,
+                )
+            };
+
+            let error = resolve("gpu").expect_err("explicit GPU must reject element order 2");
+            assert!(
+                error
+                    .message
+                    .contains("script runtime_selection.device=gpu")
+                    && error.message.contains("fem_gpu_fe_order_unsupported"),
+                "{mode:?}: {}",
+                error.message
+            );
+
+            let automatic = resolve("auto").expect("auto may use the CPU for element order 2");
+            assert_eq!(automatic.engine, FemEngine::CpuNative);
+            assert_eq!(
+                automatic.fallback.expect("recorded fallback").reason,
+                "fem_gpu_fe_order_unsupported"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_script_fem_gpu_rejects_cpu_only_spin_transport_in_every_execution_mode() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
+        let availability =
+            native_fem_availability_for_test(true, true, "test CPU/GPU availability");
+        let mut plan = tiny_fem_plan();
+        plan.spin_transport_plans = vec![cpu_only_steady_transport_plan()];
+        for mode in EXECUTION_MODES {
+            let error = resolve_fem_engine_for_plan_with_availability(
+                &scripted_fem_problem(Some("gpu"), mode),
+                &plan,
+                false,
+                &availability,
+            )
+            .expect_err("explicit GPU must reject a CPU-only transport plan");
+            assert!(
+                error
+                    .message
+                    .contains("script runtime_selection.device=gpu")
+                    && error.message.contains("cannot fall back"),
+                "{mode:?}: {}",
+                error.message
+            );
+
+            for device in [Some("auto"), Some("cpu"), None] {
+                let resolution = resolve_fem_engine_for_plan_with_availability(
+                    &scripted_fem_problem(device, mode),
+                    &plan,
+                    false,
+                    &availability,
+                )
+                .expect("a CPU-only transport plan must stay on the CPU lane");
+                assert_eq!(resolution.engine, FemEngine::CpuNative);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_gpu_environment_is_rejected_on_the_direct_and_registry_routes() {
+        let environments: [&[(&str, &str)]; 3] = [
+            &[("FULLMAG_FEM_EXECUTION", "cuda")],
+            &[
+                ("FULLMAG_FEM_EXECUTION", "cpu"),
+                ("FULLMAG_FEM_ALL_IN_GPU", "1"),
+            ],
+            &[
+                ("FULLMAG_FEM_EXECUTION", "auto"),
+                ("FULLMAG_FEM_ALL_IN_GPU", "1"),
+            ],
+        ];
+        let temp = TempDirGuard::new();
+        let registry = cpu_only_fem_registry(&temp);
+        let problem = scripted_fem_problem(Some("auto"), ExecutionMode::Extended);
+        let plan = tiny_fem_plan();
+        for environment in environments {
+            let _env = FemSelectionEnvGuard::pin(environment);
+            let direct = resolve_fem_engine_for_plan_with_availability(
+                &problem,
+                &plan,
+                false,
+                &native_fem_availability_for_test(true, false, "no CUDA device in this test"),
+            )
+            .expect_err("an explicit GPU environment must not resolve to the CPU");
+            assert!(
+                direct.message.contains("FULLMAG_FEM_EXECUTION")
+                    && direct
+                        .message
+                        .contains("native FEM GPU backend is not available"),
+                "{environment:?}: {}",
+                direct.message
+            );
+
+            let registered =
+                resolve_fem_engine_with_registry(&problem, &registry, false, Some(&plan), false)
+                    .expect_err("a CPU-only registry must not satisfy an explicit GPU environment");
+            assert!(
+                registered
+                    .message
+                    .contains("no advertised FEM runtime matches device=gpu"),
+                "{environment:?}: {}",
+                registered.message
+            );
+        }
+    }
+
+    #[test]
+    fn strict_script_fem_gpu_keeps_plan_restrictions_closed_under_environment_devices() {
+        for execution in ["cpu", "auto"] {
+            let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", execution)]);
+            let error = resolve_fem_engine_for_plan_with_availability(
+                &scripted_fem_problem(Some("gpu"), ExecutionMode::Strict),
+                &stt_only_fem_plan(),
+                false,
+                &native_fem_availability_for_test(true, true, "test CPU/GPU availability"),
+            )
+            .expect_err("a strict GPU script must reject a GPU-ineligible plan");
+            assert!(
+                error.message.contains("fem_gpu_rk_plan_ineligible"),
+                "{execution}: {}",
+                error.message
+            );
+        }
     }
 
     fn native_fem_availability_for_test(
@@ -8009,46 +8417,288 @@ mod tests {
 
     #[test]
     fn planned_mixed_gpu_engine_uses_bound_device_after_environment_changes_to_cpu() {
-        let _guard = env_lock().lock().expect("env mutex");
-        let problem = fem_policy_problem();
-        let mut plan = tiny_fem_plan();
-        plan.mesh_build_report = Some(
-            serde_json::from_value(serde_json::json!({
-                "build_mode": "shared_domain",
-                "mixed_topology_provenance": {
-                    "requested_topology": "mixed_p1",
-                    "resolved_topology": "mixed_p1",
-                    "accepted_certificate_fingerprint": "sha256:bound",
-                    "requested_device": "gpu",
-                    "precision": "double",
-                    "capability_status": "implemented"
+        let plan = fem_plan_bound_to("gpu");
+        let with_gpu = native_fem_availability_for_test(true, true, "test CPU/GPU availability");
+        let without_gpu =
+            native_fem_availability_for_test(true, false, "no CUDA device in this test");
+        let temp = TempDirGuard::new();
+        let cpu_registry = cpu_only_fem_registry(&temp);
+        for execution in ["cpu", "auto"] {
+            let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", execution)]);
+            // A strict GPU script never follows the environment, so it is only
+            // the control. The other cases depend on the device of the plan.
+            for mode in EXECUTION_MODES {
+                for problem in [
+                    scripted_fem_problem(Some("gpu"), mode),
+                    launched_fem_problem("auto", "gpu", mode),
+                ] {
+                    assert_eq!(
+                        effective_fem_device_request_for_plan(&problem, &plan),
+                        "gpu"
+                    );
+                    let resolution = resolve_fem_engine_for_plan_with_availability(
+                        &problem, &plan, false, &with_gpu,
+                    )
+                    .expect("bound GPU plan must resolve with an available GPU lane");
+                    assert_eq!(
+                        resolution.engine,
+                        FemEngine::NativeGpu,
+                        "{mode:?} {execution}"
+                    );
+                    assert!(resolution.fallback.is_none());
+
+                    let error = resolve_fem_engine_for_plan_with_availability(
+                        &problem,
+                        &plan,
+                        false,
+                        &without_gpu,
+                    )
+                    .expect_err("a bound GPU plan must not move to the CPU");
+                    assert!(
+                        error
+                            .message
+                            .contains("native FEM GPU backend is not available"),
+                        "{mode:?} {execution}: {}",
+                        error.message
+                    );
+
+                    let registered = resolve_fem_engine_with_registry(
+                        &problem,
+                        &cpu_registry,
+                        false,
+                        Some(&plan),
+                        false,
+                    )
+                    .expect_err("a CPU-only registry must not run a bound GPU plan");
+                    assert!(
+                        registered
+                            .message
+                            .contains("no advertised FEM runtime matches device=gpu"),
+                        "{mode:?} {execution}: {}",
+                        registered.message
+                    );
                 }
-            }))
-            .expect("minimal mixed topology build report must deserialize"),
-        );
-
-        unsafe {
-            std::env::set_var("FULLMAG_FEM_EXECUTION", "cpu");
+            }
         }
-        let requested_device = effective_fem_device_request_for_plan(&problem, &plan);
-        let resolution = resolve_fem_engine_with_availability(
-            &problem,
-            &requested_device,
-            false,
-            1,
-            &native_fem_availability_for_test(true, true, "test CPU/GPU availability"),
-        );
-        unsafe {
-            std::env::remove_var("FULLMAG_FEM_EXECUTION");
+    }
+
+    #[test]
+    fn planned_mixed_cpu_engine_rejects_a_later_explicit_gpu_environment() {
+        let plan = fem_plan_bound_to("cpu");
+        let availability =
+            native_fem_availability_for_test(true, true, "test CPU/GPU availability");
+        let temp = TempDirGuard::new();
+        let registry = cpu_only_fem_registry(&temp);
+        for environment in [
+            ("FULLMAG_FEM_EXECUTION", "cuda"),
+            ("FULLMAG_FEM_ALL_IN_GPU", "1"),
+        ] {
+            let _env = FemSelectionEnvGuard::pin(&[environment]);
+            for mode in EXECUTION_MODES {
+                let problem = launched_fem_problem("auto", "cpu", mode);
+                let direct = resolve_fem_engine_for_plan_with_availability(
+                    &problem,
+                    &plan,
+                    false,
+                    &availability,
+                )
+                .expect_err("a CPU-bound plan can neither use the GPU nor drop the request");
+                let registered = resolve_fem_engine_with_registry(
+                    &problem,
+                    &registry,
+                    false,
+                    Some(&plan),
+                    false,
+                )
+                .expect_err("both routes must reject the same conflict");
+                for error in [direct, registered] {
+                    assert!(
+                        error.message.contains("bound to device=cpu")
+                            && error.message.contains(environment.0),
+                        "{mode:?} {environment:?}: {}",
+                        error.message
+                    );
+                }
+            }
         }
 
-        assert_eq!(requested_device, "gpu");
-        assert_eq!(
-            resolution
-                .expect("bound GPU plan must resolve with an available GPU lane")
-                .engine,
-            FemEngine::NativeGpu,
+        let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", "auto")]);
+        for mode in EXECUTION_MODES {
+            let resolution = resolve_fem_engine_for_plan_with_availability(
+                &launched_fem_problem("auto", "cpu", mode),
+                &plan,
+                false,
+                &availability,
+            )
+            .expect("auto must not move a CPU-bound plan to the GPU");
+            assert_eq!(resolution.engine, FemEngine::CpuNative, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn unbound_fem_plan_keeps_the_live_environment_override() {
+        let resolve = |mode: ExecutionMode, gpu_available: bool| {
+            resolve_fem_engine_for_plan_with_availability(
+                &scripted_fem_problem(Some("gpu"), mode),
+                &tiny_fem_plan(),
+                false,
+                &native_fem_availability_for_test(true, gpu_available, "test availability"),
+            )
+        };
+        {
+            let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", "cpu")]);
+            for (mode, expected) in [
+                (ExecutionMode::Strict, FemEngine::NativeGpu),
+                (ExecutionMode::Extended, FemEngine::CpuNative),
+                (ExecutionMode::Hybrid, FemEngine::CpuNative),
+            ] {
+                let resolution = resolve(mode, true).expect("a live process override must resolve");
+                assert_eq!(resolution.engine, expected, "{mode:?}");
+                assert!(resolution.fallback.is_none());
+            }
+        }
+
+        // `auto` replaces the script request too, so a missing GPU is a
+        // recorded fallback. A strict script still asks for the GPU.
+        let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", "auto")]);
+        for mode in [ExecutionMode::Extended, ExecutionMode::Hybrid] {
+            let resolution = resolve(mode, false).expect("environment auto may use the CPU");
+            assert_eq!(resolution.engine, FemEngine::CpuNative, "{mode:?}");
+            let fallback = resolution
+                .fallback
+                .expect("the CPU choice must be recorded");
+            assert_eq!(fallback.reason, "native_fem_gpu_unavailable", "{mode:?}");
+        }
+        let error = resolve(ExecutionMode::Strict, false)
+            .expect_err("a strict GPU script must not follow environment auto");
+        assert!(
+            error
+                .message
+                .contains("script runtime_selection.device=gpu")
+                && error
+                    .message
+                    .contains("native FEM GPU backend is not available"),
+            "{}",
+            error.message
         );
+    }
+
+    #[test]
+    fn launcher_cpu_is_refused_for_a_script_that_asks_for_the_gpu() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
+        let plan = tiny_fem_plan();
+        let availability =
+            native_fem_availability_for_test(true, true, "test CPU/GPU availability");
+        let temp = TempDirGuard::new();
+        let registry = cpu_only_fem_registry(&temp);
+        for script in ["gpu", "cuda"] {
+            for mode in [ExecutionMode::Extended, ExecutionMode::Hybrid] {
+                let problem = launched_fem_problem(script, "cpu", mode);
+                let direct = resolve_fem_engine_for_plan_with_availability(
+                    &problem,
+                    &plan,
+                    false,
+                    &availability,
+                )
+                .expect_err("a launcher must not move a GPU script to the CPU");
+                let registered = resolve_fem_engine_with_registry(
+                    &problem,
+                    &registry,
+                    false,
+                    Some(&plan),
+                    false,
+                )
+                .expect_err("both routes must refuse the same conflict");
+                for error in [direct, registered] {
+                    assert!(
+                        error.message.contains("execution_intent_conflict")
+                            && error
+                                .message
+                                .contains("script runtime_selection.device=gpu")
+                            && error.message.contains("launcher selected device=cpu"),
+                        "{script} {mode:?}: {}",
+                        error.message
+                    );
+                }
+            }
+
+            // Control: a strict GPU script never follows the launcher.
+            let strict = resolve_fem_engine_for_plan_with_availability(
+                &launched_fem_problem(script, "cpu", ExecutionMode::Strict),
+                &plan,
+                false,
+                &availability,
+            )
+            .expect("a strict GPU script must resolve to the GPU");
+            assert_eq!(strict.engine, FemEngine::NativeGpu, "{script}");
+            assert!(strict.fallback.is_none());
+        }
+    }
+
+    #[test]
+    fn launcher_device_applies_when_it_does_not_contradict_the_script() {
+        let _env = FemSelectionEnvGuard::pin(&[]);
+        for (script, launcher, expected) in [
+            ("auto", "cpu", FemEngine::CpuNative),
+            ("cpu", "cpu", FemEngine::CpuNative),
+            ("auto", "gpu", FemEngine::NativeGpu),
+            ("gpu", "gpu", FemEngine::NativeGpu),
+        ] {
+            for mode in EXECUTION_MODES {
+                let resolution = resolve_fem_engine_for_plan_with_availability(
+                    &launched_fem_problem(script, launcher, mode),
+                    &tiny_fem_plan(),
+                    false,
+                    &native_fem_availability_for_test(true, true, "test CPU/GPU availability"),
+                )
+                .expect("a launcher request without a conflict must resolve");
+                assert_eq!(resolution.engine, expected, "{script} {launcher} {mode:?}");
+                assert!(resolution.fallback.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn fem_environment_value_is_normalized_or_refused() {
+        let problem = launched_fem_problem("gpu", "gpu", ExecutionMode::Extended);
+        let policy = || {
+            effective_fem_execution_policy(&problem, &effective_fem_device_request(&problem))
+        };
+        for (value, expected) in [
+            ("GPU", ("gpu", true)),
+            ("", ("gpu", false)),
+            (" cpu ", ("cpu", true)),
+        ] {
+            let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", value)]);
+            let (device, env_override) = policy().expect("a known value must resolve");
+            assert_eq!((device.as_str(), env_override), expected, "{value:?}");
+        }
+        let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", "gppu")]);
+        let error = policy().expect_err("an unknown value must stop the run");
+        assert!(error.message.contains("unsupported FULLMAG_FEM_EXECUTION=gppu"));
+    }
+
+    #[test]
+    fn live_environment_decides_before_a_contradicting_launcher() {
+        let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", "cpu")]);
+        for mode in [ExecutionMode::Extended, ExecutionMode::Hybrid] {
+            let problem = launched_fem_problem("gpu", "cpu", mode);
+            // `true` marks the environment as the source, which prints the
+            // warning about the overridden script device.
+            let (policy, env_override) =
+                effective_fem_execution_policy(&problem, &effective_fem_device_request(&problem))
+                    .expect("the live process override must resolve");
+            assert_eq!((policy.as_str(), env_override), ("cpu", true), "{mode:?}");
+
+            let resolution = resolve_fem_engine_for_plan_with_availability(
+                &problem,
+                &tiny_fem_plan(),
+                false,
+                &native_fem_availability_for_test(true, true, "test CPU/GPU availability"),
+            )
+            .expect("the live process override must resolve");
+            assert_eq!(resolution.engine, FemEngine::CpuNative, "{mode:?}");
+        }
     }
 
     #[test]
@@ -8069,7 +8719,8 @@ mod tests {
         }
 
         let requested = effective_fem_device_request(&problem);
-        let (policy, env_override) = effective_fem_execution_policy(&problem, &requested);
+        let (policy, env_override) = effective_fem_execution_policy(&problem, &requested)
+            .expect("managed CPU request must resolve");
 
         assert_eq!(requested, "cpu");
         assert_eq!(policy, "cpu");
@@ -8105,7 +8756,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_availability_gpu_fallback_requires_cpu_probe() {
+    fn explicit_gpu_without_any_native_runtime_fails_for_gpu() {
         let mut problem = fem_policy_problem();
         problem.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Extended;
         let err = resolve_fem_engine_with_availability(
@@ -10780,74 +11431,47 @@ mod tests {
     }
 
     #[test]
-    fn strict_fem_gpu_rejects_small_mesh_policy_instead_of_falling_back() {
-        let _guard = env_lock().lock().expect("env mutex");
-        unsafe {
-            std::env::remove_var("FULLMAG_FEM_EXECUTION");
-            std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", "10");
-        }
+    fn fem_node_threshold_applies_only_to_auto() {
+        let plan = tiny_fem_plan();
+        let threshold = (plan.mesh.nodes.len() + 1).to_string();
+        let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_GPU_MIN_NODES", threshold.as_str())]);
+        let availability =
+            native_fem_availability_for_test(true, true, "test CPU/GPU availability");
+        for mode in EXECUTION_MODES {
+            let resolve = |device: &str| {
+                resolve_fem_engine_for_plan_with_availability(
+                    &scripted_fem_problem(Some(device), mode),
+                    &plan,
+                    false,
+                    &availability,
+                )
+            };
 
-        let result = apply_fem_gpu_plan_constraints(
-            &tiny_fem_plan(),
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            true,
-            None,
-        );
+            let explicit = resolve("gpu").expect("explicit GPU must ignore the node threshold");
+            assert_eq!(explicit.engine, FemEngine::NativeGpu, "{mode:?}");
+            assert!(explicit.fallback.is_none());
+            assert!(explicit.fem_crossover_decision.is_none());
 
-        unsafe {
-            std::env::remove_var("FULLMAG_FEM_GPU_MIN_NODES");
+            let automatic = resolve("auto").expect("auto may use the CPU for a small mesh");
+            assert_eq!(automatic.engine, FemEngine::CpuNative, "{mode:?}");
+            let fallback = automatic.fallback.expect("the CPU choice must be recorded");
+            assert_eq!(fallback.reason, "debug_min_nodes_override_below_threshold");
+            assert_eq!(fallback.original_engine, "fem_native_gpu");
+            assert_eq!(fallback.fallback_engine, "fem_cpu_native");
+            let decision = automatic
+                .fem_crossover_decision
+                .expect("automatic selection must publish its decision");
+            assert_eq!(decision.resolved, "cpu");
+            assert_eq!(decision.reason, fallback.reason);
         }
-        let err = result.expect_err("strict GPU must fail closed for small-mesh policy");
-        assert!(err.message.contains("fem_gpu_small_mesh_policy"));
-        assert!(err.message.contains("requested"));
     }
 
-    #[test]
-    fn extended_fem_gpu_small_mesh_fallback_is_provenanced() {
-        let _guard = env_lock().lock().expect("env mutex");
-        unsafe {
-            std::env::remove_var("FULLMAG_FEM_EXECUTION");
-            std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", "10");
-        }
-
-        let resolution = apply_fem_gpu_plan_constraints(
-            &tiny_fem_plan(),
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("extended GPU may explicitly resolve to CPU for small mesh");
-
-        unsafe {
-            std::env::remove_var("FULLMAG_FEM_GPU_MIN_NODES");
-        }
-        assert_eq!(resolution.engine, FemEngine::CpuNative);
-        let fallback = resolution.fallback.expect("fallback provenance");
-        assert_eq!(fallback.reason, "fem_gpu_small_mesh_policy");
-        assert_eq!(fallback.original_engine, "fem_native_gpu");
-        assert_eq!(fallback.fallback_engine, "fem_cpu_native");
-    }
-
-    /// Applies the plan constraints to a native GPU resolution with
-    /// `FULLMAG_FEM_GPU_MIN_NODES` pinned to the plan's node count, so the
-    /// small-mesh policy admits the plan whatever value parallel tests set.
-    fn constrain_native_gpu_plan_at_min_nodes(
+    /// Applies the plan constraints to a native GPU resolution.
+    fn constrain_native_gpu_plan(
         plan: &FemPlanIR,
         forced_gpu: bool,
     ) -> Result<FemPlanEngineResolution, RunError> {
-        let _guard = env_lock().lock().expect("env mutex");
-        let previous_threshold = std::env::var_os("FULLMAG_FEM_GPU_MIN_NODES");
-        let threshold = plan.mesh.nodes.len().to_string();
-        unsafe {
-            std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", threshold);
-        }
-        let resolution = apply_fem_gpu_plan_constraints(
+        apply_fem_gpu_plan_constraints(
             plan,
             EngineResolution {
                 engine: FemEngine::NativeGpu,
@@ -10855,14 +11479,7 @@ mod tests {
             },
             forced_gpu,
             None,
-        );
-        unsafe {
-            match previous_threshold {
-                Some(value) => std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", value),
-                None => std::env::remove_var("FULLMAG_FEM_GPU_MIN_NODES"),
-            }
-        }
-        resolution
+        )
     }
 
     #[test]
@@ -10886,11 +11503,9 @@ mod tests {
 
     #[test]
     fn auto_fem_canonical_slonczewski_v2_remains_gpu_eligible() {
-        let resolution = constrain_native_gpu_plan_at_min_nodes(
-            &canonical_stt_fem_plan("slonczewski.fullmag.v2"),
-            false,
-        )
-        .expect("canonical Slonczewski v2 should reach native GPU runtime prerequisites");
+        let resolution =
+            constrain_native_gpu_plan(&canonical_stt_fem_plan("slonczewski.fullmag.v2"), false)
+                .expect("canonical Slonczewski v2 should reach native GPU runtime prerequisites");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -10899,11 +11514,9 @@ mod tests {
     #[test]
     fn auto_fem_canonical_zhang_li_remains_gpu_eligible() {
         for formula_version in ["zhang_li.fullmag.v1", "zhang_li.fullmag.v2"] {
-            let resolution = constrain_native_gpu_plan_at_min_nodes(
-                &canonical_stt_fem_plan(formula_version),
-                false,
-            )
-            .expect("auto FEM must keep canonical Zhang-Li on the native GPU lane");
+            let resolution =
+                constrain_native_gpu_plan(&canonical_stt_fem_plan(formula_version), false)
+                    .expect("auto FEM must keep canonical Zhang-Li on the native GPU lane");
 
             assert_eq!(resolution.engine, FemEngine::NativeGpu);
             assert!(resolution.fallback.is_none());
@@ -10970,8 +11583,9 @@ mod tests {
 
     #[test]
     fn auto_fem_oersted_only_plan_admits_gpu_rk() {
-        let resolution = constrain_native_gpu_plan_at_min_nodes(&oersted_only_fem_plan(), false)
-            .expect("Oersted-only GPU plan with disabled exchange is now device-resident GPU-RK eligible");
+        let resolution = constrain_native_gpu_plan(&oersted_only_fem_plan(), false).expect(
+            "Oersted-only GPU plan with disabled exchange is now device-resident GPU-RK eligible",
+        );
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -10996,60 +11610,18 @@ mod tests {
 
     #[test]
     fn strict_fem_canonical_slonczewski_v2_reaches_native_runtime_validation() {
-        let _guard = env_lock().lock().expect("env mutex");
-        let plan = canonical_stt_fem_plan("slonczewski.fullmag.v2");
-        let previous_threshold = std::env::var_os("FULLMAG_FEM_GPU_MIN_NODES");
-        let threshold = plan.mesh.nodes.len().to_string();
-        unsafe {
-            std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", threshold);
-        }
-        let resolution = apply_fem_gpu_plan_constraints(
-            &plan,
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            true,
-            None,
-        );
-        unsafe {
-            match previous_threshold {
-                Some(value) => std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", value),
-                None => std::env::remove_var("FULLMAG_FEM_GPU_MIN_NODES"),
-            }
-        }
         let resolution =
-            resolution.expect("strict canonical Slonczewski v2 should reach native runtime validation");
+            constrain_native_gpu_plan(&canonical_stt_fem_plan("slonczewski.fullmag.v2"), true)
+                .expect("strict canonical Slonczewski v2 should reach native runtime validation");
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
     }
 
     #[test]
     fn strict_fem_canonical_zhang_li_reaches_native_runtime_validation() {
-        let _guard = env_lock().lock().expect("env mutex");
-        let plan = canonical_stt_fem_plan("zhang_li.fullmag.v1");
-        let previous_threshold = std::env::var_os("FULLMAG_FEM_GPU_MIN_NODES");
-        let threshold = plan.mesh.nodes.len().to_string();
-        unsafe {
-            std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", threshold);
-        }
-        let resolution = apply_fem_gpu_plan_constraints(
-            &plan,
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            true,
-            None,
-        );
-        unsafe {
-            match previous_threshold {
-                Some(value) => std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", value),
-                None => std::env::remove_var("FULLMAG_FEM_GPU_MIN_NODES"),
-            }
-        }
         let resolution =
-            resolution.expect("strict canonical Zhang-Li GPU should reach native runtime validation");
+            constrain_native_gpu_plan(&canonical_stt_fem_plan("zhang_li.fullmag.v1"), true)
+                .expect("strict canonical Zhang-Li GPU should reach native runtime validation");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -11057,7 +11629,7 @@ mod tests {
 
     #[test]
     fn strict_fem_oersted_only_gpu_plan_admits_gpu_rk() {
-        let resolution = constrain_native_gpu_plan_at_min_nodes(&oersted_only_fem_plan(), true)
+        let resolution = constrain_native_gpu_plan(&oersted_only_fem_plan(), true)
             .expect("strict Oersted-only GPU plan with disabled exchange is device-resident GPU-RK eligible");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
@@ -11357,7 +11929,7 @@ mod tests {
         let mut plan = tiny_fem_plan();
         plan.relaxation = Some(relaxation_control(RelaxationAlgorithmIR::LlgOverdamped));
 
-        let resolution = constrain_native_gpu_plan_at_min_nodes(&plan, false)
+        let resolution = constrain_native_gpu_plan(&plan, false)
             .expect("LLG overdamped is supported on native FEM GPU");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
@@ -11372,7 +11944,7 @@ mod tests {
             RelaxationAlgorithmIR::ProjectedGradientBb,
         ));
 
-        let resolution = constrain_native_gpu_plan_at_min_nodes(&plan, false)
+        let resolution = constrain_native_gpu_plan(&plan, false)
             .expect("projected-gradient BB is supported on native FEM GPU");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
@@ -11385,7 +11957,7 @@ mod tests {
         let mut plan = tiny_fem_plan();
         plan.relaxation = Some(relaxation_control(RelaxationAlgorithmIR::NonlinearCg));
 
-        let resolution = constrain_native_gpu_plan_at_min_nodes(&plan, false)
+        let resolution = constrain_native_gpu_plan(&plan, false)
             .expect("nonlinear-CG is supported on native FEM GPU");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);

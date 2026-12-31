@@ -121,6 +121,8 @@ The runtime descriptor lowers into `backend_policy` (`requested_backend`, `execu
 |---|---|
 | Requested intent | The backend, device, precision, thread counts and parallel policy supplied by the script. |
 | Resolved execution | Check the selected device and backend in the run record, particularly for `auto`. |
+| GPU request | The effective device request decides. An effective GPU request runs on the GPU or stops with an error, in every execution mode. To allow a CPU run when no GPU is available, use `device("auto")` in `extended` mode. The run record keeps the reason. |
+| FEM environment override | In `strict` mode the GPU request of a FEM script wins over the environment. In `extended` and `hybrid` mode a live `FULLMAG_FEM_EXECUTION=cpu` or `auto` replaces that request, with a warning, unless the plan is bound to a device. |
 | Validation errors | Check thread counts, device values and consistency of `fdm_precision_policy` with `execution_precision`. |
 | Unsupported combinations | `parallel_execution.mode="adaptive"` requires FEM CPU. The planner rejects a device that cannot run the requested study. |
 
