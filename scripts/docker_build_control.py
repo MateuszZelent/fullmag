@@ -1550,7 +1550,7 @@ def build_volume_toolchain(repo):
         manifest_sha256 = hashlib.sha256(installed_run.stdout).hexdigest()
         if extension is not None:
             if (plan, extension) != docker_toolchain_extension.prepare(
-                    repo, control, source_identity, previous, parent_attempt, configured):
+                    repo, control, source_identity, previous, parent_attempt, configured, create_alias=False):
                 raise BuildControlError("Private toolchain parent or recipe changed during build")
             docker_toolchain_extension.verify(extension, image[0], installed)
         if sharing:

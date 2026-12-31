@@ -24,13 +24,20 @@ def _require(condition, reason):
         raise BuildControlError("Private toolchain extension refused: " + reason)
 
 
-def _image(alias):
-    rows = json.loads(docker_capture("image", "inspect", alias).stdout)
-    _require(len(rows) == 1, "ambiguous parent alias")
+def _image(reference, *, missing_ok=False):
+    result = docker_capture("image", "inspect", reference, allow_failure=missing_ok)
+    if result.returncode:
+        diagnostic = result.stderr.decode("utf-8", "replace")
+        if (missing_ok and reference in diagnostic
+                and re.search(r"no such (?:image|object)|image not known", diagnostic, re.IGNORECASE)):
+            return None
+        raise BuildControlError("Private toolchain extension cannot inspect image: " + diagnostic)
+    rows = json.loads(result.stdout)
+    _require(len(rows) == 1, "ambiguous parent image")
     return rows[0]
 
 
-def prepare(repo, control, source, previous, attempt, configured):
+def prepare(repo, control, source, previous, attempt, configured, *, create_alias=True):
     """Prove the old inputs by subtracting exactly one terminal RUN."""
     _require(re.fullmatch("[0-9a-f]{32}", attempt) and isinstance(previous, dict)
              and previous == control.read("toolchain/verified.json")
@@ -57,7 +64,7 @@ def prepare(repo, control, source, previous, attempt, configured):
              "parent file set, build arguments or CUDA target differs")
     parent = previous["image_id"]
     alias = f"fullmag/{control.project}-base:sha-{parent[7:]}"
-    image = _image(alias)
+    image = _image(parent)
     layers = image["RootFS"]["Layers"]
     _require(image["Id"] == parent and (image["Os"], image["Architecture"]) == ("linux", "amd64")
              and image["Config"]["Labels"].get("com.docker.compose.project") == control.project
@@ -76,6 +83,14 @@ def prepare(repo, control, source, previous, attempt, configured):
     build.update(dockerfile=EXTENSION, args={"FULLMAG_DEPENDENCY_PARENT": alias})
     build.setdefault("labels", {}).update({"org.fullmag.extension": _sha(canonical(proof)),
                                            "com.docker.compose.project": control.project})
+    # FROM needs a local name. A successful toolchain-only run may not have
+    # created the runtime alias yet. Never overwrite an existing foreign tag.
+    named = _image(alias, missing_ok=True)
+    if named is None:
+        _require(create_alias, "parent alias disappeared during build")
+        docker_capture("image", "tag", parent, alias)
+        named = _image(alias)
+    _require(named["Id"] == parent, "parent alias changed")
     return document, proof
 
 
