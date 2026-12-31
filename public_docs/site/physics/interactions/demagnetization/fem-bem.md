@@ -216,6 +216,19 @@ solution is kept and the solve reports zero iterations. Otherwise the solve runs
 always performs at least one iteration, so without this check a refresh would replace one valid
 solution with a slightly different one. Time steps and relaxation steps do not perform the extra check.
 
+### Warm start and residual check in time steps
+
+This applies to `gpu_strategy="cg_amg"` and to the HYPRE fallback of `"auto"`. `cuDSS` does not use a
+starting guess.
+
+- **Warm start:** Runge–Kutta stages start the $u_1$ and $w$ solves from a linear extrapolation of the
+  two last accepted steps. A rejected step clears this history, and the retried step starts from
+  zero. The extrapolation changes the number of iterations, not the stopping tolerance.
+- **Residual check:** Each stage requires HYPRE to report convergence with a residual within `rtol`.
+  The residual is recomputed independently at field refreshes, in the `projected_gradient_bb` and
+  `nonlinear_cg` relaxation algorithms, and whenever the reported value is missing or too large. Set
+  `FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1` to recompute it in every stage.
+
 (demag-bem-python-api)=
 ## 5. Python API and complete solver parameters
 

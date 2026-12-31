@@ -181,6 +181,12 @@ export function useAnalysisPlotsController(kernel: KernelApi) {
       setActiveSurface(selectionSurface);
     }
   }, [selectionSurface, setActiveSurface]);
+  // Both modal and driven leaves share the Resonance surface. Change the
+  // subview on navigation, without locking the manual subview control.
+  const resultSubview = useSelectionSelector(selectionResonanceSubview);
+  useEffect(() => {
+    if (resultSubview) setPreferenceActiveSubview("resonance-fmr", resultSubview);
+  }, [resultSubview, setPreferenceActiveSubview]);
   const onSubviewChange = useCallback(
     (subview: AnalysisSubview) => setPreferenceActiveSubview(activeSurface, subview),
     [activeSurface, setPreferenceActiveSubview],
@@ -293,6 +299,12 @@ export function useAnalysisPlotsController(kernel: KernelApi) {
 
 function selectionAnalysisSurface(selection: Selection) {
   return analysisSurfaceForSelectionKind(selection.kind);
+}
+
+function selectionResonanceSubview({ kind }: Selection): AnalysisSubview | null {
+  if (kind?.startsWith("results.resonance.driven.")) return "resonance.frequency-response";
+  if (kind?.startsWith("results.resonance.modal.")) return "resonance.eigenmodes";
+  return null;
 }
 
 export { isReferenceChartQuantity };

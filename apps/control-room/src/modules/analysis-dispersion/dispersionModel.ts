@@ -16,6 +16,7 @@ import {
   type DerivedDataset,
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
+import { defaultWavevectorAngleDeg } from "@/shared/domain/analysis/stage2SignalPipeline";
 import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   computeBlochPathCoordinatesRadPerUm,
@@ -1272,9 +1273,11 @@ function parseDerivedDispersionPayload(
     const vals = Float64Array.from(raw.heatmap_2d.values);
     const nK = kAxisRadPerUm.length;
     const nF = freqAxisGHz.length;
-    const axisAngleDeg = dataset.recipe.spec.axis_angle_deg ?? 0;
+    const axisAngleDeg = dataset.recipe.spec.axis_angle_deg ?? defaultWavevectorAngleDeg(raw.effective_grid_shape);
 
-    const kMatchesRows = rows === nK && cols === nF;
+    // Native and Rust pipelines both emit [frequency, k]. Only a non-square
+    // legacy array can unambiguously indicate the opposite orientation.
+    const kMatchesRows = rows === nK && cols === nF && nK !== nF;
     const kMatchesCols = cols === nK && rows === nF;
 
     // Normalize heatmap into [nK, nF] row-major for 1D S(k, f) rendering & SNR-filtered ridge extraction
@@ -1316,7 +1319,7 @@ function parseDerivedDispersionPayload(
       const fnK = fKAxis.length;
       const [fRows, fCols] = raw.folded_heatmap_2d.shape;
       const fVals = Float64Array.from(raw.folded_heatmap_2d.values);
-      const fkMatchesRows = fRows === fnK && fCols === nF;
+      const fkMatchesRows = fRows === fnK && fCols === nF && fnK !== nF;
       const fkMatchesCols = fCols === fnK && fRows === nF;
       if (fkMatchesRows || fkMatchesCols) {
         const fExt = minMaxFinite(fVals);

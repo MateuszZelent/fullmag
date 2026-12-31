@@ -92,27 +92,22 @@ function Invoke-MicroLabRequest($request) {
             $write = $true
         }
         'temporary' {
-            # A session-only sign-in replaces the active account generation but
-            # deliberately retains no credential that a different build can load.
+            # Check under the profile mutex, including requests from older clients.
+            if ($p.token) { return @{ error = 'saved_login' } }
             $p.remember = $false
             $p.signed_out = $true
             $p.auth_revision = [guid]::NewGuid().ToString('N')
-            $p.token = ''
-            $p.account_id = ''
             $write = $true
         }
         'configure' {
             if ($request.enabled -isnot [bool] -or $request.remember -isnot [bool] -or
                 $request.auto_sign_in -isnot [bool]) { throw 'Invalid preference' }
+            if (!$request.remember -and $p.token) { return @{ error = 'saved_login' } }
             $write = $p.enabled -ne $request.enabled -or $p.remember -ne $request.remember -or
                 $p.auto_sign_in -ne $request.auto_sign_in -or ![IO.File]::Exists($file)
             $p.enabled = $request.enabled
             $p.remember = $request.remember
             $p.auto_sign_in = $request.auto_sign_in
-            if (!$p.remember) {
-                $p.token = ''
-                $p.account_id = ''
-            }
         }
         'unlock' {
             if (!$p.enabled -or !$p.token -or !$request.revision) { throw 'No saved account' }

@@ -231,10 +231,40 @@ function activeQueueCommandStatus(
   return ACTIVE_COMMAND_STATUSES.has(status) ? status : null;
 }
 
+const TERMINAL_BUILD_STATUSES = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "canceled",
+  "rejected",
+]);
+
+function isSupersededByTerminalBuildSummary(
+  command: MeshJobsActiveCommand | null | undefined,
+  activeBuild: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!command || !activeBuild) return false;
+  if (activeBuild.active_build) return false;
+  const lastSummary = asRecord(activeBuild.last_build_summary);
+  if (!lastSummary) return false;
+  const summaryStatus = text(lastSummary.status, "").toLowerCase();
+  if (!TERMINAL_BUILD_STATUSES.has(summaryStatus)) return false;
+  const commandId = text(command.command_id, "");
+  const summaryCommandId =
+    text(lastSummary.command_id, "") ||
+    text(asRecord(activeBuild.provenance)?.command_id, "");
+  return Boolean(commandId && summaryCommandId && commandId === summaryCommandId);
+}
+
 export function buildMeshJobsModel(input: MeshJobsModelInput): MeshJobsModel {
   // The mesh resource has no top-level `status`; the running build reports it
   // inside `active_build`, and the command queue tracks in-flight submissions.
-  const queueCommandStatus = activeQueueCommandStatus(input.activeCommand);
+  const queueCommandStatus = isSupersededByTerminalBuildSummary(
+    input.activeCommand,
+    input.activeBuild,
+  )
+    ? null
+    : activeQueueCommandStatus(input.activeCommand);
   const activeStatus = text(
     input.activeBuild?.status ??
       asRecord(input.activeBuild?.active_build)?.status ??
@@ -245,10 +275,15 @@ export function buildMeshJobsModel(input: MeshJobsModelInput): MeshJobsModel {
     input.activeBuild ?? (input.activeCommand ? { target: input.activeCommand.target } : null),
   );
   const published = asRecord(input.activeBuild?.published_resources);
+  const normalizedTargetLower = activeTarget.trim().toLowerCase();
+  const targetPhrase =
+    normalizedTargetLower === "mesh" || normalizedTargetLower.endsWith("mesh")
+      ? activeTarget
+      : `${activeTarget} mesh`;
   const activeTitle =
     activeStatus === "idle"
       ? "No active mesh build"
-      : `${activeStatus.slice(0, 1).toUpperCase()}${activeStatus.slice(1)} ${activeTarget} mesh build`;
+      : `${activeStatus.slice(0, 1).toUpperCase()}${activeStatus.slice(1)} ${targetPhrase} build`;
   const phaseRows = normalizeMeshBuildPhases(
     input.activeBuild?.mesh_pipeline_status,
   );

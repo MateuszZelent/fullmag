@@ -53,6 +53,7 @@ pub use scene_study_plan::scene_document_to_study_plan;
 pub use spin_transport::*;
 pub use study_contract::*;
 pub use validation::{
+    validate_analytical_reference_binding, validate_postprocessing_data_ref_and_inputs,
     validate_scene_document, validate_scene_document_for_authoring, SceneDocumentValidationError,
 };
 

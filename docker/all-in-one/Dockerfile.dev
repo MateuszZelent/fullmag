@@ -20,6 +20,12 @@ RUN set -eu; \
     apt-get "$@" install -y --no-install-recommends ripgrep; \
     rm -rf /tmp/fullmag-ubuntu.list /var/lib/apt/lists/*
 
+# Control Room exposes measured PPTX reports. Keep optional plotting
+# dependencies out of the base Python package and in the server image.
+RUN /usr/local/bin/python3 -m pip install --no-cache-dir --only-binary=:all: \
+        'matplotlib==3.10.8' 'Pillow==12.1.1' && \
+    /usr/local/bin/python3 -B -c 'from matplotlib.backends.backend_agg import FigureCanvasAgg; from PIL import Image'
+
 # Empty prefixes preserve the frozen release context; DEV reads an allowlisted checkout.
 ARG FULLMAG_DOCKER_HELPERS=""
 ARG FULLMAG_SCRIPT_HELPERS=""

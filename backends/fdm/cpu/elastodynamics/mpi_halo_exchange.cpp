@@ -14,6 +14,7 @@
 
 #if defined(FULLMAG_FDM_HAS_MPI) && FULLMAG_FDM_HAS_MPI
 #include <mpi.h>
+#include "fullmag_mpi_consensus.hpp"
 #endif
 
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
@@ -45,13 +46,19 @@ bool env_indicates_mpi_launch() {
            (std::getenv("FULLMAG_MPI_BATCH") != nullptr);
 }
 
-void ensure_mpi_initialized_if_needed(bool force_init) {
-    int inited = 0;
-    MPI_Initialized(&inited);
-    if (inited) return;
-    if (!force_init && !env_indicates_mpi_launch()) return;
+bool ensure_mpi_initialized_if_needed(bool force_init) {
+    int inited = 0, finalized = 0;
+    if (MPI_Initialized(&inited) != MPI_SUCCESS) return false;
+    if (inited) {
+        if (MPI_Finalized(&finalized) != MPI_SUCCESS || finalized) return false;
+        int main_thread = 0;
+        if (MPI_Is_thread_main(&main_thread) != MPI_SUCCESS || !main_thread) return false;
+        int provided = MPI_THREAD_SINGLE;
+        return MPI_Query_thread(&provided) == MPI_SUCCESS && provided >= MPI_THREAD_FUNNELED;
+    }
+    if (!force_init && !env_indicates_mpi_launch()) return false;
     int provided = MPI_THREAD_SINGLE;
-    MPI_Init_thread(nullptr, nullptr, MPI_THREAD_FUNNELED, &provided);
+    if (MPI_Init_thread(nullptr, nullptr, MPI_THREAD_FUNNELED, &provided) != MPI_SUCCESS) return false;
     g_mpi_initialized_by_fullmag = true;
     std::atexit([]() {
         int fin = 0;
@@ -60,6 +67,7 @@ void ensure_mpi_initialized_if_needed(bool force_init) {
             MPI_Finalize();
         }
     });
+    return provided >= MPI_THREAD_FUNNELED;
 }
 #endif
 
@@ -92,10 +100,10 @@ SubdomainBox compute_subdomain_box(
     const uint32_t cx = static_cast<uint32_t>(coords[0]);
     const uint32_t cy = static_cast<uint32_t>(coords[1]);
 
-    b.x0 = (nx * cx) / px;
-    b.x1 = (nx * (cx + 1u)) / px;
-    b.y0 = (ny * cy) / py;
-    b.y1 = (ny * (cy + 1u)) / py;
+    b.x0 = static_cast<uint32_t>((static_cast<uint64_t>(nx) * cx) / px);
+    b.x1 = static_cast<uint32_t>((static_cast<uint64_t>(nx) * (cx + 1u)) / px);
+    b.y0 = static_cast<uint32_t>((static_cast<uint64_t>(ny) * cy) / py);
+    b.y1 = static_cast<uint32_t>((static_cast<uint64_t>(ny) * (cy + 1u)) / py);
     b.fx_x1 = (cx + 1u == px && !periodic[0]) ? (nx + 1u) : b.x1;
     b.fy_y1 = (cy + 1u == py && !periodic[1]) ? (ny + 1u) : b.y1;
 
@@ -1149,9 +1157,32 @@ bool MpiCartesianColumnHalo::init(
     active_ = false;
     return true;
 #else
-    ensure_mpi_initialized_if_needed(true);
-    MPI_Comm_size(MPI_COMM_WORLD, &world_size_);
-    MPI_Comm_rank(MPI_COMM_WORLD, &cart_rank_);
+    if (!ensure_mpi_initialized_if_needed(true)) {
+        err_out = "MpiCartesianColumnHalo::init requires the MPI initialization thread and FUNNELED support";
+        return false;
+    }
+    if (MPI_Comm_size(MPI_COMM_WORLD, &world_size_) != MPI_SUCCESS ||
+        MPI_Comm_rank(MPI_COMM_WORLD, &cart_rank_) != MPI_SUCCESS) {
+        MPI_Abort(MPI_COMM_WORLD, MPI_ERR_COMM);
+        return false;
+    }
+    // All participants must agree before the collective Cartesian creation.
+    // In particular, a too-small remainder partition must reject the entire
+    // group rather than freeing the communicator on one rank alone.
+    const uint32_t params[7] = {nx, ny, nz, periodic_[0], periodic_[1], periodic_[2],
+                                static_cast<uint32_t>(halo_width_)};
+    uint32_t lo[7]{}, hi[7]{};
+    if (MPI_Allreduce(params, lo, 7, MPI_UINT32_T, MPI_MIN, MPI_COMM_WORLD) != MPI_SUCCESS ||
+        MPI_Allreduce(params, hi, 7, MPI_UINT32_T, MPI_MAX, MPI_COMM_WORLD) != MPI_SUCCESS) {
+        MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER);
+        return false;
+    }
+    bool valid = nx > 0 && ny > 0 && nz > 0 && nx < UINT32_MAX && ny < UINT32_MAX;
+    for (int i = 0; i < 7; ++i) valid = valid && lo[i] == hi[i];
+    if (!fullmag::mpi::all_ok(MPI_COMM_WORLD, valid)) {
+        err_out = "MpiCartesianColumnHalo::init requires identical valid grid parameters on every rank";
+        return false;
+    }
 
     /* 2D Column Decomposition (Px x Py x 1) — full Z column resident in every rank! */
     dims_[0] = 0;
@@ -1177,10 +1208,11 @@ bool MpiCartesianColumnHalo::init(
     nx_loc_ = my_box.x1 - my_box.x0;
     ny_loc_ = my_box.y1 - my_box.y0;
 
-    if (static_cast<int>(nx_loc_) < halo_width_ || static_cast<int>(ny_loc_) < halo_width_) {
-        err_out = "MpiCartesianColumnHalo::init: local subdomain (" +
-                  std::to_string(nx_loc_) + "x" + std::to_string(ny_loc_) +
-                  ") smaller than required halo width g=" + std::to_string(halo_width_);
+    const bool local_width_ok = nx_loc_ >= static_cast<uint32_t>(halo_width_) &&
+                                ny_loc_ >= static_cast<uint32_t>(halo_width_);
+    if (!fullmag::mpi::all_ok(*comm_ptr, local_width_ok)) {
+        err_out = "MpiCartesianColumnHalo::init: at least one subdomain is smaller than required halo width g=" +
+                  std::to_string(halo_width_);
         release();
         return false;
     }

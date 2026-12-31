@@ -429,7 +429,8 @@ the mesh policy. The pilot skips explicit post-mesh optimization.
 segments in air and in bodies selected for automatic sizing. It reports the
 proposed far-field size, smallest local targets, gap and layer resolution,
 candidate growth factors and worst sampled cutoff error relative to its
-allowance. The preview uses the same initial sizing rules as preparation.
+allowance. The preview screens the requested sizes against the work budget
+before it coarsens the pilot. Its local targets are estimates.
 The complete candidate meshes, budget checks and selection of a growth
 factor belong to FEM preparation. A preview alone cannot certify those checks.
 
@@ -467,7 +468,9 @@ is smaller than the study's nominal magnetic edge size $h_{\max}$, the
 surface facets can underestimate the aperture. If the pilot curvature
 factor is unspecified or exceeds 0.60, preparation rebuilds the pilot at
 0.60 and traces the normals again. It retains a tighter authored factor
-in the first pilot. Preview applies its nominal work screen to each pilot.
+in the first pilot. Interactive preview uses a single coarse pilot and skips
+this second curvature pass. A narrow opening can therefore change the sizing
+proposal during preparation.
 
 During Prepare, each sampled same-body clearance is identified by its
 physical segment and the positive material marker of its two walls.
@@ -726,10 +729,10 @@ set and the selected box. It does not certify a global optimum.
 | `packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py` | `_configure_mesh_size_fields` | Apply the graded cylinder and box profiles to their Gmsh volumes. | Source check |
 | `packages/fullmag-py/tests/test_fem_automatic_mesh_features.py` | `test_confined_bore_sizing_preserves_radius_for_a_rotated_magnetic_normal` | Check the cylinder axis, dimensions and growth hint after rotating a magnetic normal. | Source check |
 | `packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py` | `test_bore_normal_retains_its_full_length_but_localizes_the_curvature_limit` | Check the magnetic target and transverse extent along a bore normal. | Source check |
-| `packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py` | `test_mesh_proposal_rechecks_only_subcell_cavities_before_grading` | Check pilot selection and the initial air target. | Source check |
+| `packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py` | `test_mesh_proposal_uses_one_coarsened_pilot_and_preserves_local_limits` | Check that preview uses one coarse pilot and preserves the local size limits. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `air_neighbor_growth` | Measure growth across shared air faces on the realized mesh. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `realize_automatic_mesh` | Local controls, candidate selection and evidence. | Source check |
-| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `estimate_automatic_airbox` | Estimate bounds and initial targets on the curvature-checked pilot. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `estimate_automatic_airbox` | Estimate bounds and initial targets before candidate refinement. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_effective_settings` | Read realized local fields and resolved settings from the selected mesh. | Source check |
 | `packages/fullmag-py/src/fullmag/model/problem.py` | `build_geometry_assets_for_request` | Validate region eligibility and forward regions to pilot and candidate builds. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_size_field_plan.py` | `_build_field_stack` | Resolve region fields and owner-specific targets. | Source check |

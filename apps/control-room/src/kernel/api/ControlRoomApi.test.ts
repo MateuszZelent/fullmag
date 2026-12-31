@@ -301,6 +301,25 @@ describe("antenna source-spectrum binary payloads", () => {
   });
 });
 
+describe("texture workspace request scope", () => {
+  it("sends an explicit empty-workspace fence without changing normal session scope headers", async () => {
+    const observed: Headers[] = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (_url, init) => {
+        observed.push(new Headers(init?.headers));
+        return jsonResponse({ schema_version:"2.0.0", sessions:[] });
+      },
+    });
+    await api.sessions.list({sessionScopeKey:"empty-texture=api:7"});
+    await api.sessions.list({sessionScopeKey:"session=a&epoch=b&request_scope_epoch=api%3A1"});
+    expect(observed[0]?.get("x-fullmag-empty-texture-scope")).toBe("api:7");
+    expect(observed[0]?.get("x-fullmag-session-scope")).toBeNull();
+    expect(observed[1]?.get("x-fullmag-empty-texture-scope")).toBeNull();
+    expect(observed[1]?.get("x-fullmag-session-scope")).toBe("session=a&epoch=b&request_scope_epoch=api%3A1");
+  });
+});
+
 describe("antenna external-lead inspection facade", () => {
   const sessionScopeKey = "session=session-1&epoch=epoch-1&request_scope_epoch=instance-1%3A7";
 
@@ -1266,6 +1285,59 @@ describe("ControlRoomApi", () => {
       code: "API_INSTANCE_MISMATCH",
       status: 409,
     });
+  });
+
+  it("hands a keepalive PATCH to fetch within the microtask queue", async () => {
+    const scope = "session=project-a&epoch=project-a%40123";
+    const requests: Array<{ init: RequestInit | undefined; url: string }> = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (url, init) => {
+        requests.push({ init, url: String(url) });
+        return jsonResponse({ revision: 7 });
+      },
+    });
+
+    const saved = api.visualization.patch({ camera: { fov_degrees: 40 } } as never, {
+      keepalive: true,
+      sessionScopeKey: scope,
+    });
+    // An unloading page runs microtasks but no further tasks.
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+
+    expect(requests).toHaveLength(1);
+    const { init, url } = requests[0];
+    expect(url).toBe("http://127.0.0.1:8765/v2/sessions/current/visualization/state");
+    expect(init?.method).toBe("PATCH");
+    expect(init?.keepalive).toBe(true);
+    expect(init?.body).toBe(JSON.stringify({ camera: { fov_degrees: 40 } }));
+    expect(new Headers(init?.headers).get("content-type")).toBe("application/json");
+    expect(new Headers(init?.headers).get("x-fullmag-session-scope")).toBe(scope);
+    await expect(saved).resolves.toEqual({ revision: 7 });
+  });
+
+  it("keeps parameterized model PATCHes on the generated transport", async () => {
+    const requests: string[] = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (url) => {
+        requests.push(String(url));
+        return jsonResponse({ revision: 3 });
+      },
+    });
+    await api.model.patchObject("free layer", { base_revision: 2, name: "Film" }, { keepalive: true });
+    expect(requests).toEqual(["http://127.0.0.1:8765/v2/sessions/current/model/objects/free%20layer"]);
+  });
+
+  it("reports the API error of a rejected keepalive PATCH", async () => {
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async () => jsonResponse({ error: "scope changed" }, { status: 409 }),
+    });
+
+    await expect(
+      api.visualization.patch({ camera: { fov_degrees: 40 } } as never, { keepalive: true }),
+    ).rejects.toMatchObject({ status: 409 });
   });
 
   it("routes full visualization replacements through scoped typed PUT requests", async () => {
@@ -3790,6 +3862,31 @@ describe("ControlRoomApi", () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
+  it("allows long Compute preparation without extending control commands", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ accepted: true, command_id: "cmd" }));
+    const api = new ControlRoomApi({ baseUrl: "http://127.0.0.1:8765", fetchImpl });
+    const timer = vi.spyOn(AbortSignal, "timeout");
+    try {
+      await api.commands.submit({ kind: "solve" });
+      expect(timer).toHaveBeenCalledWith(1_900_000);
+      timer.mockClear();
+      await api.commands.submit({ kind: "pause" });
+      expect(timer).toHaveBeenCalledWith(180_000);
+      timer.mockClear();
+      await api.commands.submit({ kind: "solve" }, { timeoutMs: 1_234 });
+      expect(timer).toHaveBeenCalledWith(1_234);
+      timer.mockClear();
+      const custom = new ControlRoomApi({
+        baseUrl: "http://127.0.0.1:8765", fetchImpl, defaultTimeoutMs: 5_000,
+      });
+      await custom.commands.submit({ kind: "solve" });
+      expect(timer).toHaveBeenCalledWith(5_000);
+      expect(fetchImpl).toHaveBeenCalledTimes(4);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
   it.each(["disconnect", "gateway"] as const)("replays the same pinned mesh command once after %s", async (loss) => {
     const sends: Array<{ key: string | null; body: BodyInit | null | undefined }> = [];
     const command = {
@@ -6053,6 +6150,35 @@ describe("ControlRoomApi", () => {
     expect(JSON.stringify(diagnostics.list())).not.toContain(
       "Invalid FMVP magic",
     );
+  });
+
+  it("does not log 'binary decode failed' when a binary decode is aborted (B3-10)", async () => {
+    const diagnostics = new RequestDiagnosticsController();
+    const valid = makeFieldVectorBuffer();
+    const controller = new AbortController();
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      diagnostics,
+      binaryDecodeScheduler: async () => {
+        controller.abort();
+        const err = new Error("The operation was aborted");
+        err.name = "AbortError";
+        throw err;
+      },
+      fetchImpl: async () =>
+        binaryResponse(valid, {
+          headers: { etag: '"ok-field"', ...contractHeaders },
+        }),
+      requestIdFactory: () => "req-decode-abort",
+    });
+
+    await expect(
+      api.data.fields.vector("m", { signal: controller.signal }),
+    ).rejects.toThrow(/aborted/i);
+
+    expect(
+      diagnostics.list().some((entry) => entry.detail === "binary decode failed"),
+    ).toBe(false);
   });
 
   it("patches visualization state through the typed v2 facade", async () => {

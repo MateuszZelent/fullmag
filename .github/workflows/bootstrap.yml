@@ -28,6 +28,7 @@ on:
           - accepted-control-cpu
           - floquet-source-moments
           - native-modal
+          - fdm-cpu-mpi
           - native-receipt
           - floquet-modal-slepc
           - generic-modal-slepc
@@ -40,6 +41,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  fdm-cpu-mpi-contract:
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') || inputs.contract_scope == 'fdm-cpu-mpi' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install CPU MPI and double-precision FFTW
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openmpi-bin libopenmpi-dev libfftw3-dev libfftw3-mpi-dev
+      - name: Verify exchange-only and distributed LLG configurations
+        run: |
+          python3 -B -m unittest scripts.test_run_cpu_mpi_dev_contract -v
+          python3 -B scripts/ci/run_fdm_cpu_mpi_contract.py
+
   native-modal-cabi-contract:
     if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') || inputs.contract_scope == 'native-modal' }}
     timeout-minutes: 15
@@ -124,6 +144,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -151,6 +173,11 @@ jobs:
 
       - name: Verify source-adjacent FMS publication on Windows
         run: cargo test -p fullmag-api --bin fullmag-api session_output_target_tests --no-fail-fast
+
+      - name: Test desktop startup and owned processes for desktop changes
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash scripts/ci/check_desktop_startup.sh
 
   generated-api-determinism:
     if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') }}
@@ -285,7 +312,9 @@ jobs:
         run: pnpm --dir apps/control-room audit:idle-performance
 
       - name: Verify scoped Study texture browser contracts
-        run: node --test apps/control-room/scripts/lib/study-texture-browser-qa.node-test.mjs
+        run: |
+          node --test apps/control-room/scripts/lib/study-texture-browser-qa.node-test.mjs
+          node --test apps/control-room/scripts/prepare-magnetic-texture-review.test.mjs
 
       - name: Typecheck, lint and test Control Room
         run: ./scripts/ci/run_frontend3d_required_gate.sh control-room-typecheck-lint-test
@@ -323,6 +352,13 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify Inspector scroll and bottom dock restoration
+        run: >-
+          pnpm --dir apps/control-room exec vitest run
+          src/kernel/layout/LayoutController.test.ts
+          src/modules/footer/FooterModule.route.test.tsx
+          src/modules/inspector/template/useInspectorScrollRestoration.test.tsx
+
       - name: Verify absorbing boundary inspector editing
         run: >-
           pnpm --dir apps/control-room exec vitest run
@@ -330,8 +366,17 @@ jobs:
           src/modules/inspector/panels/ObjectAbsorbingBoundaryPanelModel.test.ts
           src/modules/inspector/panels/ObjectAbsorbingBoundaryPanel.dom.test.tsx
 
+      - name: Verify CPU MPI reservation recovery and solve summaries
+        run: >-
+          pnpm --dir apps/control-room exec vitest run
+          src/kernel/resources/microLabQueue.test.ts
+          src/modules/start/sections/MicroLabCpuMpi.test.tsx
+
       - name: Install Chromium for browser fixture smoke
         run: pnpm --dir apps/control-room exec playwright install --with-deps chromium
+
+      - name: Verify the desktop splash retry and event fallback in Chromium
+        run: node --test apps/control-room/scripts/desktop-splash.node-test.mjs
 
       - name: Setup Python for browser proof contract regressions
         uses: actions/setup-python@v7
@@ -762,6 +807,7 @@ jobs:
       - python-contracts
       - fdm-relaxation-qualification
       - native-modal-cabi-contract
+      - fdm-cpu-mpi-contract
       - api-hygiene-rg13
       - inspector-actions-browser-smoke
       - python-live-client-contracts

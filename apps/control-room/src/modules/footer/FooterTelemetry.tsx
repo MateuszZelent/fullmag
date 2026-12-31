@@ -19,7 +19,7 @@ import {
   useScalarWindowResource,
   useSolverStatusResource,
 } from "@/kernel/resources/studyRuntimeResources";
-import { resolveRuntimeUserSolvePhase } from "@/kernel/runtime/runtimeStateDisplay";
+import { useRuntimeUserSolvePhase } from "@/kernel/runtime/useRuntimeUserSolvePhase";
 import { useSelectionSelector } from "@/kernel/selection/useSelection";
 import { copyTextToClipboard } from "@/shared/browser/copyTextToClipboard";
 import { formatTorquePairFromTesla, formatTorqueT } from "@/shared/domain/physics/torqueUnits";
@@ -185,14 +185,14 @@ export function FooterTelemetry({
   });
   const currentRun = useCurrentRunResource({ enabled: generalTelemetryEnabled });
   const currentRunForStatus = resolveFooterCurrentRun(status, currentRun.data);
-  const userSolvePhase = status
-    ? resolveRuntimeUserSolvePhase({
-        detailedRuntimeState: solverStatusForRun?.runtime_state,
-        runStatus: currentRunForStatus?.status,
-        runStatusReason: currentRunForStatus?.status_reason,
-        sessionSolverState: status.solver.state,
-      })
-    : null;
+  const userSolvePhase = useRuntimeUserSolvePhase(
+    generalTelemetryEnabled && status ? {
+      detailedRuntimeState: solverStatusForRun?.runtime_state,
+      runStatus: currentRunForStatus?.status,
+      runStatusReason: currentRunForStatus?.status_reason,
+      sessionSolverState: status.solver.state,
+    } : null,
+  );
   // 204/null from `/simulation/stages/execution` means this runtime does not
   // publish stage execution; it is not an error and not a missing identity.
   const stageExecutionUnpublished =
@@ -539,7 +539,8 @@ function FrequencyDomainProgressStrip({
         ? `${progress.modesLabel.replace(/ requested$/, "")} modes requested`
         : `${progress.modesLabel} modes`
     : null;
-  const chips = [
+  // A single-point sweep reports the same current frequency and range.
+  const chips = Array.from(new Set([
     progress.solutionLabel ?? progress.pointLabel,
     progress.subwindowLabel && progress.subwindowLabel !== progress.pointLabel
       ? progress.subwindowLabel
@@ -549,7 +550,7 @@ function FrequencyDomainProgressStrip({
       ? progress.frequencyLabel
       : null,
     progress.modeLabel ?? progress.rangeLabel,
-  ].filter((l): l is string => Boolean(l));
+  ].filter((label): label is string => Boolean(label))));
   const ariaValueText =
     progress.percent === null
       ? `${progress.phaseLabel ?? progress.title} (${progress.percentLabel})`

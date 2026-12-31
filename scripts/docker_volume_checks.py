@@ -15,6 +15,46 @@ from docker_build_control import (
     BuildControl, BuildControlError, ControlOutcomeUnknown, bounded_capture, canonical, docker_capture, mirror_console, require_host,
 )
 from docker_compose_identity import compose_project_identity, validate_source_labels
+from docker_engine_inventory import managed_engine
+from docker_storage_writers import (
+    FRONTEND_ACTIVE, FRONTEND_HISTORY_SCOPES, FRONTEND_HISTORY_WRITERS, MAX_LOG_BYTES, MAX_VERIFICATION_ATTEMPTS,
+)
+
+
+# Keep the fast, isolated contract checks independent of application oracles.
+# The separate Podman qualification driver owns multi-group and failure probes.
+STORAGE_CHECKS = {
+    'storage-p0': (
+        'test_docker_engine_inventory', 'test_docker_storage_inventory',
+        'test_docker_group_close', 'test_docker_group_preservation',
+        'test_docker_worktree_finish', 'test_docker_retirement_crash_boundary',
+        'test_docker_volume_verification_interrupted', 'test_docker_preaccepted_clock',
+    ),
+    'storage-p1': (
+        'test_backend_package_metrics', 'test_backend_package_profile',
+        'test_backend_package_aliases', 'test_backend_package_trial',
+    ),
+    'storage-p2': (
+        'test_docker_toolchain_catalog', 'test_docker_toolchain_extension', 'test_backend_dev_inputs',
+        'test_backend_shared_store', 'test_backend_shared_integration',
+        'test_backend_shared_recovery', 'test_docker_shared_build_storage',
+    ),
+    'storage-p3': (
+        'test_docker_disk_budget', 'test_podman_admission', 'test_podman_storage_watch',
+        'test_podman_verification_settlement', 'test_docker_dev_group_budget',
+        'test_backend_auto_maintenance', 'test_backend_package_backup_retirement',
+        'test_docker_worktree_images', 'test_docker_volume_cache_maintenance',
+    ),
+    'storage-p4': (
+        'test_docker_storage_writers', 'test_podman_storage_readback', 'test_podman_storage_performance',
+        'test_backend_compiler_cache',
+        'test_docker_frontend_cache_named_volume',
+        'test_docker_nf_common_volume', 'test_docker_boris_host_admission',
+        'test_docker_script_output_permissions', 'test_docker_script_output_mounts', 'test_linux_native_host',
+        'test_docker_volume_checks',
+    ),
+}
+STORAGE_CHECKS['storage-lifecycle'] = tuple(name for group in STORAGE_CHECKS.values() for name in group)
 
 
 BASE_IMPLEMENTATIONS = ('docker_build_control', 'docker_volume_dev', 'docker_volume_activate',
@@ -130,7 +170,16 @@ def _initial_offline_image(receipt, document, identity, attempt):
     return image
 
 
-def _offline_checks(control, selected, observed, modules, *, initial_attempt=None):
+def _confirm_checks_exit(operation, nonce, result):
+    marker = f"\nFULLMAG_QA_EXIT={nonce}:{result.returncode}\n".encode()
+    if not result.stderr.endswith(marker):
+        raise ControlOutcomeUnknown("Interpreted checks lost their guest exit record")
+    result.stderr = result.stderr[:-len(marker)]
+    operation['daemon_pending'] = False
+    operation['receipt']['confirmed_guest_exits'] = [result.returncode]
+
+
+def _offline_checks(control, selected, observed, modules, operation, *, initial_attempt=None):
     """Verify source contracts without starting a stopped application service.
 
     The short helper is part of the selected Compose group. It has no network,
@@ -167,7 +216,7 @@ def _offline_checks(control, selected, observed, modules, *, initial_attempt=Non
     probe = BuildControl(control.identity, image)
     # The volume was validated/prepared above. The probe changes only its
     # executable image, not the project, source identity, or control volume.
-    if probe.volume != control.volume:
+    if probe.volume != control.volume or probe.namespace != control.namespace:
         raise BuildControlError('Offline checks changed the control volume')
     implementations = list(BASE_IMPLEMENTATIONS)
     implementations += [name for name in OPTIONAL_IMPLEMENTATIONS
@@ -196,7 +245,10 @@ print(json.dumps({'exit_code':result.returncode if before==after else 2,'source_
     command = ('/usr/local/bin/python3 -B -c ' + shlex.quote(code) + ' ' + shlex.quote(json.dumps(modules))
                + ' ' + shlex.quote(json.dumps(implementations)))
     helper_name = 'fullmag-checks-' + uuid.uuid4().hex
-    arguments = probe.helper_args(command, name=helper_name)
+    from docker_qa_target import EXIT_WITNESS
+    nonce = uuid.uuid4().hex
+    prefix = shlex.join(['/bin/sh', '-c', EXIT_WITNESS, 'qa', nonce])
+    arguments = probe.helper_args(prefix + ' ' + command, name=helper_name)
     # Windows Docker accepts the native drive path as a single argv value.
     # --volume avoids CSV interpolation of source paths containing commas.
     anchor = arguments.index('--entrypoint')
@@ -210,8 +262,13 @@ print(json.dumps({'exit_code':result.returncode if before==after else 2,'source_
                'helper_container': helper_name, 'state': 'starting',
                'runtime_qualification': 'NOT VERIFIED'}
     control.write('verification/offline-interpreted-checks.json', receipt)
+    operation['receipt'].update(image_id=image, offline_helper=helper_name,
+                                initial_attempt_binding=initial_binding)
+    control.write(operation['root'] + '/receipt.json', operation['receipt'])
+    operation['daemon_pending'] = True
     try:
         result = bounded_capture(arguments, data=b'', timeout=180, maximum=1024*1024)
+        _confirm_checks_exit(operation, nonce, result)
     except ControlOutcomeUnknown as error:
         receipt.update(state='outcome-unknown-resources-retained', error=str(error))
         control.write('verification/offline-interpreted-checks.json', receipt)
@@ -235,12 +292,23 @@ print(json.dumps({'exit_code':result.returncode if before==after else 2,'source_
 
 FRONTEND_APP = '/state/development/workspace/apps/control-room'
 IMPORT_FILES = (
+    'src/modules/inspector/inspectors/mesh/meshShared.ts',
+    'src/modules/inspector/inspectors/mesh/MeshPartSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshRegionsSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/SharedDomainMeshSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshBuildHistorySpec.tsx',
+    'src/modules/inspector/panels/mesh-details/MeshQualityAndHistorySpecViews.tsx',
+    'src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx',
     'src/kernel/persistence/ScriptProjectActivation.ts',
     'src/kernel/persistence/ScriptProjectActivation.test.ts',
     'src/kernel/persistence/ProjectDocumentController.ts',
     'src/kernel/persistence/ProjectDocumentController.test.ts',
     'src/modules/start/StartScreen.tsx',
     'src/modules/start/model/scriptProject.ts',
+    'src/modules/start/model/desktopReturn.ts',
+    'src/modules/start/model/useWorkspaceScripts.ts',
+    'src/modules/start/model/useWorkspaceScripts.test.tsx',
     'src/modules/start/model/pythonImport.ts',
     'src/modules/start/model/pythonImport.test.ts',
     'src/modules/start/model/importFormats.ts',
@@ -251,10 +319,20 @@ IMPORT_FILES = (
     'src/modules/start/ui/CreateProjectAction.test.tsx',
     'src/kernel/layout/shellCommands.ts',
     'src/kernel/layout/shellCommands.test.ts',
+    'src/modules/explorer/session-files/SessionFilesPanel.tsx',
+    'src/modules/explorer/session-files/useSessionFilesResource.ts',
+    'src/modules/script-editor/scriptAuthoringBridgeActions.ts',
+    'src/modules/script-editor/scriptEditorHostActions.ts',
+    'src/modules/script-editor/ScriptAuthoringSessionBridge.tsx',
+    'src/modules/script-editor/ScriptAuthoringSessionBridge.test.tsx',
+    'src/modules/script-editor/public.ts',
+    'src/modules/explorer/session-files/SessionFilesPanel.test.tsx',
+    'src/shared/domain/mesh/meshBuildHistory.test.ts',
     'next.config.ts',
     'next.config.test.ts',
 )
 IMPORT_TESTS = (
+    'src/modules/start/model/useWorkspaceScripts.test.tsx',
     'src/kernel/persistence/ScriptProjectActivation.test.ts',
     'src/kernel/persistence/ProjectDocumentController.test.ts',
     'src/modules/start/model/pythonImport.test.ts',
@@ -262,6 +340,10 @@ IMPORT_TESTS = (
     'src/modules/start/sections/ImportSection.test.tsx',
     'src/modules/start/ui/CreateProjectAction.test.tsx',
     'src/kernel/layout/shellCommands.test.ts',
+    'src/modules/explorer/session-files/SessionFilesPanel.test.tsx',
+    'src/modules/script-editor/ScriptAuthoringSessionBridge.test.tsx',
+    'src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx',
+    'src/shared/domain/mesh/meshBuildHistory.test.ts',
     'next.config.test.ts',
 )
 FRONTEND_COMMANDS = (
@@ -337,6 +419,10 @@ ANTENNA_COMMANDS = (
 
 
 WOODPILE_TESTS = (
+    'src/kernel/commands/CommandFeedbackController.test.ts',
+    'src/kernel/runtime/studyRuntimeCommandContributions.test.ts',
+    'src/kernel/runtime/buildStudyCommands.test.ts',
+    'src/modules/inspector/inspectors/study/stages/SweepLoopStageSpec.test.tsx',
     'src/shared/domain/mesh/qualityStatistics.test.ts',
     'src/modules/inspector/panels/StudyStageAuthoringModel.test.ts',
     'src/kernel/api/codecs/fieldVectorCodec.test.ts',
@@ -355,6 +441,7 @@ WOODPILE_TESTS = (
     'src/kernel/api/codecs/topologyCodec.test.ts',
     'src/modules/viewport-3d/viewport3dTopologyIndexModel.test.ts',
     'src/modules/analysis-plots/components/SpatialModeViewerPane.test.ts',
+    'src/modules/analysis-plots/components/SpatialModeViewerPane.phase.dom.test.tsx',
     'src/modules/viewport-3d/model/savedResultsPlaybackModel.test.ts',
     'src/modules/inspector/inspectorArchitectureGuard.test.ts',
     'src/shared/domain/analysis/spectroscopyFitting.test.ts',
@@ -370,11 +457,13 @@ WOODPILE_TESTS = (
     'src/kernel/resources/stageRecoveryResources.test.tsx',
     'src/modules/inspector/InspectorDirtySelectionGuard.dom.test.tsx',
     'src/kernel/api/codecs/cadEntitiesCodec.test.ts',
+    'src/kernel/resources/geometryLifecycleResources.test.ts',
     'src/kernel/authoring/geometryLifecycleCommandContributions.test.ts',
     'src/shared/domain/mesh/cadSelection.test.ts',
     'src/modules/viewport-3d/layers/cadMeshPicking.test.ts',
     'src/shared/domain/mesh/meshQualityRefinement.test.ts',
     'src/modules/overlay/MeshBuildDialog.test.tsx',
+    'src/modules/overlay/mesh-build/MeshBuildConfirmDialog.test.tsx',
     'src/modules/inspector/panels/MeshQualityStatisticsView.test.tsx',
     'src/modules/inspector/panels/airbox/FdmAirboxAndSlicesSpecs.dom.test.tsx',
     'src/modules/inspector/panels/mesh-details/useMeshDetailsModel.test.ts',
@@ -397,10 +486,17 @@ WOODPILE_TESTS = (
     'src/modules/viewport-3d/layers/woodpilePreview.test.ts',
     'src/modules/viewport-3d/layers/localMeshPicking.test.ts',
     'src/modules/viewport-3d/layers/localMeshSection.test.ts',
+    'src/modules/viewport-3d/layers/MeshSections.dom.test.tsx',
     'src/modules/viewport-3d/layers/ruleAtPoint.test.ts',
     'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
 )
 WOODPILE_FILES = (
+    'src/kernel/runtime/studyRuntimeCommandContributions.ts',
+    'src/kernel/runtime/buildStudyCommands.ts',
+    'src/kernel/runtime/runtimeCommandStatus.ts',
+    'src/modules/inspector/inspectors/study/stages/SweepLoopStageSpec.tsx',
+    'src/modules/inspector/inspectors/study/stages/SweepCasePreviewTable.tsx',
+    'src/modules/inspector/inspectors/study/stages/SweepLoopStageEditors.tsx',
     'src/modules/inspector/inspectors/mesh/SharedDomainMeshSpec.tsx',
     'src/modules/inspector/panels/mesh-details/MeshQualityAndHistorySpecViews.tsx',
     'src/shared/domain/mesh/meshBuildHistory.ts',
@@ -487,6 +583,9 @@ WOODPILE_FILES = (
     'src/modules/inspector/panels/mesh-details/useMeshDetailsModel.ts',
     'src/modules/inspector/panels/object/ObjectOverviewSpec.tsx',
     'src/modules/overlay/MeshBuildDialog.tsx',
+    'src/modules/overlay/MeshBuildDialog.model.ts',
+    'src/shared/domain/mesh/meshPolicyDiff.ts',
+    'src/modules/overlay/mesh-build/MeshBuildConfirmDialog.tsx',
     'src/modules/overlay/MeshBuildDialogRuntimeStatus.ts',
     'src/modules/ribbon/ribbonContributions.tsx',
     'src/modules/viewport-3d/Viewport3DModule.tsx',
@@ -510,6 +609,8 @@ WOODPILE_FILES = (
     'src/modules/inspector/inspectors/objects/geometry/WoodpileFields.tsx',
     'src/modules/inspector/panels/mesh-details/LocalRuleEditor.tsx',
     'src/modules/inspector/panels/mesh-details/LocalRuleInputs.tsx',
+    'src/modules/inspector/panels/mesh-details/WoodpileShellEditor.tsx',
+    'src/shared/domain/mesh/woodpileShell.ts',
     'src/modules/inspector/panels/mesh-details/ObjectMeshSpecPanel.tsx',
     'src/modules/inspector/panels/ObjectMeshPolicyPanelModel.ts',
     'src/modules/viewport-3d/layers/LocalMeshLayer.tsx',
@@ -518,6 +619,7 @@ WOODPILE_FILES = (
     'src/modules/viewport-3d/layers/PrimitiveObjectLayer.tsx',
     'src/modules/viewport-3d/layers/MeshPartLayer.tsx',
     'src/modules/viewport-3d/layers/localMeshSection.ts',
+    'src/modules/viewport-3d/layers/quadraticMeshSection.ts',
     'src/modules/viewport-3d/layers/MeshSections.tsx',
     'src/modules/viewport-3d/layers/ruleAtPoint.ts',
     'src/shared/domain/mesh/localRulePreview.ts',
@@ -604,6 +706,8 @@ FIELD_MAP_COMMANDS = (
                 *FIELD_MAP_FILES, '--max-warnings=0')),
 )
 FIELD_MAP_SOURCE_SCOPE = 'frontend-field-map-source'
+FRONTEND_STDOUT_BYTES = 1024 * 1024
+FRONTEND_LOG_RESERVE = FRONTEND_STDOUT_BYTES + 8 * 1024 * 1024 + 65536
 
 
 AIRBOX_TESTS = (
@@ -707,6 +811,70 @@ VISUALIZATION_COMMANDS = (
     ('api-hygiene', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:api-hygiene')),
 )
 
+
+ANALYZE_FILES = (
+    'src/shared/domain/analysis/threeMagnonChannels.ts',
+    'src/modules/analysis-topological-modes/components/TopologicalModesWorkspace.tsx',
+    'src/modules/analysis-topological-modes/topologicalModesInstanceModel.ts',
+    'src/modules/analysis-topological-modes/topologicalModesInstanceModel.test.ts',
+    'src/modules/inspector/inspectorArchitectureGuard.test.ts',
+    'src/modules/analysis-report-export/reportExportInstanceModel.ts',
+    'src/modules/analysis-report-export/reportExportInstanceModel.test.ts',
+    'src/shared/domain/analysis/magneticTextureInstances.ts',
+    'src/shared/domain/analysis/magneticTextureInstances.test.ts',
+    'src/kernel/api/ControlRoomApi.ts',
+    'src/kernel/api/apiTypes.ts',
+    'src/kernel/resources/textureResources.test.ts',
+    'src/modules/analysis-fft/fftSpectrum.test.tsx',
+    'src/modules/analysis-fft/fftSpectrumWorkspace.tsx',
+    'src/modules/analysis-plots/components/AnalyzeStudioHost.explorer.test.tsx',
+    'src/modules/analysis-plots/components/AnalyzeStudioHost.tsx',
+    'src/modules/analysis-plots/components/workspace/AnalyzeCatalogPanel.tsx',
+    'src/modules/analysis-plots/components/workspace/AnalyzeCenterFallbackStage.test.tsx',
+    'src/modules/analysis-plots/components/workspace/AnalyzeCenterFallbackStage.tsx',
+    'src/modules/analysis-plots/components/workspace/AnalyzeTreePanel.tsx',
+    'src/modules/analysis-plots/components/workspace/SignalSetupDialog.tsx',
+    'src/modules/analysis-plots/components/workspace/SolverResultStageWorkspace.tsx',
+    'src/modules/analysis-plots/components/workspace/catalogSpectrumInputs.test.ts',
+    'src/modules/analysis-space-time-fft/components/SpaceTimeFftWorkspace.tsx',
+    'src/modules/analysis-space-time-fft/components/SpaceTimeSpectrum.test.tsx',
+    'src/modules/analysis-space-time-fft/computeSpaceTimeInstance.test.ts',
+    'src/modules/analysis-space-time-fft/computeSpaceTimeInstance.ts',
+    'src/modules/analysis-space-time-fft/spaceTimeFftModel.test.ts',
+    'src/modules/analysis-space-time-fft/spaceTimeFftModel.ts',
+    'src/modules/analysis-stft/components/StftWorkspace.tsx',
+    'src/modules/analysis-stft/stftModel.test.ts',
+    'src/modules/explorer/builders/resultsExplorerNodes.test.ts',
+    'src/modules/explorer/builders/resultsExplorerNodes.ts',
+    'src/modules/inspector/inspectors/results/analyze-studio/AnalyzeInstanceInspector.copy.test.tsx',
+    'src/modules/inspector/inspectors/results/analyze-studio/AnalyzeInstanceInspectorSpec.tsx',
+    'src/modules/inspector/inspectors/results/analyze-studio/AnalyzeStudioInspector.test.tsx',
+    'src/modules/inspector/inspectors/results/analyze-studio/AnalyzeStudioInspector.tsx',
+    'src/modules/inspector/inspectors/results/analyze-studio/analyzeStudioInspectorHelpers.ts',
+    'src/shared/analysis/AnalysisTargetScopeSection.test.tsx',
+    'src/shared/analysis/AnalysisTargetScopeSection.tsx',
+    'src/shared/analysis/ModeSetupButton.tsx',
+    'src/shared/analysis/ParentSpectrumWorkspace.test.tsx',
+    'src/shared/analysis/SignalRecordingField.tsx',
+    'src/shared/analysis/SignalSettingsFields.tsx',
+    'src/shared/analysis/SpaceTimeSpectrum.tsx',
+    'src/shared/analysis/fftFieldOutput.ts',
+    'src/shared/analysis/spaceTimeSpectrumMap.ts',
+    'src/shared/domain/analysis/fftSpectrumModel.ts',
+    'src/shared/domain/analysis/signalRecording.test.ts',
+    'src/shared/domain/analysis/signalRecording.ts',
+    'src/shared/domain/analysis/signalSettings.ts',
+    'src/shared/domain/analysis/stage2SignalPipeline.test.ts',
+    'src/shared/domain/analysis/stage2SignalPipeline.ts',
+)
+ANALYZE_COMMANDS = (
+    *FRONTEND_COMMANDS[:2],
+    ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
+                *(file for file in ANALYZE_FILES if '.test.' in file), '--pool=threads', '--maxWorkers=1')),
+    ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint', *ANALYZE_FILES, '--max-warnings=0')),
+    ('architecture', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:architecture-hygiene')),
+    ('api-hygiene', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:api-hygiene')),
+)
 
 TELEMETRY_FILES = (
     'src/modules/footer/FooterTelemetry.tsx',
@@ -954,6 +1122,10 @@ MATERIAL_FULL_COMMANDS = (
 
 
 MICROLAB_PROFILE_TESTS = (
+    'src/kernel/layout/compute-engine/ComputeEngineDialog.test.tsx',
+    'src/kernel/layout/compute-engine/allocationRules.test.ts',
+    'src/kernel/resources/microLabQueue.test.ts',
+    'src/modules/start/sections/MicroLabCpuMpi.test.tsx',
     'src/kernel/api/ControlRoomApi.microLab.test.ts',
     'src/kernel/remote/microLabModule.test.ts',
     'src/kernel/resources/useMicroLabSession.test.tsx',
@@ -961,6 +1133,16 @@ MICROLAB_PROFILE_TESTS = (
     'src/modules/start/sections/MicroLabSection.test.tsx',
 )
 MICROLAB_PROFILE_FILES = (
+    'src/kernel/resources/cpuMpiTopology.ts',
+    'src/kernel/layout/compute-engine/ComputeAllocation.tsx',
+    'src/kernel/layout/compute-engine/ComputeEngineDialog.tsx',
+    'src/kernel/layout/compute-engine/allocationRules.ts',
+    'src/kernel/layout/compute-engine/matchIdleRunner.ts',
+    'src/kernel/layout/compute-engine/useEngineProjects.ts',
+    'src/kernel/resources/microLabCpuMpiSolve.ts',
+    'src/modules/start/sections/MicroLabCpuMpiSolve.tsx',
+    'src/kernel/resources/microLabQueue.ts',
+    'src/modules/start/sections/MicroLabCpuMpi.tsx',
     'src/kernel/api/ControlRoomApi.ts',
     'src/kernel/api/apiTypes.ts',
     'src/kernel/remote/microLabModule.ts',
@@ -979,11 +1161,221 @@ MICROLAB_PROFILE_COMMANDS = (
 )
 
 
+def _frontend_terminal_path(terminal, root):
+    if terminal.get("admission_refused") is True:
+        if (terminal.get("scope") in FRONTEND_HISTORY_SCOPES or terminal.get("commands") != []
+                or terminal.get("state") not in ("failed", "outcome-unknown")):
+            raise ControlOutcomeUnknown("Invalid frontend admission failure")
+        # A legacy grant may still point to the mutable scope receipt.
+        return "verification/frontend-admission-failure.json"
+    return root + "/receipt.json"
+
+
+def _frontend_fence(control, marker, *, terminal=None):
+    """Reserve a bounded history before any exec, without acquiring the backend lock."""
+    scope = marker["scope"]
+    token = marker["attempt"]
+    if not re.fullmatch("frontend-[a-z-]+", scope) or not re.fullmatch("[0-9a-f]{32}", token):
+        raise BuildControlError("Invalid frontend check identity")
+    spec = FRONTEND_HISTORY_WRITERS.get(scope)
+    relative = spec.subpath.format(attempt=token) if spec else f"verification/{scope}-checks"
+    if marker["receipt_path"] != relative + "/receipt.json":
+        raise BuildControlError("Invalid frontend receipt binding")
+    payload = canonical(marker) + b"\n"
+    active = "/control/" + FRONTEND_ACTIVE
+    common = f'''
+umask 027
+active={active}
+test ! -L /control/verification
+mkdir -p /control/verification
+exec 8</control/verification
+flock -n 8
+test ! -L "$active"
+'''
+    if terminal is None:
+        # Count all six existing histories together, including generations
+        # without receipts. Refuse admission instead of deleting evidence.
+        script = common + f'''
+test ! -L /control/cache-retirement
+test ! -L /control/cache-retirement/closing.json
+test ! -e /control/cache-retirement/closing.json
+test ! -e "$active" || {{ echo "Unconfirmed frontend verification" >&2; exit 1; }}
+test ! -L /control/verification/{scope}-checks
+'''
+        if spec:
+            histories = " ".join("/control/verification/" + item + "-checks" for item in FRONTEND_HISTORY_SCOPES)
+            script += f'''
+count=0
+used=0
+for base in {histories}; do
+  test ! -L "$base" && test ! -L "$base/attempts" || exit 1
+  if test -e "$base/attempts"; then
+    test -d "$base/attempts"
+    entries=$(find "$base/attempts" -mindepth 1 -maxdepth 1 -printf x | wc -c)
+    size=$(du -sx --block-size=1 -- "$base/attempts" | cut -f1)
+    count=$((count + entries))
+    used=$((used + size))
+  fi
+done
+if test "$count" -ge {MAX_VERIFICATION_ATTEMPTS} || test "$used" -gt {MAX_LOG_BYTES * MAX_VERIFICATION_ATTEMPTS - spec.max_growth_bytes}; then
+  echo "Frontend verification capacity reached; prior records retained" >&2
+  exit 1
+fi
+mkdir -p /control/verification/{scope}-checks/attempts
+mkdir /control/{relative}
+'''
+        script += '''
+set -o noclobber
+cat > "$active"
+sync "$active" /control/verification
+'''
+    else:
+        if (terminal.get("attempt") != token or terminal.get("scope") != scope
+                or terminal.get("state") not in ("failed", "succeeded")):
+            raise ControlOutcomeUnknown("No confirmed frontend result for this lease")
+        proof = hashlib.sha256(canonical(terminal) + b"\n").hexdigest()
+        receipt_path = _frontend_terminal_path(terminal, relative)
+        script = common + f'''
+receipt=/control/{receipt_path}
+for path in "$active" "$receipt"; do
+  test "$(readlink -f -- "$path")" = "$path"
+  test -f "$path"
+  test "$(stat -c %h "$path")" = 1
+done
+test "$(sha256sum "$active" | cut -d' ' -f1)" = {hashlib.sha256(payload).hexdigest()}
+test "$(sha256sum "$receipt" | cut -d' ' -f1)" = {proof}
+unlink "$active"
+sync /control/verification
+'''
+    result = bounded_capture(control.helper_args(script), data=payload if terminal is None else b"", timeout=90)
+    if result.returncode:
+        reason = result.stderr.decode("utf-8", "replace")[-1024:]
+        raise BuildControlError("Cannot confirm frontend verification fence: " + reason)
+
+
+FRONTEND_DISK_REF = "verification/frontend-disk-terminal.json"
+
+
+def _frontend_accounting(control, binding):
+    """The successor has acquired the fence. Reconcile only the last confirmed receipt."""
+    if binding is None or binding.engine != "podman":
+        return None
+    import podman_admission as admission
+    import docker_disk_budget as disk
+
+    accounting = domain, terminals = admission.coordinator(binding)
+    rows, _ = disk.pending_for(domain, control.project, binding.store_sha256)
+    for row in rows:
+        grant = disk.parse_record(domain, row)
+        if grant.attempt.phase != "frontend-checks":
+            continue
+        reference = control.read(FRONTEND_DISK_REF, optional=True)
+        if not isinstance(reference, dict):
+            raise BuildControlError('Missing frontend disk reference')
+        marker = reference.get("marker", reference)
+        if not isinstance(marker, dict) or marker.get('attempt') != grant.attempt.attempt_id:
+            raise BuildControlError('Unconfirmed frontend disk reservation')
+        scope = marker.get('scope')
+        if not isinstance(scope, str) or not re.fullmatch("frontend-[a-z-]+", scope):
+            raise BuildControlError('Invalid frontend disk reference')
+        path = f'verification/{scope}-checks'
+        if scope in FRONTEND_HISTORY_SCOPES:
+            path += '/attempts/' + grant.attempt.attempt_id
+        if marker.get('receipt_path') != path + '/receipt.json' or marker.get('control_volume') != control.volume:
+            raise BuildControlError('Frontend disk receipt path changed')
+        if "marker" in reference:
+            receipt = reference.get("terminal")
+            if (not isinstance(receipt, dict)
+                    or reference.get("sha256") != hashlib.sha256(canonical(receipt) + b"\n").hexdigest()):
+                raise BuildControlError('Changed frontend disk terminal')
+        else:
+            receipt = control.read(marker['receipt_path'])
+        helper = hashlib.sha256(canonical(marker)).hexdigest()
+        if (receipt.get('state') not in ('failed', 'succeeded') or receipt.get('disk_helper_id') != helper
+                or receipt.get('disk_dispatch_confirmed') is not True or receipt.get('disk_reservation') != row
+                or receipt.get('attempt') != grant.attempt.attempt_id or receipt.get('phase') != 'frontend-checks'
+                or receipt.get('scope') != scope or receipt.get('compose_project') != control.project):
+            raise BuildControlError('Frontend disk receipt differs')
+        operation = dict(disk_grant=grant, disk_terminals=terminals, helper_container_id=helper,
+                         daemon_pending=False, receipt={key: receipt[key] for key in
+                         ('phase', 'attempt', 'compose_project', 'disk_helper_id', 'disk_reservation')})
+        _settle_frontend(binding, operation, receipt)
+    return accounting
+
+
+def _settle_frontend(binding, operation, receipt):
+    import podman_admission as admission
+    operation['receipt'].update(state='succeeded' if receipt['state'] == 'succeeded' else 'failed-confirmed',
+                                disk_dispatch_confirmed=receipt['disk_dispatch_confirmed'],
+                                frontend_proof_sha256=hashlib.sha256(canonical(receipt) + b"\n").hexdigest())
+    admission.finish(binding, operation, operation['receipt'])
+
+
 def frontend_import_checks(control, selected, identity, *, scope='frontend-import'):
     import hashlib
     import time
     import docker_dev_codegen as codegen
-    if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
+    module = selected / 'apps/control-room/src/modules/analysis-magnetic-textures'
+    texture_files = tuple(sorted(str(f.relative_to(selected / 'apps/control-room'))
+                                 for f in module.rglob('*') if f.suffix in ('.tsx', '.ts', '.json')))
+    texture_files += ('src/kernel/resources/textureResources.ts', 'src/kernel/resources/textureResources.test.ts',
+                      'src/kernel/resources/ResourceInvalidationController.ts',
+                      'src/kernel/resources/ResourceInvalidationController.test.ts',
+                      'src/kernel/realtime/RealtimeInvalidationBridge.ts', 'src/kernel/realtime/RealtimeInvalidationBridge.test.ts',
+                      'src/kernel/api/ControlRoomApi.ts', 'src/kernel/api/apiTypes.ts',
+                      'src/shared/domain/analysis/textureOverlay.ts', 'src/kernel/resources/useSessionStatus.ts',
+                      'src/shared/domain/analysis/textureSpatialGeometry.ts',
+                      'src/shared/domain/analysis/textureSpatialGeometry.test.ts',
+                      'src/kernel/resources/textureInteraction.ts', 'src/kernel/resources/textureInteraction.test.ts',
+                      'src/modules/field-map/components/PlanarTextureOverlay.tsx',
+                      'src/modules/viewport-3d/layers/TextureTracksLayer.tsx',
+                      'src/modules/viewport-3d/layers/TextureTracksLayer.test.ts',
+                      'src/modules/start/sections/AnalyzeSection.usePreview.ts',
+                      'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx')
+    texture_files += ('src/design/styles/texturePlotTokens.ts',
+                      'src/modules/analysis-plots/components/SpatialModeViewerPane.tsx')
+    texture_overlay_tests = (
+        'src/kernel/performance/computePerformanceAuditScript.test.ts',
+        'src/modules/field-map/FieldMapModule.test.tsx',
+        'src/kernel/analysis/analyzeModuleRegistry.architecture.test.ts',
+        'src/modules/analysis-plots/components/SpatialModeViewerPane.phase.dom.test.tsx',
+        'src/modules/analysis-plots/components/SpatialModeViewerPane.test.ts',
+        'src/modules/field-map/renderer/PlanarOverlaySurface.test.tsx',
+        'src/modules/viewport-3d/layers/MtjViewportOverlays.test.ts',
+    )
+    texture_history_tests = tuple('src/kernel/authoring/' + name + '.test.ts' for name in (
+        'sceneDocumentPayload', 'AuthoringHistoryController', 'ScriptSyncGuardsAndHistory',
+        'authoringHistoryMutation'))
+    texture_files += ('src/kernel/authoring/sceneDocumentPayload.ts',
+                      'src/kernel/authoring/AuthoringHistoryController.ts', *texture_history_tests)
+    texture_tests = ('scripts/lib/texture-detached-dom-proof.mjs',
+                     'scripts/lib/texture-detached-dom-proof.node-test.mjs',
+                     'scripts/lib/texture-overlay-presentation.mjs',
+                     'scripts/lib/texture-overlay-presentation.node-test.mjs',
+                     'scripts/prepare-magnetic-texture-review.mjs',
+                     'scripts/prepare-magnetic-texture-review.test.mjs',
+                     'scripts/audit-compute-performance.mjs')
+    texture_commands = (*FRONTEND_COMMANDS[:2],
+        ('architecture', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:architecture-hygiene')),
+        ('api-hygiene', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:api-hygiene')),
+        ('texture-dom-proof', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec',
+                               'node', '--test', texture_tests[1], texture_tests[3], texture_tests[5])),
+        ('session-scope-vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
+                                  'src/kernel/api/ControlRoomApi.test.ts', '-t', 'texture workspace request scope|session scope|session-scope',
+                                  '--pool=threads', '--maxWorkers=1')),
+        ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
+                    'src/modules/analysis-magnetic-textures', 'src/kernel/resources/textureResources.test.ts',
+                    'src/kernel/resources/ResourceInvalidationController.test.ts',
+                    'src/kernel/realtime/RealtimeInvalidationBridge.test.ts',
+                    'src/shared/domain/analysis/textureOverlay', 'src/kernel/resources/useSessionStatus',
+                    'src/shared/domain/analysis/textureSpatialGeometry.test.ts',
+                    'src/kernel/resources/textureInteraction.test.ts',
+                    'src/modules/viewport-3d/layers/TextureTracksLayer.test.ts',
+                    'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx',
+                    *texture_history_tests, *texture_overlay_tests, '--pool=threads', '--maxWorkers=1')),
+        ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint',
+                    *(name for name in texture_files if not name.endswith('.json')), '--max-warnings=0')))
+    if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
         raise BuildControlError('Unknown frontend verification scope')
     source_files, commands = {
         'frontend-woodpile': (WOODPILE_FILES, WOODPILE_COMMANDS),
@@ -993,6 +1385,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         'frontend-microlab-profile': (MICROLAB_PROFILE_FILES, MICROLAB_PROFILE_COMMANDS),
         'frontend-stl': (STL_FILES, STL_COMMANDS),
         'frontend-import': (IMPORT_FILES, FRONTEND_COMMANDS),
+        'frontend-magnetic-textures': ((*texture_files, *texture_tests, *texture_overlay_tests), texture_commands),
         'frontend-antenna': (ANTENNA_FILES, ANTENNA_COMMANDS),
         'frontend-field-map': (FIELD_MAP_FILES, FIELD_MAP_COMMANDS),
         FIELD_MAP_SOURCE_SCOPE: (FIELD_MAP_FILES, FIELD_MAP_COMMANDS),
@@ -1000,6 +1393,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         'frontend-camera': (CAMERA_FILES, CAMERA_COMMANDS),
         'frontend-visualization': (VISUALIZATION_FILES, VISUALIZATION_COMMANDS),
         'frontend-telemetry': (TELEMETRY_FILES, TELEMETRY_COMMANDS),
+        'frontend-analyze': (ANALYZE_FILES, ANALYZE_COMMANDS),
         'frontend-telemetry-source': (TELEMETRY_FILES, TELEMETRY_SOURCE_COMMANDS),
         'frontend-performance-source': (PERFORMANCE_FILES, PERFORMANCE_SOURCE_COMMANDS),
         'frontend-performance': (PERFORMANCE_TEST_FILES, PERFORMANCE_COMMANDS),
@@ -1012,16 +1406,25 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                'compose_project': control.project, 'state': 'running', 'commands': [],
                'source_head': storage.git(selected, 'rev-parse', 'HEAD'),
                'driver_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
-    if source_only_field_map or scope in ('frontend-materials', 'frontend-woodpile'):
+    if source_only_field_map or scope in ('frontend-materials', 'frontend-woodpile', 'frontend-magnetic-textures'):
         receipt.update(runtime_qualification='NOT VERIFIED',
                        qualification='source-only; no API or runtime commands or proof')
+    token = uuid.uuid4().hex
+    receipt['attempt'] = token
+    receipt['log_bytes'] = 0
+    receipt['log_byte_limit'] = MAX_LOG_BYTES
     root = f'verification/{scope}-checks'
-    if scope in ('frontend-woodpile', 'frontend-stl', 'frontend-bdmm', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile'):
+    if scope in FRONTEND_HISTORY_SCOPES:
         # Keep every failed/passed attempt and its logs; retries must not
         # overwrite the evidence they are intended to explain.
-        import uuid
-        root += '/attempts/' + uuid.uuid4().hex
+        root += '/attempts/' + token
         receipt['receipt_path'] = root + '/receipt.json'
+    marker = {'schema': 'fullmag.frontend-verification-lease.v1',
+              'scope': scope, 'attempt': token, 'compose_project': control.project,
+              'control_volume': control.volume, 'receipt_path': root + '/receipt.json'}
+    _frontend_fence(control, marker)
+    if scope in FRONTEND_HISTORY_SCOPES:
+        control.write(receipt['receipt_path'], receipt)
         control.write(f'verification/{scope}-checks/current.json', {
             'schema': 'fullmag.frontend-check-attempt-ref.v1',
             'receipt_path': receipt['receipt_path'],
@@ -1035,7 +1438,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
             # Telemetry source checks need the healthy frontend; the pinned backend
             # may still be compiling in its persistent service. This proves no runtime.
             health = document.get('State', {}).get('Health', {}).get('Status')
-            compiling = name == 'backend' and scope == 'frontend-woodpile' and health == 'starting'
+            compiling = name == 'backend' and scope in ('frontend-woodpile', 'frontend-magnetic-textures') and health == 'starting'
             requires_health = name == 'frontend' or scope not in (
                 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-materials')
             if requires_health and not compiling and health != 'healthy':
@@ -1059,7 +1462,23 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                  'src/kernel/api/generated/openapi-v2.json', 'src/kernel/api/generated/openapi-v2-types.ts',
                  'src/kernel/api/generated/openapi-v2-client.ts', 'src/kernel/api/generated/openapi-v2-paths.ts')
         return {name: hashlib.sha256((selected / 'apps/control-room' / name).read_bytes()).hexdigest() for name in files}
+    import podman_admission as admission
+    from docker_engine_inventory import current_engine
+    binding = current_engine()
+    operation = dict(receipt=dict(phase="frontend-checks", attempt=token, compose_project=control.project),
+                     helper_container_id=hashlib.sha256(canonical(marker)).hexdigest(), daemon_pending=False)
+    accounting_ready = False
     try:
+        accounting = _frontend_accounting(control, binding)
+        accounting_ready = True
+        if accounting is not None:
+            # The prior owner is settled. Pin this attempt before admission, even
+            # if the client disappears before it can inspect the first service.
+            control.write(FRONTEND_DISK_REF, marker)
+        admission.begin(binding, operation, accounting=accounting)
+        if 'disk_grant' in operation:
+            receipt.update(operation['receipt'], disk_dispatch_confirmed=False)
+            control.write(marker['receipt_path'], receipt)
         before = services()
         pins = receipt['services_before'] = service_pins(before)
         volumes = codegen._inspect_technical_volumes(control.project, before['backend'][1], before['frontend'][1])
@@ -1081,6 +1500,12 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         receipt['frontend_source_view_before'] = frontend_inputs.frontend_view(
             before['frontend'][0], selected, port, inputs=metadata)
         for name, arguments in commands:
+            if receipt['log_bytes'] + FRONTEND_LOG_RESERVE > receipt['log_byte_limit']:
+                raise BuildControlError('Frontend verification log budget reached; previous streams retained')
+            if 'disk_grant' in operation:
+                admission.recheck(operation)
+                receipt.update(operation['receipt'])
+                control.write(root + '/receipt.json', receipt)
             item = {'name': name, 'arguments': list(arguments), 'state': 'running'}
             receipt['commands'].append(item)
             started = time.monotonic()
@@ -1091,27 +1516,38 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                 'CI=1', 'FULLMAG_TEST_SOURCE_ROOT=/opt/fullmag/source', *arguments)
             try:
                 timeout = 1800 if scope == 'frontend-materials-full' and name in {'lint', 'vitest-full'} else 600
+                operation['daemon_pending'] = True
                 stdout, stderr = codegen._run_frontend(before['frontend'][0], command, timeout=timeout,
-                                                       stdout_limit=1024 * 1024)
+                                                       stdout_limit=FRONTEND_STDOUT_BYTES, confirm_exit=True)
+                operation['daemon_pending'] = False
                 for stream, raw in (('stdout', stdout), ('stderr', stderr)):
                     relative = root + '/' + name + '.' + stream + '.log'
                     control.write_bytes(relative, raw)
+                    receipt['log_bytes'] += len(raw)
                     item[stream] = {'path': relative, 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
                 item.update(state='succeeded', exit_code=0)
             except codegen.CodegenError as error:
                 # A timed-out Docker exec may still own the per-command flock; never continue or retry it.
                 unknown = bool(error.reconciliation_required)
+                operation['daemon_pending'] = unknown
+                item['reconciliation_required'] = unknown
                 raw = str(error).encode('utf-8')
                 control.write_bytes(root + '/' + name + '.error.log', raw[:65536])
+                receipt['log_bytes'] += len(raw[:65536])
+                item['error_sha256'] = hashlib.sha256(raw).hexdigest()
                 for stream, output in (('stdout', error.stdout), ('stderr', error.stderr)):
                     relative = root + '/' + name + '.' + stream + '.log'
                     control.write_bytes(relative, output)
+                    receipt['log_bytes'] += len(output)
                     item[stream] = {'path': relative, 'bytes': len(output), 'sha256': hashlib.sha256(output).hexdigest()}
                 item.update(state='outcome-unknown' if unknown else 'failed', exit_code=error.exit_code,
                             error=str(error)[:4096], error_log_truncated=len(raw)>65536,
                             reconciliation_required=unknown)
                 if unknown or name == 'prepare':
                     break
+            except Exception:
+                item['reconciliation_required'] = True
+                raise
             finally:
                 item['duration_ms'] = round((time.monotonic()-started)*1000)
         after = services()
@@ -1147,13 +1583,29 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
             item.get('reconciliation_required') for item in receipt['commands'])
         receipt.update(state='outcome-unknown' if unknown else 'failed', exit_code=2 if unknown else 1,
                        error=str(error)[:4096], reconciliation_required=unknown)
-    control.write(root + '/receipt.json', receipt)
+    if 'disk_grant' in operation:
+        receipt.update(operation['receipt'])
+        receipt['disk_dispatch_confirmed'] = receipt['state'] != 'outcome-unknown' and not operation['daemon_pending']
+    if not accounting_ready and scope not in FRONTEND_HISTORY_SCOPES:
+        receipt['admission_refused'] = True
+    control.write(_frontend_terminal_path(receipt, root), receipt)
+    if receipt['state'] != 'outcome-unknown':
+        if 'disk_grant' in operation:
+            # A second failure during reconciliation can overwrite a scope's
+            # current.json or receipt.json. Keep one bounded, independent copy
+            # until a subsequent confirmed dispatch has superseded this grant.
+            control.write(FRONTEND_DISK_REF, dict(marker=marker, terminal=receipt,
+                          sha256=hashlib.sha256(canonical(receipt) + b"\n").hexdigest()))
+        _frontend_fence(control, marker, terminal=receipt)
+        if 'disk_grant' in operation:
+            _settle_frontend(binding, operation, receipt)
     print(json.dumps(receipt, indent=2))
     return receipt['exit_code']
 
 
+@managed_engine
 def main():
-    from docker_authoring_contract_checks import WOODPILE_COMMANDS as woodpile_backend_checks
+    from docker_authoring_contract_checks import FEM_LAGRANGE_CPU_SCOPE, WOODPILE_COMMANDS as woodpile_backend_checks
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-root', type=Path, required=True)
@@ -1161,7 +1613,7 @@ def main():
     parser.add_argument('--offline', action='store_true', help='Run interpreted checks in a private group helper when backend is stopped')
     parser.add_argument('--initial-attempt', help='Pinned pre-service development attempt for offline checks')
     parser.add_argument('--modules', nargs='+', help='Explicit unittest modules (offline mode only)')
-    parser.add_argument('--scope', choices=(*woodpile_backend_checks, 'frontend-woodpile', 'fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'), default='all')
+    parser.add_argument('--scope', choices=(*STORAGE_CHECKS, *woodpile_backend_checks, FEM_LAGRANGE_CPU_SCOPE, 'frontend-woodpile', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'storage-integrity', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'), default='all')
     args = parser.parse_args()
     if args.initial_attempt is not None and not args.offline:
         raise BuildControlError('--initial-attempt requires --offline')
@@ -1177,44 +1629,68 @@ def main():
         raise BuildControlError('--modules requires the explicit --offline mode')
     selected = args.source_root.resolve(strict=True)
     oracle_dependency = _oracle_wheel_binding(selected, args.oracle_wheel)
-    identity = compose_project_identity(storage.resolve_layout(selected, 'docker-all-gpu'))
+    layout = storage.resolve_layout(selected, 'docker-all-gpu')
+    identity = compose_project_identity(layout)
     from docker_build_control import toolchain_configuration
     configured = toolchain_configuration(selected, identity)
     helper = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper)
+    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
+        # This is the operational worktree registry lock held by close. The
+        # independent backend operation lease remains available for compilation.
+        from docker_build_control import _startup_gate, _worktree_writer
+        # Readers share the generation with backend startup. Only close or a
+        # registry update requires exclusive access to this file.
+        with (_startup_gate(control) if _worktree_writer(control) else storage.build_lock(layout)):
+            control.prepare()
+            return frontend_import_checks(control, selected, identity, scope=args.scope)
     control.prepare()
-    if args.scope in (*woodpile_backend_checks, 'fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
+    if args.scope in (*woodpile_backend_checks, FEM_LAGRANGE_CPU_SCOPE, 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'storage-integrity', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
         from docker_authoring_contract_checks import run
-        return run(control, selected, identity, scope=args.scope)
-    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
-        return frontend_import_checks(control, selected, identity, scope=args.scope)
+        return run(control, selected, identity, scope=args.scope, layout=layout)
+    return _run_interpreted(control, selected, identity, args, oracle_dependency)
+
+
+def _run_interpreted(control, selected, identity, args, oracle_dependency):
+    inputs = {'scope': args.scope, 'offline': args.offline, 'modules': args.modules,
+              'initial_attempt': args.initial_attempt, 'runtime_qualification': 'NOT VERIFIED'}
+    # Select and authenticate services only after obtaining the group and disk leases.
+    with control.operation('verification', inputs) as operation:
+        operation['receipt'].update(state='running', scope=args.scope)
+        code = _interpreted_service(control, selected, identity, args, oracle_dependency, operation)
+        operation['receipt'].update(state='succeeded' if code == 0 else 'failed-confirmed', exit_code=code)
+        return code
+
+
+def _interpreted_service(control, selected, identity, args, oracle_dependency, operation):
     if args.initial_attempt is not None:
-        return _offline_checks(control, selected, None, args.modules, initial_attempt=args.initial_attempt)
+        return _offline_checks(control, selected, None, args.modules, operation, initial_attempt=args.initial_attempt)
     ids = docker_capture('ps', *(['--all'] if args.offline else []), '--quiet', '--no-trunc', '--filter', 'label=com.docker.compose.project='+control.project,
                          '--filter', 'label=com.docker.compose.service=backend').stdout.decode().split()
     if len(ids) != 1:
         raise BuildControlError('Checks require exactly one selected backend')
-    observed = json.loads(docker_capture('inspect', ids[0]).stdout)[0]
+    import docker_dev_codegen as codegen
+    observed = codegen._inspect(ids[0])
     labels = observed.get('Config', {}).get('Labels', {})
     if labels.get('org.fullmag.source.worktree-id') != identity['worktree_id']:
         raise BuildControlError('Backend worktree ownership differs')
+    operation['receipt'].update(backend_container_id=ids[0], image_id=observed['Image'])
     if args.offline:
-        return _offline_checks(control, selected, observed, args.modules)
-    mounts = [m for m in observed.get('Mounts', []) if m['Destination']=='/build']
-    if len(mounts)!=1 or mounts[0]['Type']!='volume':
-        raise BuildControlError('Checks require the persistent build volume')
-    if oracle_dependency is not None:
-        control_mounts = [mount for mount in observed.get('Mounts', [])
-                          if mount['Destination'] == '/opt/fullmag/control']
-        if (len(control_mounts) != 1 or control_mounts[0]['Type'] != 'volume'
-                or control_mounts[0].get('Name') != control.volume):
-            raise BuildControlError('Oracle wheel requires the selected group control volume')
+        return _offline_checks(control, selected, observed, args.modules, operation)
+    from docker_qa_target import EXIT_WITNESS, admit_backend_mounts
+    if observed.get('State', {}).get('Running') is not True:
+        raise BuildControlError('Live checks require a running backend')
+    admit_backend_mounts(observed, control)
+    modules = STORAGE_CHECKS.get('storage-lifecycle' if args.scope == 'all' else args.scope, ())
+    if modules:
+        operation['receipt']['storage_modules'] = list(modules)
     script = '''import json, os, pathlib, subprocess, sys
 pathlib.Path('/build/verification-tmp').mkdir(exist_ok=True)
 environment = {key:value for key,value in os.environ.items() if not key.startswith('FULLMAG_')}
 environment.update(TMPDIR='/build/verification-tmp', PYTHONDONTWRITEBYTECODE='1', HOME='/build/verification-tmp/home', USER='fullmag-checks', LOGNAME='fullmag-checks')
 pathlib.Path(environment['HOME']).mkdir(exist_ok=True)
-oracle_binding = json.loads(sys.argv[2]) if len(sys.argv) > 2 else None
+oracle_binding = json.loads(sys.argv[2])
+storage_modules = json.loads(sys.argv[3])
 if oracle_binding is not None:
     from docker_volume_checks import _verify_oracle_wheel
     oracle_before = _verify_oracle_wheel(oracle_binding)
@@ -1262,14 +1738,20 @@ if sys.argv[1] == 'gsg-preparation':
         'test_antenna_gsg_convergence_reference.GsgConvergenceBudgetTests.test_corner12p5_cell_limit_profile_is_closed_and_preserves_completeness',
         'test_antenna_gsg_convergence_reference.GsgConvergenceBudgetTests.test_profile_is_exact_immutable_and_default_limits_stay_unchanged',
         'test_docker_volume_checks.FrontendAntennaShellBoundaryTests']
-if sys.argv[1] == 'field-only':
+command[3] = 'docker_fixture_tests'
+if storage_modules and sys.argv[1] != 'all':
+    result = subprocess.call([sys.executable, '-B', '-m', 'docker_fixture_tests', *storage_modules],
+                             cwd='/opt/fullmag/source/scripts', env=environment)
+elif sys.argv[1] == 'field-only':
     environment.update(PYTHONPATH='/opt/fullmag/source/packages/fullmag-py/src', FULLMAG_TEST_TEMP_ROOT='/build/verification-tmp')
     result = subprocess.call([sys.executable, '-B', '-m', 'unittest', 'discover',
         '-s', '/opt/fullmag/source/packages/fullmag-py/tests', '-p', 'test_antenna_field_only_nonmagnetic.py', '-v'],
         cwd='/opt/fullmag/source', env=environment)
 else:
+    if sys.argv[1] == 'all':
+        command.extend(name for name in storage_modules if name not in command)
     result = subprocess.call(command,cwd='/opt/fullmag/source/scripts',env=environment) if sys.argv[1] in ('all', 'activation-history', 'frontend-tools', 'network-failure', 'empty-authoring', 'gsg-preparation') else 0
-if result == 0 and sys.argv[1] not in ('field-only', 'activation-history', 'frontend-tools', 'network-failure', 'empty-authoring', 'gsg-preparation'):
+if result == 0 and sys.argv[1] in ('all', 'source-capture'):
     result = subprocess.call([sys.executable, '-B', '/opt/fullmag/source/scripts/verify_accepted_source_scene_capture.py',
                               '--fullmag-root', '/opt/fullmag/source/packages/fullmag-py/src/fullmag',
                               '--output-dir', '/build/verification-tmp'], env=environment)
@@ -1277,16 +1759,24 @@ if oracle_binding is not None and _verify_oracle_wheel(oracle_binding) != oracle
     raise RuntimeError('Oracle wheel changed during checks')
 sys.exit(result)
 '''
+    control.write(operation['root'] + '/receipt.json', operation['receipt'])
+    nonce = uuid.uuid4().hex
+    operation['daemon_pending'] = True
     result = docker_capture('exec', '--workdir', '/opt/fullmag/source/scripts', ids[0],
+                           '/bin/sh', '-c', EXIT_WITNESS, 'qa', nonce,
                            '/usr/local/bin/python3', '-B', '-c', script, args.scope,
-                           *([json.dumps(oracle_dependency, sort_keys=True)] if oracle_dependency is not None else []),
+                           json.dumps(oracle_dependency, sort_keys=True), json.dumps(modules),
                            allow_failure=True, timeout=900)
+    _confirm_checks_exit(operation, nonce, result)
     receipt={'schema':'fullmag.volume-dev-interpreted-checks.v1','exit_code':result.returncode,
              'scope':args.scope, 'container_id':ids[0], 'image_id':observed['Image'], 'compose_project':control.project,
              'stdout':result.stdout.decode('utf-8','replace'), 'stderr':result.stderr.decode('utf-8','replace')}
     if oracle_dependency is not None:
         receipt['oracle_dependency'] = oracle_dependency
-    control.write('verification/interpreted-gsg-preparation-checks.json' if args.scope == 'gsg-preparation' else
+    if modules:
+        receipt['storage_modules'] = list(modules)
+    control.write(f'verification/interpreted-{args.scope}-checks.json' if args.scope in STORAGE_CHECKS else
+                  'verification/interpreted-gsg-preparation-checks.json' if args.scope == 'gsg-preparation' else
                   'verification/interpreted-activation-history-checks.json' if args.scope == 'activation-history' else
                   'verification/interpreted-empty-authoring-checks.json' if args.scope == 'empty-authoring' else
                   'verification/interpreted-network-failure-checks.json' if args.scope == 'network-failure' else

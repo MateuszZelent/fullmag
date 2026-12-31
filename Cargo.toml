@@ -1,6 +1,8 @@
 [workspace]
 members = [
   "apps/desktop/src-tauri",
+  "crates/fullmag-analytical-models",
+  "crates/fullmag-analytical-py",
   "crates/fullmag-authoring",
   "crates/fullmag-antenna-artifacts",
   "crates/fullmag-application",

@@ -2127,6 +2127,7 @@ fn patch_frequency_response_solver_diagnostics(
         requested_solver_method,
         resolved_solver_method,
         None,
+        None,
     )
 }
 
@@ -2158,6 +2159,32 @@ fn qualify_poisson_apply_count(
     true
 }
 
+// The open CPU row ABIs carry the projected drive and its phase but no
+// excitation label. Resolve their generic point and v1 sweep labels from
+// the payload that built the drive. The labelled v15 ABI is independent.
+#[cfg(any(feature = "fem-native", test))]
+fn label_open_cpu_drive(
+    label: Option<&mut serde_json::Value>,
+    native_default: &str,
+    kind: &str,
+) -> std::io::Result<bool> {
+    let Some(serde_json::Value::String(label)) = label else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData, "missing open CPU excitation label",
+        ));
+    };
+    if label.as_str() == kind {
+        return Ok(false);
+    }
+    if label.as_str() != native_default {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData, "unexpected open CPU excitation label",
+        ));
+    }
+    *label = kind.to_owned();
+    Ok(true)
+}
+
 #[cfg(any(feature = "fem-native", test))]
 fn patch_frequency_response_solver_diagnostics_with_native_provenance(
     output_dir: &Path,
@@ -2166,6 +2193,7 @@ fn patch_frequency_response_solver_diagnostics_with_native_provenance(
     requested_solver_method: Option<&str>,
     resolved_solver_method: Option<&str>,
     native_provenance_fields: Option<&serde_json::Map<String, serde_json::Value>>,
+    open_cpu_excitation: Option<&str>,
 ) -> std::io::Result<()> {
     let mut paths = vec![
         output_dir.join("response/diagnostics/solver.v1.json"),
@@ -2195,6 +2223,13 @@ fn patch_frequency_response_solver_diagnostics_with_native_provenance(
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let mut changed = patch_residual_consistency_fields(&mut value);
         changed |= qualify_poisson_apply_count(&mut value, input_preflight);
+        if let Some(kind) = open_cpu_excitation.filter(|_| {
+            path.parent().is_some_and(|parent| parent.ends_with("response/frequency_points"))
+        }) {
+            changed |= label_open_cpu_drive(
+                value.pointer_mut("/excitation_provenance/kind"), "field", kind,
+            )?;
+        }
         if let Some(input_preflight) = input_preflight {
             if path.ends_with("response/diagnostics/solver.v1.json")
                 || path.ends_with("response/diagnostics.v1.json")
@@ -2308,7 +2343,7 @@ fn patch_frequency_response_solver_diagnostics_with_native_provenance(
             write_patched_frequency_json(&path, &value)?;
         }
     }
-    patch_frequency_response_sweep_point_consistency(output_dir)?;
+    patch_frequency_response_sweep_point_consistency(output_dir, open_cpu_excitation)?;
     Ok(())
 }
 
@@ -2327,7 +2362,10 @@ fn write_frequency_response_input_preflight_artifact(
 }
 
 #[cfg(any(feature = "fem-native", test))]
-fn patch_frequency_response_sweep_point_consistency(output_dir: &Path) -> std::io::Result<()> {
+fn patch_frequency_response_sweep_point_consistency(
+    output_dir: &Path,
+    open_cpu_excitation: Option<&str>,
+) -> std::io::Result<()> {
     for sweep_path in [
         output_dir.join("response/magnetic_response_sweep.v1.json"),
         output_dir.join("response/magnetic_response_sweep.v2.json"),
@@ -2338,6 +2376,11 @@ fn patch_frequency_response_sweep_point_consistency(output_dir: &Path) -> std::i
         let mut sweep: serde_json::Value = serde_json::from_slice(&std::fs::read(&sweep_path)?)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let mut changed = false;
+        if let Some(kind) = open_cpu_excitation.filter(|_| {
+            sweep_path.ends_with("magnetic_response_sweep.v1.json")
+        }) {
+            changed |= label_open_cpu_drive(sweep.get_mut("excitation_kind"), "uniform_field", kind)?;
+        }
         let Some(points) = sweep
             .as_object_mut()
             .and_then(|object| object.get_mut("points"))
@@ -2365,6 +2408,21 @@ fn patch_frequency_response_sweep_point_consistency(output_dir: &Path) -> std::i
             let Some(point_artifact) = point_artifact.as_object() else {
                 continue;
             };
+            if let Some(kind) = open_cpu_excitation {
+                let label = point_object.get_mut("excitation_provenance")
+                    .and_then(|drive| drive.get_mut("kind"));
+                changed |= label_open_cpu_drive(label, "field", kind)?;
+                let phase = |point: &serde_json::Map<String, serde_json::Value>| {
+                    point.get("excitation_provenance")?.get("phase_rad")?.as_f64()
+                };
+                if !phase(point_object).zip(phase(point_artifact)).is_some_and(|(a, b)| {
+                    accepted_artifacts::same_reported_float(a, b)
+                }) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData, "inconsistent open CPU excitation provenance",
+                    ));
+                }
+            }
             for key in [
                 "angular_frequency_rad_per_s",
                 "absorbed_power_density",
@@ -3095,6 +3153,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
         Some(runtime_solver_provenance.resolved_solver_method.as_str()),
         (!runtime_solver_provenance.extra_fields.is_empty())
             .then_some(&runtime_solver_provenance.extra_fields),
+        payload.p1_cpu_rows.as_ref().map(|_| payload.excitation_kind),
     )
     .map_err(|err| RunError {
         message: format!(
@@ -10115,6 +10174,7 @@ mod tests {
             Some("auto"),
             Some(cudss_prov.resolved_solver_method.as_str()),
             Some(&cudss_prov.extra_fields),
+            None,
         )
         .expect("patch cuDSS diagnostics");
         let solver_doc: serde_json::Value = serde_json::from_slice(
@@ -10167,6 +10227,7 @@ mod tests {
             Some("auto"),
             Some(fallback_prov.resolved_solver_method.as_str()),
             Some(&fallback_prov.extra_fields),
+            None,
         )
         .expect("patch fallback diagnostics");
         let solver_fb: serde_json::Value = serde_json::from_slice(

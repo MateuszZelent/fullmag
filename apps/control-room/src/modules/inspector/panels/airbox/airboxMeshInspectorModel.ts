@@ -659,14 +659,16 @@ export function buildAirboxMeshInspectorModel({
     asJsonRecord(summary?.effective_airbox_target) ?? reportTarget;
   const sceneRevision = finiteRevision(currentSceneRevision);
   const sourceSceneRevision = finiteRevision(manifest?.source_scene_revision);
+  const validatedSceneRevision =
+    finiteRevision(manifest?.validated_for_scene_revision) ?? sourceSceneRevision;
   const sceneEvidenceStale =
     sceneRevision !== null &&
-    sourceSceneRevision !== null &&
-    sourceSceneRevision !== sceneRevision;
+    validatedSceneRevision !== null &&
+    validatedSceneRevision !== sceneRevision;
   const sceneEvidenceCurrent =
     sceneRevision !== null &&
-    sourceSceneRevision !== null &&
-    sourceSceneRevision === sceneRevision;
+    validatedSceneRevision !== null &&
+    validatedSceneRevision === sceneRevision;
   const reportStatus = stringField(reportRecord, "status");
   const reportReason = stringField(reportRecord, "reason");
   const reportError = stringField(reportRecord, "error");

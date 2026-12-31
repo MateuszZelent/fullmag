@@ -40,7 +40,7 @@ export function MicroLabAccessAction({ forget, compact, disabled, onConfirm }: {
           <AlertDialogTitle>{title}?</AlertDialogTitle>
           <AlertDialogDescription>
             {forget
-              ? "The host will remove the saved token. You’ll need a CLI token to sign in again."
+              ? "This removes the saved token for all local Fullmag instances using this profile. You’ll need a CLI token to sign in again."
               : "Remote allocations will keep running. Sign in again to check their status."}
           </AlertDialogDescription>
         </AlertDialogHeader>

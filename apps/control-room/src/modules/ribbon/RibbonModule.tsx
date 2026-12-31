@@ -17,6 +17,8 @@ import type { ModuleProps } from "@/kernel/types";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { useLayoutActions, useLayoutSelector } from "@/kernel/layout/useLayout";
+import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
+import { workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
 import { WorkspaceRenderProfiler } from "@/kernel/performance/reactRenderProfiler";
 import {
   useFdmMultilayerLayoutResource,
@@ -58,7 +60,10 @@ import { useAnalysisFieldOverlay } from "@/kernel/visualization/AnalysisFieldOve
 import {
   ANALYZE_MODULE_REGISTRY,
   ANALYZE_VIEWPORT_MODULE_ID,
+  selectActiveInstance,
+  spectrumViewInput,
   useAnalysisContextSelector,
+  useAnalyzeWorkspaceSelector,
 } from "@/kernel/analysis";
 import {
   EMPTY_OBJECT_VISUALIZATION_SNAPSHOT,
@@ -119,7 +124,6 @@ import {
   ribbonRuntimeStatusEquals,
   contextualAnalysisModuleIdForSelection,
   resolveContextualAnalyzeModuleTitle,
-  type ContextualTabDismissalState,
   contextualTabDismissalForModuleChange,
   contextualRibbonTabIsActive,
 } from "./RibbonModule.model";
@@ -457,15 +461,19 @@ export default function RibbonModule({ kernel }: ModuleProps) {
     () => ANALYZE_MODULE_REGISTRY.getLoadedPlugin(activeAnalyzeModuleId) ?? null,
     () => null,
   );
+  const linkedSpectrum = useAnalyzeWorkspaceSelector(
+    (state) => Boolean(spectrumViewInput(selectActiveInstance(state))),
+    { store: kernel.analyzeWorkspace },
+  );
   const activeAnalyzeModule = useMemo(() => {
     if (!isAnalyzeViewportActive) return null;
     const manifest = ANALYZE_MODULE_REGISTRY.getManifest(activeAnalyzeModuleId);
     return {
       id: activeAnalyzeModuleId,
       label: loadedAnalyzePlugin?.label ?? manifest?.label ?? activeAnalyzeModuleId,
-      commands: loadedAnalyzePlugin?.commands ?? [],
+      commands: linkedSpectrum ? [] : loadedAnalyzePlugin?.commands ?? [],
     };
-  }, [activeAnalyzeModuleId, isAnalyzeViewportActive, loadedAnalyzePlugin]);
+  }, [activeAnalyzeModuleId, isAnalyzeViewportActive, linkedSpectrum, loadedAnalyzePlugin]);
 
   // Contextual tab of the active Analyze module or selected Results node.
   // In the default live-session Analyze Runs workbench (`activeSource === null`),
@@ -482,16 +490,27 @@ export default function RibbonModule({ kernel }: ModuleProps) {
       : activeAnalyzeModuleId
     : selectionContextModuleId;
   const contextModuleTitle = resolveContextualAnalyzeModuleTitle(contextModuleId);
-  const [contextualTabDismissal, setContextualTabDismissal] =
-    useState<ContextualTabDismissalState>(() => ({
-      contextModuleId,
-      dismissed: false,
-    }));
-  if (contextualTabDismissal.contextModuleId !== contextModuleId) {
-    setContextualTabDismissal((state) =>
-      contextualTabDismissalForModuleChange(state, contextModuleId)
-    );
-  }
+  // A standalone Analyze tab must not change the live session's ribbon.
+  const [standaloneScope] = useState(() => ({}));
+  const navigation = workspaceNavigation(useWorkspaceSessionMode() === "live-session" ? kernel : standaloneScope);
+  const dismissedFor = useSyncExternalStore(navigation.subscribe, () => {
+    const state = navigation.getSnapshot();
+    return state.restore ? null : state.ribbonBaseFor;
+  }, () => null);
+  const contextualTabDismissal = contextualTabDismissalForModuleChange(
+    { contextModuleId: dismissedFor, dismissed: dismissedFor !== null },
+    contextModuleId,
+  );
+  useEffect(() => {
+    if (!dismissedFor || (contextModuleId === dismissedFor && contextModuleTitle)) return;
+    const state = navigation.getSnapshot();
+    if (state.restore || state.ribbonBaseFor !== dismissedFor) return;
+    // Analyze's rail can change the active plugin in the same commit.
+    if (isAnalyzeViewportActive && kernel.analysisContext &&
+        kernel.analysisContext.get().activeModuleId !== activeAnalyzeModuleId) return;
+    navigation.setRibbonBaseFor(null, true);
+  }, [activeAnalyzeModuleId, contextModuleId, contextModuleTitle, dismissedFor,
+    isAnalyzeViewportActive, kernel.analysisContext, navigation]);
   const contextTabActive = contextualRibbonTabIsActive(
     contextualTabDismissal,
     contextModuleId,
@@ -509,14 +528,13 @@ export default function RibbonModule({ kernel }: ModuleProps) {
   }, [contextModuleTitle, visibleRibbonTabs]);
   const handleTabClick = useCallback(
     (tabId: RibbonStripTabId) => {
+      const pending = navigation.getSnapshot().restore;
+      if (pending) navigation.cancelRestore(pending.id);
       if (tabId === ANALYSIS_CONTEXT_TAB_ID) {
-        setContextualTabDismissal({ contextModuleId, dismissed: false });
+        navigation.setRibbonBaseFor(null);
         return;
       }
-      setContextualTabDismissal({
-        contextModuleId,
-        dismissed: contextModuleId !== null,
-      });
+      navigation.setRibbonBaseFor(contextModuleId);
       setActiveTab(tabId);
       if (tabId === "results") {
         kernel.layout.setPanelVisible("left", true);
@@ -534,7 +552,7 @@ export default function RibbonModule({ kernel }: ModuleProps) {
         }
       }
     },
-    [contextModuleId, kernel, setActiveTab],
+    [contextModuleId, kernel, navigation, setActiveTab],
   );
 
   const tabContent = useMemo(
@@ -562,6 +580,7 @@ export default function RibbonModule({ kernel }: ModuleProps) {
         meshBuildCurrent: meshBuildCurrent.data,
         meshBuildLatest: meshBuildLatest.data,
         meshCapabilities: meshCapabilities.data,
+        meshManifest: meshManifest.data,
         meshSemantics: meshSemantics.data,
         meshSummary: meshSummary.data,
         resources: kernel.resources,
@@ -601,6 +620,7 @@ export default function RibbonModule({ kernel }: ModuleProps) {
       meshBuildCurrent.data,
       meshBuildLatest.data,
       meshCapabilities.data,
+      meshManifest.data,
       meshSemantics.data,
       meshSummary.data,
       scene.data,

@@ -120,7 +120,7 @@ import { Viewport3DCaptureSource } from "./Viewport3DCaptureSource";
 import { useViewportHudRegions } from "../orientation/useViewportHudRegions";
 import { OrientationHudLayer } from "../orientation/OrientationHudLayer";
 import { CameraController, OrbitCameraControls, VIEWPORT_3D_WORLD_UP } from "./CameraControls";
-import { resolveViewport3DCameraFit, type Viewport3DCameraChange, type Viewport3DOrbitDebugAngles } from "./CameraControls.model";
+import { ORTHOGRAPHIC_FIT_MARGIN, resolveViewport3DCameraFit, type Viewport3DCameraChange, type Viewport3DOrbitDebugAngles } from "./CameraControls.model";
 import { CanvasLifecycleProbe } from "./CanvasLifecycleProbe";
 import { resolveViewport3DCameraDepthRange } from "./viewport3DCameraClip";
 import {
@@ -285,6 +285,7 @@ interface Viewport3DSceneProps {
   fieldModel: Viewport3DFieldRenderModel | null;
   hysteresisReplayGlyphModel: HysteresisReplayGlyphModel | null;
   fitRevision: number;
+  fitSelection?: boolean;
   getObjectSettings: (
     object: Viewport3DPrimitiveObject,
   ) => VisualizationTargetSettings;
@@ -504,7 +505,7 @@ export function resolveViewport3DOrthographicZoom(
 
   const fitSize = resolveViewport3DOrthographicFitSize(bounds, cameraState);
   return clampNumber(
-    Math.min(width / (fitSize.width * 1.6), height / (fitSize.height * 1.6)),
+    Math.min(width / (fitSize.width * ORTHOGRAPHIC_FIT_MARGIN), height / (fitSize.height * ORTHOGRAPHIC_FIT_MARGIN)),
     1e-3,
     1e12,
   );
@@ -949,6 +950,7 @@ function Viewport3DProjectionStack({
   cameraGestureRef,
   cameraState,
   fitRevision,
+  fitSelectionBounds,
   onCameraChange,
   orthographicCameraFrame,
   orthographicCameraRef,
@@ -967,6 +969,7 @@ function Viewport3DProjectionStack({
 > & {
   cameraClip: Viewport3DCameraClip;
   cameraGestureRef: ReturnType<typeof createViewport3DCameraGestureRef>;
+  fitSelectionBounds: Viewport3DBounds | null;
   orthographicCameraFrame: Viewport3DOrthographicCameraFrame;
   orthographicCameraRef: RefObject<ThreeOrthographicCamera | null>;
   perspectiveCameraRef: RefObject<ThreePerspectiveCamera | null>;
@@ -998,6 +1001,7 @@ function Viewport3DProjectionStack({
         cameraGestureRef={cameraGestureRef}
         cameraState={cameraState}
         fitRevision={fitRevision}
+        fitSelectionBounds={fitSelectionBounds}
         onCameraChange={onCameraChange}
         resetCameraRevision={resetCameraRevision}
         tracker={tracker}
@@ -1429,6 +1433,59 @@ export function resolveViewport3DRealizedFdmObjectIds({
   return objectIds;
 }
 
+/**
+ * Returns object IDs whose realized FEM mesh part is currently rendering a visible
+ * surface (so AuthoredMagnetizationPersistentSurface yields without leaving bodies
+ * invisible in field-free Geometry mode where effective part shaderVisible is false).
+ */
+export function resolveViewport3DFemSurfaceObjectIds({
+  enabled,
+  getPartSettings,
+  primitiveModel,
+  topologyFreshness,
+  topologyModel,
+}: {
+  enabled: boolean;
+  getPartSettings: (part: Viewport3DMeshPart) => VisualizationTargetSettings;
+  primitiveModel: Viewport3DPrimitiveRenderModel | null;
+  topologyFreshness: Viewport3DTopologyFreshness;
+  topologyModel: Viewport3DTopologyRenderModel<Viewport3DMeshPart> | null;
+}): ReadonlySet<string> | undefined {
+  if (
+    !enabled ||
+    topologyFreshness !== "current" ||
+    !topologyModel?.magneticParts?.length ||
+    !primitiveModel?.objects.length
+  ) {
+    return undefined;
+  }
+  const ids = new Set<string>();
+  for (const object of primitiveModel.objects) {
+    const candidateIds = [
+      object.objectId,
+      object.objectId.endsWith("_geom")
+        ? object.objectId.slice(0, -5)
+        : `${object.objectId}_geom`,
+    ];
+    const hasRenderableFemSurface = topologyModel.magneticParts.some((partModel) => {
+      if ((partModel.surfaceIndices?.length ?? 0) < 3) return false;
+      if (
+        !candidateIds.some(
+          (id) => id === partModel.part.object_id || id === partModel.part.geometry_id,
+        )
+      ) {
+        return false;
+      }
+      const partSettings = getPartSettings(partModel.part);
+      return partSettings.visible && partSettings.shaderVisible;
+    });
+    if (hasRenderableFemSurface) {
+      ids.add(object.objectId);
+    }
+  }
+  return ids.size > 0 ? ids : undefined;
+}
+
 /** A manifest alone does not establish that replacement geometry can render. */
 export function resolveViewport3DRealizedTopologyObjectIds({
   enabled,
@@ -1762,18 +1819,41 @@ function Viewport3DModelLayerStack({
     () => getTextureDraftBridgeSnapshot().activeBinding,
     () => null,
   );
+  const stagedMeshQualityOverlayVisible =
+    stageVisibility.fieldDrivenLayers && meshQualityOverlayVisible;
+  const activeQualityHeatmapVisible =
+    stagedMeshQualityOverlayVisible && Boolean(meshQualityColors);
   const showFdmSurfaces = fdmCuboidLayerEnabled && stageVisibility.baseGeometry && !savedViewportActive;
   const fdmSurfaceObjectIds = useMemo(() => showFdmSurfaces
     ? resolveViewport3DFdmSurfaceObjectIds(fdmNativeLayerViews, fdmTargetViews)
     : undefined,
   [showFdmSurfaces, fdmNativeLayerViews, fdmTargetViews]);
+  const femSurfaceObjectIds = useMemo(
+    () =>
+      resolveViewport3DFemSurfaceObjectIds({
+        enabled: topologyLayerEnabled,
+        getPartSettings: effectiveGetPartSettings,
+        primitiveModel,
+        topologyFreshness,
+        topologyModel,
+      }),
+    [
+      effectiveGetPartSettings,
+      primitiveModel,
+      topologyFreshness,
+      topologyLayerEnabled,
+      topologyModel,
+    ],
+  );
   const authoredTextureSurfaceObjectIds = useMemo(
     () =>
       resolveActiveAuthoredTextureSurfaceObjectIds({
         activeLiveSurfaceKey: activeLiveTextureSurfaceKey,
         fdmSurfaceObjectIds,
+        femSurfaceObjectIds,
         getObjectSettings,
         liveFieldCoveredObjectIds,
+        meshQualityOverlayVisible: activeQualityHeatmapVisible,
         primitiveModel,
         savedViewportActive,
         selectedObjectId,
@@ -1781,7 +1861,9 @@ function Viewport3DModelLayerStack({
       }),
     [
       activeLiveTextureSurfaceKey,
+      activeQualityHeatmapVisible,
       fdmSurfaceObjectIds,
+      femSurfaceObjectIds,
       getObjectSettings,
       liveFieldCoveredObjectIds,
       primitiveModel,
@@ -1857,8 +1939,6 @@ function Viewport3DModelLayerStack({
         shaderVisible: false,
       }
     : null;
-  const stagedMeshQualityOverlayVisible =
-    stageVisibility.fieldDrivenLayers && meshQualityOverlayVisible;
 
   return (
     <>
@@ -2123,6 +2203,8 @@ function Viewport3DModelLayerStack({
         getObjectSettings={getObjectSettings}
         liveFieldCoveredObjectIds={liveFieldCoveredObjectIds}
         fdmSurfaceObjectIds={fdmSurfaceObjectIds}
+        femSurfaceObjectIds={femSurfaceObjectIds}
+        meshQualityOverlayVisible={activeQualityHeatmapVisible}
       />
       <TrimCutawayLayer
         authoredTextureSurfaceObjectIds={authoredTextureSurfaceObjectIds}
@@ -2491,6 +2573,7 @@ export function Viewport3DScene({
   frozenSpinsOverlayVisible,
   fieldModel,
   fitRevision,
+  fitSelection,
   getObjectSettings,
   getPartSettings,
   hysteresisReplayGlyphModel,
@@ -2636,9 +2719,11 @@ export function Viewport3DScene({
       ),
     );
     for (const object of primitiveModel.objects) {
-      if (!getObjectSettings(object).visible) continue;
+      const objectSettings = getObjectSettings(object);
+      if (!objectSettings.visible) continue;
       const objectPartIds = femDomain.objectPartIds.get(object.objectId) ?? [];
       const fallbackPartIds = new Set<string>();
+      let anyFemPartRenderable = false;
       for (const partId of objectPartIds) {
         const partModel = topologyPartsById.get(partId);
         if (!partModel) continue;
@@ -2647,6 +2732,7 @@ export function Viewport3DScene({
         const surfaceActive = partSettings.shaderVisible;
         const wireframeActive = partSettings.wireframeVisible;
         if (!surfaceActive && !wireframeActive) continue;
+        anyFemPartRenderable = true;
         if (topologyIndexStatus === "ready") {
           const wireframeIndices =
             partSettings.wireframeGeometryScope === "full"
@@ -2661,6 +2747,14 @@ export function Viewport3DScene({
       }
       if (fallbackPartIds.size > 0) {
         fallbackParts.set(object.objectId, [...fallbackPartIds]);
+      } else if (!anyFemPartRenderable && objectSettings.primitiveVisible === true) {
+        // MO-9b: in field-free Geometry mode (before solver run), effective part
+        // shaderVisible is false while resolveViewport3DPrimitiveVisualizationSettings
+        // enables primitiveVisible=true. Admit the object to fallback preview so
+        // untextured magnetic bodies stay visibly shaded inside the airbox (and
+        // textured bodies render via AuthoredMagnetizationPersistentSurface without
+        // coplanar overlap via suppressedSolidObjectIds).
+        fallbackParts.set(object.objectId, objectPartIds);
       }
     }
     return fallbackParts;
@@ -2959,6 +3053,7 @@ export function Viewport3DScene({
         cameraGestureRef={cameraGestureRef}
         cameraState={cameraState}
         fitRevision={fitRevision}
+        fitSelectionBounds={fitSelection ? selectionBounds : null}
         onCameraChange={onCameraChange}
         orthographicCameraFrame={orthographicCameraFrame}
         orthographicCameraRef={orthographicCameraRef}

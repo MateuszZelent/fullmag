@@ -14,6 +14,7 @@ from docker_activation_history_policy import (
 )
 from docker_activation_history_reader import activation_history_read_script
 from docker_activation_history_storage import _directory, _raw, _entries
+from docker_storage_writers import CONTROL_WRITERS
 
 
 # Technical compiler/package trees and immutable historical evidence are not
@@ -31,7 +32,8 @@ KNOWN_ROOTS = frozenset({
     "browser-qa", "claimed-interruption-collect", "cancel-failed-no-spawn",
     "no-spawn-cancellation", "stop-failed-runtime", "recovery-promotion", "recovery-build",
     "bootstrap-namespace-proof", "bootstrap-container-proof",
-}) | EXCLUDED_ROOTS
+    "console",
+}) | EXCLUDED_ROOTS | frozenset(CONTROL_WRITERS)
 MAX_INVENTORY_ENTRIES = 70000
 MAX_PIN_BYTES = 32 * 1024 * 1024
 HOST_LEDGER_ROOT_WRITER_OWNER = "runtime-control/host-ledger-roots/WRITER.owner.json"

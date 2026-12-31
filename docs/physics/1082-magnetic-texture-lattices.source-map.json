@@ -42,7 +42,7 @@
     {
       "id": "eq-1082-affine-strain-and-vortex-array-displacement",
       "symbols": ["u_j", "t_time", "R_j_unw", "R_j0", "u_drift", "F_aff", "I_2", "R_bar_0", "u_tilde_j", "eps_lat", "xi_j", "R_j", "R_disk_j"],
-      "sources": ["src-orbit-metrics", "src-py-motion-decomp", "src-ui-plugin"]
+      "sources": ["src-orbit-metrics", "src-py-motion-decomp", "src-py-sweep", "src-ui-plugin"]
     },
     {
       "id": "eq-1082-msd-and-diffusion-gate",
@@ -52,7 +52,7 @@
     {
       "id": "eq-1082-collective-phonon-and-phase-spectra",
       "symbols": ["u_tilde_lambda", "q_vec", "omega_ang", "N_com", "N_t", "j_idx", "n_step", "e_hat_lambda", "u_tilde_j", "t_n", "R_j0", "r_sync", "t_time", "Phi_j"],
-      "sources": ["src-orbit-metrics", "src-spatial-fft", "src-py-collective", "src-ui-plugin"]
+      "sources": ["src-orbit-metrics", "src-spatial-fft", "src-py-collective", "src-py-crystal", "src-py-measured-dm", "src-ui-plugin"]
     }
   ],
   "symbols": [
@@ -122,6 +122,9 @@
     {"id": "src-py-lattice", "path": "packages/fullmag-py/src/fullmag/analysis/textures/lattice.py", "symbol": "analyze_lattice", "responsibility": "Graf Voronoia/Delaunaya z PBC, wylaczenie brzegu, filtr kwadratu oraz psi_6, psi_4, g(r), S_R(k).", "evidence_status": "implemented"},
     {"id": "src-py-burgers", "path": "packages/fullmag-py/src/fullmag/analysis/textures/lattice.py", "symbol": "compute_burgers_circuit", "responsibility": "Zamkniety obwod Burgersa wokol par dysklinacji 5-7 w sieci tekstur.", "evidence_status": "implemented"},
     {"id": "src-py-motion-decomp", "path": "packages/fullmag-py/src/fullmag/analysis/textures/collective.py", "symbol": "decompose_population_motion", "responsibility": "Separacja dryfu, obrotu sztywnego i odksztalcenia afinicznego populacji.", "evidence_status": "implemented"},
+    {"id": "src-py-crystal", "path": "packages/fullmag-py/src/fullmag/analysis/textures/crystal_qualification.py", "symbol": "qualify_periodic_crystal", "responsibility": "Weryfikacja sieci Bravaisa i zgodności wektorów falowych z periodyczną komórką.", "evidence_status": "implemented"},
+    {"id": "src-py-measured-dm", "path": "packages/fullmag-py/src/fullmag/analysis/textures/measured_delta_m.py", "symbol": "measure_delta_m", "responsibility": "Pomiar zmiany magnetyzacji w źródłowym polu względem jawnego odniesienia.", "evidence_status": "implemented"},
+    {"id": "src-py-sweep", "path": "packages/fullmag-py/src/fullmag/analysis/textures/texture_sweep.py", "symbol": "population_window_drift", "responsibility": "Dopasowanie dryfu centroidu populacji w pelnym oknie czasu fizycznego.", "evidence_status": "implemented"},
     {"id": "src-py-msd", "path": "packages/fullmag-py/src/fullmag/analysis/textures/collective.py", "symbol": "compute_msd_and_diffusion", "responsibility": "Srednie przemieszczenie kwadratowe MSD_com(tau) i bramka kwalifikacji dyfuzji D_eff.", "evidence_status": "implemented"},
     {"id": "src-py-collective", "path": "packages/fullmag-py/src/fullmag/analysis/textures/collective.py", "symbol": "analyze_collective_modes", "responsibility": "Czasowo-przestrzenne widma fononowe i koherencja fazowa sieci/macierzy vorteksow.", "evidence_status": "implemented"},
     {"id": "src-ui-plugin", "path": "apps/control-room/src/modules/analysis-magnetic-textures/MagneticTexturesPlugin.tsx", "symbol": "magneticTexturesPlugin", "responsibility": "Zakladka Lattice w module core analysis.magnetic-textures (order 58).", "evidence_status": "implemented"}

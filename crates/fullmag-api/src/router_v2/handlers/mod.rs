@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod analytical_models;
 pub mod data;
 pub mod diagnostics;
 pub mod fs;

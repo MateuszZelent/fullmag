@@ -1765,6 +1765,38 @@ pub(crate) fn build_fem_live_preview_field(
 }
 
 /// Copy a coherent, complete generation from the original native context.
+/// Capture only the accepted magnetization synchronously. An asynchronous
+/// preview may arrive after the solver has advanced to another step.
+pub(crate) fn capture_native_fem_magnetization(
+    backend: &NativeFemBackend,
+    engine: FemEngine,
+    plan: &FemPlanIR,
+    mesh_generation_id: Option<&str>,
+    update: &mut crate::types::StepUpdate,
+) -> Result<(), RunError> {
+    let count = backend.magnetic_dof_count();
+    let map = native_local_node_map_identity(backend, mesh_generation_id, count)
+        .ok_or_else(|| RunError { message: "native texture capture requires the actual local-node map".into() })?;
+    let clock = ObservationClock {
+        accepted_step: update.stats.step,
+        time_seconds: update.stats.time,
+        dt_seconds: (update.stats.dt > 0.0).then_some(update.stats.dt),
+    };
+    let field = capture_native_fem_observable_field(backend, engine, plan, clock, "m")?;
+    update.stats.field_copy_bytes = update.stats.field_copy_bytes.saturating_add(
+        (field.vector_field_values.len() as u64).saturating_mul(8));
+    update.stats.field_copy_wall_time_ns = update.stats.field_copy_wall_time_ns
+        .saturating_add(field.materialization_wall_time_ns);
+    update.stats.magnetization_source_step = Some(clock.accepted_step);
+    update.magnetization = Some(field.vector_field_values);
+    update.magnetization_carrier = Some(LiveMagnetizationCarrier {
+        layout: serde_json::Value::Null,
+        source_clock: clock,
+        fem_local_node_map: Some(map),
+    });
+    Ok(())
+}
+
 /// The accepted worker requests cadence one; sampled display previews keep
 /// using the asynchronous handoff. No clock, RNG, current or activation state
 /// is reconstructed here, and this helper never advances the integrator.

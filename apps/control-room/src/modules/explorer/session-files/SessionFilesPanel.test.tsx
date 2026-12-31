@@ -27,6 +27,7 @@ import {
   type ResolvedRuntimeContext,
 } from "@/kernel/runtime/runtimeContext";
 import type { KernelApi } from "@/kernel/types";
+import { registerScriptEditorHostActions } from "@/modules/script-editor/public";
 import { EXPLORER_TABS } from "../explorerTabs";
 import { explorerManifest } from "../manifest";
 import { explorerStore } from "../explorerStore";
@@ -323,6 +324,70 @@ describe("SessionFilesPanel UI & ADR 0039 invariants", () => {
       root.unmount();
     });
   });
+
+  it.each(["valid", "stale"])(
+    "opens a complete session script for review without applying it (%s)",
+    async (scenario) => {
+      const listedSession = scenario === "stale" ? "stale-session" : "sess-live-1";
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+      const folder = `/scratch/sessions/${listedSession}`;
+      const { kernel, clientScope } = createMockKernel({
+        listResponse: {
+          current_rel_path: "",
+          entries: [{
+            absolute_path: `${folder}/model.py`,
+            kind: "script",
+            modified_unix_ms: 1700000000000,
+            name: "model.py",
+            readable: true,
+            relative_path: "model.py",
+            size_bytes: 4096,
+            writable: true,
+          }],
+          max_upload_bytes: 512 * 1024 * 1024,
+          parent_rel_path: null,
+          session_dir: folder,
+          session_files_revision: 1,
+          session_id: listedSession,
+          total_bytes: 4096,
+        },
+      });
+      const bindSessionScript = vi.fn(async () => ({ status: "completed" as const }));
+      const unregister = registerScriptEditorHostActions({ bindSessionScript });
+      seedLiveSessionInStore(clientScope);
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            <KernelContext.Provider value={kernel}>
+              <WorkspaceContentScopeProvider value="live-session">
+                <SessionFilesPanel kernel={kernel} />
+              </WorkspaceContentScopeProvider>
+            </KernelContext.Provider>,
+          );
+        });
+        await act(flushMicrotasks);
+        const bind = container.querySelector<HTMLButtonElement>('[aria-label="Bind script: model.py"]');
+        expect(bind).not.toBeNull();
+        await act(async () => { bind!.click(); });
+        if (scenario === "valid") {
+          expect(bindSessionScript).toHaveBeenCalledWith(
+            expect.objectContaining({ absolute_path: `${folder}/model.py`, relative_path: "model.py" }),
+            "sess-live-1",
+            "session=sess-live-1&epoch=e1&request_scope_epoch=r1",
+          );
+        } else {
+          expect(bindSessionScript).not.toHaveBeenCalled();
+          expect(container.textContent).toContain("Refresh the session files");
+        }
+      } finally {
+        await act(async () => { root.unmount(); });
+        unregister();
+      }
+    },
+  );
 
   it("handles streaming upload progress, abort, 409 file_exists conflict resolution, and AlertDialog delete", async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

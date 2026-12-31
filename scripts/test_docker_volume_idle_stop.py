@@ -237,6 +237,7 @@ class DockerVolumeIdleStopTests(unittest.TestCase):
             patch.object(docker_backend_volume_cache, "validate_container"),
             patch.object(dev, "_assert_private_restart_network"),
             patch.object(stop, "docker_capture", side_effect=fixture.stop_capture),
+            patch.object(stop, "docker_argv", side_effect=lambda *args: ["docker", *args]),
             patch.object(
                 stop,
                 "_read_terminal_process_receipt",
@@ -262,6 +263,12 @@ class DockerVolumeIdleStopTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertIn(("read_bytes", "prepared-unclaimed/current.json", True), fixture.events)
         self.assertTrue(fixture.control.operation.called)
+        fixture.control.prepare.assert_called_once_with(
+            minimum_free_bytes=docker_build_control.MIN_FREE_CONTROL_BYTES, existing_only=True)
+        args, kwargs = fixture.control.operation.call_args
+        self.assertEqual(args[0], "iteration")
+        self.assertIs(args[1]["idle_stop_only"], True)
+        self.assertEqual(kwargs, {"minimum_free_bytes": docker_build_control.MIN_FREE_CONTROL_BYTES})
         drain_index = fixture.events.index(("write", "development/attempts/" + ATTEMPT + "/iteration/backend-drain.json"))
         exit_index = next(index for index, event in enumerate(fixture.events) if event[0] == "exit")
         self.assertLess(drain_index, exit_index)

@@ -1377,9 +1377,13 @@ def write_periodic_airbox_cpu_demag_solved_fixture(
     *,
     frequency_point_count: int = 1,
     exchange_edge_count: int = 4,
+    gpu: bool = False,
 ) -> None:
+    device = dict(execution_lane="production_gpu", manifest_engine="native_fem_mfem_frequency_domain_gpu",
+                  sweep_v1_lane_classification="fem_gpu_production", sweep_excitation_kind="uniform_field")
     write_frequency_domain_fixture(
         root,
+        **(device if gpu else {}),
         emitted_frequency_point_count=frequency_point_count,
         progress_total_frequency_points=frequency_point_count,
         progress_completed_frequency_points=frequency_point_count,
@@ -4602,6 +4606,289 @@ def test_validator_accepts_required_static_periodic_diagnostics(tmp_path: Path) 
     result = run_validator(tmp_path, require_static_periodic=True)
 
     assert result.returncode == 0, result.stderr + result.stdout
+
+
+def write_owned_gpu_cudss_fixture(root: Path, *, periodic: bool = False) -> None:
+    if periodic:
+        write_periodic_airbox_cpu_demag_solved_fixture(root, frequency_point_count=2, gpu=True)
+        convert_periodic_airbox_fixture_to_schur_coupled_block(root)
+    else:
+        write_frequency_domain_fixture(
+            root,
+            execution_lane="production_gpu",
+            manifest_engine="native_fem_mfem_frequency_domain_gpu",
+            sweep_v1_lane_classification="fem_gpu_production",
+            sweep_excitation_kind="uniform_field",
+        )
+    set_ms_correct_si_observables(root)
+    method = "gpu_sparse_direct_cudss"
+    solver = dict(
+        requested_solver_method="auto", resolved_solver_method=method,
+        direct_solver_package="nvidia_cudss", gpu_device_resident_solver=True,
+        matrix_type="general_complex_f64", assembled_mfem_operator_solver=True,
+        matrix_free_solver=False, symbolic_analysis_count=1, numeric_factorization_count=2,
+        estimated_peak_device_bytes=2_668_516, device_budget_bytes=10_972_220_621,
+        solver_relative_tolerance=1e-8, max_magnetic_relative_residual_l2=0.0,
+        max_poisson_relative_residual_l2=0.0,
+    )
+    path = root / "frequency_domain/manifest.v1.json"
+    manifest = json.loads(path.read_text())
+    manifest.update(session_id="session:1", run_id="run:42", stage_id="rf:1", runtime_id="runtime:1")
+    manifest["excitation"] = {"kind": "uniform_field", "phase_rad": 0.0, "has_spatial_profile": False}
+    manifest["resolved_execution"].update(
+        native_backend="native_mfem_gpu_cudss_direct", solver_library="nvidia_cudss",
+        solver_model=method, backend_engine_id="native_fem_mfem", production_solver=True,
+    )
+    manifest["diagnostics"].update(solver)
+    manifest["artifacts"].update(
+        response_sweep_v1_path="response/magnetic_response_sweep.v1.json",
+        response_sweep_v2_path="response/magnetic_response_sweep.v2.json",
+    )
+    for key in ("response_sweep_resource_key", "response_diagnostics_resource_key",
+                "response_progress_resource_key"):
+        manifest["resources"][key] = None
+    path.write_text(json.dumps(manifest))
+    path = root / "response/diagnostics/solver.v1.json"
+    diagnostics = json.loads(path.read_text())
+    diagnostics.update(solver, krylov_solver="none")
+    path.write_text(json.dumps(diagnostics))
+
+    path = root / "response/magnetic_response_sweep.v1.json"
+    sweep = json.loads(path.read_text())
+    sweep.update(solver_model=method, matrix_layout="assembled_sparse_csr_complex")
+    for point in sweep["points"]:
+        point["residual_source"] = method
+    path.write_text(json.dumps(sweep))
+
+    set_owned_tangent_rf_observables(root, solver)
+
+
+def set_owned_tangent_rf_observables(root: Path, solver: dict | None = None) -> None:
+    path = root / "response/magnetic_response_sweep.v2.json"
+    sweep = json.loads(path.read_text())
+    for point in sweep["points"]:
+        point["susceptibility_tensor_provenance"].update(
+            basis="local_tangent_h_rf", response_quantity="delta_M_over_h_rf",
+            volume_weighted=True, normalization="sum(w*Ms*q*conj(h_rf))/sum(w*abs(h_rf)^2)",
+        )
+        point["absorbed_power_density_provenance"].update(
+            kind="physical_absorbed_power_density", basis="local_tangent_h_rf",
+            physical_power_density=True, units="W/m^3", full_power_density=True,
+            phase_convention="exp_i_omega_t", volume_weighted=True,
+            spatial_reduction="volume_weighted_average",
+            normalization="-0.5*conv_sign*mu0*omega*imag(sum(w*Ms*q*conj(h_rf)))/sum(w)",
+        )
+        target = root / point["frequency_point_artifact_path"]
+        artifact = json.loads(target.read_text())
+        if solver:
+            point["residual_source"] = artifact["residual_source"] = solver["resolved_solver_method"]
+            for key in ("requested_solver_method", "resolved_solver_method", "direct_solver_package",
+                        "gpu_device_resident_solver"):
+                artifact[key] = solver[key]
+        for key in ("susceptibility_tensor_provenance", "absorbed_power_density_provenance"):
+            artifact[key] = point[key]
+        target.write_text(json.dumps(artifact))
+    path.write_text(json.dumps(sweep))
+
+
+def test_cpu_tangent_rf_observables_require_consistent_manifest_excitation(tmp_path: Path) -> None:
+    write_frequency_domain_fixture(tmp_path, sweep_excitation_kind="uniform_field")
+    set_ms_correct_si_observables(tmp_path)
+    set_owned_tangent_rf_observables(tmp_path)
+    path = tmp_path / "frequency_domain/manifest.v1.json"
+    manifest = json.loads(path.read_text())
+    manifest["excitation"] = {"kind": "uniform_field", "phase_rad": 0.0, "has_spatial_profile": False}
+    path.write_text(json.dumps(manifest))
+    result = run_validator(tmp_path)
+    assert result.returncode == 0, result.stderr + result.stdout
+    manifest["excitation"]["kind"] = "field"
+    path.write_text(json.dumps(manifest))
+    result = run_validator(tmp_path)
+    assert result.returncode != 0
+    assert "manifest.excitation.kind" in result.stderr
+
+
+def test_periodic_cudss_requires_the_assembled_operator_in_every_point(tmp_path: Path) -> None:
+    write_owned_gpu_cudss_fixture(tmp_path, periodic=True)
+    path = tmp_path / "frequency_domain/manifest.v1.json"
+    manifest = json.loads(path.read_text())
+    diag_path = tmp_path / "response/diagnostics/solver.v1.json"
+    diag = json.loads(diag_path.read_text())
+    operator = "exported_poisson_demag_sparse_blocks_cudss"
+    device = dict(uses_gpu_poisson=True, demag_operator_mode="device_hypre_poisson",
+                  hypre_execution_policy="device", demag_provider_residency="gpu")
+    for src in (diag, manifest["diagnostics"], manifest["resolved_execution"], manifest["capabilities"]):
+        src.update(**device, mfem_coupled_block_assembly=True, periodic_airbox_coupled_block_solver=True,
+                   dynamic_demag_operator_source=operator)
+    manifest["physics"]["coupled_complex_dof_count"] = 3
+    for src in (diag, manifest["diagnostics"]):
+        src.update(requested_execution_lane="production_gpu", resolved_execution_lane="production_gpu",
+                   coupled_complex_dof_count=3, krylov_solver="none", krylov_preconditioner_applied=False)
+        for key in ("max_iterations_for_frequency", "total_iteration_count", "gmres_relative_residual_history"):
+            src.pop(key, None)
+    diag_path.write_text(json.dumps(diag))
+    path.write_text(json.dumps(manifest))
+    for relative in manifest["artifacts"]["frequency_point_paths"]:
+        point_path = tmp_path / relative
+        point = json.loads(point_path.read_text())
+        point["coupled_complex_dof_count"] = 3
+        point["demag_contribution"].update(**device, operator_source=operator, mfem_coupled_block_assembly=True,
+                                           solver_model="gpu_sparse_direct_cudss")
+        point_path.write_text(json.dumps(point))
+
+    def check():
+        return run_validator(tmp_path, require_production_gpu=True, require_periodic_airbox_gpu_demag_solved=True)
+
+    result = check()
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert run_validator(tmp_path, require_production_gpu=True).returncode == 0
+    for key, wrong in (("mfem_coupled_block_assembly", False), ("operator_source", "matrix_free"),
+                       ("delta_phi_complex", []), ("uses_gpu_poisson", False)):
+        original = point["demag_contribution"][key]
+        point["demag_contribution"][key] = wrong
+        point_path.write_text(json.dumps(point))
+        assert check().returncode != 0, key
+        assert run_validator(tmp_path, require_production_gpu=True).returncode != 0, key
+        point["demag_contribution"][key] = original
+    point_path.write_text(json.dumps(point))
+    manifest["capabilities"]["mfem_coupled_block_assembly"] = False
+    path.write_text(json.dumps(manifest))
+    assert check().returncode != 0
+
+
+def test_validator_accepts_owned_gpu_cudss_fields(tmp_path: Path) -> None:
+    write_owned_gpu_cudss_fixture(tmp_path)
+    result = run_validator(tmp_path, require_production_gpu=True, require_field_payloads_for_frequency_points=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert run_validator(tmp_path).returncode != 0
+
+
+def test_validator_rejects_ambiguous_owned_response_links(tmp_path: Path) -> None:
+    write_owned_gpu_cudss_fixture(tmp_path)
+    path = tmp_path / "frequency_domain/manifest.v1.json"
+    original = path.read_text()
+    for key, value in (("runtime_id", "runtime:not_provided"), ("run_id", "run:current"),
+                       ("session_id", None), ("stage_id", "")):
+        manifest = json.loads(original)
+        manifest[key] = value
+        path.write_text(json.dumps(manifest))
+        result = run_validator(tmp_path, require_production_gpu=True)
+        assert result.returncode != 0 and key in result.stderr, result.stderr
+    key = "response_progress_resource_key"
+    manifest = json.loads(original)
+    for link in ("/v2/sessions/current/analysis/frequency-domain/response/progress.v1", None):
+        if link:
+            manifest["resources"][key] = link
+        else:
+            del manifest["resources"][key]
+        path.write_text(json.dumps(manifest))
+        result = run_validator(tmp_path, require_production_gpu=True)
+        assert result.returncode != 0 and key in result.stderr, result.stderr
+
+
+def test_validator_preserves_spatial_excitation_and_checks_all_point_phases(tmp_path: Path) -> None:
+    write_owned_gpu_cudss_fixture(tmp_path)
+    path = tmp_path / "frequency_domain/manifest.v1.json"
+    manifest = json.loads(path.read_text())
+    manifest["excitation"].update(kind="spatial_rf_profile", has_spatial_profile=True)
+    path.write_text(json.dumps(manifest))
+    for version in (1, 2):
+        path = tmp_path / f"response/magnetic_response_sweep.v{version}.json"
+        sweep = json.loads(path.read_text())
+        if version == 1:
+            sweep["excitation_kind"] = "spatial_rf_profile"
+        for point in sweep["points"]:
+            point["excitation_provenance"].update(kind="spatial_rf_profile", phase_rad=0.25)
+        path.write_text(json.dumps(sweep))
+    for path in (tmp_path / "response/frequency_points").glob("*.json"):
+        point = json.loads(path.read_text())
+        point["excitation_provenance"].update(kind="spatial_rf_profile", phase_rad=0.25)
+        path.write_text(json.dumps(point))
+
+    # The first nonzero tangent component can include a spatial phase shift.
+    result = run_validator(tmp_path, require_production_gpu=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+    path = tmp_path / "response/magnetic_response_sweep.v1.json"
+    sweep = json.loads(path.read_text())
+    sweep["points"][-1]["excitation_provenance"]["phase_rad"] = 0.26
+    path.write_text(json.dumps(sweep))
+    result = run_validator(tmp_path, require_production_gpu=True)
+    assert result.returncode != 0 and "excitation_provenance" in result.stderr, result.stderr
+
+
+def test_validator_rejects_cudss_excitation_disagreement(tmp_path: Path) -> None:
+    write_owned_gpu_cudss_fixture(tmp_path)
+    path = tmp_path / "frequency_domain/manifest.v1.json"
+    manifest = json.loads(path.read_text())
+    manifest["excitation"]["kind"] = "spatial_rf_profile"
+    path.write_text(json.dumps(manifest))
+    result = run_validator(tmp_path, require_production_gpu=True)
+    assert result.returncode != 0 and "excitation" in result.stderr, result.stderr
+
+
+def test_validator_rejects_cudss_point_residency_and_fallback_drift(tmp_path: Path) -> None:
+    write_owned_gpu_cudss_fixture(tmp_path)
+    for index in (0, 1):
+        relative = f"response/frequency_points/frequency_{index:04d}.json"
+        path = tmp_path / relative
+        original = path.read_text()
+        for key, wrong in (
+            ("gpu_device_resident_solver", False),
+            ("gpu_device_resident_solver", 1),
+            ("gpu_device_resident_solver", None),
+            ("solver_fallback_reason", "vram_budget_exceeded"),
+        ):
+            point = json.loads(original)
+            point[key] = wrong
+            path.write_text(json.dumps(point))
+            result = run_validator(tmp_path, require_production_gpu=True)
+            assert result.returncode != 0 and f"{relative}.{key}" in result.stderr, result.stderr
+        path.write_text(original)
+
+
+def test_validator_rejects_unbacked_or_conflicting_cudss_memory(tmp_path: Path) -> None:
+    write_owned_gpu_cudss_fixture(tmp_path)
+    solver = tmp_path / "response/diagnostics/solver.v1.json"
+    manifest = tmp_path / "frequency_domain/manifest.v1.json"
+    original_solver, original_manifest = solver.read_text(), manifest.read_text()
+    for key, wrong, both in (
+        ("estimated_peak_device_bytes", 0, True),
+        ("estimated_peak_device_bytes", True, True),
+        ("device_budget_bytes", 1, True),
+        ("estimated_peak_device_bytes", 123, False),
+        ("device_budget_bytes", 5_000_000, False),
+    ):
+        report, metadata = json.loads(original_solver), json.loads(original_manifest)
+        report[key] = wrong
+        if both:
+            metadata["diagnostics"][key] = wrong
+        solver.write_text(json.dumps(report))
+        manifest.write_text(json.dumps(metadata))
+        result = run_validator(tmp_path, require_production_gpu=True)
+        assert result.returncode != 0 and key in result.stderr, result.stderr
+
+
+def test_validator_rejects_contradictory_cudss_provenance(tmp_path: Path) -> None:
+    write_owned_gpu_cudss_fixture(tmp_path)
+    path = tmp_path / "response/diagnostics/solver.v1.json"
+    original = path.read_text()
+    for key, wrong in (
+        ("direct_solver_package", "native_gmres"), ("requested_solver_method", "gpu_operator_host_krylov"),
+        ("gpu_device_resident_solver", False), ("numeric_factorization_count", 1),
+        ("solver_fallback_reason", "vram_budget_exceeded"), ("max_magnetic_relative_residual_l2", 1.0),
+    ):
+        diagnostics = json.loads(original)
+        diagnostics[key] = wrong
+        path.write_text(json.dumps(diagnostics))
+        result = run_validator(tmp_path, require_production_gpu=True)
+        assert result.returncode != 0 and key in result.stderr, result.stderr
+    path.write_text(original)
+    point = tmp_path / "response/frequency_points/frequency_0000.json"
+    artifact = json.loads(point.read_text())
+    artifact["absorbed_power_density_provenance"]["phase_convention"] = "exp_minus_i_omega_t"
+    point.write_text(json.dumps(artifact))
+    result = run_validator(tmp_path, require_production_gpu=True)
+    assert result.returncode != 0 and "phase_convention" in result.stderr, result.stderr
 
 
 def test_validator_accepts_gpu_dynamic_demag_operator_source(tmp_path: Path) -> None:

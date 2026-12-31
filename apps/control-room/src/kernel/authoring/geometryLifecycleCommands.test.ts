@@ -186,7 +186,7 @@ describe("geometry lifecycle command adapters", () => {
   it("preserves cancellation as a terminal command outcome", async () => {
     const detail = vi.fn().mockResolvedValue({
       command_id: "cmd-cancelled",
-      status: "cancelled",
+      status: "completed",
       completion_status: "cancelled",
       reason: "cancelled by user",
       resource_invalidations: [],
@@ -285,6 +285,63 @@ describe("geometry lifecycle command adapters", () => {
       pollDelaysMs: [],
     })).toMatchObject({ commandId: "cmd-empty", detail: null, status: "pending" });
     expect(detail).not.toHaveBeenCalled();
+  });
+
+  it("keeps completion unconfirmed without a published mesh revision even when unchanged revisions are allowed", async () => {
+    const detail = vi.fn().mockResolvedValue({
+      command_id: "cmd-idempotent",
+      status: "completed",
+      completion_status: "completed",
+      resource_invalidations: [],
+    });
+    const result = await awaitMeshCommandTerminal({ detail } as never, "cmd-idempotent", {
+      allowSameMeshRevision: true,
+      baseMeshRevision: 7,
+      pollDelaysMs: [0],
+    });
+    expect(result).toMatchObject({
+      commandId: "cmd-idempotent", status: "pending", observation: "publication-unconfirmed",
+    });
+  });
+
+  it.each([
+    [7, true, "completed"],
+    [7, false, "pending"],
+    [6, true, "pending"],
+    [8, false, "completed"],
+  ] as const)("checks published revision %i with allowSameMeshRevision=%s", async (revision, allowSameMeshRevision, status) => {
+    const detail = vi.fn().mockResolvedValue({
+      command_id: "cmd-idempotent",
+      status: "completed",
+      completion_status: "completed",
+      resource_invalidations: [{ resource_key: "data/domain/topology", revision }],
+    });
+    const result = await awaitMeshCommandTerminal({ detail } as never, "cmd-idempotent", {
+      allowSameMeshRevision,
+      baseMeshRevision: 7,
+      pollDelaysMs: [0],
+    });
+    expect(result.status).toBe(status);
+    if (status === "pending") expect(result.observation).toBe("publication-unconfirmed");
+  });
+
+  it("keeps a missing command unconfirmed and avoids raw 'unknown' on disconnect", async () => {
+    const notFoundError = Object.assign(new Error("Command not found"), { status: 404 });
+    const detail404 = vi.fn().mockRejectedValue(notFoundError);
+    expect(
+      await awaitMeshCommandTerminal({ detail: detail404 } as never, "cmd-evicted", {
+        pollDelaysMs: [0],
+      }),
+    ).toMatchObject({ commandId: "cmd-evicted", status: "pending", observation: "publication-unconfirmed" });
+
+    const detailOffline = vi.fn().mockRejectedValue(new Error("socket closed"));
+    const offlineResult = await awaitMeshCommandTerminal(
+      { detail: detailOffline } as never,
+      "cmd-offline-copy",
+      { pollDelaysMs: [0] },
+    );
+    expect(offlineResult.status).toBe("pending");
+    expect(offlineResult.message?.toLowerCase()).not.toContain("unknown");
   });
 
 });

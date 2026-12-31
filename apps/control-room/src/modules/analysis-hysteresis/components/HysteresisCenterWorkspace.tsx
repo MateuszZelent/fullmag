@@ -469,9 +469,9 @@ export function HysteresisCenterWorkspace({
             <Button
               size="sm"
               variant="primary"
-              onClick={() => store.setActiveModuleId("analysis.postprocess")}
+              onClick={() => store.setActiveModuleId("analysis.fft-spectrum")}
             >
-              Open in Postprocess
+              Open in FFT Spectrum
             </Button>
           }
           description="Standalone .zarr / .h5 files are time-domain trajectories. Open a saved run or study folder containing hysteresis outputs to inspect M(H) loops."

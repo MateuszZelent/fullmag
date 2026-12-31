@@ -26,7 +26,7 @@ This glossary fixes the meaning of user-facing terms. It does not change physics
 
 | Term | Meaning | Not to be confused with |
 |---|---|---|
-| **Compute Study** (ribbon: "Compute", command `study.run`, F5) | Runs the study stages on the solver. A submitted command is first *accepted* (ACK, shown as "submitted") and only later *completed*; the UI must not treat the ACK as completion. | Compute Fields. |
+| **Compute Study** (ribbon: "Compute", command `study.run`, menu Study → Compute Study) | Runs the study stages on the solver. A submitted command is first *accepted* (ACK, shown as "submitted") and only later *completed*; the UI must not treat the ACK as completion. | Compute Fields. |
 | **Compute Fields** (`study.compute-fields`) | Materializes field quantities (for example `H_demag`, `H_eff`) for the current magnetization. It does not advance time, does not run relaxation and does not change magnetization. | Compute Study, or switching the displayed quantity (switching already published data is local and never a command). |
 | **Compute Energies** (`study.compute-energies`) | Evaluates energy terms for the current magnetization without running the study. | Compute Study. |
 | **Prepare** (`study.prepare-live`) | Materializes the scene preparation (mesh, operators) for the live session without starting the solver. | Compute Study. |

@@ -1185,7 +1185,12 @@ async fn poll_once(
             }
         }
     }
+    // Register the exact attempt only after its projection passes the publication fence.
+    let texture_stream = projection.preferred_live_observation().map(|o| o.header.clone());
     observe_projection_phase("apply", apply_projection(state, &context, projection)).await?;
+    if let (Some(root), Some(header)) = (state.submit_store_root.as_deref(), texture_stream) {
+        state.live_textures.register_accepted_stream(&context.session_id, context.session_epoch, root, header);
+    }
     *cursor = Some(next_cursor);
     Ok(())
 }
@@ -1845,7 +1850,7 @@ fn load_durable_projection_with_journal_and_revision(
         None
     };
     let transport_fields_root = durable_changed.then(|| {
-        completed_transport_fields_root(&store, &run_catalog, &task_order)
+        completed_transport_fields_root(&store, &accepted, &run_catalog, &task_order)
     }).flatten();
     let hysteresis_root = active_or_completed_hysteresis_root(
         &store,
@@ -2369,6 +2374,38 @@ fn build_stage_execution(
         };
         let mut record = crate::session::accepted_stage_record(&step.step_id, kind, stage_status);
         record.authored_stage_id = accepted.authored_stage_ids.get(&step.step_id).cloned();
+        if stage_status != crate::types::StageLifecycleState::Pending {
+            record.current_settle_step_method = step.execution_plan.as_ref().and_then(|plan| {
+                let relax_algo = match &plan.backend_plan {
+                    fullmag_ir::BackendPlanIR::Fem(fem) => {
+                        fem.relaxation.as_ref().map(|r| r.algorithm)
+                    }
+                    fullmag_ir::BackendPlanIR::Fdm(fdm) => {
+                        fdm.relaxation.as_ref().map(|r| r.algorithm)
+                    }
+                    fullmag_ir::BackendPlanIR::FdmMultilayer(ml) => {
+                        ml.relaxation.as_ref().map(|r| r.algorithm)
+                    }
+                    _ => None,
+                };
+                if let Some(algorithm) = relax_algo {
+                    return serde_json::to_value(algorithm)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned));
+                }
+                let integrator = match &plan.backend_plan {
+                    fullmag_ir::BackendPlanIR::Fem(fem) => fem.integrator,
+                    fullmag_ir::BackendPlanIR::Fdm(fdm) => fdm.integrator,
+                    fullmag_ir::BackendPlanIR::FdmMultilayer(ml) => Some(ml.integrator),
+                    _ => None,
+                };
+                integrator.and_then(|choice| {
+                    serde_json::to_value(choice)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                })
+            });
+        }
         record.antenna_solve_stage_id = match &step.kind {
             fullmag_authoring::StudyStepKind::ClosedLoopInspection { stage_id, .. } => {
                 Some(stage_id.clone())
@@ -2412,6 +2449,16 @@ fn build_stage_execution(
                         record.metric_value = completion.metric_value;
                         record.threshold = completion.threshold;
                     }
+                }
+                if record.current_settle_step_method.is_none() {
+                    record.current_settle_step_method = state
+                        .provenance
+                        .get("relaxation_algorithm")
+                        .or_else(|| state.provenance.get("algorithm"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
                 }
                 record.completed_step = Some(state.step);
                 record.applied_step = Some(state.step);
@@ -4242,6 +4289,7 @@ fn active_or_completed_hysteresis_root(
 
 fn completed_transport_fields_root(
     store: &fullmag_session::SessionStore,
+    accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
     run: &fullmag_session::FmsRunCatalog,
     task_order: &std::collections::BTreeMap<String, usize>,
 ) -> Option<std::path::PathBuf> {
@@ -4255,10 +4303,24 @@ fn completed_transport_fields_root(
             let root = crate::accepted_study_worker::existing_private_attempt_output_dir_for_identity(
                 store, &run.run_id, &task.task_id, task.attempt_id.as_deref()?, task.ownership_epoch?,
             ).ok()?;
-            ["spin_current_tensor", "torque_stt"].iter().any(|quantity| {
+            let charge_only = accepted.lowered.steps.get(order)?.execution_plan.as_ref()
+                .and_then(|plan| crate::accepted_study_worker::fdm_gpu_charge::module_id(&plan.backend_plan))
+                .is_some();
+            let quantities = if charge_only {
+                ["V_electric", "J_charge"]
+            } else {
+                ["spin_current_tensor", "torque_stt"]
+            };
+            let available = |quantity: &str| {
                 crate::router_v2::handlers::data::fields::transport_artifact_frame(&root, quantity)
                     .is_ok_and(|frame| frame.is_some())
-            }).then_some((order, root))
+            };
+            let complete = if charge_only {
+                quantities.iter().all(|quantity| available(quantity))
+            } else {
+                quantities.iter().any(|quantity| available(quantity))
+            };
+            complete.then_some((order, root))
         })
         .max_by_key(|(order, _)| *order)
         .map(|(_, root)| root)

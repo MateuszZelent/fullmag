@@ -186,7 +186,7 @@ export default function LiveChartsModule({ kernel }: ModuleProps) {
       };
       ctxStore.applyOpenTarget({
         source: targetSource,
-        moduleId: "analysis.postprocess",
+        moduleId: "analysis.fft-spectrum",
         viewSurface: "charts",
         focus: {
           datasetId: "table:default",

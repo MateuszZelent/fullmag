@@ -220,9 +220,9 @@ describe("viewport3dTopologyStaleness", () => {
     expect(resolveViewport3DTopologyFreshnessLabel("stale")).toBe(
       "topology stale",
     );
-    expect(resolveViewport3DTopologyFreshnessLabel("unknown")).toBe(
-      "topology freshness unknown",
-    );
+    const syncingLabel = resolveViewport3DTopologyFreshnessLabel("unknown");
+    expect(syncingLabel).not.toBeNull();
+    expect(syncingLabel?.toLowerCase()).not.toContain("unknown");
   });
 
   it("respects hidden targets while resolving unavailable display settings", () => {

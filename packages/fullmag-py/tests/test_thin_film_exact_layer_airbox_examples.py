@@ -31,6 +31,8 @@ from fullmag.model.geometry import Box
 EXAMPLES_ROOT = Path(__file__).resolve().parents[3] / "examples"
 
 SCOPED_THIN_FILM_AIRBOX_EXAMPLES = (
+    "fem_frequency_response_gpu_periodic_airbox_smoke.py",
+    "fem_frequency_response_cpu_periodic_airbox_demag_smoke.py",
     "fem_eigen_k0_poisson_airbox_production.py",
     "fem_eigen_k0_kittel_periodic_airbox.py",
     "fem_eigen_k0_kittel_periodic_airbox_gpu.py",
@@ -38,9 +40,11 @@ SCOPED_THIN_FILM_AIRBOX_EXAMPLES = (
     "fem_frequency_response_shared_domain_static_periodic_smoke.py",
 )
 
-# The K0 modal fixtures whose lowering is also realized with the qualified
+# The K0 fixtures whose lowering is also realized with the qualified
 # Gmsh build, so the test proves the layered route itself, not just its guard.
 REALIZED_K0_EXAMPLES = (
+    "fem_frequency_response_gpu_periodic_airbox_smoke.py",
+    "fem_frequency_response_cpu_periodic_airbox_demag_smoke.py",
     "fem_eigen_k0_poisson_airbox_production.py",
     "fem_eigen_k0_kittel_periodic_airbox.py",
 )
