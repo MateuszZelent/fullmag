@@ -66,6 +66,10 @@ export function prepareReportExportBundle(params: {
 }): PreparedReportExportBundle {
   const manifest = buildTextureReportProvenanceManifest({
     title: params.draft.title,
+    selectedModeIds: params.draft.selectedModeIds,
+    captureDigests: params.draft.attachUiCaptures
+      ? params.uiCaptureAttachments?.map(item => item.sha256)
+      : undefined,
     outputFilename: params.draft.outputFilename,
     theme: params.draft.theme,
     overwrite: params.draft.overwrite,
@@ -78,27 +82,50 @@ export function prepareReportExportBundle(params: {
     analysisExecution: params.analysisExecution,
   });
 
-  const validation = validateTextureReportManifest(manifest);
-  if (!validation.valid) {
-    return {
-      manifest,
-      validation,
-      request: null,
-    };
+  const checked = validateTextureReportManifest(manifest);
+  const errors = [...checked.errors];
+  const byResult = new Map<string, TextureReportInputRevisionBinding>();
+  for (const binding of manifest.inputBindings) {
+    const id = binding.resultId;
+    if (!id?.trim() || !binding.resultCacheKey?.trim() || !binding.sourceId.trim()) {
+      errors.push("Bind each input to a measured texture result before exporting.");
+      continue;
+    }
+    const previous = byResult.get(id);
+    if (previous && (previous.resultCacheKey !== binding.resultCacheKey ||
+        previous.sourceId !== binding.sourceId || previous.datasetRevision !== binding.datasetRevision ||
+        previous.stageId !== binding.stageId || previous.runId !== binding.runId ||
+        previous.sourceSha256 !== binding.sourceSha256)) {
+      errors.push("One report result refers to conflicting measurements.");
+    }
+    byResult.set(id, binding);
   }
+  const [primary, ...comparisons] = byResult.keys();
+  if (params.resultId != null && primary !== params.resultId) {
+    errors.push("Select the first bound result as the primary measurement.");
+  }
+  if (params.draft.compareRunIds?.length) {
+    errors.push("Use measured result bindings for comparisons. Run IDs cannot identify a measurement.");
+  }
+  if (params.draft.attachUiCaptures && (!params.uiCaptureAttachments?.length ||
+      params.uiCaptureAttachments.some(item => !/^[a-f0-9]{64}$/i.test(item.sha256)))) {
+    errors.push("Attach a verified view capture or disable captures.");
+  }
+  const validation = { ...checked, valid: errors.length === 0, errors };
+  const binding = primary ? byResult.get(primary) : undefined;
+  if (!primary || !binding || !validation.valid) return { manifest, validation, request: null };
 
   const request: TopologicalPptxExportRequestV2 = {
-    result_id: params.resultId ?? null,
-    run_id: params.runId ?? null,
-    folder_path: params.folderPath ?? null,
+    result_id: primary,
+    expected_result_cache_key: binding.resultCacheKey,
+    expected_dataset_revision: binding.datasetRevision,
+    comparison_result_ids: comparisons,
     output_filename: manifest.outputFilename,
     theme: manifest.theme,
     overwrite: manifest.overwrite,
     include_sections: manifest.includeSections,
     selected_mode_ids:
       params.draft.selectedModeIds.length > 0 ? params.draft.selectedModeIds : undefined,
-    compare_run_ids:
-      params.draft.compareRunIds.length > 0 ? params.draft.compareRunIds : undefined,
     ui_capture_attachments:
       params.draft.attachUiCaptures && params.uiCaptureAttachments
         ? params.uiCaptureAttachments

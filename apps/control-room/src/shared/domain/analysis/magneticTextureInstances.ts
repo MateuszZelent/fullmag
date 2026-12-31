@@ -446,6 +446,8 @@ export interface TextureReportPlotEntry {
 }
 
 export interface TextureReportInputRevisionBinding {
+  readonly resultId?: string;
+  readonly resultCacheKey?: string;
   readonly instanceId: string;
   readonly moduleId: AnalyzeModuleId;
   readonly sourceId: string;
@@ -511,6 +513,9 @@ export function captionForPlotProvenance(
 }
 
 export function generateTextureReportPythonScript(params: {
+  readonly selectedModeIds?: readonly string[];
+  readonly captureDigests?: readonly string[];
+  readonly overwrite?: boolean;
   readonly title: string;
   readonly outputFilename: string;
   readonly theme: PptxReportThemeV2;
@@ -519,57 +524,63 @@ export function generateTextureReportPythonScript(params: {
   readonly solverExecution: TextureReportProvenanceManifest["solverExecution"];
   readonly analysisExecution: TextureExecutionProvenanceV2;
 }): string {
-  const safeTitle = JSON.stringify(params.title);
-  const safeFilename = JSON.stringify(params.outputFilename);
-  const safeTheme = JSON.stringify(params.theme);
-  const safeSections = JSON.stringify(params.includeSections);
-  const safeInputs = JSON.stringify(
-    params.inputBindings.map((item) => ({
-      instance_id: item.instanceId,
-      module_id: item.moduleId,
-      source_id: item.sourceId,
-      run_id: item.runId ?? null,
-      stage_id: item.stageId ?? null,
-      output_id: item.outputId,
-      dataset_revision: item.datasetRevision,
-      source_sha256: item.sourceSha256 ?? null,
+  const settings = JSON.stringify({
+    title: params.title, output_path: params.outputFilename, theme: params.theme,
+    include_sections: params.includeSections, selected_mode_ids: params.selectedModeIds ?? [],
+    overwrite: params.overwrite ?? false, capture_digests: params.captureDigests ?? [],
+    solver_execution: params.solverExecution, analysis_execution: params.analysisExecution,
+    inputs: params.inputBindings.map(item => ({
+      result_id: item.resultId, cache_key: item.resultCacheKey,
+      source_id: item.sourceId, run_id: item.runId, stage_id: item.stageId,
+      dataset_revision: item.datasetRevision, content_sha256: item.sourceSha256,
+      instance_id: item.instanceId, module_id: item.moduleId, output_id: item.outputId,
     })),
-    null,
-    2,
-  );
+  }).replaceAll("\\", "\\\\").replaceAll("'", "\\'");
 
   return [
-    "import fullmag as fm",
-    "from fullmag.analysis.pptx_report import export_topological_report_pptx",
+    "import argparse",
+    "import json",
+    "from pathlib import Path",
+    "from fullmag.analysis.textures.report_job import export_texture_report",
     "",
-    `TITLE = ${safeTitle}`,
-    `OUTPUT_FILENAME = ${safeFilename}`,
-    `THEME = ${safeTheme}`,
-    `SECTIONS = ${safeSections}`,
-    `SOLVER_EXECUTION = ${JSON.stringify(params.solverExecution)}`,
-    `ANALYSIS_EXECUTION = ${JSON.stringify({
-      requested_execution: params.analysisExecution.requested_execution,
-      resolved_execution: params.analysisExecution.resolved_execution,
-      discretization: params.analysisExecution.discretization,
-      analysis_device: params.analysisExecution.analysis_device,
-    })}`,
-    `INPUT_BINDINGS = ${safeInputs}`,
-    "",
-    "receipt = export_topological_report_pptx(",
-    "    title=TITLE,",
-    "    output_filename=OUTPUT_FILENAME,",
-    "    theme=THEME,",
-    "    include_sections=SECTIONS,",
-    "    input_bindings=INPUT_BINDINGS,",
-    "    solver_execution=SOLVER_EXECUTION,",
-    "    analysis_execution=ANALYSIS_EXECUTION,",
-    ")",
+    `settings = json.loads('${settings}')`,
+    "parser = argparse.ArgumentParser(description='Export the measured Fullmag texture result')",
+    "parser.add_argument('measurement', type=Path, help='JSON with manifest, measured samples and any comparison_results')",
+    "args = parser.parse_args()",
+    "data = json.loads(args.measurement.read_text(encoding='utf-8'))",
+    "primary = data['manifest']",
+    "comparisons = data.get('comparison_results', [])",
+    "records = [primary, *comparisons]",
+    "by_id = {row['result_id']: row for row in records}",
+    "inputs = settings.pop('inputs')",
+    "if (not inputs or inputs[0].get('result_id') != primary['result_id'] or len(records) != len(by_id)",
+    "        or set(by_id) != {item.get('result_id') for item in inputs}):",
+    "    raise ValueError('Result binding differs from the selected measurements')",
+    "for item in inputs:",
+    "    row = by_id[item['result_id']]",
+    "    source = row['source']",
+    "    if (not item.get('cache_key') or row.get('cache_key') != item['cache_key']",
+    "            or row.get('completeness', {}).get('is_complete') is not True",
+    "            or any(item.get(k) is not None and source.get(k) != item[k]",
+    "                   for k in ('source_id', 'run_id', 'stage_id', 'dataset_revision', 'content_sha256'))):",
+    "        raise ValueError('Measurement binding differs from the selected dataset')",
+    "digests = settings.pop('capture_digests')",
+    "captures = data.get('ui_captures', []) if digests else []",
+    "if [capture.get('sha256') for capture in captures] != digests:",
+    "    raise ValueError('UI captures differ from the selected views')",
+    "receipt = export_texture_report({",
+    "    **settings, 'manifest': primary, 'samples': data.get('samples', []),",
+    "    'report_preview': data.get('report_preview'), 'comparison_results': comparisons,",
+    "    'ui_captures': captures,",
+    "})",
     "print(receipt)",
     "",
   ].join("\n");
 }
 
 export function buildTextureReportProvenanceManifest(params: {
+  readonly selectedModeIds?: readonly string[];
+  readonly captureDigests?: readonly string[];
   readonly title: string;
   readonly outputFilename: string;
   readonly theme: PptxReportThemeV2;
@@ -588,6 +599,9 @@ export function buildTextureReportProvenanceManifest(params: {
   }));
 
   const pythonScript = generateTextureReportPythonScript({
+    selectedModeIds: params.selectedModeIds,
+    captureDigests: params.captureDigests,
+    overwrite: params.overwrite,
     title: params.title,
     outputFilename: params.outputFilename,
     theme: params.theme,

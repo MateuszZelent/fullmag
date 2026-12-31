@@ -754,6 +754,10 @@ VISUALIZATION_COMMANDS = (
 
 
 ANALYZE_FILES = (
+    'src/modules/analysis-report-export/reportExportInstanceModel.ts',
+    'src/modules/analysis-report-export/reportExportInstanceModel.test.ts',
+    'src/shared/domain/analysis/magneticTextureInstances.ts',
+    'src/shared/domain/analysis/magneticTextureInstances.test.ts',
     'src/kernel/api/ControlRoomApi.ts',
     'src/kernel/api/apiTypes.ts',
     'src/kernel/resources/textureResources.test.ts',
