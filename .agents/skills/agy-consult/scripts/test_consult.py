@@ -28,6 +28,8 @@ assert "GITHUB_TOKEN" not in os.environ and "GEMINI_API_KEY" not in os.environ
 assert "GOOGLE_API_KEY" not in os.environ and "GOOGLE_GEMINI_BASE_URL" not in os.environ
 if args == ["usage","--json"]:
     buckets = [{"id":"gemini-"+w, "window":w, "remaining_fraction":0.8} for w in ("weekly","5h")]
+    if mode == "preflight-change":
+        (Path.home() / "project/src/main.py").write_text("changed after preview")
     if mode == "exhausted": buckets[0]["remaining_fraction"] = 0
     if mode == "zero-hourly": buckets[1]["remaining_fraction"] = 0
     if mode == "incomplete": buckets.pop()
@@ -107,10 +109,14 @@ if approved and mode != "unread":
     roots = [Path(rule.removeprefix("read_file(").removesuffix(")")) for rule in approved]
     assert roots[0] == Path.cwd() and "--read" not in args
     assert [str(p) for p in roots[1:]] == [a for i,a in enumerate(args) if args[i-1]=="--add-dir"]
-    def emit(target):
+    def emit(target, start=None, end=None, output=None):
         path=str(target) if mode != "outside" else str(home / "mode")
         name="read_file" if mode!="edit" else "edit_file"
         detail={"name":name,"parameters":{"Path":path}}
+        if start is not None:
+            detail["parameters"].update(StartLine=start, EndLine=end)
+        if mode != "missing-output":
+            detail["output"] = target.read_text() if output is None else output
         if mode=="read-error": detail["error"]={"type":"failed"}
         print(json.dumps({"event":"step_update","step_update":{
             "conversation_id":cid,"step_type":"tool","state":"DONE","tool_name":name,"tool_info":detail}}))
@@ -155,7 +161,14 @@ if approved and mode != "unread":
                 emit(target)
             continue
         target=root/next(x for x in choices if x.endswith("main.py"))
-        assert str(target) not in body and "987654" not in body
+        assert (str(target) in body) == ("Required project files:" in body)
+        assert "987654" not in body
+        if mode in ("first-line", "all-lines", "missing-output", "has-gap"):
+            assert target.read_text()=="alpha\nbeta\ngamma\n"
+            emit(target,1,1,"1: alpha\n")
+            if mode=="all-lines": emit(target,2,3,"beta\ngamma\n")
+            if mode=="has-gap": emit(target,3,3,"gamma\n")
+            continue
         expected="uncommitted change\n" if mode=="working-change" else "value = 987654\n"
         assert target.read_text()==expected and not os.access(target,os.W_OK)
         emit(target)
@@ -203,7 +216,18 @@ class Consult(unittest.TestCase):
     def mode(self, name):
         (self.profile / "mode").write_text(name)
 
-    def invoke(self, *args, question="A neutral question", ok=True, script=SCRIPT):
+    def invoke(self, *args, question="A neutral question", ok=True, script=SCRIPT, preview=True):
+        if preview and "--send" in args and "--preview-id" not in args:
+            draft = subprocess.run([sys.executable, "-IB", script,
+                                    *(arg for arg in args if arg != "--send")],
+                                   env=self.env, cwd=self.cwd, input=question, text=True,
+                                   capture_output=True, timeout=8)
+            if draft.returncode == 0:
+                args = (*args, "--preview-id", json.loads(draft.stdout)["preview_id"])
+            else:
+                self.assertFalse(ok, draft.stderr)
+                self.assertNotIn("Traceback", draft.stderr)
+                return json.loads(draft.stderr.splitlines()[-1])
         p = subprocess.run([sys.executable, "-IB", script, *args],
                            env=self.env, cwd=self.cwd, input=question, text=True,
                            capture_output=True, timeout=8)
@@ -268,7 +292,7 @@ class Consult(unittest.TestCase):
         linked = worktree / script.relative_to(self.cwd)
         self.cwd = worktree / "src"
         first = self.invoke("start", "review", "--project", ".", "--send", script=linked)
-        self.assertEqual(first["directories"], [str(self.cwd)])
+        self.assertEqual(first["directories"], ["src"])
         self.assertEqual(first["files_read"], ["src/main.py"])
         self.assertEqual(self.invoke("ask", "review", "--send", script=linked)["turns"], 2)
 
@@ -301,14 +325,15 @@ class Consult(unittest.TestCase):
         before=set(self.cwd.rglob("*"))
         preview=self.invoke("start","read","--project",".")
         self.assertEqual(preview["workspace"],"project")
-        self.assertEqual(preview["directories"],[str(self.cwd)])
-        self.assertNotIn("files",preview)
+        self.assertEqual(preview["directories"],["."])
+        self.assertIn("src/main.py", preview["files"])
+        self.assertNotIn("src/hidden.py", preview["files"])
         self.assertFalse(self.calls())
         first=self.invoke("start","read","--project",".","--send")
         self.assertEqual(first["files_read"],["src/main.py"])
         self.assertEqual(self.invoke("ask","read","--send")["turns"],2)
         a,b=self.calls()
-        self.assertTrue(all(cwd == str(self.cwd) for _,_,cwd in (a,b)))
+        self.assertTrue(all(cwd == "/workspace/root-1" for _,_,cwd in (a,b)))
         self.assertEqual(b[0][b[0].index("--conversation") + 1], CID)
         self.assertNotIn("987654",str(self.calls()))
         self.assertEqual(before,set(self.cwd.rglob("*")))
@@ -422,9 +447,10 @@ class Consult(unittest.TestCase):
             (self.cwd / "src" / f"part-{i}.py").write_text("x = 0\n")
 
         def consult(limit, topic):
+            preview = self.invoke("start", topic, "--project", ".", question="Test")
             return subprocess.run(
                 ["/usr/bin/prlimit", f"--nofile={limit}", "--", sys.executable, "-IB",
-                 SCRIPT, "start", topic, "--project", ".", "--send"],
+                 SCRIPT, "start", topic, "--project", ".", "--send", "--preview-id", preview["preview_id"]],
                 env=self.env, cwd=self.cwd, input="Test", text=True, capture_output=True, timeout=8)
 
         refused = consult("64:64", "hard-limit")
@@ -440,13 +466,13 @@ class Consult(unittest.TestCase):
         (self.cwd/"extra").mkdir()
         (self.cwd/"extra/main.py").write_text("value = 987654\n")
         first=self.invoke("start","src","--project","src","--send")
-        self.assertEqual(first["directories"],[str(self.cwd/"src")])
+        self.assertEqual(first["directories"],["src"])
         self.assertEqual(first["files_read"],["src/main.py"])
         self.invoke("ask","src","--project",".","--send",ok=False)
         self.invoke("ask","src","--send")
         both=self.invoke("start","two","--project","src","--project","extra","--send")
         self.assertEqual(both["files_read"],["extra/main.py","src/main.py"])
-        self.assertEqual(self.calls()[-1][2],str(self.cwd/"src"))
+        self.assertEqual(self.calls()[-1][2],"/workspace/root-1")
 
     def test_current_subfolder_live_changes_and_branch_guard(self):
         self.project()
@@ -455,7 +481,7 @@ class Consult(unittest.TestCase):
         self.mode("working-change")
         self.assertEqual(self.invoke("start","inside","--project",".","--send")["files_read"],
                          ["src/main.py"])
-        self.assertEqual(self.calls()[-1][2],str(self.cwd))
+        self.assertEqual(self.calls()[-1][2],"/workspace/root-1")
         (self.cwd / "main.py").write_text("value = 987654\n")
         self.mode("ok")
         self.invoke("ask","inside","--send")
@@ -477,7 +503,7 @@ class Consult(unittest.TestCase):
         reply=self.invoke("ask","old-code","--send")
         self.assertEqual(reply["files_read"],[])
         self.assertEqual(reply["conversation_id"],CID)
-        self.assertEqual(self.calls()[-1][2],str(self.cwd))
+        self.assertEqual(self.calls()[-1][2],"/workspace/root-1")
 
     def test_existing_directory_topic_keeps_its_code_only_scope(self):
         self.project()
@@ -499,7 +525,7 @@ class Consult(unittest.TestCase):
         (main/"src/main.py").write_text("different\n")
         self.cwd=other
         self.invoke("start","wt","--project",".","--send")
-        self.assertEqual(self.calls()[-1][2],str(other))
+        self.assertEqual(self.calls()[-1][2],"/workspace/root-1")
         self.invoke("start","mismatch","--project",str(main),"--send",ok=False)
         self.invoke("start","sub","--project","src","--send")
         (other/"src").rename(other/"stale")
@@ -622,7 +648,9 @@ class Consult(unittest.TestCase):
 
     def test_id_available_before_result_and_only_once(self):
         self.mode("hold")
-        with subprocess.Popen([sys.executable, "-IB", SCRIPT, "start", "live", "--send"],
+        preview = self.invoke("start", "live", question="Test live ID")
+        with subprocess.Popen([sys.executable, "-IB", SCRIPT, "start", "live", "--send",
+                               "--preview-id", preview["preview_id"]],
                               env=self.env, cwd=self.cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
             p.stdin.write("Test live ID")
@@ -687,6 +715,123 @@ class Consult(unittest.TestCase):
         self.mode("verbose")
         self.assertEqual(self.invoke("start", "big", "--send", question="ą" * 8192)["advice"],
                          "fake advice")
+
+    def test_preview_required_and_bound_to_question_model_and_context(self):
+        opts = ("start", "note", "--model", "neon")
+        self.invoke(*opts, "--send", ok=False, preview=False)
+        p = self.invoke(*opts, question="Idea A")
+        other = self.invoke(*opts, question="Idea B")
+        self.assertNotEqual(p["preview_id"], other["preview_id"])
+        self.assertEqual(p["bytes"], other["bytes"])
+        self.assertFalse(self.state.exists())
+        token = ("--send", "--preview-id", p["preview_id"])
+        self.invoke(*opts, *token, question="Idea B", ok=False)
+        self.invoke("start", "note", *token, question="Idea A", ok=False)
+        self.invoke(*opts, "--timeout-minutes", "2", *token, question="Idea A", ok=False)
+        self.invoke("start", "topic", "--model", "neon", *token, question="Idea A", ok=False)
+        self.env["CODEX_THREAD_ID"] = "elsewhere"
+        self.invoke(*opts, *token, question="Idea A", ok=False)
+        self.assertFalse(self.calls())
+        self.env["CODEX_THREAD_ID"] = "thread1"
+        self.assertEqual(self.invoke(*opts, *token, question="Idea A")["turns"], 1)
+        p = self.invoke("ask", "note")
+        self.invoke("ask", "note", "--send")
+        self.invoke("ask", "note", "--send", "--preview-id", p["preview_id"], ok=False)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_automatic_manifest_on_resume_and_same_size_change(self):
+        self.project()
+        opts = ("start", "directory", "--project", "src")
+        p = self.invoke(*opts)
+        self.assertEqual(p["files"], ["src/main.py"])
+        source = self.cwd / 'src/main.py'
+        before = source.stat()
+        source.write_text("value = 123456\n")
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.invoke(*opts, "--send", "--preview-id", p["preview_id"], ok=False)
+        self.assertFalse(self.calls())
+        source.write_text("value = 987654\n")
+        (source.parent/'old.py').write_text('v = 1')
+        (source.parent/'edit.py').write_text('v = 2')
+        first = self.invoke(*opts, "--send")
+        ask = ("ask", "directory")
+        draft = self.invoke(*ask)
+        (source.parent/'old.py').unlink()
+        (source.parent/'edit.py').write_text('v = 3')
+        (source.parent/'new.py').write_text('v = 4')
+        (source.parent/'reports').mkdir()
+        (source.parent/'reports'/'summary.md').write_text('synthetic report')
+        self.invoke(*ask, "--send", "--preview-id", draft["preview_id"], ok=False)
+        self.assertEqual(len(self.calls()), 1)
+        p = self.invoke(*ask)
+        self.assertEqual(p["changes"], {"added":["src/new.py"],"removed":["src/old.py"],
+                                         "modified":["src/edit.py"]})
+        self.assertEqual(p["files"], ["src/edit.py", "src/main.py", "src/new.py"])
+        second = self.invoke(*ask, "--send", "--preview-id", p["preview_id"])
+        self.assertEqual(first["conversation_id"], second["conversation_id"])
+        self.assertEqual(self.invoke(*ask)["changes"], {"added":[], "removed":[], "modified":[]})
+        self.assertNotIn("synthetic report", str(self.calls()))
+        self.assertNotIn("v = 4", next(self.state.glob("*/directory/state.json")).read_text())
+
+    def test_preview_rejects_late_source_and_changed_read_selection(self):
+        self.project()
+        opts = ("start", "pick", "--project", ".")
+        p = self.invoke(*opts)
+        (self.cwd/'later.md').write_text('draft')
+        self.invoke(*opts, "--send", "--preview-id", p["preview_id"], ok=False)
+        selected = self.invoke(*opts, "--read", "src/main.py")
+        self.invoke(*opts, "--send", "--preview-id", selected["preview_id"], ok=False)
+        self.invoke(*opts, "--read", "other.py", "--send", "--preview-id",
+                    selected["preview_id"], ok=False)
+        self.assertFalse(self.calls())
+
+    def test_recheck_during_preflight_and_preserve_host_read_restrictions(self):
+        self.project()
+        opts = ("start", "guard", "--project", "src", "--send")
+        for rule in ("deny", "ask"):
+            config = {"permissions": {rule: [f"read_file({self.cwd}/src)"]}}
+            (self.profile / "settings.json").write_text(json.dumps(config))
+            self.invoke(*opts, ok=False)
+        (self.profile / "settings.json").write_text("{}")
+        self.mode("preflight-change")
+        self.assertEqual(self.invoke(*opts, ok=False)["code"], "preview_mismatch")
+        self.assertFalse(self.calls())
+        self.assertEqual(self.invoke("status")["topics"], [])
+
+    def test_virtual_roots_hide_host_paths_and_resolve_nested_reads(self):
+        self.project()
+        extra = self.cwd / 'extra'
+        extra.mkdir()
+        (extra/'main.py').write_text('value = 987654\n')
+        opts = ("start", "scoped", "--project", "src", "--project", "extra")
+        preview = self.invoke(*opts)
+        first = self.invoke(*opts, "--send")
+        second = self.invoke("ask", "scoped", "--send")
+        for value in [preview, first, second, self.invoke("status","scoped"), self.calls()]:
+            self.assertNotIn(str(self.home), json.dumps(value))
+        for argv, body, cwd in self.calls():
+            self.assertEqual(cwd, '/workspace/root-1')
+            self.assertIn('/workspace/root-2', body)
+            self.assertEqual(argv[argv.index('--add-dir')+1], '/workspace/root-2')
+        self.assertEqual(first["files_read"], ['extra/main.py','src/main.py'])
+        self.assertEqual(first["read_coverage"], {'extra/main.py':'complete','src/main.py':'complete'})
+        self.assertEqual(second['read_coverage'], first['read_coverage'])
+
+    def test_read_coverage_single_chunk_multiple_chunks_and_missing_evidence(self):
+        self.project()
+        (self.cwd/'src/main.py').write_text('alpha\nbeta\ngamma\n')
+        for mode, expected in [('first-line','partial'), ('all-lines','complete'),
+                               ('missing-output','unknown'), ('has-gap','partial')]:
+            with self.subTest(mode=mode):
+                self.mode(mode)
+                response = self.invoke('start',mode,'--project','src','--send')
+                self.assertEqual(response['read_coverage'], {'src/main.py':expected})
+                self.assertEqual(response['files_read'], ['src/main.py'])
+                strict = ('start','exact-'+mode,'--project','src','--read','src/main.py','--send')
+                if expected == 'complete':
+                    self.assertEqual(self.invoke(*strict)['read_coverage'], {'src/main.py':expected})
+                else:
+                    self.assertEqual(self.invoke(*strict,ok=False)['code'], 'incomplete_reads')
 
     def test_preview_offline(self):
         preview = self.invoke("start", "draft")
