@@ -126,6 +126,8 @@ class FemContractFailureReceiptTests(unittest.TestCase):
                 "orchestrator::tests::mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer",
                 "orchestrator::tests::p2_continuation_binds_only_the_matching_plan_and_preserves_every_edge",
                 "frequency_response::p2_tests::lagrange_cpu_newton_publishes_one_verified_driven_point",
+                "frequency_response::p2_tests::lagrange_cpu_sweep_matches_separate_fields_and_honors_stop",
+                "frequency_response::lagrange_artifacts::tests::partial_sweep_cannot_publish_or_overwrite_a_completed_point",
             ):
                 self.assertIn(case, names)
             setup = "\n".join(commands[:len(commands) - len(checks)])
