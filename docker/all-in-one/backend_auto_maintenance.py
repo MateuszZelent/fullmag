@@ -255,7 +255,7 @@ if __name__ == "__main__":
             or (len(sys.argv) == 3 and not re.fullmatch("[a-f0-9]{64}", sys.argv[2]))):
         raise SystemExit("Only the image-owned maintenance worker is supported")
     os.nice(19)
-    command = [sys.executable, "-B", "/opt/fullmag/backend_dev.py", "maintain-packages"]
+    command = [sys.executable, "-B", "/opt/fullmag/backend_dev.py", "maintain-packages", "--automatic"]
     if len(sys.argv) == 3:
         command.extend(["--retry-current", sys.argv[2]])
     os.execv(sys.executable, command)

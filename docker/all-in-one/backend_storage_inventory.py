@@ -291,7 +291,11 @@ def _automatic_maintenance(root_fd):
             if shared is not None and not isinstance(shared, dict):
                 return {"state": "unknown"}
             scope = (shared or {}).get("state")
-            if isinstance((shared or {}).get("preview"), dict) and scope == "no-op":
+            if (shared or {}).get("gc_action") in ("scanned", "coalesced"):
+                result["shared_gc_action"] = shared["gc_action"]
+                if type(shared.get("gc_recorded")) is bool:
+                    result["shared_gc_recorded"] = shared["gc_recorded"]
+            if scope == "no-op" and (isinstance(shared.get("preview"), dict) or shared.get("preview_only") is True):
                 result["shared_preview"] = True
             if scope == "deferred-busy" or inner.get("state") == "deferred-busy":
                 result["state"] = "deferred-busy"

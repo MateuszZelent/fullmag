@@ -42,11 +42,14 @@ def safe_path(path, *, directory=False):
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts:
         raise StoreError("shared cache path must be absolute without traversal")
-    for item in (*reversed(path.parents), path):
-        metadata = item.lstat()
+    # Inspect the same prefixes from the root, without reconstructing
+    # every parent Path or querying the final inode twice.
+    item = ""
+    for part in path.parts:
+        item = os.path.join(item, part)
+        metadata = os.lstat(item)
         if stat.S_ISLNK(metadata.st_mode):
             raise StoreError(f"shared cache path contains a link: {item}")
-    metadata = path.lstat()
     if directory and not stat.S_ISDIR(metadata.st_mode):
         raise StoreError(f"shared cache path is not a directory: {path}")
     if not directory and not stat.S_ISREG(metadata.st_mode):
@@ -420,6 +423,113 @@ def _resume_gc(root, lock, preview):
         _purge_gc(root, intent)
 
 
+# Election is separate from .gc.lock. A leader never holds the exclusive
+# publisher fence while hashing. The descriptor dies with the worker.
+@contextmanager
+def _gc_leader(root):
+    path = root / "locks"
+    expected = safe_path(path, directory=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise StoreBusy("shared GC leader already active") from error
+        if not os.path.samestat(expected, os.fstat(fd)):
+            raise StoreError("shared GC coordinator changed")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def links_changed(root):
+    """Release of group links can change reclaimability without any rename in artifacts."""
+    directory = Path(root) / "locks"
+    try:
+        expected = safe_path(directory, directory=True)
+    except FileNotFoundError:
+        return  # A legacy store without a coordinator has no completed scan.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if not os.path.samestat(expected, os.fstat(fd)):
+            raise StoreError("shared GC coordinator changed")
+        # Use nanoseconds even on hosts with a coarse filesystem clock tick.
+        os.utime(fd, ns=(expected.st_atime_ns, time.time_ns()))
+        # Persist the generation before any linked payload can be removed.
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _gc_pressure(root):
+    space = os.statvfs(root)
+    return space.f_bavail * space.f_frsize < 20 * 1024**3 or space.f_bavail * 10 <= space.f_blocks
+
+
+def _directory_event(path):
+    try:
+        row = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(row.st_mode):
+        raise StoreError("invalid shared GC event directory")
+    return row.st_dev, row.st_ino, row.st_nlink, row.st_mtime_ns, row.st_ctime_ns
+
+
+class _GcEvent:
+    """A bounded scheduling hint. It can only suppress an automatic scan, never authorize deletion."""
+
+    def __init__(self, store, fd, entries, size, preview):
+        self.root = store.root
+        self.fd = fd
+        self.preview = preview
+        self.policy = (entries, size, store.reference_index, preview)
+        self.name = f"user.fullmag.gc-v1-{int(store.reference_index)}-{int(preview)}"
+        self.links = os.fstat(fd).st_mtime_ns
+        self.pressure = _gc_pressure(self.root)
+
+    def digest(self):
+        # Directory generation also sees publications by older producers.
+        # The coordinator has checked the ancestry of root. Check the
+        # optional intermediate directory before inspecting its child.
+        index = _index(self.root)
+        has_parent = _directory_event(index.parent) is not None
+        inputs = [self.policy, self.pressure, self.links,
+                  *(_directory_event(self.root / name) for name in ("artifacts", "staging")),
+                  _directory_event(index) if has_parent else None]
+        return hashlib.sha256(canonical(inputs)).hexdigest()
+
+    def completed(self):
+        try:
+            raw = os.getxattr(self.fd, self.name)
+        except OSError:
+            return None
+        # A missing, old, malformed or future marker only costs a fresh scan.
+        if not re.fullmatch(rb"[0-9]{1,20}:[a-f0-9]{64}", raw):
+            return None
+        finished, digest = raw.split(b":")
+        if (0 <= time.time_ns() - int(finished) < 86_400 * 10**9
+                and digest == self.digest().encode()):
+            return {"schema": SCHEMA, "state": "no-op", "gc_action": "coalesced",
+                    "preview_only": self.preview, "evicted": [], "indexed": [], "released_references": []}
+        return None
+
+    def finish(self):
+        # Do not absorb a concurrent release or pressure transition into
+        # the completed generation. The next request must see that event.
+        if (os.fstat(self.fd).st_mtime_ns != self.links
+                or _gc_pressure(self.root) != self.pressure):
+            return False
+        marker = f"{time.time_ns()}:{self.digest()}".encode()
+        try:
+            # Atomic replacement, four fixed slots per physical store. No
+            # metadata files in the manifest, staging or reference indexes.
+            os.setxattr(self.fd, self.name, marker)
+        except OSError:
+            return False
+        return True
+
+
 class Store:
     def __init__(self, root=ROOT, *, existing_only=False, reference_index=True):
         self.root = Path(root)
@@ -456,7 +566,24 @@ class Store:
             raise StoreError("package and shared-volume aliases differ")
         return target
 
-    def collect(self, *, max_entries=8, max_bytes=64 * 1024**3, bounded=False, preview=False):
+    def completed_automatic(self, *, max_entries, max_bytes, preview):
+        """Read-only shortcut for an already validated local retry. Never replay here."""
+        with _gc_leader(self.root) as fd, locked(self.root / ".gc.lock", timeout=0, existing_only=True):
+            intent = _intent_path(self.root)
+            if (any(p.exists() or p.is_symlink() for p in (intent, intent.with_suffix(".pending")))
+                    or any((self.root / "staging").iterdir())):
+                return None
+            return _GcEvent(self, fd, max_entries, max_bytes, preview).completed()
+
+    def collect(self, *, max_entries=8, max_bytes=64 * 1024**3, bounded=False, preview=False,
+                automatic=False):
+        if automatic and not bounded:
+            raise StoreError("automatic maintenance must be bounded")
+        with _gc_leader(self.root) as fd:
+            return self._collect(max_entries, max_bytes, bounded, preview, fd if automatic else None)
+
+    def _collect(self, max_entries, max_bytes, bounded, preview, leader):
+        event = None
         if preview and not bounded:
             raise StoreError("preview requires bounded maintenance")
         if max_entries < 0 or max_bytes < 0:
@@ -472,6 +599,11 @@ class Store:
             if bounded and self.reference_index and not preview:
                 for path in (index.parent, index):
                     mkdir(path)
+            if leader is not None:
+                event = _GcEvent(self, leader, max_entries, max_bytes, preview)
+                completed = event.completed()
+                if completed is not None:
+                    return completed
         with locked(lock, exclusive=False, timeout=0, existing_only=preview):
             before = _gc_stamp(self.root)
             entries = []
@@ -555,6 +687,7 @@ class Store:
                 # or payload unlinks, including superseded references.
                 return {"schema": SCHEMA, "state": "no-op", "evicted": [], "indexed": [],
                         "released_references": [], "cache_logical_bytes": initial_bytes,
+                        **({"gc_action": "scanned", "gc_recorded": event.finish()} if event else {}),
                         "staging_retained": sorted(p.name for p in (self.root / "staging").iterdir()),
                         "preview": {"evictions": [p.name for p, _ in evictions],
                                     "index": indexed, "releases": [item.key for item in releases],
@@ -579,7 +712,9 @@ class Store:
                 ct = {name: before[path / name][8] for name in intent["entries"]}
                 _purge_gc(self.root, intent, verified_ctimes=ct)
             retained = sorted(path.name for path in (self.root / "staging").iterdir())
-        return {"schema": SCHEMA, "evicted": [path.name for path, _ in evictions],
+            recorded = bool(event and not pending and not retained and event.finish())
+        return {"schema": SCHEMA, **({"gc_action": "scanned", "gc_recorded": recorded} if event else {}),
+                "evicted": [path.name for path, _ in evictions],
                 "cache_logical_bytes": total, "staging_retained": retained,
                 "indexed": indexed, "released_references": [item.key for item in releases],
                 **({"state": "deferred-busy", "reason": "verification batch exhausted"} if pending else {})}

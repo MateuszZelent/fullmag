@@ -22,7 +22,7 @@ from __future__ import annotations
 import argparse
 import errno
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -3961,20 +3961,43 @@ def _write_candidate_marker(
     _fsync_directory(candidate, "backend package candidate directory")
 
 
+@contextmanager
+def _shared_link_release():
+    import backend_shared_store as shared
+
+    configured = os.environ.get("FULLMAG_SHARED_BACKEND_STORE", "")
+    if not configured:
+        # A historical candidate can be recovered after shared storage was
+        # disabled. No managed shared root is available in that configuration.
+        yield
+        return
+    if configured != str(shared.ROOT):
+        _fail("shared link release requires the managed package store")
+    try:
+        # Signal before unlinking, under the same fence as other link releases.
+        # A crash during removal must leave the next GC with a new generation.
+        with shared.locked(shared.ROOT / ".gc.lock", exclusive=False, existing_only=True):
+            shared.links_changed(shared.ROOT)
+            yield
+    except shared.StoreError as error:
+        _fail(f"shared link release cannot acquire or signal the GC fence: {error}")
+
+
 def _remove_shared_candidate(candidate: Path) -> None:
     """Delete a qualified shared restore with its durable intent removed last."""
-    files, directories = _stage_tree_inventory(candidate)
-    for relative in sorted(files - {PACKAGE_CANDIDATE_MARKER}, reverse=True):
-        (candidate / relative).unlink()
-    for relative in sorted(directories, key=lambda item: (item.count("/"), item), reverse=True):
-        directory = candidate / relative
-        _fsync_directory(directory, "shared candidate directory before removal")
-        directory.rmdir()
-    _fsync_directory(candidate, "shared candidate payload removal")
-    (candidate / PACKAGE_CANDIDATE_MARKER).unlink()
-    _fsync_directory(candidate, "shared candidate marker removal")
-    candidate.rmdir()
-    _fsync_directory(candidate.parent, "shared candidate namespace")
+    with _shared_link_release():
+        files, directories = _stage_tree_inventory(candidate)
+        for relative in sorted(files - {PACKAGE_CANDIDATE_MARKER}, reverse=True):
+            (candidate / relative).unlink()
+        for relative in sorted(directories, key=lambda item: (item.count("/"), item), reverse=True):
+            directory = candidate / relative
+            _fsync_directory(directory, "shared candidate directory before removal")
+            directory.rmdir()
+        _fsync_directory(candidate, "shared candidate payload removal")
+        (candidate / PACKAGE_CANDIDATE_MARKER).unlink()
+        _fsync_directory(candidate, "shared candidate marker removal")
+        candidate.rmdir()
+        _fsync_directory(candidate.parent, "shared candidate namespace")
 
 
 def _discard_interrupted_building_candidate(
@@ -5435,14 +5458,16 @@ def _resume_retirement_intent(
         _validate_retention_archives(archive_root, verify_disposable_logs=False)
         if tombstone_exists:
             _validate_archive_retirement_content(tombstone, document, require_full=False)
-    if tombstone_exists:
-        _retire_tombstone_payload(
-            tombstone, document, tombstones_root, proof_last=(target_kind == "archive")
-        )
-    elif document["state"] != "retiring":
-        _fail(f"prepared backend package retirement lost its tombstone: {backup_name}")
+    release = (_shared_link_release() if target_kind == "backup"
+               and os.environ.get("FULLMAG_SHARED_BACKEND_STORE") else nullcontext())
+    with release:
+        if tombstone_exists:
+            _retire_tombstone_payload(
+                tombstone, document, tombstones_root, proof_last=(target_kind == "archive")
+            )
+        elif document["state"] != "retiring":
+            _fail(f"prepared backend package retirement lost its tombstone: {backup_name}")
     _remove_retirement_intent(intents_root, backup_name, target_kind)
-
 
 
 def _validate_orphan_retirement_temp(
@@ -7551,6 +7576,25 @@ def _shared_gc_preview() -> bool:
     return value == "1"
 
 
+def _shared_maintenance(args, references, preview, *, retry_probe=False):
+    configured = os.environ.get("FULLMAG_SHARED_BACKEND_STORE")
+    if not configured:
+        return None
+    import backend_shared_store as shared
+    if configured != str(shared.ROOT):
+        _fail("shared package maintenance requires the fixed managed volume")
+    try:
+        store = shared.Store(shared.ROOT, existing_only=preview or retry_probe, reference_index=references)
+        limits = dict(max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes, preview=preview)
+        if retry_probe:
+            return store.completed_automatic(**limits)
+        return store.collect(bounded=True, automatic=args.automatic, **limits)
+    except shared.StoreBusy as error:
+        return {"state": "deferred-busy", "reason": str(error)}
+    except shared.StoreError as error:
+        _fail(str(error))
+
+
 def _maintain_packages(args) -> int:
     """Explicit maintenance: preserve current/direct rollback, never gate startup."""
     references = _package_references()
@@ -7564,38 +7608,35 @@ def _maintain_packages(args) -> int:
         control = _ensure_package_development_root(output)
         if (control / PACKAGE_ROTATION_JOURNAL_NAME).exists():
             _fail("package rotation is pending; retention refused")
-        receipt, raw, _ = _validated_package(output, "current backend package", exclude_development_control=True)
-        current = _sha256_bytes(raw)
-        retry_shared = args.retry_current == current
-        compiler_result = None
-        if not retry_shared:
-            cache_identity = (
-                _backend_cache_receipt()
-                if os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") == "group-volume-v1"
-                else None
-            )
-            _retain_package_backups(output, control, receipt, raw, cache_identity=cache_identity)
-            from backend_compiler_cache import BackendCompilerCacheError, collect as collect_compiler_cache
-            try:
-                compiler_result = collect_compiler_cache(build_root / "workspace")
-            except BackendCompilerCacheError as error:
-                _fail(str(error))
+        # A retry may only defer or acknowledge already completed work based
+        # on the old receipt. Any replay, scan or change still requires a
+        # full validation of current under the build lock.
         shared_result = None
-        configured = os.environ.get("FULLMAG_SHARED_BACKEND_STORE", "")
-        if configured:
-            import backend_shared_store as shared
-            if configured != str(shared.ROOT):
-                _fail("shared package maintenance requires the fixed managed volume")
-            try:
-                shared_result = shared.Store(
-                    Path(configured), existing_only=preview, reference_index=references
-                ).collect(
-                    max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes,
-                    bounded=True, preview=preview)
-            except shared.StoreBusy as error:
-                shared_result = {"state": "deferred-busy", "reason": str(error)}
-            except shared.StoreError as error:
-                _fail(str(error))
+        if args.automatic and args.retry_current:
+            raw, _ = _read_regular(output / "backend-build-receipt.json", "current receipt", 8 * 1024**2)
+            if args.retry_current == _sha256_bytes(raw):
+                shared_result = _shared_maintenance(args, references, preview, retry_probe=True)
+        compiler_result = None
+        if shared_result is None:
+            receipt, raw, _ = _validated_package(output, "current backend package", exclude_development_control=True)
+            current = _sha256_bytes(raw)
+            retry_shared = args.retry_current == current
+            if not retry_shared:
+                cache_identity = (
+                    _backend_cache_receipt()
+                    if os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") == "group-volume-v1"
+                    else None
+                )
+                _retain_package_backups(output, control, receipt, raw, cache_identity=cache_identity)
+                from backend_compiler_cache import BackendCompilerCacheError, collect as collect_compiler_cache
+                try:
+                    compiler_result = collect_compiler_cache(build_root / "workspace")
+                except BackendCompilerCacheError as error:
+                    _fail(str(error))
+            shared_result = _shared_maintenance(args, references, preview)
+        else:
+            current = args.retry_current
+            retry_shared = True
         deferred = (shared_result or {}).get("state") == "deferred-busy"
         print(json.dumps({"schema": "fullmag.package-maintenance.v1",
                   "state": "deferred-busy" if deferred else "succeeded",
@@ -7648,6 +7689,7 @@ def _parser() -> argparse.ArgumentParser:
                        choices=tuple(sorted(backend_native_contracts.ALLOWED_CONTRACTS)),
                        help="require an allowlisted native contract before package publication and API start")
     maintenance = subparsers.add_parser("maintain-packages", help="retain current/direct rollback and bound shared package cache")
+    maintenance.add_argument("--automatic", action="store_true", help=argparse.SUPPRESS)
     maintenance.add_argument("--retry-current", help=argparse.SUPPRESS)
     maintenance.add_argument("--max-shared-entries", type=int, default=8)
     maintenance.add_argument("--max-shared-bytes", type=int, default=64 * 1024**3)

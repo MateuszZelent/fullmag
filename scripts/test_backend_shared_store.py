@@ -45,6 +45,269 @@ def hold_claim(root, ready):
         time.sleep(30)
 
 
+def gc_client(root, barrier, results):
+    store = shared.Store(root, existing_only=True)
+    barrier.wait(timeout=10)
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            result = store.collect(bounded=True, automatic=True, preview=True, max_entries=0)
+            results.put(result["gc_action"])
+            return
+        except shared.StoreBusy:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(.005)
+
+
+class EventGcTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.store = shared.Store(self.root)
+        self.publish(0)
+
+    def publish(self, index):
+        candidate = self.root / str(index)
+        with self.store.claim({"n": index}) as entry:
+            entry.publish(candidate, payload(candidate))
+        return candidate / "bin/worker"
+
+    def run_gc(self, **args):
+        return self.store.collect(bounded=True, automatic=True, **args)
+
+    def test_only_one_inventory_for_a_wave_of_processes(self):
+        ctx = mp.get_context("fork")
+        barrier, results = ctx.Barrier(8), ctx.Queue()
+        workers = [ctx.Process(target=gc_client, args=(self.root, barrier, results)) for _ in range(8)]
+        for child in workers:
+            child.start()
+        for child in workers:
+            child.join(15)
+            self.assertEqual(child.exitcode, 0)
+        actions = [results.get(timeout=2) for _ in workers]
+        self.assertEqual(actions.count("scanned"), 1)
+        self.assertEqual(actions.count("coalesced"), 7)
+        self.assertEqual((self.root / "0/bin/worker").read_bytes(), b"binary")
+
+    def test_new_publication_pressure_audit_and_policy_have_independent_events(self):
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+        with patch.object(shared, "_gc_stamp", side_effect=AssertionError("duplicate inventory")):
+            self.assertEqual(self.run_gc()["gc_action"], "coalesced")
+        self.publish(1)
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+        self.assertEqual(self.run_gc(max_entries=3)["gc_action"], "scanned")
+        with patch.object(shared, "_gc_pressure", return_value=False):
+            self.run_gc()
+        with patch.object(shared, "_gc_pressure", return_value=True):
+            self.assertEqual(self.run_gc()["gc_action"], "scanned")
+            self.assertEqual(self.run_gc()["gc_action"], "coalesced")
+            with patch.object(shared.time, "time_ns", return_value=time.time_ns()+86401*10**9):
+                self.assertEqual(self.run_gc()["gc_action"], "scanned")
+
+    def test_new_consumers_do_not_invalidate_the_scan_but_link_releases_do(self):
+        self.run_gc()
+        (self.root / "groups" / ("a" * 64)).mkdir(parents=True)
+        self.assertEqual(self.run_gc()["gc_action"], "coalesced")
+        shared.links_changed(self.root)
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+
+    def test_link_release_generation_is_synced_before_unlink(self):
+        with patch.object(shared.os, "fsync", wraps=os.fsync) as sync:
+            shared.links_changed(self.root)
+        self.assertEqual(sync.call_count, 1)
+
+    def test_removing_shared_candidate_invalidates_indexed_reference(self):
+        import backend_dev as backend
+
+        identity = {"n": "candidate-release"}
+        publisher = self.root / "publisher"
+        candidate = self.root / "restored"
+        with self.store.claim(identity) as entry:
+            receipt = payload(publisher)
+            receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                         "inputs": identity, "reuse": "publisher"}
+            entry.publish(publisher, receipt)
+            key = entry.key
+            candidate.mkdir()
+            entry.restore(candidate, entry.lookup_exact())
+        (publisher / "bin/worker").unlink()
+        (candidate / backend.PACKAGE_CANDIDATE_MARKER).write_text("fixture")
+        result = self.run_gc(max_entries=0)
+        self.assertIn(key, result["indexed"])
+        reference = shared._index(self.root) / key / "bin/worker"
+        self.assertEqual(reference.stat().st_nlink, 2)
+        with patch.object(shared, "ROOT", self.root), patch.dict(
+                os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(self.root)}):
+            backend._remove_shared_candidate(candidate)
+        self.assertEqual(reference.stat().st_nlink, 1)
+        result = self.run_gc(max_entries=0)
+        self.assertEqual(result["gc_action"], "scanned")
+        self.assertIn(key, result["released_references"])
+        self.assertFalse(reference.exists())
+
+    def test_interrupted_shared_candidate_removal_still_invalidates_gc(self):
+        import backend_dev as backend
+
+        candidate = self.root / "interrupted"
+        payload(candidate)
+        (candidate / backend.PACKAGE_CANDIDATE_MARKER).write_text("fixture")
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+        unlink = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == candidate / "bin/worker":
+                # A collector cannot acknowledge the signal while unlink is in progress.
+                with self.assertRaises(shared.StoreBusy):
+                    with shared.locked(self.root / ".gc.lock", timeout=0):
+                        pass
+                unlink(path, *args, **kwargs)
+                raise OSError("simulated interruption")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(shared, "ROOT", self.root), patch.dict(
+                os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(self.root)}), patch.object(Path, "unlink", interrupt):
+            with self.assertRaisesRegex(OSError, "simulated interruption"):
+                backend._remove_shared_candidate(candidate)
+        self.assertFalse((candidate / "bin/worker").exists())
+        self.assertTrue((candidate / backend.PACKAGE_CANDIDATE_MARKER).exists())
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+
+    def test_interrupted_backup_retirement_still_invalidates_gc(self):
+        import backend_dev as backend
+
+        control = self.root / "control"
+        name = ".backend-package-backup-fixture"
+        _, tombstone, _ = backend._retirement_target_paths(control, "backup", name)
+        tombstone.mkdir(parents=True)
+        link = tombstone / "payload"
+        os.link(self.root / "0/bin/worker", link)
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+
+        def interrupt(*args, **kwargs):
+            with self.assertRaises(shared.StoreBusy):
+                with shared.locked(self.root / ".gc.lock", timeout=0):
+                    pass
+            link.unlink()
+            raise OSError("simulated interruption")
+
+        document = {"backup_name": name, "target_kind": "backup", "state": "retiring"}
+        with patch.object(shared, "ROOT", self.root), patch.dict(
+                os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(self.root)}), patch.object(
+                    backend, "_validate_retirement_archive"), patch.object(
+                    backend, "_retire_tombstone_payload", interrupt):
+            with self.assertRaisesRegex(OSError, "simulated interruption"):
+                backend._resume_retirement_intent(self.root / "output", control, document)
+        self.assertFalse(link.exists())
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+
+    def test_failed_or_untrusted_marker_never_skips_verification(self):
+        with patch.object(shared.os, "setxattr", side_effect=OSError):
+            self.assertFalse(self.run_gc()["gc_recorded"])
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+        with patch.object(shared.os, "getxattr", return_value=b"invalid"):
+            self.assertEqual(self.run_gc()["gc_action"], "scanned")
+        with patch.object(shared.os, "getxattr", side_effect=OSError):
+            self.assertEqual(self.run_gc()["gc_action"], "scanned")
+        other = shared.Store(self.root, reference_index=False)
+        self.assertEqual(other.collect(automatic=True, bounded=True)["gc_action"], "scanned")
+
+    def test_preview_cannot_ack_apply_and_manual_always_checks(self):
+        self.assertEqual(self.run_gc(preview=True, max_entries=0)["gc_action"], "scanned")
+        self.assertEqual(self.run_gc(preview=True, max_entries=0)["gc_action"], "coalesced")
+        self.assertEqual(len(self.run_gc(max_entries=0)["evicted"]), 1)
+        self.assertEqual((self.root / "0/bin/worker").read_bytes(), b"binary")
+        self.assertEqual(self.run_gc(max_entries=0)["gc_action"], "coalesced")
+        with patch.object(shared, "_gc_stamp", wraps=shared._gc_stamp) as stamp:
+            self.store.collect(bounded=True, max_entries=0)
+            self.assertEqual(stamp.call_count, 2)
+
+    def test_event_paths_still_reject_links_at_every_depth(self):
+        nested = self.root / "one" / "two" / "three"
+        nested.mkdir(parents=True)
+        for directory in (nested, nested.parent, nested.parent.parent):
+            alias = directory.with_name("alias")
+            alias.symlink_to(directory, target_is_directory=True)
+            with self.assertRaises(shared.StoreError):
+                shared.safe_path(alias / nested.relative_to(directory), directory=True)
+        (self.root / "maintenance-v1").symlink_to(nested, target_is_directory=True)
+        with self.assertRaises(shared.StoreError):
+            self.run_gc(preview=True)
+
+    def test_completed_retry_probe_cannot_replay_or_overlook_a_journal(self):
+        self.assertTrue(self.run_gc()["gc_recorded"])
+        def probe():
+            return self.store.completed_automatic(max_entries=8, max_bytes=64 * 1024**3, preview=False)
+        self.assertEqual(probe()["gc_action"], "coalesced")
+        journal = shared._intent_path(self.root)
+        for path in (journal, journal.with_suffix(".pending"), self.root / "staging" / "unknown"):
+            path.write_bytes(b"evidence")
+            self.assertIsNone(probe())
+            self.assertEqual(path.read_bytes(), b"evidence")
+            path.unlink()
+
+    def test_partial_batch_and_busy_claim_do_not_complete_the_event(self):
+        self.publish(1)
+        self.publish(2)
+        with self.store.claim({"n": 0}):
+            with self.assertRaises(shared.StoreBusy):
+                self.run_gc(max_entries=0)
+        self.assertEqual(self.run_gc(max_entries=0)["state"], "deferred-busy")
+        self.assertEqual(len(self.run_gc(max_entries=0)["evicted"]), 1)
+        self.assertEqual(self.run_gc(max_entries=0)["gc_action"], "coalesced")
+        self.assertEqual([(self.root / str(i) / "bin/worker").read_bytes() for i in range(3)], [b"binary"]*3)
+
+    def test_unchanged_requests_do_not_read_any_payload_or_walk_the_tree(self):
+        for index in range(1, 4):
+            candidate = self.root / str(index)
+            with self.store.claim({"n": index}) as entry:
+                entry.publish(candidate, payload(candidate, bytes([index]) * 1024**2))
+        options = dict(preview=True, max_entries=0)
+        before = shared._gc_stamp(self.root)
+        with patch.object(shared, "_gc_stamp", wraps=shared._gc_stamp) as stamp:
+            for index in range(32):
+                result = self.run_gc(**options)
+                self.assertEqual(result["gc_action"], "scanned" if index == 0 else "coalesced")
+            self.assertEqual(stamp.call_count, 2)
+        with patch.object(shared.Entry, "read", side_effect=AssertionError("unexpected package read")):
+            self.assertEqual(self.run_gc(**options)["gc_action"], "coalesced")
+        self.assertEqual(shared._gc_stamp(self.root), before)
+        for index in range(1, 4):
+            self.assertEqual((self.root / str(index) / "bin/worker").read_bytes(), bytes([index]) * 1024**2)
+
+    def test_release_during_scan_is_not_acknowledged(self):
+        original = shared._gc_stamp
+        def release(*args, **kwargs):
+            shared.links_changed(self.root)
+            return original(*args, **kwargs)
+        with patch.object(shared, "_gc_stamp", release):
+            self.assertFalse(self.run_gc()["gc_recorded"])
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+
+    def test_death_during_leader_scan_releases_lock_without_ack(self):
+        ctx = mp.get_context("fork")
+        ready = ctx.Event()
+        def block():
+            def stop(*args, **kwargs):
+                ready.set()
+                time.sleep(30)
+            with patch.object(shared, "_gc_stamp", stop):
+                self.run_gc()
+        child = ctx.Process(target=block)
+        child.start()
+        try:
+            self.assertTrue(ready.wait(5))
+            with patch.object(shared, "_gc_stamp", side_effect=AssertionError("second leader")):
+                with self.assertRaises(shared.StoreBusy):
+                    self.run_gc()
+        finally:
+            child.kill()
+            child.join(5)
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+        self.assertEqual(self.run_gc()["gc_action"], "coalesced")
+
+
 class SharedStoreTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux descriptor and mount contracts")
     def test_fifty_retirements_keep_one_pinned_publisher_and_no_unaccounted_payload(self):
@@ -86,12 +349,13 @@ class SharedStoreTests(unittest.TestCase):
                 with store.claim(pinned) as entry:
                     entry.restore(rollback, entry.lookup_exact())
                     self.assertTrue(original.samefile(rollback / "bin/worker"))
-                result = store.collect(max_entries=0, bounded=True)
+                result = store.collect(max_entries=0, bounded=True, automatic=True)
                 self.assertEqual(len(result["indexed"]), 1)
                 with store.claim(pinned):
                     retired = retirement.retire(root, [key], "packages", archive)
                     self.assertEqual(retired["groups"][0]["state"], "removed")
-                collected = store.collect(max_entries=0, bounded=True)
+                collected = store.collect(max_entries=0, bounded=True, automatic=True)
+                self.assertEqual(store.collect(max_entries=0, bounded=True, automatic=True)["gc_action"], "coalesced")
                 self.assertEqual(collected["released_references"], result["indexed"])
                 self.assertEqual(collected["staging_retained"], [])
                 self.assertEqual(original.stat().st_ino, inode)

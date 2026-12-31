@@ -146,6 +146,47 @@ class SharedBackendIntegrationTests(unittest.TestCase):
             self.assertEqual((package / "backend-build-receipt.json").read_bytes(), before)
             self.assertEqual(len(list((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir())), 1)
 
+    def test_ready_after_backup_release_requests_one_global_scan(self):
+        fixture = fixtures.BackendPackageTests()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package, control, _ = fixture._rotated_package_fixture(root, versions=3)
+            build = root / "build"
+            build.mkdir(exist_ok=True)
+            store = shared.Store(root, reference_index=False)
+            (root / ".gc.lock").touch()
+            initial = store.collect(bounded=True, automatic=True, preview=True)
+            self.assertTrue(initial["gc_recorded"])
+            before = (package / "backend-build-receipt.json").read_bytes()
+            with patch.object(backend, "PACKAGE_ROOT", package), patch.object(backend, "BUILD_ROOT", build), \
+                    patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(root),
+                                            "FULLMAG_DEV_PACKAGE_REFERENCES": "0",
+                                            "FULLMAG_DEV_SHARED_GC_PREVIEW": "1"}), \
+                    patch.object(shared, "ROOT", root), redirect_stdout(io.StringIO()) as output:
+                for expected in ("scanned", "coalesced"):
+                    self.assertEqual(backend.main(["maintain-packages", "--automatic"]), 0)
+                    result = json.loads(output.getvalue().splitlines()[-1])
+                    self.assertTrue(result["local_rechecked"])
+                    self.assertEqual(result["shared_cache"]["gc_action"], expected)
+                    self.assertEqual((package / "backend-build-receipt.json").read_bytes(), before)
+                    self.assertEqual(len(list((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir())), 1)
+                digest = result["current_receipt_sha256"]
+                retry = ["maintain-packages", "--automatic", "--retry-current", digest]
+                with patch.object(backend, "_validated_package", side_effect=AssertionError("duplicate hash")):
+                    with shared._gc_leader(root):
+                        self.assertEqual(backend.main(retry), 75)
+                    self.assertEqual(backend.main(retry), 0)
+                    repeated = json.loads(output.getvalue().splitlines()[-1])
+                    self.assertFalse(repeated["local_rechecked"])
+                    self.assertEqual(repeated["shared_cache"]["gc_action"], "coalesced")
+                shared.links_changed(root)
+                with patch.object(backend, "_validated_package", wraps=backend._validated_package) as verify:
+                    self.assertEqual(backend.main(retry), 0)
+                    self.assertTrue(verify.called)
+                    verify.reset_mock()
+                    self.assertEqual(backend.main([*retry[:-1], "0" * 64]), 0)
+                    self.assertTrue(verify.called)
+
     def test_shared_preview_keeps_group_retention_and_fails_closed_on_ambiguous_mode(self):
         fixture = fixtures.BackendPackageTests()
         with tempfile.TemporaryDirectory() as temporary:
@@ -154,6 +195,7 @@ class SharedBackendIntegrationTests(unittest.TestCase):
             build = root / "build"
             build.mkdir(exist_ok=True)
             shared.Store(root)
+            (root / ".gc.lock").touch()
             with patch.object(backend, "PACKAGE_ROOT", package), patch.object(backend, "BUILD_ROOT", build), \
                     patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(root),
                                             "FULLMAG_DEV_SHARED_GC_PREVIEW": "invalid"}), \
@@ -167,7 +209,7 @@ class SharedBackendIntegrationTests(unittest.TestCase):
                 self.assertEqual(set(backups.iterdir()), before)
                 os.environ["FULLMAG_DEV_SHARED_GC_PREVIEW"] = "1"
                 self.assertEqual(backend.main(["maintain-packages"]), 0)
-                collect.assert_called_once_with(max_entries=8, max_bytes=64 * 1024**3, bounded=True, preview=True)
+                collect.assert_called_once_with(max_entries=8, max_bytes=64 * 1024**3, bounded=True, preview=True, automatic=False)
                 self.assertEqual(len(list((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir())), 1)
 
     def test_shared_contention_is_deferred_without_repeating_retention(self):
@@ -177,6 +219,8 @@ class SharedBackendIntegrationTests(unittest.TestCase):
             package, _, _ = fixture._rotated_package_fixture(root, versions=3)
             build = root / "build"
             build.mkdir(exist_ok=True)
+            shared.Store(root)
+            (root / ".gc.lock").touch()
             with patch.object(backend, "PACKAGE_ROOT", package), patch.object(backend, "BUILD_ROOT", build), \
                     patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(root)}), \
                     patch.object(shared, "ROOT", root), patch.object(shared.Store, "collect",
