@@ -8521,12 +8521,40 @@ print(json.dumps(sorted(result,key=lambda p:p['pid'])))
         output, _ = codegen._exec(ids['backend'], ('/usr/local/bin/python3', '-B', '-c', process_probe), stdout_limit=65536)
         return json.loads(output)
     process_before = processes()
+    environment = document['services'].get('backend', {}).get('environment', {})
+    terminal = {k for k in environment if k.startswith('FULLMAG_TERMINAL_OBSERVATION_')}
+    session = None
+    if terminal:
+        if (terminal != {'FULLMAG_TERMINAL_OBSERVATION_REQUEST', 'FULLMAG_TERMINAL_OBSERVATION_REQUEST_SHA256'}
+                or not environment['FULLMAG_TERMINAL_OBSERVATION_REQUEST']
+                or not _SHA256.fullmatch(environment['FULLMAG_TERMINAL_OBSERVATION_REQUEST_SHA256'])):
+            raise BuildControlError('Incomplete terminal observation binding')
+        session = _frontend_recovery_backend_observation(ids['backend'])
+        if not session.get('run_id'):
+            raise BuildControlError('No retained terminal observation run')
     inputs = {'development_attempt': args.attempt, 'config_sha256': args.config_sha256,
               'source_root': str(selected), 'backend_container': ids['backend'],
               'frontend_container': ids['frontend'], 'fingerprints': pins,
               'frontend_oom_finished_at': frontend_state['FinishedAt'],
               'frontend_oom_exit_code': frontend_state['ExitCode']}
+    if session is not None:
+        inputs['terminal_observation_sha256'] = hashlib.sha256(canonical(session)).hexdigest()
+
+    def confirm_installation():
+        if session is None:
+            return
+        from docker_volume_terminal_observation import REQUEST_ENV, validate_frontend_observation
+        scope = dict(compose_project=control.project, control_volume=control.volume,
+                     source_root=str(selected), image_id=document['services']['backend']['image'])
+        try:
+            validate_frontend_observation(control.read_bytes, scope, environment[REQUEST_ENV], session,
+                                          _terminal_session_restart_probe(ids['backend']))
+        except ValueError as error:
+            raise BuildControlError('Retained terminal observation differs from the installed result') from error
+
     def inspect_unchanged():
+        if session is not None and _frontend_recovery_backend_observation(ids['backend']) != session:
+            raise BuildControlError('Terminal observation changed during frontend recovery')
         current = {name: json.loads(docker_text('inspect', ids[name]))[0] for name in ('backend', 'frontend')}
         for name in current:
             if fingerprint(current[name]) != pins[name]:
@@ -8542,6 +8570,7 @@ print(json.dumps(sorted(result,key=lambda p:p['pid'])))
         if any(current['frontend']['State'].get(key) != frontend_state.get(key)
                for key in ('Running', 'OOMKilled', 'ExitCode', 'StartedAt', 'FinishedAt')):
             raise BuildControlError('OOM frontend incarnation changed before recovery admission')
+        confirm_installation()
         # Starting the retained service preserves its seed, dependencies and current session.
         operation['daemon_pending'] = True
         docker_capture('start', ids['frontend'], timeout=90)
@@ -8562,9 +8591,12 @@ print(json.dumps(sorted(result,key=lambda p:p['pid'])))
                 break
             if time.monotonic() >= deadline:
                 raise BuildControlError('Frontend recovery observation timed out; reconcile the same incarnation')
+            if container_engine() == 'podman':
+                _run_podman_healthcheck(current['frontend'], ids['frontend'])
             time.sleep(3)
         if codegen._backend_documents(ids['backend']) != package_before:
             raise BuildControlError('Backend package/provenance changed during OOM frontend recovery')
+        confirm_installation()
         final = inspect_unchanged()
         state = final['frontend']['State']
         if (state.get('Running') is not True or state.get('Health', {}).get('Status') != 'healthy'
@@ -9106,6 +9138,20 @@ def _retained_operation(
         name.startswith("FULLMAG_TERMINAL_OBSERVATION_")
         for name in document["services"]["backend"]["environment"]
     )
+    # A successful terminal-observation backend can keep serving while its
+    # exact frontend dies. This path never recreates either service or seeds
+    # the frontend, and verifies the retained API and session under the lease.
+    oom_resume = (previous.get('state') == 'succeeded' and not recreate_services
+                  and not restart_idle_service and not refresh_frontend_service
+                  and not getattr(args, 'restart_backend', False))
+    legacy_oom_recreation = oom_resume and not any(
+        value.split(':', 1)[0] == _FRONTEND_OWNER_TMPFS
+        for value in document['services']['frontend'].get('tmpfs', []))
+    terminal_frontend_only = (oom_resume and not legacy_oom_recreation and not stop_after_drain
+                              and resume_recreation_id is None and not retire_only and not headless
+                              and not any(getattr(args, name, None) for name in (
+                                  "script", "fresh_state", "recovery_authorization", "resume_recreation",
+                                  "completed_recreation_attempt", "build_for_recovery")))
     terminal_observation_exit = (
         (restart_idle_service and not recreate_services)
         or (recreate_services and bool(getattr(args, "fresh_state", False)))
@@ -9120,9 +9166,9 @@ def _retained_operation(
             and not (getattr(args, "terminal_observation_proof", None)
                      or getattr(args, "terminal_observation_stop", None))
             and not terminal_observation_exit
-            and not terminal_observation_failed_resume):
+            and not terminal_frontend_only and not terminal_observation_failed_resume):
         raise BuildControlError(
-            "Retained terminal observation requires proof pins, managed stop-only, explicit fresh state, or same-container failed-start resume"
+            "Retained terminal observation requires proof pins, managed stop, explicit fresh state, same-container failed-start resume or frontend-only OOM recovery"
         )
     if resume_recreation_id is not None:
         if (recreate_services or restart_idle_service or stop_after_drain or refresh_frontend_service
@@ -9194,12 +9240,6 @@ def _retained_operation(
         and previous.get("state") == "failed-confirmed" and not getattr(args, "script", None)
         and previous.get("reconciliation", {}).get("schema") == RECREATED_WRITE_SCHEMA
     )
-    oom_resume = (previous.get('state') == 'succeeded' and not recreate_services
-                  and not restart_idle_service and not refresh_frontend_service
-                  and not getattr(args, 'restart_backend', False))
-    legacy_oom_recreation = oom_resume and not any(
-        value.split(':', 1)[0] == _FRONTEND_OWNER_TMPFS
-        for value in document['services']['frontend'].get('tmpfs', []))
     for service, identifier in ids.items():
         service_image = document['services'][service].get('image')
         if (not isinstance(service_image, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', service_image)
@@ -9258,6 +9298,17 @@ def _retained_operation(
             layout, actual, ids, image, operator_probe_record, frozen_context=frozen_context)
     if (previous.get('state') == 'succeeded' and not recreate_services
             and not restart_idle_service and not getattr(args, 'restart_backend', False)):
+        if retained_terminal_observation:
+            from docker_volume_terminal_observation import validate_context
+            environment = document["services"]["backend"]["environment"]
+            try:
+                validate_context({
+                    "environment": {k: v for k, v in environment.items()
+                                    if k.startswith("FULLMAG_TERMINAL_OBSERVATION_")},
+                    "metadata": previous["inputs"].get("terminal_observation"),
+                })
+            except ValueError as error:
+                raise BuildControlError("Retained terminal observation differs from the original start") from error
         return _resume_oom_frontend(control, args, document, actual, ids, selected)
     checkpoint_path = getattr(args, "saved_authoring_checkpoint", None)
     checkpoint_sha = getattr(args, "saved_authoring_checkpoint_sha256", None)

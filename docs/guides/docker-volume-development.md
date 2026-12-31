@@ -635,6 +635,24 @@ ID/konfiguracji oraz ponownego sprawdzenia inkarnacji przed operacją i po niej.
 Dla zgodnej konfiguracji uruchamia ten sam kontener bez zmiany seeda i zależności;
 osobny receipt `frontend-recovery` potwierdza odzyskanie procesu UI.
 
+Przy obserwacji zakończonego przebiegu po odtworzeniu sesji użyj wyłącznie
+zwykłego wznowienia z wcześniejszymi identyfikatorami, bez skryptu.
+Z katalogu właściwego worktree wykonaj poniższą receptę.
+
+```sh
+just docker-dev-resume "$attempt" "$config_sha256" "$PWD" "$port"
+```
+
+Ten wariant wymaga prywatnego tmpfs właściciela frontendu i dowodu
+zakończenia procesu UI z powodu braku pamięci. Pod blokadą grupa sprawdza,
+czy API nadal udostępnia sesję, wynik końcowy i rewizję sceny z dokumentu
+`installed-<api>.json` przypisanego do oryginalnego dowodu odtworzenia.
+Kontrola jest powtarzana po starcie UI. Zmiana sesji przed próbą blokuje
+start, a rozbieżność po starcie uniemożliwia uznanie operacji za udaną.
+Podman może wymagać wywołania testu zdrowia usługi przez launcher.
+Przed kontynuacją sprawdź stan `frontend-recovery`, czas startu backendu,
+tę samą sesję oraz bieżący wynik. Nie wykonuj ponownie Solve.
+
 Starszy frontend bez prywatnego tmpfs właściciela nie jest uruchamiany ponownie.
 Launcher wymaga już przygotowanego obrazu zgodnego z bieżącą receptą oraz
 zweryfikowanego łańcucha receiptów toolchain → development → backend. Opisana
