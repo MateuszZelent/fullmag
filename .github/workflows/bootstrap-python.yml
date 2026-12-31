@@ -179,6 +179,13 @@ jobs:
       - name: Verify canonical source snapshot identity
         run: python -m pytest -q scripts/test_capture_source_snapshot_identity.py
 
+      - name: Verify CPU MPI reservation, Solve SDK and PCSS comparison contracts
+        run: >-
+          python -B -m pytest -q
+          packages/fullmag-py/tests/test_microlab_cpu_mpi.py
+          packages/fullmag-py/tests/test_microlab_mpi_solve.py
+          scripts/analysis/test_pcss_cpu_mpi_compare.py
+
       - name: Check local MicroLab enrollment and DEV frontend recovery
         run: |
           python -B -m unittest discover -s scripts -p 'test_microlab_device.py'

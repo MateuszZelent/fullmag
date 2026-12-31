@@ -80892,6 +80892,195 @@
                   {
                     "additionalProperties": false,
                     "properties": {
+                      "expected_attempt_id": {
+                        "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                        "type": "string"
+                      },
+                      "expected_slurm_job_id": {
+                        "pattern": "^[1-9][0-9]{0,18}$",
+                        "type": "string"
+                      },
+                      "model": {
+                        "additionalProperties": false,
+                        "description": "Restricted regular box RK4; total cells <= 1048576 (FDM) or 131072 (FEM), unit m0 within 1e-10.",
+                        "properties": {
+                          "aex_j_m": {
+                            "maximum": 0.000001,
+                            "minimum": 0,
+                            "type": "number"
+                          },
+                          "alpha": {
+                            "maximum": 10,
+                            "minimum": 0,
+                            "type": "number"
+                          },
+                          "cells": {
+                            "items": {
+                              "maximum": 512,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "maxItems": 3,
+                            "minItems": 3,
+                            "type": "array"
+                          },
+                          "demag": {
+                            "type": "boolean"
+                          },
+                          "dt_s": {
+                            "maximum": 1e-9,
+                            "minimum": 1e-21,
+                            "type": "number"
+                          },
+                          "engine": {
+                            "enum": [
+                              "fdm",
+                              "fem"
+                            ],
+                            "type": "string"
+                          },
+                          "field_a_m": {
+                            "items": {
+                              "maximum": 1000000000,
+                              "minimum": -1000000000,
+                              "type": "number"
+                            },
+                            "maxItems": 3,
+                            "minItems": 3,
+                            "type": "array"
+                          },
+                          "gamma0_m_a_s": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 1000000000,
+                            "type": "number"
+                          },
+                          "m0": {
+                            "items": {
+                              "maximum": 1.0000000001,
+                              "minimum": -1.0000000001,
+                              "type": "number"
+                            },
+                            "maxItems": 3,
+                            "minItems": 3,
+                            "type": "array"
+                          },
+                          "ms_a_m": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 100000000,
+                            "type": "number"
+                          },
+                          "schema": {
+                            "enum": [
+                              "fullmag.cpu_mpi.box.v1"
+                            ],
+                            "type": "string"
+                          },
+                          "spacing_m": {
+                            "items": {
+                              "maximum": 0.001,
+                              "minimum": 1e-12,
+                              "type": "number"
+                            },
+                            "maxItems": 3,
+                            "minItems": 3,
+                            "type": "array"
+                          },
+                          "steps": {
+                            "maximum": 100000,
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "schema",
+                          "engine",
+                          "cells",
+                          "spacing_m",
+                          "steps",
+                          "dt_s",
+                          "ms_a_m",
+                          "aex_j_m",
+                          "alpha",
+                          "gamma0_m_a_s",
+                          "m0",
+                          "field_a_m",
+                          "demag"
+                        ],
+                        "type": "object"
+                      },
+                      "operation": {
+                        "enum": [
+                          "solve_cpu_mpi"
+                        ],
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "solve_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "task_id": {
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id",
+                      "task_id",
+                      "expected_attempt_id",
+                      "expected_slurm_job_id",
+                      "solve_id",
+                      "model"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "expected_attempt_id": {
+                        "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                        "type": "string"
+                      },
+                      "expected_slurm_job_id": {
+                        "pattern": "^[1-9][0-9]{0,18}$",
+                        "type": "string"
+                      },
+                      "operation": {
+                        "enum": [
+                          "status_cpu_mpi_solve"
+                        ],
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "solve_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "task_id": {
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id",
+                      "task_id",
+                      "expected_attempt_id",
+                      "expected_slurm_job_id",
+                      "solve_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
                       "duration_minutes": {
                         "maximum": 10080,
                         "minimum": 1,
@@ -81435,6 +81624,134 @@
                   "oneOf": [
                     {
                       "additionalProperties": false,
+                      "description": "Summary is present only for succeeded solves; it contains the total energy and maximum worker RSS.",
+                      "properties": {
+                        "engine": {
+                          "enum": [
+                            "fdm",
+                            "fem"
+                          ],
+                          "type": "string"
+                        },
+                        "expected_attempt_id": {
+                          "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                          "type": "string"
+                        },
+                        "expected_slurm_job_id": {
+                          "pattern": "^[1-9][0-9]{0,18}$",
+                          "type": "string"
+                        },
+                        "nodes": {
+                          "maximum": 3,
+                          "minimum": 2,
+                          "type": "integer"
+                        },
+                        "operation": {
+                          "enum": [
+                            "solve_cpu_mpi",
+                            "status_cpu_mpi_solve"
+                          ],
+                          "type": "string"
+                        },
+                        "ranks": {
+                          "maximum": 6,
+                          "minimum": 2,
+                          "type": "integer"
+                        },
+                        "request_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "solve_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "state": {
+                          "enum": [
+                            "running",
+                            "succeeded",
+                            "failed"
+                          ],
+                          "type": "string"
+                        },
+                        "summary": {
+                          "anyOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "energy_j": {
+                                  "type": "number"
+                                },
+                                "max_unit_error": {
+                                  "minimum": 0,
+                                  "type": "number"
+                                },
+                                "mean_m": {
+                                  "items": {
+                                    "maximum": 1.000001,
+                                    "minimum": -1.000001,
+                                    "type": "number"
+                                  },
+                                  "maxItems": 3,
+                                  "minItems": 3,
+                                  "type": "array"
+                                },
+                                "peak_rss_kib": {
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                "solve_seconds": {
+                                  "minimum": 0,
+                                  "type": "number"
+                                },
+                                "steps": {
+                                  "maximum": 100000,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                "time_s": {
+                                  "exclusiveMinimum": 0,
+                                  "type": "number"
+                                }
+                              },
+                              "required": [
+                                "steps",
+                                "time_s",
+                                "solve_seconds",
+                                "peak_rss_kib",
+                                "energy_j",
+                                "mean_m",
+                                "max_unit_error"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "task_id": {
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "request_id",
+                        "task_id",
+                        "expected_attempt_id",
+                        "expected_slurm_job_id",
+                        "solve_id",
+                        "engine",
+                        "state",
+                        "nodes",
+                        "ranks",
+                        "summary"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
                       "properties": {
                         "allocation_sha256": {
                           "pattern": "^[a-f0-9]{64}$",
@@ -81917,6 +82234,10 @@
                             "type": "object"
                           },
                           "type": "array"
+                        },
+                        "cpu_mpi_box_solve_enabled": {
+                          "description": "Enables restricted Box RK4 submissions to an existing CPU MPI reservation.",
+                          "type": "boolean"
                         },
                         "cpu_mpi_max_nodes": {
                           "description": "Per-owner node ceiling for explicit CPU reservations. Zero disables new requests.",
