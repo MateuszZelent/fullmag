@@ -471,6 +471,13 @@ fn read_fmr_band(source: CommandSource, command_id: String) -> Result<FmrBand, A
         equilibrium_sha256: owner.equilibrium_sha256.clone(),
         handoff_sha256,
         resolved_execution: json!({
+            "requested_device": manifest.native_metadata["requested_device"],
+            "response_parameters": {
+                "bias_a_per_m": manifest.native_metadata["bias_a_per_m"],
+                "alpha": manifest.native_metadata["alpha"],
+                "gamma0_m_per_a_s": manifest.native_metadata["gamma0_m_per_a_s"],
+                "excitation": manifest.native_metadata["excitation"],
+            },
             "resolved_device": manifest.native_metadata["resolved_device"],
             "resolved_execution_lane": manifest.native_metadata["resolved_execution_lane"],
             "executed_realization": manifest.native_metadata["executed_realization"],

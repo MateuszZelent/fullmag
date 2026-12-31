@@ -4462,7 +4462,14 @@ mod tests {
                 command_id:format!("cmd-{index}"), stage_id:"rf".into(), case_index:row,
                 generation_id:"gen-1".into(), source_content_sha256:"d".repeat(64),
                 equilibrium_sha256:equilibrium.repeat(64), handoff_sha256:sha256_hex(&[row as u8]),
-                resolved_execution:serde_json::json!({"resolved_device":"cpu"}), points,
+                resolved_execution: serde_json::json!({
+                    "resolved_device": "cpu",
+                    "response_parameters": {
+                        "bias_a_per_m": [1000.0 * (row + 1) as f64, 50.0, 0.0],
+                        "alpha": 0.02, "gamma0_m_per_a_s": 2.211e5,
+                        "excitation": {"field_au_per_m": [0.0, 0.0, 1.0], "phase_rad": 0.0},
+                    },
+                }), points,
             };
             store(&task.shard_id, "fmr_band.json", serde_json::to_vec(&band).unwrap())
         };
@@ -4485,6 +4492,21 @@ mod tests {
         assert_eq!(&partial_mask[..151], vec![0_u8;151]);
         assert!(partial_mask[151..].iter().all(|&v| v == 1));
         assert!(publish(&map, 1, write_band(1, "b")).is_err());
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(dir.join(&map.directory).join("manifest/0.json")).unwrap()
+        ).unwrap();
+        let response = &manifest["bands"][0]["resolved_execution"]["response_parameters"];
+        assert_eq!(response["bias_a_per_m"], serde_json::json!([1000.0, 50.0, 0.0]));
+        assert_eq!(response["excitation"]["field_au_per_m"][2], 1.0);
+        // Equal equilibrium and frequency coordinates do not imply equal RF drive.
+        write_band(1, "a");
+        let shard = &pool.tasks[1].shard_id;
+        let mut wrong: FmrBand = serde_json::from_slice(
+            &fs::read(shard_output_dir(dir, shard).join("fmr_band.json")).unwrap()
+        ).unwrap();
+        wrong.resolved_execution["response_parameters"]["excitation"]["phase_rad"] = 0.5.into();
+        let file = store(shard, "fmr_band.json", serde_json::to_vec(&wrong).unwrap());
+        assert!(publish(&map, 1, file).is_err());
         let mut tampered = write_band(1, "a");
         tampered.sha256 = Some("0".repeat(64));
         assert!(publish(&map, 1, tampered).is_err());
