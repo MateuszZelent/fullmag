@@ -116,6 +116,7 @@ class FemContractFailureReceiptTests(unittest.TestCase):
             self.assertEqual(len(names), sum(len(cases) for _, cases in profile["rust_targets"]))
             for case in (
                 "tests::frequency_domain_runtime_abi_layout_matches_rust_bindings",
+                "accepted_fem_frequency_response_worker::tests::pending_lagrange_rf_checks_full_layout_without_changing_the_frozen_state",
                 "frequency_response::p2_tests::bernstein_two_level_carries_mfem_edges_and_real_gmres_proof",
                 "native_fem::frequency_domain::tests::bernstein_gmres_preflight_accounts_for_both_bases_and_restart",
                 "native_fem::frequency_domain::tests::poisson_workspace_v6_requires_explicit_coupled_policy",
