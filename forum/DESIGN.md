@@ -79,12 +79,13 @@ forum/
 │       │   ├── settings.yml
 │       │   └── locales/{client.en.yml, server.en.yml}
 │       └── assets/
-│           ├── javascripts/discourse/initializers/fullmag-orcid-badge.js
+│           ├── javascripts/discourse/initializers/fullmag-orcid-badge.gjs
 │           └── stylesheets/fullmag-orcid.scss
 ├── theme/
 │   └── fullmag-discourse-theme/               # Komponent motywu Discourse spójny z website/site/theme.css
 │       ├── about.json
-│       ├── common/{head_tag.html, common.scss, color_definitions.scss}
+│       ├── common/{head_tag.html, header.html, common.scss}
+│       ├── javascripts/discourse/api-initializers/fullmag-color.js
 │       └── locales/en.yml
 ├── scripts/
 │   ├── render_app_yml.py                      # Generator i walidator containers/app.yml z .env (fail-closed)
@@ -109,7 +110,7 @@ forum/
   4. `ideas` — **Ideas & Roadmap** (dyskusje funkcjonalne i architektoniczne).
   5. `showcase` — **Showcase & Publications** (publikacje, benchmarki, linki DOI/Zenodo/arXiv).
 - Discourse zawiera już `discourse-math`, `discourse-solved`, `discourse-openid-connect` i `discourse-ai`. Instalujemy lokalną wtyczkę `discourse-fullmag-orcid`. Włączenie moderacji AI wymaga osobnej decyzji operatora.
-- **Synchronizacja motywu w `fullmag-discourse-theme`:** Skrypt w `common/head_tag.html` odczytuje i aktualizuje ciasteczko `__Secure-fullmag-theme` (`Domain=fullmag.mzelent.pl; Path=/; Max-Age=31536000; SameSite=Lax; Secure`), mapując wybór jasny/ciemny pomiędzy FullMag Website, Docs i Discourse.
+- Motyw używa usługi `interface-color` w Discourse. Inicjalizator `fullmag-color.js` odczytuje preferencję `__Secure-fullmag-theme` podczas wejścia na forum i po powrocie do karty. Wybór użytkownika zapisuje dla domeny `fullmag.mzelent.pl`. Tryb automatyczny Discourse odpowiada wartości `system`.
 
 ### 5.2. Integracja z witryną publiczną (`website/`)
 - **Przełącznik cutoveru w `website/build.py`:**

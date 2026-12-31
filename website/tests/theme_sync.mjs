@@ -21,6 +21,29 @@ const docsRoot = process.env.FULLMAG_DOCS_PREVIEW_DIR
 
 // The website CI uses the real shared script and docs adapter in a small fixture.
 // When a Sphinx output is available, the same browser test uses its actual pages.
+// Run the shipped theme initializer with the same modes and events as Discourse.
+// Auto mode emits both palette names, so the service's selected mode is authoritative.
+const forumInitializer = await readFile(
+  new URL("../../forum/theme/fullmag-discourse-theme/javascripts/discourse/api-initializers/fullmag-color.js", import.meta.url), "utf8",
+);
+const forumApi = `
+  export function apiInitializer(start) {
+    let changed = () => {};
+    const colors = {
+      selectorAvailable: true,
+      colorMode: "light",
+      forceDarkMode() { this.colorMode = "dark"; changed("dark"); },
+      forceLightMode() { this.colorMode = "light"; changed("light"); },
+      useAutoMode() { this.colorMode = "auto"; changed("light"); changed("dark"); },
+    };
+    start({
+      container: { lookup: name => name === "service:interface-color" ? colors : null },
+      onAppEvent(name, fn) { if (name === "interface-color:changed") changed = fn; },
+    });
+    window.forumColors = colors;
+  }
+`;
+
 const docsFixture = `<!doctype html>
 <html><head><meta name="color-scheme" content="light dark">
 <script>
@@ -85,16 +108,18 @@ async function makeContext(browser, colorScheme = "light") {
       return route.fulfill({ contentType: "text/html", body: docsFixture });
     }
     if (url.origin === forum) {
-      if (url.pathname.startsWith("/_static/")) {
-        return serveFile(route, source, url.pathname.slice("/_static".length));
+      if (url.pathname === "/fullmag-color.js") {
+        return route.fulfill({ contentType: "text/javascript", body: forumInitializer });
+      }
+      if (url.pathname === "/api.js") {
+        return route.fulfill({ contentType: "text/javascript", body: forumApi });
       }
       return route.fulfill({
         contentType: "text/html",
-        body: `<!doctype html><html><head><script src="/_static/fullmag-theme-preference.js"></script><script>
-          window.forumTheme = FullMagThemePreference.connect("fullmag-forum-scheme", (scheme) => {
-            document.documentElement.dataset.theme = scheme;
-          });
-        </script></head><body><button type="button" id="forum-toggle" onclick="forumTheme.toggle()">Toggle</button></body></html>`,
+        body: `<!doctype html><html><head>
+          <script type="importmap">{"imports":{"discourse/lib/api":"/api.js"}}</script>
+          <script type="module" src="/fullmag-color.js"></script>
+        </head><body></body></html>`,
       });
     }
     // Ignore external fonts, math or search services in the offline preview.
@@ -339,13 +364,20 @@ try {
   await page.goto(docs);
   await assertDocs(page, "dark");
   await page.goto(forum);
-  await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
-  await page.locator("#forum-toggle").click();
+  assert.equal(await page.evaluate(() => window.forumColors.colorMode), "auto");
+  await page.evaluate(() => window.forumColors.forceLightMode());
   await assertCookie(context, "light");
   await page.goto(website);
   await assertWebsite(page, "light");
-  await page.goto(forum);
-  await page.locator("#forum-toggle").click();
+  const forumTab = await context.newPage();
+  await forumTab.goto(forum);
+  assert.equal(await forumTab.evaluate(() => window.forumColors.colorMode), "light");
+  await page.getByRole("button", { name: "Switch to dark theme" }).click();
+  await forumTab.evaluate(() => window.dispatchEvent(new Event("focus")));
+  assert.equal(await forumTab.evaluate(() => window.forumColors.colorMode), "auto");
+  await forumTab.evaluate(() => window.forumColors.forceDarkMode());
+  await assertCookie(context, "dark");
+  await forumTab.evaluate(() => window.forumColors.useAutoMode());
   await assertCookie(context, "system");
   await context.close();
 
