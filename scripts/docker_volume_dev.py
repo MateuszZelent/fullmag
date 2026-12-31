@@ -2832,6 +2832,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                 expected["native_restart_metadata"] = validated_native_restart_metadata
             if (current.pop("reuse_state") != reuse_state or current != expected):
                 raise BuildControlError("Completed recreation handoff changed before start")
+            operation.pop("terminal_retry_pending", None)
         operation["receipt"].update(operator_probe_record)
         if helper_source_binding is not None:
             operation["receipt"]["helper_source"] = helper_source_binding

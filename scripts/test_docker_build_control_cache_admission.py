@@ -847,6 +847,36 @@ class BuildAttemptWindowTests(unittest.TestCase):
                 self.assertEqual(terminal["state"], "succeeded" if inodes else "failed-confirmed")
                 self.assertEqual(terminal["filesystem_after"]["minimum_free_bytes"], minimum)
 
+    def test_terminal_retry_admission_failures_preserve_pinned_current_only_before_handoff(self):
+        for stage in ("reserve", "recheck", "started", "ordinary"):
+            instance = self._control()
+            logger = mock.Mock(stdin=io.BytesIO())
+            logger.wait.return_value = 0
+            inputs = {} if stage == "ordinary" else {
+                "completed_recreation": {"failed_start_sha256": "c" * 64}, "terminal_observation": {}}
+            error = control.BuildControlError("admission failed")
+            with self.subTest(stage=stage), \
+                 mock.patch.dict(control.os.environ, {}, clear=True), \
+                 mock.patch.object(instance, "space", return_value={"available_bytes": 64 * 1024**3}), \
+                 mock.patch.object(instance, "helper_args", return_value=["helper"]), \
+                 mock.patch.object(instance, "_line", side_effect=["READY", "LOGGED"]), \
+                 mock.patch.object(instance, "_pin_operation_helper", return_value="b" * 64), \
+                 mock.patch.object(instance, "write") as write, \
+                 mock.patch.object(control.subprocess, "Popen", return_value=logger), \
+                 mock.patch.object(control, "current_engine", return_value=mock.Mock(engine="podman")), \
+                 mock.patch.object(instance, "_reserve", side_effect=error if stage == "reserve" else None), \
+                 mock.patch.object(control, "mirror_console"):
+                with self.assertRaisesRegex(control.BuildControlError, "admission failed"):
+                    with instance.operation("development", inputs) as operation:
+                        if stage == "started":
+                            operation.pop("terminal_retry_pending")
+                        raise error
+                terminal, = [c.args[1] for c in write.call_args_list if c.args[0].endswith("/terminal.json")]
+                self.assertEqual(terminal["state"], "failed-confirmed")
+                paths = [c.args[0] for c in write.call_args_list]
+                self.assertEqual("development/current.json" in paths, stage in ("ordinary", "started"))
+                self.assertNotIn("development/verified.json", paths)
+
     def test_receipt_reports_the_phase_specific_attempt_limit(self):
         for phase, limit in (("toolchain", 128), ("iteration", 128),
                              ("verification", 256),

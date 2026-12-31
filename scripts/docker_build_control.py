@@ -1234,6 +1234,12 @@ class BuildControl:
             receipt.update(control_namespace=self.namespace,
                            namespace_registry_sha256=self.namespace_registry_sha256)
         operation = {"receipt": receipt, "root": root, "logger": logger, "daemon_pending": False, "lease_ready": False}
+        # A refused retry has its own durable terminal but must not supersede
+        # the pinned start until its read-only handoff has passed under lease.
+        continuation = inputs.get("completed_recreation")
+        if (phase == "development" and isinstance(continuation, dict)
+                and "failed_start_sha256" in continuation and "terminal_observation" in inputs):
+            operation["terminal_retry_pending"] = True
         writer = None
         try:
             try:
@@ -1306,7 +1312,8 @@ class BuildControl:
                         raise ControlOutcomeUnknown("Control writer terminal differs from its lease") from error
                     self.write(root + "/receipt.json", receipt)
                     self.write(root + "/terminal.json", receipt)
-                    self.write(phase + "/current.json", receipt)
+                    if receipt["state"] == "succeeded" or not operation.get("terminal_retry_pending"):
+                        self.write(phase + "/current.json", receipt)
                     if receipt["state"] == "succeeded":
                         self.write(phase + "/verified.json", receipt)
                     if logger.wait(timeout=30) != 0:
