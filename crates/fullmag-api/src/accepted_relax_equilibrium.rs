@@ -609,6 +609,11 @@ fn replay_portable_handoff(
 }
 
 
+enum PublishedHandoffUse {
+    FieldMap,
+    Modal,
+}
+
 /// Replay an exact published Relax handoff against the source run's durable
 /// catalog, Started receipt, canonical plan and native certificates.
 fn verify_published_handoff(
@@ -617,6 +622,7 @@ fn verify_published_handoff(
     source_step_id: &str,
     artifact: &fullmag_application::ResolvedStudyArtifact,
     maximum: usize,
+    usage: PublishedHandoffUse,
 ) -> Result<(AcceptedFemRelaxStageHandoff, Vec<[f64; 3]>)> {
     let current_run_id = accepted.run.specification.run_id.as_str();
     let source_stage = accepted.study.steps.iter()
@@ -767,9 +773,14 @@ fn verify_published_handoff(
     let producer_provenance: FemRelaxationProducerProvenance =
         serde_json::from_slice(&bundle.producer_provenance_json)
             .context("decode exact FEM Relax producer provenance")?;
-    producer_provenance.validate_current_build_snapshot()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
-        .context("validate FEM Relax producer source snapshot against the running build")?;
+    // A new FMR stage consumes the state in this process. Modal replay also
+    // serves publication recovery, where the original producer and consumer
+    // identities are verified together, independently of the reader's build.
+    if matches!(usage, PublishedHandoffUse::FieldMap) {
+        producer_provenance.validate_current_build_snapshot()
+            .map_err(|error| anyhow::anyhow!(error.to_string()))
+            .context("validate FEM Relax producer source snapshot against the running build")?;
+    }
     let exact_artifacts = AcceptedFemRelaxExactArtifacts {
         accepted_fields_json: bundle.accepted_fields_json.clone(),
         certified_fields_json: bundle.certified_fields_json.clone(),
@@ -844,7 +855,10 @@ pub(crate) fn published_relax_handoff_reference(
         codec_id: FEM_RELAX_STAGE_HANDOFF_CODEC_ID.into(),
         codec_version: FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION.into(),
     };
-    verify_published_handoff(store, &accepted, step_id, &artifact, FEM_RELAX_STAGE_HANDOFF_MAX_BYTES)?;
+    verify_published_handoff(
+        store, &accepted, step_id, &artifact, FEM_RELAX_STAGE_HANDOFF_MAX_BYTES,
+        PublishedHandoffUse::FieldMap,
+    )?;
     Ok(artifact)
 }
 
@@ -953,7 +967,9 @@ pub(crate) fn materialize_fmr_map_handoff(
         let accepted = fullmag_runtime_control::load_accepted_study_snapshot(
             store, &run_id, &specification.snapshot.project_id,
         )?;
-        verify_published_handoff(store, &accepted, &bundle.source_stage_id, artifact, maximum)?
+        verify_published_handoff(
+            store, &accepted, &bundle.source_stage_id, artifact, maximum, PublishedHandoffUse::FieldMap,
+        )?
     };
     let stage = map.get("stage").and_then(serde_json::Value::as_str)
         .context("FMR map has no stage kind")?;
@@ -1010,7 +1026,9 @@ pub(crate) fn prepare_modal_handoff(
     let maximum = usize::try_from(step.claim.lease.budget.storage_bytes).unwrap_or(usize::MAX)
         .min(usize::try_from(step.claim.lease.budget.memory_bytes / 8).unwrap_or(usize::MAX))
         .min(FEM_RELAX_STAGE_HANDOFF_MAX_BYTES);
-    let (handoff, m0) = verify_published_handoff(store, accepted, step_id, artifact, maximum)?;
+    let (handoff, m0) = verify_published_handoff(
+        store, accepted, step_id, artifact, maximum, PublishedHandoffUse::Modal,
+    )?;
     let plan = fullmag_runner::materialize_accepted_fem_eigen_relax_handoff(target, &handoff, &m0)
         .map_err(|error| anyhow::anyhow!(error.to_string()))
         .context("bind the modal plan to its verified Relax equilibrium")?;
@@ -1020,6 +1038,26 @@ pub(crate) fn prepare_modal_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_modal_equilibrium_requires_a_matching_build_for_field_map_reuse() {
+        use crate::accepted_study_worker::recovered_modal_publication::tests::setup_failed_modal_attempt;
+
+        let fixture = setup_failed_modal_attempt(false);
+        let intent = fixture.store.read_run_intent(&fixture.run_id).unwrap().unwrap();
+        let spec: fullmag_application::RunSpecification =
+            serde_json::from_value(intent.specification).unwrap();
+        let reference = published_relax_handoff_reference(
+            &fixture.store, &spec.run_id, &spec.snapshot.project_id, "relax",
+        );
+        // This fixture was produced by the historical modal build.
+        if fullmag_build_info::identity().source_snapshot_sha256 == "a".repeat(64) {
+            assert!(reference.is_ok());
+        } else {
+            let error = reference.err().expect("a new FMR solve needs its own build identity");
+            assert!(format!("{error:#}").contains("fem_relaxation_producer_build_snapshot_"));
+        }
+    }
 
     #[test]
     fn only_a_completed_unconverged_budget_stop_is_a_terminal_handoff_error() {
