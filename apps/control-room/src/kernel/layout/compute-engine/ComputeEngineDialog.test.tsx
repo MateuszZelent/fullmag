@@ -11,6 +11,7 @@ import { ComputeEngineDialog } from "./ComputeEngineDialog";
 import type { RunnerSummary } from "@/kernel/api/microLabRunners";
 
 let measurementId = "two";
+let studyResources: unknown;
 let activeSessionId: string | null = "session-1";
 const mockRemoteEngine = vi.fn();
 const mockRunners = vi.fn();
@@ -39,6 +40,7 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
     requested_backend: "fdm",
     requested_device: "auto",
     requested_precision: "double",
+    compute_resources: studyResources,
     study_pipeline: { nodes: [
       { id: "one", stage_kind: "relax", label: "Initial state" },
       { id: measurementId, stage_kind: "run", label: "Measurement" },
@@ -73,6 +75,7 @@ describe("ComputeEngineDialog", () => {
 
   afterEach(async () => {
     measurementId = "two";
+    studyResources = undefined;
     activeSessionId = "session-1";
     if (root) {
       await act(async () => {
@@ -187,6 +190,36 @@ describe("ComputeEngineDialog", () => {
     expect(updatePolicy).not.toHaveBeenCalled();
     expect(createReservation).not.toHaveBeenCalled();
     expect(mockRunners).toHaveBeenCalledWith(mockKernel.api.microLab, true);
+  });
+
+  it.each(["engine", "study"])("sizes five nodes from the %s without sending work to a single-node runner", async source => {
+    const { policy, updatePolicy, createReservation } = setup();
+    if (source === "study") studyResources = {
+      schema_version: "compute_resources.v1", target: { kind: "pool", id: "cpu-test" },
+      parallelism: { kind: "distributed", ranks: 5, ranks_per_node: 1, threads_per_rank: 6, gpus_per_rank: 0 },
+      ram: { reservation_bytes: 120 * 1024 ** 3 },
+    };
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: source === "study" ? { ...policy.pcss_defaults, project_id: 8 }
+        : { ...policy.pcss_defaults, project_id: 8, partition: "standard",
+        requested_device: "cpu", num_cpus: 6, memory_gb: 24,
+        cpu_mpi: { nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" } },
+    } });
+    mockQueue.mockResolvedValueOnce({ operation: "catalog", enabled: true, temporary_engine_protocol: 1,
+      temporary_engine_partitions: ["standard"], partitions: ["standard"], projects: [{ id: 8, name: "Test" }],
+      cpu_mpi_max_nodes: 15, cpu_mpi_box_solve_enabled: true });
+    const sizing = { operation: "plan_cpu_mpi", mode: "pcss_per_compute", partition: "standard", project_id: 8,
+      max_workers: 1, num_gpus: 0, allocation: { nodes: 5, ranks_per_node: 1, threads_per_rank: 6,
+        schema: "fullmag.microlab.cpu_mpi.v1", memory_mib_per_node: 24576, fabric: "infiniband_required" } };
+    mockQueue.mockResolvedValueOnce({ ...sizing, can_submit: false, reasons: ["MPI_RUNTIME_UNQUALIFIED"],
+      budget: { solver_cpus: 30, allocated_cpus: 50, concurrent_nodes: 5, ranks: 5, memory_mib: 122880 } });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    expect(mockQueue).toHaveBeenLastCalledWith("session-handle", sizing, expect.any(AbortSignal));
+    expect(document.body.textContent).toContain("30 solver CPUs · 50 allocated CPUs · 120 GiB total");
+    expect(button("Apply").disabled).toBe(true);
+    expect(createReservation).not.toHaveBeenCalled();
+    expect(updatePolicy).not.toHaveBeenCalled();
   });
 
   it("blocks an older MicroLab before a reservation but keeps Local usable", async () => {

@@ -680,7 +680,13 @@ fn validate_fem_eigen_relax_handoff_dependency(
 /// Retry only one idempotent store/host-writer operation. Native FEM evidence
 /// must never be repeated merely because a shared writer is temporarily busy.
 fn retry_preparation_store_writer_busy<T>(operation: impl FnMut() -> Result<T>) -> Result<T> {
-    fullmag_runtime_control::retry_store_writer_busy(operation)
+    // This process owns a one-shot preparation, not a scheduler poll. Give
+    // publication the worker budget without retrying missing files or
+    // uncertain commits. Each commit rechecks ownership under the writer.
+    fullmag_runtime_control::retry_store_writer_busy_within(
+        fullmag_runtime_control::WORKER_STORE_WRITER_WAIT,
+        operation,
+    )
 }
 
 /// A private Docker DEV ledger may experience prolonged filesystem contention.
@@ -1178,6 +1184,9 @@ mod tests {
         let value = retry_preparation_store_writer_busy(|| {
             typed_attempts += 1;
             if typed_attempts == 1 {
+                // A concurrent scheduler admission on a large FEM mesh can
+                // outlast the scheduler's five-second polling window.
+                std::thread::sleep(std::time::Duration::from_millis(5100));
                 Err(Error::new(fullmag_session::StoreWriterBusy))
             } else {
                 Ok("validated")

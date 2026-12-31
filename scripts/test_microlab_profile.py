@@ -79,7 +79,7 @@ if ([IO.Directory]::GetFiles($dir).Length -ne 1) { exit 1 }
         self.assertEqual(after, removed)
         self.assertNotIn("token", self.request({"op": "load", "explicit": True})[0])
 
-    def test_token_replacement_and_session_only_login_revoke_old_auth_generation(self):
+    def test_token_replacement_and_account_switch_revoke_old_auth_generation(self):
         first = self.request({"op": "save", "token": self.sample, "account_id": "42"})[0]
         same = self.request({"op": "save", "token": self.sample, "account_id": "42"})[0]
         self.assertEqual(same["auth_revision"], first["auth_revision"])
@@ -88,15 +88,26 @@ if ([IO.Directory]::GetFiles($dir).Length -ne 1) { exit 1 }
         self.assertNotEqual(changed_token["auth_revision"], same["auth_revision"])
         switched_account = self.request({"op": "save", "token": replacement, "account_id": "43"})[0]
         self.assertNotEqual(switched_account["auth_revision"], changed_token["auth_revision"])
-        remember_off = self.request({"op": "configure", "enabled": True,
-                                     "remember": False, "auto_sign_in": True})[0]
-        self.assertEqual(remember_off["auth_revision"], switched_account["auth_revision"])
-        self.assertFalse(remember_off["saved"])
-        self.assertNotIn("token", self.request({"op": "load", "explicit": True})[0])
-        remember_on = self.request({"op": "save", "token": replacement, "account_id": "43"})[0]
-        self.assertNotEqual(remember_on["auth_revision"], remember_off["auth_revision"])
-        temporary = self.request({"op": "temporary"})[0]
-        self.assertNotEqual(temporary["auth_revision"], remember_on["auth_revision"])
+
+    def test_other_instance_cannot_clear_saved_login_implicitly(self):
+        for command in (
+            {"op": "temporary"},
+            {"op": "configure", "enabled": False, "remember": False, "auto_sign_in": False},
+        ):
+            with self.subTest(operation=command["op"]):
+                saved = self.request({"op": "save", "port": 4197, "token": self.sample})[0]
+                reply = self.request({**command, "port": 4297, "revision": saved["revision"]})[0]
+                status, restored = self.request({"op": "status"}, {"op": "load", "port": 4197})
+                self.assertEqual(reply, {"error": "saved_login"})
+                self.assertEqual(status, saved)
+                self.assertEqual(restored["token"], self.sample)
+
+    def test_temporary_login_after_explicit_forget_cannot_resume_previous_account(self):
+        saved, forgotten = self.request({"op": "save", "token": self.sample}, {"op": "forget"})
+        self.assertNotEqual(forgotten["auth_revision"], saved["auth_revision"])
+        self.assertFalse(forgotten["saved"])
+        temporary = self.request({"op": "temporary", "revision": forgotten["revision"]})[0]
+        self.assertNotEqual(temporary["auth_revision"], forgotten["auth_revision"])
         self.assertFalse(temporary["saved"])
         self.assertNotIn("token", self.request({"op": "load", "explicit": True})[0])
 
@@ -123,8 +134,8 @@ Add-Type -AssemblyName System.Security
         self.assertEqual(loaded["token"], self.sample)
 
     def test_session_only_preference_and_corruption_fail_closed(self):
-        saved, temporary = self.request({"op": "save", "token": self.sample}, {"op": "temporary"})
-        self.assertNotEqual(temporary["auth_revision"], saved["auth_revision"])
+        empty, temporary = self.request({"op": "status"}, {"op": "temporary"})
+        self.assertNotEqual(temporary["auth_revision"], empty["auth_revision"])
         status, denied = self.request({"op": "status"}, {"op": "load"})
         self.assertFalse(status["remember"])
         self.assertNotIn("token", denied)

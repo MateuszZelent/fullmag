@@ -36,6 +36,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -45,6 +46,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import {
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
@@ -88,6 +90,7 @@ import {
 } from "@/kernel/selection/selectionTypes";
 import { useScriptEditorState } from "@/modules/script-editor/public";
 import { selectExplorerNode, selectionFromExplorerNode } from "./explorerSelection";
+import { readExplorerPosition } from "./explorerLayout";
 import { explorerStatusClassName, explorerStatusLabel } from "./explorerStatusClass";
 import { cn } from "@/shared/utils/className";
 import {
@@ -156,12 +159,14 @@ const EXPLORER_VIRTUALIZATION_THRESHOLD = 200;
 
 export function resolveExplorerRevealScrollTop({
   activeNodeId,
+  paddingTop = 0,
   rowHeight,
   rowIds,
   scrollTop,
   viewportHeight,
 }: {
   activeNodeId: string | null;
+  paddingTop?: number;
   rowHeight: number;
   rowIds: readonly string[];
   scrollTop: number;
@@ -170,7 +175,7 @@ export function resolveExplorerRevealScrollTop({
   if (!activeNodeId) return null;
   const index = rowIds.indexOf(activeNodeId);
   if (index < 0) return null;
-  const rowTop = index * rowHeight;
+  const rowTop = paddingTop + index * rowHeight;
   const rowBottom = rowTop + rowHeight;
   if (rowTop < scrollTop) return rowTop;
   if (rowBottom > scrollTop + viewportHeight) {
@@ -584,6 +589,10 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
     metaKey?: boolean;
     shiftKey?: boolean;
   }): void {
+    // Re-selecting the same row emits no selection event, but supersedes a pending link.
+    const navigation = workspaceNavigation(kernel);
+    const pending = navigation.getSnapshot().restore;
+    if (pending) navigation.cancelRestore(pending.id);
     if (node.kind === "model.results.shortcut" && node.stageResultLink) {
       handleOpenAnalyzeLink(node.stageResultLink);
       setExplorerKeyboardRow(node.id);
@@ -890,7 +899,9 @@ interface ExplorerTreeViewProps {
   kernel: KernelApi;
   moduleId: ModuleId;
   nodes: readonly ExplorerNode[];
+  restoring?: boolean;
   sceneResourceData: unknown;
+  sessionScopeKey?: string | null;
   sharedCommandResources: Readonly<Record<string, unknown>>;
   tabId: ExplorerTabId;
 }
@@ -902,11 +913,15 @@ export function ExplorerTreeView({
   kernel,
   moduleId,
   nodes,
+  restoring = false,
   sceneResourceData,
+  sessionScopeKey,
   sharedCommandResources,
   tabId,
 }: ExplorerTreeViewProps) {
   const treeRef = useRef<HTMLDivElement | null>(null);
+  const scrollKey = sessionScopeKey ? `fullmag.explorer.scroll.v2:${tabId}:${sessionScopeKey}` : null;
+  const position = useRef<{ pending: number | null; latest: number | null }>({ pending: null, latest: null });
   const previousRevealTarget = useRef<{
     activeNodeId: string | null;
     materialized: boolean;
@@ -1004,7 +1019,7 @@ export function ExplorerTreeView({
     const updateHeight = () => {
       setViewport((current) => ({
         ...current,
-        height: tree.clientHeight || current.height,
+        height: tree.clientHeight,
       }));
     };
     updateHeight();
@@ -1014,9 +1029,48 @@ export function ExplorerTreeView({
     return () => observer.disconnect();
   }, []);
 
+  useLayoutEffect(() => {
+    const saved = scrollKey ? readExplorerPosition(scrollKey) : null;
+    // The same linked selection was already revealed before the user scrolled
+    // away from it. Only a different selection should move the restored view.
+    previousRevealTarget.current = {
+      activeNodeId: saved?.nodeId ?? null,
+      materialized: saved?.nodeId != null,
+    };
+    position.current = { pending: scrollKey ? saved?.top ?? 0 : null, latest: null };
+    if (!scrollKey) return;
+    const memory = position.current;
+    const save = () => {
+      if (memory.latest === null || memory.pending !== null) return;
+      try {
+        window.sessionStorage.setItem(scrollKey, JSON.stringify({
+          top: memory.latest, nodeId: previousRevealTarget.current.activeNodeId,
+        }));
+      } catch {
+        // A layout preference must not block navigation.
+      }
+    };
+    const tree = treeRef.current;
+    const onPageHide = () => {
+      // F5 can arrive before the browser delivers the last scroll event.
+      if (tree?.clientHeight) memory.latest = tree.scrollTop;
+      save();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      save();
+    };
+  }, [scrollKey]);
+
   const handleScroll = useCallback(() => {
     const tree = treeRef.current;
     if (!tree) return;
+    const memory = position.current;
+    if (tree.scrollTop !== memory.latest) {
+      memory.pending = null;
+      memory.latest = tree.scrollTop;
+    }
     setViewport((current) =>
       current.scrollTop === tree.scrollTop
         ? current
@@ -1024,7 +1078,9 @@ export function ExplorerTreeView({
     );
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const tree = treeRef.current;
+    if (!tree || restoring || !rows.length || (scrollKey && !tree.clientHeight)) return;
     const previous = previousRevealTarget.current;
     const selectionChanged = activeNodeId !== previous.activeNodeId;
     const wasMaterialized = !selectionChanged && previous.materialized;
@@ -1039,12 +1095,18 @@ export function ExplorerTreeView({
       activeNodeId,
       materialized: activeNodeId !== null && (wasMaterialized || isMaterialized),
     };
+    const memory = position.current;
+    if (selectionChanged && memory.latest !== null) memory.pending = null;
+    if (memory.pending !== null) {
+      // The selected row can exist before later rows make the offset reachable.
+      tree.scrollTop = memory.pending;
+      memory.latest = tree.scrollTop;
+      if (selectionChanged || Math.abs(tree.scrollTop - memory.pending) < 1) memory.pending = null;
+    }
     if (!shouldReveal) return;
-
-    const tree = treeRef.current;
-    if (!tree) return;
     const nextScrollTop = resolveExplorerRevealScrollTop({
       activeNodeId,
+      paddingTop: Number.parseFloat(window.getComputedStyle(tree).paddingTop) || 0,
       rowHeight: EXPLORER_ROW_HEIGHT,
       rowIds: rows.map((row) => row.node.id),
       scrollTop: tree.scrollTop,
@@ -1052,7 +1114,8 @@ export function ExplorerTreeView({
     });
     if (nextScrollTop === null) return;
     tree.scrollTop = nextScrollTop;
-  }, [activeNodeId, rows, viewport.height]);
+    memory.latest = tree.scrollTop;
+  }, [activeNodeId, restoring, rows, scrollKey, viewport.height]);
 
   return (
     <TooltipProvider delayDuration={350}>

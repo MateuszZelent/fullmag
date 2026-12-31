@@ -179,6 +179,7 @@ import { emitResourceLoadFailed } from "./resourceLoadFailure";
 import type { ResourceResult } from "./resourceTypes";
 import type { ResourceRetryPolicy } from "./ResourceRuntimeStore";
 import { useResource } from "./useResource";
+import { sessionScopedResourceKey, type SessionResourceIdentity } from "./sessionResourceIdentity";
 import { useSessionScopedResourceKey } from "./useSessionScopedResourceKey";
 import { hasCurrentSimulationRun } from "./simulationResourceAvailability";
 
@@ -718,6 +719,7 @@ export function frequencyDomainSweepProgressRevision(
   return data
     ? [
         data.status,
+        data.state,
         data.complete,
         data.completed_frequency_points,
         data.total_frequency_points,
@@ -1040,6 +1042,35 @@ export function stageExecutionMatchesSessionIdentity(
   );
 }
 
+export function completedResponseSweepRefresh(
+  execution: StageExecutionResource,
+  scope: SessionResourceIdentity,
+): { resourceKey: string; revision: string } | null {
+  if (
+    !execution.run_id ||
+    execution.session_id !== scope.sessionId ||
+    execution.session_epoch !== scope.sessionEpoch ||
+    execution.request_scope_epoch !== scope.requestScopeEpoch
+  ) return null;
+
+  const published = execution.stages.findLast((stage) =>
+    stage.status === "completed" &&
+    (stage.kind === "frequency_response" || stage.kind === "flat_frequency_response"),
+  );
+  if (!published?.stage_id) return null;
+  return {
+    resourceKey: sessionScopedResourceKey(
+      scope,
+      ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH,
+    ),
+    revision: `response-published:${JSON.stringify([
+      execution.run_id,
+      published.stage_id,
+      published.completed_at_unix_ms,
+    ])}`,
+  };
+}
+
 function stageExecutionIdentityRefreshRevision(
   identity: StageExecutionSessionIdentity,
 ): string {
@@ -1167,6 +1198,19 @@ export function useStageExecutionResource({
       stageExecutionResource.data,
       sessionIdentity,
     );
+  // A pre-Compute sweep may be cached as missing. Stage completion is also
+  // delivered without an individual artifact event. Share one refresh token
+  // across every observer, independent of later progress in other stages.
+  const publication = enabled && stageExecutionMatches &&
+    stageExecutionStatus === "ready" && stageExecutionData && resourceSessionIdentity
+    ? completedResponseSweepRefresh(stageExecutionData, resourceSessionIdentity)
+    : null;
+  const sweepKey = publication?.resourceKey;
+  const sweepRevision = publication?.revision;
+  useEffect(() => {
+    if (sweepKey && sweepRevision) resources.invalidate(sweepKey, sweepRevision);
+  }, [resources, sweepKey, sweepRevision]);
+
   const readyDataMismatch =
     sessionIdentity !== null &&
     stageExecutionResource.status === "ready" &&

@@ -690,14 +690,15 @@ function checkHeaderSessionStatusSelector() {
 
   const identityHook = blockBetween(
     readFileSync(useSessionStatusPath, "utf8"),
-    "export function useSessionResourceIdentity()",
+    "export function useSessionResourceIdentity(",
     "export interface SessionBootstrapStatus",
   );
   requirePatterns(identityHook, "header session identity subscription", [[
-    /useSessionStatusSelector\(\s*\(status\) => sessionResourceIdentityFromStatus\(status\.data\),\s*\{ enabled: sessions\.state === "ready", isEqual: sessionResourceIdentitiesEqual \}/,
+    /useSessionStatusSelector\(\s*\(status\) => sessionResourceIdentityFromStatus\(status\.data\),\s*\{\s*enabled: sessions\.state === "ready",\s*allowNonLive: options\.allowNonLive,\s*isEqual: sessionResourceIdentitiesEqual,?\s*\}/,
     "a ready-session, identity-only status selector with identity equality",
   ]]);
   requireTokens(identityHook, "header session identity subscription", [
+    "options: { readonly allowNonLive?: boolean } = {}",
     "return useConfirmedSessionIdentity(identity, sessions.resource.data)",
   ]);
 }

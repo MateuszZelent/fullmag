@@ -42,15 +42,15 @@ export function resolveSessionCollectionResourceState(
 
 const subscribeNoop = () => () => undefined;
 
-const FOCUS_REFRESH_DEBOUNCE_MS = 150;
+const COLLECTION_REFRESH_DEBOUNCE_MS = 150;
 
-interface FocusRefreshOwner {
+interface CollectionRefreshOwner {
   readonly refetchers: Set<() => void>;
   timer: ReturnType<typeof setTimeout> | null;
-  readonly handleRefresh: () => void;
+  readonly dispose: () => void;
 }
 
-const focusRefreshOwners = new WeakMap<object, FocusRefreshOwner>();
+const collectionRefreshOwners = new WeakMap<object, CollectionRefreshOwner>();
 const inflightSessionLists = new WeakMap<object, Promise<SessionListResource>>();
 
 function loadSessionsShared(
@@ -70,57 +70,76 @@ function loadSessionsShared(
   return request;
 }
 
-function registerSessionFocusRefresh(
+function registerSessionCollectionRefresh(
   api: ReturnType<typeof useKernel>["api"],
+  resources: ReturnType<typeof useKernel>["resources"],
   refetch: () => void,
 ): () => void {
   if (typeof window === "undefined") return () => undefined;
-  let owner = focusRefreshOwners.get(api);
+  let owner = collectionRefreshOwners.get(api);
   if (!owner) {
     const refetchers = new Set<() => void>();
-    const created: FocusRefreshOwner = {
+    let waiting = false;
+    const refresh = () => {
+      created.timer = null;
+      if (document.visibilityState === "hidden" || waiting) return;
+      const pending = inflightSessionLists.get(api);
+      if (pending) {
+        // The outstanding response may predate the change. Queue one trailing
+        // read even if it fails, without retaining unmounted consumers.
+        waiting = true;
+        const resume = () => {
+          waiting = false;
+          if (refetchers.size > 0) schedule();
+        };
+        void pending.then(resume, resume);
+        return;
+      }
+      refetchers.values().next().value?.();
+    };
+    const schedule = () => {
+      if (document.visibilityState === "hidden" || created.timer !== null || waiting) return;
+      created.timer = setTimeout(refresh, COLLECTION_REFRESH_DEBOUNCE_MS);
+    };
+
+    // Only local invalidations publish. Peer hints use a manual refetch so
+    // they cannot echo, and each tab retains its own active session.
+    let channel: BroadcastChannel | undefined;
+    if (window.BroadcastChannel && typeof api.getBaseUrl === "function") {
+      try {
+        channel = new window.BroadcastChannel(`fullmag:sessions:v1:${api.getBaseUrl()}`);
+        channel.onmessage = schedule;
+      } catch {
+        // Restricted browsing contexts can still reconcile on focus.
+      }
+    }
+    const unsubscribe = channel
+      ? resources.subscribe(SESSIONS_PATH, () => channel?.postMessage("changed"))
+      : undefined;
+    const created: CollectionRefreshOwner = {
       refetchers,
       timer: null,
-      handleRefresh: () => {
-        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-          return;
-        }
-        if (created.timer !== null) {
-          clearTimeout(created.timer);
-        }
-        created.timer = setTimeout(() => {
-          created.timer = null;
-          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-            return;
-          }
-          if (inflightSessionLists.has(api)) {
-            return;
-          }
-          const firstRefetch = created.refetchers.values().next().value;
-          if (firstRefetch) {
-            void firstRefetch();
-          }
-        }, FOCUS_REFRESH_DEBOUNCE_MS);
+      dispose: () => {
+        if (created.timer !== null) clearTimeout(created.timer);
+        window.removeEventListener("focus", schedule);
+        document.removeEventListener("visibilitychange", schedule);
+        unsubscribe?.();
+        channel?.close();
       },
     };
-    window.addEventListener("focus", created.handleRefresh);
-    document.addEventListener("visibilitychange", created.handleRefresh);
-    focusRefreshOwners.set(api, created);
+    window.addEventListener("focus", schedule);
+    document.addEventListener("visibilitychange", schedule);
+    collectionRefreshOwners.set(api, created);
     owner = created;
   }
   owner.refetchers.add(refetch);
   return () => {
-    const current = focusRefreshOwners.get(api);
+    const current = collectionRefreshOwners.get(api);
     if (!current) return;
     current.refetchers.delete(refetch);
     if (current.refetchers.size === 0) {
-      if (current.timer !== null) {
-        clearTimeout(current.timer);
-        current.timer = null;
-      }
-      window.removeEventListener("focus", current.handleRefresh);
-      document.removeEventListener("visibilitychange", current.handleRefresh);
-      focusRefreshOwners.delete(api);
+      current.dispose();
+      collectionRefreshOwners.delete(api);
     }
   };
 }
@@ -144,7 +163,7 @@ export function useSessionCollection(): {
   readonly resource: ResourceResult<SessionListResource>;
   readonly state: SessionCollectionState;
 } {
-  const { api } = useKernel();
+  const { api, resources } = useKernel();
   const activeSessionId = useActiveSessionId();
   const load = useCallback(
     ({ signal }: { signal: AbortSignal }) => loadSessionsShared(api, signal),
@@ -157,8 +176,8 @@ export function useSessionCollection(): {
   });
   const refetch = resource.refetch;
   useEffect(
-    () => registerSessionFocusRefresh(api, refetch),
-    [api, refetch],
+    () => registerSessionCollectionRefresh(api, resources, refetch),
+    [api, resources, refetch],
   );
   const state = resolveSessionCollectionResourceState(resource, activeSessionId);
 

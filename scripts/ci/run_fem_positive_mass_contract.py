@@ -479,6 +479,8 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "frequency_response::lagrange_artifacts::tests::rf_projection_preserves_the_native_frame_and_imaginary_sign",
             "frequency_response::p2_tests::lagrange_handoff_rejects_bernstein_and_different_static_problem",
             "frequency_response::p2_tests::lagrange_cpu_newton_publishes_one_verified_driven_point",
+            "frequency_response::p2_tests::lagrange_cpu_sweep_matches_separate_fields_and_honors_stop",
+            "frequency_response::lagrange_artifacts::tests::partial_sweep_cannot_publish_or_overwrite_a_completed_point",
             "native_fem::task5_energy_density_tests::curved_dg0_projection_uses_cell_moments",
             "native_fem::tests::mapped_dg0_handoff_requires_independent_finite_upper_bound",
             "tests::curved_rf_handoff_rejects_moved_support_with_the_same_dof_map",
@@ -525,6 +527,7 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
         )),
         (("fullmag-api", "--features", "fem-native", "--bin", "fullmag-api"), (
             "router_v2::handlers::data::bernstein_trace::tests::bernstein_trace_reads_real_mfem_layout_and_preserves_the_restart",
+            "accepted_fem_frequency_response_worker::tests::pending_lagrange_rf_checks_full_layout_without_changing_the_frozen_state",
             "accepted_fem_frequency_response_worker::tests::response_minimum_lease_covers_an_incoming_nonuniform_state",
             "accepted_fem_frequency_response_worker::tests::response_native_output_path_checks_bytes_and_largest_frequency_index",
             "accepted_fem_frequency_response_worker::tests::only_a_relaxed_request_requires_the_unmodified_step_output",

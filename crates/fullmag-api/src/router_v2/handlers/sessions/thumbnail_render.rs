@@ -4,10 +4,11 @@
 //! authored `SceneDocument` objects, or an FDM grid) before a browser viewport has
 //! uploaded a live WebGL capture.
 
+mod fem;
+
 use std::f64::consts::{PI, TAU};
 
 use fullmag_authoring::{SceneGeometry, SceneObject, Transform3D};
-use fullmag_runner::FemMeshPayload;
 use serde_json::Value;
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
@@ -172,7 +173,9 @@ pub(crate) fn render_session_3d_thumbnail(snapshot: &SessionStateResponse) -> Op
 
     if let Some(mesh) = snapshot.fem_mesh.as_ref() {
         if !mesh.nodes.is_empty() && !mesh.facets.is_empty() {
-            append_fem_mesh(&mut scene, mesh);
+            if let Some(png) = fem::render(mesh, &mut scene) {
+                return Some(png);
+            }
         }
     }
 
@@ -304,140 +307,6 @@ pub(crate) fn render_session_3d_thumbnail(snapshot: &SessionStateResponse) -> Op
     }
 
     encode_rgb_png(&pixmap)
-}
-
-fn append_fem_mesh(scene: &mut PreviewScene, mesh: &FemMeshPayload) {
-    let facet_count = mesh.facets.len();
-    if facet_count == 0 {
-        return;
-    }
-
-    // Classify facets belonging to airbox parts vs solid magnetic/device parts.
-    let mut part_for_facet: Vec<Option<usize>> = vec![None; facet_count];
-    for (part_idx, part) in mesh.mesh_parts.iter().enumerate() {
-        if !part.boundary_face_indices.is_empty() {
-            for &face_idx in &part.boundary_face_indices {
-                if let Some(slot) = part_for_facet.get_mut(face_idx as usize) {
-                    *slot = Some(part_idx);
-                }
-            }
-        } else {
-            let start = part.boundary_face_start as usize;
-            let end = start.saturating_add(part.boundary_face_count as usize).min(facet_count);
-            for slot in &mut part_for_facet[start..end] {
-                if slot.is_none() {
-                    *slot = Some(part_idx);
-                }
-            }
-        }
-    }
-
-    let is_air_part = |part_idx: Option<usize>| -> bool {
-        part_idx
-            .and_then(|idx| mesh.mesh_parts.get(idx))
-            .is_some_and(|part| {
-                let role = part.role.to_ascii_lowercase();
-                let label = part.label.to_ascii_lowercase();
-                role.contains("air")
-                    || role.contains("void")
-                    || role.contains("background")
-                    || label.contains("airbox")
-            })
-    };
-
-    let solid_facets: Vec<usize> = (0..facet_count)
-        .filter(|&idx| !is_air_part(part_for_facet[idx]))
-        .collect();
-    let has_solid = !solid_facets.is_empty();
-
-    let stride = (solid_facets.len() / (MAX_RENDER_TRIANGLES / 2)).max(1);
-    for (i, &facet_idx) in solid_facets.iter().enumerate() {
-        if i % stride != 0 {
-            continue;
-        }
-        let Some(node_ids) = mesh.facets.item_nodes(facet_idx) else {
-            continue;
-        };
-        let color = match part_for_facet[facet_idx] {
-            Some(part_idx) => {
-                let part = &mesh.mesh_parts[part_idx];
-                if part.role.eq_ignore_ascii_case("antenna") {
-                    ANTENNA_COLOR
-                } else {
-                    OBJECT_PALETTE[part_idx % OBJECT_PALETTE.len()]
-                }
-            }
-            None => OBJECT_PALETTE[0],
-        };
-        if node_ids.len() == 3 {
-            let (Some(&a), Some(&b), Some(&c)) = (
-                mesh.nodes.get(node_ids[0] as usize),
-                mesh.nodes.get(node_ids[1] as usize),
-                mesh.nodes.get(node_ids[2] as usize),
-            ) else {
-                continue;
-            };
-            scene.record_point(a, true);
-            scene.record_point(b, true);
-            scene.record_point(c, true);
-            scene.push_tri(a, b, c, color, 0.96, true);
-        } else if node_ids.len() >= 4 {
-            let (Some(&a), Some(&b), Some(&c), Some(&d)) = (
-                mesh.nodes.get(node_ids[0] as usize),
-                mesh.nodes.get(node_ids[1] as usize),
-                mesh.nodes.get(node_ids[2] as usize),
-                mesh.nodes.get(node_ids[3] as usize),
-            ) else {
-                continue;
-            };
-            scene.record_point(a, true);
-            scene.record_point(b, true);
-            scene.record_point(c, true);
-            scene.record_point(d, true);
-            scene.push_quad(a, b, c, d, color, 0.96, true);
-        }
-    }
-
-    // Draw airbox parts as a subtle wireframe box instead of occluding solids.
-    for (part_idx, part) in mesh.mesh_parts.iter().enumerate() {
-        if !is_air_part(Some(part_idx)) {
-            continue;
-        }
-        if let (Some(bmin), Some(bmax)) = (part.bounds_min, part.bounds_max) {
-            append_box_wireframe(
-                scene,
-                bmin,
-                bmax,
-                AIRBOX_LINE_COLOR,
-                if has_solid { 0.35 } else { 0.72 },
-                0.85,
-                !has_solid,
-            );
-        }
-    }
-
-    // Fallback when every facet belonged to an air part without bounds metadata.
-    if scene.is_empty() {
-        let fallback_stride = (facet_count / (MAX_RENDER_TRIANGLES / 2)).max(1);
-        for facet_idx in (0..facet_count).step_by(fallback_stride) {
-            let Some(node_ids) = mesh.facets.item_nodes(facet_idx) else {
-                continue;
-            };
-            if node_ids.len() >= 3 {
-                let (Some(&a), Some(&b), Some(&c)) = (
-                    mesh.nodes.get(node_ids[0] as usize),
-                    mesh.nodes.get(node_ids[1] as usize),
-                    mesh.nodes.get(node_ids[2] as usize),
-                ) else {
-                    continue;
-                };
-                scene.record_point(a, true);
-                scene.record_point(b, true);
-                scene.record_point(c, true);
-                scene.push_tri(a, b, c, OBJECT_PALETTE[0], 0.5, true);
-            }
-        }
-    }
 }
 
 fn append_scene_objects(scene: &mut PreviewScene, objects: &[SceneObject]) {
@@ -1293,7 +1162,7 @@ mod tests {
     use super::*;
     use fullmag_authoring::{SceneDocument, SceneMetadata, SceneObject, SceneStudyState};
     use fullmag_ir::{FemConnectivityIR, FemFacetConnectivityIR};
-    use fullmag_runner::FemMeshPartPayload;
+    use fullmag_runner::{FemMeshPartPayload, FemMeshPayload};
     use serde_json::json;
 
     fn test_snapshot() -> SessionStateResponse {

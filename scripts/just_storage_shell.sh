@@ -8,9 +8,20 @@
 # recipe body in the same process environment.
 set -euo pipefail
 
-if [ "$#" -ne 1 ]; then
+if [ "$#" -lt 1 ]; then
   echo "[fullmag just] expected the recipe body as the only shell argument" >&2
   exit 2
+fi
+
+podman_desktop_positional=0
+if [ "$#" -ge 2 ]; then
+  podman_desktop_body='^\./scripts/(build_desktop_linux_podman|test_desktop_linux_podman|build_installer_linux_podman)\.sh --source-root "[^"]+"( --gui-diag)? "\$@"$'
+  if [[ "$1" =~ ${podman_desktop_body} ]]; then
+    podman_desktop_positional=1
+  else
+    echo "[fullmag just] expected the recipe body as the only shell argument" >&2
+    exit 2
+  fi
 fi
 
 is_windows_shell() {
@@ -85,6 +96,28 @@ if is_windows_shell && command -v cygpath >/dev/null 2>&1; then
   fi
 fi
 
+# Podman Linux desktop recipes mount the checkout read-only and keep Cargo/pnpm
+# caches in dedicated Podman named volumes. Skip prepare-links --compat so
+# `<repo>/target` and `<repo>/.fullmag` symlinks are never created in the tree.
+if [ "${podman_desktop_positional}" -eq 1 ]; then
+  podman_desktop_pattern='^\./scripts/(build_desktop_linux_podman|test_desktop_linux_podman|build_installer_linux_podman)\.sh --source-root "([^"]+)"( --gui-diag)? "\$@"$'
+  if [[ ! "${recipe}" =~ ${podman_desktop_pattern} ]]; then
+    echo "[fullmag just] invalid Podman desktop recipe" >&2
+    exit 2
+  fi
+  podman_script="${script_dir}/${BASH_REMATCH[1]}.sh"
+  podman_gui_flag="${BASH_REMATCH[3]:-}"
+  "${python_cmd}" -B "${resolver}" resolve --repo-root "${repo_root}" --profile desktop-podman >/dev/null
+  podman_exec_args=("${bash_executable}" "${podman_script}" --source-root "${repo_root}")
+  if [ -n "${podman_gui_flag}" ]; then
+    podman_exec_args+=(--gui-diag)
+  fi
+  if [ "$#" -gt 2 ]; then
+    podman_exec_args+=("${@:3}")
+  fi
+  exec "${podman_exec_args[@]}"
+fi
+
 # A remote dispatch needs no local build lock or compatibility links.
 # GitHub records the source commit, run status and artifacts.
 case "${recipe}" in
@@ -100,10 +133,22 @@ case "${recipe}" in
     ;;
 esac
 
+# Inventory must not create build links, scratch storage or a new engine volume.
+inventory_pattern="^python3? \"[^\"]+/scripts/docker_storage_inventory.py\" --mode '(fast|deep)' --scope '(packages|all|control|cargo|pnpm|layers|builder)'$"
+metrics_pattern="^python3? \"[^\"]+/scripts/docker_storage_inventory.py\" --measure-project '(fullmag-master|fullmag-worktree-[a-z0-9_-]+)'$"
+if [[ "${recipe}" =~ ${inventory_pattern} ]]; then
+  exec "${python_cmd}" -B "${script_dir}/docker_storage_inventory.py" --mode "${BASH_REMATCH[1]}" --scope "${BASH_REMATCH[2]}"
+elif [[ "${recipe}" =~ ${metrics_pattern} ]]; then
+  exec "${python_cmd}" -B "${script_dir}/docker_storage_inventory.py" --measure-project "${BASH_REMATCH[1]}"
+elif [[ "${recipe}" == *"scripts/docker_storage_inventory.py"* ]]; then
+  echo "[fullmag just] invalid storage inventory options" >&2
+  exit 2
+fi
+
 # Worktree administration owns its storage lock and lifecycle receipt. The
 # generic build runner would create a target link before cleanup and rewrite
 # build-status.json after the build directory had already been retired.
-worktree_recipe='^python3? "[^"]+/scripts/(fullmag_storage[.]py|worktree_lifecycle[.]py)" (register|finish|close) '
+worktree_recipe='^python3? "[^"]+/scripts/(fullmag_storage[.]py|worktree_lifecycle[.]py)" (register|finish|close|gc|trim-cache) '
 if [[ "${recipe}" =~ ${worktree_recipe} ]]; then
   exec "${python_cmd}" -B "${script_dir}/just_worktree.py" "${recipe}"
 fi
@@ -579,6 +624,34 @@ case "${recipe}" in
     fi
     exec "$python_cmd" -B "$script_dir/docker_volume_idle_restart_interrupted.py" "${idle_interrupted_args[@]}"
     ;;
+  *"scripts/docker_volume_verification_interrupted.py"*" --interrupted-microlab "*)
+    verification_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_verification_interrupted.py\" --interrupted-microlab --source-root '([^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --helper-id '([0-9a-f]{64})' --backend-id '([0-9a-f]{64})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
+    if [[ ! "${recipe}" =~ ${verification_interrupted_pattern} ]]; then
+      echo "[fullmag just] invalid interrupted MicroLab verification recipe" >&2
+      exit 2
+    fi
+    verification_interrupted_args=(--interrupted-microlab --source-root "${BASH_REMATCH[1]}"
+      --attempt "${BASH_REMATCH[2]}" --receipt-sha256 "${BASH_REMATCH[3]}"
+      --helper-id "${BASH_REMATCH[4]}" --backend-id "${BASH_REMATCH[5]}")
+    if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
+      verification_interrupted_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[7]}")
+    fi
+    exec "${python_cmd}" -B "${script_dir}/docker_volume_verification_interrupted.py" "${verification_interrupted_args[@]}"
+    ;;
+  *"scripts/docker_volume_verification_interrupted.py"*" --timed-out-microlab "*)
+    verification_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_verification_interrupted.py\" --timed-out-microlab --source-root '([^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --helper-id '([0-9a-f]{64})' --backend-id '([0-9a-f]{64})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
+    if [[ ! "${recipe}" =~ ${verification_interrupted_pattern} ]]; then
+      echo "[fullmag just] invalid timed-out MicroLab verification recipe" >&2
+      exit 2
+    fi
+    verification_interrupted_args=(--timed-out-microlab --source-root "${BASH_REMATCH[1]}"
+      --attempt "${BASH_REMATCH[2]}" --receipt-sha256 "${BASH_REMATCH[3]}"
+      --helper-id "${BASH_REMATCH[4]}" --backend-id "${BASH_REMATCH[5]}")
+    if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
+      verification_interrupted_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[7]}")
+    fi
+    exec "${python_cmd}" -B "${script_dir}/docker_volume_verification_interrupted.py" "${verification_interrupted_args[@]}"
+    ;;
   *"scripts/docker_volume_verification_interrupted.py"*)
     verification_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_verification_interrupted.py\" --source-root '([^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --active-sha256 '([0-9a-f]{64})' --development-attempt '([0-9a-f]{32})' --development-terminal-sha256 '([0-9a-f]{64})' --compose-sha256 '([0-9a-f]{64})' --engine-id '([0-9a-f-]{36})' --boot-id '([0-9a-f-]{36})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${verification_interrupted_pattern} ]]; then
@@ -673,7 +746,7 @@ case "${recipe}" in
     exec "${python_cmd}" -B "${script_dir}/docker_activation_history.py" "${history_args[@]}"
     ;;
   *"scripts/docker_volume_checks.py"*)
-    volume_checks_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_checks.py\" --source-root '([^']+)'( --scope '(all|woodpile-meshing-contracts|woodpile-quadratic-geometry|woodpile-quadratic-geometry-rust|woodpile-ledger-contracts|woodpile-rust-contracts|woodpile-relaxation-contracts|frontend-woodpile|woodpile-qualify-[A-Za-z0-9.-]+|woodpile-convergence-cpu|woodpile-convergence-gpu|woodpile-r3-R1-static|woodpile-r3-R1-rf|woodpile-r3-R2-rf|woodpile-r3-R2-200mT-0deg|woodpile-r3-R2-200mT-45deg|woodpile-r3-R2-800mT-0deg|woodpile-r3-R2-800mT-45deg|fdm-cuda-single-layer|static-field-probes|authoring-contracts|microlab-runner-contracts|bdmm-contracts|frontend-bdmm|magnetoelastic-contracts|magnetoelastic-native-contracts|time-expression-contracts|live-observation-contracts|accepted-runtime-ownership-contracts|gpu-temperature-contracts|material-library-contracts|material-library-python-contracts|frontend-materials|frontend-materials-full|frontend-microlab-profile|gsg-preparation|source-capture|activation-history|frontend-import|frontend-antenna|frontend-field-map|frontend-field-map-source|frontend-airbox|frontend-camera|frontend-visualization|frontend-tools|field-only|frontend-telemetry-source|frontend-performance-source|frontend-performance)')?( --oracle-wheel '([^']+)')?[[:space:]]*$"
+    volume_checks_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_checks.py\" --source-root '([^']+)'( --scope '(all|woodpile-meshing-contracts|woodpile-quadratic-geometry|woodpile-quadratic-geometry-rust|woodpile-ledger-contracts|woodpile-rust-contracts|woodpile-relaxation-contracts|frontend-woodpile|woodpile-qualify-[A-Za-z0-9.-]+|woodpile-convergence-cpu|woodpile-convergence-gpu|woodpile-r3-R1-static|woodpile-r3-R1-rf|woodpile-r3-R2-rf|woodpile-r3-R2-200mT-0deg|woodpile-r3-R2-200mT-45deg|woodpile-r3-R2-800mT-0deg|woodpile-r3-R2-800mT-45deg|fem-lagrange-cpu-sweep-contracts|fdm-cuda-prescribed-mel|fdm-cuda-single-layer|fdm-cuda-relax-stop|static-field-probes|authoring-contracts|microlab-runner-contracts|analyze-model-contracts|bdmm-contracts|frontend-bdmm|magnetoelastic-contracts|magnetoelastic-native-contracts|time-expression-contracts|live-observation-contracts|magnetic-textures-contracts|storage-integrity|storage-lifecycle|storage-p[0-4]|accepted-runtime-ownership-contracts|gpu-temperature-contracts|material-library-contracts|material-library-python-contracts|frontend-materials|frontend-materials-full|frontend-microlab-profile|gsg-preparation|source-capture|activation-history|frontend-import|frontend-magnetic-textures|frontend-antenna|frontend-field-map|frontend-field-map-source|frontend-airbox|frontend-camera|frontend-visualization|frontend-tools|field-only|frontend-telemetry-source|frontend-analyze|frontend-performance-source|frontend-performance)')?( --oracle-wheel '([^']+)')?[[:space:]]*$"
     volume_offline_checks_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_checks.py\" --source-root '([^']+)' --offline --modules '(test_[A-Za-z0-9_]+)'[[:space:]]*$"
     if [[ "${recipe}" =~ ${volume_offline_checks_pattern} ]]; then
       volume_checks_args=(--source-root "${BASH_REMATCH[1]}" --offline --modules "${BASH_REMATCH[2]}")
@@ -848,11 +921,13 @@ case "${recipe}" in
     docker_dev_idle_restart_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" restart-idle-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})'( --saved-authoring-checkpoint '([a-zA-Z0-9_./-]+)' --saved-authoring-checkpoint-sha256 '([0-9a-f]{64})')?( --stop-only)?( --allow-prepared-session)?[[:space:]]*$"
     docker_dev_prelaunch_stop_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" restart-idle-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --stop-only --quiesce-api --capture-prelaunch-failure[[:space:]]*$"
     docker_dev_terminal_capture_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" restart-idle-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --stop-only --allow-prepared-session --capture-terminal-observation[[:space:]]*$"
+    docker_dev_terminal_continue_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" recreate-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --completed-recreation-attempt '([0-9a-f]{32})' --completed-recreation-sha256 '([0-9a-f]{64})' --failed-terminal-start-sha256 '([0-9a-f]{64})'[[:space:]]*$"
     docker_dev_terminal_restore_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" recreate-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --terminal-observation-stop '([0-9a-f]{32})'[[:space:]]*$"
     docker_dev_native_terminal_stop_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" restart-idle-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --stop-only --quiesce-api --capture-native-terminal[[:space:]]*$"
     docker_dev_prelaunch_fresh_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" recreate-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --fresh-state --prelaunch-failure-stop '([0-9a-f]{32})' --prelaunch-failure-stop-sha256 '([0-9a-f]{64})'[[:space:]]*$"
     docker_dev_native_terminal_fresh_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" recreate-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --fresh-state --native-terminal-stop '([0-9a-f]{32})' --native-terminal-stop-sha256 '([0-9a-f]{64})'[[:space:]]*$"
     docker_dev_cache_maintenance_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" maintain-cache --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)'[[:space:]]*$"
+    docker_dev_package_trial_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" measure-package --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --profile '(baseline-v1|candidate-zlib-v1)'[[:space:]]*$"
     docker_dev_interrupted_fresh_archive_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" resume-interrupted-fresh-archive --prior-attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '(/[^']+)' --recreation-attempt '([0-9a-f]{32})' --unknown-receipt-sha256 '([0-9a-f]{64})' --helper-container-id '([0-9a-f]{64})' --helper-image '([^[:space:]']+@sha256:[0-9a-f]{64}|sha256:[0-9a-f]{64})' --engine-id '([^']+)'( --prepared-quarantine-sha256 '([0-9a-f]{64})' --prepared-archive-terminal-sha256 '([0-9a-f]{64})')?( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     docker_dev_cold_quarantine_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" quarantine-failed-bootstrap --source-root '([^']+)' --operation-attempt '([0-9a-f]{32})' --recovery-id '([0-9a-f]{32})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     docker_dev_failed_diag_quarantine_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" quarantine-failed-diagnostic --source-root '([^']+)' --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --recovery-id '([0-9a-f]{32})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
@@ -988,6 +1063,11 @@ case "${recipe}" in
       docker_dev_args+=(restart-idle-volume --attempt "${BASH_REMATCH[1]}" --config-sha256 "${BASH_REMATCH[2]}"
         --source-root "${BASH_REMATCH[3]}" --port "${BASH_REMATCH[4]}"
         --stop-only --allow-prepared-session --capture-terminal-observation)
+    elif [[ "${recipe}" =~ ${docker_dev_terminal_continue_pattern} ]]; then
+      docker_dev_args+=(recreate-volume --attempt "${BASH_REMATCH[1]}" --config-sha256 "${BASH_REMATCH[2]}"
+        --source-root "${BASH_REMATCH[3]}" --port "${BASH_REMATCH[4]}"
+        --completed-recreation-attempt "${BASH_REMATCH[5]}" --completed-recreation-sha256 "${BASH_REMATCH[6]}"
+        --failed-terminal-start-sha256 "${BASH_REMATCH[7]}")
     elif [[ "${recipe}" =~ ${docker_dev_terminal_restore_pattern} ]]; then
       docker_dev_args+=(recreate-volume --attempt "${BASH_REMATCH[1]}" --config-sha256 "${BASH_REMATCH[2]}"
         --source-root "${BASH_REMATCH[3]}" --port "${BASH_REMATCH[4]}"
@@ -1048,6 +1128,9 @@ case "${recipe}" in
       if [[ -n "${BASH_REMATCH[5]:-}" ]]; then
         docker_dev_args+=(--frontend-frozen-resume "${BASH_REMATCH[6]}" --frontend-frozen-resume-sha256 "${BASH_REMATCH[7]}")
       fi
+    elif [[ "${recipe}" =~ ${docker_dev_package_trial_pattern} ]]; then
+      docker_dev_args+=(measure-package --attempt "${BASH_REMATCH[1]}" --config-sha256 "${BASH_REMATCH[2]}"
+        --source-root "${BASH_REMATCH[3]}" --profile "${BASH_REMATCH[4]}")
     elif [[ "${recipe}" =~ ${docker_dev_cache_maintenance_pattern} ]]; then
       docker_dev_args+=(maintain-cache --attempt "${BASH_REMATCH[1]}" --config-sha256 "${BASH_REMATCH[2]}"
         --source-root "${BASH_REMATCH[3]}")

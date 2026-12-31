@@ -231,7 +231,7 @@ def owner_identity(owner: Mapping) -> dict:
 
 def _validate_terminal_observation_annotation(read_control: Read, annotation: object,
                                              scope: Mapping[str, str],
-                                             ready_owner: Mapping) -> None:
+                                             ready_owner: Mapping) -> dict:
     """Validate the producer's archival runtime receipt against its own CAS files.
 
     The receipt describes an earlier terminal observation restore, so its run
@@ -350,6 +350,31 @@ def _validate_terminal_observation_annotation(read_control: Read, annotation: ob
     }
     require(sha(installed_raw) == installed_sha and installed == expected_installed,
             "historical terminal observation installed receipt differs")
+    return installed
+
+
+def validate_frontend_observation(read_control, scope, request_path, snapshot, preflight):
+    """Match the live terminal session to this container's immutable restore evidence."""
+    process = decode(read_control("runtime-control/runtime-service/process-tree.json"))
+    require(process.get("state") == "ready" and isinstance(process.get("service_owner"), dict),
+            "terminal observation owner not ready")
+    installed = _validate_terminal_observation_annotation(
+        read_control, process.get("terminal_observation"), scope, process["service_owner"])
+    api, session, run = installed["api_instance_id"], installed["session_id"], installed["run_id"]
+    require(request_path == f"terminal-observation/{installed['proof_sha256']}/request.json"
+            and api == process.get("api_instance_id") == snapshot.get("api_instance_id")
+            and isinstance(preflight, dict)
+            and preflight.get("schema") == "fullmag.docker-terminal-session-drain-preflight.v1"
+            and preflight.get("api_instance_id") == api and preflight.get("session_id") == session
+            and isinstance(preflight.get("run"), dict) and preflight["run"].get("session_id") == session
+            and preflight["run"].get("run_id") == snapshot.get("run_id") == run
+            and preflight["run"].get("status") == installed["terminal_outcome"]
+            and type(preflight.get("scene_revision")) is int
+            and preflight["scene_revision"] == snapshot.get("scene_revision") == installed["scene_revision"]
+            and preflight.get("request_scope_epoch") == f"{api}:{installed['session_epoch']}"
+            and snapshot.get("session") == {k: preflight.get(k) for k in (
+                "session_id", "session_epoch", "request_scope_epoch")},
+            "terminal observation does not match the installed session and run")
 
 
 def _compute_proof_binding(intent: Mapping, live: Mapping, command: Mapping) -> dict:

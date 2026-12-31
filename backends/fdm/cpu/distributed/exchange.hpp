@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace fullmag::fdm::distributed {
@@ -41,13 +42,20 @@ struct HaloMetrics {
 
 // Collective construction and apply. The communicator is borrowed and must
 // remain valid and dedicated to this operator until all calls have completed.
+// Calls on one operator are serialized and made on the MPI initialization thread.
 // Energy is the rank-local contribution, with each positive face counted once.
 class ExchangeOperator {
 public:
     ExchangeOperator(GridPartition part, const std::vector<CellMaterial>& material,
                      MPI_Comm comm);
+    ~ExchangeOperator();
+    ExchangeOperator(const ExchangeOperator&) = delete;
+    ExchangeOperator& operator=(const ExchangeOperator&) = delete;
     bool apply(const std::vector<Vec3>& m, std::uint64_t stage,
                std::vector<Vec3>& field, double& local_energy, HaloMetrics& metrics) const;
+    const GridPartition& partition() const { return part_; }
+    const std::vector<CellMaterial>& material() const { return material_; }
+    MPI_Comm communicator() const { return comm_; }
     // Uniform external field in A/m. Local Zeeman energy is in joules.
     bool apply_zeeman(const std::vector<Vec3>& m, const Vec3& external,
                       std::vector<Vec3>& field, double& local_energy) const;
@@ -57,6 +65,8 @@ private:
     std::vector<CellMaterial> material_;
     // For each cell, weights A_face / h^2 in -x,+x,-y,+y,-z,+z order.
     std::vector<std::array<double, 6>> weights_;
+    struct Workspace;
+    std::unique_ptr<Workspace> workspace_;
 };
 
 } // namespace fullmag::fdm::distributed

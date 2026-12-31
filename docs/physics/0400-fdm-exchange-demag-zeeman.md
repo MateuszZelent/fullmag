@@ -246,6 +246,10 @@ magnetization with a demagnetizing tensor kernel.
 | $\mathbf{H}_{\mathrm{ant}}$ | antenna field contribution | A/m |
 | $\Omega_m$ | active magnetic support | $\mathrm{m^3}$ |
 | $\Omega_{\mathrm{air}}$ | inactive FDM cells in the same structured grid | $\mathrm{m^3}$ |
+| $\overline{\mathbf m}$ | średnia objętościowa magnetyzacji znormalizowanej | $1$ |
+| $N_c$ | liczba komórek | $1$ |
+| $\mathbf m_i$ | znormalizowana magnetyzacja komórki | $1$ |
+| $i$ | globalny indeks komórki | $1$ |
 
 (assumptions-and-validity)=
 ### 2.3 Assumptions and approximations
@@ -420,6 +424,42 @@ field response on both sides of a cut and the energy directional derivative.
 The managed [CPU MPI checks](../guides/docker-development-architecture.md#lokalne-testy-cpu-mpi-dla-microlaba)
 ran the serial-reference comparison on one host with 1, 2, 3 and 4 processes.
 This covers the small test grids and the supported boundary conditions only.
+
+##### CPU MPI LLG candidate
+
+The CPU MPI candidate advances one shared fixed-step LLG trajectory using the
+normalized RK4 stages specified by the [canonical LLG contract](0960-canonical-llg-time-domain-solver-and-qualification-contract.md).
+Each stage exchanges its own magnetization before evaluating exchange and the
+uniform Zeeman field. With $k_1,\ldots,k_4$ denoting the LLG derivatives in
+s$^{-1}$ and $\Delta t$ in s, the candidate update is the unit-sphere
+projection of $\mathbf{m}^n+\Delta t(k_1+2k_2+2k_3+k_4)/6$.
+Inactive cells retain their input state. All ranks must agree on parameters,
+finite stage values and the final field evaluation before publishing the new
+state. Global energy is the sum of owned contributions in J and maximum
+torque $|\mathbf{m}\times\mathbf{H}|$ is in A/m. A rejected or failed
+attempt leaves the accepted magnetization and physical time unchanged.
+
+The candidate initially supports scalar exchange and a constant external
+field on open boundaries. The distributed FFT demagnetization and public
+execution routes require separate qualification. The single-host MPI tests
+compare individual owned cells against an independent serial calculation and
+exercise a cross-partition disturbance and invalid input on one rank.
+
+##### CPU MPI demagnetization test oracle
+
+The small-grid test oracle evaluates the open-boundary Newell tensor for each
+source and destination cell pair and streams source blocks between ranks.
+For a source magnetization $\mathbf{M}_j=M_{s,j}\mathbf{m}_j$ in A/m, the
+field is $\mathbf{H}_{\mathrm{demag},i}=-\sum_j\mathsf{N}_{ij}\mathbf{M}_j$,
+where $\mathsf{N}_{ij}$ is the dimensionless cell-averaged demagnetizing
+tensor. The energy is $-\mu_0 V\sum_i\mathbf{M}_i\cdot
+\mathbf{H}_{\mathrm{demag},i}/2$ in J. Inactive sources are zero. The test
+uses the Newell 27-point stencil for nearby cells and a split Gauss–Legendre
+volume integral for separated cells in a film. The latter avoids cancellation
+in the stencil at large lags. Its work grows quadratically with cell count, so it is
+limited to small validation fixtures. It is not a production solver or an FFT
+implementation. The distributed FFT, its normalization, and its memory
+scaling remain unqualified.
 
 ##### Energy density and scalar output
 
@@ -889,6 +929,180 @@ The most likely future hybrid use for these interactions is grid-assisted demag 
 mesh/grid representations.
 That is a planner/backend concern, not a shared-physics change.
 
+### FDM CPU MPI — otwarte brzegi i wspólny krok LLG
+
+Każda ranga posiada rozłączny prostokąt w płaszczyźnie XY i pełną kolumnę Z.
+Indeks globalny ma postać $x+n_x(y+n_y z)$, gdzie indeksy i rozmiary są liczbami
+komórek. Wymiana korzysta z sześciu ścian i bieżącego podetapu. Na granicy
+fizycznej oraz przy nieaktywnym sąsiedzie nie ma wiązania. Granica procesu
+zachowuje wiązanie i przesyła stan sąsiada. Współczynnik ściany jest średnią
+harmoniczną sztywności obu komórek. Energię liczy się raz, po dodatniej stronie
+każdej osi. Pole Zeemana jest jednorodne i stałe w czasie kroku.
+
+Dla pola odmagnesowującego operator FFTW MPI FP64 stosuje pasy w kolejności
+$[y,x]$ dla jednej warstwy i $[y,z,x]$ dla 3D. Siatka do splotu ma podwojone
+rozmiary osi fizycznych, z wyjątkiem pojedynczej warstwy Z. Zera poza zakresem
+przesunięć $-(n_d-1),\ldots,n_d-1$ zapewniają otwarty brzeg. Osobne
+wyrównanie ostatniego wymiaru tablicy rzeczywistej wynika z formatu FFTW i nie
+zmienia rozmiaru fizycznego splotu. Rangi przekazują $M_s\mathbf m$ właścicielom
+pasów, wykonują trzy transformaty proste i trzy odwrotne, po czym zwracają pole
+właścicielom komórek. Nie przechowują pełnego pola na każdej randze.
+
+```{math}
+:label: fdm-mpi-demag-transform
+\mathbf H_{\mathrm{demag}} = -\mathcal F^{-1}\!\left[
+\widehat{\mathsf N}\,\mathcal F(\mathbf M)\right].
+```
+
+Macierz widmowa zawiera sześć niezależnych składowych symetrycznego tensora
+Newella dla par jednakowych prostopadłościennych komórek. W tej konwencji
+transformata odwrotna obejmuje dzielenie przez liczbę punktów siatki FFT.
+Energia jest sumą wkładów komórek własnych rang.
+
+```{math}
+:label: fdm-mpi-demag-energy
+E_{\mathrm{demag}}=-\frac{\mu_0\Delta V}{2}
+\sum_i \mathbf M_i\cdot\mathbf H_{\mathrm{demag},i}.
+```
+
+Przy każdym podetapie RK4 lub osadzonego Dormand–Prince 5(4) pola są liczone
+ponownie dla bieżącego stanu. Stan po aktualizacji jest rzutowany na sferę
+jednostkową. Równanie w użytej konwencji pola $\mathrm{A\,m^{-1}}$ ma postać
+
+```{math}
+:label: fdm-mpi-llg-rhs
+\dot{\mathbf m}=\frac{-\gamma_0}{1+\alpha^2}
+\left[\mathbf m\times\mathbf H_{\mathrm{eff}}+
+\alpha\,\mathbf m\times(\mathbf m\times\mathbf H_{\mathrm{eff}})\right].
+```
+
+Wyłączenie precesji usuwa pierwszy składnik w nawiasie. Maksimum normy wektora
+osadzonego błędu, podzielone przez tolerancję, jest redukowane przez MPI MAX.
+Przygotowanie uzgadnia obecność demagnetyzacji na wszystkich rangach.
+Operator demagnetyzacji musi być związany z tym samym obiektem komórek,
+co krok LLG, co zapewnia również zgodność komunikatora. Niezgodność zatrzymuje
+przygotowanie na wszystkich rangach przed wejściem w kolektywy demagnetyzacji.
+Po akceptacji końcowe pola i energia odpowiadają stanowi po projekcji. Odrzucona
+próba nie zmienia magnetyzacji ani czasu. Regulator kroku korzysta ze wspólnej
+polityki Fullmaga. W estymatorze używa się różnicy wag pary osadzonej przed
+końcową projekcją, więc jest to estymator dla tego schematu projekcyjnego.
+
+```{math}
+:label: fdm-mpi-rk-error
+ e=\max_{i\,\mathrm{aktywnych}}\frac{\left\|\Delta t\sum_s
+ b_s^{\mathrm{err}}\mathbf k_{s,i}\right\|_2}{\varepsilon}.
+```
+
+| Symbol | Znaczenie | Jednostka |
+|---|---|---|
+| $\mathcal F$ | transformata dyskretna w konwencji z normalizacją odwrotną | $1$ |
+| $\widehat{\mathsf N}$ | widmo tensora odmagnesowania | $1$ |
+| $\Delta V$ | objętość komórki | $\mathrm{m^3}$ |
+| $\gamma_0$ | dodatni współczynnik żyromagnetyczny dla pola H | $\mathrm{m\,(A\,s)^{-1}}$ |
+| $\alpha$ | tłumienie Gilberta | $1$ |
+| $\Delta t$ | czas próby | $\mathrm{s}$ |
+| $\mathbf k_{s,i}$ | pochodna magnetyzacji w podetapie s komórki i | $\mathrm{s^{-1}}$ |
+| $b_s^{\mathrm{err}}$ | różnica wag osadzonej pary | $1$ |
+| $\varepsilon$ | tolerancja błędu wektora | $1$ |
+| $e$ | znormalizowany maksymalny błąd | $1$ |
+
+Kontrakt wewnętrzny przyjmuje pełne, regularne komórki, otwarte brzegi,
+stałe parametry materiałowe podczas kroku i pole zewnętrzne stałe w czasie.
+Nie obejmuje PBC, warstw o różnych grubościach, częściowych objętości ani szumu.
+Wartości pola w powietrzu są wyliczane przez splot, a źródło w powietrzu jest
+zerowe. Bajty w metryce operatora obejmują jawne przekazanie komórek między
+właścicielami i pasami. Wewnętrzne transpozycje FFTW wymagają osobnego pomiaru.
+Dla dużych odległości dokładna suma 27 składników traci cyfry znaczące.
+Dla 3D przy odległości co najmniej 40 największych wymiarów komórki operator
+używa wiodącego członu dipolowego, zgodnie z progiem referencji 3D.
+Dla filmu jednowarstwowego zachowuje całkę objętościową Newella. Przy
+oddalonych komórkach oblicza ją kwadraturą, ponieważ odejmowanie narożników
+traci cyfry znaczące, szczególnie dla cienkich komórek. Różnica dwóch
+niezależnych współrzędnych jednostajnych ma gęstość $1-|t_d|$ na $[-1,1]$.
+Po uśrednieniu po obu komórkach daje to poniższą całkę jądra dipolowego.
+Dla odległości mniejszej niż dwie największe szerokości stosowany jest
+27-punktowy wzór Newella. Od dwóch szerokości używa się 12 węzłów Gaussa
+na oś, od czterech ośmiu, a od 16 pięciu. Kwadratury obejmują momenty
+wielomianowe do stopnia odpowiednio 23, 15 i 9. Momenty parzyste gęstości
+wynoszą $2/((k+1)(k+2))$ dla parzystego $k$, a nieparzyste znikają.
+Węzły i wagi wyznacza się dla tej gęstości. Przy większych odległościach
+jądro jest gładkie, a pominięte momenty maleją wraz z potęgami stosunku
+rozmiaru komórki do odległości. Nie jest to przybliżenie punktowym dipolem.
+
+```{math}
+:label: fdm-mpi-dipole
+\mathsf N(\mathbf r) \simeq \frac{\Delta V}{4\pi |\mathbf r|^3}
+\left[\mathsf I - 3\frac{\mathbf r\otimes\mathbf r}{|\mathbf r|^2}\right].
+```
+
+```{math}
+:label: fdm-mpi-film-average
+\mathsf N(\mathbf r)=\frac{\Delta V}{4\pi}\int_{[-1,1]^3}
+\prod_{d=1}^3(1-|t_d|)
+\left[\frac{\mathsf I}{|\mathbf q|^3}
+-3\frac{\mathbf q\otimes\mathbf q}{|\mathbf q|^5}\right]\,d^3t,
+\qquad q_d=r_d+h_dt_d .
+```
+
+Tutaj $h_d$ jest szerokością komórki w osi $d$, $t_d$ bezwymiarową
+różnicą współrzędnych wewnątrz komórek, a $q_d$ składową odległości
+między punktami obu komórek. Wzór całkowy obowiązuje dla rozłącznych
+komórek. Odbicia osi zmieniają znak odpowiednich składowych mieszanych;
+składowe mieszane na osiach są zerowe. Testy obejmują wartości referencyjne
+z 80-cyfrowego wzoru Newella po obu stronach progów i niezależną
+kwadraturę Gaussa–Legendre'a w splocie bezpośrednim. Błąd kwadratury
+zależy od kierunku i proporcji komórki. Dla dowolnie cienkich komórek
+bliskiego pola dokładność odejmowania narożników wymaga osobnej kontroli.
+
+Wektor $\mathbf r$ oznacza przesunięcie środków komórek, a $\mathsf I$
+macierz jednostkową. Wiodący względny błąd geometryczny maleje jak kwadrat
+stosunku największego wymiaru komórki do odległości. W pobliżu zer pojedynczych
+składowych względny błąd składowej nie jest miarodajny. Test porównuje normę
+tensora z dokładną sumą w pobliżu progu dla kilku kierunków. Osobny test
+filmu obejmuje przesunięcia powyżej progu i porównuje FFT z bezpośrednim
+splotem. Kwalifikacja dużych siatek i silnie anizotropowych komórek wymaga
+dalszej kontroli błędu.
+
+| Symbol | Znaczenie | Jednostka |
+|---|---|---|
+| $\mathbf r$ | przesunięcie środków komórek | $\mathrm{m}$ |
+| $\mathsf I$ | macierz jednostkowa | $1$ |
+| $\mathsf N$ | tensor odmagnesowania w przestrzeni | $1$ |
+| $h_d$ | szerokość komórki w osi $d$ | $\mathrm{m}$ |
+| $t_d$ | różnica znormalizowanych współrzędnych w osi $d$ | $1$ |
+| $q_d$ | składowa odległości między punktami obu komórek | $\mathrm{m}$ |
+| $d^3t$ | element bezwymiarowej objętości całkowania | $1$ |
+
+Testy porównują pole po indeksie globalnym i energię z bezpośrednim splotem,
+uwzględniają źródła zdalne, wszystkie kierunki, otwory, anizotropowe komórki
+oraz krok RK4 z demagnetyzacją. Osobne testy sprawdzają zamrożone halo,
+odrzucenie RK45 i błąd wejścia na jednej randze. Wyniki na jednym hoście nie
+kwalifikują transportu InfiniBand ani skalowania na węzłach PCSS. Stan wykonania
+bramek należy odczytać z aktualnych wyników testów i kwalifikacji klastra.
+
+### Sterownik FDM CPU MPI dla zarezerwowanych węzłów
+
+Sterownik uruchamia ten sam operator wymiany i krok RK4 na jednej lub wielu
+rangach. Zakres wejściowy obejmuje jednorodny materiał, jednorodny stan
+początkowy i stałe pole zewnętrzne z precesją. Opcjonalna demagnetyzacja
+korzysta z rozproszonego splotu Newella FFTW MPI o otwartych brzegach.
+Pole wejściowe jest natężeniem $\mathbf H_{\mathrm{ext}}$ w
+$\mathrm{A\,m^{-1}}$, a energie próbek są globalne w dżulach.
+
+Po każdym zaakceptowanym kroku sterownik zapisuje średnią objętościową
+magnetyzacji z komórek posiadanych przez wszystkie rangi.
+
+```{math}
+:label: fdm-mpi-volume-mean
+\overline{\mathbf m}=\frac{1}{N_c}\sum_{i=0}^{N_c-1}\mathbf m_i.
+```
+
+Redukcja obejmuje każdy punkt raz. Wyniki końcowe zachowują globalny indeks
+$x+n_x(y+n_y z)$ niezależnie od podziału. Czas pomiaru obejmuje pętlę
+kroków wraz z redukcjami obserwabli, bez przygotowania operatorów i
+materializacji punktów. Przenośność między węzłami i wydajność wymagają
+oddzielnej kwalifikacji na klastrze.
+
 (implementation-mapping)=
 ### Obwiednia walca i pole odmagnesowujące FDM w trybie T0
 
@@ -1221,9 +1435,24 @@ For this topic, `Exchange + Demag + Zeeman` are now executable in the public FDM
 
 | Claim | Path | Symbol | Responsibility | Lane | Evidence status |
 |---|---|---|---|---|---|
+| fdm_mpi_newell | `backends/fdm/cpu/distributed/newell.cpp` | `newell_tensor` | Oblicza tensor Newella dla przesunięcia komórek. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
+| fdm_mpi_fft | `backends/fdm/cpu/distributed/demag_fft.cpp` | `DemagOperator::apply` | Wykonuje rozproszony splot i oblicza lokalną energię. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
+| fdm_mpi_fft_layout | `backends/fdm/cpu/distributed/demag_fft.cpp` | `real_index` | Wyznacza pozycję komórki w pasie FFTW. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
+| fdm_mpi_reserved_solve | `native/mpi/solve_fdm.cpp` | `solve_fdm` | Steruje RK4, redukuje średnią i zachowuje indeksy punktów. | FDM CPU MPI | Kwalifikacja klastra wymagana |
+| fdm_mpi_llg_rhs | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::rhs` | Składa pola i oblicza pochodną LLG. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
+| fdm_mpi_fft_test | `backends/fdm/tests/mpi_demag_cases.hpp` | `serial_step` | Porównuje krok z bezpośrednim splotem. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
+| fdm_mpi_demag_binding | `backends/fdm/cpu/distributed/demag_fft.cpp` | `DemagOperator::cells` | Udostępnia tożsamość właściciela komórek. | FDM CPU MPI | Test powiązania |
+| fdm_mpi_llg_prepare | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::prepare` | Uzgadnia tryb i powiązanie operatorów. | FDM CPU MPI | Test powiązania |
+| fdm_mpi_llg_contract | `backends/fdm/tests/mpi_llg_cases.hpp` | `run` | Sprawdza różne powiązania i odrzucenie wywołane na jednej randze. | FDM CPU MPI | Test kontraktu |
 | fdm_mpi_grid | `backends/fdm/cpu/distributed/grid.cpp` | `build_grid_partition` | Validates and partitions global XY cells with full Z columns. | FDM CPU MPI candidate | Single host, 1–4 ranks |
 | fdm_mpi_halo | `backends/fdm/cpu/distributed/halo.cpp` | `begin_halo` | Posts face-neighbor stage transfers on the dedicated communicator. | FDM CPU MPI candidate | Single host, 1–4 ranks |
 | fdm_mpi_exchange | `backends/fdm/cpu/distributed/exchange.cpp` | `ExchangeOperator::apply` | Computes owned face fields and single-counted local exchange energy. | FDM CPU MPI candidate | Single host, 1–4 ranks |
+| fdm_mpi_llg | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::rk4` | Collective projected RK4 with stage-specific exchange and final observables. | FDM CPU MPI candidate | Focused 2/3-rank serial comparison pending |
+| fdm_mpi_rk45 | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::rk45` | Projected embedded attempt with maximum vector error and atomic commit. | FDM CPU MPI candidate | Focused rejection tests pending |
+| fdm_mpi_film_average | `backends/fdm/cpu/distributed/newell.cpp` | `film_average` | Całkuje jądro filmu kwadraturą dla różnic współrzędnych komórek. | FDM CPU MPI | Kwalifikacja wymagana |
+| fdm_mpi_film_oracle | `backends/fdm/tests/mpi_demag_oracle.hpp` | `film_tensor` | Integruje jądro filmu niezależną kwadraturą Gaussa–Legendre’a. | FDM CPU MPI test | Kontrola liczbowa |
+| fdm_mpi_demag_oracle | `backends/fdm/tests/mpi_demag_oracle.hpp` | `newell_tensor` | Test-only compensated Newell cell-pair tensor. | FDM CPU MPI test | Numerical qualification pending |
+| fdm_mpi_demag_ring | `backends/fdm/tests/mpi_demag_oracle.hpp` | `ring_field` | Streams source blocks for small-grid test convolution. | FDM CPU MPI test | Numerical qualification pending |
 | fdm_mpi_test | `backends/fdm/tests/mpi_exchange.cpp` | `main` | Compares local fields and global energy with a serial face reference. | FDM CPU MPI candidate | Single host, 1–4 ranks |
 | t0_plan_0 | `packages/fullmag-py/src/fullmag/model/geometry.py` | `class Cylinder` | długości i kierunek | Python | kontrakt źródłowy |
 | t0_plan_1 | `crates/fullmag-plan/src/geometry.rs` | `cylinder_half_extents` | normalizacja i obwiednia | FDM CPU i GPU | kontrakt źródłowy |

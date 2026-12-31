@@ -340,6 +340,58 @@ void test_striding_and_block_mean_downsampling() {
     std::cout << "[PASS] Striding (::2) + block-mean downsampling (32x32 -> 8x8) backend=" << out.telemetry.backend_label << "\n";
 }
 
+void test_dispersion_y_only_grid() {
+    const size_t nt = 64, ny = 32, nc = 3, nf = nt / 2 + 1;
+    const double dt = 2.0e-12, dy = 5.0e-9;
+    const double f0 = 5.0 / (nt * dt), k0 = 2.0 * kPi * 4.0 / (ny * dy);
+    std::vector<double> data(nt * ny * nc, 0.0);
+    for (size_t t = 0; t < nt; ++t) {
+        for (size_t y = 0; y < ny; ++y) {
+            data[(t * ny + y) * nc + 2] = std::cos(k0 * dy * y - 2.0 * kPi * f0 * dt * t);
+        }
+    }
+    fullmag_pp_dispersion_req_v1 req{};
+    req.grid.nt = nt;
+    req.grid.nz = 1;
+    req.grid.ny = ny;
+    req.grid.nx = 1;
+    req.grid.nc = nc;
+    req.grid.dt_s = dt;
+    req.grid.dx_m = 2.0e-9;
+    req.grid.dy_m = dy;
+    req.grid.dz_m = 3.0e-9;
+    req.pre = default_pre();
+    req.dim_mode = 1;
+    req.axis_angle_deg = 90.0;
+    req.space_window_kind = FULLMAG_PP_WINDOW_HANN;
+    req.k_zero_pad_factor = 1;
+    req.orth_avg_mode = FULLMAG_PP_ORTH_INCOHERENT_POWER;
+    req.data = data.data();
+    fullmag_pp_device_info_v1 info{};
+    fullmag_pp_device_info(&info, nullptr, 0);
+    std::vector<double> reference;
+    for (auto device : {FULLMAG_PP_DEVICE_CPU, FULLMAG_PP_DEVICE_GPU}) {
+        if (device == FULLMAG_PP_DEVICE_GPU && !info.has_cuda) continue;
+        req.device_policy = device;
+        std::vector<double> freqs(nf), psd(nf), k(ny), heat(nf * ny);
+        fullmag_pp_dispersion_out_v1 out{};
+        out.frequencies_hz = freqs.data();
+        out.psd = psd.data();
+        out.k1_axis_rad_per_m = k.data();
+        out.heatmap_2d = heat.data();
+        char error[256] = {};
+        const auto status = fullmag_pp_dispersion(&req, &out, error, sizeof(error));
+        require(status == FULLMAG_PP_OK, std::string("Y-only dispersion failed: ") + error);
+        require(out.nk1 == ny, "Y-only grid must retain all spatial bins");
+        const auto peak = std::max_element(heat.begin(), heat.end());
+        const size_t index = static_cast<size_t>(peak - heat.begin());
+        require(*peak > 0.0 && std::abs(freqs[index / ny] - f0) < 1.0, "Incorrect +f bin");
+        require(std::abs(k[index % ny] - k0) < 1.0, "Incorrect signed +ky bin");
+        if (device == FULLMAG_PP_DEVICE_CPU) reference = heat;
+        else require(max_abs_diff(reference, heat) < 1.0e-8 * *peak, "Y-only CUDA parity failed");
+    }
+}
+
 void test_dispersion_1d_2d_and_folding() {
     // Right-propagating spin wave cos(k0*x - 2*pi*f0*t) -> MUST peak at (+k0, +f0)!
     const size_t nt = 64, nz = 1, ny = 8, nx = 32, nc = 3;
@@ -715,6 +767,7 @@ int main() {
     test_method1_vs_method2_and_gpu_parity();
     test_gpu_tiled_streaming_parity();
     test_striding_and_block_mean_downsampling();
+    test_dispersion_y_only_grid();
     test_dispersion_1d_2d_and_folding();
     test_fem_dispersion_cublas_parity();
     test_als_baseline_1d_and_2d();

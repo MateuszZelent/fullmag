@@ -5,7 +5,9 @@ import type {
   AnalyzeSpatialCapabilities,
   AnalyzeSplitMode,
   AnalyzeViewSurface,
+  SolverResultStageNode,
 } from "@/kernel/analysis";
+import { studyResultCacheKey } from "@/kernel/api/studyResultPlayback";
 
 export interface AnalyzeTopBarSurfaceOption {
   readonly id: AnalyzeViewSurface;
@@ -74,18 +76,28 @@ export function formatAnalyzeModuleFallbackLabel(moduleId: AnalyzeModuleId): str
 }
 
 export function resolveAnalyzeTopBarState(
-  state: Pick<AnalysisContextState, "activeModuleId" | "viewSurface" | "splitMode">,
+  state: Pick<AnalysisContextState, "activeModuleId" | "viewSurface" | "splitMode"> &
+    Partial<Pick<AnalysisContextState, "activeResultFieldRef">>,
   manifest?: Pick<AnalyzeModuleManifest, "id" | "label" | "spatialCapabilities"> | null,
+  stage?: SolverResultStageNode | null,
 ): ResolvedAnalyzeTopBarState {
   const caps = manifest?.spatialCapabilities ?? DEFAULT_SPATIAL_CAPABILITIES;
+  const field = state.activeResultFieldRef;
+  // A saved Study state can be shown by the shared spatial viewer independently
+  // of the scalar chart module. Do not opt unrelated traces or split views in.
+  const pinnedField = state.activeModuleId === "analysis.time-traces" &&
+    stage?.isArchiveBacked && stage.studyStageResult?.supports_magnetization_input &&
+    field?.sourceKind === "saved-field" && field.sourceId === stage.sourceId &&
+    field.studyStageResult && studyResultCacheKey(field.studyStageResult) === studyResultCacheKey(stage.studyStageResult);
   const activeModuleLabel =
     manifest?.label?.trim() || formatAnalyzeModuleFallbackLabel(state.activeModuleId);
 
   const surfaceButtons: ResolvedTopBarButtonState<AnalyzeViewSurface>[] =
     ANALYZE_VIEW_SURFACE_ITEMS.map((item) => {
-      const disabled =
+      const disabled = !pinnedField && (
         (item.id === "analyze-2d" && !caps.supports2D) ||
-        (item.id === "analyze-3d" && !caps.supports3D);
+        (item.id === "analyze-3d" && !caps.supports3D)
+      );
       return {
         ...item,
         pressed: state.viewSurface === item.id,

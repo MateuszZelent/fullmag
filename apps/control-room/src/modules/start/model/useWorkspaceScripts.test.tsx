@@ -114,23 +114,43 @@ describe("workspace hooks", () => {
     expect(hook.current().readOnly).toBe(true);
   });
 
+  it("does not lose a quick return inside the cooldown", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      host.listWorkspace.mockResolvedValue(list(1));
+      await mountScripts();
+      now += 100;
+      await fire(windowListeners, "focus");
+      await act(async () => { await vi.advanceTimersByTimeAsync(650); });
+      expect(host.listWorkspace).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("re-reads on focus, merging focus events closer than 750 ms", async () => {
-    host.listWorkspace.mockResolvedValue(list(1));
-    await mountScripts();
-    expect(host.listWorkspace).toHaveBeenCalledTimes(1);
+    // Date.now is mocked in this suite. Keep the pending 1 ms timeout on a controlled clock too.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      host.listWorkspace.mockResolvedValue(list(1));
+      await mountScripts();
+      expect(host.listWorkspace).toHaveBeenCalledTimes(1);
 
-    now += 749;
-    await fire(windowListeners, "focus");
-    expect(host.listWorkspace).toHaveBeenCalledTimes(1);
+      now += 749;
+      await fire(windowListeners, "focus");
+      expect(host.listWorkspace).toHaveBeenCalledTimes(1);
 
-    now += 1;
-    await fire(windowListeners, "focus");
-    expect(host.listWorkspace).toHaveBeenCalledTimes(2);
+      now += 1;
+      await fire(windowListeners, "focus");
+      expect(host.listWorkspace).toHaveBeenCalledTimes(2);
 
-    // The merge window restarts from the latest read.
-    now += 100;
-    await fire(windowListeners, "focus");
-    expect(host.listWorkspace).toHaveBeenCalledTimes(2);
+      // Reading at the boundary cancels the trailing timer scheduled at 749 ms.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(host.listWorkspace).toHaveBeenCalledTimes(2);
+
+      // The merge window restarts from the latest read.
+      now += 100;
+      await fire(windowListeners, "focus");
+      expect(host.listWorkspace).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
   });
 
   it("re-reads when the document becomes visible, not when it is hidden", async () => {

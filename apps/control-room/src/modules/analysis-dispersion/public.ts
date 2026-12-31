@@ -63,3 +63,10 @@ export {
   type HybridizationColorStops,
   type HybridizationRegime,
 } from "./hybridizationColorScale";
+export {
+  buildDispersionInputBinding,
+  DISPERSION_IFC_MODULE_DESCRIPTOR,
+  resolveDispersionInstanceCapabilities,
+  type DispersionInputOrigin,
+  type DispersionViewCapabilities,
+} from "./dispersionInstanceModel";

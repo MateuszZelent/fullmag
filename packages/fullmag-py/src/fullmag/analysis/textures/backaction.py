@@ -73,7 +73,7 @@ class WaveguideControlRun:
     drive_frequency_hz: float | None = None
     drive_direction: int = 1
     has_pinning_trap: bool = False
-    direct_drive_field_at_core_t: float = 0.0
+    direct_drive_field_at_core_t: float | None = None
 
 
 @dataclass(frozen=True)
@@ -81,8 +81,8 @@ class ControlProtocolAlignmentResult:
     """Synchronized W0-W5 wave-arrival timeline and causal motion difference W4 - W2."""
 
     times_s: NDArray[np.float64]
-    wave_arrival_time_s: float
-    aligned_times_s: NDArray[np.float64]
+    wave_arrival_time_s: float | None
+    aligned_times_s: NDArray[np.float64] | None
     present_cases: tuple[str, ...]
     background_subtracted_incident: NDArray[np.float64] | None
     net_wave_displacement_s_m: NDArray[np.float64] | None
@@ -106,18 +106,29 @@ def align_waveguide_control_protocol(
     if not runs:
         raise ValueError("runs mapping must be non-empty")
 
-    ref_run = runs.get("W4") or runs.get("W1") or next(iter(runs.values()))
+    ref_run = runs.get("W4") or runs.get("W5") or runs.get("W1") or next(iter(runs.values()))
     t = np.asarray(ref_run.times_s, dtype=np.float64)
     if t.ndim != 1 or t.size < 3 or np.any(np.diff(t) <= 0.0):
         raise ValueError("Reference times_s must be strictly increasing with >= 3 samples")
 
+    # Interpolate only inside the common measured interval. np.interp would
+    # otherwise extend endpoint values beyond a control run's recorded time.
+    for key, run in runs.items():
+        rt = np.asarray(run.times_s, dtype=np.float64)
+        if rt.ndim != 1 or len(rt) < 3 or not np.all(np.isfinite(rt)) or np.any(np.diff(rt) <= 0):
+            raise ValueError(f"{key}: control times must be finite and strictly increasing")
+    start = max(float(run.times_s[0]) for run in runs.values())
+    stop = min(float(run.times_s[-1]) for run in runs.values())
+    t = t[(t >= start) & (t <= stop)]
+    if len(t) < 3:
+        raise ValueError("Control runs require at least three samples in their common time interval")
     warnings: list[str] = []
 
     w0 = runs.get("W0")
     w1 = runs.get("W1")
     w2 = runs.get("W2")
     w3 = runs.get("W3")
-    w4 = runs.get("W4")
+    w4 = runs.get("W4") or runs.get("W5")
 
     bg_inc: NDArray[np.float64] | None = None
     if w1 is not None and w1.upstream_probe_signal is not None:
@@ -133,23 +144,22 @@ def align_waveguide_control_protocol(
     if bg_inc is not None and float(np.max(np.abs(bg_inc))) > 0.0:
         env = np.abs(hilbert(bg_inc - np.mean(bg_inc)))
         t_probe_peak = float(t[int(np.argmax(env))])
-        if (
-            upstream_probe_s_m is not None
-            and group_velocity_m_s is not None
-            and abs(group_velocity_m_s) > 0.0
-        ):
+        if (upstream_probe_s_m is not None and group_velocity_m_s is not None
+            and math.isfinite(group_velocity_m_s) and abs(group_velocity_m_s) > 0):
             transit = abs(core_initial_s_m - upstream_probe_s_m) / abs(group_velocity_m_s)
+            arrival_s = t_probe_peak + transit
         else:
-            transit = 0.0
-        arrival_s = t_probe_peak + transit
+            arrival_s = None
+            warnings.append("wave_arrival_uncalibrated_no_group_velocity")
     else:
-        arrival_s = float(t[0])
+        arrival_s = None
         warnings.append("wave_arrival_uncalibrated_no_w1_probe")
 
     if w3 is not None and w3.has_pinning_trap and "W1_trap" not in runs:
         warnings.append("unmatched_w3_pinning_trap")
 
-    if w4 is not None and abs(w4.direct_drive_field_at_core_t) > direct_drive_field_warning_threshold_t:
+    if (w4 is not None and w4.direct_drive_field_at_core_t is not None and
+        abs(w4.direct_drive_field_at_core_t) > direct_drive_field_warning_threshold_t):
         warnings.append("direct_drive_source_field_at_core")
 
     net_ds: NDArray[np.float64] | None = None
@@ -160,30 +170,32 @@ def align_waveguide_control_protocol(
         s4 = np.interp(t, w4.times_s, w4.trajectory_s_m)
         if w2 is not None and w2.trajectory_s_m is not None:
             s2 = np.interp(t, w2.times_s, w2.trajectory_s_m)
-            net_ds = s4 - s2
-        else:
-            net_ds = s4 - s4[0]
-            warnings.append("missing_w2_no_wave_drift_control")
-        net_vs = np.gradient(net_ds, t)
-
-        if w4.trajectory_u_m is not None:
-            u4 = np.interp(t, w4.times_s, w4.trajectory_u_m)
-            if w2 is not None and w2.trajectory_u_m is not None:
+            net_ds = (s4 - s4[0]) - (s2 - s2[0])
+            net_vs = np.gradient(net_ds, t)
+            if w4.trajectory_u_m is not None and w2.trajectory_u_m is not None:
+                u4 = np.interp(t, w4.times_s, w4.trajectory_u_m)
                 u2 = np.interp(t, w2.times_s, w2.trajectory_u_m)
-                net_du = u4 - u2
-            else:
-                net_du = u4 - u4[0]
+                net_du = (u4 - u4[0]) - (u2 - u2[0])
+        else:
+            warnings.append("missing_w2_no_wave_drift_control")
 
     force_ok = bool(
         momentum_flux_balance_verified
-        and ("missing_w2_no_wave_drift_control" not in warnings)
+        and w4 is not None
+        and w4.trajectory_s_m is not None
+        and w4.direct_drive_field_at_core_t is not None
+        and w2 is not None
+        and w2.trajectory_s_m is not None
+        and w1 is not None
+        and w1.upstream_probe_signal is not None
+        and w0 is not None
         and ("direct_drive_source_field_at_core" not in warnings)
     )
 
     return ControlProtocolAlignmentResult(
         times_s=t,
         wave_arrival_time_s=arrival_s,
-        aligned_times_s=t - arrival_s,
+        aligned_times_s=t - arrival_s if arrival_s is not None else None,
         present_cases=tuple(sorted(runs.keys())),
         background_subtracted_incident=bg_inc,
         net_wave_displacement_s_m=net_ds,
@@ -389,11 +401,12 @@ class MovingScatteringBackactionResult:
     is_stationary: bool
     stationary_transmission: NDArray[np.float64] | None
     stationary_reason_code: str | None
-    elastic_power: float
-    sideband_power: float
-    sideband_ratio: float
+    elastic_power: float | None
+    sideband_power: float | None
+    sideband_ratio: float | None
     dominant_sideband_offsets_hz: NDArray[np.float64]
-    frequency_transfer_matrix: NDArray[np.float64]
+    frequency_transfer_matrix: NDArray[np.float64] | None
+    wave_separation_evidence: str = "unavailable"
 
 
 def analyze_moving_texture_scattering(
@@ -422,8 +435,18 @@ def analyze_moving_texture_scattering(
     cs = np.asarray(core_s_m, dtype=np.float64)
 
     nt = len(t)
-    if any(arr.shape != (nt,) for arr in (inc, trans, refl, cs)) or nt < 8:
+    if t.ndim != 1 or any(arr.shape != (nt,) for arr in (inc, trans, refl, cs)) or nt < 8:
         raise ValueError("All signals and core_s_m must be 1D arrays of identical length >= 8")
+    if not all(np.all(np.isfinite(arr)) for arr in (t, inc, trans, refl, cs)):
+        raise ValueError("Times, signals and core positions must be finite")
+    if not math.isfinite(window_duration_s) or window_duration_s <= 0:
+        raise ValueError("window_duration_s must be finite and positive")
+    if window_step_s is not None and (not math.isfinite(window_step_s) or window_step_s <= 0):
+        raise ValueError("window_step_s must be finite and positive")
+    if not math.isfinite(probe_exclusion_margin_m) or probe_exclusion_margin_m < 0:
+        raise ValueError("probe_exclusion_margin_m must be finite and nonnegative")
+    if not math.isfinite(stationarity_cv_max) or stationarity_cv_max < 0:
+        raise ValueError("stationarity_cv_max must be finite and nonnegative")
     diffs = np.diff(t)
     if np.any(diffs <= 0.0):
         raise ValueError("times_s must be strictly increasing")
@@ -436,14 +459,19 @@ def analyze_moving_texture_scattering(
         if np.ndim(core_radius_m) == 0
         else np.asarray(core_radius_m, dtype=np.float64)
     )
-    sep_ok = (
-        np.ones(nt, dtype=np.bool_)
-        if wave_separation_valid is None
-        else np.asarray(wave_separation_valid, dtype=np.bool_)
-    )
+    if cr.shape != (nt,) or not np.all(np.isfinite(cr)) or np.any(cr < 0):
+        raise ValueError("Core radii must be finite, nonnegative and match the time axis")
+    if wave_separation_valid is None:
+        sep_ok = np.zeros(nt, dtype=np.bool_)
+        separation_evidence = "unavailable"
+    else:
+        sep_ok = np.asarray(wave_separation_valid)
+        if sep_ok.shape != (nt,) or sep_ok.dtype.kind != "b":
+            raise ValueError("wave_separation_valid must be a boolean mask matching the time axis")
+        separation_evidence = "operator_declared_mask"
     probes_s = np.asarray(list(probe_positions_s_m), dtype=np.float64)
-    if probes_s.size == 0:
-        raise ValueError("probe_positions_s_m must contain at least one probe station")
+    if probes_s.ndim != 1 or probes_s.size == 0 or not np.all(np.isfinite(probes_s)):
+        raise ValueError("probe_positions_s_m must contain finite probe stations")
 
     n_win = max(4, int(round(window_duration_s / dt)))
     if n_win > nt:
@@ -552,8 +580,9 @@ def analyze_moving_texture_scattering(
             else "non_stationary_scattering"
         )
 
-    # Compute high-resolution elastic vs inelastic sideband spectrum on the longest
-    # contiguous collision-free & separation-valid sample interval (falls back to window PSD if none).
+    # Only accepted windows contribute to scientific estimates. Raw spectrograms
+    # retain all windows alongside their quality flags for diagnostic inspection.
+    accepted_indices = [w.window_index for w in windows_meta if w.accepted]
     sample_valid = (
         np.min(np.abs(cs[:, None] - probes_s[None, :]) - cr[:, None], axis=1)
         >= probe_exclusion_margin_m
@@ -563,75 +592,60 @@ def analyze_moving_texture_scattering(
     for idx_s, ok_flag in enumerate(sample_valid):
         if ok_flag and cur_s0 is None:
             cur_s0 = idx_s
-        elif (not ok_flag) and cur_s0 is not None:
+        elif not ok_flag and cur_s0 is not None:
             if idx_s - cur_s0 > best_s1 - best_s0:
                 best_s0, best_s1 = cur_s0, idx_s
             cur_s0 = None
-    if cur_s0 is not None and (nt - cur_s0 > best_s1 - best_s0):
+    if cur_s0 is not None and nt - cur_s0 > best_s1 - best_s0:
         best_s0, best_s1 = cur_s0, nt
 
-    if best_s1 - best_s0 >= max(16, n_win):
-        n_seg = best_s1 - best_s0
-        w_seg = 0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(n_seg, dtype=np.float64) / float(n_seg))
-        w_seg /= float(np.mean(w_seg))
-        tr_seg = trans[best_s0:best_s1]
-        psd_freqs = np.fft.rfftfreq(n_seg, d=dt)
-        eval_psd = np.abs(np.fft.rfft((tr_seg - np.mean(tr_seg)) * w_seg) * (2.0 / float(n_seg))) ** 2
-    else:
-        accepted_indices = [w.window_index for w in windows_meta if w.accepted]
-        psd_freqs = freqs
-        eval_psd = (
-            np.mean(trans_spec[accepted_indices], axis=0)
-            if accepted_indices
-            else np.mean(trans_spec, axis=0)
-        )
-
-    df_psd = float(psd_freqs[1] - psd_freqs[0]) if len(psd_freqs) > 1 else 1.0
-    f_car = (
-        float(carrier_frequency_hz)
-        if carrier_frequency_hz is not None
-        else float(psd_freqs[int(np.argmax(eval_psd))])
-    )
-    half_bw = (
-        float(carrier_half_bandwidth_hz)
-        if carrier_half_bandwidth_hz is not None
-        else 1.6 * df_psd
-    )
-    carrier_mask = np.abs(psd_freqs - f_car) <= half_bw
-    sideband_mask = (~carrier_mask) & (psd_freqs > 0.0)
-
-    elastic_p = float(np.sum(eval_psd[carrier_mask]))
-    sideband_p = float(np.sum(eval_psd[sideband_mask]))
-    tot_p = elastic_p + sideband_p
-    sb_ratio = sideband_p / tot_p if tot_p > 0.0 else 0.0
-
-    sb_indices = np.flatnonzero(sideband_mask)
-    if sb_indices.size:
-        # Pick local spectral peaks in sideband region so Hann neighbor bins don't duplicate one peak
-        peak_candidates: list[int] = []
-        for idx_b in sb_indices:
-            left_ok = idx_b == 0 or eval_psd[idx_b] >= eval_psd[idx_b - 1]
-            right_ok = idx_b == len(eval_psd) - 1 or eval_psd[idx_b] >= eval_psd[idx_b + 1]
-            if left_ok and right_ok:
-                peak_candidates.append(int(idx_b))
-        cand_arr = np.asarray(peak_candidates if peak_candidates else sb_indices, dtype=np.int64)
-        order_sb = cand_arr[np.argsort(eval_psd[cand_arr])[::-1][:top_sidebands]]
-        sb_offsets = psd_freqs[order_sb] - f_car
-    else:
-        sb_offsets = np.zeros(0, dtype=np.float64)
-
-    # Input-output frequency transfer matrix M(f_out, f_in) on STFT window frequency grid
-    accepted_indices = [w.window_index for w in windows_meta if w.accepted]
-    mean_tr_win = (
-        np.mean(trans_spec[accepted_indices], axis=0)
-        if accepted_indices
-        else np.mean(trans_spec, axis=0)
-    )
-    c_bin = int(np.argmin(np.abs(freqs - f_car)))
-    transfer_mat = np.zeros((nf, nf), dtype=np.float64)
-    tot_win_p = float(np.sum(mean_tr_win))
-    if tot_win_p > 0.0:
-        transfer_mat[:, c_bin] = mean_tr_win / tot_win_p
+    elastic_p: float | None = None
+    sideband_p: float | None = None
+    sb_ratio: float | None = None
+    sb_offsets = np.zeros(0, dtype=np.float64)
+    transfer_mat: NDArray[np.float64] | None = None
+    if accepted_indices:
+        if best_s1 - best_s0 >= max(16, n_win):
+            n_seg = best_s1 - best_s0
+            w_seg = 0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(n_seg) / n_seg)
+            w_seg /= float(np.mean(w_seg))
+            tr_seg = trans[best_s0:best_s1]
+            psd_freqs = np.fft.rfftfreq(n_seg, d=dt)
+            eval_psd = np.abs(np.fft.rfft((tr_seg - np.mean(tr_seg)) * w_seg) * (2.0 / n_seg)) ** 2
+        else:
+            psd_freqs = freqs
+            eval_psd = np.mean(trans_spec[accepted_indices], axis=0)
+        f_car = (float(carrier_frequency_hz) if carrier_frequency_hz is not None
+                 else float(psd_freqs[int(np.argmax(eval_psd))]))
+        df_psd = float(psd_freqs[1] - psd_freqs[0]) if len(psd_freqs) > 1 else 1.0
+        half_bw = float(carrier_half_bandwidth_hz) if carrier_half_bandwidth_hz is not None else 1.6 * df_psd
+        carrier_mask = np.abs(psd_freqs - f_car) <= half_bw
+        sideband_mask = (~carrier_mask) & (psd_freqs > 0.0)
+        elastic_p = float(np.sum(eval_psd[carrier_mask]))
+        sideband_p = float(np.sum(eval_psd[sideband_mask]))
+        total = elastic_p + sideband_p
+        sb_ratio = sideband_p / total if total > 0.0 else None
+        indices = np.flatnonzero(sideband_mask)
+        if indices.size:
+            peaks = [int(i) for i in indices if
+                     (i == 0 or eval_psd[i] >= eval_psd[i-1]) and
+                     (i == len(eval_psd)-1 or eval_psd[i] >= eval_psd[i+1])]
+            candidates = np.asarray(peaks if peaks else indices, dtype=np.int64)
+            order = candidates[np.argsort(eval_psd[candidates])[::-1][:top_sidebands]]
+            sb_offsets = psd_freqs[order] - f_car
+        # A single measured input cannot identify a general frequency-transfer
+        # matrix. Report only a driven carrier column when input is narrowband.
+        if carrier_frequency_hz is not None:
+            c_bin = int(np.argmin(np.abs(freqs - carrier_frequency_hz)))
+            inc_p = np.mean([
+                np.abs(np.fft.rfft((inc[i:i+n_win] - np.mean(inc[i:i+n_win])) * w_hann) * scale) ** 2
+                for i in (starts[j] for j in accepted_indices)
+            ], axis=0)
+            carrier_region = np.abs(freqs - carrier_frequency_hz) <= (carrier_half_bandwidth_hz or 1.6 * (freqs[1] - freqs[0]))
+            total_input = float(np.sum(inc_p[1:]))
+            if inc_p[c_bin] > 1e-24 and total_input > 0 and float(np.sum(inc_p[carrier_region])) >= 0.95 * total_input:
+                transfer_mat = np.full((nf, nf), np.nan, dtype=np.float64)
+                transfer_mat[:, c_bin] = np.mean(trans_spec[accepted_indices], axis=0) / inc_p[c_bin]
 
     return MovingScatteringBackactionResult(
         frequencies_hz=freqs,
@@ -646,4 +660,5 @@ def analyze_moving_texture_scattering(
         sideband_ratio=sb_ratio,
         dominant_sideband_offsets_hz=sb_offsets,
         frequency_transfer_matrix=transfer_mat,
+        wave_separation_evidence=separation_evidence,
     )

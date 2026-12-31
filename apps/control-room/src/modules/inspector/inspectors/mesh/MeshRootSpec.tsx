@@ -21,6 +21,7 @@ import {
   type InspectorSpec,
   type InspectorTone,
 } from "@/modules/inspector/shared";
+import { hasExplicitDomainMesh } from "@/shared/domain/mesh/meshPreflightChecks";
 import { Button } from "@/shared/ui/Button";
 
 import { FdmMeshWorkflowCard } from "../../panels/mesh-details/FdmMeshWorkflowCard";
@@ -116,6 +117,8 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
     asNumber(asRecord(scene.data)?.revision) ??
     asNumber(asRecord(scene.data)?.scene_revision);
   const manifestSourceRev = asNumber(asRecord(manifest.data)?.source_scene_revision);
+  const manifestValidatedRev =
+    asNumber(asRecord(manifest.data)?.validated_for_scene_revision) ?? manifestSourceRev;
   const resolvedCounts = resolveMeshTopologyCounts(manifest.data?.topology_counts);
   const femElements =
     resolvedCounts?.element_count ??
@@ -155,6 +158,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
   );
 
   const spec = useMemo<InspectorSpec<MeshRootDraft>>(() => {
+    const imported = hasExplicitDomainMesh(scene.data);
     const resolveGridShape = (draft: MeshRootDraft) =>
       resolveEffectiveFdmGridShape(scene.data, draft);
     const runBuildFdmGrid = async (draft: MeshRootDraft, base: MeshRootDraft) => {
@@ -246,19 +250,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
         );
       }
     };
-    const requestBuildFemMesh = (sourceDetail: string, actionLabel: string) => {
-      if (manifest.data) {
-        setPendingRebuild({
-          actionLabel,
-          lane: "fem",
-          onConfirm: () => runBuildFemMesh(sourceDetail),
-          summary:
-            femElements !== null && femElements !== undefined
-              ? `${femElements.toLocaleString("en-US")} elements`
-              : null,
-        });
-        return;
-      }
+    const requestBuildFemMesh = (sourceDetail: string) => {
       void runBuildFemMesh(sourceDetail);
     };
     return {
@@ -310,7 +302,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
             return { label: "Ready", tone: "ok" };
           }
           if (!manifest.data) return { label: "Not built", tone: "neutral" };
-          if (sceneRev !== null && manifestSourceRev !== null && manifestSourceRev < sceneRev) {
+          if (sceneRev !== null && manifestValidatedRev !== null && manifestValidatedRev < sceneRev) {
             return { label: "Stale", tone: "warn" };
           }
           return { label: "Ready", tone: "ok" };
@@ -370,8 +362,8 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
           },
           {
             id: "hmax",
-            label: "Global h_max",
-            value: formatLengthSmart(draft.hmaxM),
+            label: imported ? "Source" : "Global h_max",
+            value: imported ? "Mesh file" : formatLengthSmart(draft.hmaxM),
           },
         ];
       },
@@ -415,18 +407,18 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
           }
         } else if (
           sceneRev !== null &&
-          manifestSourceRev !== null &&
-          manifestSourceRev < sceneRev
+          manifestValidatedRev !== null &&
+          manifestValidatedRev < sceneRev
         ) {
           list.push({
             id: "fem-stale-mesh",
             quickFix: {
               label: "Rebuild Mesh",
               onApply: () => {
-                requestBuildFemMesh("mesh.root.notice", "Rebuild Mesh");
+                requestBuildFemMesh("mesh.root.notice");
               },
             },
-            text: `Geometry or mesh policy changed since scene revision ${manifestSourceRev} (current revision ${sceneRev}). Rebuild mesh before running solvers.`,
+            text: `Geometry or mesh policy changed since scene revision ${manifestValidatedRev} (current revision ${sceneRev}). Rebuild mesh before running solvers.`,
             title: "Shared-domain mesh is stale",
             tone: "warn",
           });
@@ -486,7 +478,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
               wide: true,
             },
           ],
-          showWhen: (d) => d.lane === "fem",
+          showWhen: (d) => d.lane === "fem" && !imported,
           summary: () => (manifest.data ? "Shared-domain mesh built" : "Follow steps 1 → 6"),
           title: "FEM mesh workflow",
         },
@@ -658,34 +650,31 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
           defaultOpen: true,
           footer: (ctx) => (
             <div className="flex flex-wrap gap-2">
+              {!imported && (
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="secondary"
+                  onClick={() => {
+                    ctx.patchDraft(
+                      buildEffectiveFemDefaultsPatch(
+                        sharedPolicy.data,
+                        universePolicy.data,
+                        baseline.hmaxM,
+                      ),
+                    );
+                    setFemDefaultsLoaded(true);
+                  }}
+                >
+                  Load Effective Defaults
+                </Button>
+              )}
               <Button
                 size="sm"
                 type="button"
                 variant="secondary"
                 onClick={() => {
-                  ctx.patchDraft(
-                    buildEffectiveFemDefaultsPatch(
-                      sharedPolicy.data,
-                      universePolicy.data,
-                      baseline.hmaxM,
-                    ),
-                  );
-                  setFemDefaultsLoaded(true);
-                }}
-              >
-                Load Effective Defaults
-              </Button>
-              <Button
-                size="sm"
-                type="button"
-                variant="secondary"
-                onClick={() => {
-                  requestBuildFemMesh(
-                    "mesh.root.footer",
-                    manifest.data
-                      ? "Rebuild Shared-Domain Mesh"
-                      : "Build Shared-Domain Mesh",
-                  );
+                  requestBuildFemMesh("mesh.root.footer");
                 }}
               >
                 {manifest.data
@@ -696,7 +685,13 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
           ),
           icon: Ruler,
           id: "fem-sizing",
-          rows: [
+          rows: imported ? [
+            {
+              type: "custom",
+              wide: true,
+              render: () => <p>The file defines the mesh. CAD sizing does not change imported cells.</p>,
+            },
+          ] : [
             {
               defaultDisplayUnit: "nm",
               key: "hmaxM",
@@ -772,6 +767,16 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
               type: "number",
             },
             {
+              hint: "Set geometry and magnetization orders separately in Study → Execution.",
+              key: "order",
+              label: "Connectivity order",
+              options: [
+                { label: "P1 Linear (1)", value: "1" },
+                { disabledReason: "Quadratic connectivity is unavailable.", label: "Legacy order (2)", value: "2" },
+              ],
+              type: "select",
+            },
+            {
               key: "optimizeQuality",
               label: "Optimize tetrahedral quality",
               structural: true,
@@ -782,17 +787,21 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
               label: "Gmsh optimizer",
               options: [
                 { label: "Netgen", value: "Netgen" },
-                { label: "HighOrder", value: "HighOrder" },
+                { disabledReason: "HighOrder requires quadratic connectivity.", label: "HighOrder", value: "HighOrder" },
                 { label: "Relocate3D", value: "Relocate3D" },
               ],
               showWhen: (d) => d.optimizeQuality,
               type: "select",
+              validate: (val, _d) =>
+                val === "HighOrder"
+                  ? "HighOrder requires quadratic connectivity. Select Netgen or Relocate3D."
+                  : null,
             },
           ],
           showWhen: (d) => d.lane === "fem",
-          summary: (d) =>
+          summary: (d) => imported ? "Mesh file" :
             `h_min ${formatLengthSmart(d.hminM)} → h_max ${formatLengthSmart(d.hmaxM)}`,
-          title: "Global FEM sizing & narrow-region resolution",
+          title: imported ? "Imported mesh" : "Global FEM sizing & narrow-region resolution",
         },
       ],
       details: () => [
@@ -823,6 +832,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
             ? hasAuthoredFdmSizing
               ? "FDM grid sizing matches session policy"
               : "Review cell size Δ and click Apply Grid Sizing or Build Structured Grid"
+            : imported ? "Build reads the attached mesh file"
             : femDefaultsLoaded
               ? "Effective FEM defaults loaded — click Apply to persist shared-domain policy"
               : "FEM shared-domain policy is up to date",
@@ -862,7 +872,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
     hasAuthoredFdmSizing,
     kernel,
     manifest.data,
-    manifestSourceRev,
+    manifestValidatedRev,
     persistFdmDiscretizationPolicy,
     scene.data,
     sceneRev,

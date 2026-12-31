@@ -395,6 +395,8 @@ def _export_global_mesh_state(problem: Problem) -> dict[str, object]:
             _number_or_none(adaptive_mesh.get("error_tolerance"))
         ),
     }
+    if use_declared_defaults and default_mesh.get("source"):
+        mesh_state["source"] = str(default_mesh["source"])
     if has_shell_profile(mesh_workflow):
         mesh_state["build_requested"] = bool(default_mesh.get("build_requested"))
     pairs = mesh_options.get("periodic_pair_ids") or default_mesh.get("periodic_pair_ids")

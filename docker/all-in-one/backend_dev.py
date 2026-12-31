@@ -43,6 +43,8 @@ except ImportError:  # pragma: no cover - direct backend images are Linux
     fcntl = None  # type: ignore[assignment]
 
 import backend_candidate_retirement as candidate_retirement
+import backend_package_aliases as package_aliases
+import backend_package_profile as package_policy
 from backend_source import (
     BackendSourceError,
     _live_non_runtime,
@@ -525,7 +527,7 @@ def _fsync_owned_tree(
     _fsync_directory(path, name)
 
 
-def _ensure_package_development_root(output: Path) -> Path:
+def _ensure_package_development_root(output: Path, *, pending: Path | None = None) -> Path:
     """Create and validate the private control tree inside the package mount."""
 
     output = _ensure_directory(output, "backend output")
@@ -554,7 +556,7 @@ def _ensure_package_development_root(output: Path) -> Path:
     except OSError as error:
         _fail(f"cannot inspect backend package development control directory: {error}")
     for entry in entries:
-        if entry.name not in allowed:
+        if entry.name not in allowed and entry != pending:
             _fail(f"backend package development control has an unknown entry: {entry.name}")
         metadata = entry.lstat()
         if stat.S_ISLNK(metadata.st_mode):
@@ -1128,6 +1130,22 @@ def _make_shadow_source_read_only(workspace: Path, expected: Mapping[str, Mappin
         os.chmod(directory, 0o555)
 
 
+def _sync_workspace_filesystem(workspace: Path) -> None:
+    """Flush just the build filesystem before publishing the ready marker."""
+    import ctypes
+
+    fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        syncfs = ctypes.CDLL(None, use_errno=True).syncfs
+        syncfs.argtypes = [ctypes.c_int]
+        syncfs.restype = ctypes.c_int
+        if syncfs(fd) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(workspace))
+    finally:
+        os.close(fd)
+
+
 def _sync_live_source_tree(
     source_root: Path,
     git_common_root: Path,
@@ -1185,8 +1203,8 @@ def _sync_live_source_tree(
 
     # Avoid thousands of sequential per-file fsync flushes on virtualized ext4
     # volumes: OWNER_MARKER is already persisted as "preparing" above, so one
-    # batched os.sync() before flipping it to "ready" preserves crash safety.
-    defer_file_sync = hasattr(os, "sync")
+    # batched syncfs() before flipping it to "ready" preserves crash safety.
+    defer_file_sync = sys.platform == "linux"
     ensured_target_dirs: set[Path] = set()
     mutated = 0
     copied_count = 0
@@ -1251,7 +1269,7 @@ def _sync_live_source_tree(
     _make_shadow_source_read_only(workspace, expected)
     if mutated > 0 and defer_file_sync:
         try:
-            os.sync()
+            _sync_workspace_filesystem(workspace)
         except OSError as error:
             _fail(f"cannot flush synchronized live source tree: {error}")
     _write_json(marker_path, {
@@ -1439,7 +1457,9 @@ def _remove_generated_build_output(
         _remove_owned_tree(child)
 
 
-def _stage_tree_inventory(stage: Path) -> tuple[set[str], set[str]]:
+def _stage_tree_inventory(
+    stage: Path, *, exclude_development_control: bool = False
+) -> tuple[set[str], set[str]]:
     """Inventory the already verified extraction and reject links/specials."""
 
     files: set[str] = set()
@@ -1458,6 +1478,10 @@ def _stage_tree_inventory(stage: Path) -> tuple[set[str], set[str]]:
                 _fail(f"extracted source contains a link or reparse point: {child}")
             child_relative = relative / child.name
             key = child_relative.as_posix()
+            if exclude_development_control and key == PACKAGE_DEVELOPMENT_DIRNAME:
+                if not stat.S_ISDIR(metadata.st_mode):
+                    _fail("published package control entry is not a directory")
+                continue
             if child_relative.parts[0] in PERSISTENT_WORKSPACE_DIRS:
                 _fail(f"extracted source attempts to replace persistent mount: {key}")
             if stat.S_ISDIR(metadata.st_mode):
@@ -1673,20 +1697,10 @@ PACKAGE_LIBRARY_PREFIXES = ("libfullmag_fdm.so", "libfullmag_fem.so", "libfullma
 
 
 def _resolve_package_library_alias(source_lib: Path, child: Path) -> Path:
-    if child.parent != source_lib or not any(
-        child.name.startswith(prefix) for prefix in PACKAGE_LIBRARY_PREFIXES
-    ):
-        _fail(f"package contains an unsupported symlink: {child}")
     try:
-        target = child.resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        _fail(f"package library symlink cannot be resolved: {child}: {error}")
-    if target == source_lib or source_lib not in target.parents:
-        _fail(f"package library symlink escapes its lib directory: {child}")
-    metadata = target.lstat()
-    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
-        _fail(f"package library symlink target is not a regular file: {child}")
-    return target
+        return package_aliases.resolve_sibling(sys.modules[__name__], source_lib, child)
+    except OSError as error:
+        _fail(f"cannot resolve private SONAME alias {child}: {error}")
 
 
 def _copy_package_tree(source: Path, destination: Path) -> None:
@@ -1962,9 +1976,11 @@ def _write_json(path: Path, value: Mapping[str, Any], name: str) -> None:
     parent = _ensure_directory(path.parent, f"{name} parent")
     data = _canonical(value)
     temporary = parent / f".{path.name}.{os.getpid()}.tmp"
+    created = None
     try:
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
         try:
+            created = os.fstat(descriptor)
             view = memoryview(data)
             while view:
                 written = os.write(descriptor, view)
@@ -1974,10 +1990,14 @@ def _write_json(path: Path, value: Mapping[str, Any], name: str) -> None:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        if not os.path.samestat(created, temporary.lstat()):
+            _fail(f"temporary file changed while publishing {name}")
         os.replace(temporary, path)
+        _fsync_directory(parent, f"{name} parent")
     except OSError as error:
         try:
-            temporary.unlink()
+            if created is not None and os.path.samestat(created, temporary.lstat()):
+                temporary.unlink()
         except OSError:
             pass
         _fail(f"cannot publish {name}: {error}")
@@ -2093,11 +2113,54 @@ def _cargo_home(build_root: Path) -> str:
     return value
 
 
+# Both the strict package receipt and the observational projection bind these
+# process inputs. Do not copy private compiler paths into the receipt.
+DEV_PREBUILT_DIRECTORIES = (
+    "FULLMAG_FDM_LIB_DIR", "FULLMAG_FEM_LIB_DIR", "FULLMAG_POSTPROCESS_LIB_DIR",
+)
+DEV_COMPILER_FLAGS = (
+    "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS", "CPPFLAGS",
+    "LDFLAGS", "CMAKE_BUILD_TYPE", "CUDAHOSTCXX", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
+)
+DEV_BUILD_ENVIRONMENT = (
+    *DEV_COMPILER_FLAGS,
+    "SOURCE_DATE_EPOCH", "FULLMAG_BUILD_VERSION", "FULLMAG_LLG_RK45_CONFIGURATION_SHA256",
+    "FULLMAG_SOURCE_GIT_COMMIT", "FULLMAG_SOURCE_SNAPSHOT_SHA256", "FULLMAG_SOURCE_WORKTREE_STATE",
+    "FULLMAG_CMAKE", "FULLMAG_FDM_ENABLE_MPI", "FULLMAG_FDM_ENABLE_MKL",
+    "FULLMAG_FEM_WITH_MKL", "FULLMAG_FEM_DEPENDENCY_PREFIX", "FULLMAG_CUDSS_ROOT",
+    *DEV_PREBUILT_DIRECTORIES,
+    "FULLMAG_DOCKER_DEVICE_ACCESS", "CUDACXX", "MKLROOT", "CC", "CXX", "AR", "PATH",
+    "CMAKE_PREFIX_PATH", "CMAKE_TOOLCHAIN_FILE", "CUDA_HOME", "CUDA_PATH", "CUDAFLAGS",
+    "CMAKE_GENERATOR", "PKG_CONFIG_PATH", "PETSC_DIR", "PETSC_ARCH", "SLEPC_DIR",
+    "CPATH", "LIBRARY_PATH", "LD_LIBRARY_PATH", "FULLMAG_ENABLE_NVTX",
+    "CARGO_BUILD_TARGET", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "RUSTC_BOOTSTRAP",
+    "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN",
+)
+
+
+def _dev_environment_sha256() -> str:
+    # Empty overrides can have different semantics from absent variables.
+    inputs = {key: os.environ.get(key) for key in DEV_BUILD_ENVIRONMENT}
+    for key, value in os.environ.items():
+        if key.startswith("CARGO_PROFILE_BACKEND_DEV_") or (
+            key.startswith("CARGO_TARGET_") and key.endswith(("_RUSTFLAGS", "_LINKER"))
+        ):
+            inputs[key] = value
+    return _sha256_bytes(_canonical(inputs))
+
+
 def _build_environment(
     workspace: Path, build_root: Path, native: Mapping[str, Any], jobs: int,
     cargo_profile: str = BACKEND_CARGO_PROFILE,
 ) -> dict[str, str]:
     cargo_profile = _validate_cargo_profile(cargo_profile)
+    if cargo_profile == BACKEND_CARGO_PROFILE:
+        # A directory name cannot pin the contents of an external prebuilt
+        # library. The DEV publisher must build its own native backends.
+        for key in DEV_PREBUILT_DIRECTORIES:
+            if key in os.environ:
+                _fail(f"unverified {key} override in managed DEV package build")
     # Keep native CMake state in the already cache-key-scoped Cargo target
     # volume.  The stable crate-shaped directories preserve Makefile's
     # existing library discovery globs while keeping FDM and FEM caches
@@ -2168,6 +2231,15 @@ def _build_environment(
         }
     )
     if cargo_profile == BACKEND_CARGO_PROFILE:
+        # The native link and contract run happen before entrypoint preflight.
+        # libCEED needs the image-owned driver ABI even on a CPU-only host.
+        if environment.get("FULLMAG_DOCKER_DEVICE_ACCESS") == "cpu":
+            import entrypoint
+
+            try:
+                entrypoint._configure_device_access(environment)
+            except RuntimeError as error:
+                _fail(str(error))
         architectures = _dev_cuda_architectures()
         if architectures is None:
             _fail(f"DEV compilation requires {DEV_CUDA_ARCHITECTURES_ENV} from the managed launcher")
@@ -2289,14 +2361,14 @@ def _validated_package(
 
 
 def _assert_exact_backup_inventory(
-    root: Path, receipt: Mapping[str, Any], name: str
+    root: Path, receipt: Mapping[str, Any], name: str, *, metadata_file: str = "rotation.json"
 ) -> None:
     """Reject unrecorded package files before an obsolete backup is removed."""
 
     artifacts = receipt.get("artifacts")
     if not isinstance(artifacts, list):
         _fail(f"{name} receipt artifact inventory is invalid")
-    allowed_files = {"backend-build-receipt.json", "rotation.json"}
+    allowed_files = {"backend-build-receipt.json", metadata_file}
     for index, artifact in enumerate(artifacts):
         if not isinstance(artifact, Mapping) or not isinstance(artifact.get("path"), str):
             _fail(f"{name} receipt artifact {index} has no safe path")
@@ -2390,6 +2462,8 @@ def _expected_backend_build_identity(cargo_profile: str) -> dict[str, Any]:
 
     cargo_profile = _validate_cargo_profile(cargo_profile)
     return {
+        **({"package_profile": package_policy.baseline(), "dev_environment_sha256": _dev_environment_sha256()}
+           if cargo_profile == BACKEND_CARGO_PROFILE else {}),
         "cargo_profile": cargo_profile,
         "cargo_target_profile_dir": cargo_profile,
         "mode": "cuda-fem-gpu",
@@ -2398,6 +2472,13 @@ def _expected_backend_build_identity(cargo_profile: str) -> dict[str, Any]:
         "fem_gpu_required": True,
         "libceed_required": True,
     }
+
+
+def _dev_package_profile(toolchain: Mapping[str, Any], architectures: str | None) -> dict[str, Any]:
+    try:
+        return package_policy.resolve(toolchain, architectures)
+    except package_policy.PackageProfileError as error:
+        _fail(str(error))
 
 
 def _runtime_source_digest(capsule: Mapping[str, Any]) -> str:
@@ -2520,6 +2601,13 @@ def _package_matches_source_identity(
         return False
     if receipt.get("toolchain") != dict(toolchain):
         return False
+    # Historical receipts predate the optional DEV packing policy. Only
+    # the original baseline can admit their unmodified diagnostics.
+    if cargo_profile == BACKEND_CARGO_PROFILE and (
+        build.get("package_profile", package_policy.baseline())
+        != _dev_package_profile(toolchain, _dev_cuda_architectures())
+    ):
+        return False
     expected_build = _expected_backend_build_identity(cargo_profile)
     if not all(build.get(field) == expected_build[field] for field in BACKEND_BUILD_IDENTITY_FIELDS):
         return False
@@ -2560,6 +2648,13 @@ def _package_matches_fresh_live_manifest(
         toolchain,
         cargo_profile,
         required_native_contracts=required_native_contracts,
+    ):
+        return False
+    # Missing proof is a cache miss, even for private or legacy packages.
+    # Retention continues to validate historical receipts on their own terms.
+    if cargo_profile == BACKEND_CARGO_PROFILE and (
+        any(key in os.environ for key in DEV_PREBUILT_DIRECTORIES)
+        or receipt["build"].get("dev_environment_sha256") != _dev_environment_sha256()
     ):
         return False
     if os.environ.get("FULLMAG_SHARED_BACKEND_STORE"):
@@ -2713,8 +2808,8 @@ def _clear_rotation_journal(rotation: Mapping[str, Any]) -> None:
     _fsync_directory(path.parent, "backend package development control directory")
 
 
-def _read_rotation_journal(output: Path, control_root: Path) -> dict[str, Any] | None:
-    path = control_root / PACKAGE_ROTATION_JOURNAL_NAME
+def _read_rotation_journal(output: Path, control_root: Path, *, pending: Path | None = None) -> dict[str, Any] | None:
+    path = pending or control_root / PACKAGE_ROTATION_JOURNAL_NAME
     try:
         metadata = path.lstat()
     except FileNotFoundError:
@@ -3054,6 +3149,50 @@ def _rotation_children(
     )
 
 
+def _metadata_temporary(rotation: Mapping[str, Any], children: set[str]) -> str | None:
+    """A synced metadata file can precede its rename in a prepared rotation."""
+    if rotation.get("state") != "prepared" or "rotation.json" in children:
+        return None
+    extras = children - set(rotation["old_children"])
+    if len(extras) == 1:
+        name, = extras
+        if re.fullmatch(r"\.rotation\.json\.[1-9][0-9]{0,9}\.tmp", name):
+            return name
+    return None
+
+
+def _finish_rotation_metadata(root: Path, temporary: str, expected: Mapping[str, Any]) -> None:
+    """Publish only the canonical bytes bound to both verified generations."""
+    import ctypes
+
+    path = root / temporary
+    data, owner = _read_regular(path, "pending rotation metadata", 1024 * 1024)
+    if (data != _canonical(expected) or owner.st_nlink != 1 or owner.st_uid != os.geteuid()
+            or stat.S_IMODE(owner.st_mode) & ~0o660):
+        _fail("pending rotation metadata temporary differs from its journal or owner")
+    # Never overwrite a rotation.json that appeared during verification.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        _fail("atomic no-replace rotation recovery is unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    try:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            current = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+            if _file_signature(current) != _file_signature(owner):
+                _fail("pending rotation metadata temporary changed before recovery")
+            if rename(directory, os.fsencode(temporary), directory, b"rotation.json", 1) != 0:
+                _fail("cannot publish recovered rotation metadata without replacing another file")
+            os.fsync(directory)
+            if not os.path.samestat(owner, os.stat("rotation.json", dir_fd=directory, follow_symlinks=False)):
+                _fail("recovered rotation metadata identity changed")
+        finally:
+            os.close(directory)
+    except OSError as error:
+        _fail(f"cannot recover rotation metadata: {error}")
+
+
 def _rotation_validate_full(
     root: Path,
     name: str,
@@ -3074,15 +3213,19 @@ def _rotation_validate_full(
     )
     if _sha256_bytes(receipt_bytes) != expected_sha256 or set(children) != expected_children:
         _fail(f"{name} differs from the pending rotation receipt")
-    identity_names = expected_children - ({"rotation.json"} if backup else set())
+    temporary = _metadata_temporary(rotation, expected_children) if backup else None
+    identity_names = expected_children - ({temporary or "rotation.json"} if backup else set())
     _rotation_validate_identity_map(root, identity_names, identity, name)
-    if candidate:
+    if candidate or output:
         _assert_direct_candidate_inventory(
-            root, receipt["artifacts"], include_receipt=True
+            root, receipt["artifacts"], include_receipt=True, published=output
         )
     if backup:
         metadata_path = root / "rotation.json"
         expected = _rotation_metadata_document(rotation)
+        if temporary is not None:
+            _assert_exact_backup_inventory(root, receipt, name, metadata_file=temporary)
+            _finish_rotation_metadata(root, temporary, expected)
         try:
             metadata_path.lstat()
         except FileNotFoundError:
@@ -3106,14 +3249,24 @@ def _rotation_remove_empty_backup(rotation: Mapping[str, Any]) -> None:
     if children is None:
         return
     if children == {"rotation.json"}:
+        metadata_path = backup / "rotation.json"
+        before = metadata_path.lstat()
         observed, _ = _read_json(
-            backup / "rotation.json", "pending backend package rotation metadata", 1024 * 1024
+            metadata_path, "pending backend package rotation metadata", 1024 * 1024
         )
         if observed != _rotation_metadata_document(rotation):
             _fail("pending backend package rotation metadata differs before cleanup")
+        if _file_signature(metadata_path.lstat()) != _file_signature(before):
+            _fail("pending backend package rotation metadata changed before cleanup")
+        metadata_path.unlink()
     elif children:
         _fail("pending backend package backup is not empty")
-    _remove_owned_tree(backup)
+    try:
+        # Never recursively remove a backup after checking its inventory.
+        # An entry added since that check makes rmdir fail and is preserved.
+        backup.rmdir()
+    except OSError as error:
+        _fail(f"pending backend package backup cannot be removed: {error}")
     _fsync_directory(backup.parent, "backend package backup directory")
 
 
@@ -3142,7 +3295,8 @@ def _rotation_validate_partitions(
         if backup is not None
         else None
     )
-    backup_payload = (backup_children or set()) - {"rotation.json"}
+    temporary = _metadata_temporary(rotation, backup_children or set())
+    backup_payload = (backup_children or set()) - {temporary or "rotation.json"}
     if output_children - old_names - new_names:
         _fail("pending rotation has unknown current children")
     if candidate_children is not None and candidate_children - new_names:
@@ -3231,13 +3385,82 @@ def _rotation_validate_partitions(
 
     moved_old = {name for name, location in old_locations.items() if location == "backup"}
     moved_new = {name for name, location in new_locations.items() if location == "output"}
+    if temporary is not None and (moved_old != old_names or moved_new != new_names):
+        _fail("rotation metadata temporary precedes a complete package transfer")
     return moved_old, moved_new, output_children, candidate_children, backup_children
 
 
-def _recover_pending_package_rotation(output: Path, control_root: Path, build_root: Path) -> None:
+def _recover_package_start(
+    output: Path, build_root: Path, *, recover_provenance: bool = False
+) -> Path:
+    """Run only under the runtime build lock. Maintenance must still refuse temporaries."""
+    control = output / PACKAGE_DEVELOPMENT_DIRNAME
+    _assert_no_links(output, "backend package output")
+    pending = None
+    if control.exists() or control.is_symlink():
+        _assert_no_links(control, "backend package development control directory")
+        for item in control.iterdir():
+            if re.fullmatch(r"\.rotation\.pending\.json\.[1-9][0-9]*\.tmp", item.name):
+                if pending is not None:
+                    _fail("multiple pending rotation journal temporaries")
+                pending = item
+    if pending is None:
+        control = _ensure_package_development_root(output)
+        _recover_pending_package_rotation(
+            output, control, build_root, recover_provenance=recover_provenance
+        )
+    else:
+        _ensure_package_development_root(output, pending=pending)
+        _recover_pending_package_rotation(
+            output, control, build_root, pending=pending, recover_provenance=recover_provenance
+        )
+    return control
+
+
+def _recover_published_runtime_provenance(
+    output: Path,
+    current: Mapping[str, Any],
+    previous: Mapping[str, Any] | None,
+    old_sha256: str | None,
+    new_sha256: str,
+) -> None:
+    """Finish provenance while the verified rotation journal still proves both trees."""
+    module = sys.modules[__name__]
+    existing = _snapshot_bound_provenance()
+    if existing is not None:
+        try:
+            candidate_retirement._current_provenance_hash(module, output, current, new_sha256)
+            return
+        except BackendBuildError:
+            if previous is None or old_sha256 is None:
+                _fail("pending rotation runtime provenance is not bound to a verified generation")
+        candidate_retirement._current_provenance_hash(module, output, previous, old_sha256)
+    elif previous is not None:
+        _fail("pending rotation has no provenance for its verified predecessor")
+    _publish_runtime_provenance(output, recovering=True, previous=existing)
+    _fsync_directory(PROVENANCE_PATH.parent, "recovered runtime provenance directory")
+    candidate_retirement._current_provenance_hash(module, output, current, new_sha256)
+
+
+def _recover_pending_package_rotation(
+    output: Path, control_root: Path, build_root: Path, *, pending: Path | None = None,
+    recover_provenance: bool = False,
+) -> None:
     """Recover one exact journaled rotation while the runtime lock is held."""
 
     rotation = _read_rotation_journal(output, control_root)
+    temporary_owner = None
+    if pending is not None:
+        state = "prepared" if rotation is None else "committed"
+        if rotation is None:
+            rotation = _read_rotation_journal(output, control_root, pending=pending)
+        if rotation is None or rotation["state"] != "prepared":
+            _fail("pending journal temporary has no matching prepared state")
+        data, temporary_owner = _read_regular(pending, "pending journal temporary", 1024 * 1024)
+        if (data != _canonical(_rotation_journal_document(rotation, state))
+                or temporary_owner.st_uid != os.geteuid() or temporary_owner.st_nlink != 1
+                or stat.S_IMODE(temporary_owner.st_mode) & ~0o660):
+            _fail("pending journal temporary differs from the rotation or owner")
     if rotation is None:
         return
     candidate = Path(str(rotation["candidate"]))
@@ -3251,17 +3474,40 @@ def _recover_pending_package_rotation(output: Path, control_root: Path, build_ro
     old_sha256 = rotation.get("old_receipt_sha256")
     new_sha256 = str(rotation["new_receipt_sha256"])
 
+    if pending is not None:
+        if state == "prepared" and (moved_old or moved_new or backup_children is not None):
+            _fail("unpublished journal temporary has unexpected moves")
+        if state == "committed" and (moved_old != old_names or moved_new != new_names):
+            _fail("commit journal temporary precedes a complete transfer")
+
+    def finish_journal():
+        if pending is not None:
+            if _file_signature(pending.lstat()) != _file_signature(temporary_owner):
+                _fail("pending journal temporary changed during recovery")
+            if pending != Path(rotation["journal"]):
+                pending.unlink()
+                _fsync_directory(control_root, "backend package development control directory")
+        _clear_rotation_journal(rotation)
+
     # A complete successor in output plus a complete old rollback in backup is
     # the only published state.  Candidate marker cleanup is then the final
     # idempotent step; no payload is removed from an unknown location.
     if moved_new == new_names and moved_old == old_names:
+        current, _ = _rotation_validate_full(
+            output,
+            "published backend package",
+            rotation,
+            new_sha256,
+            new_names,
+            rotation["new_identity"],
+            output=True,
+        )
+        previous = None
         if old_names:
             if backup is None:
                 _fail("published pending rotation has no verified rollback namespace")
-            backup_expected = old_names | (
-                {"rotation.json"} if backup_children and "rotation.json" in backup_children else set()
-            )
-            _rotation_validate_full(
+            backup_expected = old_names | (backup_children or set())
+            previous, _ = _rotation_validate_full(
                 backup,
                 "pending backend package backup",
                 rotation,
@@ -3272,15 +3518,6 @@ def _recover_pending_package_rotation(output: Path, control_root: Path, build_ro
             )
         elif backup_children:
             _fail("first published pending rotation has an unexpected backup")
-        current, _ = _rotation_validate_full(
-            output,
-            "published backend package",
-            rotation,
-            new_sha256,
-            new_names,
-            rotation["new_identity"],
-            output=True,
-        )
         if candidate.exists() or candidate.is_symlink():
             if candidate_children:
                 _fail("published pending candidate still contains payload")
@@ -3291,12 +3528,17 @@ def _recover_pending_package_rotation(output: Path, control_root: Path, build_ro
                     _canonical(current["artifacts"])
                 ):
                     _fail("published pending candidate marker differs from current package")
+        if recover_provenance:
+            _recover_published_runtime_provenance(output, current, previous, old_sha256, new_sha256)
+        if candidate.exists() or candidate.is_symlink():
             _finalize_published_candidate(candidate, rotation)
-        _clear_rotation_journal(rotation)
+        finish_journal()
         return
 
     # No payload moved: this is the prepared journal state.  Validate both
-    # complete generations, then retire only the exact owned candidate/backup.
+    # complete generations. Leave the intact ready candidate for the existing
+    # startup recovery and retirement protocol after journal removal. Recursive
+    # deletion here can strand a partial candidate on the next interruption.
     if not moved_old and not moved_new:
         if candidate_children is None:
             _fail("unpublished pending rotation lost its candidate")
@@ -3322,10 +3564,8 @@ def _recover_pending_package_rotation(output: Path, control_root: Path, build_ro
             rotation["new_identity"],
             candidate=True,
         )
-        _remove_owned_tree(candidate)
-        _fsync_directory(candidate.parent, "backend package candidate directory")
         _rotation_remove_empty_backup(rotation)
-        _clear_rotation_journal(rotation)
+        finish_journal()
         return
 
     # Every other partition is a crash during old->backup or candidate->output.
@@ -3363,8 +3603,6 @@ def _recover_pending_package_rotation(output: Path, control_root: Path, build_ro
         rotation["new_identity"],
         candidate=True,
     )
-    _remove_owned_tree(candidate)
-    _fsync_directory(candidate.parent, "backend package candidate directory")
     _rotation_remove_empty_backup(rotation)
     _clear_rotation_journal(rotation)
 
@@ -4017,10 +4255,16 @@ def _flatten_package_library_aliases(root: Path) -> None:
     metadata = library_root.lstat()
     if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
         _fail("direct backend package library directory is unsafe")
+    # Resolve the original chain first so flattening cannot hide a bad edge.
+    aliases = []
     for child in sorted(library_root.iterdir(), key=lambda path: path.name):
-        if not child.is_symlink():
-            continue
-        source = _resolve_package_library_alias(library_root, child)
+        if child.name not in package_aliases.LIBRARIES:
+            _fail(f"unknown direct native library name: {child.name}")
+        if child.is_symlink():
+            aliases.append((child, _resolve_package_library_alias(library_root, child)))
+        elif not child.is_file() or child.lstat().st_nlink != 1:
+            _fail("direct native Make output is not one private regular file")
+    for child, source in aliases:
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=f".{child.name}.flatten-", dir=library_root
         )
@@ -4089,15 +4333,19 @@ def _assert_direct_candidate_inventory(
     records: list[dict[str, Any]],
     *,
     include_receipt: bool = False,
+    published: bool = False,
 ) -> None:
-    """Reject Make leftovers before the candidate can enter package rotation."""
+    """Reject unrecorded payloads before rotation or journal replay."""
 
     optional_files = set(PACKAGE_CANDIDATE_OPTIONAL_FILES)
+    if published:
+        optional_files.discard(PACKAGE_CANDIDATE_MARKER)
+        optional_files.add("bin/fullmag")
     if include_receipt:
         optional_files.add("backend-build-receipt.json")
     allowed_files = set(optional_files)
     allowed_files.update(str(record["path"]) for record in records)
-    actual_files, actual_directories = _stage_tree_inventory(root)
+    actual_files, actual_directories = _stage_tree_inventory(root, exclude_development_control=published)
     allowed_directories: set[str] = set()
     for relative in allowed_files:
         parts = PurePosixPath(relative).parts
@@ -4132,12 +4380,7 @@ def _known_failed_candidate_path(relative: str) -> bool:
         }
     if not relative.startswith("lib/") or "/" in relative[4:]:
         return False
-    return bool(
-        re.fullmatch(
-            r"libfullmag_(?:fdm|fem|postprocess)\.so(?:\.[A-Za-z0-9._-]+)?",
-            relative[4:],
-        )
-    )
+    return relative[4:] in package_aliases.LIBRARIES
 
 
 def _shared_restore_inventory_is_known(candidate: Path, intent: Mapping[str, Any]) -> bool:
@@ -5985,25 +6228,28 @@ def _shared_package_identity(manifest: Path, toolchain: Mapping[str, Any], archi
     # The commit and native snapshot are compiled into fullmag-build-info.
     # Never relabel a package from another commit as a newly compiled binary.
     helpers = {}
-    names = ("backend_dev.py", "backend_source.py", "backend_shared_store.py", "backend_shared_recovery.py", "backend_group_cache_cleanup.py")
+    names = ("backend_dev.py", "backend_source.py", "backend_dev_inputs.py", "backend_shared_store.py",
+             "backend_shared_recovery.py", "backend_group_cache_cleanup.py",
+             "backend_package_profile.py", "backend_package_metrics.py", "backend_package_aliases.py")
     if required_native_contracts:
         names += ("backend_native_contracts.py",)
     for name in names:
         helpers[name] = _sha256_file(Path(__file__).with_name(name), "trusted builder helper")[0]
-    return {
+    identity = {
         **({"native_contracts": list(required_native_contracts)} if required_native_contracts else {}),
         "runtime_source_digest": _runtime_source_digest(capsule),
         "resolved_commit": capsule["resolved_commit"],
         "native_source_identity": native,
         "toolchain": dict(toolchain),
         "build": {**_expected_backend_build_identity(BACKEND_CARGO_PROFILE),
-                  "cuda_architectures": architectures},
+                  "cuda_architectures": architectures,
+                  "package_profile": _dev_package_profile(toolchain, architectures)},
         "builder_helpers": helpers,
-        "compiler_environment": {key: os.environ.get(key, "") for key in (
-            "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS", "CPPFLAGS",
-            "LDFLAGS", "CMAKE_BUILD_TYPE", "CUDAHOSTCXX", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
-        )},
+        "compiler_environment": {key: os.environ.get(key, "") for key in DEV_COMPILER_FLAGS},
     }
+    if approval := package_aliases.approval(identity):
+        identity["soname_aliases"] = approval
+    return identity
 
 
 def _cleanup_group_build_outputs(workspace: Path, *, phase: str) -> dict[str, Any]:
@@ -6056,11 +6302,11 @@ def _prepare_with_shared_package(
     identity = _shared_package_identity(Path(args.manifest), toolchain, architectures,
         **({"required_native_contracts": required_contracts} if required_contracts else {}))
     try:
-        store = shared.Store(Path(configured))
+        store = shared.Store(Path(configured), reference_index=_package_references())
         alias = store.private_alias(PACKAGE_ROOT, output, os.environ.get("FULLMAG_SHARED_BACKEND_GROUP", ""))
         _log_phase("shared-package", "waiting", key=shared.key_for(identity))
         with store.claim(identity) as entry:
-            cached = entry.read()
+            cached = entry.lookup_exact()
             if cached is not None:
                 producer = cached["receipt"]
                 if (not _package_matches_fresh_live_manifest(producer, Path(args.manifest), toolchain, BACKEND_CARGO_PROFILE,
@@ -6083,6 +6329,8 @@ def _prepare_with_shared_package(
                 document, raw = _read_json(Path(args.manifest), "shared package consumer manifest", 64 * 1024 * 1024)
                 capsule, native, _, live_hash = _validate_live_manifest(document)
                 receipt = dict(producer)
+                # The local publisher proof never transfers with shared payloads.
+                receipt.pop("dev_git_index_origin", None)
                 receipt["operation"] = "direct-compose-cache-reuse"
                 receipt["source"] = {
                     "manifest_sha256": _sha256_bytes(raw), "source_mode": LIVE_SOURCE_MODE,
@@ -6102,6 +6350,7 @@ def _prepare_with_shared_package(
                 _write_candidate_marker(output, PACKAGE_ROOT, build_root, state="ready", records=records)
                 _log_phase("shared-package", "hit", key=entry.key)
                 return 0
+            entry.require_publication_slot()
             if on_actual_build is None:
                 result = _prepare_locked(args, build_root, output, jobs, toolchain, direct_install_root)
             else:
@@ -6130,7 +6379,11 @@ def _prepare_with_shared_package(
                     receipt, Path(args.manifest), toolchain, BACKEND_CARGO_PROFILE,
                     **({"required_native_contracts": required_contracts} if required_contracts else {})):
                     _fail("shared package producer receipt identity does not match its claimed source")
+                if _git_index_reuse() and not required_contracts:
+                    import backend_dev_inputs
+                    backend_dev_inputs.bind_index_origin(sys.modules[__name__], Path(args.manifest), receipt, identity)
                 _write_json(output / "backend-build-receipt.json", receipt, "shared package producer receipt")
+                package_aliases.transact(sys.modules[__name__], PACKAGE_ROOT, build_root, output, receipt)
                 entry.publish(alias, receipt)
                 _log_phase("shared-package", "published", key=entry.key)
             return result
@@ -6181,6 +6434,9 @@ def _prepare_locked(
         _fail("native contract qualification requires the backend-dev profile")
     # _requested_native_contracts already validates one allowlisted selector.
     environment = _build_environment(workspace, build_root, native, jobs, cargo_profile)
+    package_profile = (_dev_package_profile(toolchain, environment.get("FULLMAG_CUDA_ARCHITECTURES"))
+                       if direct_install else None)
+    package_policy.configure_make(environment, package_profile)
     # These selectors and paths are internal Make inputs. Never trust inherited
     # values from the host or Compose environment.
     environment.pop("FULLMAG_INTERNAL_NATIVE_CONTRACTS", None)
@@ -6232,6 +6488,14 @@ def _prepare_locked(
         _fail(f"canonical Make target failed with exit code {return_code}")
     if source_mode == LIVE_SOURCE_MODE:
         _verify_shadow_source(workspace, capsule)
+    # Make finishes link and RPATH operations. Verify the private outputs
+    # before contract checks, final hashing, sealing and package publication.
+    if package_profile and package_profile["name"] == package_policy.COMPACT:
+        _validate_candidate_marker(output, PACKAGE_ROOT, build_root, state="building")
+        try:
+            package_policy.validate_linked_candidate(output, REQUIRED_PACKAGE_PATHS)
+        except package_policy.PackageProfileError as error:
+            _fail(str(error))
     native_contract_report = None
     if required_contracts:
         _flatten_package_library_aliases(output)
@@ -6278,6 +6542,7 @@ def _prepare_locked(
         package_root=PACKAGE_ROOT if direct_install else None,
         build_root=build_root if direct_install else None,
         cuda_architectures=environment.get("FULLMAG_CUDA_ARCHITECTURES"),
+        package_profile=package_profile,
         **({"native_contract_report": native_contract_report} if native_contract_report is not None else {}),
     )
     if direct_install:
@@ -6308,6 +6573,7 @@ def _publish_completed_build(
     build_root: Path | None = None,
     cuda_architectures: str | None = None,
     native_contract_report: Mapping[str, Any] | None = None,
+    package_profile: Mapping[str, Any] | None = None,
 ) -> int:
     """Publish verified artifacts after the canonical Make invocation succeeded."""
     started = time.monotonic()
@@ -6353,14 +6619,9 @@ def _publish_completed_build(
             for lane in LANES
         },
         "build": {
-            "cargo_profile": cargo_profile,
-            "cargo_target_profile_dir": cargo_profile,
-            "mode": "cuda-fem-gpu",
-            "features": ["cuda", "fem-gpu", "stage-autosave-hdf5"],
-            "fullmag_build_cpu_only": False,
-            "fem_gpu_required": True,
-            "libceed_required": True,
+            **_expected_backend_build_identity(cargo_profile),
             "make_log": "direct-backend-build.log",
+            **({"package_profile": dict(package_profile)} if package_profile is not None else {}),
             # Informational: DEV packages may target only the local GPU.
             "cuda_architectures": cuda_architectures,
         },
@@ -6429,13 +6690,9 @@ def _capture_start_manifest(args: argparse.Namespace, build_root: Path) -> Path:
     return manifest
 
 
-def _publish_runtime_provenance(output: Path) -> None:
-    """Publish the source identity consumed by runtime-service before exec."""
-
+def _runtime_provenance_record(output: Path, receipt: Mapping[str, Any], receipt_bytes: bytes) -> dict[str, Any]:
+    """Derive the exact runtime identity from the original publication."""
     receipt_path = output / "backend-build-receipt.json"
-    receipt, receipt_bytes = _read_json(
-        receipt_path, "backend build receipt", 8 * 1024 * 1024
-    )
     if receipt.get("schema") != RECEIPT_SCHEMA or receipt.get("state") != "succeeded":
         _fail("cannot publish runtime provenance from an unsuccessful build receipt")
     source = receipt.get("source")
@@ -6468,7 +6725,7 @@ def _publish_runtime_provenance(output: Path) -> None:
         and record["path"].startswith("bin/")
         and isinstance(record.get("sha256"), str)
     }
-    provenance: dict[str, Any] = {
+    return {
         "schema": "fullmag.docker-all-image.v1",
         "state": "succeeded",
         "image_id": runtime_image_id,
@@ -6497,6 +6754,40 @@ def _publish_runtime_provenance(output: Path) -> None:
         "backend_build_receipt_schema": receipt.get("schema"),
         "build_receipt_sha256": _sha256_bytes(receipt_bytes),
     }
+
+
+def _publish_runtime_provenance(
+    output: Path, *, recovering: bool = False, previous: bytes | None = None
+) -> None:
+    """Publish the source identity consumed by runtime-service before exec."""
+    receipt, receipt_bytes = _read_json(
+        output / "backend-build-receipt.json", "backend build receipt", 8 * 1024 * 1024
+    )
+    provenance = _runtime_provenance_record(output, receipt, receipt_bytes)
+    if recovering and _snapshot_bound_provenance() != previous:
+        _fail("runtime provenance changed since verifying the previous generation")
+    if recovering and PROVENANCE_PATH in {
+        Path("/build/provenance.json"), BACKEND_CONTROL_ROOT / "runtime-provenance.json"
+    }:
+        # A restarted container may reuse the publisher PID. Only complete a
+        # single-link temporary matching the verified journal and package byte for byte.
+        temporary = PROVENANCE_PATH.with_name(f".{PROVENANCE_PATH.name}.{os.getpid()}.tmp")
+        if os.path.lexists(temporary):
+            data, metadata = _read_regular(temporary, "pending runtime provenance", 8 * 1024 * 1024)
+            if (metadata.st_nlink != 1 or data != _canonical(provenance)
+                    or metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & ~0o660):
+                _fail("pending runtime provenance differs from the verified generation")
+            descriptor = _open_regular(temporary, "pending runtime provenance", len(data))
+            try:
+                if _file_signature(os.fstat(descriptor)) != _file_signature(metadata):
+                    _fail("pending runtime provenance changed before sync")
+                os.fsync(descriptor)
+                if _file_signature(temporary.lstat()) != _file_signature(metadata):
+                    _fail("pending runtime provenance changed before publication")
+                os.replace(temporary, PROVENANCE_PATH)
+            finally:
+                os.close(descriptor)
+            return
     _write_bound_json(PROVENANCE_PATH, provenance, "runtime provenance")
 
 
@@ -6576,6 +6867,20 @@ def _restore_bound_provenance(data: bytes) -> None:
     _write_bound_bytes(PROVENANCE_PATH, data, "runtime provenance rollback")
 
 
+def _record_dev_inputs_shadow(manifest, toolchain, previous, selected, decision, contracts) -> None:
+    """Observe a completed v1 decision. This helper never gates serving or reuse."""
+    if os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") != "group-volume-v1":
+        return
+    try:
+        import backend_dev_inputs
+        backend_dev_inputs.record(
+            sys.modules[__name__], manifest, toolchain, previous, selected, decision, contracts)
+    except Exception as error:
+        # Keep the verified package and bound provenance even if telemetry is
+        # unavailable, stale, malformed or the private control volume is full.
+        _log_phase("dev-inputs-shadow", "unavailable", error=type(error).__name__)
+
+
 def _start(args: argparse.Namespace) -> int:
     """Build and hand off to the API in this same backend container."""
 
@@ -6612,8 +6917,7 @@ def _start(args: argparse.Namespace) -> int:
     # build lock after execvpe.  A failed build therefore cannot start API.
     with _runtime_build_lock(build_root):
         try:
-            control_root = _ensure_package_development_root(output)
-            _recover_pending_package_rotation(output, control_root, build_root)
+            control_root = _recover_package_start(output, build_root, recover_provenance=True)
             previous_receipt: tuple[dict[str, Any], bytes, dict[str, tuple[int, int, int, int, int]]] | None
             existing_children = _package_children(
                 output,
@@ -6664,18 +6968,30 @@ def _start(args: argparse.Namespace) -> int:
                 )
             elif _candidate_retirement_entries(control_root) != [promotion_spec.candidate]:
                 _fail("ready candidate staging changed before promotion")
-            if (
+            exact = (
                 promotion_spec is None
                 and previous_receipt is not None
                 and _package_matches_fresh_live_manifest(
                     previous_receipt[0], start_args.manifest, toolchain, cargo_profile,
                     **({"required_native_contracts": required_contracts} if required_contracts else {})
                 )
-            ):
-                _log_phase("start", "cache-hit", source="verified-package")
+            )
+            staged = False
+            if (not exact and promotion_spec is None and not ready_retirements and previous_receipt is not None
+                    and not required_contracts and group_storage and _git_index_reuse()):
+                import backend_dev_inputs
+                staged = backend_dev_inputs.confirm_index_reuse(
+                    sys.modules[__name__], start_args.manifest, toolchain, *previous_receipt[:2],
+                    lambda: _capture_start_manifest(args, build_root))
+            if exact or staged:
+                _log_phase("start", "cache-hit", **({"reason": "git-index"} if staged else {}))
                 provenance_before = _snapshot_bound_provenance()
                 provenance_publish_started = True
-                _publish_runtime_provenance(output)
+                _publish_runtime_provenance(output, recovering=True, previous=provenance_before)
+                if exact:
+                    _record_dev_inputs_shadow(
+                        start_args.manifest, toolchain, previous_receipt, previous_receipt[:2],
+                        "cache-hit", required_contracts)
                 _log_phase("start", "handoff", cache="hit")
                 return _serve([])
             if promotion_spec is None:
@@ -6769,6 +7085,9 @@ def _start(args: argparse.Namespace) -> int:
             _publish_runtime_provenance(output)
             publication_committed = True
             _finalize_published_candidate(candidate, rotation)
+            _record_dev_inputs_shadow(
+                start_args.manifest, toolchain, previous_receipt, (_candidate_receipt, candidate_receipt_bytes),
+                "recovery" if promotion_spec is not None else "published", required_contracts)
             candidate = None
             journal_cleared = True
             try:
@@ -7211,8 +7530,33 @@ def _serve(extra: list[str]) -> int:
     return 0
 
 
+def _git_index_reuse() -> bool:
+    value = os.environ.get("FULLMAG_DEV_GIT_INDEX_REUSE", "0")
+    if value not in ("0", "1"):
+        _fail("invalid DEV Git index reuse mode")
+    return value == "1"
+
+
+def _package_references() -> bool:
+    value = os.environ.get("FULLMAG_DEV_PACKAGE_REFERENCES", "0")
+    if value not in ("0", "1"):
+        _fail("invalid shared package reference mode")
+    return value == "1"
+
+
+def _shared_gc_preview() -> bool:
+    value = os.environ.get("FULLMAG_DEV_SHARED_GC_PREVIEW", "0")
+    if value not in ("0", "1"):
+        _fail("invalid shared GC preview mode")
+    return value == "1"
+
+
 def _maintain_packages(args) -> int:
     """Explicit maintenance: preserve current/direct rollback, never gate startup."""
+    references = _package_references()
+    preview = _shared_gc_preview()
+    if preview and not os.environ.get("FULLMAG_SHARED_BACKEND_STORE"):
+        _fail("shared GC preview requires a managed package store")
     if args.max_shared_entries < 0 or args.max_shared_bytes < 0:
         _fail("shared cache limits must be nonnegative")
     output, build_root = PACKAGE_ROOT, BUILD_ROOT
@@ -7221,14 +7565,21 @@ def _maintain_packages(args) -> int:
         if (control / PACKAGE_ROTATION_JOURNAL_NAME).exists():
             _fail("package rotation is pending; retention refused")
         receipt, raw, _ = _validated_package(output, "current backend package", exclude_development_control=True)
-        cache_identity = (
-            _backend_cache_receipt()
-            if os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") == "group-volume-v1"
-            else None
-        )
-        _retain_package_backups(
-            output, control, receipt, raw, cache_identity=cache_identity
-        )
+        current = _sha256_bytes(raw)
+        retry_shared = args.retry_current == current
+        compiler_result = None
+        if not retry_shared:
+            cache_identity = (
+                _backend_cache_receipt()
+                if os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") == "group-volume-v1"
+                else None
+            )
+            _retain_package_backups(output, control, receipt, raw, cache_identity=cache_identity)
+            from backend_compiler_cache import BackendCompilerCacheError, collect as collect_compiler_cache
+            try:
+                compiler_result = collect_compiler_cache(build_root / "workspace")
+            except BackendCompilerCacheError as error:
+                _fail(str(error))
         shared_result = None
         configured = os.environ.get("FULLMAG_SHARED_BACKEND_STORE", "")
         if configured:
@@ -7236,22 +7587,23 @@ def _maintain_packages(args) -> int:
             if configured != str(shared.ROOT):
                 _fail("shared package maintenance requires the fixed managed volume")
             try:
-                shared_result = shared.Store(Path(configured)).collect(
-                    max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes)
+                shared_result = shared.Store(
+                    Path(configured), existing_only=preview, reference_index=references
+                ).collect(
+                    max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes,
+                    bounded=True, preview=preview)
             except shared.StoreBusy as error:
                 shared_result = {"state": "deferred-busy", "reason": str(error)}
             except shared.StoreError as error:
                 _fail(str(error))
-        from backend_compiler_cache import BackendCompilerCacheError, collect as collect_compiler_cache
-        try:
-            compiler_result = collect_compiler_cache(build_root / "workspace")
-        except BackendCompilerCacheError as error:
-            _fail(str(error))
-        print(json.dumps({"schema": "fullmag.package-maintenance.v1", "state": "succeeded",
-                  "current_receipt_sha256": _sha256_bytes(raw),
+        deferred = (shared_result or {}).get("state") == "deferred-busy"
+        print(json.dumps({"schema": "fullmag.package-maintenance.v1",
+                  "state": "deferred-busy" if deferred else "succeeded",
+                  "current_receipt_sha256": current, "local_rechecked": not retry_shared,
+                  "package_references": references,
                   "retained": ["current", "direct-rollback"], "shared_cache": shared_result,
                   "compiler_cache": compiler_result}, sort_keys=True))
-    return 0
+    return 75 if deferred else 0
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -7279,6 +7631,9 @@ def _parser() -> argparse.ArgumentParser:
     # image.  The optional path is retained as a bootstrap compatibility
     # argument for older Compose metadata; it is never the restart source of
     # truth.  Archive ``prepare``/``build`` keep their required manifest.
+    start.add_argument("--preview-shared-gc", action="store_true")
+    start.add_argument("--package-references", action="store_true")
+    start.add_argument("--git-index-reuse", action="store_true")
     start.add_argument("--manifest", type=Path)
     start.add_argument("--source-root", default=Path("/opt/fullmag/source"), type=Path)
     start.add_argument(
@@ -7293,8 +7648,11 @@ def _parser() -> argparse.ArgumentParser:
                        choices=tuple(sorted(backend_native_contracts.ALLOWED_CONTRACTS)),
                        help="require an allowlisted native contract before package publication and API start")
     maintenance = subparsers.add_parser("maintain-packages", help="retain current/direct rollback and bound shared package cache")
+    maintenance.add_argument("--retry-current", help=argparse.SUPPRESS)
     maintenance.add_argument("--max-shared-entries", type=int, default=8)
     maintenance.add_argument("--max-shared-bytes", type=int, default=64 * 1024**3)
+    trial = subparsers.add_parser("measure-package", help="measure a private copy of the current DEV package")
+    trial.add_argument("--profile", required=True, choices=(package_policy.BASELINE, package_policy.CANDIDATE))
     subparsers.add_parser("serve", help="serve the receipt-validated package")
     return parser
 
@@ -7307,9 +7665,20 @@ def main(argv: list[str] | None = None) -> int:
             if extra:
                 parser.error(f"unexpected arguments for {args.operation}: {' '.join(extra)}")
             return _prepare(args)
+        if args.operation == "measure-package":
+            if extra:
+                parser.error("unexpected package trial arguments")
+            import backend_package_trial
+            return backend_package_trial.run(sys.modules[__name__], args)
         if args.operation == "start":
             if extra:
                 parser.error(f"unexpected arguments for start: {' '.join(extra)}")
+            if args.package_references != _package_references():
+                _fail("shared package references must match the pinned backend environment")
+            if args.git_index_reuse != _git_index_reuse():
+                _fail("DEV Git index reuse must match the pinned backend environment")
+            if args.preview_shared_gc != _shared_gc_preview():
+                _fail("shared GC preview must match the pinned backend environment")
             return _start(args)
         if args.operation == "maintain-packages":
             if extra:

@@ -1,4 +1,6 @@
-//! Read-only v1 CPU MPI sizing. A plan confers no right to submit a job.
+//! CPU MPI sizing and explicit resource reservations are separate from solver dispatch.
+pub(super) mod reservations;
+pub(super) mod solve;
 use super::Partition;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,7 +30,7 @@ struct Allocation {
     threads_per_rank: u32,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
     mode: Mode,
@@ -43,6 +45,15 @@ pub(super) struct Request {
 
 fn one() -> u32 {
     1
+}
+
+fn valid_topology(nodes: u32, ranks_per_node: u32) -> bool {
+    (1..=15).contains(&nodes)
+        && (ranks_per_node == 1 || (matches!(nodes, 2 | 3) && ranks_per_node == 2))
+}
+
+fn valid_rank_count(nodes: u32, ranks: u32) -> bool {
+    nodes != 0 && ranks % nodes == 0 && valid_topology(nodes, ranks / nodes)
 }
 
 #[derive(PartialEq, Eq, Deserialize, Serialize)]
@@ -87,8 +98,7 @@ impl Request {
             || (self.max_workers != 1 && self.mode != Mode::Pool)
             || a.schema != "fullmag.microlab.cpu_mpi.v1"
             || a.fabric != "infiniband_required"
-            || !(2..=3).contains(&a.nodes)
-            || !(1..=2).contains(&a.ranks_per_node)
+            || !valid_topology(a.nodes, a.ranks_per_node)
             || !(1..=128).contains(&a.threads_per_rank)
             || !(24 * 1024..=max_gib * 1024).contains(&a.memory_mib_per_node)
             || a.memory_mib_per_node % 1024 != 0
@@ -184,7 +194,7 @@ mod tests {
     fn reject_invalid_shape_before_forwarding_and_keep_single_host_compatible() {
         let v: Value = serde_json::from_str(TWO).unwrap();
         for (field, value) in [
-            ("/allocation/nodes", json!(1)),
+            ("/allocation/nodes", json!(16)),
             ("/allocation/schema", json!("v2")),
             ("/allocation/threads_per_rank", json!(u32::MAX)),
             ("/allocation/memory_mib_per_node", json!(24577)),
@@ -205,5 +215,75 @@ mod tests {
         let old = json!({"operation":"catalog"});
         let cmd: Command = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(serde_json::to_value(cmd).unwrap(), old);
+    }
+
+    #[test]
+    fn all_modes_accept_only_supported_layouts_and_exact_budgets() {
+        use sha2::{Digest, Sha256};
+        let fixture: Value = serde_json::from_str(TWO).unwrap();
+        for mode in [
+            "pcss_runner",
+            "pcss_per_compute",
+            "pcss_reserved",
+            "headless",
+            "remote-controlled",
+            "remote",
+            "pool",
+        ] {
+            for (nodes, ranks_per_node) in (1..=15).map(|n| (n, 1)).chain([(2, 2), (3, 2)]) {
+                let mut value = fixture["request"].clone();
+                value["mode"] = json!(mode);
+                value["project_id"] = if mode == "pcss_runner" {
+                    Value::Null
+                } else {
+                    json!(42)
+                };
+                value["max_workers"] = json!(if mode == "pool" { 2 } else { 1 });
+                value["allocation"]["nodes"] = json!(nodes);
+                value["allocation"]["ranks_per_node"] = json!(ranks_per_node);
+                let cmd: Command = serde_json::from_value(value.clone()).unwrap();
+                let Command::PlanCpuMpi(ref request) = cmd else {
+                    panic!("wrong command")
+                };
+                let budget = request.budget().expect("supported layout");
+                assert_eq!(budget.ranks, nodes * ranks_per_node);
+                assert_eq!(budget.concurrent_nodes, nodes * request.max_workers);
+                assert_eq!(budget.allocated_cpus, nodes * (ranks_per_node * 8 + 4));
+                let digest = format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&request.allocation).unwrap())
+                );
+                let mut result = fixture["reply"].clone();
+                for key in ["mode", "project_id", "max_workers", "allocation"] {
+                    result[key] = value[key].clone();
+                }
+                result["allocation_sha256"] = json!(digest);
+                result["budget"] = serde_json::to_value(budget).unwrap();
+                let reply: Reply = serde_json::from_value(result).unwrap();
+                assert!(
+                    compatible(&cmd, &reply, "user"),
+                    "{mode} {nodes}x{ranks_per_node}"
+                );
+            }
+        }
+        for (nodes, ranks) in [
+            (0, 1),
+            (16, 1),
+            (1, 2),
+            (5, 2),
+            (10, 2),
+            (15, 2),
+            (2, 3),
+            (3, 3),
+            (10, 0),
+        ] {
+            let mut value = fixture["request"].clone();
+            value["allocation"]["nodes"] = json!(nodes);
+            value["allocation"]["ranks_per_node"] = json!(ranks);
+            let Command::PlanCpuMpi(request) = serde_json::from_value(value).unwrap() else {
+                panic!()
+            };
+            assert!(!request.valid(), "{nodes}x{ranks}");
+        }
     }
 }

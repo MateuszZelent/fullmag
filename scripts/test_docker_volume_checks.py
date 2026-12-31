@@ -7,7 +7,382 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import docker_volume_checks as checks
 
 
+def _completed_guest(result, command):
+    import subprocess
+    nonce = command[command.index("qa") + 1]
+    marker = f"\nFULLMAG_QA_EXIT={nonce}:{result.returncode}\n".encode()
+    return subprocess.CompletedProcess(command, result.returncode, result.stdout, result.stderr + marker)
+
+
+class FemLagrangeCpuScopeTests(unittest.TestCase):
+    def test_scope_requires_native_feature_and_both_exact_passing_tests(self):
+        import subprocess
+        from unittest import mock
+        import docker_authoring_contract_checks as authoring
+
+        scope = authoring.FEM_LAGRANGE_CPU_SCOPE
+        # The managed command is captured from the operation receipt below.
+        cases = authoring.FEM_LAGRANGE_CPU_TESTS
+        backend = {'Id': 'c' * 64, 'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control', 'RW': True,
+                               'SubPath': 'private/backend' if path == '/build' else ''}
+                              for path in ('/build', '/opt/fullmag/control')]}
+        for missing in (None, cases[0], cases[1]):
+            with self.subTest(missing=missing):
+                output = ''.join(f'test {case} ... ok\n' for case in cases if case != missing)
+                count = len(cases) - (missing is not None)
+                output += f'test result: ok. {count} passed; 0 failed; 0 ignored;\n'
+                result = subprocess.CompletedProcess([], 0, stdout=output.encode(), stderr=b'')
+                control = mock.MagicMock(project='selected', volume='control', namespace='')
+                control.subpath.side_effect = lambda name: name
+                receipt = {}
+                control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
+                with mock.patch.object(authoring.codegen, '_running_service', return_value=('c' * 12, backend)), \
+                        mock.patch.object(authoring, '_source_hashes', return_value={}), \
+                        mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
+                        mock.patch.object(authoring, 'docker_capture',
+                                          side_effect=lambda *a, **k: _completed_guest(result, a)) as execute, \
+                        mock.patch('builtins.print'):
+                    self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), int(missing is not None))
+                self.assertEqual(receipt['confirmed_guest_exits'], [0])
+                self.assertEqual(execute.call_args.kwargs['timeout'], 7200)
+                command = execute.call_args.args
+                self.assertEqual(command[command.index('-u') + 1], 'FULLMAG_SESSION_STORAGE_PROFILE')
+                self.assertIn('fem-native', command)
+                self.assertNotIn('fem-gpu', command)
+                self.assertNotIn('cuda', command)
+                self.assertEqual(command[-len(cases):], cases)
+                self.assertIn('--exact', command)
+                self.assertIn(backend['Id'], command)
+                self.assertEqual(package.call_args_list, [mock.call(backend['Id'], Path('.'), include_fem=True)] * 2)
+                self.assertEqual(receipt['exit_code'], int(missing is not None))
+                self.assertEqual(receipt['runtime_qualification'] == 'NOT VERIFIED', missing is not None)
+
+
+class FdmCudaRelaxStopChecks(unittest.TestCase):
+    gpu = b'0, NVIDIA GeForce RTX 4080 SUPER, GPU-12345678-1234-1234-1234-123456789abc, 8.9\n'
+
+    def test_device_requires_one_gpu_and_matching_architecture(self):
+        import docker_authoring_contract_checks as authoring
+
+        self.assertEqual(authoring._relax_stop_gpu(self.gpu, '89-real')['name'],
+                         'NVIDIA GeForce RTX 4080 SUPER')
+        for data, target in ((self.gpu * 2, '89-real'), (self.gpu, '86-real'),
+                             (b'', '89-real'), (self.gpu.replace(b'GPU-', b'unknown-'), '89-real')):
+            with self.subTest(data=data, target=target), self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_gpu(data, target)
+
+    def test_report_requires_all_lanes_controls_and_real_stop_reasons(self):
+        import docker_authoring_contract_checks as authoring
+
+        lanes = ('single layer projected_gradient_bb double', 'single layer projected_gradient_bb single',
+                 'single layer nonlinear_cg double', 'single layer nonlinear_cg single',
+                 'multilayer projected_gradient_bb double')
+        cases = [dict(lane=lane, kind='satisfied', energy_j=energy, converged=True, reason='torque',
+                      execution_engine='fdm_cuda') for lane in lanes for energy in (None, 1e-20, 1e-28)]
+        for lane in lanes:
+            if lane.endswith(' single'):
+                continue
+            for kind in ('resolvable', 'near_roundoff'):
+                case = dict(lane=lane, kind=kind, converged=False, reason='max_steps',
+                            initial_probe=dict(initial_step=0, initial_torque_apm=1e-6, execution_engine='fdm_cuda'),
+                            execution=dict(execution_engine='fdm_cuda'))
+                if kind == 'near_roundoff':
+                    case.update(reason='line_search_error', diagnostic=dict(kind='max_torque', value_apm=1e-6))
+                cases.append(case)
+
+        def report(rows, failures=0):
+            value = {'schema': 'fdm.relax-stop.cuda.v1', 'cases': rows}
+            return (f'FDM_RELAX_STOP_REPORT {json.dumps(value)}\nfailures: {failures}\n').encode()
+
+        self.assertEqual(authoring._relax_stop_report(report(cases)),
+                         dict(satisfied_cases=15, resolvable_controls=3, near_roundoff_controls=3, line_search_errors=3))
+        for index, field, value in ((0, 'execution_engine', 'cpu'), (0, 'reason', 'energy'),
+                                    (15, 'reason', 'line_search_error'),
+                                    (16, 'diagnostic', dict(kind='max_torque', value_apm=0)),
+                                    (16, 'initial_probe', dict(initial_step=0, initial_torque_apm=0,
+                                                               execution_engine='fdm_cuda'))):
+            altered = [dict(case) for case in cases]
+            altered[index][field] = value
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_report(report(altered))
+        for invalid in (report(cases[:-1]), report(cases + cases[:1]), report(cases, 1)):
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_report(invalid)
+
+    def test_source_diagnostic_rejects_non_cuda_and_zero_residual(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[1] / 'examples/validation/fdm_gpu_relax_stop_independence.py'
+        spec = importlib.util.spec_from_file_location('relax_stop_validation', source)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {'fullmag': mock.Mock()}):
+            spec.loader.exec_module(module)
+        single = 'FDM CUDA projected-gradient failed Armijo line search; active_gradient_max=2.0e-6 A/m;'
+        multi = 'multilayer PG-BB Armijo line search exhausted; max_torque=3.0e-6 A/m;'
+        self.assertEqual(module.cuda_line_search_diagnostic(single, 1e-9)['kind'], 'active_tangent_gradient')
+        self.assertEqual(module.cuda_line_search_diagnostic(multi, 1e-9)['kind'], 'max_torque')
+        for invalid in ('CPU line search failed', single.replace('2.0e-6', '0'), multi.replace('3.0e-6', 'nan')):
+            with self.assertRaises(RuntimeError):
+                module.cuda_line_search_diagnostic(invalid, 1e-9)
+
+
+    def test_probe_can_confirm_three_samples_without_extending_controls(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[1] / 'examples/validation/fdm_gpu_relax_stop_independence.py'
+        spec = importlib.util.spec_from_file_location('relax_stop_budget', source)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {'fullmag': mock.Mock()}):
+            spec.loader.exec_module(module)
+        budgets = []
+
+        def build(tilt, tolerance, energy, steps=200):
+            return tilt, tolerance, steps
+
+        def execute(case, **kwargs):
+            tilt, tolerance, steps = case
+            if tilt:
+                budgets.append((tolerance, steps))
+            # A tilted, moving state requires three distinct fresh samples.
+            converged = tolerance > 1.0 and steps >= 3
+            return dict(converged=converged, reason='torque' if converged else 'max_steps',
+                        evidence=dict(initial_torque_apm=1.0, initial_step=0, execution_engine='fdm_cuda'))
+
+        with mock.patch.object(module, 'multilayer_ir', build), \
+                mock.patch.object(module, 'single_layer_ir', lambda alg, prec, *args: build(*args)), \
+                mock.patch.object(module, 'run', execute), mock.patch('builtins.print'):
+            self.assertEqual(module.main(), 0)
+        self.assertEqual(budgets, [(module.PROBE_TORQUE_APM, 3), (module.UNREACHABLE_TORQUE_APM, 1)] * 6)
+
+    def test_source_probe_requires_cuda_and_initial_step(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[1] / 'examples/validation/fdm_gpu_relax_stop_independence.py'
+        spec = importlib.util.spec_from_file_location('relax_stop_probe', source)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {'fullmag': mock.Mock()}):
+            spec.loader.exec_module(module)
+        for engine, step, torque, valid in (('fdm_cuda', 0, 2e-6, True), ('fdm_cpu', 0, 2e-6, False),
+                                            ('fdm_cuda', 1, 2e-6, False), ('fdm_cuda', 0, 0, False)):
+            def execute(command, **kwargs):
+                output = Path(command[-1])
+                output.mkdir()
+                (output / 'metadata.json').write_text(json.dumps({
+                    'execution_provenance': {'execution_engine': engine},
+                    'completion': {'converged': True, 'reason': 'torque'}}))
+                (output / 'scalars.csv').write_text(f'step,max_torque_Apm\n{step},{torque}\n')
+                return subprocess.CompletedProcess(command, 0, '', '')
+            with self.subTest(engine=engine, step=step, torque=torque), \
+                    mock.patch.object(module, 'find_cli_binary', return_value='/package/bin/fullmag-bin'), \
+                    mock.patch.object(module.subprocess, 'run', side_effect=execute):
+                if valid:
+                    result = module.run({}, minimum_initial_torque_apm=1e-9)
+                    self.assertEqual(result['evidence']['initial_torque_apm'], torque)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        module.run({}, minimum_initial_torque_apm=1e-9)
+
+    def test_cli_must_match_published_artifact_and_provenance(self):
+        import docker_authoring_contract_checks as authoring
+
+        digest = 'a' * 64
+        receipt = {'artifacts': [{'path': 'bin/fullmag-bin', 'sha256': digest}]}
+        provenance = {'binary_hashes': {'fullmag-bin': digest}}
+        result = subprocess.CompletedProcess([], 0, stdout=(digest + '  /opt/fullmag/package/bin/fullmag-bin\n').encode())
+        with mock.patch.object(authoring.codegen, '_backend_documents', return_value=(receipt, provenance, '', '')), \
+                mock.patch.object(authoring, 'docker_capture', return_value=result) as capture:
+            self.assertEqual(authoring._published_cli_binding('backend'), digest)
+            result.stdout = b'wrong  /opt/fullmag/package/bin/fullmag-bin\n'
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._published_cli_binding('backend')
+            capture.reset_mock()
+            provenance['binary_hashes']['fullmag-bin'] = 'b' * 64
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._published_cli_binding('backend')
+            capture.assert_not_called()
+
+    def test_scope_qualifies_only_after_gpu_and_complete_report(self):
+        import docker_authoring_contract_checks as authoring
+
+        backend = {'Id': 'c' * 64, 'Image': 'image', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
+                              for path in ('/build', '/opt/fullmag/control')]}
+        for report_ok in (True, False):
+            with self.subTest(report_ok=report_ok):
+                control = mock.MagicMock(project='selected', volume='control')
+                receipt = {}
+                control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
+                results = [subprocess.CompletedProcess([], 0, stdout=self.gpu, stderr=b''),
+                           subprocess.CompletedProcess([], 0, stdout=b'report', stderr=b'')]
+                with mock.patch.object(authoring.codegen, '_running_service', return_value=('c' * 12, backend)), \
+                        mock.patch.object(authoring, 'admit_backend_mounts'), \
+                        mock.patch.object(authoring, 'admit_cargo_home', return_value='/build/cargo'), \
+                        mock.patch.object(authoring, '_source_hashes', return_value={}), \
+                        mock.patch.object(authoring, '_fdm_cuda_build', return_value={'package_receipt_sha256': 'd' * 64}), \
+                        mock.patch.object(authoring.codegen, '_backend_documents', return_value=(
+                            {'build': {'cuda_architectures': '89-real'}}, {}, 'd' * 64, '')), \
+                        mock.patch.object(authoring, '_published_cli_binding', return_value='a' * 64), \
+                        mock.patch.object(authoring, '_relax_stop_report', side_effect=(
+                            None if report_ok else authoring.BuildControlError('incomplete')),
+                            return_value={'satisfied_cases': 15, 'control_cases': 3}), \
+                        mock.patch.object(authoring, 'docker_capture',
+                                          side_effect=lambda *args, **kwargs: _completed_guest(results.pop(0), args)) as capture, \
+                        mock.patch('builtins.print'):
+                    self.assertEqual(authoring.run(control, Path('.'), {}, scope='fdm-cuda-relax-stop'),
+                                     0 if report_ok else 1)
+                    commands = [call.args for call in capture.call_args_list]
+                    self.assertIn('nvidia-smi', commands[0])
+                    self.assertIn('/opt/fullmag/source/examples/validation/fdm_gpu_relax_stop_independence.py', commands[1])
+                    self.assertEqual(receipt['runtime_qualification'] == 'NOT VERIFIED', not report_ok)
+                    self.assertEqual(receipt['gpu']['compute_capability'], '8.9')
+
+
 class FdmCudaPackageBindingTests(unittest.TestCase):
+    def test_unconfirmed_backend_exit_never_releases_the_operation(self):
+        import docker_authoring_contract_checks as authoring
+        from docker_build_control import ControlOutcomeUnknown
+
+        for code, stderr in ((0, b""), (1, b"client disconnected"), (0, b"\nFULLMAG_QA_EXIT=wrong:0\n")):
+            operation = {"daemon_pending":False, "receipt":{}}
+            with mock.patch.object(authoring, "docker_capture", return_value=mock.Mock(
+                    returncode=code, stderr=stderr, stdout=b"")):
+                with self.assertRaises(ControlOutcomeUnknown):
+                    authoring._run_guest(operation, "b"*64, "/build/cargo", ("fixture",), 5)
+            self.assertTrue(operation["daemon_pending"])
+
+    def test_build_mount_requires_current_namespace_and_unshadowed_qa_directory(self):
+        import docker_qa_target as qa
+
+        namespace = "namespaces/" + "a" * 32
+        control = mock.Mock(volume="private", namespace=namespace)
+        control.subpath.side_effect = lambda name: namespace + "/" + name
+        build = {"Type": "volume", "Destination": "/build", "RW": True, "Name": "private",
+                 "SubPath": namespace + "/private/backend"}
+        ledger = {**build, "Destination": "/opt/fullmag/control", "SubPath": namespace}
+        qa.admit_backend_mounts({"Mounts": [build, ledger]}, control)
+        for mounts in ([{**build, "SubPath": "private/backend"}, ledger],
+                       [build, {**ledger, "SubPath": ""}], [build, ledger, build],
+                       [build, ledger, {**build, "Destination": "/build/verification"}],
+                       [{**build, "Name": "foreign"}, ledger]):
+            with self.subTest(mounts=mounts), self.assertRaises(checks.BuildControlError):
+                qa.admit_backend_mounts({"Mounts": mounts}, control)
+
+    def test_shared_cargo_requires_exact_project_home_and_no_nested_mounts(self):
+        import docker_qa_target as qa
+        import docker_shared_build_storage as shared
+
+        identity = {"project_id": "test-project"}
+        dest = shared.SHARED_CARGO_TARGET
+        spec = {"Type": "volume", "Destination": dest, "RW": True, "SubPath": "home",
+                "Name": shared.shared_volume_names(identity["project_id"])["cargo"]}
+        document = {"Config": {"Env": ["FULLMAG_SHARED_CARGO_HOME=" + dest]}, "Mounts": [spec]}
+        self.assertEqual(qa.admit_cargo_home(document, identity), dest)
+        separate = {"env": {"FULLMAG_PROJECT_ID": "checkout"}, "host_ledger_project_id": identity["project_id"]}
+        self.assertEqual(qa.admit_cargo_home(document, separate), dest)
+        wrong = {**spec, "Name": shared.shared_volume_names("checkout")["cargo"]}
+        with self.assertRaises(checks.BuildControlError):
+            qa.admit_cargo_home({**document, "Mounts": [wrong]}, separate)
+        for mounts in ([], [{**spec, "Name": "foreign"}], [{**spec, "SubPath": ""}], [{**spec, "RW": False}],
+                       [spec, spec], [spec, {**spec, "Destination": dest + "/registry"}]):
+            with self.subTest(mounts=mounts), self.assertRaises(checks.BuildControlError):
+                qa.admit_cargo_home({**document, "Mounts": mounts}, identity)
+        self.assertEqual(qa.admit_cargo_home({"Mounts": []}, identity), "/build/cargo")
+
+    def test_toolchain_drift_blocks_qa_target_reuse_without_deleting_old_outputs(self):
+        import tempfile
+        import docker_qa_target as qa
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(CARGO_HOME="/build/cargo", FULLMAG_TOOLCHAIN_IMAGE_ID="sha256:" + "a" * 64)
+            qa.apply_qa_environment(root, env)
+            marker = Path(env["CARGO_TARGET_DIR"]) / "retained"
+            marker.write_bytes(b"evidence")
+            for change in ({"FULLMAG_TOOLCHAIN_IMAGE_ID": "sha256:" + "b" * 64},
+                           {"FULLMAG_DEV_CUDA_ARCHITECTURES": "86-real"}):
+                with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "ABI"):
+                    qa.apply_qa_environment(root, {**env, **change})
+                self.assertEqual(marker.read_bytes(), b"evidence")
+
+    def test_existing_unattributed_cargo_outputs_are_neither_rewritten_nor_reclassified(self):
+        import tempfile
+        import docker_qa_target as qa
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "verification" / "authoring-contracts" / "target"
+            target.mkdir(parents=True)
+            marker = target / "legacy"
+            marker.write_bytes(b"evidence")
+            env = dict(CARGO_HOME="/build/cargo", FULLMAG_TOOLCHAIN_IMAGE_ID="sha256:" + "a" * 64)
+            with self.assertRaisesRegex(RuntimeError, "ABI pin"):
+                qa.apply_qa_environment(root, env)
+            self.assertEqual(list(target.iterdir()), [marker])
+            self.assertEqual(marker.read_bytes(), b"evidence")
+
+    @unittest.skipUnless(sys.platform == "linux", "the backend uses Linux flock")
+    def test_ten_qa_commands_reuse_one_private_target_without_runtime_native_overrides(self):
+        import json
+        import os
+        import subprocess
+        import tempfile
+        import docker_authoring_contract_checks as authoring
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = authoring.CHECK_SCRIPT.replace("pathlib.Path('/build')", f"pathlib.Path({directory!r})")
+            script = script.replace("cwd='/opt/fullmag/source'", f"cwd={directory!r}")
+            aliases = ("CARGO_TARGET_DIR", "FULLMAG_CARGO_TARGET_DIR", "CARGO_TARGET_ROOT",
+                       "FULLMAG_CARGO_TARGET_ROOT", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")
+            native = [f"FULLMAG_{name}_NATIVE_BUILD_ROOT" for name in ("FEM", "FDM", "POSTPROCESS")]
+            env = dict(os.environ, CARGO_HOME="/build/cargo", FULLMAG_TOOLCHAIN_IMAGE_ID="sha256:" + "a" * 64)
+            env.update({key: "/workspace/.fullmag-build/should-not-be-touched" for key in (*aliases, *native)})
+            inspect = "import json, os; print(json.dumps({k:os.getenv(k) for k in " + repr((*aliases, *native, "TMPDIR")) + "}))"
+            for attempt in range(10):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script, sys.executable, "-B", "-c", inspect],
+                    text=True, capture_output=True, timeout=5, env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                actual = json.loads(result.stdout)
+                qa = root / "verification" / "authoring-contracts"
+                for alias in aliases:
+                    self.assertEqual(actual[alias], str(qa if alias.endswith("_ROOT") else qa / "target"), alias)
+                self.assertTrue(all(actual[key] is None for key in native))
+                self.assertEqual(actual["TMPDIR"], str(qa / "tmp"))
+                self.assertTrue((qa / "target").is_dir())
+                names = {path.relative_to(root) for path in root.rglob("*")}
+                if attempt:
+                    self.assertEqual(names, initial)
+                else:
+                    initial = names
+
+    @unittest.skipUnless(sys.platform == "linux", "the backend uses Linux flock")
+    def test_private_qa_never_writes_through_linked_components(self):
+        import os
+        import subprocess
+        import tempfile
+        import docker_authoring_contract_checks as authoring
+
+        for component in ("verification", "verification/authoring-contracts",
+                          "verification/authoring-contracts/tmp", "verification/authoring-contracts/target"):
+            with self.subTest(component=component), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                outside = root / "outside"
+                outside.mkdir()
+                path = root / component
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(outside, target_is_directory=True)
+                script = authoring.CHECK_SCRIPT.replace("pathlib.Path('/build')", f"pathlib.Path({directory!r})")
+                script = script.replace("cwd='/opt/fullmag/source'", f"cwd={directory!r}")
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script, sys.executable, "-B", "-c",
+                     "from pathlib import Path; Path('executed').touch()"],
+                    text=True, capture_output=True, timeout=5,
+                    env=dict(os.environ, CARGO_HOME="/build/cargo", FULLMAG_TOOLCHAIN_IMAGE_ID="sha256:" + "a" * 64),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "executed").exists())
+                self.assertEqual(list(outside.iterdir()), [])
+
     @unittest.skipUnless(sys.platform == "linux", "the backend uses Linux flock")
     def test_authoring_verification_reports_a_busy_backend_without_running_the_command(self):
         import fcntl
@@ -37,21 +412,23 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         import subprocess
         import docker_authoring_contract_checks as authoring
 
-        backend = {"Image": "test", "State": {"Health": {"Status": "healthy"}, "StartedAt": "same"},
-                   "Mounts": [{"Destination": path, "Type": "volume", "Name": "control"}
+        backend = {"Id": "a" * 64, "Image": "test", "State": {"Health": {"Status": "healthy"}, "StartedAt": "same"},
+                   "Mounts": [{"Destination": path, "Type": "volume", "Name": "control", "RW": True,
+                               "SubPath": "private/backend" if path == "/build" else ""}
                               for path in ("/build", "/opt/fullmag/control")]}
         for scope in ("woodpile-qualify-dense", "woodpile-convergence-cpu", "woodpile-r3-R1-rf"):
             for blocked in (True, False):
                 with self.subTest(scope=scope, blocked=blocked):
-                    control = mock.MagicMock(project="selected", volume="control")
+                    control = mock.MagicMock(project="selected", volume="control", namespace="")
+                    control.subpath.side_effect = lambda name: name
                     receipt = {}
                     control.operation.return_value.__enter__.return_value = {"root": "trial", "receipt": receipt}
                     result = subprocess.CompletedProcess([], 75 if blocked else 0, stdout=b"",
                                                          stderr=b"backend build lock is busy" if blocked else b"")
-                    with mock.patch.object(authoring.codegen, "_running_service", return_value=("backend", backend)), \
+                    with mock.patch.object(authoring.codegen, "_running_service", return_value=("a"*12, backend)), \
                             mock.patch.object(authoring, "_source_hashes", return_value={}), \
                             mock.patch.object(authoring, "_fdm_cuda_build", return_value={}), \
-                            mock.patch.object(authoring, "docker_capture", return_value=result):
+                            mock.patch.object(authoring, "docker_capture", side_effect=lambda *a, **k: _completed_guest(result, a)):
                         code = authoring.run(control, Path("."), {}, scope=scope)
                     self.assertEqual(code, 75 if blocked else 1)
                     self.assertEqual(receipt["exit_code"], code)
@@ -141,21 +518,91 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
     def _check_authoring_scope(self, scope, results, expected, *, native):
         import docker_authoring_contract_checks as authoring
 
-        backend = {'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
-                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
+        backend = {'Id': 'a' * 64, 'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control', 'RW': True,
+                               'SubPath': 'private/backend' if path == '/build' else ''}
                               for path in ('/build', '/opt/fullmag/control')]}
-        control = mock.MagicMock(project='selected', volume='control')
-        receipt = {}
+        control = mock.MagicMock(project='selected', volume='control', namespace='')
+        control.subpath.side_effect = lambda name: name
+        receipt = {'attempt': 'a' * 32}
         control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
-        with mock.patch.object(authoring.codegen, '_running_service', return_value=('backend', backend)), \
+        sequence = iter(results)
+        with mock.patch.object(authoring.codegen, '_running_service', return_value=('a'*12, backend)), \
                 mock.patch.object(authoring, '_source_hashes', return_value={}), \
                 mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
-                mock.patch.object(authoring, 'docker_capture', side_effect=results), mock.patch('builtins.print'):
+                mock.patch.object(authoring, 'docker_capture', side_effect=lambda *a, **k: _completed_guest(next(sequence), a)) as capture, mock.patch('builtins.print'):
             self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), expected)
-        self.assertEqual(package.call_args_list, [mock.call('backend', Path('.'), include_fem=True)] * (2 if native else 0))
+        if scope == 'microlab-runner-contracts' and sys.platform.startswith('linux'):
+            self.assertEqual(receipt['host_observer'], authoring.microlab_observer())
+            args = capture.call_args.args
+            self.assertEqual(args[args.index(authoring.CHECK_SCRIPT) + 1:],
+                             ('--microlab-attempt', receipt['attempt'], *receipt['commands'][0]))
+        self.assertIn(backend["Id"], capture.call_args.args)
+        self.assertEqual(package.call_args_list, [mock.call(backend["Id"], Path('.'), include_fem=True)] * (2 if native else 0))
         self.assertEqual(receipt['exit_code'], expected)
         self.assertEqual(receipt['runtime_qualification'], 'NOT VERIFIED')
         return receipt
+
+    def test_microlab_cold_api_compile_has_a_longer_observation_budget(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = 'microlab-runner-contracts'
+        result = subprocess.CompletedProcess([], 0, b"running 1 test\ntest result: ok. 1 passed\n", b"")
+        command, = self._check_authoring_scope(scope, [result], 0, native=False)['commands']
+        self.assertEqual(authoring._check_timeout(scope, command), 7200)
+        self.assertEqual(authoring._check_timeout(scope, ('/usr/bin/env', 'python3')), 1800)
+        self.assertEqual(authoring._check_timeout('authoring-contracts', command), 1800)
+
+    def test_storage_integrity_rejects_filtered_out_or_ignored_required_tests(self):
+        python = subprocess.CompletedProcess([], 0, b'', b'Ran 1 test in 1.0s\nOK\n')
+        unrelated = subprocess.CompletedProcess([], 0, b'running 1 test\ntest unrelated ... ok\n'
+                                               b'test result: ok. 1 passed; 0 failed; 0 ignored;\n', b'')
+        receipt = self._check_authoring_scope('storage-integrity', [python, unrelated, unrelated], 1, native=False)
+        self.assertIn('storage', receipt['error'])
+        self.assertIn('terminal_observation::tests::', ' '.join(receipt['commands'][-1]))
+
+    def test_storage_integrity_exercises_both_gpu_publication_contracts(self):
+        import docker_authoring_contract_checks as authoring
+
+        def passed(*names):
+            out = ''.join(f'test {name} ... ok\n' for name in names)
+            out += f'test result: ok. {len(names)} passed; 0 failed; 0 ignored;\n'
+            return subprocess.CompletedProcess([], 0, out.encode(), b'')
+
+        python = subprocess.CompletedProcess([], 0, b'', b'Ran 1 test in 1.0s\nOK\n')
+        required = authoring.STORAGE_TESTS
+        fem = 'frequency_response::accepted_artifacts::output_publication_tests::publishes_auto_gpu_cudss_with_native_solver_provenance'
+        fdm = 'accepted_study_worker::completion_receipt_tests::fdm_gpu_charge_receipt_reopens_without_magnetic_steps'
+        self.assertIn(fem, required['fullmag-runner'])
+        self.assertIn(fdm, required['fullmag-api'])
+        worker = 'worker_startup_gate::tests::runtime_children_reject_mixed_source_capsules'
+        fields = 'router_v2::handlers::data::fields::tests::fdm_gpu_charge_zarr_resolves_saved_fields_after_solve'
+        cudss = 'frequency_response::accepted_artifacts::output_publication_tests::rejects_cudss_point_and_sweep_provenance_drift'
+        self.assertIn(worker, required['fullmag-api'])
+        self.assertIn(fields, required['fullmag-api'])
+        self.assertIn(cudss, required['fullmag-runner'])
+        cpu = ('frequency_response::accepted_artifacts::output_publication_tests::'
+               'open_cpu_labels_are_resolved_from_the_drive_without_replacing_phase')
+        self.assertIn(cpu, required['fullmag-runner'])
+        for missing in (None, fem, fdm, worker, fields, cudss, cpu):
+            with self.subTest(missing=missing):
+                results = [python] + [passed(*(n for n in required[crate] if n != missing))
+                                      for crate in ('fullmag-session', 'fullmag-runner', 'fullmag-api')]
+                receipt = self._check_authoring_scope('storage-integrity', results, int(missing is not None), native=False)
+                for command in receipt['commands'][1:]:
+                    self.assertIn('--exact', command)
+                    crate = command[command.index('-p') + 1]
+                    self.assertEqual(command[command.index('--exact') + 1:], list(required[crate]))
+                if missing:
+                    self.assertIn('Required storage', receipt['error'])
+
+    def test_storage_integrity_only_extends_the_budget_for_cold_cargo_checks(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = 'storage-integrity'
+        cargo = ('/usr/bin/env', '/root/.cargo/bin/cargo', 'test', '--bin', 'fullmag-api')
+        self.assertEqual(authoring._check_timeout(scope, cargo), 7200)
+        self.assertEqual(authoring._check_timeout(scope, ('/usr/bin/env', 'python3')), 1800)
 
     def test_static_probe_cold_compile_budget_only_applies_to_its_cargo_commands(self):
         import docker_authoring_contract_checks as authoring
@@ -314,6 +761,155 @@ from unittest import mock
 import docker_dev_codegen as codegen
 
 
+class InterpretedAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import ExitStack
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.control = mock.MagicMock(project='group', volume='private', namespace='')
+        self.control.identity = {'worktree_id': 'selected'}
+        self.op = {'receipt': {}, 'root': 'verification/attempts/trial', 'daemon_pending': False}
+        self.control.operation.return_value.__enter__.return_value = self.op
+        self.backend = {'Id': 'c'*64, 'Image': 'sha256:' + 'd'*64,
+                        'Config': {'Labels': {'org.fullmag.source.worktree-id': 'selected'}},
+                        'State': {'Running': True}}
+        self.args = SimpleNamespace(offline=False, modules=None, initial_attempt=None, scope='frontend-tools')
+        self.capture = self.stack.enter_context(mock.patch.object(checks, 'docker_capture'))
+        self.stack.enter_context(mock.patch.object(codegen, '_inspect', return_value=self.backend))
+        self.mounts = self.stack.enter_context(mock.patch('docker_qa_target.admit_backend_mounts'))
+        self.stack.enter_context(mock.patch('builtins.print'))
+        self.ps = subprocess.CompletedProcess([], 0, self.backend['Id'].encode(), b'')
+
+    def run_checks(self):
+        return checks._run_interpreted(self.control, Path('.'), self.control.identity, self.args, None)
+
+    def check_guest_dispatch(self, *args, **kwargs):
+        if args[0] == 'ps':
+            return self.ps
+        script = args.index('/usr/local/bin/python3') + 3
+        with mock.patch.object(Path, 'mkdir'), mock.patch.object(
+                sys, 'argv', ['-c', *args[script + 1:]]), mock.patch.object(
+                subprocess, 'call', return_value=0) as call, self.assertRaises(SystemExit) as exit:
+            exec(args[script], {})
+        self.assertEqual(exit.exception.code, 0)
+        if self.args.scope in checks.STORAGE_CHECKS:
+            call.assert_called_once()
+            self.assertEqual(tuple(call.call_args.args[0][4:]), checks.STORAGE_CHECKS[self.args.scope])
+        else:
+            self.assertEqual(call.call_count, 2 if self.args.scope == 'all' else 1)
+            if self.args.scope == 'all':
+                command = call.call_args_list[0].args[0]
+                self.assertEqual(command[2:4], ['-m', 'docker_fixture_tests'])
+                for module in checks.STORAGE_CHECKS['storage-lifecycle']:
+                    self.assertEqual(command.count(module), 1, module)
+            self.assertIn('verify_accepted_source_scene_capture.py', call.call_args.args[0][2])
+        return _completed_guest(subprocess.CompletedProcess([], 0, b'', b'ok'), args)
+
+    def test_interpreted_defaults_use_no_host_checkout_or_live_process_receipt(self):
+        import docker_fixture_tests
+        import docker_dev_host as host
+        import docker_startup_script as startup
+        old_paths = startup.DEFAULT_BACKEND_RECEIPT_PATHS
+        root = host.main_checkout_root
+        with mock.patch.dict(os.environ, {}, clear=True), docker_fixture_tests.isolated_defaults():
+            checkout = host.main_checkout_root()
+            self.assertTrue(checkout.is_dir())
+            self.assertIsNone(host.container_settings()["FULLMAG_CONTAINER_ENGINE"])
+            self.assertIsNone(startup._expected_api_instance_id())
+            self.assertFalse(startup._backend_receipt_candidate_paths())
+            os.environ["FULLMAG_CONTAINER_ENGINE"] = "podman"
+            os.environ["FULLMAG_BACKEND_RECEIPT_PATH"] = str(checkout / "process-tree.json")
+            self.assertEqual(host.container_settings()["FULLMAG_CONTAINER_ENGINE"], "podman")
+            self.assertEqual(startup._backend_receipt_candidate_paths(), [checkout / "process-tree.json"])
+        self.assertIs(host.main_checkout_root, root)
+        self.assertIs(startup.DEFAULT_BACKEND_RECEIPT_PATHS, old_paths)
+        self.assertFalse(checkout.exists())
+
+    def test_storage_scopes_match_executed_modules_and_preserve_distinct_receipts(self):
+        names = [f'storage-p{i}' for i in range(5)]
+        all_names = [name for scope in names for name in checks.STORAGE_CHECKS[scope]]
+        self.assertEqual(len(set(all_names)), len(all_names))
+        self.assertEqual(tuple(all_names), checks.STORAGE_CHECKS['storage-lifecycle'])
+        self.assertIn('test_podman_admission', checks.STORAGE_CHECKS['storage-p3'])
+        self.assertIn('test_docker_dev_group_budget', checks.STORAGE_CHECKS['storage-p3'])
+        self.assertIn('test_docker_storage_writers', checks.STORAGE_CHECKS['storage-p4'])
+        for name in all_names:
+            self.assertTrue(Path(__file__).with_name(name + '.py').is_file(), name)
+
+        self.capture.side_effect = self.check_guest_dispatch
+        for scope in [*names, 'storage-lifecycle']:
+            self.args.scope = scope
+            with self.subTest(scope=scope):
+                self.assertEqual(self.run_checks(), 0)
+                self.assertEqual(self.control.write.call_args.args[0], f'verification/interpreted-{scope}-checks.json')
+
+    def test_all_has_each_contract_once_and_source_capture_stays_separate(self):
+        self.capture.side_effect = self.check_guest_dispatch
+        for scope in ('all', 'source-capture'):
+            self.args.scope = scope
+            with self.subTest(scope=scope):
+                self.assertEqual(self.run_checks(), 0)
+
+    def test_denial_precedes_service_selection_and_offline_helper(self):
+        self.control.operation.side_effect = checks.BuildControlError('no space')
+        for offline in (False, True):
+            self.args.offline = offline
+            with self.assertRaisesRegex(checks.BuildControlError, 'no space'):
+                self.run_checks()
+            self.assertEqual(self.control.operation.call_args.args[0], 'verification')
+            self.capture.assert_not_called()
+
+    def test_live_confirmation_precedes_release_even_for_nonzero_exit(self):
+        def dispatch(*args, **kwargs):
+            if args[0] == 'ps':
+                return self.ps
+            self.assertTrue(self.op['daemon_pending'])
+            self.mounts.assert_called_once_with(self.backend, self.control)
+            return _completed_guest(subprocess.CompletedProcess([], 4, b'', b'failure'), args)
+        self.capture.side_effect = dispatch
+        self.assertEqual(self.run_checks(), 4)
+        self.assertFalse(self.op['daemon_pending'])
+        self.assertEqual(self.op['receipt']['state'], 'failed-confirmed')
+        self.assertEqual(self.op['receipt']['backend_container_id'], self.backend['Id'])
+        self.assertEqual(self.control.write.call_args.args[1]['stderr'], 'failure')
+
+    def test_live_client_exit_is_not_a_witness(self):
+        self.capture.side_effect = [self.ps, subprocess.CompletedProcess([], 0, b'', b'')]
+        with self.assertRaises(checks.ControlOutcomeUnknown):
+            self.run_checks()
+        self.assertTrue(self.op['daemon_pending'])
+
+    def offline_helper(self, dispatch):
+        self.backend['State']['Running'] = False
+        self.args.offline, self.args.modules = True, ['test_fixture']
+        self.capture.side_effect = [self.ps, subprocess.CompletedProcess(
+            [], 0, json.dumps([{'Id': self.backend['Image']}]).encode(), b'')]
+        probe = mock.Mock(volume='private', namespace='')
+        probe.helper_args.return_value = ['--memory', '64m', '--entrypoint', 'bash']
+        self.stack.enter_context(mock.patch.object(checks, 'validate_source_labels'))
+        self.stack.enter_context(mock.patch.object(checks, 'BuildControl', return_value=probe))
+        self.stack.enter_context(mock.patch.object(checks, 'bounded_capture', side_effect=dispatch))
+        return probe
+
+    def test_offline_confirmed_verdict_releases_the_grant(self):
+        def dispatch(*args, **kwargs):
+            self.assertTrue(self.op['daemon_pending'])
+            command = checks.shlex.split(probe.helper_args.call_args.args[0])
+            return _completed_guest(subprocess.CompletedProcess([], 0, json.dumps(valid_result()).encode(), b''), command)
+        probe = self.offline_helper(dispatch)
+        with mock.patch.object(checks, 'OPTIONAL_IMPLEMENTATIONS', ()), mock.patch.object(checks, 'mirror_console'):
+            self.assertEqual(self.run_checks(), 0)
+        self.assertFalse(self.op['daemon_pending'])
+        self.assertEqual(self.op['receipt']['state'], 'succeeded')
+
+    def test_offline_client_exit_is_not_a_witness(self):
+        self.offline_helper([subprocess.CompletedProcess([], 1, b'', b'disconnected')])
+        with self.assertRaises(checks.ControlOutcomeUnknown):
+            self.run_checks()
+        self.assertTrue(self.op['daemon_pending'])
+        self.assertEqual(self.control.write.call_args.args[1]['state'], 'outcome-unknown-resources-retained')
+
+
 class OfflineHostTests(unittest.TestCase):
     def test_offline_linux_uses_the_host_adapter_before_inspecting_the_group(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -352,6 +948,11 @@ class FrontendImportCheckTests(unittest.TestCase):
             target = self.root / 'apps/control-room' / path
             target.parent.mkdir(parents=True, exist_ok=True); target.write_text('fixture')
         self.control = mock.Mock(project='fullmag-selected')
+        self.control.volume = "group"
+        self.control.helper_args.side_effect = lambda script: [script]
+        self.admission = mock.patch.object(checks, "bounded_capture",
+                                           return_value=subprocess.CompletedProcess([], 0, b"", b"")).start()
+        self.host_lock = mock.patch.object(checks.storage, "build_lock").start()
         self.documents = {name: {'Id': name+'-exact-id', 'Image': 'sha256:image',
             'Config': {'Image': 'immutable-image', 'Env':['FULLMAG_FRONTEND_HOST_PORT=3202']}, 'State': {'Running': True, 'StartedAt': 'exact-start',
             'Health': {'Status': 'healthy'}}} for name in ('backend', 'frontend')}
@@ -368,6 +969,173 @@ class FrontendImportCheckTests(unittest.TestCase):
         result = checks.frontend_import_checks(self.control, self.root,
             identity or {'worktree_id': 'selected'}, scope=scope)
         return result, self.control.write.call_args.args[1]
+
+    def test_podman_frontend_interruption_before_first_service_keeps_the_exact_grant(self):
+        import docker_engine_inventory as engine
+        import docker_disk_budget as disk
+        import podman_admission as admission
+
+        gib = 1024**3
+        terminals = {}
+        domain = disk.Domain(
+            "podman", "store", "device", disk.Policy(*[200 * gib] * 4, 32 * gib, 2 * gib, 1, gib),
+            lambda: disk.Capacity(128 * gib, 2000000, disk.PeakBytes(0), "single-domain",
+                                  True, True, terminals=terminals),
+            journal_root=self.root, journal_identity=admission.identity(self.root))
+        binding = mock.Mock(engine="podman", store_sha256="b" * 64)
+        durable = {}
+        self.control.write.side_effect = lambda path, record: durable.update({path: dict(record)})
+        self.control.read.side_effect = lambda path, optional=False: durable.get(path)
+        self.running.side_effect = KeyboardInterrupt
+        with (mock.patch.object(engine, "current_engine", return_value=binding),
+              mock.patch.object(admission, "coordinator", return_value=(domain, terminals))):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_checks("frontend-stl")
+            self.execute.assert_not_called()
+            self.assertIn(checks.FRONTEND_DISK_REF, durable)
+            ref = durable[checks.FRONTEND_DISK_REF]
+            receipt = durable[ref["receipt_path"]]
+            self.assertEqual(receipt["state"], "running")
+            self.assertIs(receipt["disk_dispatch_confirmed"], False)
+            self.assertEqual(ref["attempt"], receipt["disk_reservation"]["attempt"]["attempt_id"])
+            self.assertEqual(receipt["disk_reservation"], disk.pending_for(
+                domain, self.control.project, binding.store_sha256)[0][0])
+            with self.assertRaisesRegex(checks.BuildControlError, "Frontend disk receipt differs"):
+                checks._frontend_accounting(self.control, binding)
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 12 * gib)
+
+    def test_podman_frontend_checks_reserve_before_exec_and_keep_unknown_grant(self):
+        import docker_engine_inventory as engine
+        import docker_disk_budget as disk
+        import podman_admission as admission
+
+        gib = 1024**3
+        terminal = {}
+        free = 38
+        domain = disk.Domain(
+            "podman", "store", "device", disk.Policy(*[200 * gib] * 4, 32 * gib, 2 * gib, 1, gib),
+            lambda: disk.Capacity(free * gib, 2000000, disk.PeakBytes(0), "single-domain",
+                                  True, True, terminals=terminal),
+            journal_root=self.root, journal_identity=admission.identity(self.root))
+        binding = mock.Mock(engine="podman", store_sha256="b" * 64)
+        with mock.patch.object(engine, "current_engine", return_value=binding), \
+                mock.patch.object(admission, "coordinator", return_value=(domain, terminal)), \
+                mock.patch.object(admission.time, "sleep", side_effect=disk.BudgetError("denied")):
+            self.assertEqual(self.run_checks()[0], 1)
+            self.execute.assert_not_called()
+            free = 128
+            calls = []
+            def execute(*args, **kwargs):
+                calls.append(disk.inspect_budget(domain)["outstanding_bytes"])
+                return b"ok", b""
+            self.execute.side_effect = execute
+            self.assertEqual(self.run_checks()[0], 0)
+            self.assertTrue(calls and set(calls) == {12 * gib})
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 0)
+            durable = {}
+            self.control.write.side_effect = lambda path, record: durable.update({path: dict(record)})
+            self.control.read.side_effect = lambda path, optional=False: durable.get(path)
+            with mock.patch.object(admission, "finish", side_effect=OSError("lost after durable close")):
+                with self.assertRaisesRegex(OSError, "durable close"):
+                    self.run_checks()
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 12 * gib)
+            with mock.patch.object(admission, "coordinator", side_effect=OSError("temporarily unavailable")):
+                self.assertEqual(self.run_checks()[0], 1)
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 12 * gib)
+            self.assertEqual(self.run_checks()[0], 0)
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 0)
+            # Pre-upgrade references only pointed to a mutable scope receipt.
+            with mock.patch.object(admission, "finish", side_effect=OSError("interrupted settlement")):
+                with self.assertRaisesRegex(OSError, "interrupted settlement"):
+                    self.run_checks("frontend-antenna")
+            legacy = durable[checks.FRONTEND_DISK_REF]["marker"]
+            durable[checks.FRONTEND_DISK_REF] = legacy
+            old = dict(durable[legacy["receipt_path"]])
+            with mock.patch.object(admission, "coordinator", side_effect=OSError("unavailable")):
+                code, failed = self.run_checks("frontend-antenna")
+                self.assertEqual(code, 1)
+                self.assertEqual(durable[legacy["receipt_path"]], old)
+                self.assertIn("frontend-admission-failure.json", self.control.write.call_args.args[0])
+                self.assertIn("frontend-admission-failure.json", self.control.helper_args.call_args.args[0])
+            self.assertEqual(self.run_checks("frontend-antenna")[0], 0)
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 0)
+            self.execute.side_effect = OSError("pipe")
+            status, failed = self.run_checks("frontend-stl")
+            self.assertEqual(status, 2)
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 12 * gib)
+            self.assertEqual(failed["disk_reservation"]["attempt"]["attempt_id"], failed["attempt"])
+
+    def test_all_frontend_histories_share_a_bound_and_a_durable_close_fence(self):
+        self.assertEqual(set(checks.FRONTEND_HISTORY_SCOPES), {"frontend-woodpile", "frontend-stl",
+            "frontend-bdmm", "frontend-materials", "frontend-materials-full", "frontend-microlab-profile",
+            "frontend-magnetic-textures", "frontend-analyze"})
+        self.admission.return_value = subprocess.CompletedProcess([], 1, b"", b"verification capacity")
+        for scope in checks.FRONTEND_HISTORY_SCOPES:
+            with self.subTest(scope=scope), self.assertRaisesRegex(checks.BuildControlError, "capacity"):
+                self.run_checks(scope)
+        self.running.assert_not_called()
+        self.execute.assert_not_called()
+        self.control.write.assert_not_called()
+
+    def test_unknown_frontend_execution_never_releases_the_close_fence(self):
+        self.execute.side_effect = codegen.CodegenError("lost client", reconciliation_required=True)
+        result, receipt = self.run_checks("frontend-woodpile")
+        self.assertEqual(result, 2)
+        self.assertEqual(receipt["state"], "outcome-unknown")
+        self.assertEqual(self.admission.call_count, 1)
+        lease = json.loads(self.admission.call_args.kwargs["data"])
+        self.assertEqual(lease["receipt_path"], receipt["receipt_path"])
+        self.assertEqual(lease["attempt"], receipt["attempt"])
+
+    def test_frontend_receipts_bound_stream_capacity_before_the_next_command(self):
+        with mock.patch.object(checks, "MAX_LOG_BYTES", checks.FRONTEND_LOG_RESERVE):
+            result, receipt = self.run_checks("frontend-stl")
+        self.assertEqual(result, 1)
+        self.assertIn("log budget", receipt["error"])
+        self.assertEqual(len(receipt["commands"]), 1)
+        self.assertEqual(receipt["log_bytes"], 4)
+        self.assertEqual(self.execute.call_count, 1)
+        self.assertTrue(self.execute.call_args.kwargs["confirm_exit"])
+
+    def test_frontend_exception_during_exec_is_preserved_as_unknown(self):
+        self.execute.side_effect = OSError("pipe")
+        result, receipt = self.run_checks("frontend-stl")
+        self.assertEqual(result, 2)
+        self.assertEqual(receipt["state"], "outcome-unknown")
+        self.assertEqual(self.admission.call_count, 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "the helper uses Linux flock and coreutils")
+    def test_frontend_fence_scripts_allow_backend_compile_but_refuse_stale_proof_links_and_overflow(self):
+        self.assertEqual(self.run_checks("frontend-woodpile")[0], 0)
+        self.assertEqual(self.admission.call_count, 2)
+        acquire, release = self.admission.call_args_list
+        marker = self.root / "verification/frontend-active.json"
+        path, receipt = self.control.write.call_args.args
+        def invoke(call):
+            cmd = call.args[0][0].replace("/control", str(self.root))
+            return subprocess.run(["bash", "-euo", "pipefail", "-c", cmd],
+                                  input=call.kwargs["data"], capture_output=True, timeout=5)
+        (self.root / "active").write_text("backend-compile")
+        self.assertEqual(invoke(acquire).returncode, 0)
+        self.assertEqual(marker.read_bytes(), acquire.kwargs["data"])
+        self.assertNotEqual(invoke(acquire).returncode, 0)
+        (self.root / path).write_text("{}")
+        self.assertNotEqual(invoke(release).returncode, 0)
+        self.assertTrue(marker.exists())
+        (self.root / path).write_bytes(checks.canonical(receipt) + b"\n")
+        self.assertEqual(invoke(release).returncode, 0)
+        self.assertFalse(marker.exists())
+        parent = self.root / "verification/frontend-stl-checks"
+        parent.mkdir()
+        (parent / "attempts").symlink_to(self.root, target_is_directory=True)
+        self.assertNotEqual(invoke(acquire).returncode, 0)
+        (parent / "attempts").unlink()
+        for i in range(checks.MAX_VERIFICATION_ATTEMPTS):
+            (parent / "attempts" / f"{i:032x}").mkdir(parents=True)
+        result = invoke(acquire)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"capacity", result.stderr)
+        self.assertFalse(marker.exists())
 
     def test_woodpile_source_checks_during_compile_are_not_api_evidence(self):
         self.documents["backend"]["State"]["Health"]["Status"] = "starting"
@@ -625,12 +1393,29 @@ class FrontendImportCheckTests(unittest.TestCase):
             self.assertNotIn('install', command)
         self.assertEqual([entry['name'] for entry in receipt['commands']], ['prepare','typecheck','vitest','eslint'])
         self.assertEqual(self.execute.call_args_list[2].args[1][-2:], ('--pool=threads','--maxWorkers=1'))
-        self.assertIn(checks.IMPORT_FILES[1], self.execute.call_args_list[2].args[1])
-        self.assertIn(checks.IMPORT_FILES[3], self.execute.call_args_list[2].args[1])
-        for path in ('src/modules/start/model/pythonImport.test.ts', 'src/modules/start/model/importFormats.test.ts',
-                     'src/modules/start/sections/ImportSection.test.tsx', 'src/modules/start/ui/CreateProjectAction.test.tsx','src/kernel/layout/shellCommands.test.ts',
-                     'next.config.test.ts'):
-            self.assertIn(path, self.execute.call_args_list[2].args[1])
+        vitest = self.execute.call_args_list[2].args[1]
+        eslint = self.execute.call_args_list[3].args[1]
+        for path in (
+            'src/kernel/persistence/ScriptProjectActivation.test.ts',
+            'src/kernel/persistence/ProjectDocumentController.test.ts',
+            'src/modules/start/model/pythonImport.test.ts',
+            'src/modules/start/model/importFormats.test.ts',
+            'src/modules/start/sections/ImportSection.test.tsx',
+            'src/modules/start/ui/CreateProjectAction.test.tsx',
+            'src/kernel/layout/shellCommands.test.ts',
+            'src/modules/explorer/session-files/SessionFilesPanel.test.tsx',
+            'src/modules/script-editor/ScriptAuthoringSessionBridge.test.tsx',
+            'src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx',
+            'src/shared/domain/mesh/meshBuildHistory.test.ts',
+            'next.config.test.ts',
+        ):
+            self.assertIn(path, vitest)
+        for path in checks.IMPORT_FILES:
+            self.assertIn(path, eslint)
+            if path.endswith(('.test.ts', '.test.tsx')):
+                self.assertIn(path, vitest)
+            else:
+                self.assertNotIn(path, vitest)
 
     def test_known_typecheck_failure_preserves_failure_and_runs_other_independent_gates(self):
         self.execute.side_effect = [(b'',b''),codegen.CodegenError('type mismatch', stdout=b'compiler diagnostic', stderr=b'wrapper failure', exit_code=7),(b'vitest pass',b''),(b'lint pass',b'')]
@@ -642,6 +1427,24 @@ class FrontendImportCheckTests(unittest.TestCase):
         logs = dict(call.args for call in self.control.write_bytes.call_args_list)
         self.assertEqual(logs['verification/frontend-import-checks/typecheck.stdout.log'], b'compiler diagnostic')
         self.assertEqual(logs['verification/frontend-import-checks/typecheck.stderr.log'], b'wrapper failure')
+
+    def test_analyze_settings_check_pins_the_forms_and_actual_workspace_tests(self):
+        for name in checks.ANALYZE_FILES:
+            path = self.root / 'apps/control-room' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('fixture')
+        result, receipt = self.run_checks('frontend-analyze')
+        self.assertEqual(result, 0)
+        self.assertEqual([x['name'] for x in receipt['commands']],
+                         ['prepare', 'typecheck', 'vitest', 'eslint', 'architecture', 'api-hygiene'])
+        tests = receipt['commands'][2]['arguments']
+        self.assertIn('--maxWorkers=1', tests)
+        self.assertIn('src/modules/analysis-fft/fftSpectrum.test.tsx', tests)
+        self.assertIn('src/shared/analysis/ModeSetupButton.tsx', receipt['selected_frontend_input_hashes'])
+        self.assertIn('/attempts/', receipt['receipt_path'])
+        self.assertEqual(receipt['services_before'], receipt['services_after'])
+        _, retry = self.run_checks('frontend-analyze')
+        self.assertNotEqual(receipt['receipt_path'], retry['receipt_path'])
 
     def test_telemetry_source_scope_runs_gates_without_unit_builds(self):
         result, receipt = self.run_checks('frontend-telemetry-source')
@@ -823,6 +1626,7 @@ class FrontendImportCheckTests(unittest.TestCase):
              mock.patch.object(checks, 'docker_capture') as backend:
             self.assertEqual(checks.main(), 0)
         frontend.assert_called_once_with(self.control, self.root.resolve(), identity, scope='frontend-antenna')
+        self.host_lock.assert_called_once_with("layout")
         backend.assert_not_called()
         with mock.patch.object(checks.sys, 'argv', ['checks', '--source-root', str(self.root), '--scope', 'frontend-antenna-extra']), \
              mock.patch.object(checks.sys, 'stderr'), mock.patch.object(checks.storage, 'resolve_layout') as resolve:
@@ -857,6 +1661,17 @@ class FrontendImportCheckTests(unittest.TestCase):
 
 
 class FrontendAntennaShellBoundaryTests(unittest.TestCase):
+    def test_dispatches_only_exact_fem_lagrange_cpu_scope(self):
+        scope = 'fem-lagrange-cpu-sweep-contracts'
+        recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
+                  f"--source-root '/selected' --scope '{scope}'")
+        result = self.dispatch(recipe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        import json
+        self.assertEqual(json.loads(result.stdout), ['--source-root', '/selected', '--scope', scope])
+        for invalid in (recipe.replace(scope, scope + '-extra'), recipe + '; echo BAD'):
+            self.assertEqual(self.dispatch(invalid).returncode, 2)
+
     def dispatch(self, recipe):
         source = (Path(__file__).resolve().parent / 'just_storage_shell.sh').read_text(encoding='utf8')
         body = source.split('  *"scripts/docker_volume_checks.py"*)\n', 1)[1].split('\n    ;;', 1)[0]
@@ -896,9 +1711,11 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         commands = dict(checks.WOODPILE_COMMANDS)
         for path in ("src/kernel/api/ControlRoomApi.ts", "src/kernel/resources/geometryLifecycleResources.ts",
                      "src/modules/viewport-3d/layers/localMeshPicking.test.ts",
+                     "src/modules/viewport-3d/layers/quadraticMeshSection.ts",
                      "src/modules/viewport-3d/layers/LocalMeshLayer.tsx"):
             self.assertIn(path, commands["eslint"])
         self.assertIn("src/modules/viewport-3d/layers/localMeshPicking.test.ts", commands["vitest"])
+        self.assertIn("src/modules/viewport-3d/layers/MeshSections.dom.test.tsx", commands["vitest"])
         for test in ("src/kernel/api/codecs/cadEntitiesCodec.test.ts", "src/shared/domain/mesh/cadSelection.test.ts"):
             self.assertIn(test, commands["vitest"])
             self.assertIn(test.replace(".test.ts", ".ts"), commands["eslint"])
@@ -997,6 +1814,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertTrue(any('test_live_command_preparation.py' in cmd for cmd in python))
         for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_native_comparison.py', 'test_verify_ni_caps.py',
                        'test_fem_cache_writer_lock.py', 'test_gpu_reservation_ledger.py', 'test_mesh_section.py',
+                       'test_quadratic_section.py',
                        'test_stl_inspection.py', 'test_cad_entities.py', 'test_cad_measurements.py'):
             self.assertTrue(any(module in cmd for cmd in python))
         for device in ('cpu', 'gpu'):
@@ -1200,9 +2018,12 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                          ['--source-root', '/selected', '--scope', 'frontend-field-map'])
 
     def test_dispatches_closed_material_and_authoring_scopes(self):
-        for scope in ('fdm-cuda-single-layer', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
+        for scope in ('storage-integrity', 'storage-lifecycle', 'storage-p0', 'storage-p1', 'storage-p2',
+                      'storage-p3', 'storage-p4', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop',
+                      'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
                       'material-library-contracts',
-                      'material-library-python-contracts', 'frontend-materials', 'frontend-materials-full'):
+                      'material-library-python-contracts', 'magnetic-textures-contracts', 'frontend-magnetic-textures',
+                      'frontend-materials', 'frontend-materials-full'):
             with self.subTest(scope=scope):
                 recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
                           f"--source-root '/selected' --scope '{scope}'")
@@ -1222,6 +2043,76 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                                                 'frontend-field-map-source-extra'))
         self.assertEqual(rejected.returncode, 2)
         self.assertFalse(rejected.stdout.strip())
+
+    def test_dispatches_only_the_fixed_analyze_models_suite(self):
+        recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
+                  "--source-root '/selected' --scope 'analyze-model-contracts'")
+        self.assertEqual(self.dispatch(recipe).returncode, 0)
+        self.assertEqual(self.dispatch(recipe + " --cargo 'extra'").returncode, 2)
+        self.assertEqual(self.dispatch(recipe + "; true").returncode, 2)
+
+    def test_analyze_models_uses_only_the_admitted_cargo_home(self):
+        import os
+        from unittest import mock
+        import check_analyze_models as models
+        from docker_qa_target import QA_TARGET
+
+        private, shared = "/build/cargo", "/opt/fullmag/shared-cargo"
+        for home, declared, allowed in (
+            (private, None, True), (shared, shared, True),
+            (shared, None, False), (private, shared, False),
+            ("/tmp/wrong", "/tmp/wrong", False),
+        ):
+            env = {"CARGO_HOME": home, "CARGO_TARGET_DIR": QA_TARGET}
+            if declared:
+                env["FULLMAG_SHARED_CARGO_HOME"] = declared
+            with self.subTest(home=home, declared=declared), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(Path, "cwd", return_value=Path("/opt/fullmag/source")), \
+                    mock.patch.object(models.subprocess, "run", side_effect=InterruptedError) as build:
+                with self.assertRaises(InterruptedError if allowed else RuntimeError):
+                    models.main()
+                self.assertEqual(build.call_count, int(allowed))
+
+    def test_analyze_models_requires_rust_and_real_python_api_parity(self):
+        import docker_authoring_contract_checks as authoring
+
+        backend = {'Id': 'a' * 64, 'Image': 'image', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
+                              for path in ('/build', '/opt/fullmag/control')]}
+        for report, success in ((b'Ran 8 tests in 0.1s\nOK', True),
+                                (b'Ran 8 tests in 0.1s\nOK (skipped=1)', False),
+                                (b'Ran 0 tests in 0.1s\nOK', False)):
+            with self.subTest(report=report):
+                control = mock.MagicMock(project='selected', volume='control')
+                receipt = {}
+                control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
+                runs = [
+                    subprocess.CompletedProcess([], 0, stdout=b'test result: ok. 37 passed; 0 failed; 0 ignored;', stderr=b''),
+                    subprocess.CompletedProcess([], 0, stdout=b'', stderr=report),
+                ]
+                with mock.patch.object(authoring.codegen, '_running_service', return_value=('a' * 12, backend)), \
+                        mock.patch.object(authoring, 'admit_backend_mounts'), \
+                        mock.patch.object(authoring, 'admit_cargo_home', return_value='/build/cargo'), \
+                        mock.patch.object(authoring, '_source_hashes', return_value={}), \
+                        mock.patch.object(authoring, '_analyze_package', return_value={'commit': 'a' * 40}) as binding, \
+                        mock.patch.object(authoring, 'docker_capture', side_effect=lambda *args, **kwargs: _completed_guest(runs.pop(0), args)) as capture, \
+                        mock.patch('builtins.print'):
+                    self.assertEqual(authoring.run(control, Path('.'), {}, scope='analyze-model-contracts'),
+                                     0 if success else 1)
+                    self.assertEqual(binding.call_count, 2)
+                    self.assertIn('fullmag-analytical-models', capture.call_args_list[0].args)
+                    self.assertIn('/opt/fullmag/source/scripts/check_analyze_models.py',
+                                  capture.call_args_list[1].args)
+                    self.assertEqual(receipt['state'], 'succeeded' if success else 'failed-confirmed')
+                    self.assertEqual(receipt['runtime_qualification'] == 'NOT VERIFIED', not success)
+
+    def test_dispatches_only_fixed_frontend_analyze_suite(self):
+        recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
+                  "--source-root '/selected' --scope 'frontend-analyze'")
+        self.assertEqual(self.dispatch(recipe).returncode, 0)
+        for invalid in (recipe + " --files 'extra.ts'", recipe + "; true",
+                        recipe.replace('frontend-analyze', 'frontend-analyze-extra')):
+            self.assertEqual(self.dispatch(invalid).returncode, 2)
 
     def test_dispatches_only_exact_telemetry_source_scope(self):
         recipe = ('python "/ignored/scripts/docker_volume_checks.py" '

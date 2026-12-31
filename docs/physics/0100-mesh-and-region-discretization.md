@@ -265,7 +265,7 @@ $2n-1\ge d+2$. Dla masy objętościowej $d=2p+3$, dla materiałowej
 $d\le 3p+3$ przy interpolacji materiału stopnia do $p$. Używamy
 odpowiednio $n=p+3$ i $n=p+4$. Wymiana zawiera odwrotność jakobianu.
 Na każdym elemencie porównujemy lokalne macierze dla kolejnych liczb
-punktów w osi $4,6,8,12,16,24$. Zostawiamy dokładniejszy wynik, jeśli
+punktów w osi $4,6,8,12,16,24,32,40,48$. Zostawiamy dokładniejszy wynik, jeśli
 
 ```{math}
 :label: eq-tet10-exchange-refinement
@@ -279,6 +279,21 @@ dyskretyzacji siatki ani błędu fazy przy rezonansie. Wartość nieliczbowa, pr
 lub brak zbieżności do ostatniej pary reguł kończy montaż z numerem
 elementu. Sprawdzenie znaku jakobianu na całym elemencie pozostaje
 obowiązkowe przed kwadraturą.
+
+Dodatkowe reguły dotyczą tylko komórek, dla których poprzednia para
+nie spełniła warunku. Na osiągnięcie progu wpływa zmienność odwrotności
+jakobianu nawet w komórce o dodatnim wyznaczniku. Dla kontroli używamy
+odwzorowania jednostkowego czworościanu z pierwszą współrzędną
+$0{,}11 r+0{,}89 r^2$ i pozostałymi współrzędnymi bez zmian, gdzie $r$
+jest pierwszą współrzędną odniesienia. Dla funkcji próbnej $r$ całkę
+energii gradientu można obliczyć analitycznie przez całkowanie przekrojami.
+Test obejmuje zarówno taką komórkę w przestrzeniach P1 i P2, jak i silniej
+zakrzywiony przypadek wymagający odrzucenia. Dodatkowe reguły nie zmieniają
+siatki, tolerancji relaksacji ani parametrów Pythona i `ProblemIR`.
+Obowiązują w integratorze dyfuzji MFEM na CPU, także przy składaniu
+operatora Poissona. Osobna ścieżka P2 Lagrange’a ze zgodną macierzą masy
+korzysta z własnej kwadratury. Metody FDM i kod obliczeniowy GPU
+pozostają bez zmian.
 
 | Symbol | Znaczenie | SI |
 |---|---|---|
@@ -433,7 +448,7 @@ Geometryczny środek objętości jest wspólny dla obu rzędów magnetyzacji. Re
 
 #### Kwadratura i zakres dowodu błędu algebraicznego
 
-Dla Tet10 wybieramy dodatnią regułę iloczynową Gaussa po transformacji Duffy’ego. Pięć punktów w każdym kierunku całkuje dokładnie wielomiany stopnia całkowitego do 7 w objętości i 8 na ścianie. Wynika to ze stopnia 9 w zmiennej jednowymiarowej i czynników jakobianu transformacji o stopniach 2 oraz 1. Wielomian $d_K$ ma stopień najwyżej 3, a $d_K g_j=\operatorname{cof}(J_K)\widehat\nabla\widehat N_j$ najwyżej 3. Stopień źródła z interpolacją P2 dla $M_s$ i $m$ wynosi najwyżej 7. Operator dyfuzji porównuje lokalne macierze dla 4 i 6 punktów w osi (zachowujemy macierz z wyższego rzędu), a w razie potrzeby kolejno dla 8, 12, 16 i 24 punktów. Próg zmiany wynosi $10^{-8}$ maksymalnego modułu elementu bieżącej macierzy. Brak zbieżności kończy montaż błędem. Jest to test numeryczny zbieżności kwadratury. Dyfuzja i norma wektora powierzchniowego na ogół nie są wielomianami. Ich błąd kwadratury wymaga niezależnego pomiaru przy zwiększeniu rzędu i zagęszczaniu geometrii. Żaden wynik testu residuum nie określa tego błędu.
+Dla Tet10 wybieramy dodatnią regułę iloczynową Gaussa po transformacji Duffy’ego. Pięć punktów w każdym kierunku całkuje dokładnie wielomiany stopnia całkowitego do 7 w objętości i 8 na ścianie. Wynika to ze stopnia 9 w zmiennej jednowymiarowej i czynników jakobianu transformacji o stopniach 2 oraz 1. Wielomian $d_K$ ma stopień najwyżej 3, a $d_K g_j=\operatorname{cof}(J_K)\widehat\nabla\widehat N_j$ najwyżej 3. Stopień źródła z interpolacją P2 dla $M_s$ i $m$ wynosi najwyżej 7. Operator dyfuzji porównuje lokalne macierze dla 4 i 6 punktów w osi (zachowujemy macierz z wyższego rzędu), a w razie potrzeby kolejno dla 8, 12, 16, 24, 32, 40 i 48 punktów. Próg zmiany wynosi $10^{-8}$ maksymalnego modułu elementu bieżącej macierzy. Brak zbieżności kończy montaż błędem. Jest to test numeryczny zbieżności kwadratury. Dyfuzja i norma wektora powierzchniowego na ogół nie są wielomianami. Ich błąd kwadratury wymaga niezależnego pomiaru przy zwiększeniu rzędu i zagęszczaniu geometrii. Żaden wynik testu residuum nie określa tego błędu.
 
 Ustalmy dowolny środek $x_0$ i promień $R$ obejmujący obrazy wszystkich użytych punktów objętościowych i brzegowych. Otoczka wypukła wierzchołków $x_i$ i punktów kontrolnych Bernsteina $2x_{ij}-(x_i+x_j)/2$ zawiera cały element, gdzie $x_{ij}$ to obraz środka krawędzi w metrach. Promień kuli wokół $x_0$ wyznaczamy z tej otoczki. Dla jednorodnej granicy Dirichleta przyjmujemy $\beta=+\infty$ w poniższym minimum. Dla stałego dodatniego Robina $\beta$ musi odpowiadać rzeczywistemu operatorowi na całej granicy zewnętrznej.
 
@@ -2596,6 +2611,7 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-native | `backends/fem/core/fem_quadratic_geometry.cpp` | `validate_quadratic_geometry` | Natywna walidacja i ograniczenie jakobianu | FEM CPU/GPU, przygotowanie | `fem_mesh_contract` |
 | tet10-mass | `backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp` | `curved_tet_mass_rule` | Dodatnia kwadratura mas | FEM CPU | `curved_magnetic_assembly_contract` |
 | tet10-stiffness | `backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp` | `CurvedTetDiffusionIntegrator::AssembleElementMatrix` | Zbieżność lokalnej sztywności | FEM CPU | `curved_magnetic_assembly_contract` |
+| tet10-stiffness-test | `backends/fem/tests/demag_poisson_contract.cpp` | `curved_diffusion_quadrature_contract` | Całka analityczna P1 i P2 oraz odrzucenie niezbieżnej reguły | FEM CPU | `fem_demag_poisson_contract` |
 | tet10-relaxation | `backends/fem/cpu/mfem/interactions/exchange_operator.cpp` | `initialize_exchange_operator_mfem` | Montaż mas i wymiany w relaksacji | FEM CPU | `curved_magnetic_assembly_contract` |
 | tet10-dg0 | `backends/fem/core/fem_quadratic_geometry.cpp` | `quadratic_tet_p1_mass` | Dokładne wpisy macierzy dla DG0 | FEM CPU | `curved_magnetic_assembly_contract` |
 | tet10-rf | `backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp` | `extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2` | Jawny rząd pola i zwarty układ magnetyczny | FEM CPU | `curved_magnetic_assembly_contract` |

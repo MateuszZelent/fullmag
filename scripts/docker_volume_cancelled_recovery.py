@@ -1158,6 +1158,7 @@ def recover_cancelled(args) -> dict[str, Any]:
         "gpu_access_requested": policy,
         "device_access": device_access,
         "gpu_preflight": "PASS" if device_access == "gpu" else "NOT_REQUIRED",
+        **volume_dev._recovery_cache_inputs(args, cancellation_compose),
         **operator_probe,
         "cancelled_namespace_recovery": {
             "schema": OPERATION_SCHEMA,

@@ -1,10 +1,14 @@
 """Pure/mocked qualification-contract regressions; never runs Docker or solvers."""
 from copy import deepcopy
+import json
+import os
 from pathlib import Path
+import tempfile
 from types import MethodType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import docker_nf_common_volume as q
+import fullmag_storage as storage
 
 RUN = "a"*32
 CID = "b"*64
@@ -45,6 +49,80 @@ class Control:
     def __init__(self):self.writes=[]
     def write(self,*args):self.writes.append(args)
     def write_bytes(self,*args):self.writes.append(args)
+
+
+class ResultRetention(unittest.TestCase):
+    def setUp(self):
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.base = Path(fixture.name).resolve()
+        self.layout = dict(storage_root=str(self.base), runs_root=str(self.base/"runs"/"test"),
+                           worktree_id="test")
+        self.scientific = self.base/"results"/"test"/RUN/"nf-common-volume"
+        self.report = self.scientific/"comparison"/"comparison.json"
+        self.report.parent.mkdir(parents=True)
+        self.report.write_bytes(b'{"physics_qualified":false}\n')
+        self.control = SimpleNamespace(volume="selected-control", project="fullmag-worktree-test",
+            subpath=lambda s:"task/"+s, read_bytes=Mock())
+        self.operation = dict(root="nf-scientific/attempts/"+RUN, receipt=dict(
+            schema="fullmag.docker-build-operation.v1", phase="nf-scientific", attempt=RUN,
+            state="succeeded", control_volume=self.control.volume, compose_project=self.control.project,
+            profile="comparison", scientific_root=str(self.scientific), native=binding(),
+            report_sha256=q.digest(self.report.read_bytes()), physics_qualified=False))
+        self.terminal = q.canonical(self.operation["receipt"])+b"\n"
+        self.control.read_bytes.return_value = self.terminal
+
+    def publish(self):
+        q.publish_result_receipt(self.control, self.operation, self.scientific, q.SCHEMA)
+
+    def test_scientific_results_survive_ephemeral_cleanup_and_never_reuse_legacy_id(self):
+        with self.assertRaisesRegex(q.BuildControlError, "already exists"):
+            q.result_directory(self.layout, RUN)
+        other = "b"*32
+        self.assertEqual(q.result_directory(self.layout, other),
+                         self.base/"results"/"test"/other/"nf-common-volume")
+        prior = Path(self.layout["runs_root"])/other/"nf-common-volume"
+        prior.mkdir(parents=True)
+        with self.assertRaisesRegex(q.BuildControlError, "already exists"):
+            q.result_directory(self.layout, other)
+        with self.assertRaises((storage.StorageError, q.BuildControlError)):
+            q.result_directory(self.layout, "../../escape")
+
+    def test_receipt_pins_complete_scoped_control_path_and_report_without_copying_build_files(self):
+        self.publish()
+        receipt = json.loads((self.scientific/"receipt.json").read_bytes())
+        self.assertEqual(receipt["control_terminal"], self.operation["root"]+"/terminal.json")
+        self.assertEqual(receipt["control_volume_path"], "task/"+receipt["control_terminal"])
+        self.assertEqual(receipt["terminal_sha256"], q.digest(self.terminal))
+        self.assertEqual(receipt["report_sha256"], q.digest(self.report.read_bytes()))
+        self.assertEqual(receipt["report_path"], "comparison/comparison.json")
+        self.assertFalse(receipt["physics_qualified"])
+        self.assertEqual(set(self.scientific.iterdir()), {self.report.parent, self.scientific/"receipt.json"})
+        with self.assertRaisesRegex(q.BuildControlError, "exists"):
+            self.publish()
+
+    def test_rejects_replaced_report_or_success_for_another_attempt(self):
+        other = {**self.operation["receipt"], "attempt": "c"*32}
+        self.control.read_bytes.return_value = q.canonical(other)+b"\n"
+        with self.assertRaisesRegex(q.BuildControlError, "terminal"):
+            self.publish()
+        self.control.read_bytes.return_value = self.terminal
+        self.report.write_bytes(b"changed")
+        with self.assertRaisesRegex(q.BuildControlError, "report"):
+            self.publish()
+        self.assertFalse((self.scientific/"receipt.json").exists())
+
+    @unittest.skipUnless(os.name == "posix", "uses Linux link semantics")
+    def test_no_aliases_under_an_existing_export_or_results_parent(self):
+        target = self.base/"other"
+        self.report.rename(target)
+        self.report.symlink_to(target)
+        with self.assertRaises((storage.StorageError, q.BuildControlError, ValueError)):
+            self.publish()
+        self.assertFalse((self.scientific/"receipt.json").exists())
+        (self.base/"results"/"alias").symlink_to(self.scientific, target_is_directory=True)
+        with self.assertRaises(storage.StorageError):
+            q.result_directory({**self.layout, "worktree_id":"alias"}, RUN)
 
 
 class QualificationContract(unittest.TestCase):

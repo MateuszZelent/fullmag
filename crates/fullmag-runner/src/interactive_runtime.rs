@@ -33,6 +33,8 @@ use crate::quantities::{
 use crate::relaxation::{
     llg_overdamped_uses_pure_damping, RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmation,
 };
+#[cfg(feature = "fem-gpu")]
+use crate::schedules::FieldScheduleClock;
 use crate::schedules::{
     advance_due_schedules, collect_field_schedules, collect_scalar_schedules, is_due, same_time,
     OutputSchedule,
@@ -59,6 +61,51 @@ fn cap_native_interactive_step(
     crate::time_events::cap_timestep_to_next_event(
         current_s, output_capped, physical_events, 0.0,
     )
+}
+
+#[cfg(any(feature = "fem-gpu", test))]
+fn native_interactive_fem_dt(
+    current_s: f64,
+    proposed_s: f64,
+    fixed_dt_s: Option<f64>,
+    events: &[f64],
+    physical_events: &[f64],
+    adaptive_bounds: Option<(f64, f64)>,
+    terminal_rk45_s: Option<f64>,
+) -> Result<f64, RunError> {
+    let Some(fixed_dt_s) = fixed_dt_s else {
+        if adaptive_bounds.is_some() {
+            return crate::time_events::native_fem_physical_event_dt_with_terminal(
+                current_s, proposed_s, events, physical_events, adaptive_bounds, terminal_rk45_s,
+            ).map_err(|message| RunError { message });
+        }
+        return Ok(cap_native_interactive_step(
+            current_s, proposed_s, events, physical_events, crate::schedules::OUTPUT_TIME_TOLERANCE,
+        ));
+    };
+    let dt = crate::time_events::native_fem_fixed_event_dt(current_s, fixed_dt_s, events)
+        .map_err(|message| RunError { message })?;
+    // The output schedule can omit a nearby drive edge or the stage end.
+    let at_start = physical_events.first() == Some(&current_s);
+    let next = physical_events.partition_point(|&time| {
+        time <= current_s || (!at_start && crate::time_events::same_physical_time(time, current_s))
+    });
+    if let Some(&edge) = physical_events.get(next) {
+        let target = current_s + dt;
+        if target >= edge || crate::time_events::same_physical_time(target, edge) {
+            return Ok(edge - current_s);
+        }
+    }
+    Ok(dt)
+}
+
+#[cfg(feature = "fem-gpu")]
+fn interactive_fem_event_bounds(plan: &FemPlanIR, clock: FieldScheduleClock) -> Option<(f64, f64)> {
+    let policy = plan.adaptive_timestep.as_ref()?;
+    if !matches!(clock, FieldScheduleClock::Fem { .. }) {
+        return None;
+    }
+    Some((policy.dt_min, policy.dt_max?))
 }
 
 fn native_interactive_physical_events(
@@ -201,7 +248,38 @@ fn interactive_time_event_schedule_from_origin(
         schedule.times_s.sort_by(f64::total_cmp);
         schedule.times_s.dedup_by(|right, left| *right == *left);
     }
-    let mut times = schedule.times_s;
+    let mut times = interactive_output_events(
+        schedule.times_s, stage_start_s, duration_s, output_periods_s, output_origin_s,
+    );
+    times.dedup_by(|right, left| (*right - *left).abs() <= tolerance_s);
+    times
+}
+
+#[cfg(any(feature = "fem-gpu", test))]
+fn interactive_fem_time_events(
+    physical_events: &[f64],
+    stage_start_s: f64,
+    duration_s: f64,
+    output_periods_s: impl IntoIterator<Item = f64>,
+    output_origin_s: f64,
+) -> Vec<f64> {
+    let mut times = interactive_output_events(
+        physical_events.to_vec(), stage_start_s, duration_s, output_periods_s, output_origin_s,
+    );
+    crate::time_events::coalesce_native_fem_events(
+        &mut times, stage_start_s, stage_start_s + duration_s, physical_events,
+    );
+    times
+}
+
+fn interactive_output_events(
+    mut times: Vec<f64>,
+    stage_start_s: f64,
+    duration_s: f64,
+    output_periods_s: impl IntoIterator<Item = f64>,
+    output_origin_s: f64,
+) -> Vec<f64> {
+    let stage_end_s = stage_start_s + duration_s;
     for period_s in output_periods_s {
         if period_s.is_finite() && period_s > 0.0 {
             let first = ((stage_start_s - output_origin_s) / period_s).floor().max(0.0) as u64;
@@ -216,13 +294,6 @@ fn interactive_time_event_schedule_from_origin(
         }
     }
     times.sort_by(f64::total_cmp);
-    if time_expression.is_some() {
-        times.dedup_by(|right, left| *right == *left);
-    } else {
-        times.dedup_by(|right, left| {
-            (*right - *left).abs() <= crate::schedules::OUTPUT_TIME_TOLERANCE
-        });
-    }
     times
 }
 
@@ -388,12 +459,12 @@ mod tests {
     };
     use sha2::{Digest, Sha256};
 
-    #[test]
-    fn llg_interactive_physical_pulse_edges_survive_output_tolerance() {
-        let on = 0.8e-18;
-        let off = 1.2e-18;
-        let end = 2.0e-18;
-        let drive = fullmag_ir::RegionalFieldDriveIR {
+    fn interactive_pulse(
+        on: f64,
+        off: f64,
+        time_origin: fullmag_ir::FieldTimeOriginIR,
+    ) -> fullmag_ir::RegionalFieldDriveIR {
+        fullmag_ir::RegionalFieldDriveIR {
             id: "pulse".into(),
             name: "Pulse".into(),
             kind: fullmag_ir::FieldDriveKindIR::Regional,
@@ -403,10 +474,18 @@ mod tests {
             direction: [0.0, 1.0, 0.0],
             spatial_profile: fullmag_ir::FieldSpatialProfileIR::Uniform {},
             waveform: TimeDependenceIR::Pulse { t_on: on, t_off: off },
-            time_origin: fullmag_ir::FieldTimeOriginIR::Absolute,
+            time_origin,
             activation: fullmag_ir::DriveActivationIR::AllTimeEvolution {},
             migration: None,
-        };
+        }
+    }
+
+    #[test]
+    fn llg_interactive_physical_pulse_edges_survive_output_tolerance() {
+        let on = 0.8e-18;
+        let off = 1.2e-18;
+        let end = 2.0e-18;
+        let drive = interactive_pulse(on, off, fullmag_ir::FieldTimeOriginIR::Absolute);
         let physical = super::native_interactive_physical_events(&[drive], &[], 0.0, 0.0, end);
         let coalesced = interactive_time_event_schedule(
             &[], &[], 0.0, 0.0, end, None, None, std::iter::empty(),
@@ -419,10 +498,124 @@ mod tests {
             on, end - on, &coalesced, &physical, crate::schedules::OUTPUT_TIME_TOLERANCE,
         );
         assert_eq!(second, off - on);
+        for (now, next) in [(0.0, on), (on, off), (off, end)] {
+            let dt = super::native_interactive_fem_dt(
+                now, end - now, Some(end), &coalesced, &physical, None, None,
+            ).unwrap();
+            assert_eq!(dt, next - now);
+        }
         assert!(!super::is_short_physical_rk45_endpoint(
             Some(IntegratorChoice::Rk45), Some(&llg_short_endpoint_policy()),
             true, end, first,
         ));
+    }
+
+    #[test]
+    fn adaptive_interactive_fem_respects_interior_ticks_and_stage_bounds() {
+        let max = 1e-12;
+        let min = 1e-16;
+        let bounds = Some((min, max));
+        let end = 2.7e-12;
+        let physical = [0.0, end];
+        for tick in [2e-12 - 5e-19, 2e-12 + 5e-19, 2e-12 + 1e-17] {
+            let events = super::interactive_fem_time_events(&physical, 0.0, end, [tick], 0.0);
+            assert_eq!(events, [0.0, tick, end]);
+            let mut now = max;
+            for _ in 0..2 {
+                let dt = super::native_interactive_fem_dt(
+                    now, max, None, &events, &physical, bounds, Some(end),
+                ).unwrap();
+                assert!((min..=max).contains(&dt));
+                now += dt;
+                if now >= tick {
+                    break;
+                }
+            }
+            assert_eq!(now, tick);
+        }
+
+        let end = 2e-12 + 1e-17;
+        let events = [0.0, end];
+        let step = |now: f64, terminal| super::native_interactive_fem_dt(
+            now, max.min(end - now), None, &events, &events, bounds, terminal,
+        ).unwrap();
+        let middle = max + step(max, None);
+        assert!(middle < 2e-12 && end - middle >= min);
+        assert_eq!(middle + step(middle, None), end);
+        assert_eq!(step(max, Some(end)), max);
+        assert_eq!(step(2e-12, Some(end)), end - 2e-12);
+    }
+
+    #[test]
+    fn paused_fem_keeps_the_stage_local_pulse_edge() {
+        let start = 10e-12;
+        let end = start + 2096e-12;
+        let on = 100e-12;
+        let off = 1700e-12;
+        let drives = [interactive_pulse(on, off, fullmag_ir::FieldTimeOriginIR::StageLocal)];
+        let mut clock = super::PausedTimestep::default();
+        clock.begin(1e-12, start);
+        for (resume, next) in [(70e-12, start + on), (818e-12, start + off)] {
+            clock.pause(1e-12);
+            clock.arm().unwrap();
+            let origin = clock.waveform_origin(resume, None);
+            let edges = super::native_interactive_physical_events(&drives, &[], resume, origin, end);
+            assert_eq!(edges[1], next);
+            assert_eq!(clock.waveform_origin(resume, Some(0.0)), 0.0);
+            let events = super::interactive_fem_time_events(
+                &edges, resume, end - resume, [8e-12], clock.stage_origin(resume),
+            );
+            let now = next - 0.5e-12;
+            let dt = super::native_interactive_fem_dt(
+                now, 1e-12, None, &events, &edges, Some((1e-16, 1e-12)), Some(end),
+            ).unwrap();
+            assert_eq!(now + dt, next);
+            clock.begin(1e-12, resume);
+        }
+        assert_eq!(clock.waveform_origin(end, None), end);
+    }
+
+    #[test]
+    fn interactive_fem_keeps_distinct_ticks_after_a_pause() {
+        let origin = 20e-12;
+        let start = origin + 1.2e-12;
+        let end = start + 1.5e-12;
+        let periods = [2e-12, 2e-12 + 5e-19];
+        let events = super::interactive_fem_time_events(
+            &[start, end], start, end - start, periods, origin,
+        );
+        assert_eq!(events, [start, origin + periods[0], origin + periods[1], end]);
+    }
+
+    #[test]
+    fn fixed_interactive_fem_does_not_repeat_a_rounded_pulse_endpoint() {
+        let start = 3e-12;
+        let edge = 11.0 * 1e-12;
+        let end = 2.0 * edge;
+        let events = [start, edge, end];
+        let now = start + (edge - start);
+        assert!(now < edge);
+        let dt = super::native_interactive_fem_dt(
+            now, end - now, Some(edge), &events, &events, None, None,
+        ).unwrap();
+        assert_eq!(dt, end - now);
+        assert!(crate::time_events::at_fem_stage_end(start, now, edge));
+        assert!(!crate::time_events::at_fem_stage_end(now, now, edge));
+    }
+
+    #[test]
+    fn fixed_interactive_fem_stops_after_forty_steps_at_a_nonzero_origin() {
+        let start = 20e-12;
+        let end = 40e-12;
+        let dt: f64 = 0.5e-12;
+        let events = [start, end];
+        let mut now = start;
+        for _ in 0..40 {
+            now += super::native_interactive_fem_dt(
+                now, dt.min(end - now), Some(dt), &events, &events, None, None,
+            ).unwrap();
+        }
+        assert_eq!(now, end);
     }
 
     #[test]
@@ -466,6 +659,41 @@ mod tests {
             .expect("interactive FEM execution function");
         assert!(interactive.contains("runtime.stage_context()"));
         assert!(!interactive.contains("StageFemMeshAsset::build_from_fem_plan"));
+    }
+
+    #[test]
+    fn fem_output_cursor_keeps_absolute_times_across_a_pause() {
+        use crate::schedules::{FieldScheduleClock, OutputSchedule};
+        let start = 16e-9_f64;
+        let period = 20e-12;
+        let segment = start + 0.348 * period;
+        let tick = start + 2984.0 * period;
+        let due = tick.next_down().next_down();
+        let early = due.next_down();
+        assert_eq!(early - segment, due - segment);
+        let mut pause = super::PausedTimestep::default();
+        pause.begin(period, start);
+        let mut fields = vec![OutputSchedule {
+            name: "m".into(),
+            every_seconds: period,
+            next_time: tick,
+            last_sampled_time: Some(start),
+        }];
+        pause.save_output_schedules(0.0, &[], &fields);
+        pause.pause(period);
+        pause.arm().unwrap();
+        fields[0].next_time = 0.0;
+        pause.restore_output_schedules(&mut Vec::new(), &mut fields).unwrap();
+        let clock = FieldScheduleClock::Fem {
+            origin: pause.stage_origin(segment),
+            offset: 0.0,
+            end: start + 3000.0 * period,
+        };
+        assert_eq!(fields[0].next_time, tick);
+        assert!(!clock.output_due(&fields[0], early));
+        assert!(clock.output_due(&fields[0], due));
+        clock.advance_outputs(&mut fields, due);
+        assert_eq!(fields[0].next_time, start + 2985.0 * period);
     }
 
     #[test]
@@ -2973,6 +3201,11 @@ impl PausedTimestep {
         if self.armed { self.stage_origin.unwrap_or(current_time) } else { current_time }
     }
 
+    fn waveform_origin(&self, current_time: f64, explicit_origin: Option<f64>) -> f64 {
+        // A retained plan can omit the origin. The live solver still uses the original stage clock.
+        explicit_origin.unwrap_or_else(|| self.stage_origin(current_time))
+    }
+
     fn restore_output_schedules(&self, scalars: &mut Vec<OutputSchedule>, fields: &mut Vec<OutputSchedule>) -> Result<(), RunError> {
         if self.armed {
             if let Some((saved_scalars, saved_fields)) = self.output_schedules.as_ref() {
@@ -2993,8 +3226,7 @@ impl PausedTimestep {
         Ok(())
     }
 
-    // Output cursors use segment local time. Rebase them to the next segment
-    // without advancing the cursor or changing the original output phase.
+    // Rebase local cursors to the next segment. An absolute cursor uses zero elapsed time.
     fn save_output_schedules(&mut self, elapsed: f64, scalars: &[OutputSchedule], fields: &[OutputSchedule]) {
         let rebase = |schedules: &[OutputSchedule]| {
             schedules.iter().cloned().map(|mut schedule| {
@@ -5866,7 +6098,7 @@ impl CpuInteractiveFemPreviewRuntime {
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+            self.paused_timestep.waveform_origin(base_time, plan.time_stage.waveform_origin_time_s),
             until_seconds,
             None,
             None,
@@ -6221,7 +6453,7 @@ impl CpuInteractiveFemPreviewRuntime {
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+            self.paused_timestep.waveform_origin(base_time, plan.time_stage.waveform_origin_time_s),
             until_seconds,
             None,
             None,
@@ -6670,29 +6902,29 @@ impl GpuInteractiveFemPreviewRuntime {
                 message: "interactive stage end must be finite and after its start".to_string(),
             });
         }
+        let waveform_origin_time_s = self.paused_timestep
+            .waveform_origin(base_time, plan.time_stage.waveform_origin_time_s);
         if !self.paused_timestep.armed {
-            self.backend.begin_stage_with_waveform_origin(
-                base_time,
-                plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
-            )?;
+            self.backend.begin_stage_with_waveform_origin(base_time, waveform_origin_time_s)?;
         }
         let physical_events = native_interactive_physical_events(
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+            waveform_origin_time_s,
             stage_end_s,
         );
-        let time_events = interactive_time_event_schedule(
-            &plan.field_drives,
-            &plan.solved_antenna_drive_bases,
-            base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
-            until_seconds,
-            None,
-            None,
-            std::iter::empty(),
-        );
+        let time_events = physical_events.as_slice();
+        let output_clock = FieldScheduleClock::for_fem(plan, stage_end_s);
+        let stage_end_s = if matches!(output_clock, FieldScheduleClock::Fem { .. }) {
+            crate::time_events::native_fem_event_end(base_time, stage_end_s, &physical_events)
+        } else {
+            stage_end_s
+        };
+        let resume_bounds = crate::time_events::native_fem_output_resume_bounds(plan);
+        let event_bounds = interactive_fem_event_bounds(plan, output_clock);
+        let terminal_rk45_s = (plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45))
+            .then_some(stage_end_s);
         reject_non_llg_interactive_relaxation(
             plan.relaxation.as_ref(),
             "interactive FEM GPU runtime",
@@ -6721,7 +6953,10 @@ impl GpuInteractiveFemPreviewRuntime {
         current_local_stats.step -= base_step;
         current_local_stats.time -= base_time;
 
-        while self.total_time < stage_end_s {
+        while self.total_time < stage_end_s
+            && !((plan.fixed_timestep.is_some() || (event_bounds.is_some() && terminal_rk45_s.is_none()))
+                && crate::time_events::at_fem_stage_end(base_time, self.total_time, stage_end_s))
+        {
             let display_state = (checkpoint.display_selection)();
             let preview_due = display_refresh_due(
                 checkpoint.last_preview_revision,
@@ -6788,14 +7023,15 @@ impl GpuInteractiveFemPreviewRuntime {
             }
 
             let remaining_s = stage_end_s - self.total_time;
-            let proposed_dt = dt.min(remaining_s);
-            let dt_step = cap_native_interactive_step(
+            let dt_step = native_interactive_fem_dt(
                 self.total_time,
-                proposed_dt,
-                &time_events,
+                dt.min(remaining_s),
+                plan.fixed_timestep,
+                time_events,
                 &physical_events,
-                crate::schedules::OUTPUT_TIME_TOLERANCE,
-            );
+                event_bounds,
+                terminal_rk45_s,
+            )?;
             let bounded_endpoint = is_short_physical_rk45_endpoint(
                 plan.integrator,
                 plan.adaptive_timestep.as_ref(),
@@ -6810,10 +7046,13 @@ impl GpuInteractiveFemPreviewRuntime {
                 continue;
             };
             self.total_steps = total_stats.step;
-            self.total_time = total_stats.time;
-            if let Some(next) = total_stats.dt_suggested {
+            if let Some(next) = crate::time_events::native_fem_next_dt(
+                self.total_time, dt.min(remaining_s), dt_step, &total_stats,
+                time_events, &physical_events, resume_bounds,
+            ) {
                 dt = next;
             }
+            self.total_time = total_stats.time;
 
             let mut local_stats = total_stats.clone();
             local_stats.step -= base_step;
@@ -6979,24 +7218,39 @@ impl GpuInteractiveFemPreviewRuntime {
                 message: "interactive stage end must be finite and after its start".to_string(),
             });
         }
-        let waveform_origin_time_s = plan.time_stage.waveform_origin_time_s.unwrap_or(base_time);
+        let waveform_origin_time_s = self.paused_timestep
+            .waveform_origin(base_time, plan.time_stage.waveform_origin_time_s);
         let split_waveform_clock = waveform_origin_time_s != base_time;
         if split_waveform_clock && !self.paused_timestep.armed {
             self.backend
                 .begin_stage_with_waveform_origin(base_time, waveform_origin_time_s)?;
             self.backend.snapshot_step_stats(self.node_count)?;
         }
+        let output_origin = self.paused_timestep.stage_origin(base_time);
+        let output_clock = match FieldScheduleClock::for_fem(plan, stage_end_s) {
+            FieldScheduleClock::Fem { .. } => {
+                // Subtracting and adding the segment start can move an accepted time by one ULP.
+                artifacts.start_field_schedule(
+                    0.0,
+                    FieldScheduleClock::Fem { origin: output_origin, offset: base_time, end: stage_end_s },
+                )?;
+                FieldScheduleClock::Fem { origin: output_origin, offset: 0.0, end: stage_end_s }
+            }
+            _ => FieldScheduleClock::Solver,
+        };
+        let absolute_outputs = matches!(output_clock, FieldScheduleClock::Fem { .. });
         if self.paused_timestep.armed {
             let mut stats = self.backend.snapshot_step_stats(self.node_count)?;
             stats.step = 0;
             stats.time = 0.0;
             record_due_native_fem_runtime_outputs(
-                &self.backend, self.node_count, &stats,
+                &self.backend, self.node_count, &stats, output_clock,
+                if absolute_outputs { base_time } else { 0.0 },
                 &mut scalar_schedules, &mut field_schedules, &mut steps, &mut artifacts,
             )?;
         } else {
             capture_initial_native_fem_runtime_fields(
-                &self.backend, self.node_count, &mut field_schedules, &mut artifacts,
+                &self.backend, self.node_count, output_clock, &mut field_schedules, &mut artifacts,
             )?;
         }
 
@@ -7011,20 +7265,35 @@ impl GpuInteractiveFemPreviewRuntime {
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+            waveform_origin_time_s,
             stage_end_s,
         );
-        let time_events = interactive_time_event_schedule_from_origin(
-            &plan.field_drives,
-            &plan.solved_antenna_drive_bases,
-            base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
-            until_seconds,
-            None,
-            None,
-            output_periods,
-            self.paused_timestep.stage_origin(base_time),
-        );
+        let time_events = if absolute_outputs {
+            interactive_fem_time_events(
+                &physical_events, base_time, until_seconds, output_periods, output_origin,
+            )
+        } else {
+            interactive_time_event_schedule_from_origin(
+                &plan.field_drives,
+                &plan.solved_antenna_drive_bases,
+                base_time,
+                waveform_origin_time_s,
+                until_seconds,
+                None,
+                None,
+                output_periods,
+                output_origin,
+            )
+        };
+        let stage_end_s = if absolute_outputs {
+            crate::time_events::native_fem_event_end(base_time, stage_end_s, &physical_events)
+        } else {
+            stage_end_s
+        };
+        let resume_bounds = crate::time_events::native_fem_output_resume_bounds(plan);
+        let event_bounds = interactive_fem_event_bounds(plan, output_clock);
+        let terminal_rk45_s = (plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45))
+            .then_some(stage_end_s);
         reject_non_llg_interactive_relaxation(
             plan.relaxation.as_ref(),
             "interactive FEM GPU runtime",
@@ -7052,7 +7321,10 @@ impl GpuInteractiveFemPreviewRuntime {
         current_local_stats.step -= base_step;
         current_local_stats.time -= base_time;
 
-        while self.total_time < stage_end_s {
+        while self.total_time < stage_end_s
+            && !((plan.fixed_timestep.is_some() || (event_bounds.is_some() && terminal_rk45_s.is_none()))
+                && crate::time_events::at_fem_stage_end(base_time, self.total_time, stage_end_s))
+        {
             let display_state = (checkpoint.display_selection)();
             let preview_due = display_refresh_due(
                 checkpoint.last_preview_revision,
@@ -7099,14 +7371,15 @@ impl GpuInteractiveFemPreviewRuntime {
             }
 
             let remaining_s = stage_end_s - self.total_time;
-            let proposed_dt = dt.min(remaining_s);
-            let dt_step = cap_native_interactive_step(
+            let dt_step = native_interactive_fem_dt(
                 self.total_time,
-                proposed_dt,
+                dt.min(remaining_s),
+                plan.fixed_timestep,
                 &time_events,
                 &physical_events,
-                crate::schedules::OUTPUT_TIME_TOLERANCE,
-            );
+                event_bounds,
+                terminal_rk45_s,
+            )?;
             let bounded_endpoint = is_short_physical_rk45_endpoint(
                 plan.integrator,
                 plan.adaptive_timestep.as_ref(),
@@ -7122,10 +7395,13 @@ impl GpuInteractiveFemPreviewRuntime {
             };
             artifacts.observe_physics_execution();
             self.total_steps = total_stats.step;
-            self.total_time = total_stats.time;
-            if let Some(next) = total_stats.dt_suggested {
+            if let Some(next) = crate::time_events::native_fem_next_dt(
+                self.total_time, dt.min(remaining_s), dt_step, &total_stats,
+                &time_events, &physical_events, resume_bounds,
+            ) {
                 dt = next;
             }
+            self.total_time = total_stats.time;
 
             let mut local_stats = total_stats.clone();
             local_stats.step -= base_step;
@@ -7178,6 +7454,8 @@ impl GpuInteractiveFemPreviewRuntime {
                 &self.backend,
                 self.node_count,
                 &local_stats,
+                output_clock,
+                if absolute_outputs { total_stats.time } else { local_stats.time },
                 &mut scalar_schedules,
                 &mut field_schedules,
                 &mut steps,
@@ -7210,7 +7488,7 @@ impl GpuInteractiveFemPreviewRuntime {
             self.node_count,
             latest_local_stats,
             default_scalar_trace,
-            &scalar_schedules,
+            absolute_outputs.then_some(self.total_time),
             &field_schedules,
             &mut steps,
             &mut artifacts,
@@ -7219,7 +7497,8 @@ impl GpuInteractiveFemPreviewRuntime {
         let final_magnetization = self.backend.copy_m(self.node_count)?;
         let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
         if paused {
-            self.paused_timestep.save_output_schedules(self.total_time - base_time, &scalar_schedules, &field_schedules);
+            let elapsed = if absolute_outputs { 0.0 } else { self.total_time - base_time };
+            self.paused_timestep.save_output_schedules(elapsed, &scalar_schedules, &field_schedules);
             self.paused_timestep.pause(dt);
         }
         let status = if paused {
@@ -7490,12 +7769,17 @@ fn select_output_base_field_from_observables(
 fn capture_initial_native_fem_runtime_fields(
     backend: &NativeFemBackend,
     node_count: usize,
+    clock: FieldScheduleClock,
     field_schedules: &mut [OutputSchedule],
     artifacts: &mut ArtifactRecorder,
 ) -> Result<(), RunError> {
+    let start = match clock {
+        FieldScheduleClock::Fem { origin, .. } => origin,
+        _ => 0.0,
+    };
     let due_field_names = field_schedules
         .iter()
-        .filter(|schedule| is_due(0.0, schedule.next_time))
+        .filter(|schedule| clock.output_due(schedule, start))
         .map(|schedule| schedule.name.clone())
         .collect::<Vec<_>>();
 
@@ -7515,7 +7799,7 @@ fn capture_initial_native_fem_runtime_fields(
             )?),
         })?;
     }
-    advance_due_schedules(field_schedules, 0.0);
+    clock.advance_outputs(field_schedules, start);
     Ok(())
 }
 
@@ -7524,6 +7808,8 @@ fn record_due_native_fem_runtime_outputs(
     backend: &NativeFemBackend,
     node_count: usize,
     stats: &StepStats,
+    clock: FieldScheduleClock,
+    sample_time: f64,
     scalar_schedules: &mut [OutputSchedule],
     field_schedules: &mut [OutputSchedule],
     steps: &mut Vec<StepStats>,
@@ -7531,16 +7817,16 @@ fn record_due_native_fem_runtime_outputs(
 ) -> Result<(), RunError> {
     let scalar_due = scalar_schedules
         .iter()
-        .any(|schedule| is_due(stats.time, schedule.next_time));
+        .any(|schedule| clock.output_due(schedule, sample_time));
     if scalar_due {
         artifacts.record_scalar(stats)?;
         steps.push(stats.clone());
-        advance_due_schedules(scalar_schedules, stats.time);
+        clock.advance_outputs(scalar_schedules, sample_time);
     }
 
     let due_field_names = field_schedules
         .iter()
-        .filter(|schedule| is_due(stats.time, schedule.next_time))
+        .filter(|schedule| clock.output_due(schedule, sample_time))
         .map(|schedule| schedule.name.clone())
         .collect::<Vec<_>>();
     for name in due_field_names {
@@ -7559,7 +7845,7 @@ fn record_due_native_fem_runtime_outputs(
             )?),
         })?;
     }
-    advance_due_schedules(field_schedules, stats.time);
+    clock.advance_outputs(field_schedules, sample_time);
     Ok(())
 }
 
@@ -7569,7 +7855,7 @@ fn record_final_native_fem_runtime_outputs(
     node_count: usize,
     latest_stats: Option<StepStats>,
     default_scalar_trace: bool,
-    scalar_schedules: &[OutputSchedule],
+    absolute_time: Option<f64>,
     field_schedules: &[OutputSchedule],
     steps: &mut Vec<StepStats>,
     artifacts: &mut ArtifactRecorder,
@@ -7578,11 +7864,13 @@ fn record_final_native_fem_runtime_outputs(
         return Ok(());
     };
 
-    let need_scalar = default_scalar_trace
-        || steps
-            .last()
-            .map(|stats| !same_time(stats.time, latest_stats.time))
-            .unwrap_or(true);
+    let need_scalar = default_scalar_trace || steps.last().is_none_or(|stats| {
+        if absolute_time.is_some() {
+            stats.step != latest_stats.step
+        } else {
+            !same_time(stats.time, latest_stats.time)
+        }
+    });
     if need_scalar {
         artifacts.record_scalar(&latest_stats)?;
         steps.push(latest_stats.clone());
@@ -7593,7 +7881,10 @@ fn record_final_native_fem_runtime_outputs(
         .filter(|schedule| {
             schedule
                 .last_sampled_time
-                .map(|sampled| !same_time(sampled, latest_stats.time))
+                .map(|sampled| match absolute_time {
+                    Some(time) => !crate::time_events::same_physical_time(sampled, time),
+                    None => !same_time(sampled, latest_stats.time),
+                })
                 .unwrap_or(true)
         })
         .map(|schedule| schedule.name.clone())
@@ -7615,7 +7906,6 @@ fn record_final_native_fem_runtime_outputs(
             )?),
         })?;
     }
-    let _ = scalar_schedules;
     Ok(())
 }
 

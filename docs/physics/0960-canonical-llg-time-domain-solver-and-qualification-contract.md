@@ -305,6 +305,81 @@ very short interval. If the driver requested exactly the difference
 between a scheduled event and the current time, the event itself remains
 the timestamp even when re-addition rounds to an adjacent float.
 
+When an interactive session resumes the live FEM solver after a pause,
+keep the same waveform origin for the field and the event schedule.
+For a stage-local drive, use the explicit waveform origin if present.
+Otherwise use the original stage start. The resume time starts a new
+output segment only. For example,
+a stage that starts at 10 ps and has a pulse from 100 ps to 1700 ps
+must switch the field off at 1710 ps even after a pause at 818 ps.
+Absolute drive times do not move.
+
+When a sample and an interior drive edge differ by at most two ULPs,
+use the drive time for both. The field changes at the prescribed time.
+If the adaptive upper bound would stop the solver just before this edge,
+take two legal steps to reach it. A nearby output time must not move the
+field transition.
+
+If an in-stage edge is up to two ULPs before the requested end, finish
+at the edge. Never extend a stage to reach a later edge. At the final
+boundary RK23 must leave room for a legal step. If the upper step limit
+would end one or two ULPs early, both adaptive solvers use two legal
+steps when possible. This keeps the final sample at the measured end.
+RK45 must still integrate any positive remainder, even when it is only
+one ULP. Keep the measured time for the next stage.
+
+Keep distinct interior pulse edges even when they are only one or two
+ULPs apart. The same applies to a pulse immediately after the stage start.
+Reject an interior interval if the adaptive lower bound cannot be met.
+
+For two output ticks within two ULPs, target the later tick. A step that
+ends two ULPs before this target is due for both outputs. Group earlier
+ticks against this target so that successive comparisons do not extend
+the tolerance. Stage boundaries and drive edges still take priority.
+
+When a sample tick rounds to one or two ULPs before the end, use the
+end as the deadline for both the table and the field. Apply the two-ULP
+test once to this deadline. For example, seven periods of 10 ps round
+to one ULP before 70 ps. A step three ULPs before 70 ps is too early.
+Save the initial state and seven samples. Keep every solver step,
+including the short final step. A separate tick three ULPs before the
+end must still produce its own sample.
+
+For fixed FEM steps, use the most recent physical event as the time origin.
+Count the full nominal steps from that origin to the current accepted time.
+If the reconstructed time agrees within two units in the last place (ULPs),
+compute the next target from the origin and the next step number. Request the
+difference between that target and the current time. For a state off this
+grid, keep the nominal proposal. Clip the proposal to the next event with the
+same two-ULP comparison. This avoids cumulative rounding and keeps a real
+partial interval at a drive edge or the end of a stage.
+
+The solver still integrates the requested interval. Checkpoint recovery
+reconstructs the grid from the same event list and accepted time. Removing
+a spurious short step also removes its thermal noise sample. The subsequent
+random sequence can therefore differ from that of an older run.
+
+For adaptive FEM time evolution, use the same event times for step selection
+and output in both headless and interactive runs. Include the end of the
+stage even when no sample falls inside it. If the proposed step would leave
+less than `dt_min` before an event, split the remaining interval in half when
+both halves fit the bounds. Otherwise try to reach the event in one legal
+step. If neither choice fits, report the incompatible bounds. Apply the
+short RK45 exception only at the physical end of the stage.
+
+For deterministic adaptive FEM time evolution, an interior output time can
+shorten a proposal. If the first attempt reaches that output with the exact
+requested step and the controller does not request a reduction, the runner
+uses the larger of the original proposal and the controller suggestion for
+the next step. It enforces the upper bound and clips the next step to its
+own events. At the lower bound a suggestion equal to the step can hide a
+reduction, so it remains in force. A retry, an intermediate step to respect
+the lower bound, a drive edge or a stage end keeps the controller suggestion.
+
+The recorded attempt, error, controller suggestion and PI history still
+describe the actual accepted step. The next proposal is a scheduling choice.
+The rule excludes relaxation, thermal sampling and coupled mechanics.
+
 The host comparison of an accepted CUDA decision must use the same
 interval classification as the solver. The ordinary comparison rejects
 steps below the configured lower bound. Only a verified first attempt of
@@ -1047,6 +1122,14 @@ increment, while each relaxation must independently hold a strict certificate.
 
 | Repository path | Symbol | Responsibility |
 |---|---|---|
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_fixed_event_dt` | Recover the fixed FEM grid and clip each interval to the next event. |
+| `crates/fullmag-runner/src/schedules.rs` | `next_deadline` | Align a rounded FEM output deadline with the end of the stage. |
+| `crates/fullmag-runner/src/time_events.rs` | `coalesce_native_fem_events` | Prefer the drive edge when an output tick rounds to a nearby time. |
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_event_end` | Stop at the in-stage edge when only rounding separates it from the end. |
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_physical_event_dt_with_terminal` | Keep adaptive intervals within bounds at a sample, drive edge or stage end. |
+| `crates/fullmag-runner/src/interactive_runtime.rs` | `native_interactive_fem_dt` | Use the same event grid and step limits during interactive FEM runs. |
+| `crates/fullmag-runner/src/interactive_runtime.rs` | `waveform_origin` | Keep the stage-local drive clock through a pause. |
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_next_dt` | Select the next proposal after an adaptive FEM output step. |
 | `backends/fem/cpu/mfem/integrators/rk_stage_rhs.cpp` | `evaluate_rk_stage_rhs` | Compose FEM CPU effective fields, LLG contribution, and enabled direct-torque terms for an RK stage. |
 | `backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu` | `gpu_rk_compute_rhs_for_magnetization` | Compose the FEM GPU effective-field, LLG, and direct-torque RHS for an RK stage. |
 | `backends/fem/cpu/mfem/interactions/effective_field.cpp` | `compute_effective_fields_for_magnetization` | Assemble the FEM CPU effective field consumed by the time integrator. |

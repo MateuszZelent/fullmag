@@ -835,6 +835,61 @@ describe("Wave 5 Slice 3 — Airbox & Boundary Faces 100% Feature-Parity Suite",
     );
   });
 
+  it.each(["undersized box", "concurrent policy", "valid draft"])(
+    "Airbox header builds only after a validated policy commit (%s)",
+    async (scenario) => {
+      mockState.discretization = "fem";
+      mockState.scene = {
+        ...mockState.scene,
+        objects: [{
+          id: "obj-free", name: "Free Layer",
+          geometry: { geometry_kind: "Sphere", geometry_params: { radius: 80e-9 } },
+        }],
+      };
+      const render = async () => act(async () => {
+        harness.root.render(
+          createElement(InspectorEditSessionProvider, null,
+            createElement(AirboxMeshParametersInspectorSpecPanel, {
+              selection: {
+                kind: "airbox.mesh.parameters", label: "Parameters", moduleSource: "explorer",
+                nodeId: "model:airbox:mesh:parameters", objectId: null, ref: null,
+              },
+            }),
+          ),
+        );
+      });
+      await render();
+      const side = scenario === "undersized box" ? 100e-9 : 240e-9;
+      await act(async () => {
+        busHolder.current!.emit("mesh:build-history-restore-requested", {
+          buildId: "build-1", entryId: "entry-1", meshTarget: "universe",
+          snapshot: { universe: { mode: "manual", size: [side, side, side] } },
+        });
+      });
+      if (scenario === "concurrent policy") {
+        mockState.policy = {
+          ...mockState.policy, revision: 7,
+          config: { mode: "auto", padding: [6e-8, 6e-8, 6e-8] },
+        };
+        await render();
+      }
+      const build = findElement(harness.container, el =>
+        el.tagName === "BUTTON" && el.textContent?.trim() === "Build Shared-Domain Mesh");
+      expect(build).not.toBeNull();
+      await act(async () => { build!.click(); });
+      if (scenario === "valid draft") {
+        expect(kernelSpies.replaceUniversePolicy).toHaveBeenCalledOnce();
+        expect(kernelSpies.executeCommand).toHaveBeenCalledWith("mesh.build-shared-domain", expect.anything());
+      } else {
+        expect(kernelSpies.replaceUniversePolicy).not.toHaveBeenCalled();
+        expect(kernelSpies.executeCommand).not.toHaveBeenCalled();
+        expect(harness.container.textContent).toContain(
+          scenario === "undersized box" ? "does not enclose" : "HTTP 409",
+        );
+      }
+    },
+  );
+
   it("airbox.mesh & airbox.mesh.parameters: restores effectiveAirboxTarget, all 5 sub-inspector chips, Load Effective Defaults, build-history restore bus, expected_revision rebase, and 409 conflict notice", async () => {
     mockState.discretization = "fem";
     mockState.manifest = {

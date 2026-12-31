@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { microLabModule } from "../remote/microLabModule";
 import { remoteBackends } from "../remote/remoteBackends";
-import { MicroLabQueue, type Enqueue } from "./microLabQueue";
+import { MicroLabQueue, parseCpuMpiBox, type Enqueue } from "./microLabQueue";
 import { copyFile } from "./microLabCopy";
 import type { MicroLabClient } from "./useMicroLabSession";
 
@@ -332,4 +332,39 @@ it("keeps checking a WebUI joined after an earlier task finished", async () => {
   expect(queue.snapshot().joined).toEqual([42]);
   await vi.advanceTimersByTimeAsync(30000);
   expect(queue.snapshot().joined).toHaveLength(0);
+});
+
+const box = {
+  schema: "fullmag.cpu_mpi.box.v1", engine: "fem", cells: [8, 6, 3], spacing_m: [3e-9, 3e-9, 3e-9],
+  steps: 4, dt_s: 2e-14, ms_a_m: 800000, aex_j_m: 1.3e-11, alpha: 0.02,
+  gamma0_m_a_s: 221100, m0: [1, 0, 0], field_a_m: [0, 20000, 0], demag: true,
+};
+
+it("accepts a bounded exported box and rejects unsupported fields or unsafe sizes", () => {
+  expect(parseCpuMpiBox(JSON.stringify(box))).toEqual(box);
+  for (const change of [{ cells: [512, 512, 512] }, { m0: [0, 0, 0] }, { steps: 1.5 },
+    { command: "untrusted" }, { demag: 1 }, { engine: "gpu" }, { dt_s: 0 }, { field_a_m: [0] }]) {
+    expect(() => parseCpuMpiBox(JSON.stringify({ ...box, ...change }))).toThrow();
+  }
+  expect(() => parseCpuMpiBox(" ".repeat(4096) + JSON.stringify(box))).toThrow();
+});
+
+it("checks the exact Solve identity without re-submitting on a different receipt", async () => {
+  const identity = {
+    request_id: command.request_id, task_id: 7, expected_attempt_id: "a1",
+    expected_slurm_job_id: "77", solve_id: "256ab9e8-5634-4c65-8713-5fc8ef757ed5",
+  };
+  const submit = { operation: "solve_cpu_mpi" as const, ...identity, model: parseCpuMpiBox(JSON.stringify(box)) };
+  const running = { operation: submit.operation, ...identity, engine: "fem", state: "running",
+    nodes: 2, ranks: 4, summary: null };
+  request.mockResolvedValueOnce(running)
+    .mockResolvedValueOnce({ ...running, solve_id: command.request_id })
+    .mockResolvedValueOnce({ ...running, expected_slurm_job_id: "8" })
+    .mockResolvedValueOnce({ ...running, state: "succeeded" });
+  await expect(queue.cpuMpiSolve(submit)).resolves.toEqual(running);
+  for (let i = 0; i < 3; i++) await expect(queue.cpuMpiSolve(submit)).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(4);
+  const status = { operation: "status_cpu_mpi_solve" as const, ...identity };
+  request.mockResolvedValueOnce({ ...running, operation: status.operation });
+  await expect(queue.cpuMpiSolve(status)).resolves.toMatchObject({ state: "running" });
 });

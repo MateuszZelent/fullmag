@@ -34,6 +34,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import uuid
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
@@ -947,7 +948,7 @@ def _render_nonlinear_dynamics_figure(
         )
     elif parameter_series is not None:
         labels = [c.case_id for c in parameter_series.valid_cases]
-        q_vals = [c.q_top if c.q_top is not None else 0.0 for c in parameter_series.valid_cases]
+        q_vals = [c.q_top if c.q_top is not None else math.nan for c in parameter_series.valid_cases]
         ax2.bar(range(len(labels)), q_vals, color=pal.mpl_accent3)
         ax2.set_xticks(range(len(labels)))
         ax2.set_xticklabels(labels, rotation=20, fontsize=7.5)
@@ -1228,6 +1229,7 @@ def _write_ooxml_package(
             '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>',
             '<Override PartName="/ppt/notesMasters/notesMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"/>',
             '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>',
+            '<Override PartName="/ppt/theme/theme2.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>',
             '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>',
             '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>',
         ]
@@ -1282,8 +1284,12 @@ def _write_ooxml_package(
         )
 
         # 3. Theme, SlideMaster, SlideLayout, NotesMaster, presProps, viewProps, tableStyles
-        zf.writestr(
-            "ppt/theme/theme1.xml",
+        # PowerPoint requires a complete style matrix and independent theme
+        # parts for the slide and notes masters, even with identical colours.
+        fill = '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+        lines = "".join(f'<a:ln w="{width}">{fill}</a:ln>' for width in (9525, 19050, 28575))
+        effect = "<a:effectStyle><a:effectLst/></a:effectStyle>"
+        theme_xml = (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="FullmagScientific">'
             "<a:themeElements>"
@@ -1306,14 +1312,16 @@ def _write_ooxml_package(
             '<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>'
             "</a:fontScheme>"
             '<a:fmtScheme name="FullmagFmt">'
-            '<a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
-            '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'
-            "<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>"
-            '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>'
+            f"<a:fillStyleLst>{fill * 3}</a:fillStyleLst>"
+            f"<a:lnStyleLst>{lines}</a:lnStyleLst>"
+            f"<a:effectStyleLst>{effect * 3}</a:effectStyleLst>"
+            f"<a:bgFillStyleLst>{fill * 3}</a:bgFillStyleLst>"
             "</a:fmtScheme>"
             "</a:themeElements>"
-            "</a:theme>",
+            "</a:theme>"
         )
+        zf.writestr("ppt/theme/theme1.xml", theme_xml)
+        zf.writestr("ppt/theme/theme2.xml", theme_xml)
 
         zf.writestr(
             "ppt/slideMasters/slideMaster1.xml",
@@ -1371,7 +1379,7 @@ def _write_ooxml_package(
             "ppt/notesMasters/_rels/notesMaster1.xml.rels",
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme2.xml"/>'
             "</Relationships>",
         )
         zf.writestr(
@@ -1486,6 +1494,41 @@ def extract_notes_provenance_json(notes_text: str) -> dict[str, Any]:
     return parsed
 
 
+def _verify_master_themes(zf: zipfile.ZipFile, ns: dict[str, str]) -> None:
+    """Check the slide and presenter notes themes in a Fullmag report."""
+    content_types = ET.fromstring(zf.read("[Content_Types].xml"))
+    theme_parts = {
+        item.get("PartName", "").lstrip("/")
+        for item in content_types
+        if item.get("ContentType") == "application/vnd.openxmlformats-officedocument.theme+xml"
+    }
+    seen: set[str] = set()
+    for name in ("slideMaster", "notesMaster"):
+        folder = f"ppt/{name}s"
+        rel_name = f"{folder}/_rels/{name}1.xml.rels"
+        if rel_name not in zf.namelist():
+            raise ValueError(f"Missing relationships for {name}")
+        rels = ET.fromstring(zf.read(rel_name))
+        targets = [
+            el.attrib.get("Target", "")
+            for el in rels.findall("rel:Relationship", ns)
+            if el.get("Type") == ns["r"] + "/theme" and el.get("TargetMode") != "External"
+        ]
+        if len(targets) != 1:
+            raise ValueError(f"Expected one internal theme for {name}")
+        part = posixpath.normpath(posixpath.join(folder, targets[0])).lstrip("/")
+        if part in seen:
+            raise ValueError("Slide and notes masters must have separate theme parts")
+        if part not in theme_parts or part not in zf.namelist():
+            raise ValueError(f"Missing or unregistered theme part for {name}")
+        seen.add(part)
+        theme = ET.fromstring(zf.read(part))
+        for kind in ("fillStyleLst", "lnStyleLst", "effectStyleLst", "bgFillStyleLst"):
+            entries = theme.find(f"a:themeElements/a:fmtScheme/a:{kind}", ns)
+            if entries is None or len(entries) < 3:
+                raise ValueError(f"Incomplete theme style matrix in {part} ({kind})")
+
+
 def verify_pptx_integrity(
     pptx_path: str | Path,
     *,
@@ -1518,6 +1561,7 @@ def verify_pptx_integrity(
                 raise ValueError(f"Missing required OOXML entry {req!r}")
             ET.fromstring(zf.read(req))
 
+        _verify_master_themes(zf, ns)
         pres = ET.fromstring(zf.read("ppt/presentation.xml"))
         sz = pres.find("p:sldSz", ns)
         if sz is None or int(sz.attrib.get("cx", "0")) != SLIDE_WIDTH_EMU or int(

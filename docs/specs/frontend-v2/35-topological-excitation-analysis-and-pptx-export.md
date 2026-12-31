@@ -1,13 +1,26 @@
 # 35 — Zintegrowana analiza tekstur magnetycznych (`Magnetic Textures`: rdzenie, sieci, falowody, spektroskopia modów i eksport PPTX) w Analyze Studio
 
-- **Status:** Uzgodniony kontrakt architektoniczny i interfejsowy dla wdrożenia
-- **Data:** 2026-12-25
+- **Status:** Kontrakt wdrożony i rozdzielony na 6 modułów Etapu 3 według [Specyfikacji 36](36-analyze-studio.md#4-katalog-i-mapa-migracji) (`analysis.core-tracking`, `analysis.topological-charge`, `analysis.texture-lattice`, `analysis.waveguide-transport`, `analysis.topological-modes`, `analysis.report-export`) przy zachowaniu wszystkich kontraktów danych, monitorów, API i raportów `.pptx`
+- **Data:** 2026-12-30
 - **Specyfikacja nadrzędna:** [Projekt architektury analizy tekstur magnetycznych i eksportu PPTX](../../superpowers/specs/2026-12-25-vortex-skyrmion-excitation-analysis-design.md)
 - **Plan wdrożenia:** [Plan implementacji Magnetic Textures](../../superpowers/plans/2026-12-25-magnetic-textures-plan.md)
 - **Noty fizyczne:** [1080 — Spektroskopia wzbudzeń topologicznych tekstur spinowych](../../physics/1080-topological-spin-texture-excitation-spectroscopy.md), [1081 — Detekcja i śledzenie tekstur magnetycznych](../../physics/1081-magnetic-texture-detection-and-tracking.md), [1082 — Sieci tekstur magnetycznych i dynamika kolektywna](../../physics/1082-magnetic-texture-lattices.md), [1083 — Transport i rozpraszanie fal spinowych w falowodach](../../physics/1083-waveguide-texture-transport-and-scattering.md)
 - **Powiązane:** [32 — Moduły analizy wyników (Hybryda A+B)](32-results-analysis-feature-modules.md), [01 — Architektura jądra modułów](01-module-kernel-architecture.md), [09 — CSS Design System](09-css-design-system.md), [16 — Charts/Analysis](16-charts-analysis-module.md), [resource-first-control-room-api-v2.md](../resource-first-control-room-api-v2.md), [capability-matrix-v0.md](../capability-matrix-v0.md)
 
 ---
+
+**Zakres po przebudowie (Etap 3–4, 2026-12-30).** Zgodnie ze [Specyfikacją 36](36-analyze-studio.md#4-katalog-i-mapa-migracji)
+pięć kart modułu `analysis.magnetic-textures` zostało rozdzielonych na sześć
+niezależnych modułów katalogu: `Core Tracking` (`analysis.core-tracking`),
+`Topological Charge` (`analysis.topological-charge`), `Texture Lattice`
+(`analysis.texture-lattice`), `Waveguide Transport` (`analysis.waveguide-transport`),
+`Topological Modes` (`analysis.topological-modes`) oraz wspólny `Export Report`
+(`analysis.report-export`) oparte o współdzieloną domenę
+`shared/domain/analysis/magneticTextureInstances.ts`. Nadal obowiązują w pełni
+wszystkie kontrakty danych (`fullmag.skyrmion.v1` bez zamiany `null` na `0` i bez
+zastępowania wymaganych pól przestrzennych), subskrypcje Live/WebSocket bez
+odpytywania, `Fit Thiele`, kryteria sieci/falowodu/modów, trasy API v2 oraz
+wymagania ECMA-376 `.pptx` z wiązaniem dokładnych rewizji opisane poniżej.
 
 (spec35-analyze-plugin-manifest)=
 ## 1. Kontrakt modułu-wtyczki `analysis.magnetic-textures`
@@ -49,7 +62,7 @@ export const MAGNETIC_TEXTURES_MANIFEST: AnalyzeModuleManifest = {
 
 | Slot / Zakres | Komponent / ID | Odpowiedzialność |
 |---|---|---|
-| `LeftPanel` | `MagneticTexturesLeftPanel` | Wybór źródła i stanu równowagi, przełącznik `Follow live` / `Inspect frame`, pasek inwariantów $(Q, P, C, W, \gamma_{\mathrm{hel}}, r_{\mathrm{core}}, E_{\mathrm{core}})$, filtr `track_id` i liczb kwantowych $(n_r, m, n_z)$, próg czystości $\Pi_{\min}$ oraz wybór par dubletów $+|m| / -|m|$. |
+| `LeftPanel` | `MagneticTexturesLeftPanel` | Wybór źródła i stanu równowagi, przełącznik `Follow live` / `Inspect frame`, pasek inwariantów $(Q, P, C, W, \gamma_{\mathrm{hel}}, r_{\mathrm{core}}, E_{\mathrm{core}})$, filtr `track_id` i liczb kwantowych $(n_r, m, n_z)$, próg czystości $\Pi_{\min}$ oraz wybór par dubletów $+\lvert m\rvert / -\lvert m\rvert$. |
 | `CenterWorkspace` | `MagneticTexturesCenterWorkspace` | Pięć kart domenowych (`Core` \| `Lattice` \| `Waveguide` \| `Modes` \| `Report`), z dwukierunkową synchronizacją wykres $\leftrightarrow$ klatka/trajektoria/mod oraz delegacją widoków 2D/3D/A–B do współdzielonego `SpatialModeViewerPane`. |
 | `RightToolPanels[0]` | `classifier` (`Detector & Classifier`) | Konfiguracja przekroju `TextureSupportV1`, metody środka $\mathbf{R}_0$, pierścienia $[R_{\min}, R_{\max}]$, $M_{\max}$, lokalnej bazy stycznej ($\tilde{\psi}$ z maskowaniem biegunów $\theta_0 \in \{0, \pi\}$ vs $\tilde{m}_z$), progu $\Pi_{\min}$ i kryterium `Standing`. |
 | `RightToolPanels[1]` | `dynamics` (`Dynamics, Thiele & 3MS`) | Ustawienia śledzenia i bramkowania PBC, okna Savitzky–Golay i identyfikowalności równania Thielego, okno Hilberta, parametry segmentacji bikoherencji Welcha $b^2(f_1, f_2)$ z ochroną przed wspólnym napędem RF oraz wybór sektorów Floqueta. |
@@ -155,6 +168,14 @@ Wszystkie komponenty UI korzystają wyłącznie z typowanej fasady `ControlRoomA
 | `POST /v2/analysis/reports/pptx` | `TopologicalPptxExportRequestV2` | `TopologicalPptxExportReceiptV2` | Walidacja manifestu, atomowa generacja ECMA-376 OOXML `.pptx` oraz weryfikacja ZIP/XML/PNG/SHA-256 i notatek prezentera. |
 | `GET /v2/analysis/reports/pptx/{report_id}` | `report_id` | Strumień `application/vnd.openxmlformats-officedocument.presentationml.presentation` | Bezpieczne pobranie zweryfikowanego pliku `.pptx` (`Content-Disposition: attachment`). |
 
+Zasób `LiveTextureFrameResourceV2` może zawierać dwa odczyty zegara hosta.
+`handoff_unix_ms` odpowiada przyjęciu pola przez monitor przed zapisem
+bufora, a `published_at_unix_ms` wstawieniu pomiaru do zasobu subskrypcji.
+Nieobecność pola oznacza brak pomiaru. Do obliczeń dynamiki i identyfikacji
+próbki służą wyłącznie czas fizyczny, krok, próba i identyfikator klatki.
+Porównanie z widokiem wymaga zgodnych zegarów oraz tego samego identyfikatora
+nakładki. Luki i ujemne odstępy wykluczają próbkę z pomiaru opóźnienia.
+
 ### 4.1. Polityka bezpieczeństwa, urządzeń i błędów
 
 - Ścieżki plików wejściowych i wyjściowych są kanonizowane przez `std::fs::canonicalize`; odrzucane są `..`, symlinki uciekające poza dozwolony korzeń oraz niejawne nadpisanie istniejącego `.pptx` bez `overwrite: true`.
@@ -177,7 +198,7 @@ Eksporter w `packages/fullmag-py/src/fullmag/analysis/pptx_report.py` generuje s
 | **2** | Stan równowagi, topologia i detekcja (`Core`) | Mapa 2D $\mathbf{m}_0$ z konturami i numerami `track_id`, profil przekroju $m_z(r)$ lub profil grubościowy $Q(z)$, tabela inwariantów $(Q, \text{trust}, P, C, W, \gamma_{\mathrm{hel}}, \mathbf{R}_0, r_{\mathrm{core}}, E_{\mathrm{core}})$. |
 | **3** | Widmo wzbudzeń, multiplety lub struktura (`Modes` / `Lattice`) | Widmo FMR / PSD / $\chi_\pm''(f)$ z dychroizmem kołowym i parabolą multipletów $f(n_r, m)$ oraz opcjonalne zestawienie $g(r)$, $S_R(\mathbf{k})$ i porządku $\psi_6/\psi_4$ dla sieci. |
 | **4** | Tabela klasyfikacji modów lub trajektorii | Zbiorcza tabela $(f, n_r, m, n_z, \text{rotacja}, \Pi_m, \mathcal{A}_{\mathrm{rot}}, \eta_{\mathrm{core}}, E_\nu, \alpha_{\mathrm{eff}}, Q_{\mathrm{factor}}, V_{\mathrm{eff}}/V)$ z oznaczeniem `hybrid_unclassified` — automatyczna paginacja po maksymalnie 14 wierszy na slajd. |
-| **5+** | Karty głębokiej analizy wybranych modów lub rdzeni (2×2) | Układ 2×2: (a) amplituda $|\tilde{\mathbf{m}}|$ lub mapa Voronoia/toru, (b) faza `twilight` z maską amplitudy, (c) mapa rozwinięcia biegunowego $(r, \varphi)$ lub profil $(s, u)$, (d) profil radialny $|c_m(r)|$ + widmo wag $w_m$ (oraz opcjonalny kadr `ui_capture`). |
+| **5+** | Karty głębokiej analizy wybranych modów lub rdzeni (2×2) | Układ 2×2 obejmuje (a) amplitudę $\lvert\tilde{\mathbf{m}}\rvert$ lub mapę Voronoia/toru, (b) fazę `twilight` z maską amplitudy, (c) mapę rozwinięcia biegunowego $(r, \varphi)$ lub profil $(s, u)$, (d) profil radialny $\lvert c_m(r)\rvert$ i widmo wag $w_m$ (oraz opcjonalny kadr `ui_capture`). |
 | **N-1** | Dynamika, transport falowodowy, Thiele i 3MS | Trajektorie wielordzeniowe / falowodowe $(X_c, Y_c)$ i $(s, u)$, dopasowanie Thielego $(G_z, \mathcal{M}, \mathcal{D}, \theta_{\mathrm{SkHE}})$, transmisja/odbicie $T_{ba}(f), R_{ba}(f)$, protokół `W0`–`W5`, foldover Driven-FRC, bikoherencja $b^2(f_1, f_2)$ oraz wykładniki Floqueta. |
 | **N** | Zakres ważności, ograniczenia i bibliografia | Jawne zestawienie modeli analitycznych (`ANALYTIC MODEL`), estymacji (`APPROXIMATE`), niezweryfikowanych ścieżek (`NOT VERIFIED`), tolerancji siatki/czasu, pustych sekcji pominiętych z powodem oraz bibliografii z DOI. |
 

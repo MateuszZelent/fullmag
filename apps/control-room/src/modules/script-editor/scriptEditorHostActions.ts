@@ -1,5 +1,6 @@
 "use client";
 
+import type { SessionFileEntryResource } from "@/kernel/api/apiTypes";
 import { scriptEditorStore } from "./scriptEditorStore";
 
 export interface ScriptEditorActionResult {
@@ -27,6 +28,11 @@ export interface ScriptAnalyzeActionInput {
 }
 
 export interface ScriptEditorHostActions {
+  readonly bindSessionScript?: (
+    entry: Pick<SessionFileEntryResource, "absolute_path" | "relative_path">,
+    sessionId: string,
+    sessionScopeKey: string,
+  ) => Promise<ScriptEditorActionResult>;
   readonly applyToScene?: (
     input: ScriptApplyActionInput,
   ) => Promise<ScriptEditorActionResult> | ScriptEditorActionResult;

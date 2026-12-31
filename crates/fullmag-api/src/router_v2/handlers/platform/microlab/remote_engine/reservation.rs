@@ -324,6 +324,11 @@ impl HybridEngineCoordinator {
         let (session, user) = self.sessions.revalidate_session(&handle).await?;
         let current = {
             let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
+            if req.action == ReservationControlAction::Attach {
+                guard
+                    .session_policy(Some(user.id), req.workspace_project_id.as_deref())?
+                    .require_legacy_worker(EngineTarget::PcssReserved)?;
+            }
             guard
                 .reservations
                 .get(id)

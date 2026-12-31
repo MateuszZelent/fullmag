@@ -41,16 +41,32 @@ const meshQualityVertexColorCache = new WeakMap<
   WeakMap<DecodedMeshQualityData, MeshQualityColorCacheEntry>
 >();
 
-/** FMMQ v1 quality arrays are defined only for the legacy tet4 realization. */
+const SUPPORTED_QUALITY_CELL_TYPES = new Set([1, 2, 3, 4]);
+
+/** Supports per-element FMMQ quality mapping on linear mixed-cell topologies. */
+export function topologySupportsFmmqQuality(
+  topology: DecodedTopology | null | undefined,
+  quality?: DecodedMeshQualityData | null | undefined,
+): topology is DecodedTopology {
+  // FMMQ currently describes corner cells; curved Jacobian quality is unavailable.
+  if (!topology || topology.elementCount <= 0 || topology.formatVersion === 3 || topology.quadraticGeometry) return false;
+  if (
+    topology.cellTypes &&
+    topology.cellTypes.some((cellType) => !SUPPORTED_QUALITY_CELL_TYPES.has(cellType))
+  ) {
+    return false;
+  }
+  if (quality && quality.elementCount !== topology.elementCount) {
+    return false;
+  }
+  return true;
+}
+
+/** Compatibility alias for existing callers. */
 export function topologySupportsTet4FmmqQuality(
   topology: DecodedTopology | null | undefined,
 ): topology is DecodedTopology {
-  return Boolean(
-    topology &&
-      topology.formatVersion !== 3 &&
-      !topology.quadraticGeometry &&
-      (!topology.cellTypes || topology.cellTypes.every((cellType) => cellType === 1)),
-  );
+  return topologySupportsFmmqQuality(topology);
 }
 
 export function buildMeshQualityVertexColors(
@@ -59,7 +75,7 @@ export function buildMeshQualityVertexColors(
   metric: MeshQualityColorMetric,
   palette = "viridis",
 ): ScalarColorBuffer | null {
-  if (!topologySupportsTet4FmmqQuality(topology) || !quality) return null;
+  if (!topologySupportsFmmqQuality(topology, quality) || !quality) return null;
 
   const cacheKey = `${metric}:${palette}`;
   const cached = cachedMeshQualityVertexColors(topology, quality, cacheKey);
@@ -86,8 +102,17 @@ export function buildMeshQualityVertexColors(
 
   const sums = new Float64Array(topology.nodeCount);
   const counts = new Uint32Array(topology.nodeCount);
+  const globalOrdinals = topology.cellGlobalOrdinals;
+  if (globalOrdinals?.length && globalOrdinals.length !== topology.elementCount) return null;
+  const seenOrdinals = globalOrdinals?.length ? new Uint8Array(values.length) : null;
   for (let element = 0; element < topology.elementCount; element += 1) {
-    const value = values[element] ?? 0;
+    const ordinal = globalOrdinals?.length ? Number(globalOrdinals[element]) : element;
+    if (!Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal >= values.length) return null;
+    if (seenOrdinals) {
+      if (seenOrdinals[ordinal]) return null;
+      seenOrdinals[ordinal] = 1;
+    }
+    const value = values[ordinal] ?? 0;
     const cell = topologyCellAt(topology, element);
     if (!cell || cell.nodes.length === 0) return null;
     for (const node of cell.nodes) {

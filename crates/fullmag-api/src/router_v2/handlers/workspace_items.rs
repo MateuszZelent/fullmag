@@ -563,7 +563,7 @@ pub async fn get_roots(
         (status = 200, description = "Roots saved", body = WorkspaceRoots),
         (status = 400, description = "A root is not an absolute existing folder"),
         (status = 403, description = "A root lies outside server DataRootPolicy"),
-        (status = 409, description = "The database is read-only (newer schema)"),
+        (status = 409, description = "Indexed locations changed or the database is read-only"),
     ),
     tag = "workspace_items"
 )]
@@ -573,7 +573,7 @@ pub async fn put_roots(
 ) -> Result<Json<WorkspaceRoots>, ApiError> {
     let policy = state.data_root_policy.clone();
     run_with_state(&state, move |db| {
-        put_roots_at_with_policy(db, Some(&policy), &request.roots)
+        put_roots_at_with_policy(db, Some(&policy), &request.roots, &request.expected_revision)
     })
     .await
     .map(Json)
@@ -1537,6 +1537,7 @@ pub(crate) fn roots_at_with_policy(
 ) -> Result<WorkspaceRoots, ApiError> {
     let (workspace, _) = open(db)?;
     let (roots, source) = effective_roots(&workspace)?;
+    let revision = roots_revision(&roots)?;
     let roots: Vec<WorkspaceRoot> = roots
         .iter()
         .filter(|root| {
@@ -1544,7 +1545,13 @@ pub(crate) fn roots_at_with_policy(
         })
         .map(root_dto)
         .collect();
-    Ok(WorkspaceRoots { roots, source })
+    Ok(WorkspaceRoots { revision, roots, source })
+}
+
+fn roots_revision(roots: &[fullmag_workspace::WorkspaceRoot]) -> Result<String, ApiError> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(roots).map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 /// Roots must be absolute existing folders; they are stored in their
@@ -1619,18 +1626,33 @@ pub(crate) fn validate_roots_with_policy(
 }
 
 pub(crate) fn put_roots_at(db: &Path, roots: &[WorkspaceRoot]) -> Result<WorkspaceRoots, ApiError> {
-    put_roots_at_with_policy(db, None, roots)
+    put_roots_at_with_policy(db, None, roots, &roots_at(db)?.revision)
 }
 
 pub(crate) fn put_roots_at_with_policy(
     db: &Path,
     policy: Option<&DataRootPolicy>,
     roots: &[WorkspaceRoot],
+    expected_revision: &str,
 ) -> Result<WorkspaceRoots, ApiError> {
     let accepted = validate_roots_with_policy(roots, policy)?;
     let workspace = open_writable(db)?;
-    workspace.set_roots(&accepted).map_err(map_error)?;
+    // Re-read configured or legacy roots inside the same BEGIN IMMEDIATE
+    // transaction as the replacement, including writes from other processes.
+    workspace.update_kv(fullmag_workspace::WORKSPACE_ROOTS_KEY, |_| {
+        let current = match effective_roots(&workspace).and_then(|(roots, _)| roots_revision(&roots)) {
+            Ok(revision) => revision,
+            Err(error) => return Ok((None, Err(error))),
+        };
+        if current != expected_revision {
+            return Ok((None, Err(ApiError::conflict_with_code(
+                "workspace_roots_changed", "Indexed locations changed. Review your edits before saving.",
+            ))));
+        }
+        Ok((Some(serde_json::to_value(&accepted)?), Ok(())))
+    }).map_err(map_error)??;
     Ok(WorkspaceRoots {
+        revision: roots_revision(&accepted)?,
         roots: accepted.iter().map(root_dto).collect(),
         source: if accepted.is_empty() {
             WorkspaceRootsSource::None

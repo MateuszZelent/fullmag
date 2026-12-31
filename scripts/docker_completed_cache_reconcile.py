@@ -203,6 +203,146 @@ def _reference_metadata(storage, roots):
     return documents
 
 
+# An empty directory is still a retained namespace. A byte-count scan alone
+# cannot prove absence. The selected reader already mounts the full store.
+_NAMESPACE_LIST = rb"""
+import json, os, re, stat, sys
+flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+def stamp(fd):
+    row = os.fstat(fd)
+    return (row.st_dev, row.st_ino, row.st_mtime_ns, row.st_ctime_ns)
+def mount(fd):
+    with open('/proc/self/fdinfo/' + str(fd)) as info:
+        return next(line for line in info if line.startswith('mnt_id:'))
+root = os.open(sys.argv[1], flags)
+groups = os.open('groups', flags, dir_fd=root)
+before = stamp(groups)
+keys = sorted(os.listdir(groups))
+if len(keys) > 8192 or mount(root) != mount(groups):
+    raise ValueError('unsafe package store')
+for key in keys:
+    if re.fullmatch('[a-f0-9]{64}', key) is None:
+        raise ValueError('unrecognized namespace')
+    fd = os.open(key, flags, dir_fd=groups)
+    try:
+        if mount(fd) != mount(groups):
+            raise ValueError('nested mount')
+    finally:
+        os.close(fd)
+if before != stamp(groups) or before != stamp(os.open('groups', flags, dir_fd=root)):
+    raise ValueError('group inventory changed')
+print(json.dumps(keys))
+"""
+
+
+def qualify_package_namespaces(identity, cache_project_id, keys, owners):
+    """Classify a stable key even after checkout removal. Never infer deletion rights."""
+    import docker_backend_volume_cache as cache
+    if (not isinstance(keys, list) or len(keys) > 8192
+            or any(not isinstance(key, str) or not _SHA.fullmatch(key) for key in keys)
+            or len(keys) != len(set(keys))):
+        raise CompletedCacheReconcileError("Package namespace inventory is incomplete or ambiguous")
+
+    def unit(row):
+        return cache.private_group_key(cache_project_id, row["worktree_id"], row["source_root"])
+
+    target = unit(identity)
+    present = sorted(set(keys).intersection({target}))
+    unknown = sorted(set(keys).difference({target}, {unit(row) for row in owners.values()}))
+    return {"schema": "fullmag.historical-package-namespaces.v1", "deletion_approved": False,
+            "state": "namespace-present" if present else "unresolved-history" if unknown else "absent",
+            "target_keys": present, "unresolved_keys": unknown}
+
+
+def _historical_owners(layout, *, describe=False):
+    """Use only canonical source identities to explain other groups' stable keys."""
+    import fullmag_storage
+    if not layout.get("storage_root") or not layout.get("project_root"):
+        return {}
+    index = Path(layout["storage_root"]) / "index"
+    if not index.is_dir() or fullmag_storage.is_link(index):
+        return {}
+    owners = {}
+    for number, path in enumerate(index.glob("*.json")):
+        if number >= MAX_INDEX_RECORDS:
+            raise CompletedCacheReconcileError("Historical namespace registry limit exceeded")
+        try:
+            if fullmag_storage.is_link(path):
+                continue
+            raw, row = _DockerProbe().read_registry(path, layout)
+            source = _safe_abs_path(row.get("repo_root"), "registered source root")
+            if (row.get("schema") != "fullmag_storage_v1" or _storage_identifier(source) != path.stem
+                    or row.get("worktree_id") != path.stem
+                    or source.parent != Path(layout["project_root"]) / "worktrees"):
+                continue
+            owners[path.stem] = {"worktree_id": path.stem, "source_root": str(source)}
+            if describe:
+                # The same path can have many generations. This describes
+                # only the current registry file, never the payload's owner.
+                details = {"registry_sha256": _digest(raw)}
+                for field, pattern in (("owner", r"[a-zA-Z0-9._-]{1,64}"),
+                                       ("generation", r"[a-f0-9]{32}"),
+                                       ("state", r"active|blocked|review|completed")):
+                    if isinstance(row.get(field), str) and re.fullmatch(pattern, row[field]):
+                        details[field] = row[field]
+                owners[path.stem]["registration"] = details
+        except (ValueError, KeyError, OSError, RuntimeError):
+            continue  # This row cannot explain any observed key.
+    return owners
+
+
+def require_namespace_absence(binding, identity, layout, volume_names):
+    """Prove an empty registry did not omit a retained shared package namespace."""
+    import docker_backend_volume_cache as cache
+    import docker_shared_build_storage as shared
+    import docker_storage_inventory as inventory
+    from docker_build_control import BuildControlError
+    from docker_engine_inventory import inspect_consumers
+
+    if binding is None:
+        raise BuildControlError("Missing engine for independent package namespace inventory")
+    try:
+        project = cache._safe_project_id(layout)
+        name = shared.shared_volume_names(project)[shared.PACKAGE_ROLE]
+        if name not in volume_names:
+            return  # Shared stores of other projects grant no authority here.
+
+        def observe():
+            listed = [v for v in inventory.volumes(binding) if v.get("Name") == name]
+            if len(listed) != 1:
+                raise CompletedCacheReconcileError("Package volume identity changed")
+            row = shared.validate_volume_document(listed[0], project, shared.PACKAGE_ROLE)
+            return {k: row.get(k) for k in ("CreatedAt", "Mountpoint", "Name", "Driver", "Scope",
+                                           "Options", "Labels")}
+
+        volume = observe()
+        registered = inventory._registered(binding.main_checkout)
+        def readers():
+            return {d["Id"]: d for d in inspect_consumers(binding).documents if inventory.reader(
+                d, registered, name, volume["Mountpoint"], shared.PACKAGE_ROLE)}
+
+        before = readers()
+        if not before:
+            raise CompletedCacheReconcileError("No attested live backend can read the namespace list")
+        target = sorted(before)[0]
+        keys = json.loads(inventory._command(binding, "exec", "-i", target, "python3", "-IBS", "-",
+                                            shared.SHARED_BACKEND_TARGET, data=_NAMESPACE_LIST))
+        after = readers().get(target)
+        if (not after or any(after.get(k) != before[target].get(k) for k in ("Image", "Created", "Config"))
+                or after["State"]["StartedAt"] != before[target]["State"]["StartedAt"]
+                or inventory._consumers([after], name) != inventory._consumers([before[target]], name)
+                or volume != observe()):
+            raise CompletedCacheReconcileError("Package reader or volume changed during the scan")
+        binding.recheck()
+        report = qualify_package_namespaces(identity, project, keys, {**registered, **_historical_owners(layout)})
+        if report["state"] != "absent":
+            raise CompletedCacheReconcileError(
+                report["state"] + " (" + ", ".join((report["target_keys"] or report["unresolved_keys"])[:3]) + ")")
+        return report
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise BuildControlError("Independent package namespace verification blocked: " + str(error)) from error
+
+
 class _DockerProbe:
     """Production adapters; tests inject a bounded fake probe instead."""
 

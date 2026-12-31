@@ -29,6 +29,7 @@ import { liveChartsUiStore } from "@/modules/live-charts/public";
 import { setViewport3DInspectorContext } from "@/modules/viewport-3d/public";
 import { resetExplorerStoreForTests } from "@/modules/explorer/explorerStore";
 import { sessionErrorStore } from "../diagnostics/sessionErrorStore";
+import { analyzeShellState } from "./analyzeShellState";
 
 import { LayoutController } from "./LayoutController";
 import {
@@ -37,6 +38,8 @@ import {
   installSimulationPreparationTestDom,
 } from "./simulationPreparationTestDom.test-support";
 import { WorkspaceSideRail } from "./WorkspaceSideRail";
+import { workspaceNavigation } from "./workspaceNavigation";
+import { readWorkspaceLocation } from "./workspaceLocation";
 import { MESHING_BUILDS_CURRENT_PATH, SESSIONS_PATH } from "../api/apiPaths";
 import { resourceRuntimeKeyForClientScope } from "../resources/resourceClientScope";
 import { sharedResourceRuntimeStore } from "../resources/ResourceRuntimeStore";
@@ -86,6 +89,7 @@ afterEach(() => {
   setViewport3DInspectorContext("selection");
   resetExplorerStoreForTests();
   liveChartsUiStore.reset();
+  analyzeShellState.resetForTests();
   sessionErrorStore.resetForTests();
 });
 
@@ -463,6 +467,82 @@ describe("WorkspaceSideRail (right, Live Charts context)", () => {
       expect(liveChartsUiStore.getSnapshot().rightTool).toBe("export");
       expect(liveChartsUiStore.getSnapshot().rightToolActive).toBe(true);
       expect(exportButton.getAttribute("data-active")).toBe("true");
+      const nav = workspaceNavigation(kernel);
+      expect(nav.getSnapshot().panels.tool).toBe("export");
+      const target = readWorkspaceLocation("/session/A~disk/live-charts",
+        "?drawer=windows&right=live-chart-tool&tool=measure");
+      await act(async () => nav.restore("A", target));
+      expect(liveChartsUiStore.getSnapshot().rightTool).toBe("export");
+      await act(async () => nav.finishExplorer(nav.getSnapshot().restore!.id, target.explorer));
+      expect(liveChartsUiStore.getSnapshot()).toMatchObject({
+        leftDrawerMode: "live-charts", leftTab: "windows", rightTool: "measure", rightToolActive: true,
+      });
+      expect(measureButton.getAttribute("data-active")).toBe("true");
+      const stale = readWorkspaceLocation("/session/A~disk/live-charts",
+        "?drawer=windows&right=live-chart-tool&tool=measure&chart=removed&pane=gone");
+      await act(async () => nav.restore("A", stale));
+      await act(async () => nav.finishExplorer(nav.getSnapshot().restore!.id, stale.explorer));
+      expect(nav.getSnapshot().panels).toMatchObject({
+        drawer: "windows", tool: "measure", chart: "overview", pane: "mag",
+      });
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+});
+
+describe("WorkspaceSideRail (Analyze Studio fixed 2-icon left rail)", () => {
+  it("renders EXACTLY 2 fixed Mauve left-rail icons (Analyze Tree & Add Analysis) with global Model/Jobs/Diagnostics/Errors intact", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const kernel = makeKernel();
+    kernel.layout.setActiveViewportMainModule("analysis-plots");
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <WorkspaceSideRail side="left" />
+          </KernelContext.Provider>,
+        );
+      });
+
+      const items = findElements(
+        container,
+        (element) => element.getAttribute("data-rail-item") !== null,
+      ).map((element) => element.getAttribute("data-rail-item"));
+      expect(items).toEqual([
+        "model",
+        "analyze-tree",
+        "analyze-catalog",
+        "jobs",
+        "diagnostics",
+        "errors",
+      ]);
+
+      const treeButton = findElement(
+        container,
+        (element) => element.getAttribute("data-rail-item") === "analyze-tree",
+        "analyze-tree rail item",
+      );
+      const catalogButton = findElement(
+        container,
+        (element) => element.getAttribute("data-rail-item") === "analyze-catalog",
+        "analyze-catalog rail item",
+      );
+      expect(treeButton.getAttribute("data-rail-tone")).toBe("mauve");
+      expect(catalogButton.getAttribute("data-rail-tone")).toBe("mauve");
+      expect(treeButton.getAttribute("aria-label")).toBe("Analyze Tree");
+      expect(catalogButton.getAttribute("aria-label")).toBe("Add Analysis");
+
+      await act(async () => {
+        catalogButton.click();
+      });
+      expect(analyzeShellState.getSnapshot().leftDrawerView).toBe("analyze-catalog");
+      expect(catalogButton.getAttribute("data-active")).toBe("true");
     } finally {
       await act(async () => root.unmount());
       dom.restore();

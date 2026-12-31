@@ -85,6 +85,15 @@ pub fn validate_fem_relaxation_producer_source_scope(
             message: "static field observation without equilibrium certification".into(),
         });
     }
+    // At a deadline the terminal snapshot can refresh the held field. Between
+    // deadlines both evaluations can read the same cache entry.
+    if plan.has_demag_refresh_interval() {
+        return Err(crate::types::RunError {
+            message: "A held demagnetizing field cannot certify the accepted equilibrium. \
+                      Remove demag_interval_s and repeat the relaxation for modal analysis."
+                .into(),
+        });
+    }
     crate::fem::equilibrium_identity::validate_supported_relax_source(plan)
 }
 

@@ -66,6 +66,8 @@ export interface StandalonePlanarFieldViewerProps {
   readonly colorbarFloatingCorner?: StandaloneColorbarCorner;
   readonly onColorbarLayoutChange?: (next: PlanarColorbarLayout) => void;
   readonly onColorbarHide?: () => void;
+  /** Fired after a complete raster or overlay-only frame has reached the canvas. */
+  readonly onFrameRendered?: () => void;
   readonly onRangeChange?: (next: PlanarColorRangeUpdate) => void;
   readonly onColormapChange?: (colormap: string) => void;
   readonly fieldOverlayContent?: ReactNode;
@@ -138,6 +140,7 @@ export function StandalonePlanarFieldViewer({
   colorbarFloatingCorner = "bottom-right",
   onColorbarLayoutChange,
   onColorbarHide,
+  onFrameRendered,
   onRangeChange,
   onColormapChange,
   fieldOverlayContent,
@@ -326,6 +329,7 @@ export function StandalonePlanarFieldViewer({
         <PlanarSurface
           fieldOverlayContent={fieldOverlayContent}
           model={model}
+          onRenderEvidence={onFrameRendered}
           onInteraction={(next) => setInteractionState({ plane, value: next })}
         />
         {isFloating ? (
