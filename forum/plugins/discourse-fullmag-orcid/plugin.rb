@@ -15,6 +15,7 @@ require_relative "lib/fullmag_orcid/identifier"
 after_initialize do
   module ::FullmagOrcid
     CUSTOM_FIELD_NAME = "fullmag_verified_orcid_id"
+    ISSUER_FIELD_NAME = "fullmag_verified_orcid_issuer"
     USER_FIELD_NAME = "ORCID iD"
     OIDC_PROVIDER_NAME = "oidc"
 
@@ -30,27 +31,36 @@ after_initialize do
           description: "Verified ORCID researcher identifier populated automatically on ORCID sign-in.",
           field_type: "text",
           editable: false,
-          required: false,
           show_on_profile: true,
           show_on_user_card: true,
           searchable: true
         )
-      elsif field.editable
-        # Enforce read-only invariant so users cannot spoof ORCID values.
+      elsif field.editable || !field.show_on_profile || !field.show_on_user_card
+        # Keep the existing field read-only and visible in both locations.
         field.update!(editable: false, show_on_profile: true, show_on_user_card: true)
       end
       field
     end
 
+    def self.trusted_issuer
+      return nil unless SiteSetting.fullmag_orcid_enabled && SiteSetting.openid_connect_enabled
+
+      issuer = sandbox_mode? ? "https://sandbox.orcid.org" : "https://orcid.org"
+      issuer if SiteSetting.openid_connect_discovery_document == "#{issuer}/.well-known/openid-configuration"
+    end
+
     def self.verified_orcid_for_user(user)
-      return nil unless user
+      issuer = trusted_issuer
+      return nil unless user && issuer && user.custom_fields[ISSUER_FIELD_NAME] == issuer
 
       raw = user.custom_fields[CUSTOM_FIELD_NAME]
       Identifier.extract(raw, allow_sandbox: sandbox_mode?)
     end
 
     def self.sync_user_orcid!(user)
-      return nil unless user
+      # An arbitrary OIDC subject is not proof of an ORCID identity.
+      issuer = trusted_issuer
+      return nil unless user && issuer
 
       associated = UserAssociatedAccount.find_by(
         user_id: user.id,
@@ -72,6 +82,7 @@ after_initialize do
 
       field = ensure_user_field!
       user.custom_fields[CUSTOM_FIELD_NAME] = orcid_id
+      user.custom_fields[ISSUER_FIELD_NAME] = issuer
       user.custom_fields["user_field_#{field.id}"] = orcid_id
       user.save_custom_fields(true)
       orcid_id
@@ -82,6 +93,7 @@ after_initialize do
   end
 
   User.register_custom_field_type(::FullmagOrcid::CUSTOM_FIELD_NAME, :string)
+  User.register_custom_field_type(::FullmagOrcid::ISSUER_FIELD_NAME, :string)
   allow_public_user_custom_field(::FullmagOrcid::CUSTOM_FIELD_NAME)
 
   on(:user_created) do |user|

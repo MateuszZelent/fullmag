@@ -1,9 +1,8 @@
 # frozen_string_literal: true
 
 # Idempotent Discourse provisioning script for FullMag Forum.
-# Run inside the running Discourse container:
-#   docker exec -e ORCID_CLIENT_ID=... -e ORCID_CLIENT_SECRET=... app \
-#     su discourse -c 'bundle exec rails runner /shared/fullmag/scripts/provision.rb'
+# From the checkout, use the protected environment file:
+#   sudo python3 -B forum/scripts/run_provision.py --env-file forum/.env
 
 require "json"
 
@@ -28,6 +27,17 @@ def require_env!(name)
   end
 
   value
+end
+
+def require_settings!(keys)
+  missing = keys.reject { |key| SiteSetting.respond_to?(key) && SiteSetting.respond_to?("#{key}=") }
+  raise "Required Discourse settings are unavailable: #{missing.join(', ')}" unless missing.empty?
+end
+
+def set_required(key, value)
+  SiteSetting.public_send("#{key}=", value)
+  raise "Discourse did not retain setting #{key}" unless SiteSetting.public_send(key) == value
+  puts "[setting] #{key} = #{key.to_s.include?('secret') ? '<redacted>' : value.inspect}"
 end
 
 def set_if_defined(key, value)
@@ -57,6 +67,22 @@ discovery_url =
     orcid_cfg.fetch("production_discovery_url")
   end
 
+# Check the authentication contract before changing any site settings.
+required_auth_settings = %i[
+  openid_connect_enabled openid_connect_discovery_document openid_connect_client_id
+  openid_connect_client_secret openid_connect_authorize_scope openid_connect_token_scope
+  openid_connect_match_by_email openid_connect_allow_association_change openid_connect_overrides_email
+  fullmag_orcid_enabled fullmag_orcid_sandbox_mode enable_local_logins enable_local_logins_via_email
+]
+require_settings!(required_auth_settings)
+unless defined?(::FullmagOrcid) && ::FullmagOrcid.respond_to?(:ensure_user_field!)
+  raise "FullMag ORCID plugin is required"
+end
+expected_discovery = orcid_env == "sandbox" ? "https://sandbox.orcid.org/.well-known/openid-configuration" : "https://orcid.org/.well-known/openid-configuration"
+unless orcid_cfg.fetch("provider_name") == "oidc" && discovery_url == expected_discovery
+  raise "The configured OIDC provider must be the selected ORCID environment"
+end
+
 # 1. Core branding, legal links, and public-read policy
 set_if_defined(:title, "FullMag Community Forum")
 set_if_defined(:site_description, "Computational micromagnetics forum for ORCID-verified researchers: tutorials, Q&A, ideas, and publications.")
@@ -69,33 +95,35 @@ set_if_defined(:login_required, auth_cfg.fetch("login_required"))
 set_if_defined(:allow_new_registrations, auth_cfg.fetch("allow_new_registrations"))
 set_if_defined(:must_approve_users, auth_cfg.fetch("must_approve_users"))
 
-# 2. Enforce ORCID-only OpenID Connect authentication
-set_if_defined(:enable_local_logins, auth_cfg.fetch("enable_local_logins"))
-set_if_defined(:enable_local_logins_via_email, auth_cfg.fetch("enable_local_logins_via_email"))
+# 2. Configure and enable ORCID before disabling any existing login methods.
+set_required(:openid_connect_discovery_document, discovery_url)
+set_required(:openid_connect_client_id, orcid_client_id)
+set_required(:openid_connect_client_secret, orcid_client_secret)
+set_required(:openid_connect_authorize_scope, orcid_cfg.fetch("authorize_scope"))
+set_required(:openid_connect_token_scope, orcid_cfg.fetch("token_scope"))
+set_required(:openid_connect_match_by_email, orcid_cfg.fetch("match_by_email"))
+set_required(:openid_connect_allow_association_change, orcid_cfg.fetch("allow_association_change"))
+set_required(:openid_connect_overrides_email, orcid_cfg.fetch("overrides_email"))
+set_if_defined(:openid_connect_claims, "")
+set_required(:fullmag_orcid_sandbox_mode, orcid_env == "sandbox")
+set_required(:fullmag_orcid_enabled, true)
+field = ::FullmagOrcid.ensure_user_field!
+puts "[orcid] Ensured read-only UserField ##{field.id} (#{field.name})"
+set_required(:openid_connect_enabled, true)
+
 set_if_defined(:enable_google_oauth2_logins, false)
 set_if_defined(:enable_github_logins, false)
 set_if_defined(:enable_facebook_logins, false)
 set_if_defined(:enable_twitter_logins, false)
 set_if_defined(:enable_discord_logins, false)
 
-set_if_defined(:openid_connect_enabled, true)
-set_if_defined(:openid_connect_discovery_document, discovery_url)
-set_if_defined(:openid_connect_client_id, orcid_client_id)
-set_if_defined(:openid_connect_client_secret, orcid_client_secret)
-set_if_defined(:openid_connect_authorize_scope, orcid_cfg.fetch("authorize_scope"))
-set_if_defined(:openid_connect_token_scope, orcid_cfg.fetch("token_scope"))
-set_if_defined(:openid_connect_match_by_email, orcid_cfg.fetch("match_by_email"))
-set_if_defined(:openid_connect_allow_association_change, orcid_cfg.fetch("allow_association_change"))
-set_if_defined(:openid_connect_overrides_email, orcid_cfg.fetch("overrides_email"))
-set_if_defined(:openid_connect_claims, "")
-set_if_defined(:fullmag_orcid_enabled, true)
-set_if_defined(:fullmag_orcid_sandbox_mode, orcid_env == "sandbox")
-
-# Ensure read-only ORCID custom user field exists
-if defined?(::FullmagOrcid) && ::FullmagOrcid.respond_to?(:ensure_user_field!)
-  field = ::FullmagOrcid.ensure_user_field!
-  puts "[orcid] Ensured read-only UserField ##{field.id} (#{field.name})"
+# Unknown authentication providers must be resolved by the operator before local login is removed.
+providers = Discourse.enabled_authenticators.map(&:name).uniq
+unless providers == ["oidc"]
+  raise "Expected only the ORCID OIDC provider; enabled providers: #{providers.join(', ')}"
 end
+set_required(:enable_local_logins_via_email, auth_cfg.fetch("enable_local_logins_via_email"))
+set_required(:enable_local_logins, auth_cfg.fetch("enable_local_logins"))
 
 # 3. Scientific formatting & solved Q&A plugins
 set_if_defined(:discourse_math_enabled, true)
@@ -128,10 +156,12 @@ manifest.fetch("categories").each do |spec|
 
   approval_env = spec["require_topic_approval_env"]
   require_approval = approval_env ? env_bool(approval_env, default: false) : false
-  category.custom_fields["require_topic_approval"] = require_approval
   category.custom_fields["enable_accepted_answers"] = spec.fetch("allow_accepted_answers", false)
 
   category.save!
+  category_setting = category.category_setting || category.build_category_setting
+  category_setting.require_topic_approval = require_approval
+  category_setting.save!
   category.save_custom_fields(true)
   puts "[category] #{category.slug} (#{category.name}) approval=#{require_approval} solved=#{spec['allow_accepted_answers']}"
 end

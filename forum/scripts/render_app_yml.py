@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
-import stat
-import sys
+import tempfile
 
 
 FORUM_DIR = Path(__file__).resolve().parents[1]
@@ -69,9 +69,10 @@ def parse_env_file(path: Path) -> dict[str, str]:
 
 
 def _yaml_double_quote_escape(value: str) -> str:
-    if "\n" in value or "\r" in value:
-        raise ValueError("Environment values must be single-line strings")
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+    if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
+        raise ValueError("Environment values must be single-line strings without control characters")
+    # JSON string escapes are also valid in YAML double-quoted scalars.
+    return json.dumps(value, ensure_ascii=False)[1:-1]
 
 
 def validate_config(env: dict[str, str]) -> None:
@@ -82,7 +83,7 @@ def validate_config(env: dict[str, str]) -> None:
     for key in REQUIRED_KEYS:
         val = env[key].strip()
         if val.lower() in FORBIDDEN_PLACEHOLDERS or "example.org" in val.lower() or "example.com" in val.lower():
-            raise ValueError(f"{key} still contains a placeholder value: {val!r}")
+            raise ValueError(f"{key} still contains a placeholder value")
 
     if not HOSTNAME_RE.fullmatch(env["DISCOURSE_HOSTNAME"].lower()):
         raise ValueError(f"Invalid DISCOURSE_HOSTNAME: {env['DISCOURSE_HOSTNAME']!r}")
@@ -117,52 +118,52 @@ def validate_config(env: dict[str, str]) -> None:
         raise ValueError(f"DISCOURSE_UNICORN_WORKERS out of safe range (1..32): {workers}")
 
     host_dir = env["FULLMAG_FORUM_HOST_DIR"]
-    if not host_dir.startswith("/") or ".." in Path(host_dir).parts:
-        raise ValueError(f"FULLMAG_FORUM_HOST_DIR must be a clean absolute POSIX path: {host_dir!r}")
+    # The upstream launcher expands volume arguments without shell quoting.
+    if not re.fullmatch(r"/[A-Za-z0-9._/-]+", host_dir) or any(
+        part in ("", ".", "..") for part in host_dir[1:].split("/")
+    ):
+        raise ValueError("FULLMAG_FORUM_HOST_DIR must be a clean absolute POSIX path without spaces or colons")
 
 
 def render_app_yml(
     env: dict[str, str],
     *,
     mode: str = "standalone",
-    enable_ai_plugin: bool = False,
 ) -> str:
     if mode not in TEMPLATES:
         raise ValueError(f"Unsupported mode {mode!r}; expected one of {sorted(TEMPLATES)}")
     validate_config(env)
 
     template = TEMPLATES[mode].read_text(encoding="utf-8")
-    optional_lines = (
-        ["          - git clone https://github.com/discourse/discourse-ai.git"]
-        if enable_ai_plugin
-        else []
-    )
-    optional_block = "\n".join(optional_lines)
-    rendered = template.replace("__OPTIONAL_PLUGINS_BLOCK__\n", (optional_block + "\n") if optional_block else "")
-
-    for key in REQUIRED_KEYS:
-        token = f"__{key}__"
-        value = env[key].strip()
+    def replace_token(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key not in REQUIRED_KEYS:
+            raise ValueError(f"Unknown template token: {key}")
+        value = env[key]
         if key == "DISCOURSE_SMTP_ENABLE_START_TLS":
             value = value.lower()
-        rendered = rendered.replace(token, _yaml_double_quote_escape(value))
+        return _yaml_double_quote_escape(value)
 
-    unresolved = re.findall(r"__[A-Z0-9_]+__", rendered)
-    if unresolved:
-        raise ValueError(f"Unresolved template tokens remained: {sorted(set(unresolved))}")
-
-    return rendered
+    return re.sub(r"__([A-Z0-9_]+)__", replace_token, template)
 
 
 def write_restricted(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(path, flags, stat.S_IRUSR | stat.S_IWUSR)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to replace a symlink: {path}")
+    # mkstemp creates a new 0600 file in the destination directory. Replacing
+    # the destination also avoids following a symlink introduced concurrently.
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
     finally:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -174,16 +175,11 @@ def main(argv: list[str] | None = None) -> int:
         default="standalone",
         help="Container networking/TLS layout",
     )
-    parser.add_argument(
-        "--enable-ai-plugin",
-        action="store_true",
-        help="Include official discourse-ai plugin for optional AI moderation",
-    )
     parser.add_argument("--output", type=Path, required=True, help="Destination containers/app.yml path")
     args = parser.parse_args(argv)
 
     env = parse_env_file(args.env_file)
-    rendered = render_app_yml(env, mode=args.mode, enable_ai_plugin=args.enable_ai_plugin)
+    rendered = render_app_yml(env, mode=args.mode)
     write_restricted(args.output, rendered)
     print(f"Wrote hardened Discourse config ({args.mode}) to {args.output} with mode 0600.")
     return 0

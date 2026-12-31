@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import stat
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 FORUM_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = FORUM_DIR.parent
@@ -95,8 +97,8 @@ class RenderAppYmlTest(unittest.TestCase):
         self.assertIn('templates/cloudflare.template.yml', rendered)
         self.assertNotIn("web.letsencrypt.ssl.template.yml", rendered)
         self.assertNotIn("discourse-openid-connect.git", rendered)
-        self.assertIn("discourse-math.git", rendered)
-        self.assertIn("discourse-solved.git", rendered)
+        self.assertNotIn("discourse-math.git", rendered)
+        self.assertNotIn("discourse-solved.git", rendered)
         self.assertIn("discourse-fullmag-orcid", rendered)
         self.assertNotIn("discourse-ai.git", rendered)
         self.assertIn('DISCOURSE_HOSTNAME: "forum.fullmag.mzelent.pl"', rendered)
@@ -112,14 +114,14 @@ class RenderAppYmlTest(unittest.TestCase):
             self.assertIn("80:80", parsed["expose"])
             self.assertIn("443:443", parsed["expose"])
 
-    def test_renders_reverse_proxy_mode_and_optional_ai_plugin(self) -> None:
-        rendered = render_app_yml.render_app_yml(
-            VALID_ENV, mode="reverse-proxy", enable_ai_plugin=True
-        )
+    def test_renders_reverse_proxy_mode_with_socket_and_read_only_assets(self) -> None:
+        rendered = render_app_yml.render_app_yml(VALID_ENV, mode="reverse-proxy")
         self.assertIn('templates/web.socketed.template.yml', rendered)
         self.assertIn('templates/cloudflare.template.yml', rendered)
         self.assertIn("expose: []", rendered)
-        self.assertIn("discourse-ai.git", rendered)
+        for plugin in ("discourse-math", "discourse-solved", "discourse-ai", "discourse-openid-connect"):
+            self.assertNotIn(f"git clone https://github.com/discourse/{plugin}", rendered)
+        self.assertIn("guest: /shared/fullmag:ro", rendered)
 
     def test_rejects_traversal_and_invalid_values(self) -> None:
         bad = dict(VALID_ENV, FULLMAG_FORUM_HOST_DIR="/var/discourse/../etc")
@@ -133,6 +135,75 @@ class RenderAppYmlTest(unittest.TestCase):
         bad_host = dict(VALID_ENV, DISCOURSE_HOSTNAME="https://forum.fullmag.mzelent.pl")
         with self.assertRaisesRegex(ValueError, "DISCOURSE_HOSTNAME"):
             render_app_yml.render_app_yml(bad_host)
+
+    @unittest.skipUnless(shutil.which("ruby"), "Ruby is required for YAML parsing")
+    def test_rendered_yaml_preserves_special_secret_values(self) -> None:
+        secret = '  p"ass\\word__DISCOURSE_HOSTNAME__  '
+        env = dict(VALID_ENV, DISCOURSE_SMTP_PASSWORD=secret)
+        for mode in ("standalone", "reverse-proxy"):
+            rendered = render_app_yml.render_app_yml(env, mode=mode)
+            parsed = subprocess.run(
+                ["ruby", "-rpsych", "-rjson", "-e",
+                 "puts JSON.generate(Psych.safe_load(STDIN.read))"],
+                input=rendered, capture_output=True, text=True, check=True,
+            )
+            config = json.loads(parsed.stdout)
+            self.assertEqual(config["env"]["DISCOURSE_SMTP_PASSWORD"], secret)
+            self.assertIn({"volume": {"host": env["FULLMAG_FORUM_HOST_DIR"],
+                                      "guest": "/shared/fullmag:ro"}}, config["volumes"])
+
+    def test_rejects_control_characters_without_exposing_secret(self) -> None:
+        with self.assertRaisesRegex(ValueError, "control characters"):
+            render_app_yml.render_app_yml(dict(VALID_ENV, DISCOURSE_SMTP_PASSWORD="secret\x00value"))
+
+    def test_rejects_unsafe_volume_arguments(self) -> None:
+        for host_dir in ("/", "/tmp/full mag", "/tmp/x:/etc", "/tmp/x --privileged -v /etc",
+                         "/tmp/../etc", "/tmp//fullmag", "relative/path"):
+            with self.subTest(host_dir=host_dir), self.assertRaisesRegex(ValueError, "FULLMAG_FORUM_HOST_DIR"):
+                render_app_yml.render_app_yml(dict(VALID_ENV, FULLMAG_FORUM_HOST_DIR=host_dir))
+
+    def test_replaces_existing_file_atomically_with_restricted_permissions(self) -> None:
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp) / "app.yml"
+            out.write_text("old", encoding="utf-8")
+            out.chmod(0o644)
+            replace = render_app_yml.os.replace
+
+            def check_replace(source: str, destination: Path) -> None:
+                self.assertEqual(stat.S_IMODE(Path(source).stat().st_mode), 0o600)
+                self.assertEqual(out.read_text(encoding="utf-8"), "old")
+                replace(source, destination)
+
+            with mock.patch.object(render_app_yml.os, "replace", side_effect=check_replace):
+                render_app_yml.write_restricted(out, "secret")
+            self.assertEqual(out.read_text(encoding="utf-8"), "secret")
+            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+
+    def test_refuses_symlink_and_preserves_existing_file_on_failure(self) -> None:
+        with TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.write_text("unchanged", encoding="utf-8")
+            link = Path(tmp) / "app.yml"
+            link.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                render_app_yml.write_restricted(link, "secret")
+            self.assertEqual(target.read_text(encoding="utf-8"), "unchanged")
+            with mock.patch.object(render_app_yml.os, "replace", side_effect=OSError("failure")):
+                with self.assertRaises(OSError):
+                    render_app_yml.write_restricted(target, "secret")
+            self.assertEqual(target.read_text(encoding="utf-8"), "unchanged")
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["app.yml", "target"])
+
+    def test_proxy_socket_and_trusted_client_headers(self) -> None:
+        caddy = (FORUM_DIR / "config/Caddyfile.tmpl").read_text(encoding="utf-8")
+        nginx = (FORUM_DIR / "config/nginx-reverse-proxy.conf.tmpl").read_text(encoding="utf-8")
+        socket = "/var/discourse/shared/standalone/nginx.http.sock"
+        self.assertEqual(caddy.count("unix/" + socket), 2)
+        self.assertIn("proxy_pass http://unix:" + socket + ":;", nginx)
+        self.assertIn("@cloudflare remote_ip ", caddy)
+        self.assertIn("header_up CF-Connecting-IP {http.request.remote.host}", caddy)
+        self.assertIn("proxy_set_header CF-Connecting-IP $remote_addr;", nginx)
+        self.assertNotIn("$proxy_add_x_forwarded_for", nginx)
 
     def test_cli_writes_file_with_0600_permissions(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -173,6 +244,39 @@ class RenderAppYmlTest(unittest.TestCase):
             self.assertTrue((target / "scripts/provision.rb").is_file())
             self.assertTrue((target / "plugins/discourse-fullmag-orcid/plugin.rb").is_file())
             self.assertTrue((target / "theme/fullmag-discourse-theme/about.json").is_file())
+
+
+    def test_sync_replaces_hardlinked_files_without_modifying_other_names(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "shared"
+            (target / "config").mkdir(parents=True)
+            external = root / "external"
+            external.write_text("unchanged", encoding="utf-8")
+            (target / "config/forum-manifest.json").hardlink_to(external)
+            subprocess.run(
+                ["bash", str(FORUM_DIR / "scripts/sync_forum_assets.sh"), str(target)],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(external.read_text(encoding="utf-8"), "unchanged")
+            self.assertEqual(
+                (target / "config/forum-manifest.json").read_bytes(),
+                (FORUM_DIR / "config/forum-manifest.json").read_bytes(),
+            )
+            self.assertFalse(list(target.glob(".fullmag-sync.*")))
+
+    def test_sync_refuses_source_and_symlink_destinations(self) -> None:
+        script = str(FORUM_DIR / "scripts/sync_forum_assets.sh")
+        with TemporaryDirectory() as tmp:
+            target = Path(tmp) / "shared"
+            target.mkdir()
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (target / "plugins").symlink_to(outside, target_is_directory=True)
+            for unsafe in (FORUM_DIR, FORUM_DIR.parent, target):
+                result = subprocess.run(["bash", script, str(unsafe)], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(outside.iterdir()), [])
 
 
 class ForumPluginStructureTest(unittest.TestCase):

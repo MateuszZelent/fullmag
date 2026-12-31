@@ -3,7 +3,7 @@
 ## Place Cloudflare Origin CA certificate and private key on the host at:
 ##   /var/discourse/shared/standalone/ssl/ssl.crt
 ##   /var/discourse/shared/standalone/ssl/ssl.key
-## OpenID Connect (ORCID) is bundled in Discourse core — do NOT clone legacy discourse-openid-connect.
+## OpenID Connect, Math and Solved are bundled with current Discourse; do not clone them.
 
 templates:
   - "templates/postgres.template.yml"
@@ -49,7 +49,7 @@ volumes:
       guest: /var/log
   - volume:
       host: "__FULLMAG_FORUM_HOST_DIR__"
-      guest: /shared/fullmag
+      guest: /shared/fullmag:ro
 
 hooks:
   after_code:
@@ -57,9 +57,6 @@ hooks:
         cd: $home/plugins
         cmd:
           - git clone https://github.com/discourse/docker_manager.git
-          - git clone https://github.com/discourse/discourse-math.git
-          - git clone https://github.com/discourse/discourse-solved.git
-__OPTIONAL_PLUGINS_BLOCK__
           - rm -rf $home/plugins/discourse-fullmag-orcid
           - cp -r /shared/fullmag/plugins/discourse-fullmag-orcid $home/plugins/discourse-fullmag-orcid
 

@@ -11,7 +11,7 @@
 
 FullMag potrzebuje dedykowanego forum dla społeczności naukowej zajmującej się mikromagnetyzmem obliczeniowym — miejsca do publikowania i omawiania tutoriali, zadawania pytań i rozwiązywania problemów numerycznych/konfiguracyjnych, zgłaszania pomysłów na rozwój solverów oraz dzielenia się publikacjami i wynikami.
 
-Kluczowym wymaganiem produktu jest **logowanie ograniczone wyłącznie do ORCID**, dzięki czemu każdy aktywny autor dyskusji lub tutoriala ma zweryfikowaną tożsamość naukową (ORCID iD), a forum pozostaje wolne od anonimowego spamu i fałszywych kont.
+Logowanie przez ORCID pozwala powiązać wpis z identyfikatorem badacza. Moderacja i ograniczenia antyspamowe pozostają potrzebne.
 
 ---
 
@@ -88,6 +88,7 @@ forum/
 │       └── locales/en.yml
 ├── scripts/
 │   ├── render_app_yml.py                      # Generator i walidator containers/app.yml z .env (fail-closed)
+│   ├── run_provision.py                      # Przekazuje wybrane ustawienia z pliku prywatnego do procesu Rails
 │   └── provision.rb                           # Idempotentny skrypt rails runner konfigurujący OIDC, kategorie i polityki
 └── tests/
     ├── test_forum_package.py                  # Testy generatora app.yml, manifestu, szablonów, JSON/YAML i sekretów
@@ -107,7 +108,7 @@ forum/
   3. `questions` — **Questions & Problems** (włączone `discourse-solved`, szablon zgłoszenia problemu z minimalnym reproduktorem).
   4. `ideas` — **Ideas & Roadmap** (dyskusje funkcjonalne i architektoniczne).
   5. `showcase` — **Showcase & Publications** (publikacje, benchmarki, linki DOI/Zenodo/arXiv).
-- **Wtyczki naukowe:** `discourse-math` (provider `katex`, brak zewnętrznego CDN dla wzorów), `discourse-solved`, nasz `discourse-fullmag-orcid` oraz opcjonalna flaga `--enable-ai-plugin` w `render_app_yml.py` dołączająca oficjalny `discourse-ai` (gdy operator zdecyduje się włączyć automatyczną moderację AI).
+- Discourse zawiera już `discourse-math`, `discourse-solved`, `discourse-openid-connect` i `discourse-ai`. Instalujemy lokalną wtyczkę `discourse-fullmag-orcid`. Włączenie moderacji AI wymaga osobnej decyzji operatora.
 - **Synchronizacja motywu w `fullmag-discourse-theme`:** Skrypt w `common/head_tag.html` odczytuje i aktualizuje ciasteczko `__Secure-fullmag-theme` (`Domain=fullmag.mzelent.pl; Path=/; Max-Age=31536000; SameSite=Lax; Secure`), mapując wybór jasny/ciemny pomiędzy FullMag Website, Docs i Discourse.
 
 ### 5.2. Integracja z witryną publiczną (`website/`)
@@ -143,8 +144,8 @@ forum/
 1. **Testy pakietu `forum/`:**
    - `python3 -B -m unittest discover -s forum/tests -p 'test_*.py' -v`
    - `ruby -c forum/plugins/discourse-fullmag-orcid/plugin.rb forum/scripts/provision.rb`
-   - `ruby forum/tests/test_orcid_plugin.rb`
-   - `node --check forum/plugins/discourse-fullmag-orcid/assets/javascripts/discourse/initializers/fullmag-orcid-badge.js`
+   - `for test in forum/tests/test_*.rb; do ruby "$test"; done`
+   - Testy wtyczki z Rails i interfejsem Discourse wymagają uruchomienia forum testowego.
 2. **Testy witryny `website/` (oba tryby `hidden` i `live`):**
    - `python3 -B -m unittest discover -s website/tests -p 'test_*.py' -v`
    - `node --test website/tests/*.test.mjs`

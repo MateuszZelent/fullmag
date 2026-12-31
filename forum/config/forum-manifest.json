@@ -31,24 +31,9 @@
   },
   "plugins": {
     "core": [
-      "openid-connect"
-    ],
-    "official": [
-      {
-        "name": "discourse-math",
-        "repo": "https://github.com/discourse/discourse-math.git"
-      },
-      {
-        "name": "discourse-solved",
-        "repo": "https://github.com/discourse/discourse-solved.git"
-      }
-    ],
-    "optional": [
-      {
-        "name": "discourse-ai",
-        "repo": "https://github.com/discourse/discourse-ai.git",
-        "flag": "--enable-ai-plugin"
-      }
+      "openid-connect",
+      "discourse-math",
+      "discourse-solved"
     ],
     "local": [
       {

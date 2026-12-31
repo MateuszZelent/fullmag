@@ -36,7 +36,7 @@ The public homepage (`https://fullmag.mzelent.pl`) stays static-only on Cloudfla
 
 ### 1. Clone `discourse_docker` and sync FullMag forum assets
 
-On the target Linux VM:
+Run commands from the root of a trusted FullMag checkout on the target Linux VM. Keep public access restricted until ORCID-only sign-in and administrator access have both been tested. Use a separate deployment and database for ORCID Sandbox.
 
 ```bash
 sudo mkdir -p /var/discourse
@@ -50,8 +50,7 @@ sudo bash forum/scripts/sync_forum_assets.sh /var/discourse/shared/standalone/fu
 ### 2. Prepare `.env` and render `containers/app.yml`
 
 ```bash
-cp forum/.env.example forum/.env
-chmod 600 forum/.env
+install -m 600 forum/.env.example forum/.env  # first setup only
 # Edit forum/.env with real SMTP and ORCID credentials (never commit forum/.env)
 
 # Mode A: Dedicated VM owning ports 80/443 directly behind Cloudflare Full (strict)
@@ -68,44 +67,33 @@ sudo python3 forum/scripts/render_app_yml.py \
 # (Then install forum/config/nginx-reverse-proxy.conf.tmpl or forum/config/Caddyfile.tmpl)
 ```
 
-To include optional AI moderation (`discourse-ai`), pass `--enable-ai-plugin` to `render_app_yml.py`.
+Keep `FULLMAG_FORUM_HOST_DIR` equal to the absolute path passed to the sync script. Use a dedicated directory outside the checkout without spaces, colons or symlinks. The container reads the synced assets at `/shared/fullmag`. A failed sync reports its staging directory. Inspect it before retrying.
+
+[Discourse bundles](https://meta.discourse.org/t/bundling-more-popular-plugins-with-discourse-core/373574) OpenID Connect, Math, Solved and AI. The launcher installs the local ORCID plugin. Configure optional AI moderation separately in Discourse only after reviewing the provider and data it would receive.
 
 ### 3. Bootstrap and start Discourse
 
 ```bash
-cd /var/discourse
-sudo ./launcher bootstrap app
-sudo ./launcher start app
+sudo sh -ec 'cd /var/discourse && ./launcher bootstrap app && ./launcher start app'
 ```
 
-Verify container health before configuring ORCID:
+For a host proxy, allow the proxy service to traverse the parent directories and connect to the Unix socket. Keep secrets such as `containers/app.yml` and TLS private keys private. Verify the Cloudflare network ranges against [the current list](https://www.cloudflare.com/ips/), validate the chosen proxy configuration, and test the connection before making the site public.
+
+### 4. Configure ORCID sign-in
+
+Keep an operator shell with access to the launcher until the checks below pass. Set `DISCOURSE_DEVELOPER_EMAILS` to an address controlled by the maintainer. From the same checkout, run
 
 ```bash
-curl --fail --silent https://forum.fullmag.mzelent.pl/srv/status
-# Expected output: ok
+sudo python3 -B forum/scripts/run_provision.py --env-file forum/.env
 ```
 
-### 4. Bootstrap initial admin account, then apply ORCID-only provisioning
+The helper reads the same literal file format as the renderer and passes five named variables to [Docker exec](https://docs.docker.com/reference/cli/docker/container/exec/). Keep the file private and out of Git. Avoid sourcing it into a shell or putting secrets in command arguments. Rerun this command when you change moderation settings.
 
-Create the initial maintainer admin account before disabling local logins (or sign in first with ORCID using the email listed in `DISCOURSE_DEVELOPER_EMAILS`):
-
-```bash
-# Option 1 (recommended): Run provisioning first, then sign in with ORCID as the maintainer
-set -a && source forum/.env && set +a
-sudo docker exec \
-  -e ORCID_ENV="${ORCID_ENV}" \
-  -e ORCID_CLIENT_ID="${ORCID_CLIENT_ID}" \
-  -e ORCID_CLIENT_SECRET="${ORCID_CLIENT_SECRET}" \
-  -e REQUIRE_TUTORIAL_APPROVAL="${REQUIRE_TUTORIAL_APPROVAL:-false}" \
-  -e ENABLE_DOCS_EMBED="${ENABLE_DOCS_EMBED:-false}" \
-  app su discourse -c 'bundle exec rails runner /shared/fullmag/scripts/provision.rb'
-```
-
-After the maintainer signs in once via ORCID, promote them to admin if Discourse did not auto-grant admin from `DISCOURSE_DEVELOPER_EMAILS`:
+Sign in with the maintainer's ORCID and confirm the email address. Check the linked ORCID before granting administrator access. If promotion is needed, select the existing account in the administration task.
 
 ```bash
-cd /var/discourse
-sudo ./launcher enter app
+sudo sh -ec 'cd /var/discourse && ./launcher enter app'
+# Inside the container
 rake admin:create
 ```
 
@@ -113,7 +101,7 @@ rake admin:create
 
 1. Package or import `forum/theme/fullmag-discourse-theme/` in **Admin → Customize → Themes → Install → From your device** (or zip the directory: `zip -r fullmag-discourse-theme.zip .` inside `forum/theme/fullmag-discourse-theme/`).
 2. Set **FullMag Research Theme** as the default theme.
-3. Configure **FullMag Light** as the default color scheme and **FullMag Dark** as the dark mode color scheme (`default_dark_mode_color_scheme_id`).
+3. Set **FullMag Light** and **FullMag Dark** on the [theme settings page](https://meta.discourse.org/t/improved-dark-and-light-mode-handling/376662). Enable the interface color selector in the header or sidebar.
 
 ### 6. End-to-End Verification Checklist (Required Before Website Cutover)
 
@@ -136,12 +124,11 @@ Once Step 6 passes:
 
 - **Require moderator approval for new Tutorials later:** Set `REQUIRE_TUTORIAL_APPROVAL=true` and re-run `provision.rb` (or toggle `Require moderator approval of all new topics` in Category Settings → Security for *Tutorials & Workflows*).
 - **Enable Discourse Embed under docs tutorials later:** Set `ENABLE_DOCS_EMBED=true` and re-run `provision.rb`.
-- **Upgrades:** Re-sync `forum/scripts/sync_forum_assets.sh`, then run `cd /var/discourse && git pull && sudo ./launcher rebuild app`.
+- **Upgrades:** Re-sync `forum/scripts/sync_forum_assets.sh`, review the launcher update, then run `sudo sh -ec 'cd /var/discourse && git pull --ff-only && ./launcher rebuild app'`.
 - **Backups:** Enable automatic daily backups in Discourse Admin → Backups (local or S3/Cloudflare R2) and test restores periodically.
 - **Emergency admin recovery (if ORCID is temporarily unreachable):**
   ```bash
-  cd /var/discourse
-  sudo ./launcher enter app
+  sudo sh -ec 'cd /var/discourse && ./launcher enter app'
   rails c -e production
   # Temporarily allow local login for recovery, or generate a one-time login link:
   # SiteSetting.enable_local_logins = true
@@ -154,5 +141,5 @@ Once Step 6 passes:
 python3 -B -m unittest discover -s forum/tests -p 'test_*.py' -v
 ruby -c forum/plugins/discourse-fullmag-orcid/plugin.rb
 ruby -c forum/scripts/provision.rb
-ruby forum/tests/test_orcid_plugin.rb
+for test in forum/tests/test_*.rb; do ruby "$test"; done
 ```

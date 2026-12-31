@@ -51,7 +51,9 @@ server {
         proxy_pass http://unix:/var/discourse/shared/standalone/nginx.http.sock:;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Forward only the address verified by real_ip_header and its trusted ranges.
+        proxy_set_header CF-Connecting-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
 
         # WebSockets required for Discourse live topic updates and message-bus

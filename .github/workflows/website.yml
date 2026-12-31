@@ -52,7 +52,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
       - name: Validate forum deployment package and ORCID plugin
@@ -61,7 +61,7 @@ jobs:
           ruby -c forum/plugins/discourse-fullmag-orcid/plugin.rb
           ruby -c forum/plugins/discourse-fullmag-orcid/lib/fullmag_orcid/identifier.rb
           ruby -c forum/scripts/provision.rb
-          ruby forum/tests/test_orcid_plugin.rb
+          for test in forum/tests/test_*.rb; do ruby "$test"; done
           bash -n forum/scripts/sync_forum_assets.sh
       - name: Validate website and compatibility redirects
         run: |
