@@ -457,6 +457,7 @@ jobs:
         run: |
           cargo test --locked -p fullmag-runner --test physics_validation frequency_domain::
           cargo test --locked -p fullmag-runner --lib frequency_response::accepted_
+          cargo test --locked -p fullmag-runner --lib fem::eigen_equilibrium_contract::producer_provenance_tests::
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib frequency_response::p2_tests::p2_accepted_response_requires_a_provided_state_even_with_all_coefficients -- --exact
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_frequency_response_worker::tests::
 

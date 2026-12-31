@@ -1146,6 +1146,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             for target in (
                 ('-p', 'fullmag-plan', '--test', 'sweep_dag_lowering'),
                 ('-p', 'fullmag-plan', '--lib', 'frequency_response_provenance_tests::'),
+                ('-p', 'fullmag-runner', '--lib', 'fem::eigen_equilibrium_contract::producer_provenance_tests::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'microlab::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'accepted_relax_equilibrium::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'fmr_map_stage_identity_'),

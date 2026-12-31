@@ -563,6 +563,9 @@ fn replay_portable_handoff(
     let producer_provenance: FemRelaxationProducerProvenance =
         serde_json::from_slice(&bundle.producer_provenance_json)
             .context("decode exact FEM Relax producer provenance")?;
+    producer_provenance.validate_current_build_snapshot()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .context("validate FEM Relax producer source snapshot against the running build")?;
     let exact_artifacts = AcceptedFemRelaxExactArtifacts {
         accepted_fields_json: bundle.accepted_fields_json.clone(),
         certified_fields_json: bundle.certified_fields_json.clone(),
@@ -764,6 +767,9 @@ fn verify_published_handoff(
     let producer_provenance: FemRelaxationProducerProvenance =
         serde_json::from_slice(&bundle.producer_provenance_json)
             .context("decode exact FEM Relax producer provenance")?;
+    producer_provenance.validate_current_build_snapshot()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .context("validate FEM Relax producer source snapshot against the running build")?;
     let exact_artifacts = AcceptedFemRelaxExactArtifacts {
         accepted_fields_json: bundle.accepted_fields_json.clone(),
         certified_fields_json: bundle.certified_fields_json.clone(),
