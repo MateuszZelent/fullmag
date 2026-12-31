@@ -176,9 +176,14 @@ export function StudySweepPoolSection({
   const historyKey = sessionId
     ? `fullmag:study-sweep-pool:${JSON.stringify([sessionId, sweep.sceneRevision, sweep.sweepNodeId])}:historical`
     : null;
-  const [restorePending, setRestorePending] = useState(() =>
-    Boolean(readRememberedPool(historyKey) ?? readRememberedPool(legacyKey) ?? readRememberedPool(storageKey)));
-  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState(() => {
+    // Older entries have no scene revision and must be opened as historical.
+    const historicalSaved = readRememberedPool(historyKey) ?? readRememberedPool(legacyKey);
+    const saved = historicalSaved ?? readRememberedPool(storageKey);
+    return saved ? { ...saved, historical: Boolean(historicalSaved) } : null;
+  });
+  const restorePending = restoreTarget !== null;
+  const [restoreFailure, setRestoreError] = useState<string | null>(null);
   const [restoreAttempt, setRestoreAttempt] = useState(0);
 
   const availablePartitions: readonly MicroLabPoolPartition[] =
@@ -351,21 +356,16 @@ export function StudySweepPoolSection({
     engine.getStudySweepFmrMap,
   );
 
+  const restoreBlocked = restoreTarget && (typeof getSweepRun !== "function" || (!restoreTarget.local && !signedIn))
+    ? (restoreTarget.local ? "The saved pool cannot be loaded." : "Sign in to restore the saved PCSS pool.")
+    : null;
+  const restoreError = restoreBlocked ?? restoreFailure;
+
   useEffect(() => {
-    if (!restorePending) return;
-    // Older entries have no scene revision and must be opened as historical.
-    const historicalSaved = readRememberedPool(historyKey) ?? readRememberedPool(legacyKey);
-    const saved = historicalSaved ?? readRememberedPool(storageKey);
-    if (!saved) {
-      setRestorePending(false);
-      return;
-    }
-    if (typeof getSweepRun !== "function" || (!saved.local && !signedIn)) {
-      setRestoreError(saved.local ? "The saved pool cannot be loaded." : "Sign in to restore the saved PCSS pool.");
-      return;
-    }
+    if (!restoreTarget || restoreBlocked || typeof getSweepRun !== "function") return;
+    const saved = restoreTarget;
+    const historicalSaved = saved.historical;
     const controller = new AbortController();
-    setRestoreError(null);
     void getSweepRun(saved.id, controller.signal, saved.local).then(run => {
       if (controller.signal.aborted) return;
       if (!run || run.pool_id !== saved.id || (!historicalSaved && run.plan.sweep_node_id !== sweep.sweepNodeId)) {
@@ -383,14 +383,14 @@ export function StudySweepPoolSection({
         setPartition(run.plan.partition);
         setRequestedDevice(run.plan.requested_device);
       }
-      setRestorePending(false);
+      setRestoreTarget(null);
     }).catch(cause => {
       if (!controller.signal.aborted) {
         setRestoreError(cause instanceof Error ? cause.message : "Could not restore the saved pool.");
       }
     });
     return () => controller.abort();
-  }, [restorePending, restoreAttempt, storageKey, historyKey, legacyKey, sweep.sweepNodeId, signedIn, getSweepRun]);
+  }, [restoreTarget, restoreBlocked, restoreAttempt, historyKey, legacyKey, sweep.sweepNodeId, getSweepRun]);
 
   useEffect(() => {
     if (!activePoolId || !shouldPoll || typeof getSweepRun !== "function") return;
@@ -498,10 +498,8 @@ export function StudySweepPoolSection({
     setHistorical(false);
     setResumeId("");
     setRestoreError(null);
-    if (readRememberedPool(storageKey)) {
-      setRestorePending(true);
-      setRestoreAttempt(n => n + 1);
-    }
+    const saved = readRememberedPool(storageKey);
+    if (saved) setRestoreTarget({ ...saved, historical: false });
   }
 
   async function handleLaunch(pilotOnly: boolean) {
@@ -734,8 +732,8 @@ export function StudySweepPoolSection({
       {restorePending && (
         <div role="status">
           <p>{restoreError ?? "Restoring the saved pool…"}</p>
-          {restoreError && <Button type="button" size="sm" variant="secondary"
-            onClick={() => setRestoreAttempt(n => n + 1)}>Retry restore</Button>}
+          {restoreFailure && !restoreBlocked && <Button type="button" size="sm" variant="secondary"
+            onClick={() => { setRestoreError(null); setRestoreAttempt(n => n + 1); }}>Retry restore</Button>}
         </div>
       )}
       <div className="fm-ce__field">

@@ -1063,6 +1063,9 @@ MATERIAL_FULL_COMMANDS = (
 
 
 FMR_TESTS = (
+    'src/kernel/api/openapiV2GeneratedContract.test.ts',
+    'src/kernel/layout/compute-engine/ComputeEngineDialog.test.tsx',
+    'src/kernel/layout/compute-engine/ComputeEngineStatusChip.test.tsx',
     'src/kernel/layout/compute-engine/FmrMapView.test.tsx',
     'src/modules/inspector/inspectors/study/stages/sweepLoopFmrSnippet.test.ts',
     'src/kernel/api/codecs/fmrMapCodec.test.ts',
@@ -1072,6 +1075,7 @@ FMR_TESTS = (
     'src/kernel/api/ControlRoomApi.microLab.test.ts',
 )
 FMR_FILES = (
+    'src/kernel/layout/compute-engine/ComputeEngineStatusChip.tsx',
     'src/kernel/layout/AppMenuBar.tsx',
     'src/kernel/layout/compute-engine/computeEngineDialogRequest.ts',
     'src/modules/inspector/inspectors/study/stages/SweepLoopStageSpec.tsx',
