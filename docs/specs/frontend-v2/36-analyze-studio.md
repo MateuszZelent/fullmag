@@ -1,20 +1,23 @@
 # 36 — Analyze Studio. Moduły, instancje i wyniki
 
-**Kontrakt docelowy • 29 grudnia 2026 • stan wdrożenia wymaga osobnych dowodów**
+**Kontrakt etapów 1A–4 w trakcie integracji • 30 grudnia 2026 • [kryteria odbioru i historyczne wyniki weryfikacji](../../architecture/analyze-studio-masterplan.md)**
 
 Użytkownik dodaje analizy do własnego drzewa. Może policzyć widmo całej próbki,
 zduplikować analizę dla jednej warstwy, porównać wyniki i dołączyć do obu
 ten sam model analityczny. Każda analiza zachowuje własne ustawienia i wynik.
 Otwarcie istniejącego wykresu nigdy nie zleca nowych obliczeń.
 
-To punkt wejścia do przebudowy całego `Analyze`. [Plan migracji i odbioru](../../architecture/analyze-studio-masterplan.md)
-wskazuje kolejność, testy i warunki wycofania starego interfejsu. [Specyfikacja 32](32-results-analysis-feature-modules.md)
-opisuje architekturę wyjściową. Poniższe zasady zastępują docelowo jej nawigację,
-aktywację wtyczek, stan i zapis. Pozostają w mocy kontrakty danych, izolacja
-modułów oraz granice [Live Charts i Quick Chart](16-charts-analysis-module.md).
+To główna specyfikacja wieloinstancyjnego `Analyze Studio`. [Plan migracji i macierz dowodów](../../architecture/analyze-studio-masterplan.md)
+dokumentuje zakres etapów 1A–4, wcześniejsze wyniki testów (Rust, Python/PyO3, OpenAPI v2,
+Vitest, RTX 4070 Live API, Playwright Browser/WebGL E2E) oraz jawne granice
+`unsupported` / `NOT VERIFIED` (w szczególności: wymuszone GPU dla ważonego
+postprocessingu FEM oraz analizy tekstur v1 pozostają `unsupported` z jawnym
+błędem HTTP 422 bez fallbacku CPU). [Specyfikacja 32](32-results-analysis-feature-modules.md)
+dokumentuje historyczną bazę Hybrydy A+B, której nawigację, stan i monolityczny
+wpis `analysis.postprocess` zastąpił niniejszy kontrakt przy zachowaniu odczytu
+starszych identyfikatorów, tras API v2 oraz granic [Live Charts i Quick Chart](16-charts-analysis-module.md).
 Wersje zasobów określają [API v2](../resource-first-control-room-api-v2.md) i OpenAPI.
 Znaczenie wielkości definiują [noty naukowe](../../physics/).
-Nazwy nowych pól i komend opisują wymagania dla implementacji.
 
 **Skróty** · [Praca w interfejsie](#2-jedna-powierzchnia-pracy) · [Otwieranie](#3-pięć-intencji-otwierania) · [Katalog](#4-katalog-i-mapa-migracji) · [Zależności](#5-stan-zależności-i-wykonanie) · [Modele](#6-modele-z-publikacji-we-wszystkich-analizach) · [Target](#7-target-od-zapisu-danych-do-obliczeń) · [Zapis](#8-dokument-api-i-odtwarzanie)
 
@@ -33,36 +36,116 @@ zmienia kontekst pracy, a usunięcie instancji zachowuje moduł w katalogu.
 wykorzystać w wielu analizach. Katalog publikacji, instancja modelu i obliczona
 krzywa mają osobne identyfikatory.
 
-### Przykład po dwóch obliczeniach
+### Struktura drzewa i ekran wejściowy (3 sekcje robocze + wspólny wybór źródła)
+
+Aktualna decyzja produktowa (zaktualizowana 30 grudnia 2026) porządkuje wejście
+do `Analyze` jednolicie dla aktywnej symulacji, pustej sesji oraz archiwum:
+wspólny przełącznik **`Data Sources`** (`Active Study`, `Saved Runs`,
+`Imported Files` + otwieranie `.zarr` / `.zarr.zip` / `.h5`) znajduje się
+bezpośrednio nad **trzema widocznymi sekcjami roboczymi**:
 
 ```text
-Analyze Tree
-├─ Data Sources
-│  └─ Film.zarr / Ringdown                     2 warstwy
-├─ Analytical Models
-│  └─ Kittel · Free Layer                      Ready
-└─ Analyses
-   └─ FMR Study
-      ├─ FFT · Full                            Ready
-      │  ├─ Spectrum
-      │  └─ Peaks
-      ├─ FFT · Free Layer                      Ready
-      │  ├─ Spectrum
-      │  ├─ Peaks
-      │  └─ References
-      │     └─ ↗ Kittel · Free Layer           f₀
-      └─ Comparison · Full vs Free Layer       Draft
+Analyze Studio
+├─ Data Sources (wspólny przełącznik nad sekcjami: Active Study / Saved Runs / Imported Files)
+├─ Solver Results (automatycznie ze Study przed i po Solve oraz z archiwów)
+│  ├─ LLG · Ringdown                          Ready
+│  │  ├─ Time Traces
+│  │  ├─ Magnetization
+│  │  └─ Saved Fields
+│  └─ Eigensolve · Free Layer                 Pending / Ready
+│     ├─ Eigenfrequencies
+│     ├─ Eigenmodes
+│     ├─ Modal Dispersion (gdy multi-k — zachowuje tożsamość Eigensolve)
+│     └─ Mode Visualization (blokowane osobno przy spectrum_only)
+├─ Postprocessing (instancje dodawane ręcznie + jawne Compute)
+│  ├─ ＋ Add Analysis
+│  ├─ FFT · Full                              Ready
+│  │  ├─ Spectrum
+│  │  ├─ Peaks
+│  │  └─ Mode · 31.25 GHz
+│  ├─ Space-Time FFT
+│  │  ├─ Dispersion · S(k, f)
+│  │  ├─ Profile · 31.25 GHz · all k
+│  │  ├─ Mode · k = −8 rad/µm · 31.25 GHz · 2D
+│  │  └─ Mode · k = −8 rad/µm · 31.25 GHz · 3D
+│  ├─ FFT · Free Layer                        Ready
+│  │  ├─ Spectrum
+│  │  ├─ Peaks
+│  │  └─ References
+│  │     └─ ↗ Kalinikos–Slavin · YIG          f₀ (Link)
+│  └─ Comparison · Full vs Free Layer         Draft
+└─ Analytical Studies (niezależne od symulacji i plików)
+   ├─ ＋ Add Analytical Study / Analytical Model Library (10+ modeli + My Models)
+   └─ Kalinikos–Slavin · YIG                  Ready (v2 contract)
 ```
 
-1. `Open in Analyze` dodaje plik. Użytkownik wybiera `＋ Add Analysis → FFT Spectrum`,
-   ustawia `Target`, okno czasowe i składową, następnie naciska `Compute`.
-2. `Duplicate` kopiuje konfigurację do nowego szkicu. Zmiana `Target` na
-   `Free Layer` i drugie `Compute` pozostawiają pierwsze widmo dostępne.
-3. `Compare with…` tworzy szkic porównania obu widm. `Link existing model`
-   dodaje do drugiego widma znacznik z już obliczonego modelu.
-4. Kliknięcie piku wybiera próbkę. Gdy brakuje pola modu, użytkownik widzi
-   `＋ Extract Spatial Mode (Compute)`. Dopiero ta akcja zleca ekstrakcję
-   dla wybranego piku i rewizji. Po sukcesie `Mode · …` otwiera gotowe pole.
+1. **Solver Results** wynika bezpośrednio z aktywnych etapów `Study` (`readStudyStageSource` + `useStageExecutionResource` + `useStudyStageResultsResource`), także przed `Solve` (`Pending` z akcją `"Open stage in Study"`), oraz z potwierdzonych produktów otwartych archiwów bez aktywnego `Study`. Dwa etapy tego samego typu mają osobne węzły po stabilnym `stageId`. Dla samego czasowego LLG w drzewie nie powstaje fikcyjny wpis `Eigensolve`, a w wyborze/katalogu `Eigensolve` jest wyłączony z powodem `"Eigensolve requires an eigenmode study stage or saved eigenmode results."`. Brak zapisanych pól modów (`spectrum_only`) blokuje wyłącznie `Mode Visualization` bez blokowania tabeli `Eigenfrequencies`.
+2. **Postprocessing** grupuje ręcznie dodawane instancje transformacji nad plikami `.zarr`, `.zarr.zip` i `.h5` (wiele niezależnych instancji `FFT Spectrum`, `STFT`, `Space-Time FFT`, ekstrakcja modów, `Comparison`) z własnym Inspectorem i jawnym `Compute`.
+3. **Analytical Studies** działa również w pustej sesji bez solvera i pliku. Wspólna biblioteka `Analytical Model Library` (`useAnalyticalModelLibraryResource`, wszystkie modele z API + `My Models`, 7-zakładkowa karta modelu) zasila wszystkie punkty wejścia. Modele podlegają wersjonowaniu kontraktu `fullmag.analytical_model_contract.v2` oraz bezpiecznemu odtwarzaniu fail-closed (migracja wyłącznie przy wykazanej równoważności numerycznej; w przeciwnym razie zachowanie oryginału i wyników tylko do odczytu z blokadą przeliczenia).
+4. Kliknięcie piku wybiera próbkę. Gdy brakuje pola modu, użytkownik widzi `＋ Extract Spatial Mode (Compute)`. Dopiero ta akcja zleca ekstrakcję dla wybranego piku i rewizji. Po sukcesie `Mode · …` otwiera gotowe pole.
+
+### Rozróżnienie wyników modalnych i transformacji trajektorii
+
+| Wybór użytkownika | Źródło i warunek dostępności | Tożsamość wyniku |
+|---|---|---|
+| `Solver Results → Eigensolve · FMR` | Etap modalny FMR lub odpowiadający mu zapisany wynik | Etap, rewizja, identyfikator modu własnego. |
+| `Solver Results → Eigensolve · Multi-k → Modal Dispersion` | Etap dla wielu punktów k lub zapisane widmo modalne na ścieżce k | Etap, rewizja, punkt k i identyfikator modu. Widok pola wymaga zapisanych wektorów. |
+| `Postprocessing → FFT Spectrum → Peaks → Extract Spatial Mode` | Widmo czasowe. Do ekstrakcji potrzebna jest trajektoria przestrzenna. | Instancja, rewizja widma i próbka piku. Pole jest zespoloną składową czasową odpowiedzi w wybranej częstotliwości. |
+| `Postprocessing → Space-Time FFT → Dispersion → Pick mode` | Pełna mapa S(k, f) lub przekrój S(kₓ, kᵧ, f) o znanej dodatniej częstotliwości. Wymaga oryginalnej trajektorii na regularnej siatce. | Instancja, rewizja, indeks częstotliwości, indeksy k z zachowaniem znaku i widok 2D lub 3D. |
+| `Postprocessing → Space-Time FFT → Dispersion → Extract profile · all k` | Trajektoria na regularnej siatce z równomiernym próbkowaniem czasu. Wybór punktu na mapie lub dodatniej częstotliwości bieżącego przekroju. | Instancja, rewizja mapy i indeks częstotliwości. W polu sumują się wkłady wszystkich k dla tej częstotliwości. |
+
+W `Postprocessing` widok `FMR & Resonance` może korzystać z wyniku
+`FFT Spectrum`, a `Dispersion & IFC` z wyniku `Space-Time FFT`. Gdy pasuje
+kilka widm tego samego źródła, użytkownik wybiera konkretne wejście.
+Powiązanie zapamiętuje instancję, wyjście i rewizję. Zmiana rewizji lub utrata
+danych po odświeżeniu oznacza `Stale`. Użytkownik jawnie wskazuje bieżący
+wynik. Otwarcie widoku nie zleca transformacji. Surowe widmo zachowuje
+oznaczenie braku kalibracji. Kontury IFC wymagają dwóch osi k.
+
+O dostępnych osiach decyduje siatka wybranej warstwy po przycięciu zakresu.
+Jeśli zmienia się tylko Y, transformacja 1D korzysta z kierunku 90°.
+Przy pierwszej ekstrakcji profilu `all k` lub pola widma czasowego
+`Mode settings` pokazuje częstotliwość,
+rewizję widma, czas, obszar i filtry. Dla siatki FDM użytkownik może
+wybrać inną składową oraz przekrój 2D lub objętość 3D. Objętość wymaga
+więcej niż jednej warstwy w wybranym zakresie Z. Zmiana składowej nie
+nadpisuje widma źródłowego. Identyfikator profilu rozróżnia próbkę, wymiar
+i składową w ramach tej samej rewizji. Dla FEM profil używa wektorów
+w węzłach. Obliczenia rozpoczyna `Compute mode`. Ponowne otwarcie zachowanego
+pola nie wymaga obliczeń. Zmiana obszaru, czasu lub filtrów wymaga
+edycji źródłowego widma w Inspectorze i ponownego `Compute`.
+Profil `all k` obejmuje wszystkie wektory falowe dla wybranej częstotliwości.
+
+Testy formularzy, Inspectora, obliczeń i widoków uruchamia
+`just docker-dev-control-checks "$PWD" frontend-analyze` w działającej grupie
+Compose. Testy źródeł uzupełnia próba w przeglądarce z odczytem wyników API
+i sprawdzeniem bufora WebGL dla profilu 3D.
+
+Samo LLG z zapisanymi polami wystarcza do dodania obu transformacji.
+Przy samym średnim przebiegu czasowym brakuje informacji o rozkładzie przestrzennym.
+Pole przy wybranym f pochodzi z ponownego odczytu oryginalnej trajektorii na jawne
+żądanie. Z mapy mocy nie odtwarza się fazy. Wybór innego k w tym samym wierszu
+mapy daje ten sam profil `all k`.
+
+W `Space-Time FFT` i powiązanym `Dispersion & IFC` kliknięcie standardowo
+pokazuje próbkę. `Extract mode` otwiera ustawienia dla zaznaczenia. Po włączeniu
+`Pick mode` kliknięcie punktu w wybranym paśmie otwiera to samo okno ze znakiem
+wektora falowego, częstotliwością, składową i filtrami. Dopiero `Compute mode`
+zleca obliczenie. Gotowy widok można otworzyć bez przeliczania, a dla tej samej
+próbki wybrać inną składową w `Mode settings`. W pomniejszonej
+mapie obowiązują indeksy maksimum danego bloku przed redukcją. Dla przekroju
+liczy się częstotliwość opublikowanego wyniku. Suwak kolejnego obliczenia nie
+zmienia wyboru. Widoki strefy złożonej i częstotliwości szczytowej oraz 0 Hz
+nie oferują tej komendy.
+
+Jedno żądanie `temporal_fft` zachowuje zakres trajektorii, parametry czasowe
+i maskę. Przekazuje `focus_frequency_hz` oraz `mode_wavevector_rad_per_m`
+w postaci `[k]` lub `[kx, ky]`. Widok wymaga zgodnych współrzędnych zwróconych
+przez API. [Rzut pola zespolonego](../../physics/1090-analysis-target-scope-and-fem-physical-roi-weighting.md)
+poprzedza uśrednienie po grubości. Dla wielu warstw 2D i 3D są dostępne
+z jednej odpowiedzi. Przy jednej warstwie `3D layer` pokazuje ją w przestrzeni
+bez powielania w Z. Powrót do mapy zachowuje wybór, a zmiana widoku nie
+zleca obliczeń. Fale o wspólnym k i f pozostają nałożone.
 
 ## 2. Jedna powierzchnia pracy
 
@@ -75,8 +158,8 @@ do `Analyze` zachowuje ich ustawienia. Działa z sesją, w `empty-session`,
 | Miejsce | Zawartość i działanie |
 |---|---|
 | Lewa listwa | Tylko strefa kontekstowa zmienia się na dwie stałe ikony Mauve, `Analyze Tree` i `＋ Add Analysis`. Globalne `Model`, `Jobs`, `Diagnostics` i `Errors` zachowują miejsca. Niedostępne akcje podają powód. |
-| Lewe drzewo | `Data Sources` grupuje dane, `Analytical Models` zawiera instancje modeli, `Analyses` zawiera foldery i instancje z widokami. `References` prowadzi do powiązań gospodarza. `＋ Add Analytical Model` działa w gałęzi modeli i w katalogu. |
-| Centrum | Przy braku wyboru są akcje otwarcia danych i pracy bez symulacji. Źródło pokazuje podgląd i pasujące analizy. Instancja pokazuje wynik na całej dostępnej powierzchni albo opis brakującego kroku. Formularze parametrów pozostają po prawej. |
+| Lewe drzewo | Nad sekcjami znajduje się wspólny przełącznik `Data Sources` (`Active Study`, `Saved Runs`, `Imported Files` + otwieranie archiwów). Poniżej widoczne są trzy sekcje robocze: `Solver Results` (automatyczne etapy `Study` i produkty archiwów), `Postprocessing` (foldery i ręcznie dodawane instancje z `References`) oraz `Analytical Studies` (modele projektu i samodzielne studia z wejściem do `Analytical Model Library`). |
+| Centrum | Bez aktywnego wyboru pokazuje jednolity ekran startowy (dla aktywnej symulacji, pustej sesji i archiwum) ze wspólnym wyborem źródła nad trzema kartami: `Solver Results`, `Postprocessing` i `Analytical Studies`. Bezpośrednie `Open result`, węzeł `solver-result` lub zapisana instancja otwierają od razu właściwy widok i zachowują go przy powrocie do projektu (`A → B → A` po `stageId`). Nowa transformacja trajektorii ma okno ustawień. Istniejącą analizę edytuje się w prawym Inspectorze. |
 | Prawy panel | Globalny `Selection` zachowuje stan Model Builder. Aktywny węzeł korzysta ze wspólnego [InspectorTemplate](13-inspector-and-property-editing.md). Ukryty panel jest nieaktywny i poza kolejnością fokusu. |
 | Wstążka, menu i skróty | Uruchamiają te same komendy i pokazują te same przyczyny niedostępności co drzewo. Kontekst pochodzi z panelu mającego fokus. |
 
@@ -112,6 +195,25 @@ Ukrycie widoku zwalnia subskrypcje, dzierżawy danych i pracę renderera.
   Nyquista i zakres `k` podaje tylko z potwierdzonych danych. Czas przyjęty
   umownie (np. `assumed_1ps`) wymaga oznaczenia oraz potwierdzenia skali przed
   ilościowym porównaniem.
+- Dodanie widma FFT, STFT lub dyspersji z ekranu startowego, katalogu, drzewa
+  lub etapu otwiera okno ustawień. `Cancel` i zamknięcie okna niczego nie
+  zapisują. `Create analysis` tworzy tylko szkic. Dopiero `Compute` uruchamia
+  wybraną operację. Kolejne zmiany w Inspectorze pozostają przy tej instancji
+  i wymagają ponownego `Compute`.
+- Okno i Inspector używają tych samych pól. Użytkownik wybiera składowe,
+  zakres czasu, obszar w przestrzeni, usuwanie trendu, okna, dopełnienie
+  zerami, pasmo częstotliwości, usuwanie DC i urządzenie. Granice przedziałów
+  indeksów są prawostronnie otwarte. Filtr zeruje próbki poza pasmem po FFT.
+  STFT ma długość okna i krok. Przebieg przestrzennie uśredniony przed STFT
+  może zniknąć przy przeciwnych fazach, dlatego można ograniczyć obszar.
+  STFT udostępnia składowe mx, my, mz i poprzeczną oraz urządzenia Auto i CPU.
+  Oś pozioma spektrogramu to środki okien w ns, a pionowa to częstotliwość
+  w GHz. W dyspersji dla osi X średnia obejmuje Y i Z,
+  dla Y obejmuje X i Z, a w przekroju ukośnym oraz na płaszczyźnie obejmuje Z.
+  Średnia sygnału zachowuje względną fazę. Średnia mocy pozwala zobaczyć
+  sygnały, które znoszą się w średniej sygnału. Mod z widma wykorzystuje
+  częstotliwość wybraną na wyniku i parametry obliczonego widma. Zapisane
+  wyniki solvera otwierają się bez tworzenia transformacji.
 - Inspector analizy układa w jednym szablonie `Input`, `Target`, `Quantity & Component`,
   `Time / Sweep Window`, `Method`, `Analytical Models`, ustawienia
   widoku i stopkę `Compute / Revert / Copy Python`. To sekcje warunkowe.

@@ -3300,6 +3300,142 @@ mod app_state_tests {
             .unwrap();
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
     }
+
+    #[tokio::test]
+    async fn saved_run_mode_field_omitted_by_retention_preserves_manifest_and_tensor_reads() {
+        let tmp = TempDirGuard::new("pcube-retention-omitted");
+        let run_dir = tmp.path().join("projects/proj-ret/runs/run-ret-01");
+        std::fs::create_dir_all(&run_dir).expect("create run dir");
+        let nominal_fp = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+        let zarr_root = run_dir.join("ds_ret_none.zarr");
+        let spec = ParametricCubeInitSpec {
+            dataset_id: "ds_ret_none".to_string(),
+            sweep_node_id: "sweep_retention_none".to_string(),
+            axes: vec![ParametricAxisInitSpec {
+                name: "B_ext_x".to_string(),
+                si_unit: "A/m".to_string(),
+                display_unit: "T".to_string(),
+                components_per_entry: 1,
+                values_si: vec![1000.0],
+                shape: vec![1],
+            }],
+            case_count: 1,
+            k_vectors_rad_per_m: vec![[0.0, 0.0, 0.0]],
+            k_path_s_rad_per_m: vec![0.0],
+            mode_count: 2,
+            field_retention: ModalFieldRetentionPolicy {
+                policy: ModalFieldRetentionKind::SpectrumOnly,
+                top_k: None,
+                stride: None,
+                store_equilibrium_m: false,
+            },
+            invalidation_scope: "equilibrium_fixed_mesh".to_string(),
+            state_policy: "independent".to_string(),
+            nominal_mesh: Some(NominalMeshIdentity {
+                topology_fingerprint: nominal_fp.to_string(),
+                node_count: 8,
+                cell_count: 8,
+                discretization: "fdm".to_string(),
+                grid_shape: Some([2, 2, 2]),
+            }),
+            study_pipeline_snapshot: None,
+        };
+        let mut writer = ParametricCubeWriter::initialize_study_zarr(&zarr_root, &spec)
+            .expect("create retention-none cube");
+        writer
+            .commit_case_result(
+                0,
+                CompletedCasePayload {
+                    case_id: "case_0000".to_string(),
+                    requested_execution: json!({"backend": "auto", "device": "cpu"}),
+                    resolved_execution: json!({"backend": "fdm_cpu", "device": "cpu", "fallback_used": false}),
+                    equilibrium_scalars: EquilibriumScalarsPayload {
+                        m_avg: [1.0, 0.0, 0.0],
+                        e_total_j: -1.0e-18,
+                        e_zeeman_j: -1.0e-18,
+                        e_demag_j: 0.0,
+                        e_exchange_j: 0.0,
+                        e_anisotropy_j: 0.0,
+                        e_dmi_j: 0.0,
+                        max_torque_a_per_m: 1.0e-6,
+                    },
+                    equilibrium_m_nodes: None,
+                    modal_scalars: vec![vec![
+                        ModalPointScalarsPayload {
+                            freq_hz: 10.0e9,
+                            linewidth_hz: 0.1e9,
+                            eta_fmr: 1.0,
+                            bls_intensity: 1.0,
+                            ipr: 0.2,
+                            v_group_m_per_s: 0.0,
+                            ellipticity: 1.1,
+                        },
+                        ModalPointScalarsPayload {
+                            freq_hz: 15.0e9,
+                            linewidth_hz: 0.2e9,
+                            eta_fmr: 0.5,
+                            bls_intensity: 0.5,
+                            ipr: 0.3,
+                            v_group_m_per_s: 0.0,
+                            ellipticity: 1.2,
+                        },
+                    ]],
+                    mode_fields_3d: Vec::new(),
+                    shard_receipt_sha256: None,
+                },
+            )
+            .expect("commit case");
+
+        let base = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut cloned = (*base).clone();
+        cloned.current_workspace_root = tmp.path().to_path_buf();
+        let state = Arc::new(cloned);
+        *state.current_live_state.write().await = None;
+        let app = crate::router_v2::build_v2_app(state);
+
+        // Manifest & spectrum tensor remain 200 OK without a live session
+        let manifest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-ret-01/parametric-cubes/ds_ret_none?project_id=proj-ret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest_resp.status(), StatusCode::OK);
+
+        let tensor_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-ret-01/parametric-cubes/ds_ret_none/tensor.bin?project_id=proj-ret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tensor_resp.status(), StatusCode::OK);
+
+        // Only the omitted 3D mode-field read returns 409 mode_field_omitted_by_retention
+        let field_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-ret-01/parametric-cubes/ds_ret_none/mode-field?project_id=proj-ret&case_index=0&k_index=0&mode_index=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(field_resp.status(), StatusCode::CONFLICT);
+        let omitted: ModeFieldOmittedByRetentionError = serde_json::from_slice(
+            &to_bytes(field_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(omitted.error_code, "mode_field_omitted_by_retention");
+    }
 }
 
 

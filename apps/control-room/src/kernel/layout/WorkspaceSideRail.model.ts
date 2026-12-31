@@ -3,7 +3,10 @@ import type {
   LiveChartsRightTool,
 } from "@/modules/live-charts/public";
 
-import { ANALYZE_SPATIAL_INSPECTOR_TOOL_ID } from "../analysis/analysisContextStore";
+import {
+  ANALYZE_NODE_INSPECTOR_TOOL_ID,
+  ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
+} from "../analysis/analysisContextStore";
 import type {
   AnalysisDatasetKind,
   AnalysisSource,
@@ -34,8 +37,8 @@ export interface LeftRailZoneItemModel {
   readonly disabledReason: string | null;
   readonly errorCount?: number;
   readonly tone: RailItemTone;
-  readonly kind: "explorer" | "analyze-module" | "live-charts-left";
-  readonly moduleId?: AnalyzeModuleId;
+  readonly kind: "explorer" | "analyze-drawer" | "live-charts-left";
+  readonly drawerView?: Exclude<AnalyzeLeftDrawerView, "explorer">;
   readonly liveChartsTab?: LiveChartsLeftTab;
 }
 
@@ -43,6 +46,7 @@ export interface LeftRailZonesModel {
   readonly zone1: readonly LeftRailZoneItemModel[];
   readonly zone2: readonly LeftRailZoneItemModel[];
   readonly zone3: readonly LeftRailZoneItemModel[];
+  /** Spec 36 §2: always `false` — catalog lives in `＋ Add Analysis`, never a rail popover. */
   readonly showAnalyzeAddPopover: boolean;
 }
 
@@ -55,13 +59,24 @@ export interface BuildLeftRailZonesInput {
   readonly explorerTabs: readonly SideRailExplorerTabDescriptor[];
   readonly activeExplorerTab: string;
   readonly leftDrawerView: AnalyzeLeftDrawerView;
-  readonly activeAnalyzeModuleId: AnalyzeModuleId;
-  readonly visibleAnalyzeManifests: readonly Pick<
+  /** Retained for backward-compatible callers; never adds rail buttons (Spec 36 §2). */
+  readonly activeAnalyzeModuleId?: AnalyzeModuleId;
+  /** Retained for backward-compatible callers; never adds rail buttons (Spec 36 §2). */
+  readonly visibleAnalyzeManifests?: readonly Pick<
     AnalyzeModuleManifest,
     "id" | "label"
   >[];
   readonly sessionErrorCount: number;
 }
+
+const ANALYZE_FIXED_LEFT_RAIL_ITEMS: readonly {
+  readonly id: "analyze-tree" | "analyze-catalog";
+  readonly drawerView: Exclude<AnalyzeLeftDrawerView, "explorer">;
+  readonly label: string;
+}[] = [
+  { id: "analyze-tree", drawerView: "analyze-tree", label: "Analyze Tree" },
+  { id: "analyze-catalog", drawerView: "analyze-catalog", label: "Add Analysis" },
+];
 
 const LIVE_CHARTS_LEFT_TOOLS: readonly {
   readonly id: string;
@@ -101,12 +116,13 @@ const MODEL_DISABLED_REASON =
   "Model Builder requires an active simulation session.";
 
 /**
- * Pure 3-zone Left Rail builder (Call D + Spec §4.4):
- * - Zone 1: `Model` (always present; `aria-disabled` in empty-session/standalone-folder)
- * - Zone 2: Live tabs preserve `Resources | Live charts | Helper`;
- *           Live Charts swaps to canonical accent `Data Explorer | Windows & Layout | Entry Log`;
- *           Analyze swaps to Mauve `ANALYZE_MODULE_REGISTRY` core + enabled optional modules + `+` popover
- * - Zone 3: `Jobs | Diagnostics | Errors` (always present)
+ * Pure 3-zone Left Rail builder (Spec 36 §2 + Call D):
+ * - Zone 1 (Global): `Model` (always present; `aria-disabled` with reason in empty-session/standalone-folder)
+ * - Zone 2 (Contextual):
+ *   - Live tabs preserve `Resources | Live charts | Helper | Script Outline | Session Files`;
+ *   - Live Charts swaps to `Data Explorer | Windows & Layout | Entry Log`;
+ *   - Analyze swaps to **EXACTLY 2 fixed Mauve icons**: `Analyze Tree` and `Add Analysis` (never per-module icons!)
+ * - Zone 3 (Global): `Jobs | Diagnostics | Errors` (always present)
  */
 export function buildLeftRailZones(
   input: BuildLeftRailZonesInput,
@@ -144,17 +160,15 @@ export function buildLeftRailZones(
   ];
 
   const zone2: LeftRailZoneItemModel[] = input.isAnalyze
-    ? input.visibleAnalyzeManifests.map((manifest) => ({
-        id: manifest.id,
-        label: manifest.label,
-        active:
-          input.leftDrawerView === "analyze-module" &&
-          input.activeAnalyzeModuleId === manifest.id,
+    ? ANALYZE_FIXED_LEFT_RAIL_ITEMS.map((item) => ({
+        id: item.id,
+        label: item.label,
+        active: input.leftDrawerView === item.drawerView,
         disabled: false,
         disabledReason: null,
         tone: "mauve",
-        kind: "analyze-module",
-        moduleId: manifest.id,
+        kind: "analyze-drawer",
+        drawerView: item.drawerView,
       }))
     : isLiveCharts
       ? LIVE_CHARTS_LEFT_TOOLS.map((tool) => ({
@@ -201,7 +215,7 @@ export function buildLeftRailZones(
     zone1,
     zone2,
     zone3,
-    showAnalyzeAddPopover: input.isAnalyze,
+    showAnalyzeAddPopover: false,
   };
 }
 
@@ -251,11 +265,13 @@ export interface BuildRightRailZonesInput {
 }
 
 /**
- * Pure 2-zone Right Rail builder (Call D + Spec §4.4):
- * - Zone 1: `Selection` (always present with dirty dot) + dynamic object `tab:*` sub-tabs
- * - Zone 2: Live tabs preserve `3D View | Export`;
- *           Live Charts swaps to canonical accent `Chart Inspector | Measure Δ A/B | Export & Provenance`;
- *           Analyze swaps to Mauve icons from active plugin's `RightToolPanels[]`
+ * Pure 2-zone Right Rail builder (Spec 36 §2 + Call D):
+ * - Zone 1 (Global): `Selection` (always present with dirty dot) + dynamic object `tab:*` sub-tabs
+ * - Zone 2 (Contextual):
+ *   - Live tabs preserve `3D View | Export`;
+ *   - Live Charts swaps to `Chart Inspector | Measure Δ A/B | Export & Provenance`;
+ *   - Analyze exposes the unified `Analyze Inspector` (`InspectorTemplate`) plus
+ *     conditional `2D/3D Visualization` and active plugin tools.
  */
 export function buildRightRailZones(
   input: BuildRightRailZonesInput,
@@ -301,8 +317,12 @@ export function buildRightRailZones(
           })
         : true,
     );
-    const visiblePanels: readonly { readonly id: string; readonly label: string }[] =
-      input.spatialVisualMode
+    const visiblePanels: readonly { readonly id: string; readonly label: string }[] = [
+      {
+        id: ANALYZE_NODE_INSPECTOR_TOOL_ID,
+        label: "Analyze Inspector",
+      },
+      ...(input.spatialVisualMode
         ? [
             {
               id: ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
@@ -311,9 +331,10 @@ export function buildRightRailZones(
                   ? "3D Visualization"
                   : "2D Visualization",
             },
-            ...pluginPanels,
           ]
-        : pluginPanels;
+        : []),
+      ...pluginPanels,
+    ];
     const resolvedActiveToolId =
       input.activeAnalyzeRightToolId &&
       visiblePanels.some((p) => p.id === input.activeAnalyzeRightToolId)

@@ -200,22 +200,23 @@ pub fn telemetry_from_ffi(
         _ => "auto",
     }
     .to_string();
-    let executed_mode = match t.executed_mode {
-        fullmag_postprocess_sys::FULLMAG_PP_EXEC_GPU_FULL => "gpu_full",
-        fullmag_postprocess_sys::FULLMAG_PP_EXEC_GPU_TILED => "gpu_tiled",
-        _ => "cpu",
-    }
-    .to_string();
+    let (resolved_device, executed_mode) = match t.executed_mode {
+        fullmag_postprocess_sys::FULLMAG_PP_EXEC_GPU_FULL => ("gpu", "gpu_full"),
+        fullmag_postprocess_sys::FULLMAG_PP_EXEC_GPU_TILED => ("gpu", "gpu_tiled"),
+        _ => ("cpu", "cpu"),
+    };
     let fb = fullmag_postprocess_sys::c_char_buf_to_string(&t.fallback_reason);
     let backend_label = fullmag_postprocess_sys::c_char_buf_to_string(&t.backend_label);
     PostprocessComputeTelemetry {
         requested_device,
-        executed_mode,
+        resolved_device: Some(resolved_device.to_string()),
+        executed_mode: executed_mode.to_string(),
         backend_label: if backend_label.is_empty() {
             "native_postprocess".to_string()
         } else {
             backend_label
         },
+        precision: Some("f64".to_string()),
         fallback_reason: if fb.is_empty() { None } else { Some(fb) },
         estimated_vram_bytes: t.estimated_vram_bytes,
         free_vram_bytes: t.free_vram_bytes,
@@ -280,8 +281,28 @@ pub fn try_native_temporal_fft(
     params: &NativeTemporalFftParams,
     data: &[f64],
     reference_m0: Option<&[f64]>,
+    active_mask: Option<&[u8]>,
     focus_freqs_hz: &[f64],
 ) -> Result<Option<NativeTemporalFftOutput>, ApiError> {
+    let expected_spatial = (params.grid.nz as usize)
+        .saturating_mul(params.grid.ny as usize)
+        .saturating_mul(params.grid.nx as usize);
+    if let Some(mask) = active_mask {
+        if mask.len() != expected_spatial {
+            return Err(ApiError::bad_request(format!(
+                "active_mask length {} does not match ROI spatial cell count {}",
+                mask.len(),
+                expected_spatial
+            )));
+        }
+        if !mask.iter().any(|&v| v != 0) {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "empty_target_mask",
+                "Selected target scope contains zero active cells.",
+            ));
+        }
+    }
     if !fullmag_postprocess_sys::is_native_linked() {
         if params.compute_device == TrajectoryComputeDevice::Gpu {
             return Err(ApiError::with_status_and_code(
@@ -364,7 +385,7 @@ pub fn try_native_temporal_fft(
         vram_budget_override_bytes: params.vram_budget_override_bytes,
         data: data.as_ptr(),
         reference_m0: reference_m0.map_or(std::ptr::null(), |s| s.as_ptr()),
-        active_mask: std::ptr::null(),
+        active_mask: active_mask.map_or(std::ptr::null(), |m| m.as_ptr()),
         focus_freqs_hz: if focus_freqs_hz.is_empty() {
             std::ptr::null()
         } else {
@@ -467,7 +488,27 @@ pub fn try_native_dispersion(
     params: &NativeDispersionParams,
     data: &[f64],
     reference_m0: Option<&[f64]>,
+    active_mask: Option<&[u8]>,
 ) -> Result<Option<NativeDispersionOutput>, ApiError> {
+    let expected_spatial = (params.grid.nz as usize)
+        .saturating_mul(params.grid.ny as usize)
+        .saturating_mul(params.grid.nx as usize);
+    if let Some(mask) = active_mask {
+        if mask.len() != expected_spatial {
+            return Err(ApiError::bad_request(format!(
+                "active_mask length {} does not match ROI spatial cell count {}",
+                mask.len(),
+                expected_spatial
+            )));
+        }
+        if !mask.iter().any(|&v| v != 0) {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "empty_target_mask",
+                "Selected target scope contains zero active cells.",
+            ));
+        }
+    }
     if !fullmag_postprocess_sys::is_native_linked() {
         if params.compute_device == TrajectoryComputeDevice::Gpu {
             return Err(ApiError::with_status_and_code(
@@ -575,7 +616,7 @@ pub fn try_native_dispersion(
         vram_budget_override_bytes: params.vram_budget_override_bytes,
         data: data.as_ptr(),
         reference_m0: reference_m0.map_or(std::ptr::null(), |s| s.as_ptr()),
-        active_mask: std::ptr::null(),
+        active_mask: active_mask.map_or(std::ptr::null(), |m| m.as_ptr()),
     };
 
     let mut out = fullmag_postprocess_sys::fullmag_pp_dispersion_out_v1 {
@@ -803,8 +844,10 @@ pub fn execute_fem_dispersion(
         shape: [n_freq, n_k],
         compute_telemetry: PostprocessComputeTelemetry {
             requested_device: device_policy_label(req.compute_device).to_string(),
+            resolved_device: Some("cpu".to_string()),
             executed_mode: "cpu".to_string(),
             backend_label: "rust_rayon_fem_gemm".to_string(),
+            precision: Some("f64".to_string()),
             fallback_reason: (req.compute_device == TrajectoryComputeDevice::Auto)
                 .then(|| "native_postprocess_unlinked".to_string()),
             estimated_vram_bytes: 0,
@@ -911,12 +954,14 @@ pub fn execute_als_baseline(req: &AlsBaselineRequest) -> Result<AlsBaselineRespo
         shape: [req.rows, req.cols],
         compute_telemetry: PostprocessComputeTelemetry {
             requested_device: device_policy_label(req.compute_device).to_string(),
+            resolved_device: Some("cpu".to_string()),
             executed_mode: "cpu".to_string(),
             backend_label: if req.rows == 1 || req.cols == 1 {
                 "rust_als_pentadiagonal_1d".to_string()
             } else {
                 "rust_als_jacobi_pcg_2d".to_string()
             },
+            precision: Some("f64".to_string()),
             fallback_reason: (req.compute_device == TrajectoryComputeDevice::Auto)
                 .then(|| "native_postprocess_unlinked".to_string()),
             estimated_vram_bytes: 0,

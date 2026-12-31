@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { analysisContextStore } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 import { normalizeLiveTextureFrameWire } from "@/kernel/api/ControlRoomApi";
+import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { analyzeSessionTabs, useActiveAnalyzeSessionTab } from "@/kernel/layout/analyzeSessionTabs";
 import { WorkspaceContentScopeProvider } from "@/kernel/layout/WorkspaceContentScope";
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
@@ -126,6 +127,7 @@ describe("Magnetic Textures from Home Analyze", () => {
     openFromHome();
     expect(analyzeSessionTabs.getSnapshot().activeTabId).not.toBeNull();
     expect(container.querySelector("[data-testid=ordinary-identity]")?.textContent).toBe("none");
+    act(() => analyzeShellState.setLeftDrawerView("analyze-catalog"));
     const button = currentSessionButton();
     expect(button.disabled).toBe(false);
     act(() => button.click());
@@ -135,6 +137,7 @@ describe("Magnetic Textures from Home Analyze", () => {
       kind: "active-study", sessionId: "live-1", runId: "current",
     });
     expect(analysisContextStore.get().activeModuleId).toBe("analysis.magnetic-textures");
+    expect(analyzeShellState.getSnapshot().leftDrawerView).toBe("analyze-tree");
     expect(container.querySelector("[data-testid=ordinary-identity]")?.textContent).toBe("live-1");
     expect(layout.setActiveViewportMainModule).toHaveBeenCalled();
     expect(layout.setFocusedSlot).toHaveBeenCalledWith("viewport-main");

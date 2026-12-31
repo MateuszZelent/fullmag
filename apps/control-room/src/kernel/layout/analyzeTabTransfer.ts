@@ -47,10 +47,17 @@ function sameBackend(source: AnalysisSource, base: string): boolean {
   }
 }
 
+const VALID_TRANSFER_DRAWER_VIEWS: ReadonlySet<string> = new Set([
+  "explorer",
+  "analyze-tree",
+  "analyze-catalog",
+  "analyze-module",
+]);
+
 function transferable(tab: unknown, id: string, scope: AnalyzeLinkScope, peer: unknown): tab is AnalyzeSessionTab {
   if (!isValidPersistedTab(tab) || tab.id !== id ||
       typeof tab.customTitle !== "boolean" || typeof tab.rightAnalyzeToolActive !== "boolean" ||
-      (tab.leftDrawerView !== "explorer" && tab.leftDrawerView !== "analyze-module")) return false;
+      typeof tab.leftDrawerView !== "string" || !VALID_TRANSFER_DRAWER_VIEWS.has(tab.leftDrawerView)) return false;
   const state = tab.analysisState;
   if (!Array.isArray(state.pinnedCompareSources) || state.pinnedCompareSources.length > MAX_PINNED_COMPARE_SOURCES) return false;
   // Empty Studio needs no API. Data references must belong to this exact process.

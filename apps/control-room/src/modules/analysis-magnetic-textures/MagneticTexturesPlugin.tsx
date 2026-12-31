@@ -247,7 +247,7 @@ function TextureSourceControls(): JSX.Element {
             apiBaseUrl:kernel.api.getBaseUrl(),sessionId,sessionScopeKey:scope,runId:"current"}),
             sessionId,runId:"current",status:"partial",label:"Live session " + sessionId});
           analysisContext.setActiveModuleId("analysis.magnetic-textures");
-          analyzeShellState.setLeftDrawerView("analyze-module");
+          analyzeShellState.setLeftDrawerView("analyze-tree");
           kernel.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
           kernel.layout.setFocusedSlot("viewport-main");
         }}>Use current session</button>

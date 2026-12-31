@@ -3,7 +3,7 @@ import { act, createElement, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { analysisContextStore } from "@/kernel/analysis";
-import { ANALYZE_MODULE_REGISTRY } from "@/kernel/analysis/analyzeModuleRegistry";
+import { ANALYZE_MODULE_REGISTRY, CORE_ANALYZE_MODULE_MANIFESTS } from "@/kernel/analysis/analyzeModuleRegistry";
 import { normalizeLiveTextureFrameWire, normalizeTextureResultManifestWire, normalizePptxExportRequestWire, type ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { exportTexturesDatasetToJson, exportTracksToCsv, magneticTexturesPlugin, magneticTexturesStore,
   MagneticTexturesModuleStore, buildMagneticTexturesPythonScript } from "./public";
@@ -46,15 +46,30 @@ function mockApi() {
     next_cursor:query.cursor ? null : "1",
   }));
   const submitJob = vi.fn(async (request: {operation:string}) => ({job_id:"job-1",operation:request.operation,status:"completed",result_id:"res-1"}));
-  const result = vi.fn(async () => ({result_id:"res-1", provenance:{requested_execution:"auto",resolved_execution:"cpu",
+  const result = vi.fn(async () => ({result_id:"res-1", cache_key:"key-a", dataset_revision:"dataset-3", provenance:{requested_execution:"auto",resolved_execution:"cpu",
     discretization:"fdm",analysis_device:"cpu"}, warnings:[], completeness:{is_complete:true},
     summary:{operation:"track"}}));
   const events = vi.fn(async () => ({result_id:"res-1",revision:"1",items:[],next_cursor:null}));
-  const exportPptx = vi.fn(async () => ({output_path:"/reports/test.pptx",sha256:"a".repeat(64),slide_count:2}));
+  const exportPptx = vi.fn(async () => ({
+    output_path:"/reports/test.pptx", sha256:"a".repeat(64), slide_count:2,
+    provenance_binding:{result_id:"res-1",result_cache_key:"key-a",dataset_revision:"dataset-3"},
+  }));
   const api = {getSessionScopeKey:()=>"test-scope",analysis:{textures:{submitJob,result,tracks,events},reports:{exportPptx}}} as unknown as ControlRoomApi;
   return {api,submitJob,tracks,events,exportPptx};
 }
 describe("Magnetic Textures", () => {
+  it("rejects a receipt bound to an older measured dataset", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    store.syncSourceOwner({kind:"standalone-file",id:"file:a",path:"/a.zarr",format:"zarr_v2",label:"recorded"});
+    await store.runAnalysis(m.api, "track");
+    m.exportPptx.mockResolvedValueOnce({
+      output_path:"/reports/old.pptx",sha256:"b".repeat(64),slide_count:2,
+      provenance_binding:{result_id:"res-1",result_cache_key:"key-a",dataset_revision:"dataset-2"},
+    });
+    await expect(store.exportPptxReport(m.api, undefined, undefined, "test-scope")).rejects.toThrow("receipt");
+    expect(store.getSnapshot().reportConfig.lastReceipt).toBeNull();
+  });
   it("pins report export and download to the measured session across a session change", async () => {
     const store = new MagneticTexturesModuleStore();
     const m = mockApi();
@@ -68,7 +83,9 @@ describe("Magnetic Textures", () => {
     expect(m.submitJob).toHaveBeenCalledWith(expect.objectContaining({operation:"track"}), {sessionScopeKey:scopeA});
     expect(m.tracks).toHaveBeenCalledWith("res-1", expect.any(Object), {sessionScopeKey:scopeA});
     await store.exportPptxReport(m.api, undefined, undefined, scopeA);
-    expect(m.exportPptx).toHaveBeenCalledWith(expect.objectContaining({result_id:"res-1"}), {sessionScopeKey:scopeA});
+    expect(m.exportPptx).toHaveBeenCalledWith(expect.objectContaining({
+      result_id:"res-1", expected_result_cache_key:"key-a", expected_dataset_revision:"dataset-3",
+    }), {sessionScopeKey:scopeA});
     expect(store.getReportDownloadScope(scopeA)).toBe(scopeA);
     expect(store.getReportDownloadScope(scopeB)).toBeNull();
     expect(store.getReportDownloadScope(null)).toBeNull();
@@ -108,6 +125,37 @@ describe("Magnetic Textures", () => {
     expect(store.getReportDownloadScope("empty-texture=api:8")).toBeNull();
     await expect(store.exportPptxReport(api, undefined, undefined, "session=b&epoch=b&request_scope_epoch=api%3A8"))
       .rejects.toThrow("confirmed session scope");
+  });
+
+  it("registers among the 7 non-monolithic core manifests at order 58 (after Stage 4 retirement of analysis.postprocess) and lazily loads with 4 right tool panels and 6 commands", async () => {
+    expect(CORE_ANALYZE_MODULE_MANIFESTS).toHaveLength(7);
+    expect(
+      CORE_ANALYZE_MODULE_MANIFESTS.some((m) => m.id === "analysis.postprocess"),
+    ).toBe(false);
+    const manifest = CORE_ANALYZE_MODULE_MANIFESTS.find(
+      (m) => m.id === "analysis.magnetic-textures",
+    );
+    expect(manifest).toBeDefined();
+    expect(manifest?.core).toBe(true);
+    expect(manifest?.order).toBe(58);
+    expect(manifest?.label).toBe("Magnetic Textures");
+
+    const loaded = await ANALYZE_MODULE_REGISTRY.loadPlugin("analysis.magnetic-textures");
+    expect(loaded.id).toBe("analysis.magnetic-textures");
+    expect(loaded.RightToolPanels.map((p) => p.id)).toEqual([
+      "classifier",
+      "dynamics",
+      "spatial",
+      "export",
+    ]);
+    expect(loaded.commands.map((c) => c.id)).toEqual([
+      "magnetic-textures.toggle-live-tracks",
+      "magnetic-textures.classify-modes",
+      "magnetic-textures.compare-doublet",
+      "magnetic-textures.fit-thiele",
+      "magnetic-textures.compute-bicoherence",
+      "magnetic-textures.export-pptx",
+    ]);
   });
 
   it("registers the core plugin and starts without invented measurements", async () => {
@@ -235,6 +283,8 @@ describe("Magnetic Textures", () => {
       m_pump:2,m_1:1,m_2:1,selection_rule_residual_hz:0,angular_momentum_conserved:true,
       confirmed_3ms:true,channel_kind:"spontaneous_3ms_candidate"};
     expect(threeMagnonChannelLabel(channel)).toBe("Selection-rule candidate");
+    expect(threeMagnonChannelLabel({...channel,angular_momentum_conserved:null})).toBe("Selection-rule candidate");
+    expect(threeMagnonChannelLabel({...channel,angular_momentum_conserved:false})).toBe("Unverified candidate");
     expect(threeMagnonChannelLabel({...channel,channel_kind:"driven_harmonic_artifact",
       confirmed_3ms:false})).toBe("Drive harmonic rejected");
     expect(threeMagnonChannelLabel({...channel,channel_kind:"phase_coupled_candidate",

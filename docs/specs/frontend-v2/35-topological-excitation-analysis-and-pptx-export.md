@@ -1,7 +1,7 @@
 # 35 — Zintegrowana analiza tekstur magnetycznych (`Magnetic Textures`: rdzenie, sieci, falowody, spektroskopia modów i eksport PPTX) w Analyze Studio
 
-- **Status:** Uzgodniony kontrakt architektoniczny i interfejsowy dla wdrożenia
-- **Data:** 2026-12-25
+- **Status:** Kontrakt wdrożony i rozdzielony na 6 modułów Etapu 3 według [Specyfikacji 36](36-analyze-studio.md#4-katalog-i-mapa-migracji) (`analysis.core-tracking`, `analysis.topological-charge`, `analysis.texture-lattice`, `analysis.waveguide-transport`, `analysis.topological-modes`, `analysis.report-export`) przy zachowaniu wszystkich kontraktów danych, monitorów, API i raportów `.pptx`
+- **Data:** 2026-12-30
 - **Specyfikacja nadrzędna:** [Projekt architektury analizy tekstur magnetycznych i eksportu PPTX](../../superpowers/specs/2026-12-25-vortex-skyrmion-excitation-analysis-design.md)
 - **Plan wdrożenia:** [Plan implementacji Magnetic Textures](../../superpowers/plans/2026-12-25-magnetic-textures-plan.md)
 - **Noty fizyczne:** [1080 — Spektroskopia wzbudzeń topologicznych tekstur spinowych](../../physics/1080-topological-spin-texture-excitation-spectroscopy.md), [1081 — Detekcja i śledzenie tekstur magnetycznych](../../physics/1081-magnetic-texture-detection-and-tracking.md), [1082 — Sieci tekstur magnetycznych i dynamika kolektywna](../../physics/1082-magnetic-texture-lattices.md), [1083 — Transport i rozpraszanie fal spinowych w falowodach](../../physics/1083-waveguide-texture-transport-and-scattering.md)
@@ -9,11 +9,18 @@
 
 ---
 
-**Zakres po przebudowie.** [Specyfikacja 36](36-analyze-studio.md#4-katalog-i-mapa-migracji)
-określa podział kart na instancje analiz i wspólny eksport. Poniższy manifest
-oraz układ pięciu kart opisują punkt wyjścia. Nadal obowiązują semantyka
-danych, zachowanie wizualizacji, kontrakty monitorów, API i wymagania
-raportów. Odbiór każdej funkcji poprzedza wycofanie jej poprzedniego widoku.
+**Zakres po przebudowie (Etap 3–4, 2026-12-30).** Zgodnie ze [Specyfikacją 36](36-analyze-studio.md#4-katalog-i-mapa-migracji)
+pięć kart modułu `analysis.magnetic-textures` zostało rozdzielonych na sześć
+niezależnych modułów katalogu: `Core Tracking` (`analysis.core-tracking`),
+`Topological Charge` (`analysis.topological-charge`), `Texture Lattice`
+(`analysis.texture-lattice`), `Waveguide Transport` (`analysis.waveguide-transport`),
+`Topological Modes` (`analysis.topological-modes`) oraz wspólny `Export Report`
+(`analysis.report-export`) oparte o współdzieloną domenę
+`shared/domain/analysis/magneticTextureInstances.ts`. Nadal obowiązują w pełni
+wszystkie kontrakty danych (`fullmag.skyrmion.v1` bez zamiany `null` na `0` i bez
+zastępowania wymaganych pól przestrzennych), subskrypcje Live/WebSocket bez
+odpytywania, `Fit Thiele`, kryteria sieci/falowodu/modów, trasy API v2 oraz
+wymagania ECMA-376 `.pptx` z wiązaniem dokładnych rewizji opisane poniżej.
 
 (spec35-analyze-plugin-manifest)=
 ## 1. Kontrakt modułu-wtyczki `analysis.magnetic-textures`

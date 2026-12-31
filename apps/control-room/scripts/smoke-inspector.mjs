@@ -508,7 +508,8 @@ try {
     waitUntil: "domcontentloaded",
     timeout: 60_000,
   }, "initial-workspace");
-  const inspector = page.locator(".fm-inspector");
+  // Inactive Inspector tabs retain their drafts in hidden, inert panels.
+  const inspector = page.locator(".fm-inspector:visible");
   try {
     await inspector.waitFor({ state: "visible", timeout: 30_000 });
   } catch (error) {
@@ -2960,7 +2961,7 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
     waitUntil: "domcontentloaded",
     timeout: 60_000,
   }, "texture-mutation-reset");
-  await page.locator(".fm-inspector").waitFor({ state: "visible", timeout: 60_000 });
+  await page.locator(".fm-inspector:visible").waitFor({ state: "visible", timeout: 60_000 });
   const resetBrowserErrors = await classifyInspectorBrowserErrors();
   assert(
     resetBrowserErrors.unexpected404Responses.length === 0 &&
@@ -3465,8 +3466,8 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
           controlRoomApiBase: baseUrl,
           disableRealtime: true,
         };
-        // Analysis has no surface tabs (ADR 0054 stage 3b): start from a stored
-        // Dispersion preference so the Results leaf selection must reroute it.
+        // A stored surface must neither bypass the chooser nor win over an explicit
+        // Results selection once the live chart is mounted (ADR 0054 stage 3b).
         try {
           window.localStorage.setItem(
             "fm:analysis-view-preferences:v2",
@@ -3484,32 +3485,17 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
         { waitUntil: "domcontentloaded", timeout: 60_000 },
         `resonance-leaf-${resultCase.id}`,
       );
-      const inspector = page.locator(".fm-inspector");
+      const inspector = page.locator(".fm-inspector:visible");
       await inspector.waitFor({ state: "visible", timeout: 30_000 });
       await openAnalysisPlotsForResonanceLeafProof(page);
-
-      assert(
-        (await page.locator(".fm-analysis-plots [role='tablist']").count()) === 0,
-        `${resultCase.label}: Analysis must not render surface tabs; Explorer selection owns the surface`,
-      );
-      await page.waitForFunction(
-        () =>
-          document
-            .querySelector(".fm-analysis-plots__surface-title")
-            ?.getAttribute("data-analysis-surface-title") === "dispersion" &&
-          document
-            .querySelector(".fm-analysis-plots [data-analysis-surface]")
-            ?.getAttribute("data-analysis-surface") === "dispersion",
-        undefined,
-        { timeout: 60_000 },
-      );
       const before = await inspectorResonanceLeafRoutingState(page);
       assert(
         before.activeViewportModule === "analysis-plots" &&
-          before.analysisSurface === "dispersion" &&
-          before.dispersionSelected === true &&
-          before.resonanceSelected === false,
-        `${resultCase.label}: Analysis did not start on the selected Dispersion surface: ${JSON.stringify(before)}`,
+          before.storedSurface === "dispersion" &&
+          before.entrySections.join(",") === "solver-results,postprocessing,analytical-studies" &&
+          before.analysisSurface === null &&
+          before.surfaceTitle === null,
+        `${resultCase.label}: Analyze did not start at the three-section chooser with the saved Dispersion preference: ${JSON.stringify(before)}`,
       );
 
       await openResultsExplorerTab(page);
@@ -3537,13 +3523,21 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
         heading: resultCase.heading,
         label: resultCase.label,
       });
-      await page.waitForFunction(
-        () =>
-          document
-            .querySelector(".fm-analysis-plots [data-analysis-surface]")
-            ?.getAttribute("data-analysis-surface") === "resonance-fmr",
-        undefined,
-        { timeout: 60_000 },
+      const resultView = page.locator(
+        '[data-slot-id="viewport-main"][data-active-module-id="analysis-plots"] ' +
+          '.fm-analyze-studio [data-analyze-selection-kind="explorer-result"] .fm-analysis-plots',
+      );
+      await resultView.locator('[data-analysis-surface="resonance-fmr"]').waitFor({
+        state: "visible",
+        timeout: 60_000,
+      });
+      await resultView.locator('[data-analysis-surface-title="resonance-fmr"]').waitFor({
+        state: "visible",
+        timeout: 60_000,
+      });
+      assert(
+        (await resultView.locator('[role="tablist"]').count()) === 0,
+        `${resultCase.label}: Explorer selection must own the Analysis surface without surface tabs`,
       );
       await page.waitForFunction(
         () =>
@@ -3555,6 +3549,13 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
       );
       await waitForInspectorRequestQuiet(page, fixture);
 
+      const expectedSubview = resultCase.analysisProduct === "modal_eigen"
+        ? "resonance.eigenmodes"
+        : "resonance.frequency-response";
+      await resultView.locator(`[data-analysis-subview="${expectedSubview}"]`).waitFor({
+        state: "visible",
+        timeout: 60_000,
+      });
       const requiredAnalysisPath =
         resultCase.analysisProduct === "modal_eigen"
           ? "/v2/sessions/current/analysis/frequency-domain/eigen/spectrum.v2"
@@ -3570,7 +3571,9 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
 
       const after = await inspectorResonanceLeafRoutingState(page, nodeId);
       assert(
-        after.analysisSurface === "resonance-fmr" &&
+        after.activeViewportModule === "analysis-plots" &&
+          after.entrySections.length === 0 &&
+          after.analysisSurface === "resonance-fmr" &&
           after.resonanceSelected === true &&
           after.dispersionSelected === false,
         `${resultCase.label}: selected Results leaf did not route Analysis to Resonance & FMR: ${JSON.stringify(after)}`,
@@ -3599,6 +3602,17 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
       assert(
         pageErrors.length === 0,
         `${resultCase.label}: browser page errors: ${pageErrors.join("\n")}`,
+      );
+      // In a one-point sweep the current frequency equals the whole range.
+      const progressChips = await page.locator(
+        ".fm-footer-telemetry__freq-strip:visible",
+      ).evaluateAll((strips) => strips.map((strip) =>
+        Array.from(strip.querySelectorAll(".fm-footer-telemetry__freq-strip-chip"), (chip) => chip.textContent),
+      ));
+      assert(
+        progressChips.every((labels) => new Set(labels).size === labels.length) &&
+          !consoleErrors.some((text) => text.includes("two children with the same key")),
+        `${resultCase.label}: duplicated frequency progress labels: ${JSON.stringify(progressChips)}`,
       );
       const expectedCancelAbsenceCount =
         resultCase.id === "driven-frequency-points" ? 1 : 0;
@@ -3716,29 +3730,50 @@ async function openAnalysisPlotsForResonanceLeafProof(page) {
   await page
     .locator("[data-slot-id='viewport-main'][data-active-module-id='analysis-plots']")
     .waitFor({ state: "attached", timeout: 60_000 });
-  await page.locator(".fm-analysis-plots").waitFor({
-    state: "visible",
-    timeout: 60_000,
-  });
+  const chooser = page.locator(
+    '[data-slot-id="viewport-main"][data-active-module-id="analysis-plots"] ' +
+      '.fm-analyze-studio [data-analyze-entry-sections="true"]',
+  );
+  for (const section of ["solver-results", "postprocessing", "analytical-studies"]) {
+    await chooser.locator(`[data-analyze-entry-section="${section}"]`).waitFor({
+      state: "visible",
+      timeout: 60_000,
+    });
+  }
 }
 
 async function inspectorResonanceLeafRoutingState(page, expectedNodeId = null) {
   return page.evaluate((expectedNodeId) => {
-    const surface = document.querySelector(
-      ".fm-analysis-plots [data-analysis-surface]",
-    );
-    const surfaceTitle = document
-      .querySelector(".fm-analysis-plots__surface-title")
+    const viewport = document.querySelector('[data-slot-id="viewport-main"]');
+    const studio = viewport?.querySelector(".fm-analyze-studio");
+    const surface = studio?.querySelector(".fm-analysis-plots [data-analysis-surface]");
+    const surfaceTitle = studio
+      ?.querySelector(".fm-analysis-plots__surface-title")
       ?.getAttribute("data-analysis-surface-title") ?? null;
+    let storedSurface = null;
+    try {
+      storedSurface = JSON.parse(
+        window.localStorage.getItem("fm:analysis-view-preferences:v2") ?? "null",
+      )?.activeSurface ?? null;
+    } catch {
+      // Report the missing preference in the before-state proof.
+    }
+    const entrySections = Array.from(
+      studio?.querySelectorAll("[data-analyze-entry-section]") ?? [],
+      (node) => node.getAttribute("data-analyze-entry-section"),
+    );
     const ribbon = document.querySelector("#fm-ribbon-tab-analysis-context");
     const selectedNode = expectedNodeId
       ? document.querySelector(`[data-node-id="${expectedNodeId}"]`)
       : document.querySelector(
           '.fm-explorer [role="treeitem"][aria-selected="true"]',
         );
-    const inspector = document.querySelector(".fm-inspector");
-    const viewport = document.querySelector('[data-slot-id="viewport-main"]');
+    const inspector = document.querySelector(
+      ".fm-inspector-contexts__content:not([hidden]):not([inert]) .fm-inspector",
+    );
     return {
+      storedSurface,
+      entrySections,
       activeViewportModule: viewport?.getAttribute("data-active-module-id") ?? null,
       analysisSurface: surface?.getAttribute("data-analysis-surface") ?? null,
       surfaceTitle,
@@ -4686,7 +4721,10 @@ async function selectResultInspectorNode(page, inspector, nodeId, { owner, headi
     { timeout: 60_000 },
   );
   await page.waitForFunction(
-    (expectedOwner) => document.querySelector(".fm-inspector")?.getAttribute("data-inspector-owner") === expectedOwner,
+    (expectedOwner) =>
+      document
+        .querySelector(".fm-inspector-contexts__content:not([hidden]):not([inert]) .fm-inspector")
+        ?.getAttribute("data-inspector-owner") === expectedOwner,
     owner,
     { timeout: 60_000 },
   );
@@ -5352,6 +5390,28 @@ async function installInspectorFixtureApi(page, fixture) {
     }
     if (path === "/v2/workspace/items" && request.method() === "GET") {
       return fulfillJson(route, { items: [], outcome: { state: "ready" } });
+    }
+    if (path === "/v2/workspace/analytical-models" && request.method() === "GET") {
+      return fulfillJson(route, {
+        revision: 1,
+        contract_version: "fullmag.analytical_model_contract.v2",
+        implementation_version: "fullmag-analytical-models/0.2.0",
+        models: [],
+        user_models: [],
+      });
+    }
+    if (path === "/v2/analysis/runs/inspector-run/datasets" && request.method() === "GET") {
+      // The fixture publishes frequency artifacts but no indexed datasets.
+      return fulfillJson(route, {
+        schema_version: "fullmag.analysis.result_dataset_index.v1",
+        run_id: "inspector-run",
+        revision: "inspector-run-datasets-v1",
+        status: "unsupported",
+        items: [],
+        next_cursor: null,
+        total_count: 0,
+        unsupported_reason: "no validated result dataset artifacts are published",
+      });
     }
     if (path === "/v2/analysis/runs" && request.method() === "GET") {
       return fulfillJson(route, {
@@ -6259,19 +6319,25 @@ async function installInspectorFixtureApi(page, fixture) {
     });
     if (path === "/v2/sessions/current/data/tables") return fulfillJson(route, { revision: fixture.revision, tables: [] });
     if (path === "/v2/sessions/current/persistence/checkpoints") return fulfillJson(route, { checkpoints: [], revision: fixture.revision });
-    if (path === "/v2/sessions/current/simulation/runs/current") return fulfillJson(route, {
-      artifact_dir: "/tmp/inspector-run",
-      requested_backend: "fem",
-      requested_device: "cpu",
-      requested_mode: "frequency-domain",
-      requested_precision: "double",
-      revision: fixture.revision,
-      run_id: "inspector-run",
-      session_id: "inspector-routing-smoke",
-      started_at: "2026-08-11T12:00:00Z",
-      status: "completed",
-      total_steps: 1,
-    });
+    if (
+      request.method() === "GET" &&
+      (path === "/v2/sessions/current/simulation/runs/current" ||
+        path === "/v2/sessions/current/simulation/runs/inspector-run")
+    ) {
+      return fulfillJson(route, {
+        artifact_dir: "/tmp/inspector-run",
+        requested_backend: "fem",
+        requested_device: "cpu",
+        requested_mode: "frequency-domain",
+        requested_precision: "double",
+        revision: fixture.revision,
+        run_id: "inspector-run",
+        session_id: "inspector-routing-smoke",
+        started_at: "2026-08-11T12:00:00Z",
+        status: "completed",
+        total_steps: 1,
+      });
+    }
     if (path === "/v2/sessions/current/simulation/objects/film/metrics") return fulfillJson(route, inspectorObjectMetrics());
     if (/^\/v2\/sessions\/current\/analysis\/results\/runs\/[^/]+\/datasets$/.test(path)) {
       return fulfillJson(route, {
@@ -6482,7 +6548,7 @@ function inspectorSessionStatus(fixture) {
       visualization_state_revision: fixture.visualization.revision,
       workspace_revision: 1,
     },
-    // The app reads /simulation/runs/current only when status advertises a run.
+    // Analyze resolves the same run both as current and by its published ID.
     run: {
       requested_device: "cpu",
       resolved_device: "cpu",

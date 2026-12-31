@@ -27,7 +27,14 @@ const MODULE_DISPLAY_LABELS: Readonly<Record<string, string>> = {
   "analysis.resonance": "FMR & Resonance",
   "analysis.eigensolve": "Eigensolve",
   "analysis.hysteresis": "Hysteresis",
-  "analysis.postprocess": "Postprocess",
+  "analysis.fft-spectrum": "FFT Spectrum",
+  "analysis.time-traces": "Time Traces",
+  "analysis.space-time-fft": "Space-Time FFT",
+  "analysis.stft": "STFT / Wavelet",
+  "analysis.core-tracking": "Core Tracking",
+  "analysis.comparison": "Comparison",
+  "analysis.analytical-study": "Analytical Study",
+  "analysis.postprocess": "FFT Spectrum",
 };
 
 const STAGE_KINDS_WITH_ANALYSIS_RESULTS = new Set<string>([
@@ -155,6 +162,11 @@ export function buildOpenAnalyzeInputForLink(
 ): OpenAnalyzeForSourceInput {
   const sourceStatus: ActiveStudyAnalysisSource["status"] =
     link.status === "partial" ? "partial" : "completed";
+  const isSourceOnlyIntent =
+    link.moduleId === "analysis.runs" ||
+    link.moduleId === "analysis.time-traces" ||
+    ((link.moduleId === "analysis.fft-spectrum" || link.moduleId === "analysis.postprocess") &&
+      (!link.stageKind || TIME_DOMAIN_STAGE_KINDS.has(link.stageKind)));
   return {
     source: buildActiveStudyAnalysisSource({
       runId: options.runId,
@@ -166,6 +178,10 @@ export function buildOpenAnalyzeInputForLink(
       label: options.label,
       discretization: options.discretization,
     }),
+    openIntent: isSourceOnlyIntent ? "open-source" : "open-result",
+    ...(!isSourceOnlyIntent
+      ? { resultId: link.stageId ? `${link.moduleId}:${link.stageId}` : link.moduleId }
+      : {}),
     moduleId: link.moduleId,
     ...(link.stageId ? { focus: { stageId: link.stageId } } : {}),
     ...(link.rightToolId ? { rightToolId: link.rightToolId } : {}),
@@ -241,7 +257,11 @@ function formatStageResultBadgeLabel(
     }
     return pointCount ? `${pointCount} pts ↗` : "M(H) loop ↗";
   }
-  if (target.moduleId === "analysis.postprocess") {
+  if (
+    target.moduleId === "analysis.time-traces" ||
+    target.moduleId === "analysis.fft-spectrum" ||
+    target.moduleId === "analysis.postprocess"
+  ) {
     if (normalizedKind === "relax") {
       return linkStatus === "partial" ? "Partial field ↗" : "Field ↗";
     }
@@ -251,7 +271,7 @@ function formatStageResultBadgeLabel(
     if (isTrajectoryArtifactPath(stage.artifactName) || stage.hasAutosaveTrajectory) {
       return linkStatus === "partial" ? "Partial .zarr ↗" : "Trajectory ↗";
     }
-    return linkStatus === "partial" ? "Partial frames ↗" : "Postprocess ↗";
+    return linkStatus === "partial" ? "Partial frames ↗" : "Analyze ↗";
   }
   return linkStatus === "partial" ? "Partial ↗" : "Analyze ↗";
 }
@@ -736,7 +756,7 @@ function resolveShortcutStatus(
     return null;
   }
 
-  if (moduleId === "analysis.postprocess") {
+  if (moduleId === "analysis.time-traces" || moduleId === "analysis.fft-spectrum" || moduleId === "analysis.postprocess") {
     // Only dynamic time-domain stages or explicit trajectory archives (.zarr/.h5,
     // excluding internal modal field stores like eigen/mode_fields.zarr) populate
     // the "Time-Domain .zarr / .h5" shortcut. Static equilibrium `relax` keeps
@@ -776,7 +796,7 @@ const PHYSICS_SHORTCUT_SPECS: readonly PhysicsShortcutSpec[] = [
     idSuffix: "postprocess",
     label: "Time-Domain .zarr / .h5",
     icon: "database",
-    moduleId: "analysis.postprocess",
+    moduleId: "analysis.time-traces",
   },
 ];
 
