@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
     activeViewportMainModuleId: "field-map",
     viewportCompanion: null as { moduleId: string; placement: "beside" | "below" } | null,
   },
+  liveTextureOverlay: vi.fn(() => ({ overlayModel: null })),
   meta: vi.fn(),
   metaData: new Map<boolean, unknown>(),
   scalarData: { data: new ArrayBuffer(8), etag: "scalar-authoritative" },
@@ -119,6 +120,11 @@ vi.mock("./renderer/PlanarSurface", () => ({
       </div>
     );
   },
+}));
+
+vi.mock("@/kernel/resources/textureResources", () => ({
+  selectLiveTextureOverlayTrack: vi.fn(),
+  useActiveLiveTextureOverlay: mocks.liveTextureOverlay,
 }));
 
 vi.mock("@/kernel/resources/planarFieldResources", () => ({
@@ -364,6 +370,9 @@ describe("FieldMapModule planar state ownership", () => {
     try {
       await act(async () => root.render(<FieldMapModule />));
       expect(getRegisteredFieldMapCapture(sessionScopeKey)).not.toBeNull();
+      expect(mocks.liveTextureOverlay).toHaveBeenLastCalledWith(
+        expect.objectContaining({ active: true }),
+      );
 
       await act(async () => root.unmount());
       expect(getRegisteredFieldMapCapture(sessionScopeKey)).toBeNull();

@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libglu1-mesa
-          python -m pip install -e 'packages/fullmag-py[meshing]'
+          python -m pip install -e 'packages/fullmag-py[meshing,reports]'
 
       - name: Resolve storage for API artifact fixtures
         run: |
@@ -479,7 +479,9 @@ jobs:
           RUST_MIN_STACK: 16777216
         run: |
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::run_catalog::tests::
-          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::sessionless_data::tests::
+          # The folder discovery check measures a 150 ms endpoint budget.
+          # Keep concurrent fixture setup and router construction out of that interval.
+          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::sessionless_data::tests:: -- --test-threads=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::fields::tests::eigen_mode_metadata_returns_404_for_spectrum_only_mode_and_500_for_orphaned_payload -- --exact
 
       - name: Run shared accepted-inspection read contracts
@@ -549,6 +551,7 @@ jobs:
           cargo test --locked -p fullmag-api --bin fullmag-api microlab --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api development_accepted_restore::terminal_observation::tests --no-fail-fast
           cargo test -p fullmag-api --bin fullmag-api session_output_target_tests --no-fail-fast
+          cargo test --locked -p fullmag-api --bin fullmag-api mesh_realized_size_fields --no-fail-fast
           python3 -B scripts/ci/run_exact_cargo_test.py -p fullmag-api --bin fullmag-api session::tests::active_run_accepts_next_solver_m_after_same_run_stage_preparation -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py -p fullmag-api --bin fullmag-api session::tests::authored_initial_state_retires_finished_run_but_not_another_run -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py -p fullmag-api --bin fullmag-api session::tests::pending_user_magnetization_apply_still_supersedes_its_run -- --exact

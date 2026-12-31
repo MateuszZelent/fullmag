@@ -982,7 +982,8 @@ class FrontendImportCheckTests(unittest.TestCase):
 
     def test_all_frontend_histories_share_a_bound_and_a_durable_close_fence(self):
         self.assertEqual(set(checks.FRONTEND_HISTORY_SCOPES), {"frontend-woodpile", "frontend-stl",
-            "frontend-bdmm", "frontend-materials", "frontend-materials-full", "frontend-microlab-profile"})
+            "frontend-bdmm", "frontend-materials", "frontend-materials-full", "frontend-microlab-profile",
+            "frontend-magnetic-textures"})
         self.admission.return_value = subprocess.CompletedProcess([], 1, b"", b"verification capacity")
         for scope in checks.FRONTEND_HISTORY_SCOPES:
             with self.subTest(scope=scope), self.assertRaisesRegex(checks.BuildControlError, "capacity"):
@@ -1907,7 +1908,8 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                       'storage-p3', 'storage-p4', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop',
                       'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
                       'material-library-contracts',
-                      'material-library-python-contracts', 'frontend-materials', 'frontend-materials-full'):
+                      'material-library-python-contracts', 'magnetic-textures-contracts', 'frontend-magnetic-textures',
+                      'frontend-materials', 'frontend-materials-full'):
             with self.subTest(scope=scope):
                 recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
                           f"--source-root '/selected' --scope '{scope}'")

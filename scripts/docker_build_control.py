@@ -29,7 +29,7 @@ from docker_dev_host import (
 from docker_engine_inventory import command_scope, current_engine, managed_engine, native_helper
 from docker_storage_writers import (
     CONTROL_WRITERS, MAX_ATTEMPTS, MAX_DOCUMENT_BYTES, MAX_ITERATION_ATTEMPTS,
-    MAX_LOG_BYTES, MAX_TOOLCHAIN_ATTEMPTS, MAX_VERIFICATION_ATTEMPTS, begin_write, finish_write,
+    MAX_ACTIVATION_ATTEMPTS, MAX_LOG_BYTES, MAX_TOOLCHAIN_ATTEMPTS, MAX_VERIFICATION_ATTEMPTS, begin_write, finish_write,
 )
 
 
@@ -245,6 +245,14 @@ def mirror_console(data):
 
 class ControlOutcomeUnknown(BuildControlError):
     """The client observation ended without proving a daemon-side outcome."""
+
+
+class ActivationWindowFull(BuildControlError):
+    """The locked helper refused a new attempt before acquiring a lease."""
+
+
+def _window_message(phase: str) -> str:
+    return f"{phase.capitalize()} attempt limit ({_attempt_limit(phase)}) reached; prior records retained"
 
 
 class ControlHelperExited(BuildControlError):
@@ -1139,11 +1147,11 @@ class BuildControl:
             admission += "test ! -e /control/cache-retirement/closing.json; test ! -L /control/cache-retirement/closing.json; "
         count = f"$(find /control/{phase}/attempts -mindepth 1 -maxdepth 1 -type d | wc -l)"
         capacity = f"test {count} -lt {attempt_limit}; "
-        if phase == "verification":
+        if phase in {"verification", "activation"}:
             capacity = (
                 f"attempts={count}; "
                 f'if test "$attempts" -ge {attempt_limit}; then '
-                f"echo 'Verification attempt limit ({attempt_limit}) reached; prior records retained'; exit 1; fi; "
+                f"echo '{_window_message(phase)}'; exit 1; fi; "
             )
         return (admission +
                 "test ! -e /control/active; "
@@ -1256,6 +1264,8 @@ class BuildControl:
                 if conflict is None:
                     raise
                 raise conflict from error
+            if phase == "activation" and first == _window_message(phase):
+                raise ActivationWindowFull(first)
             if first != "READY":
                 raise BuildControlError("Control helper admission failed: " + first)
             operation["lease_ready"] = True
@@ -1550,7 +1560,7 @@ def build_volume_toolchain(repo):
         manifest_sha256 = hashlib.sha256(installed_run.stdout).hexdigest()
         if extension is not None:
             if (plan, extension) != docker_toolchain_extension.prepare(
-                    repo, control, source_identity, previous, parent_attempt, configured):
+                    repo, control, source_identity, previous, parent_attempt, configured, create_alias=False):
                 raise BuildControlError("Private toolchain parent or recipe changed during build")
             docker_toolchain_extension.verify(extension, image[0], installed)
         if sharing:

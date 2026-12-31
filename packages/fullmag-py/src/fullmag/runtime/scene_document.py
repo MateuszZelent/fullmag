@@ -1568,7 +1568,11 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
         "current_transports": _canonical_current_transports(current_transport_entries),
         "couplings": builder.get("couplings") or [],
         "field_drives": _scene_field_drives(builder),
-        "monitors": {"planar": copy.deepcopy(builder.get("planar_monitors") or [])},
+        "monitors": {
+            "planar": copy.deepcopy(builder.get("planar_monitors") or []),
+            **({"textures": copy.deepcopy(builder["texture_monitors"])}
+               if builder.get("texture_monitors") else {}),
+        },
         "study": {
             "backend": builder.get("backend"),
             "requested_backend": requested_backend,
@@ -2244,7 +2248,7 @@ def build_builder_from_scene_document(
         monitors = scene["monitors"]
         if not isinstance(monitors, Mapping):
             raise ValueError("SceneDocument.monitors must be an object")
-        unknown_monitor_fields = set(monitors) - {"planar"}
+        unknown_monitor_fields = set(monitors) - {"planar", "textures"}
         if unknown_monitor_fields:
             names = ", ".join(sorted(str(name) for name in unknown_monitor_fields))
             raise ValueError(
@@ -2259,6 +2263,16 @@ def build_builder_from_scene_document(
                     f"SceneDocument.monitors.planar[{index}] must be an object"
                 )
         builder["planar_monitors"] = copy.deepcopy(planar)
+        textures = monitors.get("textures", [])
+        if not isinstance(textures, list) or any(
+            not isinstance(monitor, Mapping) for monitor in textures
+        ):
+            raise ValueError("SceneDocument.monitors.textures must be a list of objects")
+        from fullmag.model.texture_monitor import TextureMonitor
+        # Validate before carrying the payload back to the Python DSL.
+        for monitor in textures:
+            TextureMonitor.from_ir(monitor)
+        builder["texture_monitors"] = copy.deepcopy(textures)
     if "spin_torques" in scene:
         builder["spin_torques"] = _canonical_spin_torques(
             scene["spin_torques"], scene_ids=False
@@ -2715,6 +2729,7 @@ def builder_overrides_from_scene_document(
         "field_drives": builder.get("field_drives") or [],
         "mask_field_drives": builder.get("mask_field_drives") or [],
         "planar_monitors": builder.get("planar_monitors") or [],
+        "texture_monitors": builder.get("texture_monitors") or [],
         "current_modules": builder.get("current_modules") or [],
         "excitation_analysis": builder.get("excitation_analysis"),
     }

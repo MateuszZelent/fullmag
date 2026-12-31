@@ -80,6 +80,43 @@ class ExtensionTests(unittest.TestCase):
             with patch.dict(self.source, {key: []}), self.assertRaises(BuildControlError):
                 self.plan()
 
+    def test_private_parent_without_a_runtime_alias_is_bound_before_build(self):
+        import json
+        from types import SimpleNamespace
+
+        patch.stopall()
+        tagged = False
+
+        def engine(*args, **kwargs):
+            nonlocal tagged
+            if args[:2] == ("image", "tag"):
+                self.assertEqual(args[2:], (self.parent, self.alias))
+                tagged = True
+                return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+            self.assertEqual(args[:2], ("image", "inspect"))
+            if args[2] == self.parent or args[2] == self.alias and tagged:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([self.image]).encode(), stderr=b"")
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=("Error: no such image: " + args[2]).encode())
+
+        with patch.object(ext, "docker_capture", side_effect=engine):
+            _, proof = self.plan()
+            self.assertTrue(tagged)
+            self.assertEqual(proof["image_id"], self.parent)
+            self.plan()
+            tagged = False
+            with self.assertRaisesRegex(BuildControlError, "alias disappeared"):
+                ext.prepare(self.repo, self.control, self.source, self.previous, self.attempt,
+                            self.config, create_alias=False)
+            self.assertFalse(tagged)
+
+    def test_existing_foreign_alias_is_never_retagged(self):
+        patch.stopall()
+        foreign = dict(self.image, Id="sha256:" + "9" * 64)
+        with patch.object(ext, "_image", side_effect=[self.image, foreign]), \
+                patch.object(ext, "docker_capture", side_effect=AssertionError):
+            with self.assertRaisesRegex(BuildControlError, "parent alias changed"):
+                self.plan()
+
     def test_refuses_alias_retargeting_and_changed_attempt(self):
         self.control.read.return_value = dict(self.previous, state="failed-confirmed")
         with self.assertRaises(BuildControlError):

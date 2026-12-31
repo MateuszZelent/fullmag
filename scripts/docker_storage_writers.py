@@ -18,12 +18,13 @@ MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 MAX_LOG_BYTES = 32 * 1024 * 1024
 MAX_ATTEMPTS = 64
 MAX_ITERATION_ATTEMPTS = 128
+MAX_ACTIVATION_ATTEMPTS = 128
 MAX_TOOLCHAIN_ATTEMPTS = 128
 MAX_VERIFICATION_ATTEMPTS = 256
 FRONTEND_ACTIVE = "verification/frontend-active.json"
 FRONTEND_HISTORY_SCOPES = (
     "frontend-woodpile", "frontend-stl", "frontend-bdmm", "frontend-materials",
-    "frontend-materials-full", "frontend-microlab-profile",
+    "frontend-materials-full", "frontend-microlab-profile", "frontend-magnetic-textures",
 )
 
 # Explicit finite set, including preview and recovery branches. The source
@@ -73,6 +74,7 @@ class WriterSpec:
 
 def _journal(phase):
     generations = {
+        "activation": MAX_ACTIVATION_ATTEMPTS,
         "toolchain": MAX_TOOLCHAIN_ATTEMPTS,
         "iteration": MAX_ITERATION_ATTEMPTS,
         "verification": MAX_VERIFICATION_ATTEMPTS,

@@ -1,0 +1,79 @@
+{
+  "schema": "fullmag.local_3ms_screen.v1",
+  "series_report_sha256": "ba3e9a082a25c538416cb441ff13d2d191645c7c1020144255bbb81c97148ab4",
+  "source_sha256": {
+    "w0": "7aa8652daf25fd21f67bd75b5c85613c2131706f8f4a84274ec3de5785b7f3fe",
+    "w1": "d5a6656e1344bad03846af8fdf18896ecfc0213bdbda8088a93f768440001f17",
+    "w2": "494b384dcaff19b49ea8819fe915cfa2f0b2dcb616baa785e9b18b72fde2bb45",
+    "w4": "51ba544ab2e2db0441315519cb6318ef250519dc89ee1cac14717821e613d873"
+  },
+  "cell_xy_m": [
+    -1.9999999999999385e-09,
+    2.0000000000000047e-09
+  ],
+  "samples": 800,
+  "dt_s": 1.0000000000000482e-12,
+  "drive_sample": "H_drive_x at left antenna in W4",
+  "drive_peak_hz": 62499999999.99699,
+  "w4_w1_drive_max_abs_difference_a_per_m": 0.0,
+  "results": {
+    "w4_local_mx": {
+      "rms_after_mean": 0.023193098639487306,
+      "segment_count": 11,
+      "threshold_95": 0.2704071098670042,
+      "surrogate_null_95": 0.9364780329051516,
+      "candidate_count": 1,
+      "confirmed_count": 0,
+      "channels": [
+        {
+          "f1_hz": 7812499999.999623,
+          "f2_hz": 23437499999.99887,
+          "pump_hz": 31249999999.998493,
+          "b2": 0.9572608875750315,
+          "kind": "phase_coupled_candidate"
+        }
+      ]
+    },
+    "w2_local_mx": {
+      "rms_after_mean": 0.023191495356390722,
+      "segment_count": 11,
+      "threshold_95": 0.2704071098670042,
+      "surrogate_null_95": 0.9312577701951631,
+      "candidate_count": 1,
+      "confirmed_count": 0,
+      "channels": [
+        {
+          "f1_hz": 7812499999.999623,
+          "f2_hz": 23437499999.99887,
+          "pump_hz": 31249999999.998493,
+          "b2": 0.9567686870182356,
+          "kind": "phase_coupled_candidate"
+        }
+      ]
+    },
+    "w4_minus_w2": {
+      "rms_after_mean": 0.00029247363938705666,
+      "segment_count": 11,
+      "threshold_95": 0.2704071098670042,
+      "surrogate_null_95": 0.9940418478139504,
+      "candidate_count": 0,
+      "confirmed_count": 0,
+      "channels": []
+    },
+    "factorial_w4_w2_w1_w0": {
+      "rms_after_mean": 0.0014695886288413824,
+      "segment_count": 11,
+      "threshold_95": 0.2704071098670042,
+      "surrogate_null_95": 0.9849627979886816,
+      "candidate_count": 0,
+      "confirmed_count": 0,
+      "channels": []
+    }
+  },
+  "limitations": [
+    "Fixed laboratory cell, not a comoving core measurement.",
+    "Drive is one sampled channel, not a complete drive or spatial-mode certificate.",
+    "No spatial mode shapes or symmetry verification, so no 3MS confirmation.",
+    "Differences include intrinsic dynamics and do not establish causal coupling."
+  ]
+}

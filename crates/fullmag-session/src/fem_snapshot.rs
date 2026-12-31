@@ -1,4 +1,4 @@
-//! Large FEM arrays in live workspace snapshots.
+//! Large FEM and FDM arrays in live workspace snapshots.
 //!
 //! Only typed, reference-free array leaves can move to CAS. Preserve their
 //! exact JSON bytes (including floating-point spelling) and every enclosing
@@ -38,6 +38,7 @@ enum Kind {
     Part,
     Facet,
     Role,
+    RegionRun,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +54,7 @@ struct ArrayRef {
 impl Kind {
     fn width(self) -> usize {
         match self {
-            Self::Point => 3,
+            Self::Point | Self::RegionRun => 3,
             Self::Edge => 2,
             _ => 1,
         }
@@ -101,6 +102,7 @@ impl Kind {
             Self::Part => count::<fullmag_ir::FemCellMeshPartIR>(bytes),
             Self::Facet => count::<fullmag_ir::FemFacetTypeIR>(bytes),
             Self::Role => count::<fullmag_ir::FemFacetRoleIR>(bytes),
+            Self::RegionRun => count::<[u64; 3]>(bytes),
         }
     }
 }
@@ -119,6 +121,11 @@ enum Branch {
     MeshPart,
     Fields,
     Field,
+    FdmBackend,
+    FdmMaterial,
+    FdmField,
+    FdmLayout,
+    FdmBasis,
 }
 
 struct Slot<'a> {
@@ -127,27 +134,88 @@ struct Slot<'a> {
     is_mesh: bool,
 }
 
-// Borrow the raw arrays rather than allocating a second DOM for a whole
-// execution plan. Only descend through the documented FEM carrier paths.
-fn collect<'a>(branch: Branch, raw: &'a RawValue, out: &mut Vec<Slot<'a>>) -> Result<()> {
+// Read discriminators without materializing dense arrays into a JSON Value.
+fn member<'a>(raw: &'a RawValue, name: &str) -> Result<Option<&'a RawValue>> {
+    if !raw.get().starts_with('{') {
+        return Ok(None);
+    }
+    let entries: BTreeMap<String, &'a RawValue> = serde_json::from_str(raw.get())?;
+    Ok(entries.get(name).copied())
+}
+
+fn tag_is(raw: &RawValue, name: &str, expected: &str) -> Result<bool> {
+    Ok(member(raw, name)?
+        .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+        .as_deref() == Some(expected))
+}
+
+// Only an explicitly tagged FDM backend plan enables FDM carrier paths.
+// A layout tag alone is insufficient to reinterpret a FEM or arbitrary document.
+fn is_fdm_snapshot(raw: &RawValue) -> Result<bool> {
+    let mut found = false;
+    for root in ["metadata", "mesh_workspace"] {
+        let Some(meta) = member(raw, root)? else { continue };
+        let Some(plan) = member(meta, "execution_plan")? else { continue };
+        if plan.get() == "null" { continue; }
+        let Some(backend) = member(plan, "backend_plan")? else { continue };
+        if !tag_is(backend, "kind", "fdm")? {
+            return Ok(false);
+        }
+        found = true;
+    }
+    Ok(found)
+}
+
+// Borrow raw arrays rather than allocating a second DOM for the execution plan.
+// Only descend through documented typed FEM and FDM carrier paths.
+fn collect<'a>(branch: Branch, raw: &'a RawValue, out: &mut Vec<Slot<'a>>, fdm: bool) -> Result<()> {
     use Branch::*;
     if !raw.get().starts_with('{') {
         return Ok(());
     }
     let entries: BTreeMap<String, &'a RawValue> = serde_json::from_str(raw.get())?;
     for (name, value) in entries {
+        if matches!(branch, Fields) && fdm {
+            if let Some(layout) = member(value, "layout")? {
+                if tag_is(layout, "backend", "fdm")? {
+                    collect(FdmField, value, out, fdm)?;
+                }
+            }
+            continue;
+        }
         let kind = match (branch, name.as_str()) {
             (Mesh, "nodes") | (Geometry, "points_m") | (Preview, "scalar_field")
             | (Backend, "initial_magnetization" | "equilibrium_magnetization"
                 | "anisotropy_axis_field" | "exchange_normal_field") => Kind::Point,
+            (FdmBasis, "field_xyz" | "field_xyz_apm_per_a")
+            | (FdmBackend, "initial_magnetization" | "oersted_field_xyz" | "static_external_field_xyz")
+            | (FdmMaterial, "anisotropy_axis_field" | "exchange_normal_field" | "dmi_vector_field")
+                => Kind::Point,
+            (FdmBackend, "region_mask" | "region_owner") => Kind::Index,
+            (FdmBackend, "active_mask" | "slonczewski_active_mask" | "sot_active_mask")
+            | (FdmLayout, "active_mask") => Kind::Mask,
+            (FdmLayout, "region_mask_runs") => Kind::RegionRun,
+            (FdmBackend, "dind_field" | "dbulk_field" | "curie_temperature_field")
+            | (FdmMaterial, "ms_field" | "a_field" | "a_perp_field" | "alpha_field"
+                | "ku1_field" | "ku2_field" | "curie_temperature_field"
+                | "exchange_face_x_plus" | "exchange_face_y_plus" | "exchange_face_z_plus")
+                => Kind::Scalar,
             (Geometry, "edges") => Kind::Edge,
             (Mesh, "element_markers" | "boundary_markers")
             | (MeshPart, "node_indices" | "boundary_face_indices")
             | (Cells | Facets, "offsets" | "nodes") => Kind::Index,
             (Cells | Facets, "global_ordinals") | (MeshPart, "facet_global_ordinals") => Kind::Ordinal,
+            (FdmBackend, "antenna_zeeman_masks" | "regional_field_drive_bases"
+                | "mask_field_term_bases" | "solved_antenna_drive_bases")
+                if value.get().starts_with('[') => {
+                    for basis in serde_json::from_str::<Vec<&RawValue>>(value.get())? {
+                        collect(FdmBasis, basis, out, fdm)?;
+                    }
+                    continue;
+                }
             (Mesh | Backend, "mesh_parts") if value.get().starts_with('[') => {
                 for part in serde_json::from_str::<Vec<&RawValue>>(value.get())? {
-                    collect(MeshPart, part, out)?;
+                    collect(MeshPart, part, out, fdm)?;
                 }
                 continue;
             }
@@ -158,7 +226,7 @@ fn collect<'a>(branch: Branch, raw: &'a RawValue, out: &mut Vec<Slot<'a>>) -> Re
             (Preview, "active_mask") => Kind::Mask,
             (Preview, "vector_field_values")
             | (Backend, "ms_element_field" | "a_element_field") => Kind::Scalar,
-            (Field, "values") => {
+            (Field | FdmField, "values") => {
                 if let Some(first) = value.get().strip_prefix('[')
                     .and_then(|rest| rest.trim_start().strip_prefix('['))
                 {
@@ -193,13 +261,17 @@ fn collect<'a>(branch: Branch, raw: &'a RawValue, out: &mut Vec<Slot<'a>>) -> Re
                     (Fields, "m" | "mat_ms" | "mat_alpha" | "mat_aex" | "mat_dind"
                         | "mat_dbulk" | "H_eff" | "H_demag" | "H_exch") => Field,
                     (Metadata, "execution_plan") => Plan,
+                    (Plan, "backend_plan") if fdm && tag_is(value, "kind", "fdm")? => FdmBackend,
                     (Plan, "backend_plan") => Backend,
+                    (FdmBackend, "material") => FdmMaterial,
+                    (Metadata, "artifact_layout") | (FdmField, "layout")
+                        if fdm && tag_is(value, "backend", "fdm")? => FdmLayout,
                     (Mesh, "quadratic_geometry") => Geometry,
                     (Mesh, "cells") => Cells,
                     (Mesh, "facets") => Facets,
                     _ => continue,
                 };
-                collect(next, value, out)?;
+                collect(next, value, out, fdm)?;
                 continue;
             }
         };
@@ -214,8 +286,10 @@ fn collect<'a>(branch: Branch, raw: &'a RawValue, out: &mut Vec<Slot<'a>>) -> Re
 
 fn slots(bytes: &[u8]) -> Result<Vec<Slot<'_>>> {
     let mut slots = Vec::new();
-    collect(Branch::Root, serde_json::from_slice(bytes)?, &mut slots)?;
-    if !slots.iter().any(|slot| slot.is_mesh) {
+    let root = serde_json::from_slice(bytes)?;
+    let fdm = is_fdm_snapshot(root)?;
+    collect(Branch::Root, root, &mut slots, fdm)?;
+    if !fdm && !slots.iter().any(|slot| slot.is_mesh) {
         return Ok(Vec::new());
     }
     slots.sort_unstable_by_key(|s| s.raw.get().as_ptr());
@@ -414,6 +488,73 @@ mod tests {
             "fem_mesh": {"quadratic_geometry": {"points_m": reference}}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn texture_fdm_snapshot_round_trips_dense_arrays_and_rejects_tampering() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = crate::cas::CasStore::open(directory.path()).unwrap();
+        let mut pins = cas.pin_scope();
+        let cells = 512 * 512;
+        let points = format!("[{}]", vec!["[0.12345678901234567,-0.0,1.0]"; cells].join(","));
+        let mask = format!("[{}]", vec!["true"; cells].join(","));
+        let regions = format!("[{}]", vec!["17"; cells].join(","));
+        let runs = format!("[{}]", (0..6000).map(|i| format!("[{},40,17]", i * 40))
+            .collect::<Vec<_>>().join(","));
+        let mut control = format!(
+            r#"{{"metadata":{{"artifact_layout":{{"backend":"fdm","active_mask":{mask},"region_mask_runs":{runs}}},"execution_plan":{{"backend_plan":{{"kind":"fdm","active_mask":{mask},"region_mask":{regions},"initial_magnetization":{points},"regional_field_drive_bases":[{{"field_xyz":{points}}}]}}}}}},"latest_fields":{{"m":{{"layout":{{"backend":"fdm","active_mask":{mask}}},"values":{points}}},"H_eff":{{"layout":{{"backend":"fdm","active_mask":{mask}}}}}}}}}"#
+        ).into_bytes();
+        assert!(control.len() as u64 > MAX_CONTROL_DOCUMENT_BYTES);
+        let original = control.clone();
+        compact_fem_snapshot(&mut control, &mut pins).unwrap();
+        assert!((control.len() as u64) < MAX_CONTROL_DOCUMENT_BYTES);
+        let hashes = array_hashes(&control).unwrap();
+        assert_eq!(hashes.len(), 4); // Repeated masks and vectors share CAS objects.
+        let mut reads = 0;
+        verify(&control, |hash, _| {
+            reads += 1;
+            let data = if hash == hex_sha256(points.as_bytes()) { points.as_bytes() }
+                else if hash == hex_sha256(mask.as_bytes()) { mask.as_bytes() }
+                else if hash == hex_sha256(regions.as_bytes()) { regions.as_bytes() }
+                else if hash == hex_sha256(runs.as_bytes()) { runs.as_bytes() }
+                else { panic!("unexpected CAS object") };
+            Ok(Some(data.to_vec()))
+        }).unwrap();
+        assert_eq!(reads, 4);
+        let restored = restore(control.clone(), |hash, _| {
+            if hash == hex_sha256(points.as_bytes()) { Ok(points.as_bytes().to_vec()) }
+            else if hash == hex_sha256(mask.as_bytes()) { Ok(mask.as_bytes().to_vec()) }
+            else if hash == hex_sha256(regions.as_bytes()) { Ok(regions.as_bytes().to_vec()) }
+            else if hash == hex_sha256(runs.as_bytes()) { Ok(runs.as_bytes().to_vec()) }
+            else { anyhow::bail!("unexpected CAS object") }
+        }).unwrap();
+        assert_eq!(restored, original);
+        assert!(restore(control, |_, _| Ok(b"[]".to_vec())).is_err());
+    }
+
+    #[test]
+    fn texture_fdm_snapshot_requires_explicit_plan_and_layout_tags() {
+        let doc = json!({
+            "metadata": {"execution_plan": {"backend_plan": {"kind": "fem"}}},
+            "latest_fields": {"other": {"layout": {"backend": "fdm"}, "values": [[1, 2, 3]]}}
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        assert!(slots(&bytes).unwrap().is_empty());
+        let doc = json!({
+            "metadata": {"execution_plan": {"backend_plan": {"kind": "fdm"}}},
+            "latest_fields": {"other": {"layout": {"backend": "fem"}, "values": [[1, 2, 3]]}},
+            "unrelated": {"active_mask": [true], "region_mask": [1]}
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        assert!(slots(&bytes).unwrap().is_empty());
+        let bad = ArrayRef {
+            schema_version: SCHEMA.into(), kind: Kind::Index,
+            object_ref: hex_sha256(b"[1]"), byte_length: MIN_ARRAY_BYTES, rows: 1,
+        };
+        let bytes = serde_json::to_vec(&json!({
+            "metadata": {"execution_plan": {"backend_plan": {"kind": "fdm", "active_mask": bad}}}
+        })).unwrap();
+        assert!(verify(&bytes, |_, _| panic!("wrong type must not be read")).is_err());
     }
 
     #[test]

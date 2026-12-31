@@ -539,8 +539,8 @@
     {
       "id": "cavity-target-test",
       "path": "packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py",
-      "symbol": "test_mesh_proposal_rechecks_only_subcell_cavities_before_grading",
-      "responsibility": "Check pilot selection and the initial air target.",
+      "symbol": "test_mesh_proposal_uses_one_coarsened_pilot_and_preserves_local_limits",
+      "responsibility": "Check that preview uses one coarse pilot and preserves the local size limits.",
       "evidence_status": "source-check"
     },
     {
@@ -561,7 +561,7 @@
       "id": "airbox-pilot",
       "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
       "symbol": "estimate_automatic_airbox",
-      "responsibility": "Estimate bounds and initial targets on the curvature-checked pilot.",
+      "responsibility": "Estimate bounds and initial targets before candidate refinement.",
       "evidence_status": "source-check"
     },
     {

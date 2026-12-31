@@ -20,6 +20,8 @@ import {
   buildLiveFrameOverlayModel,
   createToggleLiveTextureTracksCommand,
   LiveTextureTracksStore,
+  selectLiveTextureMonitor,
+  textureStatusMatchesSession,
   TextureLiveStreamCoordinator,
   textureLiveFrameResourceKey,
   textureResultResourceKey,
@@ -200,6 +202,62 @@ describe("textureResources monotonic revision, session isolation, and reconnect 
     expect(coord.getSnapshot().historyByMonitor["mon-1"]?.["track-1"]).toHaveLength(2);
   });
 
+  it("selects only a monitor with a published frame on the requested plane", () => {
+    const monitor = makeStatus(2, "f-2").monitors[0]!;
+    const monitors = [
+      { ...monitor, monitor_id: "empty", latest_frame_id: null },
+      { ...monitor, monitor_id: "xz", plane: "xz" as const },
+      { ...monitor, monitor_id: "xy" },
+    ];
+    expect(selectLiveTextureMonitor(monitors)?.monitor_id).toBe("xz");
+    expect(selectLiveTextureMonitor(monitors, "xy")?.monitor_id).toBe("xy");
+    expect(selectLiveTextureMonitor(monitors, "yz")).toBeNull();
+    expect(selectLiveTextureMonitor([monitors[0]!])).toBeNull();
+  });
+
+  it("requires the current session owner and numeric request-scope epoch", () => {
+    const identity = { sessionId: "sess-A", sessionEpoch: "sess-A@123", requestScopeEpoch: "api:7" };
+    const status = makeStatus(1, "f-1", "7");
+    expect(textureStatusMatchesSession(status, identity)).toBe(true);
+    expect(textureStatusMatchesSession({ ...status, session_id: "sess-B" }, identity)).toBe(false);
+    expect(textureStatusMatchesSession({ ...status, ownership_epoch: 6 }, identity)).toBe(false);
+    expect(textureStatusMatchesSession(status, null)).toBe(false);
+  });
+
+  it("clears history on resubscription to the same monitor and accepts sequence zero", () => {
+    const coord = new TextureLiveStreamCoordinator();
+    const scope = "session=sess-A&epoch=epoch&request_scope_epoch=api%3A7";
+    coord.onSessionSwitch(scope);
+    const status = makeStatus(10, "f-3", "7");
+    const monitor = status.monitors[0]!;
+    coord.acceptStatus({ ...status, monitors: [{ ...monitor, subscription_id: "sub-1" }] }, scope);
+    expect(coord.acceptFrame(makeFrame(3, "f-3", 60, 140), scope, "sub-1")).toBe("accepted");
+    coord.acceptStatus({
+      ...status, revision: 11,
+      monitors: [{ ...monitor, subscription_id: "sub-2", latest_frame_id: "f-0", latest_sequence: 0 }],
+    }, scope);
+    expect(coord.getSnapshot().historyByMonitor).toEqual({});
+    expect(coord.acceptFrame(makeFrame(3, "f-3", 60, 140), scope, "sub-1")).toBe("rejected_stale");
+    expect(coord.acceptFrame(makeFrame(0, "f-0", 50, 150), scope, "sub-2")).toBe("accepted");
+    expect(coord.getSnapshot().historyByMonitor["mon-1"]?.["track-1"]).toHaveLength(1);
+    expect(coord.getSnapshot().framesByMonitor["mon-1"]?.sequence).toBe(0);
+  });
+
+  it("keeps the overlay disconnected during in-flight responses and handles recovery errors", async () => {
+    const coord = new TextureLiveStreamCoordinator();
+    coord.onSessionSwitch("scope:A");
+    coord.acceptStatus(makeStatus(1, "f-1"), "scope:A");
+    coord.onDisconnected();
+    coord.acceptFrame(makeFrame(1, "f-1", 50, 150), "scope:A", null);
+    expect(coord.getSnapshot().connectionState).toBe("disconnected");
+    const recovered = await coord.recoverSnapshotViaHttp({
+      fetchStatus: vi.fn(async () => { throw new Error("offline"); }),
+      fetchFrame: vi.fn(async () => null),
+    });
+    expect(recovered).toBe(false);
+    expect(coord.getSnapshot().connectionState).toBe("disconnected");
+  });
+
   it("builds live 2-core opposing-motion overlay gated by Show texture tracks command", async () => {
     const store = new LiveTextureTracksStore();
     const commands = new CommandRegistry();
@@ -226,6 +284,14 @@ describe("textureResources monotonic revision, session isolation, and reconnect 
     expect(model!.trackSegments).toHaveLength(2);
     expect(model!.markers[0]!.velocityUvMS).toEqual([10, 0]);
     expect(model!.markers[1]!.velocityUvMS).toEqual([-10, 0]);
+    const shifted = buildLiveFrameOverlayModel({
+      ...latest,
+      support:{...latest.support, origin_m:[-80e-9, -40e-9, -1e-9], slice_offset_m:0.5e-9},
+    }, history, store.getSnapshot());
+    expect(shifted?.markers).toHaveLength(2);
+    for (const point of shifted!.markers) {
+      expect(point.worldM).toEqual([point.uvM[0], point.uvM[1], 0.5e-9]);
+    }
   });
 
   it("encodes canonical resource keys cleanly", () => {
@@ -388,6 +454,18 @@ describe("textureResources monotonic revision, session isolation, and reconnect 
     expect(normFrame.support.slice_offset_m).toBe(5e-9);
     expect(normFrame.support.periodic_axes).toEqual(["u", "v"]);
     expect(normFrame.track_samples[0]?.time_s).toBe(1.2e-9);
+
+    expect(normFrame.support.periodic_bounds_uv_m).toBeNull();
+    const flipped = normalizeLiveTextureFrameWire({
+      support: {
+        plane: "xz", u_axis: [0, 0, 1], v_axis: [1, 0, 0],
+        periodic_axes: [true, false, false],
+        periodic_bounds_uv_m: [-3e-9, 3e-9, -80e-9, 80e-9],
+        roi_bounds_m: { u_min_m: 0, u_max_m: 2e-9, v_min_m: 0, v_max_m: 50e-9 },
+      },
+    });
+    expect(flipped.support.periodic_axes).toEqual(["v"]);
+    expect(flipped.support.periodic_bounds_uv_m).toEqual([-3e-9, 3e-9, -80e-9, 80e-9]);
 
     const normManifest = normalizeTextureResultManifestWire({
       result_id: "res-1",

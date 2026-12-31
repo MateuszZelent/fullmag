@@ -752,7 +752,19 @@ class BuildAttemptWindowTests(unittest.TestCase):
             self.assertFalse((attempts / token).exists())
             if phase == "verification" and count == 256 and blocker is None:
                 self.assertIn("Verification attempt limit (256) reached", result.stdout)
+            if phase == "activation" and count == 128 and blocker is None:
+                self.assertIn("Activation attempt limit (128) reached", result.stdout)
             return result.returncode
+
+    @unittest.skipUnless(control.os.name == "posix", "Linux helper shell admission")
+    def test_activation_admits_a_control_sweep_without_retiring_earlier_attempts(self):
+        for count in (63, 64, 127, 128):
+            with self.subTest(count=count):
+                self.assertEqual(self._admission("activation", count) == 0, count < 128)
+        for blocker in ("active", "closing", "dangling-closing", "lock"):
+            with self.subTest(blocker=blocker):
+                self.assertNotEqual(self._admission("activation", 64, blocker), 0)
+        self.assertNotIn("activation", control.CACHE_ONLY_PHASES)
 
     @unittest.skipUnless(control.os.name == "posix", "Linux helper shell admission")
     def test_toolchain_admits_64_and_127_but_refuses_128(self):
@@ -879,7 +891,7 @@ class BuildAttemptWindowTests(unittest.TestCase):
 
     def test_receipt_reports_the_phase_specific_attempt_limit(self):
         for phase, limit in (("toolchain", 128), ("iteration", 128),
-                             ("verification", 256),
+                             ("verification", 256), ("activation", 128),
                              ("image-dev", 64), ("image-backend", 64),
                              ("development", 64), ("recreate-services", 64)):
             instance = self._control()

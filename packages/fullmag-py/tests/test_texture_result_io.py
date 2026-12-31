@@ -248,6 +248,12 @@ def test_multistage_study_joining_deduplicates_handoff_and_rejects_mismatch(tmp_
                 "grid_cells": [120, 80, 1],
                 "cell_size_m": [1e-9, 1e-9, 1e-9],
                 "time_s": times_list,
+                "provenance": {"layout": {
+                    "backend": "fdm", "grid_cells": [120, 80, 1],
+                    "cell_size": [1e-9, 1e-9, 1e-9], "origin_m": [0., 0., 0.],
+                    "magnetic_object_id": "film", "periodic_axes": [False, False, False],
+                    "active_mask_lsb0": None,
+                }},
             }
         )
         return st_dir
@@ -257,11 +263,23 @@ def test_multistage_study_joining_deduplicates_handoff_and_rejects_mismatch(tmp_
     st_free = _write_stage(tmp_path, 1, "free", [0.0, 1.0e-9], [plane1, plane2])
 
     joined = open_textures(tmp_path)
+    assert joined.support.object_id == "film"
+    assert len(joined.source.manifest_meta["sources"]) == 2
     assert len(joined.frame_summaries) == 3
     assert [f.time_s for f in joined.frame_summaries] == pytest.approx([0.0, 1.0e-9, 2.0e-9])
     assert len(joined.tracks) == 3
     assert joined.tracks[1].vx_m_s == pytest.approx(10.0, abs=0.3)
     assert joined.tracks[2].vx_m_s == pytest.approx(10.0, abs=0.3)
+
+    zarr.open_group(str(tmp_path / "main.zarr"), mode="a").require_group("stages")
+    field = zarr.open_array(str(st_free / "fields/m"), mode="r+")
+    field.attrs["time_s"] = [5e-9, 6e-9]
+    selected = open_textures(tmp_path, stage_id="free", orientation_sign=-1)
+    assert selected.source.path == str(tmp_path / "main.zarr")
+    assert selected.source.dataset_id == "stages/stage_0001_free/fields/m"
+    assert selected.support.orientation_sign == -1
+    assert selected.frame_summaries[0].time_s == pytest.approx(5e-9, abs=1e-21)
+    field.attrs["time_s"] = [0.0, 1e-9]
 
     # Discontinuous switch-off frame raises ValueError
     zarr.open_array(str(st_free / "fields/m"), mode="r+")[0, 0] = -0.99
@@ -469,30 +487,35 @@ def test_unified_analysis_exports_and_worker_all_operations_dispatch(tmp_path: P
         / "fig3_5.skyrmion.json"
     )
 
+    results = {}
+    geometry = {"origin_m": [0.0, 0.0], "direction": [1.0, 0.0],
+                "length_m": 1.0e-6, "width_m": 2.0e-6}
     for op_name in ("track", "lattice", "collective", "waveguide", "thiele_fit", "bicoherence_3ms", "classify_modes"):
         out = execute_texture_analysis_job(
-            {
-                "operation": op_name,
-                "source_path": str(fege_json),
-                "cache_key": f"cache_{op_name}_001",
-            }
+            {"operation": op_name, "source_path": str(fege_json),
+             "cache_key": f"cache_{op_name}_001", "parameters": {"waveguide": geometry}}
         )
         assert out["ok"] is True
         assert out["operation"] == op_name
-        assert len(out["samples"]) == 151
+        # Lattice analysis returns a spatial snapshot, without duplicating
+        # the trajectory in the JSON control response.
+        assert len(out["samples"]) == (0 if op_name == "lattice" else 151)
+        results[op_name] = out
+
+    assert results["waveguide"]["summary"]["selected_track_id"] == results["track"]["tracks"][0]["track_id"]
+    assert results["lattice"]["summary"]["site_count"] == 1
+    assert "mode_classification" not in results["classify_modes"]
+    assert any("insufficient_reference" in w for w in results["classify_modes"]["warnings"])
 
     pptx_out = tmp_path / "worker_deck.pptx"
-    pptx_res = execute_texture_analysis_job(
-        {
-            "operation": "export_pptx",
-            "output_path": str(pptx_out),
-            "theme": "publication_light",
-            "title": "Unified Worker Verification",
-        }
-    )
+    pptx_res = execute_texture_analysis_job({
+        **results["track"], "operation": "export_pptx", "output_path": str(pptx_out),
+        "theme": "publication_light", "title": "Unified Worker Verification",
+        "include_sections": ["title_provenance", "tracks"],
+    })
     assert pptx_res["ok"] is True
     assert pptx_out.is_file()
-    assert pptx_res["slide_count"] >= 4
+    assert pptx_res["slide_count"] >= 2
 
 
 def test_worker_cross_layer_contracts_bicoherence_short_snapshot_events_and_cli_aliases(
@@ -503,7 +526,7 @@ def test_worker_cross_layer_contracts_bicoherence_short_snapshot_events_and_cli_
     from fullmag.analysis.textures import open_texture_source, open_textures
     from fullmag.analysis.textures.worker import execute_texture_analysis_job, main as worker_main
 
-    # 1. bicoherence_3ms on 48..95-sample (< 96) trajectories + < 48 rejection
+    # 1. Require four independent Welch segments of at least 32 samples.
     for n_samples in (48, 64, 72, 95):
         inline_traj = {
             "schema_version": "fullmag.skyrmion.v1",
@@ -517,16 +540,19 @@ def test_worker_cross_layer_contracts_bicoherence_short_snapshot_events_and_cli_
                 for idx in range(n_samples)
             ],
         }
-        bic_out = execute_texture_analysis_job(
-            {
-                "operation": "bicoherence_3ms",
-                "inline_payload": inline_traj,
-                "cache_key": f"bic_short_{n_samples}",
-                "parameters": {"surrogate_trials": 8},
-            }
-        )
-        assert bic_out["ok"] is True
-        assert bic_out["bicoherence_3ms"]["frequency_count"] >= 17
+        job = {
+            "operation": "bicoherence_3ms",
+            "inline_payload": inline_traj,
+            "cache_key": f"bic_short_{n_samples}",
+            "parameters": {"surrogate_trials": 8},
+        }
+        if n_samples < 80:
+            with pytest.raises(ValueError, match="ERR_CODE:insufficient_sampling"):
+                execute_texture_analysis_job(job)
+        else:
+            bic_out = execute_texture_analysis_job(job)
+            assert bic_out["ok"] is True
+            assert bic_out["bicoherence_3ms"]["frequency_count"] >= 17
 
     short_traj = {
         "schema_version": "fullmag.skyrmion.v1",
@@ -561,7 +587,14 @@ def test_worker_cross_layer_contracts_bicoherence_short_snapshot_events_and_cli_
         "scene_revision": 2,
         "field_revision": 3,
         "latest_magnetization": plane.reshape(-1).tolist(),
-        "grid": {"nx": 32, "ny": 32, "nz": 1, "dx": 2.0e-9, "dy": 2.0e-9, "dz": 2.0e-9},
+        "grid": {"nx": 32, "ny": 32, "nz": 1},
+        "cell_size_m": [2.0e-9, 2.0e-9, 2.0e-9],
+        "origin_m": [0.0, 0.0, 0.0],
+        "periodic_axes": [False, False],
+        "object_id": "film",
+        "object_is_full_grid": True,
+        "plane": "xy",
+        "layer": 0,
         "step": 12,
         "time_s": None,
     }
@@ -611,10 +644,11 @@ def test_worker_cross_layer_contracts_bicoherence_short_snapshot_events_and_cli_
         }
     )
     assert relax_trk["ok"] is True
-    assert len(relax_trk["events"]) >= 1
-    for ev_item in relax_trk["events"]:
-        assert isinstance(ev_item["t_begin_s"], float) and math.isfinite(ev_item["t_begin_s"])
-        assert isinstance(ev_item["t_end_s"], float) and math.isfinite(ev_item["t_end_s"])
+    # Iteration indices are not physical seconds. The API reports the omitted
+    # event as a projection gap rather than inventing timestamps.
+    assert relax_trk["events"] == []
+    assert any(g.get("reason") == "missing_event_time" for g in relax_trk["gaps"])
+    assert relax_trk["is_complete"] is False
 
     # 4. CLI flag aliases (--job-spec / --output AND --job-json / --output-json) + assumed_1ps exit code 3
     spec_file = tmp_path / "job_spec.json"

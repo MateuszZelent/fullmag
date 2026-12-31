@@ -15423,6 +15423,8 @@ export interface components {
             idempotency_key?: string | null;
             monitor_id?: string | null;
             object_id: string;
+            stage_id?: string | null;
+            storage_policy?: null | components["schemas"]["TextureStoragePolicyV2"];
             support?: components["schemas"]["TextureSupportRequestV2"];
             texture_family?: components["schemas"]["TextureFamilyV2"];
         };
@@ -19517,11 +19519,21 @@ export interface components {
             /** Format: int64 */
             field_revision?: number | null;
             frame_id: string;
+            /**
+             * Format: int64
+             * @description Host wall clock at the accepted field handoff. Absent for legacy and unspooled samples.
+             */
+            handoff_unix_ms?: number | null;
             /** Format: int64 */
             mesh_revision?: number | null;
             monitor_id: string;
             overlay_block_id?: string | null;
             provenance: components["schemas"]["TextureExecutionProvenanceV2"];
+            /**
+             * Format: int64
+             * @description Host wall clock when inserting the measured frame into the subscription.
+             */
+            published_at_unix_ms?: number | null;
             /** Format: double */
             q_total?: number | null;
             /** Format: double */
@@ -19584,6 +19596,8 @@ export interface components {
         LiveTextureSubscriptionResourceV2: {
             /** Format: int64 */
             created_at_unix_ms: number;
+            /** Format: double */
+            every_s: number;
             monitor_id: string;
             object_id: string;
             requested_analysis_device: components["schemas"]["TextureAnalysisDeviceV2"];
@@ -19593,10 +19607,12 @@ export interface components {
             /** Format: int64 */
             session_epoch: number;
             session_id: string;
+            stage_id?: string | null;
             /** Format: int64 */
             start_source_step?: number | null;
             /** Format: double */
             start_source_time_s?: number | null;
+            storage_policy?: null | components["schemas"]["TextureStoragePolicyV2"];
             subscription_id: string;
             support: components["schemas"]["TextureSupportRequestV2"];
             texture_family: components["schemas"]["TextureFamilyV2"];
@@ -20944,6 +20960,7 @@ export interface components {
             /** Format: int32 */
             node_start: number;
             object_id?: string | null;
+            region_id?: string | null;
             role: string;
             surface_faces?: number[][];
             surface_node_indices?: number[] | null;
@@ -26120,6 +26137,13 @@ export interface components {
             acoustic_drives?: {
                 [key: string]: unknown;
             }[];
+            /**
+             * @description Results definitions are part of the authored scene and must survive
+             *     scene projection into project saves and authoring history.
+             */
+            analysis?: {
+                [key: string]: unknown;
+            };
             antenna_field_solve_stages?: components["schemas"]["AntennaFieldSolveStageResource"][];
             antenna_port_modes?: components["schemas"]["AntennaPortModeResource"][];
             antenna_spectrum_requests?: components["schemas"]["AntennaSpectrumRequestResource"][];
@@ -27611,6 +27635,8 @@ export interface components {
             solver: string;
         };
         SessionListResource: {
+            /** @description Opaque incarnation of the empty workspace for portable texture analysis. */
+            empty_texture_workspace_scope?: string | null;
             schema_version: string;
             sessions: components["schemas"]["SessionSummaryResource"][];
         };
@@ -29487,13 +29513,17 @@ export interface components {
             last_missing_sequence: number;
             reason: string;
             /** Format: double */
-            t_begin_s: number;
+            t_begin_s?: number | null;
             /** Format: double */
-            t_end_s: number;
+            t_end_s?: number | null;
         };
         /** @enum {string} */
         TextureJobOperationV2: "detect" | "track" | "lattice" | "collective" | "waveguide" | "classify_modes" | "thiele_fit" | "bicoherence_3ms";
         TextureJobSourceSpecV2: {
+            identity: components["schemas"]["TextureStudyResultIdentityV2"];
+            /** @enum {string} */
+            kind: "study_result";
+        } | {
             /** Format: int64 */
             expected_field_revision?: number | null;
             /** Format: int64 */
@@ -29524,7 +29554,7 @@ export interface components {
             gaps?: components["schemas"]["TextureGapRecordV2"][];
             is_complete: boolean;
             /** Format: int64 */
-            planned_sample_count: number;
+            planned_sample_count?: number | null;
             /** Format: int64 */
             recorded_sample_count: number;
         };
@@ -29544,6 +29574,8 @@ export interface components {
             content_sha256: string;
             dataset_id?: string | null;
             dataset_revision?: string | null;
+            /** @description Hash of the physical source excluding live session ownership and revision counters. */
+            portable_content_sha256?: string | null;
             run_id?: string | null;
             /** Format: int64 */
             session_epoch?: number | null;
@@ -29554,6 +29586,19 @@ export interface components {
         };
         /** @enum {string} */
         TextureStoragePolicyV2: "preview" | "tracks" | "replayable";
+        /** @description Immutable identity of a published Study result, including its producing attempt. */
+        TextureStudyResultIdentityV2: {
+            artifact_id: string;
+            artifact_sha256: string;
+            attempt_id: string;
+            case_id: string;
+            /** Format: int64 */
+            ownership_epoch: number;
+            project_id: string;
+            run_id: string;
+            step_id: string;
+            task_id: string;
+        };
         /** @enum {string} */
         TextureSupportPlaneV2: "auto" | "xy" | "xz" | "yz";
         TextureSupportRequestV2: {
@@ -29571,13 +29616,16 @@ export interface components {
             slice_mode?: components["schemas"]["TextureSliceModeV2"];
         };
         TextureSupportSummaryV2: {
+            cell_size_m?: number[] | null;
             discretization: string;
             /** Format: int32 */
             layer_index?: number | null;
             method_id: string;
             normal: number[];
             object_id: string;
+            origin_m?: number[] | null;
             periodic_axes?: boolean[];
+            periodic_bounds_uv_m?: number[] | null;
             plane: components["schemas"]["TextureSupportPlaneV2"];
             roi_bounds_m?: null | components["schemas"]["TextureRoiBoundsV2"];
             /** Format: double */
@@ -29663,6 +29711,7 @@ export interface components {
             fit_regime: string;
             /** Format: double */
             gyromagnetic_z?: number | null;
+            hall_angle_qualified?: boolean;
             identifiable_ratios?: {
                 [key: string]: number;
             };
@@ -29705,8 +29754,11 @@ export interface components {
             warnings?: string[];
         };
         ThreeMagnonChannelCandidateV2: {
+            angular_momentum_conserved?: boolean | null;
             /** Format: double */
             b2_peak: number;
+            channel_kind: string;
+            confirmed_3ms: boolean;
             /** Format: double */
             f_1_hz: number;
             /** Format: double */
@@ -30011,6 +30063,8 @@ export interface components {
             /** Format: double */
             rotary_asymmetry: number;
             rotary_sense: string;
+            /** @description Unavailable in older results. A response map does not imply an eigenmode. */
+            source_kind?: string | null;
             top_harmonics?: components["schemas"]["AzimuthalHarmonicWeightV2"][];
             /** Format: double */
             veff_ratio?: number | null;
@@ -30036,11 +30090,13 @@ export interface components {
             warnings?: string[];
         };
         TopologicalPptxExportRequestV2: {
+            comparison_result_ids?: string[];
             include_sections?: string[];
             output_dir?: string | null;
             output_filename: string;
             overwrite?: boolean;
             result_id?: string | null;
+            selected_mode_ids?: string[];
             source?: null | components["schemas"]["TextureJobSourceSpecV2"];
             theme?: components["schemas"]["PptxReportThemeV2"];
             title?: string | null;
@@ -31188,6 +31244,8 @@ export interface components {
     };
     responses: never;
     parameters: {
+        /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+        FullmagEmptyTextureScope: string;
         /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
         FullmagSessionScope: string;
     };
@@ -31852,7 +31910,10 @@ export interface operations {
     analysis_post_analysis_reports_pptx: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -31922,7 +31983,10 @@ export interface operations {
     analysis_get_analysis_reports_pptx_report_id: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Verified PPTX report identifier */
                 report_id: string;
@@ -32448,7 +32512,10 @@ export interface operations {
     analysis_post_analysis_textures_jobs: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -32518,7 +32585,10 @@ export interface operations {
     analysis_get_analysis_textures_jobs_job_id: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis job identifier */
                 job_id: string;
@@ -32559,7 +32629,10 @@ export interface operations {
     analysis_post_analysis_textures_jobs_job_id_cancel: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis job identifier */
                 job_id: string;
@@ -32603,6 +32676,8 @@ export interface operations {
             header?: {
                 /** @description Conditional ETag */
                 "If-None-Match"?: string | null;
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
             };
             path: {
                 /** @description Texture analysis result identifier */
@@ -32656,6 +32731,8 @@ export interface operations {
             header?: {
                 /** @description Conditional ETag */
                 "If-None-Match"?: string | null;
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
             };
             path: {
                 /** @description Texture analysis result identifier */
@@ -32725,7 +32802,10 @@ export interface operations {
                 offset?: number;
                 limit?: number;
             };
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis result identifier */
                 result_id: string;
@@ -32772,7 +32852,10 @@ export interface operations {
                 offset?: number;
                 limit?: number;
             };
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis result identifier */
                 result_id: string;
@@ -51739,7 +51822,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51823,7 +51906,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section image */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51891,7 +51974,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section quality */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -73968,7 +74051,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -74055,7 +74138,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section image */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -74126,7 +74209,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section quality */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality) */
             409: {
                 headers: {
                     [name: string]: unknown;

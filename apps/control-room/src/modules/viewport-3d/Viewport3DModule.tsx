@@ -35,7 +35,7 @@ import { useMeshHistogramBinElementsResource } from "@/kernel/resources/geometry
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import { sessionResourceIdentityKey, type SessionResourceIdentity } from "@/kernel/resources/sessionResourceIdentity";
 import {
-  liveTextureTracksStore,
+  selectLiveTextureOverlayTrack,
   useActiveLiveTextureOverlay,
 } from "@/kernel/resources/textureResources";
 import { useFieldMetaResource, useSolverStatusResource } from "@/kernel/resources/studyRuntimeResources";
@@ -895,8 +895,8 @@ function LiveViewport3DModule({
     active: !sceneModel.savedViewportActive,
   });
   const handleSelectTextureTrack = useCallback((trackId: string, additive: boolean) => {
-    liveTextureTracksStore.selectTrack(trackId, additive);
-  }, []);
+    selectLiveTextureOverlayTrack(liveTextureTracksOverlay, trackId, additive);
+  }, [liveTextureTracksOverlay]);
 
   return (
     <Viewport3DErrorBoundary diagnosticRecorder={kernel.diagnosticRecorder}>
@@ -1987,6 +1987,13 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
       data-fdm-airbox-points-visible={airboxPointsVisible ? "true" : "false"}
       data-fdm-airbox-wireframe-visible={airboxWireframeVisible ? "true" : "false"}
       data-fdm-airbox-vectors-visible={airboxVectorsVisible ? "true" : "false"}
+      data-texture-overlay={sceneProps.textureTracksOverlay?.overlayId}
+      data-texture-marker-count={sceneProps.textureTracksOverlay?.markers.length}
+      data-texture-segment-count={sceneProps.textureTracksOverlay?.trackSegments.length}
+      data-texture-marker-sample={sceneProps.textureTracksOverlay && JSON.stringify(
+        sceneProps.textureTracksOverlay.markers.slice(0, 2).map(marker =>
+          ({ id:marker.trackId, uv_m:marker.uvM, world_m:marker.worldM })),
+      )}
       data-frozen-spins-overlay-count={String(
         sceneProps.frozenSpinsOverlayModel?.renderedCount ?? 0,
       )}

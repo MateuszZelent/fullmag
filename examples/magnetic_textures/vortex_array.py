@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 
 import fullmag as fm
+from fullmag.model.texture_monitor import TextureMonitorConfig, TextureSupportSpec
 
 
 DISK_RADIUS_M = 80.0e-9
@@ -104,6 +105,20 @@ study.runtime_metadata(
         "disks": disk_manifest,
     },
 )
+
+# Track each physical disk independently during ringdown.
+for disk in disk_manifest:
+    object_id = str(disk["object_id"])
+    study.monitors.add_textures(
+        monitor_id=f"{object_id}-textures",
+        name=f"{object_id}_textures",
+        stage_id="ringdown",
+        support=TextureSupportSpec(plane="xy", slice_mode="midplane", object_id=object_id),
+        every_s=SAMPLE_PERIOD_S,
+        storage="tracks",
+        config=TextureMonitorConfig(texture_family="vortex", max_cores=1),
+        analysis_device="cpu",
+    )
 
 study.stages.add_relax(
     stage_id="relax",

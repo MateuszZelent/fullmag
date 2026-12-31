@@ -262,7 +262,7 @@ jobs:
                 "pip",
                 "install",
                 "-e",
-                "packages/fullmag-py[meshing]",
+                "packages/fullmag-py[meshing,reports]",
             ],
         )
 
