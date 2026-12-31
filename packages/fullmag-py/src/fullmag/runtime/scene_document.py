@@ -2151,6 +2151,9 @@ def build_builder_from_scene_document(
     defaults = study.get("mesh_defaults")
     mesh = builder["mesh"]
     if isinstance(defaults, Mapping) and isinstance(mesh, Mapping):
+        if not mesh.get("source") and defaults.get("source"):
+            mesh = {**mesh, "source": defaults["source"]}
+            builder["mesh"] = mesh
         if not mesh.get("periodic_pair_ids") and defaults.get("periodic_pair_ids"):
             builder["mesh"] = {**mesh, "periodic_pair_ids": defaults["periodic_pair_ids"]}
     if "shared_domain_mesh_source" in study:
@@ -2737,6 +2740,7 @@ def builder_overrides_from_scene_document(
         overrides["shared_domain_mesh_source"] = copy.deepcopy(builder["shared_domain_mesh_source"])
     mesh_override = overrides["mesh"]
     for key in (
+        "source",
         "domain_mesh_mode",
         "domain_mesh_source",
         "domain_region_markers",

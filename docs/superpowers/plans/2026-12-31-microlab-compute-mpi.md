@@ -31,7 +31,7 @@
 - [x] W kliencie Python połączyć ustawienia Remote Engine z `study.resources` i `ComputeResources`. Sprawdzić zachowanie żądania w obie strony dla walca w FEM i FDM w `packages/fullmag-py/tests/test_compute_resources.py`.
 - [ ] W `crates/fullmag-api/src/router_v2/handlers/platform/microlab/remote_engine/study.rs` utrwalać dokładną rewizję, źródło, `ProblemIR`, wejściowe pliki siatek i pól, harmonogram danych wyjściowych oraz skróty. Zmiana w trakcie przygotowania ma zwrócić konflikt. Przez JSON przesyłać tylko opis i odwołania do artefaktów.
 - [ ] W `remote_engine/mpi_policy.rs` porównać żądanie z rzeczywistym profilem puli i obrazem. Sprawdzić wszystkie etapy, operatory, integratory, precyzję, warunki brzegowe, pamięć oraz możliwość zapisania zamówionych pól. Brak pokrycia dowolnego etapu blokuje wykonanie i wskazuje jego nazwę.
-- [ ] Rozszerzyć test o dwa materiały, importowaną siatkę, pole zmienne w czasie i Relax → Run. Porównać z kanonicznym modelem z lokalnego Compute po wyłączeniu wyłącznie różnic zasobów. Sprawdzić, że próba z GPU nie zmienia urządzenia.
+- [x] W `packages/fullmag-py/tests/test_microlab_mpi_study_parity.py` porównać lokalny ProblemIR z żądaniem 5 × 6 po usunięciu wyłącznie pola zasobów, także po ponownym wczytaniu skryptu. Sprawdzono dwa materiały, impuls pola i Relax → Run w FEM oraz FDM. Osobny przypadek FEM sprawdza plik siatki tetraedrycznej i integrator Heuna. Konflikt z wymuszonym GPU odrzucany jest niezależnie od kolejności ustawień. To porównanie wejść. Zgodność wyników wymaga prób z punktu 6.
 
 ## 2. Brama MicroLaba dla pełnego badania
 

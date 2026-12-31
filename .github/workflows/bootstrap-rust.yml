@@ -76,6 +76,8 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::derives_all_supported_layouts_and_blocks_legacy_targets -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::authored_distributed_study_cannot_run_as_a_single_process_or_lose_its_budget -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::invalid_persisted_preferences_fail_closed -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::distributed_cpu_ir_rejects_gpu_intent_before_planning -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::shared::mesh::tests::default_mesh_sources_are_captured_once_and_never_sent_as_local_paths -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::study_dag_orchestrator::tests::sweep_workers_reject_distributed_studies_before_launch_and_retry -- --exact
 
       - name: Verify MicroLab saved login and explicit removal across local instances

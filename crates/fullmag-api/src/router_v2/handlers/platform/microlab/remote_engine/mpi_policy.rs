@@ -217,6 +217,30 @@ mod tests {
     }
 
     #[test]
+    fn distributed_cpu_ir_rejects_gpu_intent_before_planning() {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        let resources: fullmag_ir::compute_resources::ComputeResourcesIR =
+            serde_json::from_value(json!({
+                "schema_version": "compute_resources.v1",
+                "target": {"kind":"pool", "id":"cpu-pool"},
+                "parallelism": {"kind":"distributed", "ranks":5, "threads_per_rank":6,
+                    "ranks_per_node":1, "gpus_per_rank":0}
+            })).unwrap();
+        resources.validate().unwrap();
+        for (intent, valid) in [
+            (json!({"device":"auto"}), true),
+            (json!({"device":"cpu","gpu_count":0,"device_index":null}), true),
+            (json!({"device":"gpu"}), false),
+            (json!({"device":"cuda"}), false),
+            (json!({"gpu_count":1}), false),
+            (json!({"device_index":0}), false),
+        ] {
+            problem.problem_meta.runtime_metadata.insert("runtime_selection".into(), intent);
+            assert_eq!(resources.validate_legacy_selection(&problem).is_ok(), valid);
+        }
+    }
+
+    #[test]
     fn invalid_persisted_preferences_fail_closed() {
         for (nodes, ranks, cpus, memory) in [
             (0, 1, 24, 64),

@@ -274,6 +274,13 @@ pub(super) fn export(
                 let (segment, bytes) = capture.freeze(mesh_root, value, &step.id)?;
                 (String::new(), Some(segment), bytes)
             } else {
+                if step.target.is_remote() && (scene.study.mesh_defaults.source.is_some()
+                    || scene.study.shared_domain_mesh.source.is_some())
+                {
+                    return Err(invalid(
+                        "This engine cannot transfer a default FEM mesh. Use a compatible shared runner.",
+                    ));
+                }
                 let generated =
                     crate::script::render_accepted_scene_source_bounded(repo, workspace, &scene)?;
                 let source = fs::read_to_string(&generated.path)

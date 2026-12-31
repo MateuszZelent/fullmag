@@ -195,6 +195,8 @@ jobs:
           python -B -m pytest -q
           packages/fullmag-py/tests/test_microlab_cpu_mpi.py
           packages/fullmag-py/tests/test_microlab_mpi_solve.py
+          packages/fullmag-py/tests/test_microlab_cpu_mpi_topology.py
+          packages/fullmag-py/tests/test_microlab_mpi_study_parity.py
           scripts/analysis/test_pcss_cpu_mpi_compare.py
 
       - name: Check local MicroLab enrollment and DEV frontend recovery

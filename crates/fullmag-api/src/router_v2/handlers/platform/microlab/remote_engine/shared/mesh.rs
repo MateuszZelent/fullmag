@@ -198,12 +198,14 @@ impl MeshCapture {
             }
         }
         for key in ["shared_domain_mesh", "mesh_defaults"] {
-            if let Some(source) = study
-                .get_mut(key)
-                .and_then(|v| v.get_mut("domain_mesh_source"))
-                .filter(|p| !p.is_null())
-            {
-                self.bind(root, source, Source::Volume)?;
+            for field in ["source", "domain_mesh_source"] {
+                if let Some(source) = study
+                    .get_mut(key)
+                    .and_then(|v| v.get_mut(field))
+                    .filter(|p| !p.is_null())
+                {
+                    self.bind(root, source, Source::Volume)?;
+                }
             }
         }
         if let Some(objects) = scene.get_mut("objects").and_then(Value::as_array_mut) {
@@ -265,6 +267,29 @@ mod tests {
             "study":{"requested_backend":"fem","requested_device":"auto","requested_precision":"double",
                 "stages":[{"kind":"eigenmodes","stage_id":"modes"}]},
             "objects":[{"object_mesh":{"source":source}}]})
+    }
+
+    #[test]
+    fn default_mesh_sources_are_captured_once_and_never_sent_as_local_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("tetra.mesh.json"), b"volume").unwrap();
+        let mut input = scene("unused");
+        input["objects"] = json!([]);
+        for key in ["mesh_defaults", "shared_domain_mesh"] {
+            input["study"][key] = json!({"source": root.join("tetra.mesh.json")});
+        }
+        let (segment, bytes) = MeshCapture::default()
+            .freeze(root, input.clone(), "modes")
+            .unwrap();
+        assert_eq!(bytes.len(), 1);
+        assert_eq!(segment.meshes[0].sha256, sha256_hex(b"volume"));
+        for key in ["mesh_defaults", "shared_domain_mesh"] {
+            assert_eq!(segment.scene["study"][key]["source"], "mesh-0.mesh.json");
+            let mut invalid = input.clone();
+            invalid["study"][key]["source"] = json!("../outside.mesh.json");
+            assert!(MeshCapture::default().freeze(root, invalid, "modes").is_err());
+        }
     }
 
     #[test]
