@@ -351,6 +351,28 @@ class Consult(unittest.TestCase):
         scan=runpy.run_path(str(SCRIPT))["discover"]
         self.assertEqual({str(path.relative_to(src)) for path in scan(src)},safe)
 
+    def test_auto_and_explicit_scope_exclude_reports_and_data(self):
+        self.project()
+        src = self.cwd / 'src'
+        blocked = ("reports/summary.md", "results/example.csv", "output/run.json",
+                   "analysis-result.md", "run_output/mesh.txt", "raporty/zbiorczy.md",
+                   "WYNIKI/value.txt", "dane/osoby.json", "data/items.yaml", "logs/task.txt",
+                   "checkpoints/case.md", "sweep.zarr/part", "export.tsv", "trace.log",
+                   "dataset.jsonl", "user-data/a.md", "local.txt", "win.txt")
+        for rel in blocked:
+            p = src / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            data = {"local.txt": "Path: /home/example/work", "win.txt": r"Path: C:\Users\example\work"}
+            p.write_text(data.get(rel, "demo\n"))
+        (src/"results.ts").write_text("export const result = 1")
+        discover = runpy.run_path(str(SCRIPT))['discover']
+        self.assertEqual(set(discover(src)), {src/'main.py', src/'results.ts'})
+        for rel in blocked:
+            self.invoke('start','blocked','--project','src','--read','src/'+rel,ok=False)
+        for folder in ('reports', 'results', 'data', 'user-data', 'run_output'):
+            self.invoke('start','bad-dir','--project','src/'+folder,ok=False)
+        self.assertFalse(self.calls())
+
     def test_scoped_documents_read_all_and_resume_without_expansion(self):
         self.project()
         docs = self.cwd / "docs"
@@ -715,7 +737,7 @@ class Consult(unittest.TestCase):
 
     def test_filters(self):
         for text in ["", " ", "s" * 25000, "Authorization: Bearer abc",
-                     "token = alpha", "sk-" + "proj-" + "x" * 16, "read @private",
+                     "/home/example/task", r"C:\Users\example\repo", "token = alpha", "sk-" + "proj-" + "x" * 16, "read @private",
                      "-----BEGIN PRIVATE KEY-----", "see .env.local", "a\x00b"]:
             with self.subTest(text=text[:15]):
                 self.invoke("start", "s", "--send", question=text, ok=False)

@@ -29,6 +29,14 @@ PRIVATE_NAME = re.compile(r"(?i)(?:^|[./_ -])(?:secrets?|credentials?|tokens?|pa
                           r"private[-_]?key|api[-_]?key|keys?|id_(?:rsa|dsa|ecdsa|ed25519)|"
                           r"env|pem|p12|pfx|jks|keystore)(?:$|[./_ -])"
                           r"|(?:^|/)(?:node_modules|target|storage)(?:/|$)")
+# Block generated data even when a caller selects the directory or a single file.
+OUTPUT_DIR = re.compile(
+    r"(?i)(?:^|[._ -])(?:reports?|results?|outputs?|artifacts?|logs?|datasets?|checkpoints?|"
+    r"raport(?:y|ów)?|wynik(?:i|ów)?|dane|exports?|dumps?)(?:[._ -]|$)"
+    r"|^(?:data|user[-_]?data|runs|builds|cache|tmp|telemetry|backups?)$|\.zarr$")
+DATA_EXTENSION = re.compile(r"(?i)\.(?:csv|tsv|log|dat|jsonl|ndjson|zarr|parquet|sqlite3?|db|npy|npz|h5|hdf5)$")
+LOCAL_PATH = re.compile(r"(?i)(?:/(?:home|users|mnt)/[^/\s]+|[a-z]:[\\/]+(?:users|documents and settings)[\\/]|"
+                        r"\\\\wsl(?:\$|\.localhost)\\)")
 BINARY_CONTROL = re.compile(rb"[\x00-\x08\x0b\x0e-\x1f\x7f]")
 PRIVATE_DATA = re.compile(rb"-----begin [^-]*private key|bearer\s+\S+|basic\s+[a-z0-9+/_-]{16,}|"
                           rb"""(?:api[_-]?key|password|passwd|secret|access[_-]?key|(?:auth|refresh|access)[_-]?token)["']?\s*[:=]\s*\S+|"""
@@ -126,8 +134,9 @@ def question():
     if not data.strip() or len(data) > MAX_BYTES:
         raise Stop(f"Provide a nonempty question of at most {MAX_BYTES} bytes.")
     text = data.decode("utf-8").strip()
-    if not text or SENSITIVE.search(text) or any(ord(c) < 32 and c not in "\r\n\t" for c in text):
-        raise Stop("Potential secret, @ reference or control character. Rewrite the question.")
+    if (not text or SENSITIVE.search(text) or LOCAL_PATH.search(text) or str(HOME) in text
+            or str(Path.cwd()) in text or any(ord(c) < 32 and c not in "\r\n\t" for c in text)):
+        raise Stop("Potential secret, local path, @ reference or control character. Rewrite the question.")
     return text
 
 
@@ -327,7 +336,7 @@ def project_scope(requested, state):
         if (not arg or not folder.is_relative_to(root) or not folder.is_dir()
                 or Path(arg).resolve(strict=True) != folder or folder.resolve(strict=True) != folder
                 or any(ch in str(folder) for ch in "*()\n\r")
-                or any(part.startswith(".") or PRIVATE_NAME.search(part)
+                or any(part.startswith(".") or PRIVATE_NAME.search(part) or OUTPUT_DIR.search(part)
                        for part in folder.relative_to(root).parts)
                 or any(folder.is_relative_to(d) or d.is_relative_to(folder) for d in dirs)):
             raise Stop("Use distinct, non-overlapping source folders in this Codex checkout.")
@@ -345,6 +354,15 @@ def project_scope(requested, state):
     return dirs
 
 
+def output_path(path):
+    # Source modules such as results.ts are code. The same names in data folders
+    # are excluded regardless of extension.
+    return (any(OUTPUT_DIR.search(part) for part in path.parts[:-1])
+            or DATA_EXTENSION.search(path.name)
+            or (not LEGACY_SOURCE.fullmatch(path.name)
+                and (OUTPUT_DIR.search(path.name) or OUTPUT_DIR.fullmatch(path.stem))))
+
+
 def discover(folder, selected=None, *, legacy=False):
     """Include eligible working text files, including new files, but not ignored paths."""
     specs = [str(p.relative_to(folder)) for p in selected if p.is_relative_to(folder)] if selected else ["."]
@@ -360,7 +378,8 @@ def discover(folder, selected=None, *, legacy=False):
         if raw in ignored:
             continue
         name = os.fsdecode(raw)
-        if not allowed_path.fullmatch(name) or PRIVATE_NAME.search(name) or name in INDEXES:
+        if (not allowed_path.fullmatch(name) or PRIVATE_NAME.search(name)
+                or output_path(Path(name)) or name in INDEXES):
             continue
         path = folder / name
         if selected and path not in selected:
@@ -379,11 +398,12 @@ def discover(folder, selected=None, *, legacy=False):
         if not data or len(data) != st.st_size or BINARY_CONTROL.search(data):
             continue
         try:
-            data.decode("utf-8")
+            content = data.decode("utf-8")
         except UnicodeDecodeError:
             continue
         lower = data.lower()
-        if (PRIVATE_DATA.search(lower) or (b"@" in lower and PRIVATE_ADDRESS.search(lower))
+        if (LOCAL_PATH.search(content) or str(HOME) in content or str(folder) in content
+                or PRIVATE_DATA.search(lower) or (b"@" in lower and PRIVATE_ADDRESS.search(lower))
                 or (b"token" in lower and not LEGACY_SOURCE.fullmatch(name) and TOKEN_SETTING.search(lower))):
             continue
         files[path] = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
