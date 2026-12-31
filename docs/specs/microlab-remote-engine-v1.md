@@ -238,8 +238,13 @@ with fm.remote_engine(
 Wybierz osobny prywatny katalog na każdą próbę. Zawiera parametry modelu,
 identyfikatory i odpowiedzi MicroLaba. Nie przechowuje tokenu sesji.
 Po utracie połączenia użyj ponownie tego samego katalogu i modelu.
-Klient sprawdzi stan zgłoszonej operacji. Po potwierdzeniu końca Solve
-zwolni tę samą próbę zadania i poczeka na potwierdzenie. Przy nieznanym
+Klient sprawdzi stan zgłoszonej operacji. Po utracie odpowiedzi HTTP,
+także przy błędzie 502, nie ponawia wysłania rezerwacji, Solve ani zwolnienia.
+Jeżeli przerwa nastąpiła przed pierwszym wysłaniem Solve, klient ponownie
+potwierdza aktywny stan zadania, próbę, numer Slurma, zbiór węzłów i host
+sterujący. Gdy podczas oczekiwania na węzły upłynie limit czasu klienta,
+wznowienie korzysta z tej samej rezerwacji. Po potwierdzeniu końca Solve
+klient zwolni tę samą próbę zadania i poczeka na potwierdzenie. Przy nieznanym
 wyniku zgłoszenia i braku rekordu po stronie serwera sprawdź kolejkę
 MicroLaba przed rozpoczęciem nowej próby. Limit oczekiwania klienta nie
 przerywa pracy na klastrze. Katalog służy do wznowienia obsługi zlecenia,

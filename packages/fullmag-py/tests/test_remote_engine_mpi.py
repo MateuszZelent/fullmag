@@ -6,7 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from live_api_fake import FakeFullmagApi
+
 import fullmag as fm
+from fullmag.client.errors import ApiError, FullmagConnectionError
 from fullmag.client._transport import HttpTransport
 from fullmag.live.microlab_pool import MicroLabPoolError, SESSION_HEADER
 
@@ -80,6 +83,15 @@ class Queue:
                     state="succeeded" if summary else "running", summary=summary)
 
 
+def remote(url):
+    return fm.remote_engine(
+        routing=fm.StageRoutingPolicy(default="pcss_per_compute"),
+        device="cpu", num_cpus=6, memory_gb=24, per_compute_time_limit="00:10:00",
+        cpu_mpi=dict(nodes=5, ranks_per_node=1, fabric="infiniband_required"),
+        project_id=31, local_api_url=url, session_handle="local-handle",
+    )
+
+
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     queue = Queue()
@@ -94,10 +106,7 @@ def client(monkeypatch, tmp_path):
         return SimpleNamespace(json=lambda: result)
 
     monkeypatch.setattr(HttpTransport, "request", request)
-    with fm.remote_engine(routing=fm.StageRoutingPolicy(default="pcss_per_compute"),
-            device="cpu", num_cpus=6, memory_gb=24, per_compute_time_limit="00:10:00",
-            cpu_mpi=dict(nodes=5, ranks_per_node=1, fabric="infiniband_required"),
-            project_id=31, local_api_url="http://localhost:3283", session_handle="local-handle") as engine:
+    with remote("http://localhost:3283") as engine:
         yield engine, queue, tmp_path / "run"
 
 
@@ -244,14 +253,25 @@ def test_wrong_run_route_is_rejected(client):
     assert not queue.calls
 
 
-def test_timeout_during_placement_can_resume_without_resubmitting(client):
+def test_timeout_during_placement_can_resume_without_resubmitting(client, monkeypatch):
+    from fullmag.live import remote_engine_mpi
+
     engine, queue, folder = client
+    now = 0.0
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+        # The allocation becomes available exactly as the caller's wait expires.
+        queue.change = None
+
+    monkeypatch.setattr(remote_engine_mpi, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
     queue.change = dict(status="placement_unconfirmed", allocated_hosts=[], control_host=None)
     with pytest.raises(TimeoutError, match="same checkpoint"):
         engine.compute(problem("fem"), engine="fem", steps=40, result="summary", checkpoint=folder,
                        poll_interval_s=.01, timeout_s=.005)
+    assert queue.calls.count("status_cpu_mpi") == 1
     assert "solve_cpu_mpi" not in queue.calls
-    queue.change = None
     assert compute(client)["state"] == "succeeded"
     assert queue.calls.count("reserve_cpu_mpi") == 1
 
@@ -262,6 +282,63 @@ def test_missing_gateway_diagnostic_names_the_blocked_operation(client):
     with pytest.raises(MicroLabPoolError, match="Solve gateway"):
         compute(client)
     assert queue.calls == ["catalog"]
+
+
+@pytest.mark.parametrize("op", ["reserve_cpu_mpi", "solve_cpu_mpi", "release_cpu_mpi"])
+@pytest.mark.parametrize("failure", ["disconnect", "bad_gateway"])
+def test_lost_http_response_never_replays_a_mutation(tmp_path, op, failure):
+    queue = Queue()
+
+    def handle(request):
+        body = request.json()
+        reply = queue.send(body)
+        if body["operation"] == op and queue.calls.count(op) == 1:
+            # The server applied the operation before the response was lost.
+            return None if failure == "disconnect" else (502, b"Bad Gateway", {})
+        return 200, reply, {}
+
+    with FakeFullmagApi() as api:
+        api.route("PUT", "/v2/platform/microlab/remote-engine/policy",
+                  lambda request: (200, {"policy": request.json()}, {}))
+        api.route("POST", "/v2/platform/microlab/queue", handle)
+        with remote(api.url) as engine:
+            run = engine, queue, tmp_path / "run"
+            with pytest.raises(FullmagConnectionError if failure == "disconnect" else ApiError):
+                compute(run)
+            assert queue.calls[-1] == op
+            assert compute(run)["state"] == "succeeded"
+    for mutation in ("reserve_cpu_mpi", "solve_cpu_mpi", "release_cpu_mpi"):
+        assert queue.calls.count(mutation) == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "CANCELLED", "allocated_hosts": [], "control_host": None},
+    {"attempt_id": "another"},
+    {"slurm_job_id": "987"},
+    {"control_host": "n1"},
+    {"allocated_hosts": ["n0", "n1", "n2", "n3", "n9"]},
+])
+def test_resume_before_first_solve_rechecks_live_placement(client, monkeypatch, change):
+    from fullmag.live import remote_engine_mpi
+
+    def interrupt(*args):
+        raise InterruptedError
+
+    _, queue, folder = client
+    with monkeypatch.context() as patch:
+        patch.setattr(remote_engine_mpi, "_solve", interrupt)
+        with pytest.raises(InterruptedError):
+            compute(client)
+    assert (folder / "placement.json").exists() and not (folder / "submission.json").exists()
+    queue.change = change
+    with pytest.raises(MicroLabPoolError):
+        compute(client)
+    assert queue.calls[-1] == "status_cpu_mpi"
+    assert queue.calls.count("reserve_cpu_mpi") == 1
+    assert "solve_cpu_mpi" not in queue.calls and "release_cpu_mpi" not in queue.calls
+    queue.change = None
+    assert compute(client)["state"] == "succeeded"
+    assert queue.calls.count("solve_cpu_mpi") == 1
 
 
 def test_changed_job_while_waiting_does_not_run(client):

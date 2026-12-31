@@ -1,6 +1,7 @@
 """On-demand Remote Engine execution over the authenticated MicroLab queue."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import math
 import os
@@ -9,6 +10,8 @@ import tempfile
 import time
 from typing import Any
 from uuid import uuid4
+
+from fullmag.client._transport import HttpTransport
 
 from .microlab_cpu_mpi import _canonical, _checked_reservation, _plan
 from .microlab_mpi_solve import _fits_partition, _layout, _lower, _reply, _uuid
@@ -119,13 +122,23 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval)
         raise MicroLabPoolError("An active MicroLab session is required.")
 
     def send(body):
+        if body["operation"] in ("reserve_cpu_mpi", "solve_cpu_mpi", "release_cpu_mpi"):
+            # A lost response can follow a successful mutation. A fresh connection
+            # avoids keep-alive replay, and a zero retry budget prevents proxy retries.
+            with closing(HttpTransport(transport.base_url, timeout=transport.timeout,
+                                       token=transport.token, retry_budget_s=0)) as once:
+                return MicroLabPool._send_queue_with_transport(once, handle, body, max_attempts=1)
         return MicroLabPool._send_queue_with_transport(transport, handle, body, max_attempts=1)
 
-    def pause():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
             raise TimeoutError("Resume Remote Engine Compute with the same checkpoint.")
-        time.sleep(min(interval, remaining))
+        return seconds
+
+    def pause():
+        time.sleep(min(interval, remaining()))
+        remaining()
 
     intent, plan = _intent(client, problem, engine, steps, result)
     spec = intent["spec"]
@@ -136,6 +149,7 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval)
         if any(ledger.path.iterdir()):
             raise MicroLabPoolError("Missing request in a nonempty MPI checkpoint.")
         _preflight(send, spec, plan)
+        remaining()
         request = dict(intent=intent, request_id=str(uuid4()), solve_id=str(uuid4()))
         first = ledger.claim("request.json", request)
         if not first:
@@ -157,6 +171,7 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval)
         lease = reservation("reserve_cpu_mpi", spec=spec, duration_minutes=intent["duration_minutes"])
         ledger.claim("reservation.json", lease)
     placement = _placement(ledger, reservation, pause)
+    remaining()
     task = placement["reservations"][0]
     identity, nodes, ranks = _layout(rid, task, request["solve_id"], placement)
     answer = _solve(ledger, send, pause, identity, nodes, ranks, intent["model"])
@@ -184,6 +199,7 @@ def _placement(ledger, reservation, pause):
         if op not in ("reserve_cpu_mpi", "status_cpu_mpi"):
             raise MicroLabPoolError("Invalid MPI reservation record.")
         reservation(op, saved=saved)
+    current = None
     placement = ledger.read("placement.json")
     if placement is None:
         if ledger.read("submission.json") is not None:
@@ -206,8 +222,20 @@ def _placement(ledger, reservation, pause):
     if not saved or not placement:
         raise MicroLabPoolError("Incomplete MPI reservation record.")
     reservation("status_cpu_mpi", saved=placement)
-    _same_worker(saved["reservations"][0], placement["reservations"][0])
-    check_job(placement["reservations"][0])
+    original = placement["reservations"][0]
+    _same_worker(saved["reservations"][0], original)
+    check_job(original)
+    if ledger.read("submission.json") is None:
+        # A crash after recording placement may have outlived the allocation.
+        # Once submitted, reads must still work on the original placement after release.
+        if current is None:
+            current = reservation("status_cpu_mpi")
+        live = current["reservations"][0]
+        _same_worker(original, live)
+        if (live["status"] != "RUNNING" or not live["allocated_hosts"]
+                or live["control_host"] != original["control_host"]
+                or set(live["allocated_hosts"]) != set(original["allocated_hosts"])):
+            raise MicroLabPoolError("Cannot confirm the original MPI placement before Solve.")
     return placement
 
 
