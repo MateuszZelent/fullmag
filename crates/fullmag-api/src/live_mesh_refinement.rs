@@ -81,6 +81,11 @@ pub(crate) fn prepare_quality_rule(
     snapshot: &crate::types::SessionStateResponse,
     options: &Value,
 ) -> Result<(), ApiError> {
+    if crate::live_geometry_mesh_build::explicit_domain_source(scene).is_some() {
+        return Err(ApiError::bad_request(
+            "Quality refinement requires a generated domain. A supplied mesh file has fixed cells.",
+        ));
+    }
     let mesh = snapshot.fem_mesh.as_ref()
         .ok_or_else(|| ApiError::conflict("Quality refinement requires a published FEM mesh."))?;
     if !crate::router_v2::handlers::meshing::mesh::shared_domain_mesh_is_current(snapshot, scene) {

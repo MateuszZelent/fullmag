@@ -26,6 +26,7 @@ from docker_named_volume_safety import (
 )
 from docker_build_control import BuildControlError
 from docker_dev_host import docker_argv
+from docker_engine_inventory import managed_engine
 
 PROFILE = "docker-all-gpu"
 SERVICE = "fem-gpu-toolchain"
@@ -669,6 +670,7 @@ def build(repo, *, direct_development=False):
         return receipt
 
 
+@managed_engine
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])

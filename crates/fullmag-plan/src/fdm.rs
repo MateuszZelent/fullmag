@@ -4194,6 +4194,7 @@ pub(crate) fn plan_fdm(
         reasons: vec![format!("invalid resolved FDM grid certificate: {message}")],
     })?
     .with_object_ids(grid_object_ids)
+    .with_magnetic_object_id(magnet.object_id.clone().unwrap_or_else(|| magnet.name.clone()))
     .with_region_legend(grid_legend);
     let frozen_spins = resolve_fdm_frozen_spins(
         problem,

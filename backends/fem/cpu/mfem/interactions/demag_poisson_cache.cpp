@@ -9,6 +9,8 @@
 
 #include "context.hpp"
 
+#include <cmath>
+
 namespace fullmag::fem {
 
 bool demag_poisson_should_refresh_field(const Context &ctx)
@@ -22,8 +24,12 @@ bool demag_poisson_should_refresh_field(const Context &ctx)
     if (!(ctx.demag.field_refresh.demag_interval_s > 0.0)) {
         return true;
     }
-    const double elapsed = ctx.state.current_time - ctx.demag.last_refresh_time;
-    return elapsed + 1e-30 >= ctx.demag.field_refresh.demag_interval_s;
+    const double now = ctx.state.current_time;
+    const double last = ctx.demag.last_refresh_time;
+    const double deadline = last + ctx.demag.field_refresh.demag_interval_s;
+    // Match the runner's two-ULP comparison on the absolute clock.
+    return now > last && std::isfinite(deadline) &&
+        now >= std::nextafter(std::nextafter(deadline, last), last);
 }
 
 void demag_poisson_store_refreshed_field_cache(

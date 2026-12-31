@@ -173,12 +173,20 @@ class LiveHashCacheTests(unittest.TestCase):
             (build_root / source.LIVE_MANIFEST_DIRNAME).mkdir()
             sources = build_root / "src"
             cache = source._LiveHashCache()
-            cache.observed = {"a.rs": [3, 7, "100644", "f" * 64], "gone.rs": [1, 1, "100644", "e" * 64]}
+            sources.mkdir()
+            for name in ("a.rs", "gone.rs"):
+                (sources / name).write_bytes(b"abc")
+                cache.hash(sources, name)
             source._save_live_hash_cache(build_root, sources, cache, {"a.rs"})
             self.assertEqual(
                 source._load_live_hash_cache(build_root, sources).known,
-                {"a.rs": [3, 7, "100644", "f" * 64]},
+                {"a.rs": cache.observed["a.rs"]},
             )
+            cache.observed["a.rs"] = [3, 7, "100644", "f" * 64]
+            source._save_live_hash_cache(build_root, sources, cache, {"a.rs"})
+            self.assertEqual(source._load_live_hash_cache(build_root, sources).known, {})
+            source._live_hash_cache_path(build_root).write_bytes(b"[]")
+            self.assertEqual(source._load_live_hash_cache(build_root, sources).known, {})
             self.assertEqual(source._load_live_hash_cache(build_root, build_root / "other").known, {})
             source._live_hash_cache_path(build_root).write_bytes(b"{not json")
             self.assertEqual(source._load_live_hash_cache(build_root, sources).known, {})
@@ -232,6 +240,8 @@ class DevCudaArchitectureTests(unittest.TestCase):
                     backend._dev_cuda_architectures()
 
     def test_fem_and_fdm_receive_the_same_pinned_target_on_cpu_runtime(self):
+        import entrypoint
+
         for target in ("86-real", "75-real;86-real"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
                 backend.DEV_CUDA_ARCHITECTURES_ENV: target,
@@ -242,9 +252,13 @@ class DevCudaArchitectureTests(unittest.TestCase):
                     "head_commit_full": "a" * 40, "source_snapshot_dirty": False,
                     "source_snapshot_sha256": "b" * 64,
                 }
+                compat = root / "compat"
+                compat.mkdir()
+                (compat / "libcuda.so.1").touch()
                 stderr = io.StringIO()
-                with contextlib.redirect_stderr(stderr):
+                with mock.patch.object(entrypoint, "CUDA_COMPATIBILITY_ROOT", compat), contextlib.redirect_stderr(stderr):
                     environment = backend._build_environment(root, root, native, 1)
+                self.assertIn(str(compat), environment["LD_LIBRARY_PATH"].split(os.pathsep))
                 self.assertEqual(environment["FULLMAG_CUDA_ARCHITECTURES"], target)
                 self.assertEqual(environment["FULLMAG_FDM_CUDA_ARCHITECTURES"], target)
                 self.assertEqual(environment["FULLMAG_POSTPROCESS_CUDA_ARCHITECTURES"], target)

@@ -23,7 +23,8 @@ from pathlib import Path
 import re
 from types import SimpleNamespace
 
-from docker_dev_host import validate_compose_binds
+from docker_dev_host import PODMAN_GPU_DEVICE, validate_compose_binds
+from docker_engine_inventory import current_engine, inspect_consumers, managed_engine
 
 from docker_build_control import (
     BuildControl,
@@ -35,6 +36,7 @@ from docker_build_control import (
     docker_capture,
     DEV_CUDA_TARGET_ENV,
     receipt_dev_cuda_target,
+    runtime_context_paths,
     toolchain_configuration,
 )
 
@@ -47,6 +49,11 @@ SOURCE_MATCH_MARKER = "FULLMAG_SOURCE_MATCH_V1:"
 TERMINAL_STATES = frozenset({"succeeded", "failed-confirmed"})
 IMAGE_HELPER_SOURCES = (
     ("backend_dev.py", "docker/all-in-one/backend_dev.py"),
+    ("backend_package_metrics.py", "docker/all-in-one/backend_package_metrics.py"),
+    ("backend_package_profile.py", "docker/all-in-one/backend_package_profile.py"),
+    ("backend_package_trial.py", "docker/all-in-one/backend_package_trial.py"),
+    ("backend_package_aliases.py", "docker/all-in-one/backend_package_aliases.py"),
+    ("backend_dev_inputs.py", "docker/all-in-one/backend_dev_inputs.py"),
     ("backend_native_contracts.py", "docker/all-in-one/backend_native_contracts.py"),
     ("backend_source.py", "docker/all-in-one/backend_source.py"),
     ("backend_group_cache_cleanup.py", "docker/all-in-one/backend_group_cache_cleanup.py"),
@@ -265,7 +272,11 @@ def _inspect_retained_service(
     image: str,
     terminal: Mapping[str, object],
 ) -> Mapping[str, object]:
-    records = _json_value(docker_capture("inspect", identifier).stdout, service + " inspection")
+    binding = current_engine()
+    if binding is not None and binding.engine == "podman":
+        records = list(inspect_consumers(binding, [identifier]).documents)
+    else:
+        records = _json_value(docker_capture("inspect", identifier).stdout, service + " inspection")
     # Docker inspect returns one-item arrays.
     if not isinstance(records, list):
         raise DockerDevUpError(f"Retained {service} inspection is not an array")
@@ -520,7 +531,7 @@ def _discover_group(args: argparse.Namespace) -> RetainedGroup | None:
     )
 
 
-_SOURCE_PROBE = r'''import hashlib,json
+_SOURCE_PROBE = r'''import hashlib,json,os
 from pathlib import Path
 
 helper_pairs = __IMAGE_HELPER_SOURCES__
@@ -567,6 +578,13 @@ with backend_dev._runtime_build_lock(backend_dev.BUILD_ROOT):
     matches = backend_dev._package_matches_fresh_live_manifest(
         receipt, manifest, toolchain, backend_dev.BACKEND_CARGO_PROFILE
     )
+    if not matches and os.environ.get("FULLMAG_DEV_GIT_INDEX_REUSE") == "1":
+        import backend_dev_inputs
+        matches = backend_dev_inputs.confirm_index_reuse(
+            backend_dev, manifest, toolchain, receipt, _receipt_bytes,
+            lambda: capture_live_source_manifest(
+                Path("/opt/fullmag/source"), Path("/opt/fullmag/source-git"), backend_dev.BUILD_ROOT),
+            running=True)
 print("FULLMAG_SOURCE_MATCH_V1:" + json.dumps({
     "matches": bool(matches),
     "image_helpers_match": True,
@@ -801,10 +819,7 @@ def _image_input_manifest(
     try:
         from bootstrap_docker_toolchain import read_input
 
-        names = sorted(
-            {relative for _, relative in inventory}
-            | {dockerignore}
-        )
+        names = runtime_context_paths(inventory, dockerignore, current_engine())
         return [
             {
                 "path": relative,
@@ -838,8 +853,8 @@ def _toolchain_identity(group: RetainedGroup) -> Mapping[str, object]:
     }
 
 
-def _backend_environment(container: Mapping[str, object]) -> Mapping[str, str]:
-    config = container.get("Config")
+def _backend_environment(group: RetainedGroup) -> Mapping[str, str]:
+    config = group.backend.get("Config")
     environment = config.get("Env") if isinstance(config, Mapping) else None
     if not isinstance(environment, list):
         raise BuildInputUnknown("Retained backend environment is missing image identity bindings")
@@ -848,6 +863,14 @@ def _backend_environment(container: Mapping[str, object]) -> Mapping[str, str]:
         if not isinstance(item, str) or "=" not in item:
             raise BuildInputUnknown("Retained backend environment is malformed")
         key, value = item.split("=", 1)
+        # NVIDIA CDI appends void to the CUDA base image default to prevent
+        # double injection. Never treat this variable as evidence of GPU use.
+        if key == "NVIDIA_VISIBLE_DEVICES" and values.get(key) == "all" and value == "void":
+            binding = current_engine()
+            if (binding is not None and binding.engine == "podman"
+                    and group.document.get("services", {}).get("backend", {}).get("devices") == [PODMAN_GPU_DEVICE]):
+                values[key] = value
+                continue
         if not key or key in values:
             raise BuildInputUnknown("Retained backend environment has duplicate or empty keys")
         values[key] = value
@@ -876,7 +899,7 @@ def _build_inputs_match(group: RetainedGroup) -> bool:
     ):
         raise BuildInputUnknown("Retained Docker build receipt lineage is not authenticated")
     actual_image = group.backend.get("Image")
-    environment = _backend_environment(group.backend)
+    environment = _backend_environment(group)
     if actual_image != backend_image:
         # Preparing a new wrapper advances verified.json before replacing the
         # running services. Authenticate the old image against its saved Compose
@@ -1216,6 +1239,12 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
         INCLUDE_UNTRACKED_ENV,
         normalize_include_untracked_paths,
         parse_include_untracked_json,
+        retained_shared_gc_preview,
+        shared_gc_preview,
+        retained_package_references,
+        package_references,
+        retained_git_index_reuse,
+        git_index_reuse,
         restart_idle,
         resume,
     )
@@ -1232,12 +1261,33 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
     mode = _service_mode(group)
     if mode in {"running-healthy", "backend-running-frontend-stopped"}:
         _qualify_running_runtime(group)
+    retained_preview = retained_shared_gc_preview(group.document)
+    requested_preview = shared_gc_preview(retained_preview)
+    retained_references = retained_package_references(group.document)
+    requested_references = package_references(retained_references)
+    retained_index = retained_git_index_reuse(group.document)
+    requested_index = git_index_reuse(retained_index)
     if mode != "busy-unhealthy-backend":
         try:
             _build_inputs_match(group)
         except BuildInputDrift:
             _recreate_after_drift(group, args, drain=group.backend_running)
             return
+    if requested_index != retained_index:
+        if mode == "busy-unhealthy-backend":
+            raise DockerDevUpError("Cannot change Git index reuse on an unhealthy backend")
+        _recreate_after_drift(group, args, drain=group.backend_running)
+        return
+    if requested_references != retained_references:
+        if mode == "busy-unhealthy-backend":
+            raise DockerDevUpError("Cannot change package references on an unhealthy backend")
+        _recreate_after_drift(group, args, drain=group.backend_running)
+        return
+    if requested_preview != retained_preview:
+        if mode == "busy-unhealthy-backend":
+            raise DockerDevUpError("Cannot change shared GC preview on an unhealthy backend")
+        _recreate_after_drift(group, args, drain=group.backend_running)
+        return
     try:
         _script_output_mapping_matches(group)
     except ScriptOutputMappingDrift as error:
@@ -1248,7 +1298,7 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
             ) from error
         _recreate_after_drift(group, args, drain=group.backend_running)
         return
-    pinned_environment = _backend_environment(group.backend)
+    pinned_environment = _backend_environment(group)
     pinned_allowlist = parse_include_untracked_json(
         pinned_environment.get(INCLUDE_UNTRACKED_ENV, "[]")
     )
@@ -1378,6 +1428,7 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
     _activate_if_requested(group, args)
 
 
+@managed_engine
 def ensure_up(args: argparse.Namespace) -> None:
     """Reconcile one selected DEV group and leave its UI available."""
 

@@ -4351,13 +4351,14 @@ fn record_native_fem_initial_field_snapshots(
     plan: &FemPlanIR,
     artifacts: &mut ArtifactRecorder,
     field_schedules: &mut [OutputSchedule],
-    node_count: usize,
+    clock: FieldScheduleClock,
     current_stats: &StepStats,
 ) -> Result<(), RunError> {
     if current_stats.step != 0 {
         return Ok(());
     }
 
+    let node_count = backend.magnetic_dof_count();
     let separate = artifacts.separates_fem_llg_field_schedules(plan);
     let accepted = artifacts.due_accepted_step_fields(current_stats.step, false);
     let regular = field_schedules
@@ -4377,7 +4378,7 @@ fn record_native_fem_initial_field_snapshots(
             targets,
         )?;
     }
-    FieldScheduleClock::for_fem(plan).advance_outputs(field_schedules, current_stats.time);
+    clock.advance_outputs(field_schedules, current_stats.time);
 
     Ok(())
 }
@@ -4792,8 +4793,8 @@ fn execute_native_fem(
     } else {
         ArtifactRecorder::in_memory(provenance.clone())
     };
-    let clock = FieldScheduleClock::for_fem(plan);
-    if clock.is_mechanical() {
+    let clock = FieldScheduleClock::for_fem(plan, plan.time_stage.start_time_s + until_seconds);
+    if clock != FieldScheduleClock::Solver {
         artifacts.start_field_schedule(plan.time_stage.start_time_s, clock)?;
     }
     artifacts.track_fem_field_samples(field_schedules.iter().map(|schedule| schedule.name.as_str()));
@@ -4816,7 +4817,7 @@ fn execute_native_fem(
             plan,
             &mut artifacts,
             &mut field_schedules,
-            node_count,
+            clock,
             &current_stats,
         )?;
     }
@@ -5614,10 +5615,32 @@ mod tests {
             .find("pub(crate) fn execute_cuda_fdm(")
             .expect("active CUDA execution body should be present");
         let execution = &execute[execution_start..];
+        let live_step = execution
+            .split_once("let heavy_payload_due =")
+            .expect("live publication must check the field cadence")
+            .1;
+        let (before_payload, _) = live_step
+            .split_once("let magnetization = if heavy_payload_due")
+            .expect("live publication must gate full magnetization payloads");
+        let (cadence, extra_row) = before_payload
+            .split_once("if heavy_payload_due && !due_scalar_row")
+            .expect("a full live row can fall between scalar samples");
         assert!(
-            execution.contains("let heavy_payload_due = live.field_cadence.heavy_payload_due(stats.step);")
-                && execution.contains("if heavy_payload_due && !due_scalar_row")
-                && execution.contains("let magnetization = if heavy_payload_due"),
+            cadence.contains("heavy_payload_due_at")
+                && cadence.contains("stats.is_physical_observation()")
+                && cadence.contains("plan.relaxation.is_none()")
+                && cadence.contains("canonical_fdm_publication_time(plan, stats.time)"),
+            "live texture cadence must use the accepted physical clock outside relaxation"
+        );
+        let extra_row = extra_row
+            .split_once("let display_selection =")
+            .expect("the heavy row must be independent of preview selection")
+            .0;
+        assert!(
+            extra_row.contains("apply_average_m_to_step_stats_with_active_mask(")
+                && extra_row.contains("&mut sampled_stats,")
+                && extra_row.contains("plan.active_mask.as_deref()")
+                && extra_row.contains("plan.material.ms_field.as_deref()"),
             "native CUDA live rows carrying a full magnetization payload must use the averaged stats"
         );
         assert!(
@@ -6915,7 +6938,7 @@ mod tests {
             "initial native FEM field snapshots must mutate their schedules"
         );
         assert!(
-            helper_body.contains("FieldScheduleClock::for_fem(plan).advance_outputs(field_schedules, current_stats.time)"),
+            helper_body.contains("clock.advance_outputs(field_schedules, current_stats.time)"),
             "a successful step-0 snapshot must advance the schedule before the first accepted step"
         );
     }

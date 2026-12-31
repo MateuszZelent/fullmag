@@ -595,6 +595,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(target_os = "linux")]
 pub(crate) fn stream_sha256(path: &Path) -> Result<String> {
     let mut file = open_regular_nofollow(path)?;
+    hash_open_file(&mut file)
+}
+
+#[cfg(target_os = "linux")]
+fn hash_open_file(file: &mut File) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -827,7 +832,7 @@ pub fn verified_fem_gpu_runtime_manifest_sha256(
     native_symbol: usize,
 ) -> Result<[u8; 32]> {
     use std::ffi::{c_void, CStr};
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::os::unix::ffi::OsStrExt;
 
     let toolchain_image_id = env::var("FULLMAG_TOOLCHAIN_IMAGE_ID")
         .context("managed DEV toolchain image identity is unavailable")?;
@@ -884,9 +889,12 @@ pub fn verified_fem_gpu_runtime_manifest_sha256(
     if matches.next().is_some() {
         bail!("runtime provenance repeats the loaded FEM library artifact");
     }
-    let expected_library_sha256 = required_json_string(artifact, "sha256", "FEM library artifact")?;
-    let mut file = open_regular_nofollow(&path)?;
-    let metadata = file.metadata()?;
+    verify_loaded_fem_library(&path, artifact, || fem_symbol_mapping(native_symbol))?;
+    Ok(sha256)
+}
+
+#[cfg(target_os = "linux")]
+fn fem_symbol_mapping(native_symbol: usize) -> Result<Option<(u64, u64)>> {
     let mapped = fs::read_to_string("/proc/self/maps")?
         .lines()
         .find_map(|line| {
@@ -897,7 +905,9 @@ pub fn verified_fem_gpu_runtime_manifest_sha256(
             if !(start..end).contains(&native_symbol) {
                 return None;
             }
-            fields.next()?; // Permissions.
+            if fields.next()?.as_bytes().get(2) != Some(&b'x') {
+                return None;
+            }
             fields.next()?; // Offset.
             let (major, minor) = fields.next()?.split_once(':')?;
             let major = u32::from_str_radix(major, 16).ok()?;
@@ -905,38 +915,78 @@ pub fn verified_fem_gpu_runtime_manifest_sha256(
             let inode = fields.next()?.parse::<u64>().ok()?;
             Some((libc::makedev(major, minor), inode))
         });
-    if mapped != Some((metadata.dev(), metadata.ino())) {
-        bail!("FEM library on disk differs from the loaded image");
+    Ok(mapped)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_loaded_fem_library(
+    path: &Path,
+    artifact: &serde_json::Value,
+    mut mapping: impl FnMut() -> Result<Option<(u64, u64)>>,
+) -> Result<()> {
+    use std::io::Seek;
+    use std::os::unix::fs::MetadataExt;
+
+    let expected_hash = required_json_string(artifact, "sha256", "FEM library artifact")?;
+    let sealed_mode = match required_json_string(artifact, "mode", "FEM library artifact")? {
+        "100644" => 0o444,
+        "100755" => 0o555,
+        _ => bail!("invalid FEM library artifact mode"),
+    };
+    let mut file = open_regular_nofollow(path)?;
+    let initial = file.metadata()?;
+    let sealed = initial.mode() & 0o7777 == sealed_mode;
+    if artifact.get("size").and_then(serde_json::Value::as_u64) != Some(initial.len())
+        || (!sealed && ((initial.mode() & 0o7777) != (sealed_mode | 0o200) || initial.nlink() != 1))
+    {
+        bail!("loaded FEM library size or permissions differ from runtime provenance");
     }
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
+    let identity = |info: &fs::Metadata| {
+        (
+            info.dev(),
+            info.ino(),
+            info.mode(),
+            info.uid(),
+            info.gid(),
+            info.len(),
+            info.mtime(),
+            info.mtime_nsec(),
+        )
+    };
+    let links = |info: &fs::Metadata| (info.nlink(), info.ctime(), info.ctime_nsec());
+    let expected_mapping = Some((initial.dev(), initial.ino()));
+    let mut before = initial.clone();
+    // A restore or GC in another group changes ctime without changing bytes.
+    // Retry only for sealed payloads, and only from the same open descriptor.
+    // Acceptance always requires one complete pass with a stable ctime.
+    for _ in 0..3 {
+        if mapping()? != expected_mapping {
+            bail!("FEM library on disk differs from the loaded image");
+        }
+        file.rewind()?;
+        if hash_open_file(&mut file)? != expected_hash {
+            bail!("loaded FEM library hash differs from runtime provenance");
+        }
+        if mapping()? != expected_mapping {
+            bail!("loaded FEM library mapping changed during verification");
+        }
+        let named = open_regular_nofollow(path)?.metadata()?;
+        let after = file.metadata()?;
+        if identity(&initial) != identity(&after)
+            || identity(&initial) != identity(&named)
+            || after.nlink() == 0
+        {
+            bail!("loaded FEM library identity changed during verification");
+        }
+        if links(&before) == links(&after) && links(&after) == links(&named) {
+            return Ok(());
+        }
+        if !sealed {
             break;
         }
-        hasher.update(&buffer[..count]);
+        before = after;
     }
-    let after = file.metadata()?;
-    if artifact.get("size").and_then(serde_json::Value::as_u64) != Some(metadata.len())
-        || (
-            metadata.len(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ) != (
-            after.len(),
-            after.mtime(),
-            after.mtime_nsec(),
-            after.ctime(),
-            after.ctime_nsec(),
-        )
-        || format!("{:x}", hasher.finalize()) != expected_library_sha256
-    {
-        bail!("loaded FEM library hash differs from runtime provenance");
-    }
-    Ok(sha256)
+    bail!("loaded FEM library did not remain stable during verification")
 }
 
 #[cfg(target_os = "linux")]
@@ -1590,6 +1640,114 @@ pub(crate) fn reject_docker_owned_windows_root(root: &Path) -> Result<()> {
         candidate = parent.to_path_buf();
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod fem_library_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, serde_json::Value, (u64, u64)) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("libfullmag_fem.so.0");
+        let bytes = b"loaded FEM";
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o555)).unwrap();
+        let info = path.metadata().unwrap();
+        let artifact = serde_json::json!({
+            "sha256": sha256_hex(bytes), "size": bytes.len(), "mode": "100755"
+        });
+        (directory, path, artifact, (info.dev(), info.ino()))
+    }
+
+    #[test]
+    fn loaded_executable_mapping_matches_its_open_file() {
+        let info = fs::metadata("/proc/self/exe").unwrap();
+        let address = loaded_executable_mapping_matches_its_open_file as *const () as usize;
+        assert_eq!(
+            fem_symbol_mapping(address).unwrap(),
+            Some((info.dev(), info.ino()))
+        );
+    }
+
+    #[test]
+    fn restore_crash_and_gc_during_hash_require_a_stable_final_read() {
+        let (directory, path, artifact, mapped) = fixture();
+        let link = directory.path().join("unconfirmed-restore");
+        let mut checks = 0;
+        verify_loaded_fem_library(&path, &artifact, || {
+            checks += 1;
+            // Another worker links a candidate and exits before confirmation.
+            // GC removes the orphan during the next pass over the same fd.
+            if checks == 2 || checks == 4 {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        if checks == 2 {
+                            fs::hard_link(&path, &link).unwrap();
+                        } else {
+                            fs::remove_file(&link).unwrap();
+                        }
+                    });
+                });
+            }
+            Ok(Some(mapped))
+        })
+        .unwrap();
+        assert_eq!(checks, 6);
+    }
+
+    #[test]
+    fn no_retry_for_replaced_path_permission_change_tampering_or_remap() {
+        for change in ["replace", "chmod", "bytes", "remap", "unstable"] {
+            let (directory, path, artifact, mapped) = fixture();
+            let mut checks = 0;
+            let result = verify_loaded_fem_library(&path, &artifact, || {
+                checks += 1;
+                if change == "unstable" {
+                    fs::hard_link(&path, directory.path().join(checks.to_string())).unwrap();
+                } else if checks == 2 {
+                    match change {
+                        "replace" => {
+                            let new = directory.path().join("replacement");
+                            fs::copy(&path, &new).unwrap();
+                            fs::rename(new, &path).unwrap();
+                        }
+                        "chmod" => fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?,
+                        "bytes" => {
+                            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+                            fs::write(&path, b"wrong data")?;
+                            fs::set_permissions(&path, fs::Permissions::from_mode(0o555))?;
+                        }
+                        "remap" => return Ok(None),
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(Some(mapped))
+            });
+            assert!(result.is_err(), "unexpected acceptance for {change}");
+            assert!(checks <= 6);
+        }
+    }
+
+    #[test]
+    fn initial_size_hash_mapping_and_execution_mode_must_match() {
+        let (_directory, path, artifact, mapped) = fixture();
+        for (field, wrong) in [
+            ("size", serde_json::json!(0)),
+            ("sha256", serde_json::json!("0".repeat(64))),
+            ("mode", serde_json::json!("100644")),
+        ] {
+            let mut invalid = artifact.clone();
+            invalid[field] = wrong;
+            assert!(verify_loaded_fem_library(&path, &invalid, || Ok(Some(mapped))).is_err());
+        }
+        assert!(verify_loaded_fem_library(&path, &artifact, || Ok(None)).is_err());
+        // A private legacy package may be writable, but never multiply linked.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        verify_loaded_fem_library(&path, &artifact, || Ok(Some(mapped))).unwrap();
+        fs::hard_link(&path, path.with_extension("other")).unwrap();
+        assert!(verify_loaded_fem_library(&path, &artifact, || Ok(Some(mapped))).is_err());
+    }
 }
 
 #[cfg(test)]

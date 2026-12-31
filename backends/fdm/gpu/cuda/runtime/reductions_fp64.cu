@@ -2079,7 +2079,7 @@ static bool read_prescribed_mel_layer(Context &ctx, cudaStream_t stream, DeviceP
     const Scalar *x=static_cast<const Scalar *>(m.x), *y=static_cast<const Scalar *>(m.y), *z=static_cast<const Scalar *>(m.z);
     if (!scratch || !form.coefficients) return false;
     double result=0.0;
-    size_t bytes;
+    size_t bytes=0;
     double *source;
     if (out) {
         prescribed_mel_snapshot_kernel<<<blocks,REDUCTION_BLOCK_SIZE,0,stream>>>(
@@ -2091,11 +2091,16 @@ static bool read_prescribed_mel_layer(Context &ctx, cudaStream_t stream, DeviceP
             x,y,z,mask,vf,scratch,n,mask!=nullptr,vf!=nullptr,volume,form,0.,0.,0.,0.,0.,0.,0.,0.);
         source=scratch+blocks;
         prescribed_mel_sum_kernel<<<1,REDUCTION_BLOCK_SIZE,0,stream>>>(scratch,blocks,source);
-        bytes=sizeof(double);
     }
     auto err=cudaGetLastError();
-    if (err==cudaSuccess) err=cudaMemcpyAsync(out ? out : &result, source, bytes, cudaMemcpyDeviceToHost, stream);
-    if (err==cudaSuccess) err=cudaStreamSynchronize(stream);
+    if (out) {
+        // Full-field observation: finish the kernel, then copy through the receipt wrapper so the bytes are recorded.
+        if (err==cudaSuccess) err=cudaStreamSynchronize(stream);
+        if (err==cudaSuccess) err=fullmag_fdm_receipt_cuda_memcpy(ctx, out, source, bytes, cudaMemcpyDeviceToHost);
+    } else {
+        if (err==cudaSuccess) err=cudaMemcpyAsync(&result, source, sizeof(double), cudaMemcpyDeviceToHost, stream);
+        if (err==cudaSuccess) err=cudaStreamSynchronize(stream);
+    }
     if (err!=cudaSuccess) { set_cuda_error(ctx,"read prescribed magnetoelastic observable",err); return false; }
     if (!out) {
         energy+=result;

@@ -243,7 +243,8 @@ def host_checks(gpu_access: str = "auto") -> dict:
         raise SetupError("gpu-access musi być auto, required albo disabled")
     is_wsl = os.name != "nt" and (bool(os.environ.get("WSL_DISTRO_NAME"))
         or "microsoft" in __import__("platform").release().lower())
-    docker = ["docker"] + (["--context", "desktop-linux"] if os.name == "nt" else [])
+    from docker_dev_host import docker_argv
+    docker = docker_argv()
     nvidia = (
         {"state": "not_required", "value": "disabled"}
         if gpu_access == "disabled" else

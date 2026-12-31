@@ -58,3 +58,20 @@ def test_full_size_inputs_and_spin_velocity(protocol, tmp_path):
         assert len(asset["values"]) == 500 * 50 * 75
         assert asset["values"].count(-20000.) == 7000
         assert asset["values"].count(0.) == 1875000 - 7000
+
+
+def test_longer_relaxation_increases_only_the_budget(protocol, tmp_path):
+    kwargs = dict(current_ga=38., seed=2955, shell=2, k=20000, shift=435, end_ns=40)
+    first = protocol.prepare(tmp_path, **kwargs)
+    longer = protocol.prepare(tmp_path, **kwargs, relax_steps=8_000_000)
+    assert longer.stem == first.stem + "_relax8000000"
+    assert first.read_bytes().count(b"max_steps=2000000") == 1
+    assert longer.read_bytes().count(b"max_steps=8000000") == 1
+    assert longer.read_bytes().replace(longer.stem.encode(), first.stem.encode()).replace(
+        b"max_steps=8000000", b"max_steps=2000000"
+    ) == first.read_bytes()
+    with pytest.raises(FileExistsError):
+        protocol.prepare(tmp_path, **kwargs, relax_steps=2_000_000)
+    for invalid in (False, 0, -2, 2.5):
+        with pytest.raises(ValueError, match="relax_steps"):
+            protocol.prepare(tmp_path, **kwargs, relax_steps=invalid)

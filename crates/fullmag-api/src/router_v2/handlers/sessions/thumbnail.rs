@@ -273,6 +273,8 @@ fn build_png_response(thumbnail: StoredSessionThumbnail, if_none_match: Option<&
 
 #[cfg(test)]
 mod tests {
+    mod fem;
+
     use super::*;
     use axum::body::Body;
     use axum::http::Request;

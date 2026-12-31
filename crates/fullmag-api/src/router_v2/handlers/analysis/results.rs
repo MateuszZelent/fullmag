@@ -44,7 +44,7 @@ const MAX_PAGE_LIMIT: usize = 500;
 const MAX_INLINE_AXIS_VALUES: usize = 256;
 // Transitional JSON/CSV adapters have a raw-byte budget. Large datasets belong on
 // the bounded binary data plane; this is not a bound on serde's parsed heap.
-pub(crate) const MAX_RESULT_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) use crate::resource_limits::MAX_RESULT_ARTIFACT_BYTES;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1475,6 +1475,24 @@ pub(crate) fn dir_has_direct_result_artifacts(dir: &Path) -> bool {
         if let Ok(entries) = std::fs::read_dir(sub_dir) {
             for entry in entries.flatten() {
                 if entry.path().join("hysteresis_points.json").is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    for mfm_root in [
+        dir.join("analysis").join("mfm_lift_scans"),
+        dir.join("mfm_lift_scans"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&mfm_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                {
                     return true;
                 }
             }

@@ -100,6 +100,9 @@
       ],
       "sources": [
         "table-store",
+        "fem-output-clock",
+        "fem-local-output-clock",
+        "table-deadline",
         "stage-autosave-append",
         "native-fem-origin-limit",
         "native-fem-initial-field",
@@ -162,7 +165,7 @@
     {
       "id": "epsilon",
       "latex": "\\epsilon",
-      "meaning": "cadence comparison tolerance, equal to `1e-9` times the sample period",
+      "meaning": "cadence comparison tolerance on the selected output clock",
       "si_unit": "s"
     },
     {
@@ -628,10 +631,28 @@
       "responsibility": "Apply physical-time due checks with tolerance/coalescing and accepted-step cadence."
     },
     {
+      "id": "fem-output-clock",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "FieldScheduleClock",
+      "responsibility": "Use the same grid for FEM field and table samples."
+    },
+    {
+      "id": "fem-local-output-clock",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "record_due_native_fem_runtime_outputs",
+      "responsibility": "Use the stage offset to compare local FEM times on the absolute clock."
+    },
+    {
+      "id": "table-deadline",
+      "path": "crates/fullmag-runner/src/table_autosave.rs",
+      "symbol": "append_if_due_on_clock",
+      "responsibility": "Compare the accepted time with the next table deadline."
+    },
+    {
       "id": "table-final-step",
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "append_final_if_needed",
-      "responsibility": "Append the terminal accepted relaxation state once when it is off cadence."
+      "responsibility": "Append the last accepted state once on the selected clock."
     },
     {
       "id": "stage-autosave-append",
@@ -910,7 +931,7 @@
       "id": "append-final",
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "append_final_if_needed",
-      "responsibility": "Append the terminal accepted state unless its step was already sampled.",
+      "responsibility": "Skip a duplicate last step or a repeated physical time.",
       "evidence_status": "source_inspected"
     },
     {
@@ -1110,6 +1131,11 @@
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "table_store_appends_on_simulation_time_cadence",
       "scope": "TableStore physical-time due checks, including step-zero stats."
+    },
+    {
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "physical_table_includes_the_last_accepted_time_once",
+      "scope": "Check the last time in the Zarr table index on and off cadence."
     },
     {
       "path": "crates/fullmag-runner/src/table_autosave.rs",

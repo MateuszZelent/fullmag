@@ -95,7 +95,7 @@ pub mod artifact_pipeline;
 mod artifact_json;
 mod artifacts;
 mod iec_samples;
-pub use artifacts::{fem_p1_magnetization_field_semantics, p2_magnetization_layout};
+pub use artifacts::{fem_p1_magnetization_field_semantics, p2_magnetization_layout, packed_fdm_mask};
 #[cfg(feature = "stage-autosave-hdf5")]
 pub mod autosave_hdf5;
 pub mod autosave_storage;
@@ -503,6 +503,17 @@ fn resolve_timestep_execution_identity(
         }
     };
 
+    // A caller can constrain the compiled binding, but cannot create one.
+    // Unspecified values select the verified build binding for RK45 only.
+    let (artifact_binding, inputs_binding) = match (
+        qualification_artifact_sha256,
+        runtime_source_inputs_sha256,
+    ) {
+        (None, None) => timestep_qualification::compiled_binding()
+            .map(|(inputs, artifact)| (Some(artifact), Some(inputs)))
+            .unwrap_or((None, None)),
+        (artifact, inputs) => (artifact, inputs),
+    };
     let lookup = TimestepExecutionIdentityKey {
         capability_id: LlgTimestepCapabilityId::LlgTdPolicyV1,
         qualification_id,
@@ -515,11 +526,11 @@ fn resolve_timestep_execution_identity(
         } else {
             TimestepPolicyKind::Fixed
         },
-        qualification_artifact_sha256: qualification_artifact_sha256.map(str::to_string),
+        qualification_artifact_sha256: artifact_binding.map(str::to_string),
     };
     let resolution = timestep_qualification::qualification_resolution_for(
         &lookup,
-        runtime_source_inputs_sha256.unwrap_or_default(),
+        inputs_binding.unwrap_or_default(),
     );
     Ok(TimestepExecutionIdentity {
         capability_id: lookup.capability_id,
@@ -551,10 +562,9 @@ pub fn timestep_qualification_for_plan(
     timestep_qualification_for_plan_with_binding(plan, resolved_device, None, None)
 }
 
-/// Resolve the fail-closed LLG qualification identity with an exact managed
-/// qualification artifact and runtime source binding. The binding is kept out
-/// of the hot timestep loop; callers provide it once when constructing the
-/// execution provenance.
+/// Resolve the LLG qualification identity against the verified build binding.
+/// Optional caller-supplied hashes can constrain that binding. Missing or
+/// inconsistent build evidence always leaves the lane unvalidated.
 pub fn timestep_qualification_for_plan_with_binding(
     plan: &fullmag_ir::ExecutionPlanIR,
     resolved_device: &str,
@@ -770,7 +780,7 @@ pub use solver_trace::{
     SolverTraceSegment, SolverTraceSegmentKind, SolverTraceValidationError,
     SOLVER_TRACE_FORMAT_VERSION,
 };
-pub use live_field_cadence::LiveFieldCadence;
+pub use live_field_cadence::{set_live_texture_deadline, LiveFieldCadence};
 pub use timestep_qualification::{
     validation_state_for, TimestepExecutionIdentityKey, TimestepPolicyKind,
     QUALIFICATION_REGISTRY_VERSION,
@@ -1928,19 +1938,21 @@ mod initial_timestep_tests {
                 roundtrip.execution_identity.qualification_registry_version,
                 "fullmag.llg_timestep_qualification_registry.v1"
             );
-            assert_eq!(
-                roundtrip.execution_identity.validation_state,
-                TimestepValidationState::Unvalidated
-            );
-            assert!(roundtrip
-                .execution_identity
-                .qualification_artifact_sha256
-                .is_none());
+            let binding = super::timestep_qualification::compiled_binding();
+            let expected = super::resolve_timestep_execution_identity(
+                lane, fullmag_ir::IntegratorChoice::Rk45, false,
+                binding.map(|(_, artifact)| artifact), binding.map(|(inputs, _)| inputs),
+            ).expect("explicit binding must resolve");
+            assert_eq!(roundtrip.execution_identity, expected);
+            if binding.is_none() {
+                assert_eq!(expected.validation_state, TimestepValidationState::Unvalidated);
+                assert!(expected.qualification_artifact_sha256.is_none());
+            }
         }
     }
 
     #[test]
-    fn adaptive_fdm_cuda_identity_is_explicit_but_unvalidated_until_controller_artifact() {
+    fn adaptive_fdm_cuda_identity_requires_a_verified_build_binding() {
         for (precision, qualification) in [
             (fullmag_ir::ExecutionPrecision::Double,
              LlgTimestepQualificationId::ExplicitAdaptiveFdmCudaDouble),
@@ -1959,12 +1971,20 @@ mod initial_timestep_tests {
             let roundtrip: super::TimestepPolicyProvenance =
                 serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
             assert_eq!(roundtrip, policy);
-            assert_eq!(identity.validation_state, TimestepValidationState::Unvalidated);
-            assert!(identity.qualification_artifact_sha256.is_none());
-            assert!(identity.runtime_source_inputs_sha256.is_none());
-            assert!(identity.validated_scope.is_none());
-            assert!(identity.qualification_validated_at.is_none());
-            assert!(identity.qualification_validator_schema.is_none());
+            let binding = super::timestep_qualification::compiled_binding();
+            let expected = super::resolve_timestep_execution_identity(
+                TimestepExecutionLane::fdm_cuda(precision), fullmag_ir::IntegratorChoice::Rk45, true,
+                binding.map(|(_, artifact)| artifact), binding.map(|(inputs, _)| inputs),
+            ).expect("explicit binding must resolve");
+            assert_eq!(*identity, expected);
+            if binding.is_none() {
+                assert_eq!(identity.validation_state, TimestepValidationState::Unvalidated);
+                assert!(identity.qualification_artifact_sha256.is_none());
+                assert!(identity.runtime_source_inputs_sha256.is_none());
+                assert!(identity.validated_scope.is_none());
+                assert!(identity.qualification_validated_at.is_none());
+                assert!(identity.qualification_validator_schema.is_none());
+            }
         }
     }
 
@@ -6413,6 +6433,24 @@ pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot
 }
 
 /// Run an accepted attempt using its own durable checkpoint lineage.
+// A fresh physical-time texture stream starts with the native t=0 state.
+// Static probes and non-time-evolution stages have their own observation rules.
+fn initial_texture_snapshot_requested(problem: &ProblemIR) -> Result<bool, RunError> {
+    initial_texture_snapshot_for_study(
+        problem,
+        live_field_cadence::live_texture_due_at(Some(0.0)),
+    )
+}
+
+fn initial_texture_snapshot_for_study(
+    problem: &ProblemIR,
+    texture_due_at_start: bool,
+) -> Result<bool, RunError> {
+    Ok(texture_due_at_start
+        && matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. })
+        && problem.static_field_probe().map_err(|message| RunError { message })?.is_none())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_accepted_step_recovery(
     problem: &ProblemIR,
@@ -6427,6 +6465,10 @@ pub fn run_with_accepted_step_recovery(
     recovery: solver_recovery::StepRecovery,
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
+    // A fresh time-evolution run with a pre-registered texture monitor also
+    // publishes its native initial state. Never replay it when resuming.
+    let initial_texture_snapshot = !recovery.is_resuming()
+        && initial_texture_snapshot_requested(problem)?;
     // A probe always observes the prescribed state, including on a fresh retry.
     let recovery = if problem.static_field_probe().map_err(|message| RunError { message })?.is_some() {
         if recovery.is_resuming() {
@@ -6446,7 +6488,7 @@ pub fn run_with_accepted_step_recovery(
         field_cadence,
         display_selection,
         interrupt_requested,
-        false,
+        initial_texture_snapshot,
         on_step,
         None,
         None,
@@ -6522,9 +6564,10 @@ pub fn run_planned_problem_with_live_preview_and_frozen_stage_context_and_observ
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
     let display_selection = DisplaySelectionState::default;
+    let initial_snapshot = initial_texture_snapshot_requested(problem)?;
     run_planned_problem_with_live_preview_artifact_context(problem, plan, None, until_seconds,
         output_dir, autosave_root, field_cadence, &display_selection, interrupt_requested,
-        false, on_step, None, Some((frozen, source_frozen_plan)), None)
+        initial_snapshot, on_step, None, Some((frozen, source_frozen_plan)), None)
 }
 
 fn live_step_action_with_interrupt<T>(
@@ -9453,6 +9496,27 @@ mod fem_live_control_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_initial_snapshot_requires_a_due_time_evolution_and_excludes_probes() {
+        let mut problem = ProblemIR::bootstrap_example();
+        assert!(initial_texture_snapshot_for_study(&problem, true).unwrap());
+        assert!(!initial_texture_snapshot_for_study(&problem, false).unwrap());
+
+        let sampling = problem.study.sampling().clone();
+        problem.study = fullmag_ir::StudyIR::FieldOnly { sampling };
+        assert!(!initial_texture_snapshot_for_study(&problem, true).unwrap());
+
+        problem = ProblemIR::bootstrap_example();
+        *problem.study.sampling_mut() = fullmag_ir::SamplingIR {
+            outputs: vec![], table_autosave: None, stage_autosave: None,
+        };
+        problem.problem_meta.runtime_metadata.insert(
+            fullmag_ir::STATIC_FIELD_PROBE_KEY.into(),
+            serde_json::json!({"quantity": "H_eff"}),
+        );
+        assert!(!initial_texture_snapshot_for_study(&problem, true).unwrap());
+    }
 
     fn fdm_bloch_slab_path_problem(dz: f64, k: f64) -> serde_json::Value {
         let [dx, dy] = [200e-9_f64, 20e-9];
@@ -13695,11 +13759,31 @@ mod tests {
             !interactive_runtime.contains("FemEngine::NativeGpu => plan.clone()"),
             "interactive FEM GPU runtime must not create native backends from unresolved GPU plans"
         );
-        assert!(
-            interactive_runtime
-                .contains("normalize_fem_plan_signature(&fem_plan_for_native_gpu(plan))"),
-            "interactive FEM GPU runtime plan matching must use the same normalized GPU plan"
-        );
+        // Both native engines share the preview runtime, including a CPU
+        // plan with no explicit device. Reuse must respect the chosen engine.
+        let resolver = interactive_runtime
+            .split_once("fn effective_plan(&self, plan: &FemPlanIR)")
+            .expect("shared native FEM plan resolver")
+            .1
+            .split_once("\n    }")
+            .expect("end of native FEM plan resolver")
+            .0;
+        assert!(resolver.contains("match self.engine"));
+        for branch in [
+            "FemEngine::CpuNative => fem_plan_for_cpu_native(plan)",
+            "FemEngine::NativeGpu => fem_plan_for_native_gpu(plan)",
+        ] {
+            assert!(resolver.contains(branch), "missing native FEM resolver branch {branch}");
+        }
+        for signature in [
+            "normalize_fem_plan_signature(&runtime.effective_plan(plan))",
+            "normalize_fem_runtime_context_signature(&runtime.effective_plan(plan))",
+        ] {
+            assert!(
+                interactive_runtime.contains(signature),
+                "interactive FEM plan matching and continuation must use the resolved plan: {signature}"
+            );
+        }
     }
 
     #[test]

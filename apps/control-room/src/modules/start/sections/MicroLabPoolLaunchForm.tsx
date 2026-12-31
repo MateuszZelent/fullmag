@@ -248,11 +248,11 @@ export function MicroLabPoolLaunchForm({
             <GitFork aria-hidden="true" size={16} />
             <strong>Study Sweep DAG (recommended)</strong>
           </div>
-          <Badge variant="accent">Simulation → Compute Engine</Badge>
+          <Badge variant="accent">Study → Compute Engine</Badge>
         </div>
         <p className="fm-ml-hint">
           Author a Sweep Loop directly in your Study tree, then open{" "}
-          <strong>Simulation → Compute Engine</strong> to preview worker parallelism, run Pilot (#0)
+          <strong>Study → Compute Engine</strong> to preview worker parallelism, run Pilot (#0)
           sizing, pin a shared mesh once, preserve Pipelined Continuation causality, and stream
           results into a unified parametric Zarr cube.
         </p>

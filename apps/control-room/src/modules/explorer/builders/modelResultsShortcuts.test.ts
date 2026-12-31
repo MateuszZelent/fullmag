@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  createAnalysisContextStore,
+  createAnalyzeWorkspaceStore,
+  openAnalyzeForSource,
   type AnalysisSourceCapabilities,
   type OpenAnalyzeForSourceInput,
 } from "@/kernel/analysis";
@@ -11,6 +14,7 @@ import type { ModelTreeSnapshot } from "../explorerTypes";
 import { buildModelTree, flattenExplorerNodes } from "./buildModelTree";
 import {
   buildActiveStudyAnalysisSource,
+  buildOpenAnalyzeInputForLink,
   buildModelResultsShortcutsNode,
   buildStageResultLink,
   MODEL_RESULTS_SHORTCUTS_ROOT_ID,
@@ -323,7 +327,7 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
       byStageId.get("eigen_free")?.contextCommandLabels?.[OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID],
     ).toBe("Open in Analyze → Eigensolve");
 
-    expect(byStageId.get("eigen_disp")?.stageResultLink?.moduleId).toBe("analysis.dispersion");
+    expect(byStageId.get("eigen_disp")?.stageResultLink?.moduleId).toBe("analysis.eigensolve");
     expect(byStageId.get("fmr_sweep")?.stageResultLink).toMatchObject({
       moduleId: "analysis.resonance",
       status: "partial",
@@ -337,7 +341,7 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
       status: "partial",
     });
     expect(byStageId.get("run_zarr")?.stageResultLink).toMatchObject({
-      moduleId: "analysis.postprocess",
+      moduleId: "analysis.time-traces",
       badgeLabel: "512 frames (live) ↗",
       status: "partial",
     });
@@ -351,6 +355,27 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
     expect(
       buildStageResultLink({ index: 0, kind: "relax", stageId: "relax_idle", status: "ready" }),
     ).toBeNull();
+  });
+
+  it.each(["run", "eigenmodes"] as const)("opens a live %s shortcut on its stage without creating a result instance", async (kind) => {
+    const link = buildStageResultLink({
+      index: 1, kind, stageId: "second", status: "completed", resultOutputCount: 6,
+    });
+    expect(link).toBeTruthy();
+    const analyzeWorkspace = createAnalyzeWorkspaceStore();
+    const analysisContext = createAnalysisContextStore();
+    const sessionId = "session-a";
+    const source = buildActiveStudyAnalysisSource({ sessionId, runId: "published" });
+    analyzeWorkspace.registerSource(source);
+    const input = buildOpenAnalyzeInputForLink(link!, { sessionId, runId: source.runId });
+    const opened = await openAnalyzeForSource(input, { analyzeWorkspace, analysisContext });
+    expect(opened.source.id).toBe(source.id);
+    expect(analyzeWorkspace.get().selection).toMatchObject({
+      kind: "solver-result", sourceId: source.id, stageId: "second",
+    });
+    expect(analyzeWorkspace.get().instances).toHaveLength(0);
+    expect(analyzeWorkspace.get().sources).toHaveLength(1);
+    expect(analysisContext.get().focus?.stageId).toBe("second");
   });
 
   it("removes hidden Model -> Object -> Active Analysis Overlay injection", () => {

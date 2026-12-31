@@ -342,7 +342,7 @@ pub(crate) fn execute_direct_minimizer_with_vortex(
         current_stats = accepted_stats;
 
         if let Some(live) = live.as_mut() {
-            let heavy_payload_due = live.field_cadence.heavy_payload_due(current_stats.step);
+            let heavy_payload_due = live.field_cadence.heavy_payload_due_at(current_stats.step, None);
             // The full catalog carries a synchronous m of this step. An extra
             // asynchronous copy would surface on a later, skipped step as an
             // m-only generation without its fields.

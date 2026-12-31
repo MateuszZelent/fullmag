@@ -594,7 +594,7 @@ export function SweepCaseTableSectionHost({
   retentionStride: number;
   storeEquilibriumM: boolean;
   sweepLabel: string;
-  onPreviewCaseIn3D: (row: SweepExpandedCaseRow) => void;
+  onPreviewCaseIn3D?: (row: SweepExpandedCaseRow) => void;
 }) {
   const statePolicy = useMemo<StudyPipelineSweepStatePolicy>(() => {
     if (statePolicyKind === "independent") {

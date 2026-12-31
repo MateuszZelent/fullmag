@@ -238,7 +238,7 @@ class LiveShadowSourceTests(unittest.TestCase):
                 backend._remove_generated_build_output(workspace)
             self.assertEqual((generated / "foreign-output").read_bytes(), b"keep")
 
-    def test_sync_batches_durability_into_one_os_sync_before_ready_marker(self):
+    def test_sync_batches_durability_into_one_syncfs_before_ready_marker(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source"
@@ -264,12 +264,13 @@ class LiveShadowSourceTests(unittest.TestCase):
                     events.append(f"marker:{payload.get('state')}")
                 orig_write_json(path, payload, label)
 
-            def record_sync() -> None:
-                events.append("os.sync")
+            def record_sync(folder) -> None:
+                self.assertEqual(folder, workspace)
+                events.append("syncfs")
 
             with (
                 mock.patch.object(backend.os, "fsync", side_effect=record_fsync),
-                mock.patch.object(backend.os, "sync", side_effect=record_sync, create=True),
+                mock.patch.object(backend, "_sync_workspace_filesystem", side_effect=record_sync, create=True),
                 mock.patch.object(backend, "_write_json", side_effect=record_write_json),
                 mock.patch.object(backend, "_read_git_blobs", return_value={sparse_rel: sparse_data}),
             ):
@@ -282,26 +283,26 @@ class LiveShadowSourceTests(unittest.TestCase):
                     "f" * 64,
                 )
 
-            # Exactly two fsyncs (OWNER_MARKER "preparing" and "ready"), NOT 13 per-file fsyncs,
-            # and one batched os.sync() strictly before flipping the marker to "ready".
-            self.assertEqual(events.count("fsync"), 2)
-            self.assertEqual(events.count("os.sync"), 1)
-            self.assertLess(events.index("marker:preparing"), events.index("os.sync"))
-            self.assertLess(events.index("os.sync"), events.index("marker:ready"))
+            # Two file and two directory fsyncs for publishing both markers,
+            # and one batched syncfs() strictly before flipping the marker to "ready".
+            self.assertEqual(events.count("fsync"), 4)
+            self.assertEqual(events.count("syncfs"), 1)
+            self.assertLess(events.index("marker:preparing"), events.index("syncfs"))
+            self.assertLess(events.index("syncfs"), events.index("marker:ready"))
 
-            # A no-op delta sync with identical content does not trigger os.sync().
+            # A no-op delta sync with identical content does not trigger syncfs().
             events.clear()
             with (
                 mock.patch.object(backend.os, "fsync", side_effect=record_fsync),
-                mock.patch.object(backend.os, "sync", side_effect=record_sync, create=True),
+                mock.patch.object(backend, "_sync_workspace_filesystem", side_effect=record_sync, create=True),
                 mock.patch.object(backend, "_write_json", side_effect=record_write_json),
             ):
                 backend._sync_live_source_tree(
                     source, root / "git-common", workspace, capsule, {}, "f" * 64
                 )
-            self.assertEqual(events.count("os.sync"), 0)
+            self.assertEqual(events.count("syncfs"), 0)
 
-    def test_sync_os_sync_failure_keeps_marker_preparing(self):
+    def test_sync_filesystem_failure_keeps_marker_preparing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source"
@@ -310,7 +311,7 @@ class LiveShadowSourceTests(unittest.TestCase):
             workspace = backend._prepare_workspace(root / "build")
             capsule = _capsule({"src/a.rs": b"hello\n"})
             with mock.patch.object(
-                backend.os, "sync", side_effect=OSError("disk flush failed"), create=True
+                backend, "_sync_workspace_filesystem", side_effect=OSError("disk flush failed"), create=True
             ):
                 with self.assertRaises(backend.BackendBuildError):
                     backend._sync_live_source_tree(

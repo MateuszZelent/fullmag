@@ -679,6 +679,12 @@ impl InteractiveRuntimeHost {
         self.control.enable_command_polling();
     }
 
+    /// Transfer the exact solver from the script loop, without a state upload.
+    pub(super) fn adopt_paused_runtime(&mut self, runtime: fullmag_runner::InteractiveRuntime) {
+        debug_assert!(self.runtime.is_none());
+        self.runtime = Some(runtime);
+    }
+
     pub(super) fn enter_paused(
         &mut self,
         continuation_magnetization: Option<Vec<[f64; 3]>>,

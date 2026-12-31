@@ -366,6 +366,80 @@ fn fdm_multilayer_transfer_realization(
     }))
 }
 
+/// Pack a cell mask once, in x-fast order. The digest covers the packed bytes.
+pub fn packed_fdm_mask(mask: &[bool]) -> serde_json::Value {
+    let mut bytes = vec![0u8; mask.len().div_ceil(8)];
+    for (index, active) in mask.iter().enumerate() {
+        if *active {
+            bytes[index / 8] |= 1 << (index % 8);
+        }
+    }
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    serde_json::json!({
+        "encoding": "lsb0_hex_v1", "cell_count": mask.len(),
+        "bytes_hex": hex, "sha256": format!("{:x}", Sha256::digest(&bytes)),
+    })
+}
+
+/// Sparse runs of nonzero region labels, in x-fast native grid order.
+fn fdm_region_runs(mask: &[u32]) -> Vec<[u64; 3]> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < mask.len() {
+        let id = mask[start];
+        let mut end = start + 1;
+        while end < mask.len() && mask[end] == id { end += 1; }
+        if id != 0 { runs.push([start as u64, (end - start) as u64, u64::from(id)]); }
+        start = end;
+    }
+    runs
+}
+
+/// A self-contained, compact support description for stage-autosave provenance.
+/// Numerical field values remain in the Zarr array.
+pub(crate) fn compact_fdm_texture_layout(layout: &serde_json::Value) -> Option<serde_json::Value> {
+    match layout.get("backend")?.as_str()? {
+        "fdm" => {
+            let active = match layout.get("active_mask_present")?.as_bool()? {
+                false => serde_json::Value::Null,
+                true => {
+                    let raw = layout.get("active_mask")?.as_array()?;
+                    let mask = raw.iter().map(serde_json::Value::as_bool).collect::<Option<Vec<_>>>()?;
+                    packed_fdm_mask(&mask)
+                }
+            };
+            Some(serde_json::json!({
+                "backend": "fdm", "grid_cells": layout.get("grid_cells")?,
+                "cell_size": layout.get("cell_size")?, "origin_m": layout.get("origin_m")?,
+                "periodic_axes": layout.get("periodic_axes")?,
+                "magnetic_object_id": layout.get("magnetic_object_id"),
+                "object_ids": layout.get("object_ids"),
+                "grid_fingerprint": layout.get("grid_fingerprint"),
+                "active_mask_lsb0": active, "region_mask_runs": layout.get("region_mask_runs"),
+                "region_legend": layout.get("region_legend"),
+            }))
+        }
+        "fdm_multilayer" => {
+            let layers = layout.get("layers")?.as_array()?.iter().map(|layer| {
+                Some(serde_json::json!({
+                    "layer_id": layer.get("layer_id")?, "object_id": layer.get("object_id")?,
+                    "native_grid": layer.get("native_grid")?,
+                    "native_cell_size": layer.get("native_cell_size")?,
+                    "native_origin": layer.get("native_origin")?,
+                    "native_grid_fingerprint": layer.get("native_grid_fingerprint")?,
+                    "native_active_mask_lsb0": layer.get("native_active_mask_lsb0"),
+                    "native_region_mask_runs": layer.get("native_region_mask_runs"),
+                    "native_region_legend": layer.get("native_region_legend"),
+                    "value_offset": layer.get("value_offset")?, "value_count": layer.get("value_count")?,
+                }))
+            }).collect::<Option<Vec<_>>>()?;
+            Some(serde_json::json!({"backend": "fdm_multilayer",
+                "periodic_axes": layout.get("periodic_axes")?, "layers": layers}))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn artifact_provenance_json(
     context: &FieldArtifactContext,
     provenance: &crate::types::ExecutionProvenance,
@@ -391,6 +465,9 @@ pub(crate) fn artifact_provenance_json(
         serde_json::to_value(context.execution_mode).expect("execution mode must serialize"),
     );
     object.insert("build_identity".to_string(), build_identity_json());
+    if let Some(layout) = compact_fdm_texture_layout(&context.layout) {
+        object.insert("layout".to_string(), layout);
+    }
     if let Some(resolution) = context.execution_resolution.as_ref() {
         object.insert(
             "execution_resolution".to_string(),
@@ -1186,7 +1263,7 @@ fn thermal_execution_provenance(
 ) -> Option<serde_json::Value> {
     if let BackendPlanIR::FdmMultilayer(ml) = &plan.backend_plan {
         let seed = ml.thermal_seed_config.as_ref()?;
-        let resolved_seed = provenance.random_seed.or(seed.seed);
+        let resolved_seed = provenance.random_seed.or_else(|| seed.resolved_seed());
         let resolved_policy = if resolved_seed.is_some() {
             fullmag_ir::SeedPolicy::Fixed
         } else {
@@ -1196,7 +1273,12 @@ fn thermal_execution_provenance(
             "requested_seed_policy": seed.policy,
             "resolved_seed_policy": resolved_policy,
             "resolved_seed": resolved_seed,
-            "accepted_interval_index": steps.len(),
+            "accepted_interval_index": seed.interval_offset().checked_add(steps.last().map_or(0, |step| step.step)),
+            "generator_version": if provenance.execution_engine.contains("cuda") {
+                "fdm-multilayer-cuda-philox4x32-10-v1"
+            } else {
+                "fdm-multilayer-splitmix64-box-muller-v1"
+            },
         }));
     }
     let (temperature, seed) = match &plan.backend_plan {
@@ -3202,6 +3284,33 @@ pub(crate) fn write_artifacts_with_modal_identity(
     streamed: Option<&ArtifactPipelineSummary>,
     modal_identity: Option<&crate::eigen::FrequencyDomainArtifactIdentity>,
 ) -> std::io::Result<()> {
+    write_artifacts_with_modal_identity_and_thermal_state(
+        output_dir, problem, plan, executed, streamed, modal_identity, None,
+    )
+}
+
+pub(crate) fn write_artifacts_with_thermal_state(
+    output_dir: &Path,
+    problem: &fullmag_ir::ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    executed: &ExecutedRun,
+    streamed: Option<&ArtifactPipelineSummary>,
+    thermal_state: Option<fullmag_ir::ThermalStreamState>,
+) -> std::io::Result<()> {
+    write_artifacts_with_modal_identity_and_thermal_state(
+        output_dir, problem, plan, executed, streamed, None, thermal_state,
+    )
+}
+
+fn write_artifacts_with_modal_identity_and_thermal_state(
+    output_dir: &Path,
+    problem: &fullmag_ir::ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    executed: &ExecutedRun,
+    streamed: Option<&ArtifactPipelineSummary>,
+    modal_identity: Option<&crate::eigen::FrequencyDomainArtifactIdentity>,
+    thermal_state: Option<fullmag_ir::ThermalStreamState>,
+) -> std::io::Result<()> {
     // Under multi-rank MPI execution (OpenMPI/PMIx/PMI), ONLY rank 0 writes
     // shared output-directory artifacts (metadata.json, scalars.csv, Zarr, fields/*)
     // so concurrent ranks never clobber or race on shared files.
@@ -3315,7 +3424,13 @@ pub(crate) fn write_artifacts_with_modal_identity(
             })
         })
         .transpose()?;
-    let thermal = thermal_execution_provenance(plan, accepted_steps, &execution_provenance);
+    let mut thermal = thermal_execution_provenance(plan, accepted_steps, &execution_provenance);
+    if let (Some(value), Some(stream)) = (thermal.as_mut(), thermal_state) {
+        // Interactive rows use a segment-local clock; the backend owns the
+        // accepted thermal cursor across pauses and output schedules.
+        value["resolved_seed"] = serde_json::json!(stream.resolved_seed);
+        value["accepted_interval_index"] = serde_json::json!(stream.next_interval);
+    }
     let spin_torque_provenance = fem_spin_torque_provenance(problem, plan, &execution_provenance);
     let fdm_multilayer_transfer = fdm_multilayer_transfer_realization(plan, &execution_provenance);
     let metadata_execution_provenance = MetadataExecutionProvenance {
@@ -3410,7 +3525,16 @@ pub(crate) fn write_artifacts_with_modal_identity(
             csv_schema,
         )?;
     }
-    write_table_autosave_artifacts(output_dir, problem, &executed.result.steps)?;
+    let table_clock = streamed.and_then(|summary| summary.fem_output_clock).unwrap_or_else(|| {
+        match &plan.backend_plan {
+            BackendPlanIR::Fem(fem) if fem.mechanics.is_none() && fem.magnetoelastic.is_none() => {
+                let end = executed.result.steps.last().map_or(fem.time_stage.start_time_s, |s| s.time);
+                crate::schedules::FieldScheduleClock::for_fem(fem, end)
+            }
+            _ => crate::schedules::FieldScheduleClock::Solver,
+        }
+    });
+    write_table_autosave_artifacts(output_dir, problem, &executed.result.steps, table_clock)?;
     if should_write_solver_diagnostics(plan, execution_provenance.timestep_policy.as_ref()) {
         write_solver_diagnostics_artifacts(
             output_dir,
@@ -4347,6 +4471,8 @@ fn fdm_multilayer_layer_artifact_descriptor(
         "transfer_kind": layer.transfer_kind,
         "total_cell_count": total_cells,
         "active_mask_present": layer.native_active_mask.is_some(),
+        "native_active_mask_lsb0": layer.native_active_mask.as_deref().map(packed_fdm_mask),
+        "native_region_mask_runs": layer.native_region_mask.as_deref().map(fdm_region_runs),
         "active_cell_count": active_cell_count,
         "inactive_cell_count": total_cells.saturating_sub(active_cell_count),
         "value_offset": value_offset,
@@ -6341,6 +6467,7 @@ fn write_table_autosave_artifacts(
     output_dir: &Path,
     problem: &fullmag_ir::ProblemIR,
     steps: &[StepStats],
+    clock: crate::schedules::FieldScheduleClock,
 ) -> std::io::Result<()> {
     let Some(config_ir) = problem.study.sampling().table_autosave.as_ref() else {
         return Ok(());
@@ -6362,10 +6489,13 @@ fn write_table_autosave_artifacts(
     let mut store = crate::table_autosave::TableStore::new(config);
     for step in steps {
         store
-            .append_if_due(step)
+            .append_if_due_on_clock(step, clock)
             .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
     }
-    if matches!(problem.study, fullmag_ir::StudyIR::Relaxation { .. }) {
+    if matches!(
+        problem.study,
+        fullmag_ir::StudyIR::Relaxation { .. } | fullmag_ir::StudyIR::TimeEvolution { .. }
+    ) {
         if let Some(final_step) = steps.last() {
             store
                 .append_final_if_needed(final_step)
@@ -7345,6 +7475,13 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                 "total_cell_count": total_cells,
                 "active_mask_present": fdm.active_mask.is_some(),
                 "active_mask": fdm.active_mask.as_ref().map(|mask| mask.as_slice()),
+                "magnetic_object_id": fdm.grid_certificate.as_ref().and_then(|c| c.magnetic_object_id.as_ref()),
+                "object_ids": fdm.grid_certificate.as_ref().map(|c| &c.object_ids),
+                "periodic_axes": fdm.periodicity.as_ref()
+                    .map(|pbc| pbc.axes.map(|axis| matches!(axis, fullmag_ir::AxisBoundary::Periodic)))
+                    .unwrap_or([false; 3]),
+                "region_mask_runs": fdm_region_runs(&fdm.region_mask),
+                "region_legend": fdm.grid_certificate.as_ref().map(|c| &c.region_legend),
                 "active_cell_count": active_cell_count,
                 "inactive_cell_count": inactive_cell_count,
                 "active_fraction": if total_cells > 0 {
@@ -7405,6 +7542,9 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                     "mode": ml.mode,
                     "common_cells": ml.common_cells,
                     "layer_count": ml.layers.len(),
+                    "periodic_axes": ml.periodicity.as_ref()
+                        .map(|pbc| pbc.axes.map(|axis| matches!(axis, fullmag_ir::AxisBoundary::Periodic)))
+                        .unwrap_or([false; 3]),
                     "layers": layers,
                     "planner_summary": ml.planner_summary,
                 }),
@@ -12350,13 +12490,21 @@ mod tests {
         let qualification: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("qualification.json")).unwrap()).unwrap();
         let identity = &qualification["timestep_qualification"];
-        assert_eq!(identity["validation_state"], "unvalidated");
         assert_eq!(
             identity["qualification_registry_version"],
             "fullmag.llg_timestep_qualification_registry.v1"
         );
-        assert!(identity.get("qualification_artifact_sha256").is_none());
-        assert!(identity.get("validated_scope").is_none());
+        if let Some((inputs, artifact)) = crate::timestep_qualification::compiled_binding() {
+            assert_eq!(identity["validation_state"], "algebra_validated");
+            assert_eq!(identity["qualification_artifact_sha256"], artifact);
+            assert_eq!(identity["runtime_source_inputs_sha256"], inputs);
+            assert_eq!(identity["validated_scope"]["algebra_scope"],
+                "rk45_macrospin_tableau_and_observed_order.v1");
+        } else {
+            assert_eq!(identity["validation_state"], "unvalidated");
+            assert!(identity.get("qualification_artifact_sha256").is_none());
+            assert!(identity.get("validated_scope").is_none());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -13907,6 +14055,28 @@ mod tests {
         assert_eq!(layout["active_cell_count"], 4);
         assert_eq!(layout["inactive_cell_count"], 4);
         assert_eq!(layout["active_fraction"], serde_json::json!(0.5));
+    }
+
+    #[test]
+    fn fdm_texture_layout_preserves_magnetic_owner_mask_and_periodicity() {
+        let mut plan = test_execution_plan(Some(vec![true, false, true, true, false, false, false, true]));
+        let BackendPlanIR::Fdm(fdm) = &mut plan.backend_plan else { panic!("FDM fixture") };
+        let certificate = fdm.grid_certificate.as_mut().unwrap();
+        certificate.object_ids = vec!["conductor".into(), "film".into()];
+        certificate.magnetic_object_id = Some("film".into());
+        fdm.region_mask = vec![1, 0, 0, 1, 0, 0, 0, 0];
+        fdm.periodicity = Some(fullmag_ir::FdmPeriodicityIR {
+            axes: [fullmag_ir::AxisBoundary::Periodic, fullmag_ir::AxisBoundary::Open, fullmag_ir::AxisBoundary::Open],
+            demag: fullmag_ir::FdmDemagPeriodicityIR::Open,
+            image_counts: None,
+        });
+        let layout = field_layout(&plan);
+        let compact = compact_fdm_texture_layout(&layout).unwrap();
+        assert_eq!(compact["magnetic_object_id"], "film");
+        assert_eq!(compact["periodic_axes"], serde_json::json!([true, false, false]));
+        assert_eq!(compact["active_mask_lsb0"]["bytes_hex"], "8d");
+        assert_eq!(compact["region_mask_runs"], serde_json::json!([[0, 1, 1], [3, 1, 1]]));
+        assert!(compact.get("active_mask").is_none());
     }
 
     #[test]

@@ -60,6 +60,28 @@ def test_stripe_example_replays_without_external_magnetization(tmp_path):
     assert restored_ir["magnets"][0]["initial_magnetization"] == original_ir["magnets"][0]["initial_magnetization"]
 
 
+def test_antidot_tutorial_waits_for_compute_and_matches_batch_study(tmp_path):
+    repo = Path(__file__).resolve().parents[3]
+    example = repo / "public_docs/site/_static/examples/tutorials/bdmm-antidot/model.py"
+    batch = repo / "examples/validation/bdmm_fem_antidot.py"
+    tutorial, _ = load_stage(tmp_path / "model.py", example.read_text(encoding="utf-8"))
+    reference, _ = load_stage(tmp_path / "batch.py", batch.read_text(encoding="utf-8"))
+
+    flags = tutorial.pipeline_base_problem().runtime_metadata
+    assert flags["interactive_session_requested"] is True
+    assert flags["wait_for_solve"] is True
+    assert [stage.stage_id for stage in tutorial.stages] == ["relax", "antidot_bloch"]
+    for actual, expected in zip(tutorial.stages, reference.stages, strict=True):
+        assert actual.stage_id == expected.stage_id
+        # Only the launch controls differ. Compare both stages including outputs.
+        pair = [s.problem.to_ir(include_geometry_assets=False) for s in (actual, expected)]
+        for ir in pair:
+            metadata = ir["problem_meta"]["runtime_metadata"]
+            metadata.pop("interactive_session_requested", None)
+            metadata.pop("wait_for_solve", None)
+        assert pair[0] == pair[1]
+
+
 def test_bdmm_ir_and_scene_export(tmp_path):
     loaded, stage = load_stage(tmp_path / "input.py", SCRIPT)
     assert stage["operator"] == {

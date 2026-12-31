@@ -56,6 +56,7 @@ import {
   hasPublishedFemMeshEvidence,
   isRunPerformanceObservationBusyError,
   readyCommandResourceData,
+  completedResponseSweepRefresh,
   frequencyDomainJsonArtifactRevision,
   frequencyDomainManifestRevision,
   frequencyDomainSweepProgressRevision,
@@ -1074,6 +1075,9 @@ describe("study runtime command resource bundles", () => {
     const baseRevision = frequencyDomainSweepProgressRevision(baseProgress);
 
     expect(
+      frequencyDomainSweepProgressRevision({ ...baseProgress, state: "cancelled" }),
+    ).not.toBe(baseRevision);
+    expect(
       frequencyDomainSweepProgressRevision({
         ...baseProgress,
         written_frequency_point_artifacts: 2,
@@ -1454,6 +1458,43 @@ describe("study runtime command resource bundles", () => {
       })?.runId,
     ).toBe("run-current");
   });
+
+  it.each(["frequency_response", "flat_frequency_response"])(
+    "refreshes the scoped sweep once per %s publication, even after the active stage moves on",
+    (kind) => {
+      const stage = {
+        index: 0, stage_id: "rf", kind, status: "completed", converged: true,
+        completed_at_unix_ms: 1234,
+      };
+      const scope = { sessionId: "one", sessionEpoch: "1", requestScopeEpoch: "api:2" };
+      const execution: StageExecutionResource = {
+        revision: 5, run_id: "run", runtime_state: "completed",
+        session_id: scope.sessionId, session_epoch: scope.sessionEpoch,
+        request_scope_epoch: scope.requestScopeEpoch,
+        active_stage_index: null, active_stage_kind: null,
+        completed_stage_indexes: [0], stage_statuses: ["completed"], stages: [stage], total_stages: 1,
+      };
+      const refresh = (patch: Partial<StageExecutionResource>) =>
+        completedResponseSweepRefresh({ ...execution, ...patch }, scope);
+      const published = refresh({});
+      expect(published?.resourceKey).toBe(
+        "session=one&epoch=1&request_scope_epoch=api%3A2|" +
+          ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH,
+      );
+      expect(refresh({ revision: 6 })).toEqual(published);
+      expect(refresh({ run_id: "next" })?.revision).not.toEqual(published?.revision);
+      expect(refresh({ stages: [{ ...stage, completed_at_unix_ms: 5678 }] })?.revision)
+        .not.toEqual(published?.revision);
+      for (const status of ["pending", "running", "cancelled", "failed"]) {
+        expect(refresh({ stages: [{ ...stage, status }] })).toBeNull();
+      }
+      expect(refresh({ stages: [{ ...stage, kind: "relax" }] })).toBeNull();
+      expect(refresh({ session_id: "old" })).toBeNull();
+      expect(refresh({ session_epoch: "old" })).toBeNull();
+      expect(refresh({ request_scope_epoch: "old" })).toBeNull();
+      expect(refresh({ run_id: "" })).toBeNull();
+    },
+  );
 
   it(
     "matches stage execution only to the exact session, epoch, and run tuple",

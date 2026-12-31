@@ -196,7 +196,7 @@ class KernelEvidenceTests(unittest.TestCase):
     def test_root_payload_read_is_exact_whitelisted_system_file_and_metadata(self):
         raw, row, _ = self.layer_payload_fixture()
         metadata = SimpleNamespace(st_mode=row["mode"], st_uid=0, st_gid=0, st_size=len(raw))
-        with patch.object(recovery, "regular", return_value=raw) as reader, patch.object(Path, "stat", return_value=metadata), \
+        with patch.object(recovery, "regular", return_value=raw) as reader, patch.object(Path, "lstat", return_value=metadata), \
              patch.object(recovery.os, "geteuid", return_value=0):
             self.assertEqual(recovery.guest_layer_payload(row), raw)
         reader.assert_called_once_with(Path(row["path"]), recovery.MAX_BYTES, allow_empty=True)
@@ -220,7 +220,7 @@ class KernelEvidenceTests(unittest.TestCase):
             metadata = SimpleNamespace(st_mode=row["mode"], st_uid=row["uid"], st_gid=row["gid"], st_size=row["size"])
             with self.subTest(owner=row["uid"], reader=reader_uid), \
                  patch.object(recovery.os, "geteuid", return_value=reader_uid), \
-                 patch.object(Path, "stat", return_value=metadata), \
+                 patch.object(Path, "lstat", return_value=metadata), \
                  patch.object(recovery, "file_sha", return_value="a" * 64) as hasher:
                 self.assertEqual(recovery.guest_layer_hash(row), "a" * 64)
                 hasher.assert_called_once_with(Path(row["path"]))

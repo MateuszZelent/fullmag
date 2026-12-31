@@ -1,5 +1,9 @@
 # Development Fullmaga z danymi builda w Dockerze
 
+> Aktualizacja z 30 grudnia 2026 r. Dla Podmana i Dockera obowiązuje
+> [procedura wycofania cache i zachowania control](shared-build-storage.md#retencja-i-zakończenie-pracy).
+> [Raport P0–P4](../architecture/fullmag-dev-storage-progress.md) podaje zmierzone wartości i otwarte bramki.
+
 Codzienny build używa grupy Compose wybranego checkoutu. Stały `backend`
 kompiluje aplikację i uruchamia API oraz runtime; `frontend` obsługuje Next/HMR.
 Obrazy zależności i helperów przygotowuje BuildKit w tym samym projekcie.
@@ -172,7 +176,14 @@ Może technicznie zmieniać również inne jego pliki. Główny checkout nie mo�
 zostać wybrany jako writable alias. Zmiana grantu wymaga odtworzenia usług;
 `docker-dev` wybiera kontrolowaną ścieżkę odtworzenia i zachowuje wolumeny.
 
-Na Linux/WSL launcher nadaje UID 65532 dostęp POSIX ACL wyłącznie do katalogów wewnątrz jawnie wybranego podkatalogu. Zachowuje dotychczasowe efektywne uprawnienia innych użytkowników i grup oraz właścicieli; pliki źródeł i wyników nie są przepisywane. Domyślne ACL zapewniają operatorowi dostęp do nowych wyników kontenera. Dowiązania, obca własność bez gotowego grantu, zagnieżdżone dane Git i przekroczenie limitu drzewa powodują odmowę przed startem usług. Nie jest to grant na cały checkout.
+Na Linux/WSL launcher nadaje dostęp POSIX ACL wyłącznie do katalogów wewnątrz
+jawnie wybranego podkatalogu. W rootless Podmanie obie usługi korzystają
+z przestrzeni użytkowników silnika (`userns_mode: host`). Launcher sprawdza
+to ustawienie i użytkownika `65532:65532` przed nadaniem uprawnień oraz
+w końcowej konfiguracji Compose. Dodatkowe mapowanie, np. `keep-id`,
+zmieniłoby użytkownika, któremu należy nadać dostęp. Launcher nadaje dostęp
+hostowemu odpowiednikowi kontenerowego UID 65532. Nieznane lub nakładające się zakresy zatrzymują operację przed
+zapisem uprawnień. Zachowuje dotychczasowe efektywne uprawnienia innych użytkowników i grup oraz właścicieli; pliki źródeł i wyników nie są przepisywane. Domyślne ACL zapewniają operatorowi dostęp do nowych wyników kontenera. Dowiązania, obca własność bez gotowego grantu, zagnieżdżone dane Git i przekroczenie limitu drzewa powodują odmowę przed startem usług. Nie jest to grant na cały checkout.
 
 Przed przyjęciem skryptu backend sprawdza zapis i usunięcie własnego pliku kontrolnego w faktycznych katalogach wyjścia i scratch objętych aliasem. Błąd zwraca `docker_startup_output_mapping_invalid` przed publikacją placeholdera aktywacji i RunIntent; launcher rozpoznaje go jako odrzucenie, bez powtórnego POST. Ten punktowy test nie gwarantuje późniejszego zapisu po zmianie praw lub zapełnieniu dysku.
 
@@ -624,6 +635,24 @@ ID/konfiguracji oraz ponownego sprawdzenia inkarnacji przed operacją i po niej.
 Dla zgodnej konfiguracji uruchamia ten sam kontener bez zmiany seeda i zależności;
 osobny receipt `frontend-recovery` potwierdza odzyskanie procesu UI.
 
+Przy obserwacji zakończonego przebiegu po odtworzeniu sesji użyj wyłącznie
+zwykłego wznowienia z wcześniejszymi identyfikatorami, bez skryptu.
+Z katalogu właściwego worktree wykonaj poniższą receptę.
+
+```sh
+just docker-dev-resume "$attempt" "$config_sha256" "$PWD" "$port"
+```
+
+Ten wariant wymaga prywatnego tmpfs właściciela frontendu i dowodu
+zakończenia procesu UI z powodu braku pamięci. Pod blokadą grupa sprawdza,
+czy API nadal udostępnia sesję, wynik końcowy i rewizję sceny z dokumentu
+`installed-<api>.json` przypisanego do oryginalnego dowodu odtworzenia.
+Kontrola jest powtarzana po starcie UI. Zmiana sesji przed próbą blokuje
+start, a rozbieżność po starcie uniemożliwia uznanie operacji za udaną.
+Podman może wymagać wywołania testu zdrowia usługi przez launcher.
+Przed kontynuacją sprawdź stan `frontend-recovery`, czas startu backendu,
+tę samą sesję oraz bieżący wynik. Nie wykonuj ponownie Solve.
+
 Starszy frontend bez prywatnego tmpfs właściciela nie jest uruchamiany ponownie.
 Launcher wymaga już przygotowanego obrazu zgodnego z bieżącą receptą oraz
 zweryfikowanego łańcucha receiptów toolchain → development → backend. Opisana
@@ -656,6 +685,14 @@ Wywołanie z `--request <control-relative-path> --request-sha256 <sha256>`
 domyślnie wykonuje preview; jawne `--apply` zatwierdza wyłącznie
 `failed-confirmed` pod blokadą i CAS. Receipty zachowują nieznany status wyjścia
 producenta, a dalszy start lub odtworzenie usług przechodzi własne bramki.
+
+W Podmanie po restarcie hosta kod 0 przy zerowym `FinishedAt` może oznaczać
+utratę informacji o zakończeniu. Dla `starting-services` kontroler wymaga wtedy
+tego samego magazynu i uprawnień, zmienionej sesji, obu startów sprzed bieżącego
+rozruchu, zgodnej rezerwacji i braku pierwotnego kontenera pomocniczego.
+Sprawdza też log rozpoczęcia kompilacji, pustą sesję oraz brak publikacji i API.
+Zapisuje nieznane kody wyjścia. Po zmianie dowodu między podglądem i zatwierdzeniem
+operacja zostaje zablokowana. Nie usuwaj ręcznie blokady ani rezerwacji.
 
 Jeżeli kompilacja zakończyła się poprawnie, ale proces uruchamiający został
 przerwany, backend może zakończyć się kodem 2 podczas oczekiwania na dopuszczenie
@@ -1167,6 +1204,13 @@ Zapas swapu ponad RAM pozostaje taki sam. Budżet nie może przekraczać pojemno
 Docker VM, a planowana różnica RAM musi pozostawić co najmniej 16 GiB
 aktualnie dostępnej pamięci. Sam limit nie rezerwuje pamięci ani CPU dla runu.
 
+W rootless Podmanie po uruchomieniu usług launcher czyta stan
+`starting-services`. Porównuje zapis silnika, oryginalny kontener,
+czas jego startu, polecenie kontrolera oraz bieżącą rewizję rezerwacji
+miejsca. Brak któregoś dowodu blokuje operację. Przed wstrzymaniem procesu
+ponownie sprawdza zapas RAM. Rezerwacja miejsca na dysku i dostępność
+RAM są niezależnymi warunkami.
+
 Kontener, obraz, sesje, dane, cache i pierwotne receipty pozostają zachowane.
 Nowy receipt jest zapisywany pod `development/attempts/<uuid>/resource-increases`.
 Profil `backend/resource-budget.json` wskazuje surowy hash tego receipt i jest
@@ -1441,11 +1485,22 @@ lokalnego immutable image ID; wrapper sprawdza także przypiętego rodzica
 oraz etykiety obrazu. Brak zgodnego cache powoduje świeży pomiar i wymaga
 pełnych 32 GiB przed BuildKit. Niższy budżet nie dotyczy operacji development.
 
-Na zimnym hoście brakujący obraz helpera jest pobierany przed uruchomieniem
-helpera control volume. Windows sprawdza przed pobraniem fizyczny backing
-volume; Linux/WSL nie ma jeszcze w tym momencie obrazu pozwalającego zmierzyć
-system plików Docker VM. Po pobraniu pełny pomiar poprzedza budowę. Ta granica
-pre-pull pozostaje jawna; nie jest dowodem miejsca w VM przed pierwszym pull.
+Na zimnym hoście obraz pomocniczy musi być dostępny przed pomiarem
+wolumenu control. Dla rootless Podmana launcher sprawdza system plików
+`graphRoot` przed pobraniem tego obrazu i przed rzeczywistą budową obrazów.
+Porównuje tożsamość magazynu i otwartego katalogu. Z liczników silnika
+oraz liczby bloków dostępnych dla użytkownika przyjmuje mniejszą wartość.
+Wymaga co najmniej 32 GiB i 256 dostępnych inode. Brak spójnego pomiaru
+zatrzymuje tę operację. Sprawdzenie trafienia lokalnego obrazu nie wymaga
+nowego transferu. Potwierdzenie podaje `podman_graph_before_pull` po
+zimnym pobraniu oraz `filesystem_before_build.podman_graph_root` przy
+budowaniu obrazu. Próba odrzucona przed pobraniem nie tworzy wolumenu.
+
+Ten pomiar nie określa zużycia samych obrazów ani miejsca w niezależnym
+katalogu tymczasowym, w innym magazynie lub na nośniku nadrzędnym WSL.
+Dla Docker Desktop na Windows osobny odczyt przed pobraniem obejmuje
+fizyczny nośnik danych. W ścieżce Docker Desktop z Linux/WSL pomiar
+wewnątrz VM jest możliwy dopiero po uzyskaniu obrazu pomocniczego.
 
 Log Make i next.log mają limit 64 MiB; nadmiar trafia do ograniczonego drivera
 Docker `local` (3 pliki po 10 MB na usługę). Pełny next.log wymaga jawnego
@@ -1463,6 +1518,18 @@ Nie ma automatycznego globalnego GC BuildKit, starych obrazów ani nieaktywnych
 grup. Ich usunięcie wymaga osobnego planu właścicieli/referencji i autoryzacji.
 Samo usunięcie kontenera nie odzyskuje wolumenów ani fizycznego VHDX.
 
+W aktywnej grupie Podmana polecenie
+`just docker-dev-control-checks "$PWD" storage-lifecycle` uruchamia w backendzie
+testy kontraktów magazynu. Krótsze zakresy to `storage-p0` dla ochrony danych
+i zamknięcia grup, `storage-p1` dla rozmiaru pakietów, `storage-p2` dla trafień
+cache, `storage-p3` dla rezerwacji i retencji oraz `storage-p4` dla zapisów
+i artefaktów testów. Zakres `all` uwzględnia te moduły bez powtórzeń.
+Każdy zakres ma osobny wynik `verification/interpreted-<zakres>-checks.json`.
+Podman rezerwuje 32 GiB na operację weryfikacji, również dla testów w trybie
+offline. Utrata potwierdzenia zakończenia procesu w kontenerze zachowuje
+rezerwację. Próby wielu grup i awarii wymagają osobnego
+[izolowanego magazynu Podmana](../architecture/fullmag-dev-storage-progress.md).
+
 `just docker-dev-control-checks <source>` w domyślnym zakresie uruchamia
 interpretowane regresje launcherów w istniejącym backendzie. Zakres
 `live-observation-contracts` kompiluje i wykonuje w tym samym backendzie testy
@@ -1471,12 +1538,26 @@ blokadą buildu i w prywatnym targetcie weryfikacji. Polecenie oraz hashe źród
 są zapisane w receipcie; test używa wyłączonych danych debug i incremental.
 Wynik potwierdza wykonanie testów źródeł kanału live. Publikacja nowego pakietu i sprawdzenie
 aktualizacji pól/statusu w przeglądarce wymagają osobnych dowodów runtime.
+Zakres `just docker-dev-control-checks <source> fem-lagrange-cpu-sweep-contracts`
+wykonuje dwa testy natywne FEM CPU z funkcją `fem-native`. Sprawdza zgodność
+przebiegu z osobnymi rozwiązaniami i zatrzymanie oraz ochronę niepełnej publikacji.
+Wymaga zdrowego backendu, czystego commita i zgodnego pakietu. Receipty zachowują
+tożsamość bibliotek i wyniki obu dokładnie wskazanych testów.
+
 Zakres `fdm-cuda-single-layer` uruchamia w stałym backendzie dwie regresje
 na GPU. Sprawdza kształt FFT, zgodność pola i energii z referencją CPU oraz
 pamięć podglądu i pełne snapshoty pola. Wymaga zdrowego backendu, czystego
 commita i zgodnego pakietu. Polecenie
 `just docker-dev-control-checks <source> fdm-cuda-single-layer`
 zapisuje tożsamość pakietu, urządzenia i wyniki w wolumenie grupy.
+
+Polecenie `just docker-dev-control-checks <source> analyze-model-contracts`
+sprawdza modele analityczne w Rust, buduje rozszerzenie PyO3 w prywatnym katalogu
+testów backendu i porównuje jego wyniki z odpowiedziami działającego API v2.
+Wymaga czystego commita i zgodnego pakietu przed testami i po nich.
+Pominięcie testu Pythona przerywa weryfikację. Wynik dotyczy modeli
+analitycznych. Wykonanie solverów FDM i FEM oraz kontrola widoków w przeglądarce
+mają oddzielne testy.
 
 Zakres `just docker-dev-control-checks <source> static-field-probes` sprawdza
 odczyty w zadanym stanie bez kroku integratora. Weryfikuje tożsamość bibliotek

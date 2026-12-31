@@ -2,6 +2,7 @@
 //! binary `FMTB.v1` payload blocks, and verified OOXML `.pptx` report generation/download.
 
 use std::fs;
+use std::path::Path as FsPath;
 use std::sync::Arc;
 
 use axum::{
@@ -13,10 +14,7 @@ use axum::{
 };
 
 use crate::{
-    analysis::{
-        texture_jobs::{sha256_hex_bytes, FMTB_CODEC_V1},
-        texture_support::{extract_verified_fdm_object_support, extract_verified_fem_object_support},
-    },
+    analysis::texture_jobs::{sha256_hex_bytes, TextureJobScope, FMTB_CODEC_V1},
     error::ApiError,
     router_v2::handlers::{
         data::field_resolution::is_fdm_snapshot,
@@ -35,10 +33,155 @@ fn etag_matches(headers: &HeaderMap, expected_etag: &str) -> bool {
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .any(|item| item == "*" || item == expected_etag || item.trim_start_matches("W/") == expected_etag)
+            raw.split(',').map(str::trim).any(|item| {
+                item == "*"
+                    || item == expected_etag
+                    || item.trim_start_matches("W/") == expected_etag
+            })
         })
+}
+
+struct AuthoredTextureStream {
+    execution_stage: String,
+    authored_stage: String,
+    monitors: Vec<fullmag_ir::TextureMonitorIR>,
+    completed: bool,
+}
+
+impl AuthoredTextureStream {
+    fn matches_stage(&self, stage: &str) -> bool {
+        self.execution_stage == stage || self.authored_stage == stage
+    }
+}
+
+fn read_authored_texture_streams(
+    root: &FsPath,
+    run: &str,
+) -> anyhow::Result<Vec<AuthoredTextureStream>> {
+    let mut result = Vec::new();
+    for (dir, identity, monitors, completed) in
+        crate::accepted_texture_spool::authored_streams(root, run)?
+    {
+        let authored_stage =
+            crate::accepted_texture_spool::stream_authored_stage_id(&dir, &identity)?
+                .unwrap_or_else(|| identity.stage_id.clone());
+        if authored_stage.trim().is_empty() || identity.stage_id.trim().is_empty() {
+            anyhow::bail!("accepted texture stream has no stage identity");
+        }
+        result.push(AuthoredTextureStream {
+            execution_stage: identity.stage_id,
+            authored_stage,
+            monitors,
+            completed,
+        });
+    }
+    Ok(result)
+}
+
+fn texture_monitor_stage<'a>(
+    streams: &[AuthoredTextureStream],
+    stream: &'a AuthoredTextureStream,
+    monitor_id: &str,
+) -> Result<&'a str, ApiError> {
+    let alias_count = streams
+        .iter()
+        .filter(|s| {
+            s.authored_stage == stream.authored_stage
+                && s.monitors.iter().any(|m| m.monitor_id == monitor_id)
+        })
+        .count();
+    if alias_count <= 1 {
+        return Ok(&stream.authored_stage);
+    }
+    let execution_count = streams
+        .iter()
+        .filter(|s| {
+            s.execution_stage == stream.execution_stage
+                && s.monitors.iter().any(|m| m.monitor_id == monitor_id)
+        })
+        .count();
+    if execution_count != 1
+        || streams.iter().any(|s| {
+            s.execution_stage == stream.authored_stage
+                && s.monitors.iter().any(|m| m.monitor_id == monitor_id)
+        })
+    {
+        return Err(ApiError::conflict_with_code(
+            "texture_monitor_ambiguous",
+            "Texture execution stage is ambiguous",
+        ));
+    }
+    Ok(&stream.execution_stage)
+}
+
+fn select_authored_texture_monitor<'a>(
+    streams: &'a [AuthoredTextureStream],
+    monitor_id: &str,
+    stage: Option<&str>,
+) -> Result<Option<(&'a AuthoredTextureStream, &'a fullmag_ir::TextureMonitorIR)>, ApiError> {
+    let mut matches = streams
+        .iter()
+        .filter(|s| stage.is_none_or(|id| s.matches_stage(id)))
+        .flat_map(|s| {
+            s.monitors
+                .iter()
+                .filter(move |m| m.monitor_id == monitor_id)
+                .map(move |m| (s, m))
+        });
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(ApiError::conflict_with_code(
+            "texture_monitor_ambiguous",
+            "Specify the exact authored or execution stage_id",
+        ));
+    }
+    Ok(first)
+}
+
+// A live subscription takes precedence over an idle spool declaration for the
+// same stage. Only an unambiguous unscoped subscription may acquire an alias.
+fn merge_texture_monitor_summary(
+    monitors: &mut Vec<LiveTextureMonitorSummaryV2>,
+    summary: LiveTextureMonitorSummaryV2,
+    execution_stage: Option<&str>,
+    allow_unscoped: bool,
+) -> Result<(), ApiError> {
+    let stage = summary.stage_id.as_deref();
+    let matches: Vec<_> = monitors
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.monitor_id == summary.monitor_id
+                && (m.stage_id.as_deref() == stage
+                    || execution_stage.is_some_and(|id| m.stage_id.as_deref() == Some(id))
+                    || (allow_unscoped && m.stage_id.is_none()))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if matches.len() > 1 {
+        return Err(ApiError::conflict_with_code(
+            "texture_monitor_ambiguous",
+            "Multiple matching texture monitors",
+        ));
+    }
+    if let Some(&index) = matches.first() {
+        let existing = &mut monitors[index];
+        if existing.object_id.is_some()
+            && summary.object_id.is_some()
+            && existing.object_id != summary.object_id
+        {
+            return Err(ApiError::conflict_with_code(
+                "texture_object_mismatch",
+                "Texture monitor targets a different object",
+            ));
+        }
+        if stage.is_some() {
+            existing.stage_id = summary.stage_id;
+        }
+    } else {
+        monitors.push(summary);
+    }
+    Ok(())
 }
 
 #[utoipa::path(
@@ -71,7 +214,7 @@ pub async fn get_live_textures_analysis(
     let mesh_rev = is_fem.then(|| snapshot.mesh_revision.max(1));
     let dom_gen = domain_generation_id(&snapshot).to_string();
 
-    let resource = state.live_textures.snapshot_live_resource(
+    let mut resource = state.live_textures.snapshot_live_resource(
         &req_ctx.session_id,
         req_ctx.session_epoch,
         &snapshot,
@@ -79,7 +222,270 @@ pub async fn get_live_textures_analysis(
         mesh_rev,
         dom_gen,
     );
+    let mut represented = std::collections::BTreeMap::<(String, String), Option<String>>::new();
+    if let Some(root) = state.submit_store_root.clone() {
+        let run = snapshot.session.run_id.clone();
+        let streams =
+            tokio::task::spawn_blocking(move || read_authored_texture_streams(&root, &run))
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?
+                .map_err(|e| {
+                    ApiError::internal(format!("read authored texture monitors: {e:#}"))
+                })?;
+        for stream in &streams {
+            for monitor in &stream.monitors {
+                // Expanded executions can share an authored alias. In that case
+                // expose the durable execution IDs and never merge by alias alone.
+                let same_alias_count = streams
+                    .iter()
+                    .filter(|s| {
+                        s.authored_stage == stream.authored_stage
+                            && s.monitors
+                                .iter()
+                                .any(|m| m.monitor_id == monitor.monitor_id)
+                    })
+                    .count();
+                if same_alias_count > 1 {
+                    let same_execution_count = streams
+                        .iter()
+                        .filter(|s| {
+                            s.execution_stage == stream.execution_stage
+                                && s.monitors
+                                    .iter()
+                                    .any(|m| m.monitor_id == monitor.monitor_id)
+                        })
+                        .count();
+                    if same_execution_count > 1
+                        || resource.monitors.iter().any(|m| {
+                            m.monitor_id == monitor.monitor_id
+                                && m.stage_id.as_deref() == Some(stream.authored_stage.as_str())
+                        })
+                    {
+                        return Err(ApiError::conflict_with_code(
+                            "texture_monitor_ambiguous",
+                            "Multiple executions share an unqualified texture monitor stage",
+                        ));
+                    }
+                }
+                let display_stage = texture_monitor_stage(&streams, stream, &monitor.monitor_id)?;
+                let declaration = (monitor.monitor_id.clone(), stream.authored_stage.clone());
+                if let Some(object) = represented.get(&declaration) {
+                    if object.is_some()
+                        && monitor.object_id.is_some()
+                        && object != &monitor.object_id
+                    {
+                        return Err(ApiError::conflict_with_code(
+                            "texture_object_mismatch",
+                            "Texture monitor targets a different object",
+                        ));
+                    }
+                }
+                represented.insert(declaration, monitor.object_id.clone());
+                let unscoped_unique = streams
+                    .iter()
+                    .filter(|s| {
+                        s.monitors
+                            .iter()
+                            .any(|m| m.monitor_id == monitor.monitor_id)
+                    })
+                    .count()
+                    == 1;
+                if !unscoped_unique
+                    && resource
+                        .monitors
+                        .iter()
+                        .any(|m| m.monitor_id == monitor.monitor_id && m.stage_id.is_none())
+                {
+                    return Err(ApiError::conflict_with_code(
+                        "texture_monitor_ambiguous",
+                        "Unscoped texture subscription matches multiple stages",
+                    ));
+                }
+                let support: TextureSupportRequestV2 = serde_json::from_value(
+                    serde_json::to_value(&monitor.support)
+                        .map_err(|e| ApiError::internal(e.to_string()))?,
+                )
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+                let summary = LiveTextureMonitorSummaryV2 {
+                    monitor_id: monitor.monitor_id.clone(),
+                    name: monitor.name.clone(),
+                    stage_id: Some(display_stage.to_owned()),
+                    object_id: monitor.object_id.clone(),
+                    support,
+                    every_s: monitor.every_s,
+                    storage_policy: serde_json::from_value(
+                        serde_json::to_value(monitor.storage_policy).unwrap(),
+                    )
+                    .unwrap(),
+                    texture_family: serde_json::from_value(
+                        serde_json::to_value(monitor.texture_family).unwrap(),
+                    )
+                    .unwrap(),
+                    requested_analysis_device: serde_json::from_value(
+                        serde_json::to_value(monitor.analysis_device).unwrap(),
+                    )
+                    .unwrap(),
+                    resolved_analysis_device: TextureAnalysisDeviceV2::Cpu,
+                    status: if stream.completed {
+                        LiveTextureMonitorStatusV2::Completed
+                    } else {
+                        LiveTextureMonitorStatusV2::Idle
+                    },
+                    latest_frame_id: None,
+                    latest_sequence: None,
+                    latest_source_step: None,
+                    latest_source_time_s: None,
+                    lag_frames: 0,
+                    lag_s: 0.0,
+                    dropped_frame_count: 0,
+                    gap_count: 0,
+                    active_track_count: 0,
+                    segment_id: 1,
+                    warnings: vec![],
+                };
+                let execution_alias =
+                    (same_alias_count == 1).then_some(stream.execution_stage.as_str());
+                merge_texture_monitor_summary(
+                    &mut resource.monitors,
+                    summary,
+                    execution_alias,
+                    unscoped_unique,
+                )?;
+            }
+        }
+    }
+    if let Some(scene) = snapshot.scene_document.as_ref() {
+        for monitor in &scene.monitors.textures {
+            if let Some(stage) = monitor.stage_id.as_ref() {
+                if let Some(object) = represented.get(&(monitor.monitor_id.clone(), stage.clone()))
+                {
+                    if object.is_some()
+                        && monitor.object_id.is_some()
+                        && object != &monitor.object_id
+                    {
+                        return Err(ApiError::conflict_with_code(
+                            "texture_object_mismatch",
+                            "Texture monitor targets a different object",
+                        ));
+                    }
+                    continue;
+                }
+            }
+            // An unscoped scene declaration is already represented by any
+            // matching authored execution. Explicit stages remain distinct.
+            if monitor.stage_id.is_none() {
+                let existing = resource
+                    .monitors
+                    .iter()
+                    .filter(|m| m.monitor_id == monitor.monitor_id)
+                    .collect::<Vec<_>>();
+                if existing.iter().any(|m| {
+                    m.object_id.is_some()
+                        && monitor.object_id.is_some()
+                        && m.object_id != monitor.object_id
+                }) {
+                    return Err(ApiError::conflict_with_code(
+                        "texture_object_mismatch",
+                        "Texture monitor targets a different object",
+                    ));
+                }
+                if !existing.is_empty() {
+                    continue;
+                }
+            }
+            let summary = LiveTextureMonitorSummaryV2 {
+                monitor_id: monitor.monitor_id.clone(),
+                name: monitor.name.clone(),
+                stage_id: monitor.stage_id.clone(),
+                object_id: monitor.object_id.clone(),
+                support: serde_json::from_value(
+                    serde_json::to_value(&monitor.support)
+                        .map_err(|e| ApiError::internal(e.to_string()))?,
+                )
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+                every_s: monitor.every_s,
+                storage_policy: serde_json::from_value(
+                    serde_json::to_value(monitor.storage_policy)
+                        .map_err(|e| ApiError::internal(e.to_string()))?,
+                )
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+                texture_family: serde_json::from_value(
+                    serde_json::to_value(monitor.texture_family)
+                        .map_err(|e| ApiError::internal(e.to_string()))?,
+                )
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+                requested_analysis_device: serde_json::from_value(
+                    serde_json::to_value(monitor.analysis_device)
+                        .map_err(|e| ApiError::internal(e.to_string()))?,
+                )
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+                resolved_analysis_device: TextureAnalysisDeviceV2::Cpu,
+                status: LiveTextureMonitorStatusV2::Idle,
+                latest_frame_id: None,
+                latest_sequence: None,
+                latest_source_step: None,
+                latest_source_time_s: None,
+                lag_frames: 0,
+                lag_s: 0.0,
+                dropped_frame_count: 0,
+                gap_count: 0,
+                active_track_count: 0,
+                segment_id: 1,
+                warnings: vec![],
+            };
+            let unique = scene
+                .monitors
+                .textures
+                .iter()
+                .filter(|m| m.monitor_id == monitor.monitor_id)
+                .count()
+                == 1;
+            merge_texture_monitor_summary(&mut resource.monitors, summary, None, unique)?;
+        }
+    }
     Ok(Json(resource))
+}
+
+fn apply_authored_texture_monitor(
+    request: &mut CreateTextureSubscriptionRequestV2,
+    monitor: &fullmag_ir::TextureMonitorIR,
+    stage_id: Option<&str>,
+) -> Result<(), ApiError> {
+            if monitor
+                .object_id
+                .as_ref()
+                .is_some_and(|o| o != &request.object_id)
+            {
+                return Err(ApiError::conflict_with_code(
+                    "texture_object_mismatch",
+                    "Authored monitor targets a different object",
+                ));
+            }
+            request.stage_id = stage_id.map(str::to_owned).or_else(|| request.stage_id.clone());
+            request.storage_policy = Some(
+                serde_json::from_value(
+                    serde_json::to_value(monitor.storage_policy)
+                        .map_err(|e| ApiError::internal(e.to_string()))?,
+                )
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+            );
+            request.support = serde_json::from_value(
+                serde_json::to_value(&monitor.support)
+                    .map_err(|e| ApiError::internal(e.to_string()))?,
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            request.texture_family = serde_json::from_value(
+                serde_json::to_value(monitor.texture_family)
+                    .map_err(|e| ApiError::internal(e.to_string()))?,
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            request.analysis_device = serde_json::from_value(
+                serde_json::to_value(monitor.analysis_device)
+                    .map_err(|e| ApiError::internal(e.to_string()))?,
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            request.config = Some(serde_json::json!({"every_s": monitor.every_s}));
+    Ok(())
 }
 
 #[utoipa::path(
@@ -97,7 +503,7 @@ pub async fn get_live_textures_analysis(
 )]
 pub async fn create_live_texture_subscription(
     State(state): State<Arc<AppState>>,
-    Json(request): Json<CreateTextureSubscriptionRequestV2>,
+    Json(mut request): Json<CreateTextureSubscriptionRequestV2>,
 ) -> Result<Response, ApiError> {
     let req_ctx = crate::capture_current_live_request_context(&state).await?;
     let snapshot = state
@@ -107,6 +513,71 @@ pub async fn create_live_texture_subscription(
         .clone()
         .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
 
+    // Prefer owner-validated accepted streams. Resolve either spelling of the
+    // stage before applying the monitor configuration or creating a subscription.
+    let mut found = false;
+    let mut known_monitor = false;
+    if let (Some(root), Some(monitor_id)) =
+        (state.submit_store_root.clone(), request.monitor_id.clone())
+    {
+        let run = snapshot.session.run_id.clone();
+        let streams =
+            tokio::task::spawn_blocking(move || read_authored_texture_streams(&root, &run))
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?
+                .map_err(|e| {
+                    ApiError::internal(format!("read authored texture monitors: {e:#}"))
+                })?;
+        known_monitor = streams
+            .iter()
+            .any(|s| s.monitors.iter().any(|m| m.monitor_id == monitor_id));
+        if let Some((stream, monitor)) =
+            select_authored_texture_monitor(&streams, &monitor_id, request.stage_id.as_deref())?
+        {
+            let stage = texture_monitor_stage(&streams, stream, &monitor_id)?;
+            apply_authored_texture_monitor(&mut request, monitor, Some(stage))?;
+            found = true;
+        }
+    }
+    // Scene declarations are available before Solve creates an accepted spool.
+    if !found {
+        if let (Some(scene), Some(monitor_id)) = (&snapshot.scene_document, &request.monitor_id) {
+            let declared = scene
+                .monitors
+                .textures
+                .iter()
+                .filter(|m| &m.monitor_id == monitor_id)
+                .collect::<Vec<_>>();
+            let has_spooled_monitor = known_monitor;
+            known_monitor |= !declared.is_empty();
+            let matches = declared
+                .into_iter()
+                .filter(|m| {
+                    request.stage_id.as_deref().is_none_or(|stage| {
+                        m.stage_id.as_deref().is_some_and(|id| id == stage)
+                            || (m.stage_id.is_none() && !has_spooled_monitor)
+                    })
+                })
+                .collect::<Vec<_>>();
+            if matches.len() > 1 {
+                return Err(ApiError::conflict_with_code(
+                    "texture_monitor_ambiguous",
+                    "Specify the authored stage_id",
+                ));
+            }
+            if let Some(monitor) = matches.first() {
+                apply_authored_texture_monitor(&mut request, monitor, monitor.stage_id.as_deref())?;
+                found = true;
+            }
+        }
+    }
+    if !found && known_monitor && request.stage_id.is_some() {
+        return Err(ApiError::conflict_with_code(
+            "texture_stage_mismatch",
+            "Texture monitor does not target the requested stage",
+        ));
+    }
+
     let (subscription, created) = state.live_textures.create_subscription(
         &req_ctx.session_id,
         req_ctx.session_epoch,
@@ -114,17 +585,35 @@ pub async fn create_live_texture_subscription(
         request,
     )?;
 
-    // If the active session already has a current magnetization snapshot, extract and publish
-    // an initial verified frame so the client can inspect immediately without mutating the solver!
     if created {
-        if let Some(frame) = try_extract_initial_live_frame(
-            &snapshot,
-            &subscription,
-            &req_ctx.session_id,
-            req_ctx.session_epoch,
-        ) {
-            state.live_textures.publish_frame(frame);
+        if let Some(root) = state.submit_store_root.as_deref() {
+            if let Err(error) = crate::accepted_texture_spool::write_demand(
+                root,
+                &snapshot.session.run_id,
+                state
+                    .live_textures
+                    .demanded_intervals(&req_ctx.session_id, req_ctx.session_epoch),
+            ) {
+                let _ = state.live_textures.delete_subscription(
+                    &subscription.subscription_id,
+                    &req_ctx.session_id,
+                    req_ctx.session_epoch,
+                );
+                return Err(ApiError::internal(format!(
+                    "publish texture demand: {error:#}"
+                )));
+            }
         }
+        crate::analysis::live_texture_realtime::start(state.clone());
+        let initial_stream = state.live_textures
+            .accepted_stream(&req_ctx.session_id, req_ctx.session_epoch)
+            .filter(|(_, header)| header.run_id == snapshot.session.run_id)
+            .map(|(_, header)| crate::accepted_texture_spool::TextureStreamIdentity::from_header(&header));
+        crate::analysis::live_texture_worker::start_subscription(
+            state.clone(),
+            subscription.clone(),
+            initial_stream,
+        );
     }
 
     let status = if created {
@@ -150,8 +639,25 @@ pub async fn delete_live_texture_subscription(
     State(state): State<Arc<AppState>>,
     Path(subscription_id): Path<String>,
 ) -> Result<Json<DeleteTextureSubscriptionResponseV2>, ApiError> {
-    let _req_ctx = crate::capture_current_live_request_context(&state).await?;
-    let deleted = state.live_textures.delete_subscription(&subscription_id)?;
+    let req_ctx = crate::capture_current_live_request_context(&state).await?;
+    let deleted = state.live_textures.delete_subscription(
+        &subscription_id,
+        &req_ctx.session_id,
+        req_ctx.session_epoch,
+    )?;
+    if let Some(root) = state.submit_store_root.as_deref() {
+        let snapshot = state.current_live_state.read().await.clone();
+        if let Some(snapshot) = snapshot {
+            crate::accepted_texture_spool::write_demand(
+                root,
+                &snapshot.session.run_id,
+                state
+                    .live_textures
+                    .demanded_intervals(&req_ctx.session_id, req_ctx.session_epoch),
+            )
+            .map_err(|e| ApiError::internal(format!("publish texture demand: {e:#}")))?;
+        }
+    }
     Ok(Json(deleted))
 }
 
@@ -221,7 +727,8 @@ pub async fn get_texture_analysis_job(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
 ) -> Result<Json<TextureAnalysisJobResourceV2>, ApiError> {
-    let job = state.texture_jobs.get_job(&job_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let job = state.texture_jobs.get_job(&scope, &job_id)?;
     Ok(Json(job))
 }
 
@@ -239,7 +746,8 @@ pub async fn cancel_texture_analysis_job(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
 ) -> Result<Json<TextureAnalysisJobResourceV2>, ApiError> {
-    let job = state.texture_jobs.cancel_job(&job_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let job = state.texture_jobs.cancel_job(&scope, &job_id)?;
     Ok(Json(job))
 }
 
@@ -263,7 +771,8 @@ pub async fn get_texture_analysis_result(
     headers: HeaderMap,
     Path(result_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let stored = state.texture_jobs.get_result(&result_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let stored = state.texture_jobs.get_result(&scope, &result_id)?;
     let etag = build_etag(&format!("sha256:{}", stored.manifest.cache_key));
     if etag_matches(&headers, &etag) {
         return Ok((
@@ -297,7 +806,8 @@ pub async fn get_texture_analysis_result_tracks(
     Path(result_id): Path<String>,
     Query(query): Query<TextureTracksQueryV2>,
 ) -> Result<Json<TextureTracksPageResourceV2>, ApiError> {
-    let stored = state.texture_jobs.get_result(&result_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let stored = state.texture_jobs.get_result(&scope, &result_id)?;
     let filtered_tracks: Vec<TextureTrackSummaryV2> = stored
         .tracks
         .iter()
@@ -357,7 +867,8 @@ pub async fn get_texture_analysis_result_events(
     Path(result_id): Path<String>,
     Query(query): Query<TextureEventsQueryV2>,
 ) -> Result<Json<TextureEventsPageResourceV2>, ApiError> {
-    let stored = state.texture_jobs.get_result(&result_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let stored = state.texture_jobs.get_result(&scope, &result_id)?;
     let filtered: Vec<TextureEventSummaryV2> = stored
         .events
         .iter()
@@ -415,16 +926,14 @@ pub async fn get_texture_analysis_result_block(
     headers: HeaderMap,
     Path((result_id, block_id)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let stored = state.texture_jobs.get_result(&result_id)?;
-    let (desc, bytes) = stored
-        .binary_blocks
-        .get(&block_id)
-        .ok_or_else(|| {
-            ApiError::not_found_with_code(
-                "texture_block_not_found",
-                format!("binary block '{block_id}' not found in result '{result_id}'"),
-            )
-        })?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let stored = state.texture_jobs.get_result(&scope, &result_id)?;
+    let (desc, bytes) = stored.binary_blocks.get(&block_id).ok_or_else(|| {
+        ApiError::not_found_with_code(
+            "texture_block_not_found",
+            format!("binary block '{block_id}' not found in result '{result_id}'"),
+        )
+    })?;
 
     let etag = build_etag(&format!("sha256:{}", desc.sha256));
     if etag_matches(&headers, &etag) {
@@ -478,7 +987,11 @@ pub async fn export_topological_pptx_report(
     State(state): State<Arc<AppState>>,
     Json(request): Json<TopologicalPptxExportRequestV2>,
 ) -> Result<Json<TopologicalPptxExportReceiptV2>, ApiError> {
-    let receipt = state.texture_jobs.export_pptx_report(&state, request).await?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let receipt = state
+        .texture_jobs
+        .export_pptx_report(&state, &scope, request)
+        .await?;
     Ok(Json(receipt))
 }
 
@@ -504,7 +1017,8 @@ pub async fn download_topological_pptx_report(
     State(state): State<Arc<AppState>>,
     Path(report_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let stored = state.texture_jobs.get_report(&report_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let stored = state.texture_jobs.get_report(&scope, &report_id)?;
     let bytes = fs::read(&stored.canonical_file_path).map_err(|_| {
         ApiError::not_found_with_code(
             "pptx_file_missing",
@@ -542,167 +1056,144 @@ pub async fn download_topological_pptx_report(
         .map_err(|err| ApiError::internal(err.to_string()))
 }
 
-fn try_extract_initial_live_frame(
-    snapshot: &crate::types::SessionStateResponse,
-    sub: &LiveTextureSubscriptionResourceV2,
-    session_id: &str,
-    session_epoch: u64,
-) -> Option<LiveTextureFrameResourceV2> {
-    let step = &snapshot.live_state.as_ref()?.latest_step;
-    let flat_m = step.magnetization.as_ref()?;
-    if flat_m.len() < 9 || flat_m.len() % 3 != 0 {
-        return None;
+#[cfg(test)]
+mod texture_stage_tests {
+    use super::*;
+
+    fn monitor(id: &str) -> fullmag_ir::TextureMonitorIR {
+        serde_json::from_value(serde_json::json!({"monitor_id": id, "name": id, "every_s": 1e-12}))
+            .unwrap()
     }
-    let samples: Vec<[f64; 3]> = flat_m
-        .chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect();
-    let field_rev = field_quantity_revision(snapshot, "m").max(1);
-    let dom_gen = domain_generation_id(snapshot).to_string();
-    let is_fem = snapshot.fem_mesh.is_some() && !is_fdm_snapshot(snapshot);
 
-    let (extracted, support_summary) = if is_fem {
-        let mesh = snapshot.fem_mesh.as_ref()?;
-        extract_verified_fem_object_support(
-            mesh,
-            &samples,
-            &sub.object_id,
-            &sub.support,
-            snapshot.mesh_revision.max(1),
-            None,
-            [false; 3],
-        )
-        .ok()?
-    } else {
-        let grid = step.grid;
-        if (grid[0] as usize) * (grid[1] as usize) * (grid[2] as usize) != samples.len() {
-            return None;
+    fn stream(execution: &str, authored: &str) -> AuthoredTextureStream {
+        AuthoredTextureStream {
+            execution_stage: execution.into(),
+            authored_stage: authored.into(),
+            monitors: vec![monitor("vortex-array")],
+            completed: true,
         }
-        extract_verified_fdm_object_support(
-            grid,
-            [0.0, 0.0, 0.0],
-            [2.0e-9, 2.0e-9, 2.0e-9],
-            &samples,
-            None,
-            &sub.object_id,
-            &sub.support,
-            1,
-            [false; 3],
-        )
-        .ok()?
-    };
+    }
 
-    let center = extracted.signed_moment_center_uv_m.unwrap_or([0.0, 0.0]);
-    let det_id = "det-live-0000".to_string();
-    let frame_id = format!("{}-f000000", sub.monitor_id);
-    let det = TextureDetectionSummaryV2 {
-        detection_id: det_id.clone(),
-        object_id: sub.object_id.clone(),
-        texture_class: if extracted.charge.abs() > 0.75 {
-            "skyrmion".to_string()
-        } else {
-            "vortex_or_partial".to_string()
-        },
-        center_m: center,
-        center_method: "signed_topological_moment".to_string(),
-        q_local: Some(extracted.charge),
-        winding: None,
-        polarity: None,
-        circulation: None,
-        helicity_rad: None,
-        radius_m: None,
-        axes_m: None,
-        orientation_rad: None,
-        quality_code: if extracted.under_resolved {
-            "under_resolved"
-        } else {
-            "ok"
-        }
-        .to_string(),
-        position_uncertainty_m: None,
-    };
-    let track_sample = TextureTrackSampleSummaryV2 {
-        analysis_id: sub.subscription_id.clone(),
-        track_id: "track-live-0001".to_string(),
-        segment_id: "seg-1".to_string(),
-        frame_id: frame_id.clone(),
-        sequence: 0,
-        source_time_s: step.time,
-        detection_id: det_id,
-        wrapped_m: center,
-        unwrapped_m: center,
-        image_shift: [0, 0],
-        velocity_m_s: None,
-        q_local: Some(extracted.charge),
-        radius_m: None,
-        polarity: None,
-        association_cost: Some(0.0),
-        ambiguity_margin: Some(1.0),
-        quality_code: det.quality_code.clone(),
-    };
-
-    Some(LiveTextureFrameResourceV2 {
-        schema_version: TEXTURE_FRAME_SCHEMA_V1.to_string(),
-        monitor_id: sub.monitor_id.clone(),
-        frame_id,
-        sequence: 0,
-        segment_id: 1,
-        segment_break: false,
-        source_step: step.step,
-        source_time_s: step.time,
-        time_kind: "physical_time".to_string(),
-        session_id: session_id.to_string(),
-        session_epoch,
-        field_revision: Some(field_rev),
-        mesh_revision: is_fem.then(|| snapshot.mesh_revision.max(1)),
-        domain_generation_id: dom_gen.clone(),
-        support: support_summary,
-        q_total: Some(extracted.charge),
-        q_unassigned_residual: Some(0.0),
-        detections: vec![det],
-        track_samples: vec![track_sample],
-        events: Vec::new(),
-        overlay_block_id: None,
-        field_available: true,
-        provenance: TextureExecutionProvenanceV2 {
-            requested_execution: TextureExecutionLaneProvenanceV2 {
-                backend: snapshot.session.requested_backend.clone(),
-                device: snapshot.session.requested_device.clone(),
-                precision: snapshot.session.requested_precision.clone(),
-                mode: snapshot.session.requested_mode.clone(),
-                lossy_fallback_used: false,
-            },
-            resolved_execution: TextureExecutionLaneProvenanceV2 {
-                backend: snapshot
-                    .session
-                    .resolved_backend
-                    .clone()
-                    .unwrap_or_else(|| if is_fem { "fem" } else { "fdm" }.to_string()),
-                device: snapshot
-                    .session
-                    .resolved_device
-                    .clone()
-                    .unwrap_or_else(|| "cpu".to_string()),
-                precision: snapshot
-                    .session
-                    .resolved_precision
-                    .clone()
-                    .unwrap_or_else(|| snapshot.session.precision.clone()),
-                mode: snapshot
-                    .session
-                    .resolved_mode
-                    .clone()
-                    .unwrap_or_else(|| snapshot.session.execution_mode.clone()),
-                lossy_fallback_used: snapshot.session.resolved_fallback.is_some(),
-            },
-            requested_analysis_device: sub.requested_analysis_device,
+    fn summary(stage: Option<&str>, active: bool) -> LiveTextureMonitorSummaryV2 {
+        LiveTextureMonitorSummaryV2 {
+            monitor_id: "vortex-array".into(),
+            name: "Vortex array".into(),
+            stage_id: stage.map(str::to_owned),
+            object_id: Some("film".into()),
+            support: TextureSupportRequestV2::default(),
+            every_s: 1e-12,
+            storage_policy: TextureStoragePolicyV2::Replayable,
+            texture_family: TextureFamilyV2::Vortex,
+            requested_analysis_device: TextureAnalysisDeviceV2::Cpu,
             resolved_analysis_device: TextureAnalysisDeviceV2::Cpu,
-            discretization: if is_fem { "fem_tet4_p1" } else { "fdm" }.to_string(),
-            field_revision: Some(field_rev.to_string()),
-            mesh_revision: is_fem.then(|| snapshot.mesh_revision.max(1).to_string()),
-            domain_generation_id: Some(dom_gen),
-            python_script: None,
-        },
-        warnings: Vec::new(),
-    })
+            status: if active {
+                LiveTextureMonitorStatusV2::Active
+            } else {
+                LiveTextureMonitorStatusV2::Completed
+            },
+            latest_frame_id: active.then(|| "vortex-array-f000016".into()),
+            latest_sequence: active.then_some(16),
+            latest_source_step: None,
+            latest_source_time_s: None,
+            lag_frames: 0,
+            lag_s: 0.0,
+            dropped_frame_count: 0,
+            gap_count: 0,
+            active_track_count: 0,
+            segment_id: 1,
+            warnings: vec![],
+        }
+    }
+
+    #[test]
+    fn texture_stage_selection_accepts_both_identities_and_rejects_mismatches() {
+        let streams = vec![
+            stream("exec-ringdown", "ringdown"),
+            stream("exec-relax", "relax"),
+        ];
+        for stage in ["ringdown", "exec-ringdown"] {
+            let (selected, _) =
+                select_authored_texture_monitor(&streams, "vortex-array", Some(stage))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(selected.execution_stage, "exec-ringdown");
+            assert_eq!(selected.authored_stage, "ringdown");
+        }
+        assert!(select_authored_texture_monitor(&streams, "vortex-array", None).is_err());
+        assert!(
+            select_authored_texture_monitor(&streams, "vortex-array", Some("other"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            select_authored_texture_monitor(&streams, "other", Some("ringdown"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn texture_repeated_stage_alias_keeps_exact_execution_identity() {
+        let streams = vec![
+            stream("exec-first", "ringdown"),
+            stream("exec-second", "ringdown"),
+        ];
+        assert!(
+            select_authored_texture_monitor(&streams, "vortex-array", Some("ringdown")).is_err()
+        );
+        let (first, _) =
+            select_authored_texture_monitor(&streams, "vortex-array", Some("exec-first"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            texture_monitor_stage(&streams, first, "vortex-array").unwrap(),
+            "exec-first"
+        );
+        assert_eq!(
+            texture_monitor_stage(&streams, &streams[1], "vortex-array").unwrap(),
+            "exec-second"
+        );
+    }
+
+    #[test]
+    fn texture_stage_merge_keeps_live_measurements_and_distinct_stages() {
+        for live_stage in [Some("ringdown"), Some("exec-ringdown"), None] {
+            let mut rows = vec![summary(live_stage, true)];
+            merge_texture_monitor_summary(
+                &mut rows,
+                summary(Some("ringdown"), false),
+                Some("exec-ringdown"),
+                true,
+            )
+            .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].stage_id.as_deref(), Some("ringdown"));
+            assert_eq!(rows[0].latest_sequence, Some(16));
+            assert_eq!(rows[0].status, LiveTextureMonitorStatusV2::Active);
+            merge_texture_monitor_summary(
+                &mut rows,
+                summary(Some("relax"), false),
+                Some("exec-relax"),
+                false,
+            )
+            .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].stage_id.as_deref(), Some("relax"));
+        }
+        let mut rows = Vec::new();
+        merge_texture_monitor_summary(
+            &mut rows,
+            summary(Some("ringdown"), false),
+            Some("exec-ringdown"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].latest_sequence, None);
+        let mut wrong = summary(Some("ringdown"), false);
+        wrong.object_id = Some("other-film".into());
+        assert!(
+            merge_texture_monitor_summary(&mut rows, wrong, Some("exec-ringdown"), false).is_err()
+        );
+    }
 }

@@ -14,14 +14,14 @@ mod script_run;
 mod script_run_core;
 mod script_run_process;
 mod script_save;
+mod splash;
 mod workspace_commands;
 
-use api_sidecar::ApiSidecar;
-use commands::AppConfig;
+use api_sidecar::SidecarHost;
+use commands::{AppConfig, AppConfigState, LocalComputeOperatorCapability};
 use fullmag_runtime_control::window_bridge::{
     WindowBridgeSessionBootstrap, WINDOW_BRIDGE_BOOTSTRAP_STDIN_ENV,
 };
-use std::sync::Mutex;
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use workspace_commands::WorkspaceHost;
 
@@ -63,101 +63,112 @@ fn main() {
             let workspace = WorkspaceHost::default();
             app.manage(workspace.clone());
             app.manage(script_run::ScriptRunHost::default());
+            app.manage(desktop_updates::Updates::default());
+            app.manage(desktop_window::Frames::default());
+            app.manage(SidecarHost::default());
+            app.manage(AppConfigState::default());
+            app.manage(LocalComputeOperatorCapability::default());
+            let bridge_registry = commands::LocalWindowBridgeRegistry::default();
+            app.manage(bridge_registry);
             // Runs an earlier session left without a database event are recorded now.
             {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || script_run::reconcile_at_startup(&handle, &workspace));
             }
-            let (url, sidecar, operator_capability, window_bridge_bootstrap) =
-                if let Some(ref url) = external_url {
-                    let bootstrap = read_external_window_bridge_bootstrap(url)
-                        .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
-                    let api_base = std::env::var("FULLMAG_API_BASE")
-                        .unwrap_or_else(|_| "http://localhost:8083".into());
-                    app.manage(AppConfig {
-                        api_base,
-                        ui_url: url.clone(),
-                        launch_intent: launch_intent.clone(),
-                    });
-                    (url.clone(), None, None, bootstrap)
-                } else {
-                    let sidecar =
-                        ApiSidecar::start().map_err(|e| Box::<dyn std::error::Error>::from(e))?;
-                    let base = sidecar.base_url();
-                    let ui_url = sidecar.ui_url();
-                    let operator_capability = sidecar.local_compute_operator_capability();
-                    let bootstrap = sidecar.window_bridge_bootstrap();
-                    app.manage(AppConfig {
-                        api_base: base.clone(),
-                        ui_url: ui_url.clone(),
-                        launch_intent: launch_intent.clone(),
-                    });
-                    (ui_url, Some(sidecar), Some(operator_capability), bootstrap)
-                };
-            app.manage(commands::LocalComputeOperatorCapability(
-                operator_capability,
-            ));
-            let bridge_registry = commands::LocalWindowBridgeRegistry::default();
-            if let Some(ref bootstrap) = window_bridge_bootstrap {
-                bridge_registry.register("main", bootstrap.clone());
-            }
-            app.manage(bridge_registry);
+            if let Some(ref url) = external_url {
+                let window_bridge_bootstrap = read_external_window_bridge_bootstrap(url)
+                    .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
+                let api_base = std::env::var("FULLMAG_API_BASE")
+                    .unwrap_or_else(|_| "http://localhost:8083".into());
+                app.state::<AppConfigState>().set(AppConfig {
+                    api_base,
+                    ui_url: url.clone(),
+                    launch_intent: launch_intent.clone(),
+                });
+                app.state::<LocalComputeOperatorCapability>().clear();
+                if let Some(ref bootstrap) = window_bridge_bootstrap {
+                    app.state::<commands::LocalWindowBridgeRegistry>()
+                        .register("main", bootstrap.clone());
+                }
 
-            let parsed_url: url::Url = url.parse().map_err(|error| {
-                Box::<dyn std::error::Error>::from(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid UI URL: {error}"),
-                ))
-            })?;
-
-            // FULLMAG_UI_URL can point to an arbitrary host. It must never
-            // opt in to local commands simply by using a loopback address.
-            let owned_ui = sidecar.as_ref().map(|_| parsed_url.clone());
-            if let Some(ui) = &owned_ui {
-                app.manage(desktop_updates::Updates::default());
-                app.manage(desktop_window::Frames::default());
-                app.add_capability(desktop_acl::workspace_capability(ui))?;
-                app.add_capability(desktop_window::capability("main", ui))?;
-            }
-            let allow_blank = window_bridge_bootstrap.is_some();
-            let navigation = move |target: &url::Url| {
-                owned_ui.as_ref().is_none_or(|ui| {
-                    (allow_blank && target.as_str() == "about:blank")
-                        || desktop_acl::is_workspace_navigation(ui, target)
-                })
-            };
-
-            let initial_url = if let Some(ref bootstrap) = window_bridge_bootstrap {
-                bootstrap
-                    .validate_for_url(parsed_url.as_str())
-                    .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
-                "about:blank".parse()?
-            } else {
-                parsed_url.clone()
-            };
-            let window = desktop_window::build(
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url))
-                    .on_navigation(navigation)
-                    .title("Fullmag"),
-                app.handle(),
-                sidecar.as_ref().map(|_| "main"),
-            )?;
-            if let Some(bootstrap) = window_bridge_bootstrap {
-                let cookie_str = bootstrap
-                    .to_static_set_cookie_string()
-                    .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
-                let cookie = tauri::webview::Cookie::parse(cookie_str).map_err(|error| {
-                    Box::<dyn std::error::Error>::from(format!(
-                        "failed to parse window bridge static cookie: {error}"
+                let parsed_url: url::Url = url.parse().map_err(|error| {
+                    Box::<dyn std::error::Error>::from(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid UI URL: {error}"),
                     ))
                 })?;
-                window.set_cookie(cookie)?;
-                window.navigate(parsed_url)?;
-            }
 
-            if let Some(mut sidecar) = sidecar {
-                sidecar.start_runtime_attach();
-                app.manage(Mutex::new(Some(sidecar)));
+                let initial_url = if let Some(ref bootstrap) = window_bridge_bootstrap {
+                    bootstrap
+                        .validate_for_url(parsed_url.as_str())
+                        .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
+                    "about:blank".parse()?
+                } else {
+                    parsed_url.clone()
+                };
+
+                // FULLMAG_UI_URL can point to an arbitrary host. It must never
+                // opt in to local commands simply by using a loopback address.
+                let preview_splash = splash::preview_mode_enabled();
+                let preview_controller = if preview_splash {
+                    let visual = splash::detect_visual_config();
+                    let controller = splash::SplashController::new(
+                        splash::SplashMode::Preview,
+                        launch_intent.clone(),
+                        visual.opaque,
+                    );
+                    app.manage(controller.clone());
+                    splash::create_splash_window(app.handle(), &controller, visual)?;
+                    Some(controller)
+                } else {
+                    None
+                };
+
+                let mut main_builder =
+                    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url))
+                        .background_color(desktop_window::APP_DARK_BG)
+                        .title("Fullmag");
+                if preview_splash {
+                    main_builder =
+                        main_builder.initialization_script(splash::MAIN_DESKTOP_SPLASH_INIT_SCRIPT);
+                }
+                let window = if preview_splash {
+                    desktop_window::build_hidden(main_builder, app.handle(), None)?
+                } else {
+                    desktop_window::build(main_builder, app.handle(), None)?
+                };
+                if let Some(bootstrap) = window_bridge_bootstrap {
+                    let cookie_str = bootstrap
+                        .to_static_set_cookie_string()
+                        .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
+                    let cookie = tauri::webview::Cookie::parse(cookie_str).map_err(|error| {
+                        Box::<dyn std::error::Error>::from(format!(
+                            "failed to parse window bridge static cookie: {error}"
+                        ))
+                    })?;
+                    window.set_cookie(cookie)?;
+                    window.navigate(parsed_url)?;
+                }
+                if let Some(controller) = preview_controller {
+                    controller.mark_main_created();
+                    splash::spawn_preview_timeline(app.handle().clone(), controller);
+                }
+            } else {
+                // Standalone desktop mode: paint the frameless splash immediately
+                // and boot `fullmag-api` asynchronously off the UI thread.
+                let visual = splash::detect_visual_config();
+                let controller = splash::SplashController::new(
+                    splash::SplashMode::Standalone,
+                    launch_intent.clone(),
+                    visual.opaque,
+                );
+                app.manage(controller.clone());
+                splash::create_splash_window(app.handle(), &controller, visual)?;
+                splash::spawn_standalone_boot(
+                    app.handle().clone(),
+                    controller,
+                    launch_intent.clone(),
+                );
             }
 
             Ok(())
@@ -165,6 +176,12 @@ fn main() {
         .invoke_handler(desktop_acl::with_live_sidecar(tauri::generate_handler![
             desktop_window::desktop_window,
             desktop_updates::desktop_updates,
+            splash::desktop_splash_ready,
+            splash::desktop_splash_retry,
+            splash::desktop_splash_quit,
+            splash::desktop_splash_open_log,
+            splash::desktop_splash_start_dragging,
+            splash::desktop_splash_close_complete,
             commands::open_file_dialog,
             commands::open_project_dialog,
             commands::open_project_archive_dialog,
@@ -211,9 +228,8 @@ fn main() {
             // Tauri may exit the process without dropping managed state. A close
             // request can still be cancelled, so release our API only on Exit.
             if let RunEvent::Exit = event {
-                if let Some(state) = app.try_state::<Mutex<Option<ApiSidecar>>>() {
-                    let sidecar = state.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    drop(sidecar);
+                if let Some(host) = app.try_state::<SidecarHost>() {
+                    host.shutdown();
                 }
             }
         });

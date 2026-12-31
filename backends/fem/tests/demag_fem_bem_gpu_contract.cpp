@@ -191,6 +191,28 @@ void fem_bem_gpu_source_contract() {
                 std::string::npos,
             "GPU RK stages must not request the converged-guess check");
     }
+
+    // The RK dispatcher forwards the solve purpose and stage time. Untimed
+    // callers (direct minimizers, tunnel transport) stay certified refreshes.
+    const std::string dispatch = read_text_file(rk_root / "rk_demag_dispatch.cu");
+    const size_t fem_bem_call =
+        dispatch.find("compute_device_demag_fem_bem_for_device_stage(");
+    const size_t fem_bem_call_end = dispatch.find(");", fem_bem_call);
+    check(
+        fem_bem_call != std::string::npos && fem_bem_call_end != std::string::npos,
+        "GPU RK demag dispatch must call the FEM/BEM stage solve");
+    const std::string call =
+        dispatch.substr(fem_bem_call, fem_bem_call_end - fem_bem_call);
+    check(
+        call.find("static_cast<uint32_t>(purpose)") != std::string::npos &&
+            call.find("stage_request.has_stage_time") != std::string::npos &&
+            call.find("stage_request.stage_time_s") != std::string::npos &&
+            call.find("stage_request.step_dt_s") != std::string::npos,
+        "GPU RK demag dispatch must forward the stage request to FEM/BEM");
+    check(
+        dispatch.rfind(": GpuDemagSolvePurpose::ObservableRefresh;", fem_bem_call) !=
+            std::string::npos,
+        "untimed GPU field evaluations must stay certified refresh solves");
 }
 
 #if FULLMAG_HAS_CUDA_RUNTIME

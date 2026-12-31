@@ -19,9 +19,24 @@ import type {
 import { SESSION_LIMIT_APPROVALS_PATH, SESSION_LIMIT_APPROVAL_PATH } from "./apiPaths";
 import type { MaterialLibraryResource, MaterialLibraryMutationResource, MaterialLibraryWriteRequest, MaterialLibraryUpdateRequest, MaterialLibraryDeleteRequest, MaterialLibraryDeleteResource, SceneMaterialSource } from "./apiTypes";
 import type { MaterialVersionMutationResource, MaterialVersionPublishRequest, MaterialVersionUpdateRequest } from "./apiTypes";
+import type {
+  AnalyticalModelEvaluateRequest,
+  AnalyticalModelEvaluateResult,
+  AnalyticalModelFitRequest,
+  AnalyticalModelFitResult,
+  AnalyticalModelLibraryDeleteRequest,
+  AnalyticalModelLibraryDeleteResource,
+  AnalyticalModelLibraryResource,
+  AnalyticalModelLibraryUpdateRequest,
+  AnalyticalModelValidateRequest,
+  AnalyticalModelValidateResult,
+  UserAnalyticalModelMutationResource,
+  UserAnalyticalModelWriteRequest,
+} from "./apiTypes";
 import {
   WORKSPACE_MATERIAL_LIBRARY_PATH, WORKSPACE_MATERIAL_LIBRARY_ENTRY_PATH,
   WORKSPACE_MATERIAL_LIBRARY_VERSIONS_PATH, WORKSPACE_MATERIAL_LIBRARY_VERSION_PATH,
+  WORKSPACE_ANALYTICAL_MODELS_PATH, WORKSPACE_ANALYTICAL_MODEL_ENTRY_PATH,
 } from "./apiPaths";
 import { MODEL_OBJECT_SOURCE_SURFACE_PATH, MODEL_OBJECT_SOURCE_SURFACE_TOPOLOGY_PATH } from "./apiPaths";
 import type { ImportedSourceSurfaceResource, ImportedSourceSurfaceQuery } from "./apiTypes";
@@ -96,6 +111,10 @@ import {
   ANALYSIS_RUN_PARAMETRIC_CUBE_TENSOR_PATH,
   ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH,
   ANALYSIS_MFM_LIFT_SCAN_PATH,
+  ANALYSIS_RUN_MFM_LIFT_SCAN_PATH,
+  ANALYSIS_ANALYTICAL_MODEL_EVALUATE_PATH,
+  ANALYSIS_ANALYTICAL_MODEL_FIT_PATH,
+  ANALYSIS_ANALYTICAL_MODEL_VALIDATE_PATH,
   ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH,
   ANALYSIS_HYSTERESIS_POINTS_PATH,
   ANALYSIS_HYSTERESIS_METRICS_PATH,
@@ -282,6 +301,10 @@ import {
   MODEL_OBJECT_REGIONS_PATH,
   MODEL_OBJECTS_PATH,
   MODEL_PHYSICS_GRAPH_PATH,
+  ANALYSIS_FDM_BLOCH_CANCEL_PATH,
+  ANALYSIS_FDM_BLOCH_JOB_PATH,
+  ANALYSIS_FDM_BLOCH_JOBS_PATH,
+  ANALYSIS_FDM_BLOCH_MODE_PATH,
   ANALYSIS_POSTPROCESSING_DEFINITION_PATH,
   ANALYSIS_ANALYTIC_REFERENCE_MODELS_PATH,
   ANALYSIS_POSTPROCESSING_DEFINITIONS_PATH,
@@ -551,6 +574,8 @@ import type {
   FieldStateImportResponse,
   FieldStateInspectRequest,
   FieldStateInspectResponse,
+  FdmBlochJob,
+  FdmBlochRequest,
   FdmScopedFieldVectorQuery,
   FieldVectorQuery,
   PlanarFieldMetaResource,
@@ -1441,11 +1466,16 @@ export function normalizePptxExportRequestWire(
   return {
     ...(request.result_id != null ? { result_id: request.result_id } : {}),
     ...(source ? { source } : {}),
+    ...(request.expected_result_cache_key != null ? { expected_result_cache_key: request.expected_result_cache_key } : {}),
+    ...(request.expected_dataset_revision != null ? { expected_dataset_revision: request.expected_dataset_revision } : {}),
     output_filename: request.output_filename,
     ...(request.output_dir != null ? { output_dir: request.output_dir } : {}),
     theme: request.theme,
     overwrite: request.overwrite,
     include_sections: [...request.include_sections],
+    ...(request.selected_mode_ids ? { selected_mode_ids: [...request.selected_mode_ids] } : {}),
+    ...(request.compare_run_ids ? { compare_run_ids: [...request.compare_run_ids] } : {}),
+    ...(request.comparison_result_ids ? { comparison_result_ids: [...request.comparison_result_ids] } : {}),
     ui_capture_attachments: (request.ui_capture_attachments ?? []).map((att) => ({
       slot_id: att.slot_id,
       png_base64: att.png_base64,
@@ -1466,12 +1496,13 @@ function normalizeTextureProvenanceWire(raw: unknown): import("./apiTypes").Text
     }
     return fallback;
   };
-  const disc = rec.discretization === "fem" ? "fem" : "fdm";
-  const dev =
-    rec.analysis_device === "gpu" || rec.resolved_analysis_device === "gpu" ? "gpu" : "cpu";
+  const disc = rec.discretization === "fem" || rec.discretization === "fem_tet4_p1" || rec.discretization === "fem_p1" ? "fem"
+    : rec.discretization === "fdm" ? "fdm" : "unknown";
+  const rawDevice = rec.resolved_analysis_device ?? rec.analysis_device;
+  const dev = rawDevice === "gpu" || rawDevice === "cpu" ? rawDevice : "unknown";
   return {
-    requested_execution: formatLane(rec.requested_execution, "auto"),
-    resolved_execution: formatLane(rec.resolved_execution, `${disc}:${dev}`),
+    requested_execution: formatLane(rec.requested_execution, "unknown"),
+    resolved_execution: formatLane(rec.resolved_execution, "unknown"),
     discretization: disc,
     analysis_device: dev,
     field_revision: (rec.field_revision as string | number | null | undefined) ?? null,
@@ -1499,8 +1530,13 @@ function normalizeTextureSupportWire(raw: unknown): import("./apiTypes").Texture
   if (Array.isArray(rec.periodic_axes)) {
     if (rec.periodic_axes.every((v) => typeof v === "boolean")) {
       const bools = rec.periodic_axes as boolean[];
-      const uIdx = plane === "yz" ? 1 : 0;
-      const vIdx = plane === "xy" ? 1 : 2;
+      const axisIndex = (axis: unknown, fallback: number) => {
+        if (!Array.isArray(axis) || axis.length !== 3) return fallback;
+        const index = axis.findIndex(value => typeof value === "number" && Math.abs(value) > 0.5);
+        return index < 0 ? fallback : index;
+      };
+      const uIdx = axisIndex(rec.u_axis, plane === "yz" ? 1 : 0);
+      const vIdx = axisIndex(rec.v_axis, plane === "xy" ? 1 : 2);
       const mapped: ("u" | "v")[] = [];
       if (bools[uIdx]) mapped.push("u");
       if (bools[vIdx]) mapped.push("v");
@@ -1520,16 +1556,6 @@ function normalizeTextureSupportWire(raw: unknown): import("./apiTypes").Texture
       Number(rec.periodic_bounds_uv_m[2] ?? 0),
       Number(rec.periodic_bounds_uv_m[3] ?? 0),
     ];
-  } else if (rec.roi_bounds_m && typeof rec.roi_bounds_m === "object") {
-    const roi = asWireRecord(rec.roi_bounds_m);
-    if (
-      typeof roi.u_min_m === "number" &&
-      typeof roi.u_max_m === "number" &&
-      typeof roi.v_min_m === "number" &&
-      typeof roi.v_max_m === "number"
-    ) {
-      periodic_bounds_uv_m = [roi.u_min_m, roi.u_max_m, roi.v_min_m, roi.v_max_m];
-    }
   }
 
   return {
@@ -1558,6 +1584,7 @@ function normalizeTextureSupportWire(raw: unknown): import("./apiTypes").Texture
 export function normalizeLiveTextureStatusWire(raw: unknown): TextureLiveStatusResourceV2 {
   const rec = asWireRecord(raw);
   const monitorsRaw = Array.isArray(rec.monitors) ? rec.monitors : [];
+  const subscriptions = (Array.isArray(rec.subscriptions) ? rec.subscriptions : []).map(asWireRecord);
   const capRec = asWireRecord(rec.capabilities);
   const rawDevices = Array.isArray(capRec.analysis_devices)
     ? capRec.analysis_devices
@@ -1584,6 +1611,17 @@ export function normalizeLiveTextureStatusWire(raw: unknown): TextureLiveStatusR
         rawPlane === "xz" || rawPlane === "yz" ? rawPlane : "xy";
       return {
         monitor_id: String(m.monitor_id ?? ""),
+        subscription_id: (() => {
+          const id = subscriptions.find(sub => sub.monitor_id === m.monitor_id)?.subscription_id;
+          return typeof id === "string" ? id : null;
+        })(),
+        status: typeof m.status === "string" ? m.status : undefined,
+        warnings: Array.isArray(m.warnings) ? m.warnings.filter((w): w is string => typeof w === "string") : [],
+        support: Object.keys(sup).length ? sup : null,
+        texture_family: ["auto","vortex","skyrmion","lattice"].includes(String(m.texture_family))
+          ? m.texture_family as "auto" | "vortex" | "skyrmion" | "lattice" : undefined,
+        requested_analysis_device: ["cpu","gpu","auto"].includes(String(m.requested_analysis_device))
+          ? m.requested_analysis_device as "cpu" | "gpu" | "auto" : undefined,
         name: String(m.name ?? m.monitor_id ?? ""),
         stage_id: typeof m.stage_id === "string" ? m.stage_id : null,
         object_id: typeof m.object_id === "string" ? m.object_id : null,
@@ -1657,6 +1695,7 @@ export function normalizeLiveTextureFrameWire(raw: unknown): TextureLiveFrameRes
     }),
     events: eventsRaw as import("./apiTypes").TextureEventWireV2[],
     overlay_block_id: typeof rec.overlay_block_id === "string" ? rec.overlay_block_id : null,
+    field_available: rec.field_available === true,
   };
 }
 
@@ -1665,6 +1704,19 @@ export function normalizeTextureResultManifestWire(
 ): TextureResultManifestResourceV2 {
   const rec = asWireRecord(raw);
   const srcRec = asWireRecord(rec.source);
+  const provenanceRec = asWireRecord(rec.provenance);
+  const laneEvidence = (value: unknown, resolved: boolean) => {
+    const lane = asWireRecord(value);
+    const fields = [lane.backend, lane.device, lane.precision, lane.mode];
+    return fields.every(v => typeof v === "string" && /^[A-Za-z0-9_.-]+$/.test(v) &&
+      !/^(?:unknown|unresolved)$/i.test(v) && (!resolved || !/^auto$/i.test(v))) &&
+      typeof lane.lossy_fallback_used === "boolean" ? [...fields, lane.lossy_fallback_used] : null;
+  };
+  const requestedLane = laneEvidence(provenanceRec.requested_execution, false);
+  const resolvedLane = laneEvidence(provenanceRec.resolved_execution, true);
+  const analysisDevice = provenanceRec.resolved_analysis_device ?? provenanceRec.analysis_device;
+  const executionEvidence = requestedLane && resolvedLane && (analysisDevice === "cpu" || analysisDevice === "gpu")
+    ? JSON.stringify([requestedLane, resolvedLane, analysisDevice, provenanceRec.requested_analysis_device ?? null]) : null;
   const compRec = asWireRecord(rec.completeness);
   const blocksRaw = Array.isArray(rec.blocks) ? rec.blocks : [];
 
@@ -1677,6 +1729,11 @@ export function normalizeTextureResultManifestWire(
     const invRec = asWireRecord(mcRec.texture_invariants);
     modeClass = {
       ...modeClass,
+      modes: (modeClass.modes ?? []).map(mode => ({
+        ...mode,
+        source_kind: mode.source_kind === "modal_eigen" || mode.source_kind === "driven_response" ||
+          mode.source_kind === "spatial_fft" || mode.source_kind === "phase_reconstruction" ? mode.source_kind : null,
+      })),
       provenance: normalizeTextureProvenanceWire(mcRec.provenance),
       texture_invariants: {
         ...(modeClass.texture_invariants ?? {}),
@@ -1723,25 +1780,11 @@ export function normalizeTextureResultManifestWire(
   let thieleNorm: import("./apiTypes").ThieleTrajectoryFitResourceV2 | null = null;
   if (rawThiele && typeof rawThiele === "object") {
     const tRec = asWireRecord(rawThiele);
-    const regime =
-      tRec.fit_regime === "massless_steady" || tRec.fit_regime === "ratio_only_uncalibrated"
-        ? tRec.fit_regime
-        : "massive_gyrotropic";
-    const to2x2 = (
-      val: unknown,
-    ): readonly [readonly [number, number], readonly [number, number]] => {
-      if (Array.isArray(val) && Array.isArray(val[0]) && Array.isArray(val[1])) {
-        const r0 = val[0] as unknown[];
-        const r1 = val[1] as unknown[];
-        return [
-          [Number(r0[0] ?? 0), Number(r0[1] ?? 0)],
-          [Number(r1[0] ?? 0), Number(r1[1] ?? 0)],
-        ];
-      }
-      return [
-        [0, 0],
-        [0, 0],
-      ];
+    const regime = typeof tRec.fit_regime === "string" ? tRec.fit_regime : "unknown";
+    const to2x2 = (val: unknown): readonly [readonly [number, number], readonly [number, number]] | null => {
+      if (!Array.isArray(val) || val.length !== 2 || !val.every(row => Array.isArray(row) &&
+          row.length === 2 && row.every(v => typeof v === "number" && Number.isFinite(v)))) return null;
+      return [[val[0][0], val[0][1]], [val[1][0], val[1][1]]];
     };
     thieleNorm = {
       schema_version: "thiele_fit.v1",
@@ -1759,7 +1802,7 @@ export function normalizeTextureResultManifestWire(
       std_errors: (typeof tRec.std_errors === "object" && tRec.std_errors !== null
         ? tRec.std_errors
         : {}) as Readonly<Record<string, number | null>>,
-      r_squared: Number(tRec.r_squared ?? 0),
+      r_squared: typeof tRec.r_squared === "number" && Number.isFinite(tRec.r_squared) ? tRec.r_squared : null,
       residual_rms_n: typeof tRec.residual_rms_n === "number" ? tRec.residual_rms_n : null,
       fit_regime: regime,
       condition_number: typeof tRec.condition_number === "number" ? tRec.condition_number : null,
@@ -1770,8 +1813,18 @@ export function normalizeTextureResultManifestWire(
   return {
     schema_version: "fullmag.magnetic_textures.v1",
     result_id: String(rec.result_id ?? ""),
+    cache_key: typeof rec.cache_key === "string" ? rec.cache_key : null,
+    dataset_revision: typeof srcRec.dataset_revision === "string" ? srcRec.dataset_revision : null,
     revision: String(rec.revision ?? rec.cache_key ?? rec.result_id ?? "0"),
     source_id: String(rec.source_id ?? srcRec.source_id ?? ""),
+    sourceIdentity: {kind:typeof srcRec.source_kind === "string" ? srcRec.source_kind : "",
+      sourceId:typeof srcRec.source_id === "string" ? srcRec.source_id : "",
+      stageId:typeof srcRec.stage_id === "string" ? srcRec.stage_id : null,
+      datasetId:typeof srcRec.dataset_id === "string" ? srcRec.dataset_id : null,
+      portableSha256:typeof srcRec.portable_content_sha256 === "string" ? srcRec.portable_content_sha256 : null,
+      execution:executionEvidence},
+    summary: asWireRecord(rec.summary),
+    completeness: compRec,
     support: normalizeTextureSupportWire(rec.support),
     frame_count: Number(rec.frame_count ?? compRec.recorded_sample_count ?? 0),
     track_count: Number(rec.track_count ?? 0),
@@ -1807,6 +1860,7 @@ export function normalizeTextureTracksPageWire(raw: unknown): TextureTrackPageRe
       ? rec.samples
       : [];
   return {
+    tracks: Array.isArray(rec.tracks) ? rec.tracks as import("./apiTypes").TextureTrackPageResourceV2["tracks"] : [],
     result_id: String(rec.result_id ?? ""),
     revision: String(rec.revision ?? rec.result_id ?? "0"),
     items: rawList.map((item) => {
@@ -1816,7 +1870,9 @@ export function normalizeTextureTracksPageWire(raw: unknown): TextureTrackPageRe
         time_s: Number(s.time_s ?? s.source_time_s ?? 0),
       };
     }),
-    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor : null,
+    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor
+      : typeof rec.total_samples === "number" && Number(rec.offset ?? 0) + rawList.length < rec.total_samples && rawList.length > 0
+        ? String(Number(rec.offset ?? 0) + rawList.length) : null,
   };
 }
 
@@ -1831,7 +1887,9 @@ export function normalizeTextureEventsPageWire(raw: unknown): TextureEventPageRe
     result_id: String(rec.result_id ?? ""),
     revision: String(rec.revision ?? rec.result_id ?? "0"),
     items: rawList as import("./apiTypes").TextureEventWireV2[],
-    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor : null,
+    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor
+      : typeof rec.total_events === "number" && Number(rec.offset ?? 0) + rawList.length < rec.total_events && rawList.length > 0
+        ? String(Number(rec.offset ?? 0) + rawList.length) : null,
   };
 }
 
@@ -2116,7 +2174,9 @@ const INTERNAL_PRIORITY_HEADER = "x-fullmag-client-priority";
 
 function sessionScopeHeaders(options: RequestOptions): Record<string, string> {
   const headers: Record<string, string> = {};
-  if (options.sessionScopeKey) {
+  if (options.sessionScopeKey?.startsWith("empty-texture=")) {
+    headers["x-fullmag-empty-texture-scope"] = options.sessionScopeKey.slice("empty-texture=".length);
+  } else if (options.sessionScopeKey) {
     headers[FULLMAG_SESSION_SCOPE_HEADER] = options.sessionScopeKey;
   }
   if (
@@ -2791,6 +2851,36 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       this.putJson<MaterialLibraryMutationResource, MaterialLibraryUpdateRequest>(WORKSPACE_MATERIAL_LIBRARY_ENTRY_PATH, input, options, { path: { id } }),
     deleteMaterial: (id: string, input: MaterialLibraryDeleteRequest, options?: RequestOptions) =>
       this.deleteJsonWithBody<MaterialLibraryDeleteResource, MaterialLibraryDeleteRequest>(WORKSPACE_MATERIAL_LIBRARY_ENTRY_PATH, input, options, { path: { id } }),
+    analyticalModels: {
+      list: (options?: RequestOptions) =>
+        this.requestJson<AnalyticalModelLibraryResource>(WORKSPACE_ANALYTICAL_MODELS_PATH, options),
+      create: (input: UserAnalyticalModelWriteRequest, options?: RequestOptions) =>
+        this.postJson<UserAnalyticalModelMutationResource, UserAnalyticalModelWriteRequest>(
+          WORKSPACE_ANALYTICAL_MODELS_PATH,
+          input,
+          options,
+        ),
+      update: (
+        id: string,
+        input: AnalyticalModelLibraryUpdateRequest,
+        options?: RequestOptions,
+      ) =>
+        this.putJson<UserAnalyticalModelMutationResource, AnalyticalModelLibraryUpdateRequest>(
+          WORKSPACE_ANALYTICAL_MODEL_ENTRY_PATH,
+          input,
+          options,
+          { path: { id } },
+        ),
+      remove: (
+        id: string,
+        input: AnalyticalModelLibraryDeleteRequest,
+        options?: RequestOptions,
+      ) =>
+        this.deleteJsonWithBody<
+          AnalyticalModelLibraryDeleteResource,
+          AnalyticalModelLibraryDeleteRequest
+        >(WORKSPACE_ANALYTICAL_MODEL_ENTRY_PATH, input, options, { path: { id } }),
+    },
     playback: (id: string, options?: RequestOptions) =>
       this.requestJson<SavedPlaybackResource>(WORKSPACE_ITEM_PLAYBACK_PATH, options, {path: {id}}),
     playbackGeometry: (id: string, revision: string, part: "topology"|"support", options?: BinaryRequestOptions) =>
@@ -2870,10 +2960,10 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       }),
     roots: (options?: RequestOptions) =>
       this.requestJson<unknown>(WORKSPACE_ROOTS_PATH, options),
-    saveRoots: (roots: readonly WorkspaceRootWire[], options?: RequestOptions) =>
-      this.putJson<unknown, { roots: readonly WorkspaceRootWire[] }>(
+    saveRoots: (roots: readonly WorkspaceRootWire[], expectedRevision: string, options?: RequestOptions) =>
+      this.putJson<unknown, { roots: readonly WorkspaceRootWire[]; expected_revision: string }>(
         WORKSPACE_ROOTS_PATH,
-        { roots },
+        { roots, expected_revision: expectedRevision },
         options,
       ),
     scan: (roots?: readonly string[], options?: RequestOptions) =>
@@ -3673,7 +3763,11 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         this.postJson<CommandResponse, StructuredCommandRequest>(
           SIMULATION_COMMANDS_PATH,
           pinned,
-          options,
+          // Applied scripts may realize the FEM mesh before acknowledgement.
+          // Allow 1800 s plus staging, within the 1920.25 s dev proxy budget.
+          compute && options?.timeoutMs === undefined && this.defaultTimeoutMs === undefined
+            ? { ...options, timeoutMs: 1_900_000 }
+            : options,
           undefined,
           key ? { "Idempotency-Key": key } : undefined,
         );
@@ -3698,8 +3792,62 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           options,
         ),
     },
+    analyticalModels: {
+      evaluate: (
+        modelId: string,
+        request: AnalyticalModelEvaluateRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<AnalyticalModelEvaluateResult, AnalyticalModelEvaluateRequest>(
+          ANALYSIS_ANALYTICAL_MODEL_EVALUATE_PATH,
+          request,
+          options,
+          { path: { model_id: modelId } },
+        ),
+      fit: (
+        modelId: string,
+        request: AnalyticalModelFitRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<AnalyticalModelFitResult, AnalyticalModelFitRequest>(
+          ANALYSIS_ANALYTICAL_MODEL_FIT_PATH,
+          request,
+          options,
+          { path: { model_id: modelId } },
+        ),
+      validate: (
+        modelId: string,
+        request: AnalyticalModelValidateRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<AnalyticalModelValidateResult, AnalyticalModelValidateRequest>(
+          ANALYSIS_ANALYTICAL_MODEL_VALIDATE_PATH,
+          request,
+          options,
+          { path: { model_id: modelId } },
+        ),
+    },
     /** User-created Results nodes saved with the project (ADR 0054, spec 32 §8). */
     postprocessing: {
+      fdmBloch: {
+        submit: (request: FdmBlochRequest, options?: RequestOptions) =>
+          this.postJson<FdmBlochJob, FdmBlochRequest>(ANALYSIS_FDM_BLOCH_JOBS_PATH, request, options),
+        get: (jobId: string, options?: RequestOptions) =>
+          this.requestJson<FdmBlochJob>(
+            ANALYSIS_FDM_BLOCH_JOB_PATH, options, { path: { job_id: jobId } },
+          ),
+        cancel: (jobId: string, options?: RequestOptions) =>
+          this.postJson<FdmBlochJob, undefined>(
+            ANALYSIS_FDM_BLOCH_CANCEL_PATH, undefined, options, { path: { job_id: jobId } },
+          ),
+        mode: (jobId: string, sampleIndex: number, modeIndex: number, options?: BinaryRequestOptions) =>
+          this.requestBinaryResource<DecodedFieldVector>(
+            ANALYSIS_FDM_BLOCH_MODE_PATH, "field-vector", decodeFieldVector,
+            // One FMVP v2 header plus six doubles per grid cell.
+            { ...options, maxResponseBytes: Math.min(options?.maxResponseBytes ?? Infinity, 48 + 65536 * 6 * 8) },
+            { job_id: jobId, sample_index: sampleIndex, mode_index: modeIndex },
+          ),
+      },
       definitions: {
         list: (options?: RequestOptions) =>
           this.requestJson<PostprocessingDefinitionCollectionResource>(
@@ -4234,6 +4382,20 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           request,
           options,
         ),
+      savedMfmLiftScan: (
+        runId: string,
+        scanId: string,
+        query: { readonly folder_path?: string; readonly project_id?: string } = {},
+        options?: RequestOptions,
+      ) =>
+        this.requestJson<MfmLiftScanResource>(
+          ANALYSIS_RUN_MFM_LIFT_SCAN_PATH,
+          options,
+          {
+            path: { run_id: runId, scan_id: scanId },
+            query,
+          },
+        ),
       objects: {
         topologicalCharge: (
           objectId: string,
@@ -4263,7 +4425,10 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         options?: RequestOptions,
       ) => {
         const wireBody = {
+          ...(request.storage_policy != null ? { storage_policy: request.storage_policy } : {}),
           ...(request.monitor_id != null ? { monitor_id: request.monitor_id } : {}),
+          ...(request.stage_id != null ? { stage_id: request.stage_id } : {}),
+          ...(request.config ? {config:request.config} : {}),
           object_id: request.object_id ?? "default",
           support: request.support ?? {
             plane: request.plane ?? "xy",
@@ -4353,7 +4518,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           await this.requestJson<unknown>(
             ANALYSIS_TEXTURES_RESULT_TRACKS_PATH,
             options,
-            { path: { result_id: resultId }, query },
+            { path: { result_id: resultId }, query: { ...query, ...(query.cursor ? { offset: Number(query.cursor), cursor: undefined } : {}) } },
           ),
         ),
       events: async (
@@ -4365,7 +4530,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           await this.requestJson<unknown>(
             ANALYSIS_TEXTURES_RESULT_EVENTS_PATH,
             options,
-            { path: { result_id: resultId }, query },
+            { path: { result_id: resultId }, query: { ...query, ...(query.cursor ? { offset: Number(query.cursor), cursor: undefined } : {}) } },
           ),
         ),
       block: (
@@ -4441,6 +4606,11 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           undefined,
           { "x-idempotency-key": safeRandomUuid() },
         ),
+      fetchPptx: (reportId: string, options?: RequestOptions) =>
+        this.fetchAuthenticatedBlob(ANALYSIS_REPORT_PPTX_DOWNLOAD_PATH, {
+          ...options,
+          pathParams: { report_id: reportId },
+        }),
       downloadPptx: (
         reportId: string,
         fallbackFileName = "fullmag-magnetic-textures-report.pptx",
@@ -7944,6 +8114,9 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
+    if (options.keepalive && path === VISUALIZATION_STATE_PATH && !params) {
+      return this.patchJsonKeepalive<TResponse, TBody>(path, body, options);
+    }
     const result = await this.transport.PATCH(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
@@ -7953,6 +8126,42 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     } as never);
     this.requireApiInstanceCurrent();
     return readOpenApiResult<TResponse>(result);
+  }
+
+  /**
+   * The generated transport reads the request body back asynchronously, which
+   * an unloading page never finishes. This path hands the serialized body to
+   * `fetch` without leaving the microtask queue.
+   */
+  private async patchJsonKeepalive<TResponse, TBody>(
+    path: OpenApiV2Path,
+    body: TBody,
+    options: RequestOptions,
+  ): Promise<TResponse> {
+    const response = await this.executeFetchRequest(
+      `${this.baseUrl}${this.rewritePath(path, options.sessionId)}`,
+      "PATCH",
+      {
+        body: JSON.stringify(body),
+        cache: "no-store",
+        headers: { "Content-Type": "application/json", ...sessionScopeHeaders(options) },
+        keepalive: true,
+        signal: options.signal,
+      },
+      new Set(),
+      false,
+    );
+    this.requireApiInstanceCurrent();
+    const text = await response.text();
+    let payload: unknown = text;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      // An error body may be plain text; readOpenApiResult reports it as is.
+    }
+    return readOpenApiResult<TResponse>(
+      response.ok ? { data: payload, response } : { error: payload, response },
+    );
   }
 
   private async patchJsonWithResponseIdentity<TResponse, TBody>(
@@ -8847,23 +9056,30 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           );
           this.requireApiInstanceCurrent();
         } catch (error) {
-          this.requestDiagnostics?.record({
-            byteLength,
-            channel: "http",
-            contentType: response.headers.get("content-type"),
-            detail: "binary decode failed",
-            direction: "rx",
-            durationMs: Math.max(0, nowMs() - decodeStartedAt),
-            etag,
-            method: "GET",
-            outcome: "error",
-            path: requestState.lastRequestPath,
-            requestId:
-              response.headers.get("x-request-id") ?? "binary-payload",
-            resourceKey: requestState.lastRequestPath,
-            sessionScopeKey,
-            status: response.status,
-          });
+          const isAbortedOrSuperseded =
+            Boolean(options.signal?.aborted) ||
+            (error instanceof Error && error.name === "AbortError") ||
+            (error instanceof ControlRoomApiError &&
+              error.code === "API_INSTANCE_MISMATCH");
+          if (!isAbortedOrSuperseded) {
+            this.requestDiagnostics?.record({
+              byteLength,
+              channel: "http",
+              contentType: response.headers.get("content-type"),
+              detail: "binary decode failed",
+              direction: "rx",
+              durationMs: Math.max(0, nowMs() - decodeStartedAt),
+              etag,
+              method: "GET",
+              outcome: "error",
+              path: requestState.lastRequestPath,
+              requestId:
+                response.headers.get("x-request-id") ?? "binary-payload",
+              resourceKey: requestState.lastRequestPath,
+              sessionScopeKey,
+              status: response.status,
+            });
+          }
           throw error;
         }
         const decodeDurationMs = Math.max(0, nowMs() - decodeStartedAt);
@@ -9272,6 +9488,11 @@ function resolveRequestTimeoutMs(
     pathname.endsWith("/data/artifacts/content")
   ) {
     return null;
+  }
+  // Apply runs a bounded 30 s Python helper. Leave time for staging and
+  // returning its diagnostic before aborting the single POST attempt.
+  if (method === "POST" && pathname.endsWith("/model/script/apply")) {
+    return 45_000;
   }
   // Cold OCC assembly and tessellation have a 360 s server budget. Allow
   // the binary response to arrive before an expensive GET would be retried.

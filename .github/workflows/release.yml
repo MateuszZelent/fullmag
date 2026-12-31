@@ -192,7 +192,7 @@ jobs:
         run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop
 
       - name: Check desktop worker shutdown and history
-        run: cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests desktop_window::tests desktop_updates::tests private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace script_mode_worker_exit receipts_are_validated the_run_event_is_one_desktop_event
+        run: cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests desktop_window::tests desktop_updates::tests splash::tests mutable_app_config_and_operator_capability_replace_and_clear_cleanly_across_retries private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace script_mode_worker_exit receipts_are_validated the_run_event_is_one_desktop_event
 
       - name: Run reference binary tests before packaging
         if: inputs.solver_profile == 'reference'
@@ -371,7 +371,7 @@ jobs:
         run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop
 
       - name: Check desktop worker shutdown and history
-        run: cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests desktop_window::tests desktop_updates::tests private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace script_mode_worker_exit receipts_are_validated the_run_event_is_one_desktop_event
+        run: cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests desktop_window::tests desktop_updates::tests splash::tests mutable_app_config_and_operator_capability_replace_and_clear_cleanly_across_retries private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace script_mode_worker_exit receipts_are_validated the_run_event_is_one_desktop_event
 
       - name: Run reference binary tests before packaging
         if: inputs.solver_profile == 'reference'
@@ -565,7 +565,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/ci/bind_release_tag.sh" "$RELEASE_TAG" "$GITHUB_SHA"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag_name }}
           target_commitish: ${{ github.sha }}

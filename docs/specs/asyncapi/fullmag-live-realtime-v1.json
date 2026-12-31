@@ -116,7 +116,8 @@
           "commands_revision",
           "stages_revision",
           "simulation_preparation_revision",
-          "visualization_state_revision"
+          "visualization_state_revision",
+          "live_textures_revision"
         ],
         "properties": {
           "topology_revision": { "type": "integer", "minimum": 0 },
@@ -155,7 +156,8 @@
             "minimum": 0,
             "description": "Monotonic revision bumped whenever files in the active session directory are uploaded, created, renamed, or deleted."
           },
-          "visualization_state_revision": { "type": "integer", "minimum": 0 }
+          "visualization_state_revision": { "type": "integer", "minimum": 0 },
+          "live_textures_revision": { "type": "integer", "minimum": 0 }
         }
       },
       "RealtimeResourceChange": {
@@ -181,6 +183,8 @@
               "scene_document",
               "planar_monitors",
               "planar_fields",
+              "live_textures",
+              "analysis_texture_jobs",
               "events",
               "script",
               "session_files",

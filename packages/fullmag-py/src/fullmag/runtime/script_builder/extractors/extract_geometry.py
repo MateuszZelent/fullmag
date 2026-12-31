@@ -64,6 +64,7 @@ from fullmag.runtime.script_builder.authoring_doc import (
 )
 from fullmag.runtime.script_builder.statement_ir import (
     DEFAULT_STYLE,
+    format_compact_roundtrip,
     format_number,
     format_string,
 )
@@ -88,7 +89,7 @@ def _text_transition_distance(value: object) -> str:
 
 def _render_mesh_size_literal(value: object) -> str | None:
     if isinstance(value, (int, float)):
-        return _py_number(float(value))
+        return format_compact_roundtrip(float(value))
     if isinstance(value, str):
         stripped = value.strip()
         if not stripped:
@@ -96,7 +97,7 @@ def _render_mesh_size_literal(value: object) -> str | None:
         if stripped == "auto":
             return _py_repr("auto")
         try:
-            return _py_number(float(stripped))
+            return format_compact_roundtrip(float(stripped))
         except ValueError:
             return None
     return None
@@ -265,6 +266,8 @@ def _export_fem_domain_mesh_reference(
 
 
 def _export_global_mesh_state(problem: Problem) -> dict[str, object]:
+    from fullmag.meshing._curved_operations import has_shell_profile
+
     runtime_metadata = _normalize_mapping(problem.runtime_metadata)
     adaptive_mesh = _normalize_mapping(runtime_metadata.get("adaptive_mesh"))
     mesh_workflow = _normalize_mapping(runtime_metadata.get("mesh_workflow"))
@@ -392,6 +395,10 @@ def _export_global_mesh_state(problem: Problem) -> dict[str, object]:
             _number_or_none(adaptive_mesh.get("error_tolerance"))
         ),
     }
+    if use_declared_defaults and default_mesh.get("source"):
+        mesh_state["source"] = str(default_mesh["source"])
+    if has_shell_profile(mesh_workflow):
+        mesh_state["build_requested"] = bool(default_mesh.get("build_requested"))
     pairs = mesh_options.get("periodic_pair_ids") or default_mesh.get("periodic_pair_ids")
     if isinstance(fem, FEM) and isinstance(pairs, (list, tuple)) and pairs:
         from fullmag.world import _periodic_pair_ids_for_axes
@@ -428,31 +435,44 @@ def _is_pure_fdm_problem(problem: Problem) -> bool:
     )
 
 
-def _mesh_workflow_per_geometry_entry(problem: Problem, magnet_name: str) -> dict[str, object]:
+def _mesh_workflow_per_geometry_entry(
+    problem: Problem, owner: str | Ferromagnet,
+) -> dict[str, object]:
     runtime_metadata = _normalize_mapping(problem.runtime_metadata)
     mesh_workflow = _normalize_mapping(runtime_metadata.get("mesh_workflow"))
     raw_entries = mesh_workflow.get("per_geometry")
     if not isinstance(raw_entries, list):
         return {}
-    for raw_entry in raw_entries:
-        entry = _normalize_mapping(raw_entry)
-        if entry.get("geometry") == magnet_name:
-            return entry
+    # Current object-scoped rules carry immutable identity. Older workflows
+    # used the geometry name, or the display label for an implicit geometry.
+    entries = [_normalize_mapping(raw_entry) for raw_entry in raw_entries]
+    if isinstance(owner, str):
+        names = (owner,)
+    else:
+        for entry in entries:
+            if entry.get("object_id") == (owner.object_id or owner.name):
+                return entry
+        entries = [entry for entry in entries if not entry.get("object_id")]
+        names = (owner.geometry.geometry_name, owner.name)
+    for name in names:
+        for entry in entries:
+            if entry.get("geometry") == name:
+                return entry
     return {}
 
 
-def _export_geometry_mesh_entry(magnet_name: str, problem: Problem) -> dict[str, object] | None:
+def _export_geometry_mesh_entry(owner: str | Ferromagnet, problem: Problem) -> dict[str, object] | None:
     fem = problem.discretization.fem if problem.discretization is not None else None
-    mesh_entry = _mesh_workflow_per_geometry_entry(problem, magnet_name)
+    mesh_entry = _mesh_workflow_per_geometry_entry(problem, owner)
     if mesh_entry:
         mode = mesh_entry.get("mode")
         resolved_mode = str(mode) if isinstance(mode, str) and mode in {"inherit", "custom"} else "inherit"
         return {
             "mode": resolved_mode,
             "hmax": _text_mesh_size(mesh_entry.get("hmax")),
-            "hmin": _text_number(_number_or_none(mesh_entry.get("hmin"))),
+            "hmin": _text_mesh_size(_number_or_none(mesh_entry.get("hmin"))),
             "maximum_element_size": _text_mesh_size(mesh_entry.get("hmax")),
-            "minimum_element_size": _text_number(_number_or_none(mesh_entry.get("hmin"))),
+            "minimum_element_size": _text_mesh_size(_number_or_none(mesh_entry.get("hmin"))),
             "calibrate_for": str(mesh_entry.get("calibrate_for")) if isinstance(mesh_entry.get("calibrate_for"), str) else None,
             "size_preset": str(mesh_entry.get("size_preset")) if isinstance(mesh_entry.get("size_preset"), str) else None,
             "mesh_strategy": str(mesh_entry["mesh_strategy"]) if isinstance(mesh_entry.get("mesh_strategy"), str) else None,
@@ -550,7 +570,7 @@ def _export_geometry_mesh_entry(magnet_name: str, problem: Problem) -> dict[str,
             "compute_quality": bool(mesh_entry["compute_quality"]) if isinstance(mesh_entry.get("compute_quality"), bool) else None,
             "per_element_quality": bool(mesh_entry["per_element_quality"]) if isinstance(mesh_entry.get("per_element_quality"), bool) else None,
             "size_fields": list(mesh_entry.get("size_fields")) if isinstance(mesh_entry.get("size_fields"), list) else [],
-            "operations": list(mesh_entry.get("operations")) if isinstance(mesh_entry.get("operations"), list) else [],
+            "operations": copy.deepcopy(mesh_entry["operations"]) if isinstance(mesh_entry.get("operations"), list) else [],
             "build_requested": bool(mesh_entry.get("build_requested", False)),
         }
     if isinstance(fem, FEM):
@@ -783,9 +803,7 @@ def _export_geometry_entry(
             }
 
     # --- Per-geometry mesh ---
-    mesh_key = (geom.geometry_name if _mesh_workflow_per_geometry_entry(problem, geom.geometry_name)
-                else magnet.name)
-    per_mesh = _export_geometry_mesh_entry(mesh_key, problem)
+    per_mesh = _export_geometry_mesh_entry(magnet, problem)
 
     return {
         "name": magnet.name,

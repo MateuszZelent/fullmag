@@ -67,13 +67,18 @@
     {
       "id": "eq-1080-nonlinear-backbone-and-hilbert",
       "symbols": ["omega_NL", "p_pow", "omega_0", "N_nl", "s_a", "t", "s_sig", "H_hilbert", "f_inst"],
-      "sources": ["src-nl-orbit", "src-nl-frc", "src-floquet-stage", "src-floquet-crossings"]
+      "sources": ["src-nl-orbit", "src-nl-frc", "src-floquet-stage", "src-floquet-crossings", "src-floquet-validate", "src-frc-worker"]
     },
     {
       "id": "eq-1080-three-magnon-bicoherence",
       "symbols": ["f_p", "f_1", "f_2", "m_0_idx", "m_1", "m_2", "b_sq", "S_spec"],
       "sources": ["src-suhl", "src-pp-spec", "src-pp-res", "src-py-bicoherence", "src-py-pptx", "src-api-pptx"]
     }
+,
+    {"id": "eq-1080-3ms-spatial-overlap", "symbols": ["eta_3ms", "w_3ms", "u_3ms", "v_3ms"], "sources": ["src-py-bicoherence"]},
+    {"id": "eq-1080-bloch-pair-error", "symbols": ["epsilon_B", "ui_B", "uj_B", "k_B", "R_B"], "sources": ["src-bloch-error", "src-bloch-evidence", "src-bloch-lattice"]},
+    {"id": "eq-1080-3ms-reciprocal", "symbols": ["kp_3ms", "k1_3ms", "k2_3ms", "G_3ms", "dk_3ms"], "sources": ["src-py-bicoherence"]},
+    {"id": "eq-1080-recorded-fdm-phasors", "symbols": ["m_rt", "r_vec", "t", "c0", "jtone", "Jtones", "mj", "fj", "t0", "aj", "bj"], "sources": ["src-recorded-fdm-modes"]}
   ],
   "symbols": [
     {"id": "m_0", "latex": "$\\mathbf{m}_0$", "meaning": "Statyczny znormalizowany wektor magnetyzacji równowagi", "si_unit": "$1$"},
@@ -164,6 +169,30 @@
     {"id": "m_2", "latex": "$m_2$", "meaning": "Liczba azymutalna drugiego modu potomnego", "si_unit": "$1$"},
     {"id": "S_spec", "latex": "$S$", "meaning": "Krótkoczasowe widmo Fouriera w estymatorze bikoherencji", "si_unit": "$1$"},
     {"id": "b_sq", "latex": "$b^2$", "meaning": "Znormalizowana bikoherencja trójmagnonowa", "si_unit": "$1$"}
+,
+    {"id": "eta_3ms", "latex": "$\\eta$", "meaning": "Ważony udział projekcji przestrzennej", "si_unit": "$1$"},
+    {"id": "w_3ms", "latex": "$w_i$", "meaning": "Względna waga kwadratury", "si_unit": "$1$"},
+    {"id": "u_3ms", "latex": "$\\mathbf{u}_i$", "meaning": "Zespolony kształt modu", "si_unit": "$1$"},
+    {"id": "v_3ms", "latex": "$\\mathbf{v}_{ji}$", "meaning": "Zespolone pole widmowe segmentu", "si_unit": "$1$"},
+    {"id": "kp_3ms", "latex": "$\\mathbf{k}_p$", "meaning": "Wektor falowy modu p", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "k1_3ms", "latex": "$\\mathbf{k}_1$", "meaning": "Wektor falowy modu 1", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "k2_3ms", "latex": "$\\mathbf{k}_2$", "meaning": "Wektor falowy modu 2", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "G_3ms", "latex": "$\\mathbf{G}$", "meaning": "Wektor sieci odwrotnej", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "epsilon_B", "latex": "$\\epsilon_{\\mathrm B}$", "meaning": "Maksymalny względny błąd fazy translacji", "si_unit": "$1$"},
+    {"id": "ui_B", "latex": "$\\mathbf{u}_i$", "meaning": "Zespolony wektor w pierwszym punkcie pary", "si_unit": "$1$"},
+    {"id": "uj_B", "latex": "$\\mathbf{u}_j$", "meaning": "Zespolony wektor w drugim punkcie pary", "si_unit": "$1$"},
+    {"id": "k_B", "latex": "$\\mathbf{k}_{\\mathrm B}$", "meaning": "Wektor falowy Blocha", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "R_B", "latex": "$\\mathbf{R}_{ij}$", "meaning": "Translacja między punktami pary", "si_unit": "$\\mathrm{m}$"},
+    {"id": "dk_3ms", "latex": "$\\delta_k$", "meaning": "Tolerancja wektora falowego", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "m_rt", "latex": "$\\mathbf{m}(\\mathbf{r},t)$", "meaning": "Zapisana bezwymiarowa magnetyzacja zależna od położenia i czasu", "si_unit": "$1$"},
+    {"id": "c0", "latex": "$\\mathbf{c}_0$", "meaning": "Stała składowa dopasowania czasowego", "si_unit": "$1$"},
+    {"id": "aj", "latex": "$\\mathbf{a}_j$", "meaning": "Współczynnik kosinusowy tonu", "si_unit": "$1$"},
+    {"id": "bj", "latex": "$\\mathbf{b}_j$", "meaning": "Współczynnik sinusowy tonu", "si_unit": "$1$"},
+    {"id": "mj", "latex": "$\\tilde{\\mathbf{m}}_j$", "meaning": "Zespolony fazor tonu o amplitudzie szczytowej", "si_unit": "$1$"},
+    {"id": "fj", "latex": "$f_j$", "meaning": "Częstotliwość tonu rekonstrukcji", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "t0", "latex": "$t_0$", "meaning": "Czas pierwszej zapisanej klatki", "si_unit": "$\\mathrm{s}$"},
+    {"id": "Jtones", "latex": "$J$", "meaning": "Liczba tonów wspólnego dopasowania", "si_unit": "$1$"},
+    {"id": "jtone", "latex": "$j$", "meaning": "Indeks tonu rekonstrukcji", "si_unit": "$1$"}
   ],
   "sources": [
     {"id": "src-vortex", "path": "packages/fullmag-py/src/fullmag/analysis/vortex.py", "symbol": "extract_vortex_core_state", "responsibility": "Ekstrakcja (x_m, y_m, P, C, r_core) bez uprzedzenia znaku +m_z."},
@@ -173,6 +202,18 @@
     {"id": "src-spatial-fft", "path": "packages/fullmag-py/src/fullmag/analysis/spatial_fft.py", "symbol": "compute_spatial_fft_mode_map", "responsibility": "Pikselowe mapy amplitudy i fazy FFT."},
     {"id": "src-core-energy", "path": "packages/fullmag-py/src/fullmag/analysis/spatial_fft.py", "symbol": "compute_core_local_energy", "responsibility": "Calka lokalnej energii w ruchomej aperturze rdzenia."},
     {"id": "src-nl-orbit", "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py", "symbol": "solve_conservative_orbit", "responsibility": "Referencyjny korektor okresowych orbit nieliniowych."},
+    {"id": "src-bloch-lattice", "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py", "symbol": "_primitive_translation_coverage", "responsibility": "Kontrola aliasow superkomorki."},
+    {"id": "src-bloch-error", "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py", "symbol": "_bloch_pair_error", "responsibility": "Wzgledny blad fazy translacji."},
+    {"id": "src-bloch-evidence", "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py", "symbol": "_three_magnon_spatial_evidence", "responsibility": "Kontrola geometrii i fazy zmierzonego pola."},
+    {"id": "src-floquet-validate", "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py", "symbol": "validate_floquet_stability_data", "responsibility": "Walidacja widm w pamieci i wyznaczanie przejsc."},
+    {"id": "src-3ms-readout-test", "path": "packages/fullmag-py/tests/test_texture_recorded_3ms_readout.py", "symbol": "test_recorded_readout_uses_selected_cells_without_symmetry_claim", "responsibility": "Regresja odczytu bez deklaracji symetrii."},
+    {"id": "src-3ms-readout", "path": "packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py", "symbol": "recorded_readout_evidence", "responsibility": "Odczyt liniowy pola i napędu bez testu symetrii."},
+    {"id": "src-3ms-fields", "path": "packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py", "symbol": "_recorded_fields", "responsibility": "Wspólna kontrola źródła, maski, zegara i toru."},
+    {"id": "src-3ms-recorded", "path": "packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py", "symbol": "recorded_3ms_evidence", "responsibility": "Powiazanie pola i napedu 3MS z natywnym archiwum FDM."},
+    {"id": "src-3ms-recorded-drive", "path": "packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py", "symbol": "_read_drive", "responsibility": "Odczyt napedu z kontrola geometrii, zegara i rangi."},
+    {"id": "src-3ms-recorded-symmetry", "path": "packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py", "symbol": "_sampled_symmetry", "responsibility": "Warunkowa kontrola symetrii maski i pola referencyjnego."},
+    {"id": "src-3ms-worker", "path": "packages/fullmag-py/src/fullmag/analysis/textures/worker.py", "symbol": "execute_texture_analysis_job", "responsibility": "Oddzielenie warunkowej kontroli 3MS od powiazania danych ze zrodlem."},
+    {"id": "src-frc-worker", "path": "packages/fullmag-py/src/fullmag/analysis/textures/worker.py", "symbol": "_driven_frc_analysis", "responsibility": "Powiazanie widma Floqueta z punktami Driven-FRC."},
     {"id": "src-floquet-crossings", "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py", "symbol": "floquet_stability_crossings", "responsibility": "Detekcja zmian znaku wykladnikow Floqueta."},
     {"id": "src-suhl", "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py", "symbol": "suhl_pair_threshold", "responsibility": "Prog parametryczny par 3- i 4-magnonowych."},
     {"id": "src-eigenmodes", "path": "packages/fullmag-py/src/fullmag/world.py", "symbol": "add_eigenmodes", "responsibility": "Publiczny etap liniowej analizy modalnej."},
@@ -190,12 +231,13 @@
     {"id": "src-py-topo-modes", "path": "packages/fullmag-py/src/fullmag/analysis/topological_modes.py", "symbol": "classify_topological_modes", "responsibility": "Klasyfikator harmonicznych cylindrycznych (n_r, m, n_z), czystosci Pi_m i dubletow.", "evidence_status": "implemented"},
     {"id": "src-py-cd", "path": "packages/fullmag-py/src/fullmag/analysis/textures_driven.py", "symbol": "compute_circular_dichroism_spectrum", "responsibility": "Dekompozycja helikalna podatnosci i magnetyczny dychroizm kolowy D_CD.", "evidence_status": "implemented"},
     {"id": "src-py-thiele", "path": "packages/fullmag-py/src/fullmag/analysis/thiele.py", "symbol": "fit_thiele_trajectory", "responsibility": "Odwrotne dopasowanie rownania Thielego z bramka identyfikowalnosci skali sily.", "evidence_status": "implemented"},
-    {"id": "src-py-bicoherence", "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py", "symbol": "compute_three_magnon_bicoherence", "responsibility": "Estymator bikoherencji trojmagnonowej 3MS ze straznikiem wspolnego napedu.", "evidence_status": "implemented"},
+    {"id": "src-py-bicoherence", "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py", "symbol": "compute_three_magnon_bicoherence", "responsibility": "Estymator bikoherencji 3MS z kontrola przestrzennych modow, napedu, symetrii i surogatow.", "evidence_status": "implemented"},
     {"id": "src-py-pptx", "path": "packages/fullmag-py/src/fullmag/analysis/pptx_report.py", "symbol": "export_topological_excitation_pptx", "responsibility": "Bez-zaleznosciowy eksporter prezentacji ECMA-376 OOXML .pptx 16:9.", "evidence_status": "implemented"},
     {"id": "src-api-submit-job", "path": "crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs", "symbol": "submit_texture_analysis_job", "responsibility": "Endpoint OpenAPI v2 asynchronicznych zadan analizy tekstur (202 Accepted).", "evidence_status": "implemented"},
     {"id": "src-api-pptx", "path": "crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs", "symbol": "export_topological_pptx_report", "responsibility": "Endpoint OpenAPI v2 atomowej generacji i weryfikacji raportu .pptx.", "evidence_status": "implemented"},
     {"id": "src-ui-polar-modes", "path": "apps/control-room/src/shared/domain/analysis/topologicalModes.ts", "symbol": "function classifyTopologicalModeSlice", "responsibility": "Interaktywna projekcja biegunowa (r, phi) i klasyfikacja harmonicznych w Control Room.", "evidence_status": "implemented"},
-    {"id": "src-ui-plugin", "path": "apps/control-room/src/modules/analysis-magnetic-textures/MagneticTexturesPlugin.tsx", "symbol": "magneticTexturesPlugin", "responsibility": "Osmy modul core analysis.magnetic-textures (order 58) w Analyze Studio.", "evidence_status": "implemented"}
+    {"id": "src-ui-plugin", "path": "apps/control-room/src/modules/analysis-magnetic-textures/MagneticTexturesPlugin.tsx", "symbol": "magneticTexturesPlugin", "responsibility": "Osmy modul core analysis.magnetic-textures (order 58) w Analyze Studio.", "evidence_status": "implemented"},
+    {"id": "src-recorded-fdm-modes", "path": "packages/fullmag-py/src/fullmag/analysis/textures/recorded_fdm_modes.py", "symbol": "reconstruct_recorded_fdm_modes", "responsibility": "Wspolne dopasowanie kwadratur i kontrola historii FDM.", "evidence_status": "implemented"}
   ],
   "public_api": {
     "parameters": [
@@ -289,6 +331,8 @@
         "backend_support": "FDM/FEM CPU/GPU (postprocess)",
         "problem_ir": "`postprocess_only:analysis.bicoherence_3ms.segment_samples`"
       },
+      {"python": "`compute_three_magnon_bicoherence.mode_evidence`", "type": "`Mapping` lub `None`", "default": "`None`", "si_unit": "$1$", "validation": "Zgodność wymiarów, skończoność danych i jawne pochodzenie", "meaning": "Zmierzony odczyt pola, kształty modów i dane symetrii", "backend_support": "FDM/FEM CPU/GPU (postprocess)", "problem_ir": "`postprocess_only:analysis.bicoherence_3ms.mode_evidence`"},
+      {"python": "`compute_three_magnon_bicoherence.drive_evidence`", "type": "`Mapping` lub `None`", "default": "`None`", "si_unit": "$1$", "validation": "Zgodność wymiarów, skończoność danych i jawne pochodzenie", "meaning": "Pochodzenie i stan zarejestrowanego napędu", "backend_support": "FDM/FEM CPU/GPU (postprocess)", "problem_ir": "`postprocess_only:analysis.bicoherence_3ms.drive_evidence`"},
       {
         "python": "`PptxReportConfig.theme`",
         "type": "`str`",

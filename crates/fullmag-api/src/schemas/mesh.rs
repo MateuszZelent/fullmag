@@ -1170,6 +1170,8 @@ pub struct MeshPartResource {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub geometry_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1203,6 +1205,7 @@ impl From<&FemMeshPartPayload> for MeshPartResource {
             label: value.label.clone(),
             role: value.role.clone(),
             object_id: value.object_id.clone(),
+            region_id: None,
             geometry_id: value.geometry_id.clone(),
             material_id: value.material_id.clone(),
             element_start: value.element_start,

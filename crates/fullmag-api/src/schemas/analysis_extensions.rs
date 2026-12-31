@@ -421,6 +421,13 @@ pub struct MfmLiftScanRequest {
     pub snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_id: Option<String>,
+    /// When true, atomically persist the scan under `<artifact_dir>/analysis/mfm_lift_scans/<scan_id>.json`
+    /// so it can be reopened sessionlessly by explicit `scan_id`.
+    #[serde(default)]
+    pub persist_to_results: bool,
+    /// Optional explicit safe identifier for the persisted MFM lift-scan artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_id: Option<String>,
 }
 
 /// Response resource for `POST /v2/sessions/current/analysis/extensions/mfm-lift-scan`.
@@ -463,6 +470,10 @@ pub struct MfmLiftScanResource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_revision: Option<u64>,
     pub computed_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }

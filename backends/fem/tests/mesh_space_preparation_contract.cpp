@@ -517,9 +517,23 @@ void curved_magnetic_assembly_contract(
     std::vector<double> changed(source.geometry_points_m);
     changed[12] = .250000025*h; // det J/h^3 = 1 - .9999999 y, still positive.
     extreme.geometry_points_m = changed.data();
+    // For b=-.9999999, integrate ((1-y)^2/2 + b^2(1-y)^4/12)/(1+b*y)
+    // from 0 to 1. This corner now converges at 32 points per axis.
+    MagneticRows resolved;
+    check(fullmag_fem_bernstein_rf_rows_v2(&extreme, 1u, a, vertices, 4, 5,
+              collect_rows, &resolved, message, sizeof(message)) == 0 &&
+          resolved.calls == 1 && resolved.stiffness.size() == 16 &&
+          std::abs(resolved.stiffness[5]/(a*h) - .27083330347229572939) < 2.e-9,
+          "curved RF rows beyond 24 points agree with the exact gradient integral");
+
+    // Map x to .002*x + .998*x^2 on both cells. The determinant stays
+    // positive but is small along an entire face. Even 48 points fail.
+    for (int i : {0, 12, 15, 18}) changed[i] = .2505*h;
+    message[0] = '\0';
     check(fullmag_fem_bernstein_rf_rows_v2(&extreme, 1u, a, vertices, 4, 5,
               collect_rows, &rejected, message, sizeof(message)) != 0 &&
           std::string(message).find("did not converge at curved element 0") != std::string::npos &&
+          std::string(message).find("40 to 48") != std::string::npos &&
           rejected.calls == 0, "inconclusive stiffness quadrature must not publish partial rows");
 }
 

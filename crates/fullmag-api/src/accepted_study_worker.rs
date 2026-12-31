@@ -41,6 +41,9 @@ pub(crate) mod completed_inspection_recovery;
 #[path = "recovered_modal_publication.rs"]
 pub(crate) mod recovered_modal_publication;
 
+#[path = "accepted_fdm_gpu_charge.rs"]
+pub(crate) mod fdm_gpu_charge;
+
 #[path = "accepted_frequency_response_lifecycle.rs"]
 pub(crate) mod frequency_response_lifecycle;
 
@@ -295,6 +298,7 @@ pub(crate) struct AcceptedLiveObservationWriter {
     terminal_storage_budget: u64,
     terminal_field_budget: u64,
     live_demand: crate::accepted_live_demand::AcceptedLiveDemandReader,
+    pub(crate) texture_spool: crate::accepted_texture_spool::TextureSpoolWriter,
     /// Last physical step stats, kept for the final scalar header.
     last_stats: Option<fullmag_runner::StepStats>,
     /// Last hysteresis sweep/settle progress reported on `StepUpdate`.
@@ -325,6 +329,33 @@ impl AcceptedLiveObservationWriter {
             domain.full_generation_bytes = (domain.sample_count as u64)
                 .saturating_mul(components.saturating_add(3)).saturating_mul(8);
         }
+        // Script compilation preserves authored stage IDs while accepted tasks
+        // use durable execution IDs. Verify the mapping, including expansion
+        // index, before associating a monitor with this attempt.
+        let authored_stage_id = accepted_step.problem.problem_meta.runtime_metadata
+            .get("active_stage_id").and_then(serde_json::Value::as_str)
+            .filter(|id| fullmag_plan::study_lowering::texture_monitor_targets_step(
+                &accepted_step.problem, id, &accepted_step.step_id,
+            ));
+        let monitors = accepted_step.problem.study.sampling().outputs.iter().filter_map(|output| {
+            match output {
+                fullmag_ir::OutputIR::TextureMonitor(m)
+                    if m.stage_id.as_deref().is_none_or(|id|
+                        fullmag_plan::study_lowering::texture_monitor_targets_step(
+                            &accepted_step.problem, id, &accepted_step.step_id,
+                        )) => Some(m),
+                _ => None,
+            }
+        }).collect::<Vec<_>>();
+        let authored_every_s = monitors.iter().map(|m| m.every_s).filter(|v| v.is_finite() && *v > 0.0).reduce(f64::min);
+        let replayable = monitors.iter().any(|m| m.storage_policy != fullmag_ir::TextureStoragePolicyIR::Preview);
+        let texture_spool = crate::accepted_texture_spool::TextureSpoolWriter::new(
+            attempt_output_dir, accepted_step.claim.run_id.as_str(), accepted_step.claim.task_id.as_str(),
+            accepted_step.claim.attempt_id.as_str(), accepted_step.claim.ownership_epoch.value(),
+            authored_every_s, replayable, accepted_step.claim.lease.budget.storage_bytes / 4,
+            monitors.into_iter().cloned().collect(),
+            &accepted_step.step_id,
+        ).with_authored_stage_id(authored_stage_id);
         Self {
             attempt_output_dir: attempt_output_dir.to_path_buf(),
             run_id: accepted_step.claim.run_id.as_str().to_owned(),
@@ -347,6 +378,7 @@ impl AcceptedLiveObservationWriter {
             recent_clock: std::collections::VecDeque::new(),
             reported_failure: false,
             terminal_spool: None,
+            texture_spool,
             terminal_storage_budget: accepted_step.claim.lease.budget.storage_bytes / 4,
             terminal_field_budget: accepted_step.claim.lease.budget.memory_bytes / 16,
             live_demand: crate::accepted_live_demand::AcceptedLiveDemandReader::new(
@@ -383,6 +415,7 @@ impl AcceptedLiveObservationWriter {
     pub(crate) fn observe(&mut self, update: &fullmag_runner::StepUpdate) {
         // The displayed quantities apply from the runner's next live capture.
         self.live_demand.refresh();
+        self.texture_spool.refresh();
         if update.terminal_field_snapshot {
             // Keep the original-context endpoint for recovery and later CAS
             // binding. It is validated against m_final, never used as state.
@@ -421,12 +454,13 @@ impl AcceptedLiveObservationWriter {
             self.recent_clock.pop_front();
         }
         let now = Instant::now();
-        // The runner already applied the field cadence; a payload that
-        // reaches the worker is the newest admitted accepted state.
-        let field_due = update.magnetization.is_some();
         let scalar_due = self
             .last_scalar_write
             .is_none_or(|last| now.duration_since(last) >= ACCEPTED_LIVE_SCALAR_MIN_INTERVAL);
+        // Texture demand uses the accepted physical clock, independently of
+        // the UI's wall-clock coalescing interval.
+        let texture_due = stats.is_physical_observation() && self.texture_spool.due(stats.time);
+        let field_due = update.magnetization.is_some() && (!self.texture_spool.active() || scalar_due || texture_due);
         if !field_due && !scalar_due {
             return;
         }
@@ -434,7 +468,14 @@ impl AcceptedLiveObservationWriter {
         let mut field_publication_error = None;
         if field_due {
             match self.write_magnetization(update) {
-                Ok(Some(reference)) => staged_magnetization = Some(reference),
+                Ok(Some((reference, payload))) => {
+                    if texture_due {
+                        if let Err(error) = self.texture_spool.record_payload(&reference, &payload) {
+                            self.report_failure(&error);
+                        }
+                    }
+                    staged_magnetization = Some(reference);
+                },
                 Ok(None) => {}
                 Err(error) => {
                     field_publication_error = Some(error);
@@ -523,6 +564,7 @@ impl AcceptedLiveObservationWriter {
     /// two projector ticks would otherwise publish no scalar row at all, and
     /// the projector recovers its final row only from this header.
     pub(crate) fn finish(mut self) {
+        self.texture_spool.finish();
         let payload = self.current_magnetization.take();
         let final_stats = self.last_stats.take();
         let kept = final_stats
@@ -554,7 +596,7 @@ impl AcceptedLiveObservationWriter {
     fn write_magnetization(
         &mut self,
         update: &fullmag_runner::StepUpdate,
-    ) -> Result<Option<AcceptedLiveMagnetizationRef>> {
+    ) -> Result<Option<(AcceptedLiveMagnetizationRef, Vec<u8>)>> {
         let (Some(domain), Some(values)) =
             (self.magnetization_domain.as_ref(), update.magnetization.as_ref())
         else {
@@ -657,7 +699,7 @@ impl AcceptedLiveObservationWriter {
         );
         write_live_file_atomically(&self.attempt_output_dir, &file_name, &bytes)?;
         self.magnetization_sequence = sequence;
-        Ok(Some(AcceptedLiveMagnetizationRef {
+        let reference = AcceptedLiveMagnetizationRef {
             sequence,
             source_step,
             source_time_s,
@@ -670,7 +712,8 @@ impl AcceptedLiveObservationWriter {
             active_support_mask: None,
             fem_local_node_map,
             fields,
-        }))
+        };
+        Ok(Some((reference, bytes)))
     }
 
     fn write_header(&mut self, stats: &fullmag_runner::StepStats) -> Result<()> {
@@ -740,6 +783,11 @@ impl AcceptedLiveObservationWriter {
             );
         }
     }
+}
+
+/// Fingerprint of the physical state layout used by accepted texture samples.
+pub(crate) fn accepted_texture_layout_fingerprint(plan: &ExecutionPlanIR) -> Option<String> {
+    accepted_live_magnetization_domain(plan).map(|domain| domain.space_fingerprint)
 }
 
 fn accepted_live_magnetization_domain(
@@ -2621,11 +2669,18 @@ fn fdm_cpu_observation_grid(accepted_step: &AcceptedWorkerStep) -> Option<[u32; 
 }
 
 #[derive(Clone, Copy)]
-enum WorkerOutputContract {
+enum WorkerOutputContract<'plan> {
     Legacy,
+    FdmGpuCharge(&'plan str),
     RetainedCurrentV6,
     RetainedAssetFieldV7,
     RetainedDirectV7,
+}
+
+impl<'plan> WorkerOutputContract<'plan> {
+    fn for_fdm(plan: &'plan fullmag_ir::BackendPlanIR) -> Self {
+        fdm_gpu_charge::module_id(plan).map_or(Self::Legacy, Self::FdmGpuCharge)
+    }
 }
 
 fn expected_output_binding(
@@ -2636,8 +2691,13 @@ fn expected_output_binding(
 
 fn expected_output_binding_for_contract(
     port: &StudyOutputPort,
-    contract: WorkerOutputContract,
+    contract: WorkerOutputContract<'_>,
 ) -> Result<(&'static str, &'static str, &'static str)> {
+    if matches!(contract, WorkerOutputContract::FdmGpuCharge(_))
+        && !matches!(port.data_kind, StudyPortDataKind::InitialState | StudyPortDataKind::State)
+    {
+        bail!("stationary FDM GPU charge transport cannot produce output `{}`", port.port_id);
+    }
     if matches!(contract, WorkerOutputContract::RetainedCurrentV6 | WorkerOutputContract::RetainedAssetFieldV7 | WorkerOutputContract::RetainedDirectV7) {
         if port.port_id != fullmag_authoring::ANTENNA_INSPECTION_OUTPUT_PORT_ID
             || port.data_kind != StudyPortDataKind::Artifact {
@@ -2765,7 +2825,7 @@ fn persist_completed_worker_execution_with_contract(
     terminal_publication: Option<&fullmag_runtime_control::PreparedTerminalPublicationV4>,
     terminal_stats: Option<&fullmag_runner::StepStats>,
     completion: Option<&fullmag_ir::StageCompletionIR>,
-    output_contract: WorkerOutputContract,
+    output_contract: WorkerOutputContract<'_>,
 ) -> Result<()> {
     if matches!(output_contract, WorkerOutputContract::RetainedCurrentV6 | WorkerOutputContract::RetainedAssetFieldV7 | WorkerOutputContract::RetainedDirectV7)
         && (declared_outputs.len() != 1 || outputs.len() != 1
@@ -3041,7 +3101,7 @@ fn recover_completed_worker_execution_with_contract(
     max_output_bytes: u64,
     expected_accepted_state_ref: Option<&AcceptedStateRef>,
     expected_observation_grid: Option<[u32; 3]>,
-    output_contract: WorkerOutputContract,
+    output_contract: WorkerOutputContract<'_>,
 ) -> Result<AcceptedRunnerExecution> {
     let wire = read_completed_worker_receipt(attempt_output_dir, expected_identity)?;
     recover_completed_worker_execution_from_receipt(store, attempt_output_dir, expected_identity,
@@ -3057,7 +3117,7 @@ fn recover_completed_worker_execution_from_receipt(
     max_output_bytes: u64,
     expected_accepted_state_ref: Option<&AcceptedStateRef>,
     expected_observation_grid: Option<[u32; 3]>,
-    output_contract: WorkerOutputContract,
+    output_contract: WorkerOutputContract<'_>,
     wire: WorkerExecutionCompletedReceiptWire,
 ) -> Result<AcceptedRunnerExecution> {
     let (completed, terminal_publication) = match wire {
@@ -3109,10 +3169,25 @@ fn recover_completed_worker_execution_from_receipt(
                 WORKER_EXECUTION_RECEIPT_SCHEMA | "fullmag.accepted_worker_execution.v3" | "fullmag.accepted_worker_execution.v4")
             && completed.accepted_state_ref.as_ref() == expected_accepted_state_ref,
     };
+    // A stationary CUDA charge solve has a committed electrical snapshot and
+    // unchanged M, with no magnetic steps. Only its pinned plan permits zero.
+    let valid_steps = match output_contract {
+        WorkerOutputContract::FdmGpuCharge(_) => {
+            completed.completed_step_count == 0
+                && completed.identity.claim.lease.kind == fullmag_application::ResourceKind::Gpu
+                && !completed.outputs.is_empty()
+                && completed.accepted_state_ref.is_none()
+                && completed.observation_source.is_none()
+                && terminal_receipt.is_none()
+                && completed.terminal_stats.is_none()
+                && completed.completion.is_none()
+        }
+        _ => completed.completed_step_count > 0,
+    };
     if !version_valid
         || !completed.identity.matches_same_attempt(expected_identity)
         || completed.status != RunStatus::Completed
-        || completed.completed_step_count == 0
+        || !valid_steps
     {
         bail!("completed worker receipt is invalid for the current accepted Start");
     }
@@ -3193,6 +3268,10 @@ fn recover_completed_worker_execution_from_receipt(
     }
     if planned_bytes>max_output_bytes { bail!("completed receipt exceeds caller artifact byte budget"); }
     let mut outputs = Vec::with_capacity(completed.outputs.len());
+    let mut charge_snapshot = match output_contract {
+        WorkerOutputContract::FdmGpuCharge(id) => Some(fdm_gpu_charge::SnapshotCheck::new(id)),
+        _ => None,
+    };
     for output in &completed.outputs {
         if !seen.insert(output.port_id.as_str()) {
             bail!(
@@ -3234,13 +3313,16 @@ fn recover_completed_worker_execution_from_receipt(
                 output.port_id
             );
         }
-        fullmag_application::decode_study_artifact_bytes(
+        let decoded = fullmag_application::decode_study_artifact_bytes(
             data_kind,
             &output.codec_id,
             &output.codec_version,
             &bytes,
         )
         .with_context(|| format!("validate recovered worker output `{}`", output.port_id))?;
+        if let Some(check) = &mut charge_snapshot {
+            check.observe(&decoded)?;
+        }
         outputs.push(StudyOutputPayload {
             port_id: output.port_id.clone(),
             case_id: output.case_id.clone(),
@@ -3573,7 +3655,7 @@ fn execute_accepted_worker_start_with_snapshot(
                 }
                 _ => bail!("retained-current operation requires its explicitly versioned backend plan"),
             }
-        } else { WorkerOutputContract::Legacy };
+        } else { WorkerOutputContract::for_fdm(&accepted_step.execution_plan.backend_plan) };
         expected_output_binding_for_contract(port, contract)?;
     }
 
@@ -3763,6 +3845,19 @@ fn execute_accepted_worker_start_with_snapshot(
     let until_seconds = accepted_runner_horizon(accepted_step)?;
     let execution_plan = materialize_resolved_study_inputs(store, accepted_step)
         .context("materialize accepted CAS inputs for the runner")?;
+    let charge_module = fdm_gpu_charge::module_id(&execution_plan.backend_plan);
+    if let Some(module_id) = charge_module {
+        fdm_gpu_charge::validate_module_id(module_id)?;
+        fdm_gpu_charge::validate_charge_graph(&accepted_step.problem)?;
+        if accepted_step.resolved_input.frozen_stage_context.is_some()
+            || single_grid.is_some_and(|plan| plan.frozen_spins.is_some())
+        {
+            bail!("CUDA frozen stage lifecycle cannot use the charge-only route");
+        }
+        if study_step.outputs.is_empty() {
+            bail!("stationary CUDA charge requires a state output for receipt verification");
+        }
+    }
     let receipt_identity = worker_execution_receipt_identity(start, accepted_step, case_id)?;
     match existing_private_attempt_output_dir(store, &accepted_step.claim) {
         Ok(existing_path) => {
@@ -3897,7 +3992,10 @@ fn execute_accepted_worker_start_with_snapshot(
                 until_seconds, &request.device, None,
             )?,
             |update| {
-                live_observation.observe(&update);
+                // Charge-only completion has no physical magnetic scalar sample.
+                if charge_module.is_none() {
+                    live_observation.observe(&update);
+                }
                 StepAction::Continue
             },
         )
@@ -3930,6 +4028,7 @@ fn execute_accepted_worker_start_with_snapshot(
                 "solver/frozen_output_lifecycle.v1.json", 64 * 1024 * 1024)?;
             Some(fullmag_runner::constraints::FrozenOutputLifecycleV1::decode(&bytes)?)
         } else { None };
+        let mut charge_snapshot = charge_module.map(fdm_gpu_charge::SnapshotCheck::new);
         let outputs = collect_runner_study_outputs_with_lifecycle(
             &study_step.outputs,
             case_id,
@@ -3937,6 +4036,7 @@ fn execute_accepted_worker_start_with_snapshot(
             &attempt_output_dir,
             accepted_step.claim.lease.budget.storage_bytes,
             lifecycle.as_ref(),
+            charge_snapshot.as_mut(),
         )
         .context("collect explicit typed outputs from the accepted runner attempt")?;
         let terminal_publication = if result.status == RunStatus::Completed {
@@ -3959,7 +4059,15 @@ fn execute_accepted_worker_start_with_snapshot(
             accepted_state_ref.as_ref(),
             accepted_step.claim.lease.budget.storage_bytes,
         )?;
+        if charge_snapshot.is_some() && (!result.steps.is_empty() || accepted_state_ref.is_some()
+            || observation_source.is_some() || terminal_publication.is_some())
+        {
+            bail!("stationary CUDA charge cannot publish a magnetic step or terminal state");
+        }
         if let Some(storage) = &mut storage {
+            if let Some(check) = &charge_snapshot {
+                fdm_gpu_charge::stage_artifacts(&attempt_output_dir, storage.data_root(), check)?;
+            }
             storage.finish(true, &attempt_output_dir)?;
         }
         if accepted.run.specification.parameters.get("live_workspace").is_some() {
@@ -3970,7 +4078,7 @@ fn execute_accepted_worker_start_with_snapshot(
                     "solver scalar history could not be archived");
             }
         }
-        persist_completed_worker_execution_with_terminal(
+        persist_completed_worker_execution_with_contract(
             store,
             &attempt_output_dir,
             &receipt_identity,
@@ -3983,6 +4091,7 @@ fn execute_accepted_worker_start_with_snapshot(
             terminal_publication.as_ref(),
             terminal_stats.as_ref(),
             completion.as_ref(),
+            WorkerOutputContract::for_fdm(&execution_plan.backend_plan),
         )
         .context("persist immutable completed worker output receipt")?;
 
@@ -4680,7 +4789,7 @@ fn recover_accepted_fdm_worker_attempt(
     refuse_known_prelaunch_failure(&existing_path, identity)?;
     let expected_accepted_state_ref =
         accepted_state_ref_from_runner_snapshot(&existing_path, accepted_step, false)?;
-    let recovered = recover_completed_worker_execution(
+    let recovered = recover_completed_worker_execution_with_contract(
         store,
         &existing_path,
         identity,
@@ -4688,6 +4797,7 @@ fn recover_accepted_fdm_worker_attempt(
         accepted_step.claim.lease.budget.storage_bytes,
         expected_accepted_state_ref.as_ref(),
         fdm_cpu_observation_grid(accepted_step),
+        WorkerOutputContract::for_fdm(&accepted_step.execution_plan.backend_plan),
     )
     .context("recover completed accepted worker attempt without rerunning solver")?;
     if let Some(terminal) = &recovered.terminal_publication {
@@ -4935,7 +5045,7 @@ fn recover_accepted_completion_for_publication(
                 WorkerOutputContract::RetainedAssetFieldV7,
             fullmag_ir::BackendPlanIR::AntennaRetainedDirectFieldInspection(_) =>
                 WorkerOutputContract::RetainedDirectV7,
-            _ => WorkerOutputContract::Legacy,
+            plan => WorkerOutputContract::for_fdm(plan),
         };
         let identity = worker_execution_receipt_identity(start, accepted_step, "default")?;
         refuse_known_prelaunch_failure(&execution.attempt_output_dir, &identity)?;
@@ -5748,16 +5858,17 @@ pub(crate) fn collect_runner_study_outputs(
     max_output_bytes: u64,
 ) -> Result<Vec<StudyOutputPayload>> {
     collect_runner_study_outputs_with_lifecycle(declared, case_id, result, attempt_output_dir,
-        max_output_bytes, None)
+        max_output_bytes, None, None)
 }
 
-pub(crate) fn collect_runner_study_outputs_with_lifecycle(
+fn collect_runner_study_outputs_with_lifecycle(
     declared: &[StudyOutputPort],
     case_id: &str,
     result: &RunResult,
     attempt_output_dir: &Path,
     max_output_bytes: u64,
     lifecycle: Option<&fullmag_runner::constraints::FrozenOutputLifecycleV1>,
+    mut charge_snapshot: Option<&mut fdm_gpu_charge::SnapshotCheck<'_>>,
 ) -> Result<Vec<StudyOutputPayload>> {
     if result.status != RunStatus::Completed {
         bail!("accepted study outputs require a completed runner result");
@@ -5792,6 +5903,7 @@ pub(crate) fn collect_runner_study_outputs_with_lifecycle(
                     &mut outputs,
                     &mut total_bytes,
                     &mut seen_object_hashes,
+                    charge_snapshot.as_deref_mut(),
                     max_output_bytes,
                     port,
                     case_id,
@@ -5882,6 +5994,7 @@ pub(crate) fn collect_runner_study_outputs_with_lifecycle(
                     &mut outputs,
                     &mut total_bytes,
                     &mut seen_object_hashes,
+                    charge_snapshot.as_deref_mut(),
                     max_output_bytes,
                     port,
                     case_id,
@@ -5907,6 +6020,7 @@ pub(crate) fn collect_runner_study_outputs_with_lifecycle(
                     &mut outputs,
                     &mut total_bytes,
                     &mut seen_object_hashes,
+                    charge_snapshot.as_deref_mut(),
                     max_output_bytes,
                     port,
                     case_id,
@@ -5928,6 +6042,9 @@ pub(crate) fn collect_runner_study_outputs_with_lifecycle(
         }
     }
 
+    if let Some(check) = charge_snapshot.as_deref() {
+        check.verify_result(&result.final_magnetization)?;
+    }
     Ok(outputs)
 }
 
@@ -5936,6 +6053,7 @@ fn push_typed_output(
     outputs: &mut Vec<StudyOutputPayload>,
     total_bytes: &mut u64,
     seen_object_hashes: &mut BTreeSet<String>,
+    charge_snapshot: Option<&mut fdm_gpu_charge::SnapshotCheck<'_>>,
     max_output_bytes: u64,
     port: &StudyOutputPort,
     case_id: &str,
@@ -5961,13 +6079,17 @@ fn push_typed_output(
     } else {
         *total_bytes
     };
-    fullmag_application::decode_study_artifact_bytes(data_kind, codec_id, codec_version, &bytes)
+    let decoded = fullmag_application::decode_study_artifact_bytes(data_kind, codec_id, codec_version, &bytes)
         .with_context(|| {
             format!(
                 "runner bytes for output port `{}` are invalid",
                 port.port_id
             )
         })?;
+    if let Some(check) = charge_snapshot {
+        // Reject inconsistent GPU evidence before project publication or a durable completion.
+        check.observe(&decoded)?;
+    }
     outputs.push(StudyOutputPayload {
         port_id: port.port_id.clone(),
         case_id: case_id.to_owned(),
@@ -6977,6 +7099,145 @@ mod native_failure_protocol_tests {
 #[cfg(test)]
 mod completion_receipt_tests {
     use super::*;
+
+    #[test]
+    fn fdm_gpu_charge_receipt_reopens_without_magnetic_steps() {
+        use fullmag_application::{ResourceBudget, ResourceKind, ResourceLease, RunId, TaskRecord};
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(directory.path().join("store")).unwrap();
+        let mut task = TaskRecord::new(RunId::parse("run-charge").unwrap(), "a".repeat(64)).unwrap();
+        task.queue().unwrap();
+        let budget = ResourceBudget {
+            cpu_millis: 1000, memory_bytes: 1 << 20, gpu_memory_bytes: 1 << 20, storage_bytes: 1 << 20,
+        };
+        let claim = task.claim(ResourceLease::new("gpu-charge", ResourceKind::Gpu, budget).unwrap()).unwrap();
+        let identity = WorkerExecutionReceiptIdentity {
+            schema_version: WORKER_EXECUTION_RECEIPT_SCHEMA.into(), claim,
+            start_message_id: "start".into(), start_sequence: 1,
+            case_id: "default".into(), plan_fingerprint: "c".repeat(64),
+        };
+        let attempt = directory.path().join("attempt");
+        fs::create_dir(&attempt).unwrap();
+        write_immutable_attempt_receipt(&attempt, WORKER_EXECUTION_STARTED_RECEIPT,
+            &WorkerExecutionStartedReceipt { identity: identity.clone() }).unwrap();
+        let layout = json!({
+            "backend": "fdm", "origin_m": [0.0, 0.0, 0.0], "grid_cells": [2, 1, 1],
+            "cell_size": [1.0e-8, 1.0e-8, 1.0e-8], "total_cell_count": 2,
+            "grid_fingerprint": "a".repeat(64),
+        });
+        let result = RunResult {
+            status: RunStatus::Completed, steps: vec![], completion: None,
+            final_magnetization: vec![[1.0, 0.0, 0.0]; 2],
+        };
+        let state = json!({
+            "observable": "m", "unit": "1", "step": 0, "time": 0.0, "solver_dt": 0.0,
+            "layout": layout,
+            "provenance": {
+                "execution_engine": "cuda_fdm_charge_only", "lossy_fallback_used": false,
+                "executed_physics_module_ids": ["charge"],
+                "charge_transport": {
+                    "schema_version": "fullmag.fdm.gpu_charge_execution.v1", "module_id": "charge",
+                    "requested_backend": "fdm", "requested_execution_mode": "strict",
+                    "requested_precision": "double", "resolved_precision": "double",
+                    "requested_device": "gpu", "resolved_device": "gpu", "fallbacks_triggered": [],
+                    "resolved_engine": "cuda_fdm_charge_only", "accepted_sequence": 1,
+                    "snapshot_content_digest": "1".repeat(64),
+                },
+            },
+            "state_identity": {
+                "schema_version": fullmag_application::MAGNETIZATION_STATE_IDENTITY_SCHEMA,
+                "backend": "fdm", "sample_count": 2,
+                "layout_sha256": fullmag_application::study_state_layout_sha256(&layout).unwrap(),
+            },
+            "values": result.final_magnetization,
+        });
+        for name in [RUNNER_INITIAL_STATE_FILE, RUNNER_FINAL_STATE_FILE] {
+            fs::write(attempt.join(name), serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+        let ports = [
+            StudyOutputPort { port_id: "initial_state".into(), data_kind: StudyPortDataKind::InitialState },
+            StudyOutputPort { port_id: "final_state".into(), data_kind: StudyPortDataKind::State },
+        ];
+        let collect = |module_id: &str| collect_runner_study_outputs_with_lifecycle(
+            &ports, "default", &result, &attempt, 1 << 20, None,
+            Some(&mut fdm_gpu_charge::SnapshotCheck::new(module_id)),
+        );
+        assert!(collect("foreign").is_err());
+        let outputs = collect("charge").unwrap();
+        let contract = WorkerOutputContract::FdmGpuCharge("charge");
+        persist_completed_worker_execution_with_contract(
+            &store, &attempt, &identity, &ports, result.status, result.steps.len(), &outputs,
+            None, None, None, None, None, contract,
+        ).unwrap();
+        let recover = |contract| recover_completed_worker_execution_with_contract(
+            &store, &attempt, &identity, &ports, 1 << 20, None, None, contract,
+        );
+        assert!(recover(WorkerOutputContract::Legacy).is_err());
+        assert!(recover(WorkerOutputContract::FdmGpuCharge("other")).is_err());
+        let recovered = recover(contract).unwrap();
+        assert_eq!(recovered.completed_step_count, 0);
+        assert!(recovered.terminal_stats.is_none());
+        assert!(recovered.accepted_state_ref.is_none());
+        assert_eq!(recovered.outputs, outputs);
+        let mut other_plan = identity.clone();
+        other_plan.plan_fingerprint = "d".repeat(64);
+        assert!(recover_completed_worker_execution_with_contract(
+            &store, &attempt, &other_plan, &ports, 1 << 20, None, None, contract,
+        ).is_err());
+        // Use valid CAS objects to check the semantic fence, including a foreign
+        // or missing module and an otherwise valid second snapshot.
+        let recover_changed_final = |changed: &serde_json::Value| {
+            let bytes = serde_json::to_vec(changed).unwrap();
+            let mut wire = read_completed_worker_receipt(&attempt, &identity).unwrap();
+            let WorkerExecutionCompletedReceiptWire::V4(receipt) = &mut wire else {
+                panic!("expected a V4 worker receipt");
+            };
+            let output = receipt.outputs.iter_mut().find(|port| port.port_id == "final_state").unwrap();
+            output.object_ref = store.cas().put(&bytes).unwrap();
+            output.byte_count = bytes.len() as u64;
+            recover_completed_worker_execution_from_receipt(
+                &store, &attempt, &identity, &ports, 1 << 20, None, None, contract, wire,
+            )
+        };
+        for (pointer, invalid) in [
+            ("/charge_transport/resolved_device", json!("cpu")),
+            ("/charge_transport/fallbacks_triggered", json!(["gpu_to_cpu"])),
+            ("/charge_transport/accepted_sequence", json!(0)),
+            ("/charge_transport/snapshot_content_digest", json!(null)),
+            ("/charge_transport/module_id", json!("foreign")),
+            ("/executed_physics_module_ids", json!(["foreign"])),
+        ] {
+            let mut corrupted = state.clone();
+            *corrupted["provenance"].pointer_mut(pointer).unwrap() = invalid;
+            assert!(recover_changed_final(&corrupted).is_err(), "{pointer}");
+        }
+        for (object, key) in [("/provenance", "executed_physics_module_ids"),
+            ("/provenance/charge_transport", "module_id")] {
+            let mut missing = state.clone();
+            missing.pointer_mut(object).unwrap().as_object_mut().unwrap().remove(key).unwrap();
+            assert!(recover_changed_final(&missing).is_err(), "{key}");
+        }
+        for (field, value) in [("snapshot_content_digest", json!("2".repeat(64))),
+            ("accepted_sequence", json!(2))] {
+            let mut other_snapshot = state.clone();
+            other_snapshot["provenance"]["charge_transport"][field] = value;
+            let err = recover_changed_final(&other_snapshot).err().unwrap();
+            assert!(err.to_string().contains("different CUDA snapshots"));
+        }
+        // The committed CUDA identity alone cannot authenticate a changed M payload.
+        let mut changed_m = state.clone();
+        changed_m["values"][0] = json!([0.0, 1.0, 0.0]);
+        let error = recover_changed_final(&changed_m).err().unwrap();
+        assert!(error.to_string().contains("magnetization"), "{error:#}");
+        let mut changed_time = state.clone();
+        changed_time["time"] = json!(1.0);
+        assert!(recover_changed_final(&changed_time).is_err());
+        let explicit = StudyOutputPort { port_id: "total_energy".into(), data_kind: StudyPortDataKind::Scalar };
+        assert!(expected_output_binding_for_contract(&explicit, contract).is_err());
+        assert!(collect_runner_study_outputs(&[explicit], "default", &result, &attempt, 1 << 20).is_err());
+    }
 
     #[test]
     fn v4_completion_survives_recovery_and_legacy_receipts_remain_unknown() {

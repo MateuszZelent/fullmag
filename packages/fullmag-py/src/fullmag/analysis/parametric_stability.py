@@ -669,22 +669,20 @@ def _dc_sample(
     )
 
 
-def floquet_stability_crossings(
-    artifact_folder: str | Path,
-) -> tuple[FloquetStabilityCrossing, ...]:
-    """Bracket sign changes using a completed floquet_stability artifact directory.
-
-    Use the source point index to follow the branch through frequency folds.
-    An unresolved sample can lie within a bracket. The reported intervals
-    rely on the returned leading spectrum in each fixed signed Q sector.
-    For 2C, follow the signed current in continuation order. A unique
-    isolated neutral phase mode is excluded only for transverse growth.
-    The original maximum and leading sign are retained in each sample.
-    FEM GPU results require consistent strict FP64 execution receipts
-    for the requested HBM source and every point on the same device.
-    """
+def floquet_stability_crossings(artifact_folder: str | Path) -> tuple[FloquetStabilityCrossing, ...]:
+    """Bracket resolved sign changes in a completed Floquet artifact."""
     folder = Path(artifact_folder)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    with (folder / "spectra.jsonl").open(encoding="utf-8") as spectra:
+        _, crossings = validate_floquet_stability_data(manifest, (json.loads(line) for line in spectra))
+    return crossings
+
+
+def validate_floquet_stability_data(manifest: dict, records):
+    """Validate the same certificates as the file reader, without opening caller paths.
+
+    Return the sector-indexed samples and crossings in continuation order.
+    """
     try:
         if (manifest["schema_version"], manifest["state"], manifest["spectra"]) != (
             "fullmag.floquet_stability.v1",
@@ -746,50 +744,48 @@ def floquet_stability_crossings(
         if not sectors or len(samples) != len(sectors):
             raise ValueError("Floquet artifact must have distinct Bloch sectors")
         identities: dict[int, tuple[str, str, float]] = {}
-        with (folder / "spectra.jsonl").open(encoding="utf-8") as spectra:
-            for line in spectra:
-                record = json.loads(line)
-                q = _wavevector(record["modulation_q_rad_per_m"])
-                if q not in samples:
-                    raise ValueError("unexpected Floquet Bloch sector")
-                if dc:
-                    grid = _dc_hill_dimensions(manifest, record)
-                    if identities and grid != dc_grid:
-                        raise ValueError("2C spectra use inconsistent dimensions or completeness")
-                    dc_grid = grid
-                if gpu_engine is not None:
-                    device = _gpu_hill_identity(record, gpu_engine)
-                    if gpu_identity is not None and device != gpu_identity:
-                        raise ValueError("Floquet spectra use different GPU devices")
-                    gpu_identity = device
-                elif record.get("execution") is not None:
-                    raise ValueError("unexpected execution receipt on CPU Hill spectrum")
-                sample = _stability_sample(
-                    record,
-                    q,
-                    manifest=manifest,
-                    orbit_residual_tolerance=orbit_residual_tolerance,
+        for record in records:
+            q = _wavevector(record["modulation_q_rad_per_m"])
+            if q not in samples:
+                raise ValueError("unexpected Floquet Bloch sector")
+            if dc:
+                grid = _dc_hill_dimensions(manifest, record)
+                if identities and grid != dc_grid:
+                    raise ValueError("2C spectra use inconsistent dimensions or completeness")
+                dc_grid = grid
+            if gpu_engine is not None:
+                device = _gpu_hill_identity(record, gpu_engine)
+                if gpu_identity is not None and device != gpu_identity:
+                    raise ValueError("Floquet spectra use different GPU devices")
+                gpu_identity = device
+            elif record.get("execution") is not None:
+                raise ValueError("unexpected execution receipt on CPU Hill spectrum")
+            sample = _stability_sample(
+                record,
+                q,
+                manifest=manifest,
+                orbit_residual_tolerance=orbit_residual_tolerance,
+            )
+            if sample.point_index in samples[q]:
+                raise ValueError(
+                    "unexpected or repeated point in the Floquet Bloch sectors"
                 )
-                if sample.point_index in samples[q]:
-                    raise ValueError(
-                        "unexpected or repeated point in the Floquet Bloch sectors"
-                    )
-                identity = (
-                    sample.point_certificate_sha256,
-                    sample.phase_samples_sha256,
-                    sample.pump_angular_frequency_rad_s,
+            identity = (
+                sample.point_certificate_sha256,
+                sample.phase_samples_sha256,
+                sample.pump_angular_frequency_rad_s,
+            )
+            if identities.setdefault(sample.point_index, identity) != identity:
+                raise ValueError(
+                    "Floquet sectors do not share the same source point"
                 )
-                if identities.setdefault(sample.point_index, identity) != identity:
-                    raise ValueError(
-                        "Floquet sectors do not share the same source point"
-                    )
-                topology = manifest.get("source_mesh_topology_fingerprint_v6")
-                if (
-                    topology is not None
-                    and record.get("source_mesh_topology_fingerprint_v6") != topology
-                ):
-                    raise ValueError("Floquet spectrum has a different source mesh")
-                samples[q][sample.point_index] = sample
+            topology = manifest.get("source_mesh_topology_fingerprint_v6")
+            if (
+                topology is not None
+                and record.get("source_mesh_topology_fingerprint_v6") != topology
+            ):
+                raise ValueError("Floquet spectrum has a different source mesh")
+            samples[q][sample.point_index] = sample
         if dc_indices is not None and identities.keys() != dc_indices:
             raise ValueError("2C spectra do not cover the selected branch points")
         if not identities or any(
@@ -816,4 +812,4 @@ def floquet_stability_crossings(
                     FloquetStabilityCrossing(stage_id, digest, q, previous, current)
                 )
             previous = current
-    return tuple(crossings)
+    return samples, tuple(crossings)

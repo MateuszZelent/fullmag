@@ -8,10 +8,8 @@ import { installSimulationPreparationTestDom } from "../../../kernel/layout/simu
 import { RAW_API_ITEM, RAW_API_SCRIPT_DETAIL } from "./__fixtures__/workspaceApi";
 import {
   ALL_ITEMS_QUERY,
-  FOCUS_REFETCH_MIN_MS,
   WORKSPACE_API_UNAVAILABLE,
   detailStateFromResource,
-  focusRefetchDue,
   isRouteMissing,
   listStateFromResource,
   useWorkspaceItemDetail,
@@ -47,12 +45,13 @@ const mocks = vi.hoisted(() => ({
       thumbnailUrl: (id: string) => `http://host/v2/workspace/items/${id}/thumbnail`,
     },
   },
+  invalidate: vi.fn(),
   invalidatePrefix: vi.fn(),
   useResource: vi.fn(),
 }));
 
 vi.mock("@/kernel/KernelContext", () => ({
-  useKernel: () => ({ api: mocks.api, resources: { invalidatePrefix: mocks.invalidatePrefix } }),
+  useKernel: () => ({ api: mocks.api, resources: { invalidate: mocks.invalidate, invalidatePrefix: mocks.invalidatePrefix } }),
 }));
 vi.mock("@/kernel/resources/useResource", () => ({ useResource: mocks.useResource }));
 
@@ -61,8 +60,6 @@ const flush = () =>
     await Promise.resolve();
     await Promise.resolve();
   });
-
-type Listener = () => void;
 
 const readyList: ApiWorkspaceList = { items: [], outcome: { state: "ready" }, skipped: 0 };
 
@@ -87,6 +84,14 @@ describe("pure state derivation", () => {
     expect(
       listStateFromResource(resource({ data: readyList, status: "error", error: new Error("boom") })).kind,
     ).toBe("ready");
+  });
+
+  it("flags retained data after a failed refresh and drops deleted detail", () => {
+    const stale = { status: "stale" as const, error: null, refreshError: new Error("offline") };
+    expect(listStateFromResource({ ...stale, data: readyList })).toMatchObject({ kind: "ready", refreshFailed: true });
+    expect(detailStateFromResource({
+      ...stale, data: {} as never, refreshError: new ControlRoomApiError("gone", 404),
+    }, true).kind).toBe("unavailable");
   });
 
   it("calls a missing route unavailable and any other failure an error", () => {
@@ -126,11 +131,6 @@ describe("pure state derivation", () => {
     expect(isRouteMissing(null)).toBe(false);
   });
 
-  it("merges focus events closer than the window", () => {
-    expect(focusRefetchDue(1000 + FOCUS_REFETCH_MIN_MS - 1, 1000)).toBe(false);
-    expect(focusRefetchDue(1000 + FOCUS_REFETCH_MIN_MS, 1000)).toBe(true);
-  });
-
   it("keys a list by its query and a detail by its id, under one prefix", () => {
     expect(workspaceItemsResourceKey(ALL_ITEMS_QUERY)).toBe(
       "workspace:items?kind=all&sort=last_used&search=&limit=500&missing=true",
@@ -142,39 +142,13 @@ describe("pure state derivation", () => {
 
 describe("workspace hooks", () => {
   let restoreDom: () => void;
-  let windowListeners: Map<string, Set<Listener>>;
-  let documentListeners: Map<string, Set<Listener>>;
-  let now: number;
   let roots: Root[];
-  let visibility: string;
   let fake: FakeResource;
   let lastOptions: { enabled?: boolean; load: (c: { signal: AbortSignal }) => Promise<unknown>; resourceKey: string } | undefined;
-
-  const track = (store: Map<string, Set<Listener>>) => ({
-    addEventListener: (type: string, listener: Listener) => {
-      store.set(type, (store.get(type) ?? new Set()).add(listener));
-    },
-    removeEventListener: (type: string, listener: Listener) => {
-      store.get(type)?.delete(listener);
-    },
-  });
-  const fire = (store: Map<string, Set<Listener>>, type: string) =>
-    act(async () => {
-      for (const listener of [...(store.get(type) ?? [])]) listener();
-      await Promise.resolve();
-    });
 
   beforeEach(() => {
     const dom = installSimulationPreparationTestDom();
     restoreDom = dom.restore;
-    windowListeners = new Map();
-    documentListeners = new Map();
-    visibility = "visible";
-    Object.assign(globalThis.window as object, track(windowListeners));
-    Object.assign(dom.document as object, track(documentListeners));
-    Object.defineProperty(dom.document, "visibilityState", { get: () => visibility, configurable: true });
-    now = 1_000_000;
-    vi.spyOn(Date, "now").mockImplementation(() => now);
     roots = [];
     fake = { data: null, error: null, status: "loading", refetch: vi.fn(), revision: null };
     lastOptions = undefined;
@@ -182,6 +156,7 @@ describe("workspace hooks", () => {
       lastOptions = options;
       return fake;
     });
+    mocks.invalidate.mockReset();
     mocks.invalidatePrefix.mockReset();
     for (const fn of Object.values(mocks.api.workspace)) if (typeof fn === "function" && "mockReset" in fn) (fn as ReturnType<typeof vi.fn>).mockReset();
   });
@@ -250,43 +225,6 @@ describe("workspace hooks", () => {
     expect(hook.current().state).toEqual({ kind: "error", message: "overloaded" });
   });
 
-  it("refetches on focus, merging focus events closer than 750 ms", async () => {
-    await mountItems();
-    expect(fake.refetch).not.toHaveBeenCalled();
-
-    now += 749;
-    await fire(windowListeners, "focus");
-    expect(fake.refetch).not.toHaveBeenCalled();
-
-    now += 1;
-    await fire(windowListeners, "focus");
-    expect(fake.refetch).toHaveBeenCalledTimes(1);
-
-    now += 100;
-    await fire(windowListeners, "focus");
-    expect(fake.refetch).toHaveBeenCalledTimes(1);
-  });
-
-  it("refetches when the document becomes visible, not when it is hidden", async () => {
-    await mountItems();
-    now += 5_000;
-    visibility = "hidden";
-    await fire(documentListeners, "visibilitychange");
-    expect(fake.refetch).not.toHaveBeenCalled();
-    visibility = "visible";
-    await fire(documentListeners, "visibilitychange");
-    expect(fake.refetch).toHaveBeenCalledTimes(1);
-  });
-
-  it("removes its listeners on unmount", async () => {
-    await mountItems();
-    expect(windowListeners.get("focus")?.size).toBe(1);
-    await act(async () => roots.forEach((root) => root.unmount()));
-    roots = [];
-    expect(windowListeners.get("focus")?.size).toBe(0);
-    expect(documentListeners.get("visibilitychange")?.size).toBe(0);
-  });
-
   it("invalidates the workspace prefix after a pin, so every reader refetches, and announces it", async () => {
     mocks.api.workspace.setPinned.mockResolvedValue({});
     const hook = await mountItems();
@@ -296,7 +234,7 @@ describe("workspace hooks", () => {
     });
     expect(result).toBeNull();
     expect(mocks.api.workspace.setPinned).toHaveBeenCalledWith("wi-1", true);
-    expect(mocks.invalidatePrefix).toHaveBeenCalledWith("workspace:", expect.any(Number));
+    expect(mocks.invalidatePrefix).toHaveBeenCalledWith("workspace:item", expect.any(Number));
     expect(hook.current().announcement).toBe("Pinned.");
   });
 
@@ -388,31 +326,22 @@ describe("workspace hooks", () => {
     expect(answer.detail?.kind).toBe("script");
   });
 
-  it("refetches the selected item's detail on focus too, and reports a 404 as unavailable", async () => {
+  it("reports a missing selected item as unavailable", async () => {
     const hook = await mount<WorkspaceItemDetailState>(() => useWorkspaceItemDetail("wi-1"));
-    now += 1_000;
-    await fire(windowListeners, "focus");
-    expect(fake.refetch).toHaveBeenCalledTimes(1);
-
     fake.status = "error";
     fake.error = new ControlRoomApiError("no such item", 404);
     await hook.rerender();
     expect(hook.current().kind).toBe("unavailable");
   });
 
-  it("does not listen for focus while nothing is selected", async () => {
-    await mount<WorkspaceItemDetailState>(() => useWorkspaceItemDetail(null));
-    expect(windowListeners.get("focus")?.size ?? 0).toBe(0);
-  });
-
-  it("reads the indexed roots and saves them, invalidating the workspace prefix", async () => {
+  it("reads the indexed roots and saves them, invalidating roots", async () => {
     mocks.api.workspace.saveRoots.mockResolvedValue({ roots: [] });
     const hook = await mount<WorkspaceRootsController>(() => useWorkspaceRoots());
     expect(hook.current().state).toEqual({ kind: "loading" });
 
-    mocks.api.workspace.roots.mockResolvedValue({ roots: [{ path: "D:\\sim" }] });
-    const loaded = (await lastOptions?.load({ signal: new AbortController().signal })) as { path: string }[];
-    expect(loaded[0]?.path).toBe("D:\\sim");
+    mocks.api.workspace.roots.mockResolvedValue({ revision: "v1", roots: [{ path: "D:\\sim" }] });
+    const loaded = (await lastOptions?.load({ signal: new AbortController().signal })) as { roots: { path: string }[] };
+    expect(loaded.roots[0]?.path).toBe("D:\\sim");
 
     fake.data = loaded;
     fake.status = "ready";
@@ -421,20 +350,20 @@ describe("workspace hooks", () => {
 
     let failure: string | null = "unset";
     await act(async () => {
-      failure = await hook.current().save([{ path: "D:\\sim", kinds: ["project"], recursive: true, enabled: true }]);
+      failure = await hook.current().save([{ path: "D:\\sim", kinds: ["project"], recursive: true, enabled: true }], "v1");
     });
     expect(failure).toBeNull();
     expect(mocks.api.workspace.saveRoots).toHaveBeenCalledWith([
       { path: "D:\\sim", kinds: ["project"], recursive: true, enabled: true },
-    ]);
-    expect(mocks.invalidatePrefix).toHaveBeenCalledWith("workspace:", expect.any(Number));
+    ], "v1");
+    expect(mocks.invalidate).toHaveBeenCalledWith("workspace:roots", expect.any(Number));
 
     mocks.api.workspace.saveRoots.mockRejectedValueOnce(new ControlRoomApiError("path is not a directory", 400));
     await act(async () => {
-      failure = await hook.current().save([]);
+      failure = await hook.current().save([], "v1");
     });
     expect(failure).toBe("Could not save the locations: path is not a directory");
-    expect(mocks.invalidatePrefix).toHaveBeenCalledTimes(1);
+    expect(mocks.invalidate).toHaveBeenCalledTimes(1);
   });
 
   it("reports roots as unavailable on a backend without the route", async () => {

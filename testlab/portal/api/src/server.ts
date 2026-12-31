@@ -16,6 +16,7 @@ import { PassThrough, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 import {
+  DEFAULT_ARTIFACT_INDEX_ENTRIES,
   MAX_SCENARIO_TIMEOUT_S,
   isSafeRelativePath,
   isTargetRefKind,
@@ -2230,7 +2231,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             sendJson(res, 200, {
               slots: store.listProvisionSlots(nodeIdParam),
               inventories: store.listNodeBuildInventories(nodeIdParam),
-              max_built_versions_default: 3,
+              max_built_versions_default: DEFAULT_ARTIFACT_INDEX_ENTRIES,
             });
             return;
           }
@@ -2325,57 +2326,19 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             if (!store.nodeExistsForAdminAction(requestedNodeId)) {
               throw new NotFoundError(`Nie znaleziono zarejestrowanej stacji '${requestedNodeId}'.`);
             }
-            let maxBuiltVersions: number | undefined;
-            if (body.max_built_versions !== undefined && body.max_built_versions !== null) {
-              if (
-                typeof body.max_built_versions !== "number" ||
-                !Number.isFinite(body.max_built_versions) ||
-                body.max_built_versions < 1 ||
-                body.max_built_versions > 8
-              ) {
-                throw new ValidationError("Pole max_built_versions musi być liczbą całkowitą z zakresu 1..8.");
-              }
-              maxBuiltVersions = Math.trunc(body.max_built_versions);
-            }
-            const existingCleanup = store.findActiveAdminCleanupProvisionJob(
-              requestedNodeId,
-              "cleanup_build_cache",
-            );
-            if (existingCleanup) {
-              sendJson(res, 202, {
-                ok: true,
-                deduplicated: true,
-                job: formatProvisionerJobResponse(existingCleanup),
-              });
-              return;
-            }
-            const job = store.enqueueProvisionJob({
-              node_id: requestedNodeId,
-              lane: "cleanup",
-              priority: 80,
-              payload: {
-                mode: "cleanup",
-                action: "cleanup_build_cache",
-                ...(maxBuiltVersions !== undefined ? { max_built_versions: maxBuiltVersions } : {}),
-                requested_by: adminPrincipal.actorLogin,
-              },
-            });
+            // Legacy provisioners interpret this request as authority to
+            // remove packages and prune the entire builder. Never enqueue it.
             const auditCtx = toSecurityAuditContext(adminPrincipal, req, trustProxy);
             store.appendSecurityAuditLog({
               actor_kind: auditCtx.actor_kind ?? "user",
               actor_id: auditCtx.actor_id ?? adminPrincipal.actorLogin,
-              action: "provisioner.build_cache.cleanup_requested",
+              action: "provisioner.build_cache.cleanup_blocked",
               target_type: "node_build_inventory",
               target_id: requestedNodeId,
               ip_address: auditCtx.ip_address ?? null,
-              metadata: {
-                node_id: requestedNodeId,
-                job_id: job.job_id,
-                max_built_versions: maxBuiltVersions ?? 3,
-              },
+              metadata: { node_id: requestedNodeId },
             });
-            sendJson(res, 202, { ok: true, job: formatProvisionerJobResponse(job) });
-            return;
+            throw new ConflictError("Retencją pakietów zarządza launcher Fullmaga.", "CLEANUP_BLOCKED");
           }
 
           if (method === "GET" && pathname === "/api/environments") {

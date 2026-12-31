@@ -1380,6 +1380,124 @@ class CandidateRetirementTests(unittest.TestCase):
             record, _ = retirement._read_archive_manifest(backend, archive)
             self.assertEqual(record["state"], "prepared")
 
+    def test_interrupted_retirement_record_write_keeps_archive_readable(self):
+        for state in ("deletion-pending", "succeeded", "historical"):
+            with self.subTest(state=state), self._fixture("fresh" if state == "historical" else "stale") as fixture:
+                spec = self._qualify(fixture)
+                archive = retirement._archive_target(backend, spec)
+                replace = os.replace
+
+                def interrupt_before_replace(source, target):
+                    if Path(target) == archive / retirement.RETIREMENT_RECORD_NAME:
+                        document, _ = backend._read_json(Path(source), "staged record")
+                        if document["state"] == state:
+                            raise KeyboardInterrupt("record publication interrupted")
+                    return replace(source, target)
+
+                if state == "historical":
+                    rotation = backend._rotate_package(
+                        fixture["package"], fixture["candidate"], fixture["control_root"],
+                        fixture["current"][2], fixture["current"][1], spec.receipt_bytes,
+                    )
+                    backend._publish_runtime_provenance(fixture["package"])
+                    backend._finalize_published_candidate(fixture["candidate"], rotation)
+                    backend._clear_rotation_journal(rotation)
+                with patch.object(retirement.os, "replace", side_effect=interrupt_before_replace):
+                    with self.assertRaises(KeyboardInterrupt):
+                        if state == "historical":
+                            current = backend._validated_package(
+                                fixture["package"], "promoted", exclude_development_control=True,
+                            )
+                            retirement.mark_promoted_archive_historical(backend, spec, current)
+                        else:
+                            retirement.retire_candidate(
+                                backend, spec, fixture["current_manifest"], fixture["toolchain"],
+                                backend.BACKEND_CARGO_PROFILE, fixture["current"],
+                            )
+                # Only a staged record outside the sealed archive may remain.
+                record, _ = retirement._read_archive_manifest(backend, archive)
+                retirement._validate_archive_contents(backend, archive, record)
+                self.assertEqual(
+                    sorted(path.name for path in archive.iterdir() if path.name.endswith(".tmp")), []
+                )
+                current = backend._validated_package(
+                    fixture["package"], "recovery current", exclude_development_control=True,
+                )
+                retirement.recover_pending_retirements(
+                    backend, fixture["package"], fixture["control_root"], fixture["build_root"], current,
+                )
+                retirement._validate_archive_contents(
+                    backend, archive, retirement._read_archive_manifest(backend, archive)[0],
+                )
+
+    def test_foreign_retirement_temp_is_preserved_and_rejected(self):
+        with self._fixture("stale") as fixture:
+            spec = self._qualify(fixture)
+            archive = retirement._archive_target(backend, spec)
+            foreign = archive / ".retirement.json.12345.tmp"
+            foreign.write_bytes(b"foreign data")
+            before = fixture["provenance_path"].read_bytes()
+            with self.assertRaises(backend.BackendBuildError):
+                retirement.recover_pending_retirements(
+                    backend, fixture["package"], fixture["control_root"],
+                    fixture["build_root"], fixture["current"],
+                )
+            self.assertEqual(foreign.read_bytes(), b"foreign data")
+            self.assertEqual(fixture["provenance_path"].read_bytes(), before)
+            self.assertTrue(fixture["candidate"].is_dir())
+
+    def test_promotion_crash_before_provenance_recovers_on_start(self):
+        with self._fixture("fresh") as fixture:
+            spec = self._qualify(fixture)
+            archive = retirement._archive_target(backend, spec)
+            backend._rotate_package(
+                fixture["package"], fixture["candidate"], fixture["control_root"],
+                fixture["current"][2], fixture["current"][1], spec.receipt_bytes,
+            )
+            # The tree and rollback are durable; provenance still names the old tree.
+            old_provenance = fixture["provenance_path"].read_bytes()
+            backend._recover_package_start(
+                fixture["package"], fixture["build_root"], recover_provenance=True,
+            )
+            current = backend._validated_package(
+                fixture["package"], "recovered current", exclude_development_control=True,
+            )
+            recovered = retirement.recover_pending_retirements(
+                backend, fixture["package"], fixture["control_root"],
+                fixture["build_root"], current,
+            )
+            self.assertEqual([item.action for item in recovered], ["historical"])
+            self.assertEqual(current[1], spec.receipt_bytes)
+            self.assertNotEqual(fixture["provenance_path"].read_bytes(), old_provenance)
+            self.assertEqual(retirement._read_archive_manifest(backend, archive)[0]["state"], "historical")
+            backup, = (fixture["control_root"] / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()
+            self.assertEqual((backup / "backend-build-receipt.json").read_bytes(), fixture["current"][1])
+
+    def test_published_recovery_preserves_foreign_provenance_and_incomplete_tree(self):
+        for fault in ("foreign-provenance", "incomplete-tree"):
+            with self.subTest(fault=fault), self._fixture("fresh") as fixture:
+                spec = self._qualify(fixture)
+                backend._rotate_package(
+                    fixture["package"], fixture["candidate"], fixture["control_root"],
+                    fixture["current"][2], fixture["current"][1], spec.receipt_bytes,
+                )
+                if fault == "foreign-provenance":
+                    provenance, _ = backend._read_json(fixture["provenance_path"], "provenance")
+                    provenance["build_receipt_sha256"] = "0" * 64
+                    backend._write_json(fixture["provenance_path"], provenance, "foreign provenance")
+                else:
+                    (fixture["package"] / "bin/fullmag-bin").unlink()
+                original = fixture["provenance_path"].read_bytes()
+                journal = fixture["control_root"] / backend.PACKAGE_ROTATION_JOURNAL_NAME
+                with self.assertRaises(backend.BackendBuildError):
+                    backend._recover_package_start(
+                        fixture["package"], fixture["build_root"], recover_provenance=True,
+                    )
+                self.assertEqual(fixture["provenance_path"].read_bytes(), original)
+                self.assertTrue(journal.is_file())
+                backup, = (fixture["control_root"] / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()
+                self.assertEqual((backup / "backend-build-receipt.json").read_bytes(), fixture["current"][1])
+
     def test_prepared_promotion_crash_recovers_as_historical(self):
         with self._fixture("fresh") as fixture:
             spec = self._qualify(fixture)
@@ -1415,6 +1533,101 @@ class CandidateRetirementTests(unittest.TestCase):
             self.assertEqual(record["state"], "historical")
             self.assertEqual(record["classification"], "promoted")
 
+
+    def test_record_growth_reserves_completion_before_deletion(self):
+        for headroom in ("none", "pending-only"):
+            with self.subTest(headroom=headroom), self._fixture("stale") as fixture:
+                spec = self._qualify(fixture)
+                archive = retirement._archive_target(backend, spec)
+                record = archive / retirement.RETIREMENT_RECORD_NAME
+                before = record.read_bytes()
+                limit = retirement._tree_size(backend, archive)
+                if headroom == "pending-only":
+                    _, pending = self._action_prepared_archive(fixture, spec)
+                    pending["action_at_ns"] = 10**18
+                    limit += len(backend._canonical(pending)) - len(before)
+                    record.write_bytes(before)
+                with patch.object(retirement, "RETIREMENT_MAX_BYTES", limit):
+                    with self.assertRaisesRegex(backend.BackendBuildError, "archive byte budget"):
+                        retirement.retire_candidate(
+                            backend, spec, fixture["current_manifest"], fixture["toolchain"],
+                            backend.BACKEND_CARGO_PROFILE, fixture["current"],
+                        )
+                self.assertEqual(record.read_bytes(), before)
+                self.assertTrue(fixture["candidate"].is_dir())
+                retirement._candidate_matches_spec(backend, spec)
+
+    def test_resuming_pending_deletion_requires_room_for_the_final_receipt(self):
+        with self._fixture("stale") as fixture:
+            spec = self._qualify(fixture)
+            archive, _ = self._action_prepared_archive(fixture, spec)
+            limit = retirement._tree_size(backend, archive)
+            record = archive / retirement.RETIREMENT_RECORD_NAME
+            before = record.read_bytes()
+            args = (backend, fixture["package"], fixture["control_root"],
+                    fixture["build_root"], fixture["current"])
+            with patch.object(retirement, "RETIREMENT_MAX_BYTES", limit):
+                with self.assertRaisesRegex(backend.BackendBuildError, "archive byte budget"):
+                    retirement.recover_pending_retirements(*args)
+            self.assertEqual(record.read_bytes(), before)
+            retirement._candidate_matches_spec(backend, spec)
+            retirement.recover_pending_retirements(*args)
+            self.assertEqual(retirement._read_archive_manifest(backend, archive)[0]["state"], "succeeded")
+
+    def test_promotion_requires_room_for_the_historical_record_before_rotation(self):
+        for limit in ("RETIREMENT_MAX_BYTES", "RETIREMENT_MAX_STAGING_BYTES"):
+            with self.subTest(limit=limit), self._fixture("fresh") as fixture:
+                spec = self._qualify(fixture)
+                archive = retirement._archive_target(backend, spec)
+                record = archive / retirement.RETIREMENT_RECORD_NAME
+                before = record.read_bytes()
+                bound = len(before) if limit.endswith("STAGING_BYTES") else retirement._tree_size(backend, archive)
+                with patch.object(retirement, limit, bound):
+                    with self.assertRaisesRegex(backend.BackendBuildError, "byte budget"):
+                        retirement.retire_candidate(
+                            backend, spec, fixture["candidate_manifest"], fixture["toolchain"],
+                            backend.BACKEND_CARGO_PROFILE, fixture["current"],
+                        )
+                self.assertEqual(record.read_bytes(), before)
+                retirement._candidate_matches_spec(backend, spec)
+                self.assertEqual(self._current_snapshot(fixture)[0], fixture["current"][1])
+
+    def test_same_pid_provenance_replay_only_consumes_exact_single_link_bytes(self):
+        for variant in ("exact", "foreign", "linked"):
+            with self.subTest(variant=variant), self._fixture("fresh") as f:
+                spec = self._qualify(f)
+                backend._rotate_package(f["package"], f["candidate"], f["control_root"],
+                                        f["current"][2], f["current"][1], spec.receipt_bytes)
+                path = f["provenance_path"]
+                before = path.read_bytes()
+                temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                replace = os.replace
+
+                def interrupt(source, dest):
+                    if Path(dest) == path:
+                        raise KeyboardInterrupt("restart before provenance publication")
+                    replace(source, dest)
+
+                with patch.object(os, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+                    backend._recover_package_start(f["package"], f["build_root"], recover_provenance=True)
+                self.assertTrue(temporary.is_file())
+                if variant == "exact":
+                    backend._recover_package_start(f["package"], f["build_root"], recover_provenance=True)
+                    self.assertFalse(temporary.exists())
+                    current = backend._validated_package(f["package"], "current", exclude_development_control=True)
+                    retirement._current_provenance_hash(
+                        backend, f["package"], current[0], backend._sha256_bytes(spec.receipt_bytes))
+                else:
+                    if variant == "linked":
+                        os.link(temporary, f["root"] / "foreign")
+                    else:
+                        temporary.write_bytes(b"unknown")
+                    original = temporary.read_bytes()
+                    with self.assertRaises(backend.BackendBuildError):
+                        backend._recover_package_start(f["package"], f["build_root"], recover_provenance=True)
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(temporary.read_bytes(), original)
+                    self.assertTrue((f["control_root"] / backend.PACKAGE_ROTATION_JOURNAL_NAME).exists())
 
     def test_archive_byte_budget_rejects_before_payload_copy(self):
         for limit in ("RETIREMENT_MAX_BYTES", "RETIREMENT_MAX_STAGING_BYTES"):

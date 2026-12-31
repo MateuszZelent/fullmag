@@ -28,10 +28,8 @@ const acceptanceDirectory =
   process.env.CONTROL_ROOM_ACCEPTANCE_DIR ??
   path.resolve(".fullmag/reports/live-charts-analysis-acceptance/latest");
 
-// ADR 0054 stage 3b: Analysis has no surface tabs; the selected Explorer
-// Results node owns the surface. This fixture publishes no current run
-// (status.run is null), so the Results tree has no analysis family nodes and
-// each page starts from the persisted analysis-view preference instead.
+// Analysis has no surface tabs. Publish the observation or frequency product and
+// select its Results node. A saved chart preference alone must not open it.
 const ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY = "fm:analysis-view-preferences:v2";
 const DEFAULT_ANALYSIS_SURFACE = "dynamics";
 const SESSION_COLLECTION_PATH = "/v2/sessions";
@@ -383,7 +381,37 @@ function countResourceFamilies(requests) {
   }, {});
 }
 
-async function openAnalysisPlots(page) {
+async function openResultsTree(page) {
+  const resultsRibbonTab = page.locator("#fm-ribbon-tab-results");
+  await resultsRibbonTab.waitFor({ state: "visible", timeout: timeoutMs });
+  await resultsRibbonTab.click({ timeout: timeoutMs });
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".fm-explorer .fm-explorer-tabs__title")?.textContent?.trim() ===
+      "Results",
+    undefined,
+    { timeout: timeoutMs },
+  );
+}
+
+async function expandResultsNode(page, nodeId) {
+
+  const selector = ".fm-explorer [role=\"treeitem\"][data-node-id=\"" + nodeId + "\"]";
+  const row = page.locator(selector);
+  await row.waitFor({ state: "visible", timeout: timeoutMs });
+  if (await row.getAttribute("aria-expanded") === "false") {
+    const branch = row.locator(".fm-explorer-tree-row__branch");
+    if (await branch.count()) await branch.click({ timeout: timeoutMs });
+    else await row.dblclick({ timeout: timeoutMs });
+  }
+  await page.waitForFunction(
+    (nodeSelector) => document.querySelector(nodeSelector)?.getAttribute("aria-expanded") === "true",
+    selector,
+    { timeout: timeoutMs },
+  );
+}
+
+async function openAnalysisPlots(page, surface = DEFAULT_ANALYSIS_SURFACE) {
   const analysisTab = page.locator(
     '.fm-viewport-tabs__trigger[data-viewport-tab-id="analysis-plots"]',
   );
@@ -400,8 +428,20 @@ async function openAnalysisPlots(page) {
   await page
     .locator("[data-slot-id='viewport-main'][data-active-module-id='analysis-plots']")
     .waitFor({ state: "attached", timeout: timeoutMs });
+  await page.locator(".fm-analyze-studio").waitFor({ state: "visible", timeout: timeoutMs });
+  if (!surface) return;
+  await openResultsTree(page);
+  const family = { dynamics: "dynamics", "resonance-fmr": "resonance", dispersion: "k-resolved" }[surface];
+  if (!family) throw new Error("Unknown analysis surface " + surface);
+  const root = useFixture ? "results:run:" + REFERENCE_FIXTURE_RUN_ID
+    : await page.locator('.fm-explorer [role="treeitem"][data-node-id^="results:run:"]').first()
+        .getAttribute("data-node-id", { timeout: timeoutMs });
+  if (!root) throw new Error("No run has published results for this chart");
+  await expandResultsNode(page, root);
+  const node = page.locator(`.fm-explorer [role="treeitem"][data-node-id="${root}:${family}"]`);
+  await node.click({ timeout: timeoutMs });
   await page
-    .locator(".fm-analysis-plots")
+    .locator('[data-analyze-selection-kind="explorer-result"] .fm-analysis-plots')
     .waitFor({ state: "visible", timeout: timeoutMs });
 }
 
@@ -841,7 +881,7 @@ async function verifyFrequencyDomainChartFixtures(browser, workspaceUrl, baseUrl
     try {
       await page.goto(workspaceUrl, { timeout: timeoutMs, waitUntil: "domcontentloaded" });
       await page.locator("main.fm-workspace-shell").waitFor({ state: "visible", timeout: timeoutMs });
-      await openAnalysisPlots(page);
+      await openAnalysisPlots(page, fixture.surfaceId);
       await selectFrequencyDomainSubview(page, fixture);
 
       const legend = await waitForFrequencyChart(page, fixture);
@@ -1001,38 +1041,11 @@ async function verifyReferenceImportResultInspector(browser, workspaceUrl, baseU
   try {
     await page.goto(workspaceUrl, { timeout: timeoutMs, waitUntil: "domcontentloaded" });
     await page.locator("main.fm-workspace-shell").waitFor({ state: "visible", timeout: timeoutMs });
-    await openAnalysisPlots(page);
-
-    const resultsRibbonTab = page.locator("#fm-ribbon-tab-results");
-    await resultsRibbonTab.waitFor({ state: "visible", timeout: timeoutMs });
-    await resultsRibbonTab.click({ timeout: timeoutMs });
-    await page.waitForFunction(
-      () =>
-        document.querySelector(".fm-explorer .fm-explorer-tabs__title")?.textContent?.trim() ===
-        "Results",
-      undefined,
-      { timeout: timeoutMs },
-    );
-
-    async function expandResultsNode(nodeId) {
-      const selector = ".fm-explorer [role=\"treeitem\"][data-node-id=\"" + nodeId + "\"]";
-      const row = page.locator(selector);
-      await row.waitFor({ state: "visible", timeout: timeoutMs });
-      if (await row.getAttribute("aria-expanded") === "false") {
-        const branch = row.locator(".fm-explorer-tree-row__branch");
-        if (await branch.count()) await branch.click({ timeout: timeoutMs });
-        else await row.dblclick({ timeout: timeoutMs });
-      }
-      await page.waitForFunction(
-        (nodeSelector) => document.querySelector(nodeSelector)?.getAttribute("aria-expanded") === "true",
-        selector,
-        { timeout: timeoutMs },
-      );
-    }
-
-    await expandResultsNode(rootId);
-    await expandResultsNode(groupId);
-    await expandResultsNode(stageNodeId);
+    await openAnalysisPlots(page, null);
+    await openResultsTree(page);
+    await expandResultsNode(page, rootId);
+    await expandResultsNode(page, groupId);
+    await expandResultsNode(page, stageNodeId);
     const dispersionNode = page.locator(dispersionSelector);
     await dispersionNode.click({ timeout: timeoutMs });
     await page.waitForFunction(
@@ -1041,7 +1054,7 @@ async function verifyReferenceImportResultInspector(browser, workspaceUrl, baseU
       { timeout: timeoutMs },
     );
 
-    const inspector = page.locator(".fm-inspector");
+    const inspector = page.locator(".fm-inspector:visible");
     await inspector.waitFor({ state: "visible", timeout: timeoutMs });
     const provenanceGroup = inspector.getByRole("button", { name: "Provenance", exact: true });
     await provenanceGroup.waitFor({ state: "visible", timeout: timeoutMs });
@@ -2170,6 +2183,7 @@ function createFrequencyDomainChartFixtures() {
     {
       calculationMode: "dispersion_modal",
       expectedSelection: dispersionGap.expected,
+      kSampling: dispersionGap.kSampling,
       id: "dispersion-gap-decimation-and-raw-scatter",
       minimumLegendCount: 2,
       minimumRenderedPoints: 10_000,
@@ -2241,6 +2255,14 @@ function makeDecimatedDispersionFixture() {
       sourceGapRow: 2 * gapAtRow,
       tooltipTerms: ["path_s", "Branch tracked"],
     },
+    kSampling: {
+      kind: "path",
+      points: [
+        { k_vector: [0, 0, 0], label: "Γ" },
+        { k_vector: [(sampleCount + skippedSamples - 1) * 1e6, 0, 0], label: "X" },
+      ],
+      samples_per_segment: [sampleCount + skippedSamples - 1],
+    },
     text: rows.join("\n"),
   };
 }
@@ -2309,6 +2331,38 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
       status: 200,
     });
   });
+
+  // Resources loaded by the workspace shell and the active Analyze source.
+  const sourceFixtures = {
+    "/v2/platform/health": {
+      active_session: true, api_contract_version: "1.0.0", status: "ok", uptime_seconds: 1,
+    },
+    "/v2/platform/instances": {
+      first_port: 3197, instances: [], last_port: 3260, schema_version: "1.0.0",
+      self_api_instance_id: "fixture-instance",
+    },
+    "/v2/workspace/analytical-models": {
+      revision: 1, contract_version: "fullmag.analytical_model_contract.v2",
+      implementation_version: "fullmag-analytical-models/0.2.0", models: [], user_models: [],
+    },
+    [`/v2/analysis/runs/${REFERENCE_FIXTURE_RUN_ID}/datasets`]: {
+      schema_version: "fullmag.analysis.result_dataset_index.v1",
+      run_id: REFERENCE_FIXTURE_RUN_ID, revision: "fixture-datasets-v1",
+      status: "unsupported", items: [], next_cursor: null, total_count: 0,
+      unsupported_reason: "no validated result dataset artifacts are published",
+    },
+  };
+  for (const [pathname, payload] of Object.entries(sourceFixtures)) {
+    await page.route(`**${pathname}`, async (route) => {
+      const headers = {
+        "access-control-allow-origin": "*",
+        "access-control-expose-headers": "x-api-contract-version",
+        "x-api-contract-version": "1.0.0",
+      };
+      if (route.request().method() !== "GET") return fulfillMissingFixtureResource(route, headers);
+      await route.fulfill({ json: payload, headers });
+    });
+  }
 
   await page.route("**/v2/analysis/runs", async (route) => {
     const cors = {
@@ -2606,16 +2660,16 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
       });
       return;
     }
-    if (referenceImportEnabled && url.pathname === CURRENT_RUN_FIXTURE_PATH) {
+    if (url.pathname === CURRENT_RUN_FIXTURE_PATH || url.pathname === CURRENT_RUN_FIXTURE_PATH.replace(/current$/, REFERENCE_FIXTURE_RUN_ID)) {
       await route.fulfill({
-        body: JSON.stringify(referenceCurrentRunFixture()),
+        body: JSON.stringify(referenceCurrentRunFixture(frequencyDomainFixture)),
         contentType: "application/json",
         headers: cors,
         status: 200,
       });
       return;
     }
-    if (referenceImportEnabled && url.pathname === POSTPROCESSING_DEFINITIONS_FIXTURE_PATH) {
+    if (url.pathname === POSTPROCESSING_DEFINITIONS_FIXTURE_PATH) {
       await route.fulfill({
         body: JSON.stringify({
           count: referenceImportState.definitions.length,
@@ -2628,7 +2682,7 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
       });
       return;
     }
-    if (referenceImportEnabled && url.pathname === ANALYTIC_REFERENCE_MODELS_FIXTURE_PATH) {
+    if (url.pathname === ANALYTIC_REFERENCE_MODELS_FIXTURE_PATH) {
       await route.fulfill({
         body: JSON.stringify({ models: [], schema_version: "analytic-reference-models.v1" }),
         contentType: "application/json",
@@ -2638,7 +2692,6 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
       return;
     }
     if (
-      referenceImportEnabled &&
       url.pathname === "/v2/sessions/current/analysis/results/runs/" + REFERENCE_FIXTURE_RUN_ID + "/datasets"
     ) {
       await route.fulfill({
@@ -2667,13 +2720,16 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
       });
       return;
     }
-    if ((referenceImportEnabled || frequencyDomainFixture) && url.pathname === DATA_ARTIFACTS_FIXTURE_PATH) {
+    if (url.pathname === DATA_ARTIFACTS_FIXTURE_PATH) {
       await route.fulfill({ body: "[]", contentType: "application/json", headers: cors, status: 200 });
       return;
     }
-    if ((referenceImportEnabled || frequencyDomainFixture) && url.pathname === DATA_OBSERVATION_FRAMES_FIXTURE_PATH) {
+    if (url.pathname === DATA_OBSERVATION_FRAMES_FIXTURE_PATH) {
       await route.fulfill({
-        body: JSON.stringify({ frames: [], next_cursor: null, run_id: REFERENCE_FIXTURE_RUN_ID }),
+        body: JSON.stringify({
+          frames: frequencyDomainFixture ? [] : [observationFrameFixture()],
+          next_cursor: null, run_id: REFERENCE_FIXTURE_RUN_ID,
+        }),
         contentType: "application/json",
         headers: cors,
         status: 200,
@@ -2705,7 +2761,7 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
         body: JSON.stringify(analysisStatusFixture({
           frequencyDomainPublished: Boolean(frequencyDomainFixture),
           eigenModesPublished: frequencyDomainFixture?.calculationMode !== "frequency_response",
-          currentRunPublished: referenceImportEnabled,
+          currentRunPublished: true,
         })),
         contentType: "application/json",
         headers: cors,
@@ -2941,9 +2997,9 @@ function frequencyDomainManifestFixture(fixture) {
       phase_convention: "exp_minus_i_omega_t",
     },
     requested_execution: {
-      boundary_context: fixture.referenceImport ? "floquet_periodic" : "finite_open",
+      boundary_context: isDispersion ? "floquet_periodic" : "finite_open",
       calculation_mode: fixture.calculationMode,
-      ...(fixture.referenceImport && fixture.kSampling ? { k_sampling: fixture.kSampling } : {}),
+      ...(isDispersion && fixture.kSampling ? { k_sampling: fixture.kSampling } : {}),
     },
     run_id: "analysis-frequency-fixture-run",
     schema_version: "frequency_domain_manifest.v1",
@@ -3127,6 +3183,25 @@ function sha256Digest(value) {
   return `sha256:${createHash("sha256").update(value).digest("hex")}`;
 }
 
+function observationFrameFixture() {
+  const runId = REFERENCE_FIXTURE_RUN_ID;
+  const stageId = REFERENCE_FIXTURE_STAGE_ID;
+  return {
+    accepted_state_ref: {
+      generation: { accepted_revision: 17, runtime_epoch: 1 },
+      id: {
+        accepted_step: 2, clock_digest: "clock", domain_digest: "domain", plan_digest: "plan",
+        run_id: runId, stage_id: stageId, state_digest: "state",
+      },
+    },
+    adapter_id: "fdm.cpu.m.v1", attempt_id: "attempt-1", frame_id: "frame-1",
+    grid_cells: [8, 4, 2], ownership_epoch: 1, quantity_ids: ["m"],
+    magnetization_href: "/v2/sessions/current/data/observation-frames/frame-1/magnetization",
+    run_id: runId, schema_version: "observation-frame.v1", stage_id: stageId,
+    state_codec_id: "fdm-state", state_codec_version: "1", status: "complete", task_id: "task-1",
+  };
+}
+
 function referenceCurrentRunSummaryFixture() {
   return {
     requested_device: "cpu",
@@ -3142,19 +3217,21 @@ function referenceCurrentRunSummaryFixture() {
   };
 }
 
-function referenceCurrentRunFixture() {
+function referenceCurrentRunFixture(frequency) {
+  const engine = frequency ? "fem" : "fdm";
+  const mode = frequency ? (frequency.calculationMode === "frequency_response" ? "frequency_response" : "eigenmodes") : "run";
   return {
     active_stage_index: 0,
-    active_stage_kind: "eigenmodes",
+    active_stage_kind: mode,
     artifact_dir: "/fixture/results/analysis-frequency-fixture-run",
-    requested_backend: "fem",
+    requested_backend: engine,
     requested_device: "cpu",
-    requested_mode: "eigenmodes",
+    requested_mode: mode,
     requested_precision: "fp64",
-    resolved_backend: "fem",
+    resolved_backend: engine,
     resolved_device: "cpu",
     resolved_engine_id: "browser-fixture",
-    resolved_mode: "eigenmodes",
+    resolved_mode: mode,
     resolved_precision: "fp64",
     revision: 17,
     run_id: REFERENCE_FIXTURE_RUN_ID,
