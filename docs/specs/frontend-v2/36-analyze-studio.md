@@ -147,6 +147,19 @@ z jednej odpowiedzi. Przy jednej warstwie `3D layer` pokazuje ją w przestrzeni
 bez powielania w Z. Powrót do mapy zachowuje wybór, a zmiana widoku nie
 zleca obliczeń. Fale o wspólnym k i f pozostają nałożone.
 
+Nad polem wybranego modu `Play wave` uruchamia animację w reprezentacji
+`Phasor`. Czas biegnie w tę samą stronę dla obu znaków k. Kierunek ruchu
+grzbietów wynika z fazy przestrzennej zapisanego pola. Etykieta k wskazuje
+kierunek wektora falowego w układzie próbki. Przy k = 0 pole oscyluje bez
+przesunięcia. Tempo 0.5×, 1× lub 2× zmienia wyłącznie odtwarzanie. Przy 1×
+cykl trwa nominalnie 2 s, a przy ograniczeniu ruchu w systemie 4 s.
+
+`Pause wave` zatrzymuje pole. Suwak φ, `+90°` i `Reset phase` zatrzymują
+animację i ustawiają fazę. Zmiana 2D ↔ 3D tego samego modu zachowuje fazę,
+tempo i stan odtwarzania. Ukrycie karty wstrzymuje zegar. Inna próbka (k, f)
+zaczyna od 0° i czeka na polecenie użytkownika. Odtwarzanie korzysta z lokalnego
+pola zespolonego i nie zleca kolejnego FFT.
+
 ## 2. Jedna powierzchnia pracy
 
 `Analyze` pozostaje w `analysis-plots` w `viewport-main`. `Live Charts` śledzi
