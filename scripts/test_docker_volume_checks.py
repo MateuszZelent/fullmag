@@ -9,17 +9,24 @@ import docker_volume_checks as checks
 
 class FemLagrangeCpuScopeTests(unittest.TestCase):
     def test_scope_requires_native_feature_and_both_exact_passing_tests(self):
+        import docker_authoring_contract_checks as authoring
+
+        self.assert_native_scope(authoring.FEM_LAGRANGE_CPU_SCOPE, authoring.FEM_LAGRANGE_CPU_TESTS)
+
+    def test_native_fmr_requires_exact_two_field_test_and_fem_package(self):
+        import docker_authoring_contract_checks as authoring
+
+        self.assert_native_scope(authoring.FMR_NATIVE_SCOPE, (authoring.FMR_NATIVE_CASE,))
+
+    def assert_native_scope(self, scope, cases):
         import subprocess
         from unittest import mock
         import docker_authoring_contract_checks as authoring
 
-        scope = authoring.FEM_LAGRANGE_CPU_SCOPE
-        # The managed command is captured from the operation receipt below.
-        cases = authoring.FEM_LAGRANGE_CPU_TESTS
         backend = {'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
                    'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
                               for path in ('/build', '/opt/fullmag/control')]}
-        for missing in (None, cases[0], cases[1]):
+        for missing in (None, *cases):
             with self.subTest(missing=missing):
                 output = ''.join(f'test {case} ... ok\n' for case in cases if case != missing)
                 count = len(cases) - (missing is not None)
