@@ -584,6 +584,8 @@
         "q2lc28"
       ],
       "sources": [
+        "rf-lagrange-sweep",
+        "rf-lagrange-series-fields",
         "rf-lagrange-native",
         "rf-fp32"
       ]
@@ -1992,6 +1994,20 @@
       "path": "crates/fullmag-ir/src/study.rs",
       "symbol": "validate_preconditioner_workspace",
       "responsibility": "Zgodność limitu pamięci z wyborem korekcji",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-lagrange-sweep",
+      "path": "crates/fullmag-runner/src/frequency_response/lagrange.rs",
+      "symbol": "execute",
+      "responsibility": "Niezależne rozwiązania dla listy częstotliwości po jednej relaksacji",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-lagrange-series-fields",
+      "path": "crates/fullmag-runner/src/frequency_response/lagrange_artifacts.rs",
+      "symbol": "write_point",
+      "responsibility": "Publikacja odpowiedzi zespolonej dla kolejnych punktów",
       "backend": "FEM CPU"
     },
     {

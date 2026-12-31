@@ -14,6 +14,47 @@ def _completed_guest(result, command):
     return subprocess.CompletedProcess(command, result.returncode, result.stdout, result.stderr + marker)
 
 
+class FemLagrangeCpuScopeTests(unittest.TestCase):
+    def test_scope_requires_native_feature_and_both_exact_passing_tests(self):
+        import subprocess
+        from unittest import mock
+        import docker_authoring_contract_checks as authoring
+
+        scope = authoring.FEM_LAGRANGE_CPU_SCOPE
+        # The managed command is captured from the operation receipt below.
+        cases = authoring.FEM_LAGRANGE_CPU_TESTS
+        backend = {'Id': 'a' * 64, 'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
+                              for path in ('/build', '/opt/fullmag/control')]}
+        for missing in (None, cases[0], cases[1]):
+            with self.subTest(missing=missing):
+                output = ''.join(f'test {case} ... ok\n' for case in cases if case != missing)
+                count = len(cases) - (missing is not None)
+                output += f'test result: ok. {count} passed; 0 failed; 0 ignored;\n'
+                result = subprocess.CompletedProcess([], 0, stdout=output.encode(), stderr=b'')
+                control = mock.MagicMock(project='selected', volume='control')
+                receipt = {}
+                control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
+                with mock.patch.object(authoring.codegen, '_running_service', return_value=('a' * 12, backend)), \
+                        mock.patch.object(authoring, 'admit_backend_mounts'), \
+                        mock.patch.object(authoring, 'admit_cargo_home', return_value='/build/cargo'), \
+                        mock.patch.object(authoring, '_source_hashes', return_value={}), \
+                        mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
+                        mock.patch.object(authoring, 'docker_capture', side_effect=lambda *args, **kwargs: _completed_guest(result, args)) as execute, \
+                        mock.patch('builtins.print'):
+                    self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), int(missing is not None))
+                command = execute.call_args.args
+                self.assertEqual(command[command.index('-u') + 1], 'FULLMAG_SESSION_STORAGE_PROFILE')
+                self.assertIn('fem-native', command)
+                self.assertNotIn('fem-gpu', command)
+                self.assertNotIn('cuda', command)
+                self.assertEqual(command[-len(cases):], cases)
+                self.assertIn('--exact', command)
+                self.assertEqual(package.call_count, 2)
+                self.assertEqual(receipt['exit_code'], int(missing is not None))
+                self.assertEqual(receipt['runtime_qualification'] == 'NOT VERIFIED', missing is not None)
+
+
 class FdmCudaRelaxStopChecks(unittest.TestCase):
     gpu = b'0, NVIDIA GeForce RTX 4080 SUPER, GPU-12345678-1234-1234-1234-123456789abc, 8.9\n'
 
@@ -1558,6 +1599,17 @@ class FrontendImportCheckTests(unittest.TestCase):
 
 
 class FrontendAntennaShellBoundaryTests(unittest.TestCase):
+    def test_dispatches_only_exact_fem_lagrange_cpu_scope(self):
+        scope = 'fem-lagrange-cpu-sweep-contracts'
+        recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
+                  f"--source-root '/selected' --scope '{scope}'")
+        result = self.dispatch(recipe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        import json
+        self.assertEqual(json.loads(result.stdout), ['--source-root', '/selected', '--scope', scope])
+        for invalid in (recipe.replace(scope, scope + '-extra'), recipe + '; echo BAD'):
+            self.assertEqual(self.dispatch(invalid).returncode, 2)
+
     def dispatch(self, recipe):
         source = (Path(__file__).resolve().parent / 'just_storage_shell.sh').read_text(encoding='utf8')
         body = source.split('  *"scripts/docker_volume_checks.py"*)\n', 1)[1].split('\n    ;;', 1)[0]
