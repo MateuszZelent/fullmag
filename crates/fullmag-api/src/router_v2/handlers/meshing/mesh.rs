@@ -62,7 +62,6 @@ use fullmag_runner::{
     FemMeshPayload,
 };
 
-#[allow(dead_code)]
 const MIXED_TOPOLOGY_NOT_SUPPORTED: &str = "mixed_topology_not_supported";
 
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
@@ -1373,10 +1372,25 @@ pub async fn get_mesh_shared_domain_quality(
     }))
 }
 
+// The quadratic carrier in MeshIR is defined only for Tet4 corner topology.
+// Linear mixed cells have their own canonical decomposition and measurements.
+fn validate_quadratic_topology(mesh: &FemMeshPayload, resource_label: &str) -> Result<(), ApiError> {
+    if mesh.quadratic_geometry.is_some()
+        && mesh.cells.types.iter().any(|kind| *kind != fullmag_ir::FemCellTypeIR::Tet4)
+    {
+        return Err(ApiError::conflict_with_code(
+            MIXED_TOPOLOGY_NOT_SUPPORTED,
+            format!("{resource_label} supports quadratic geometry for tet4-only topology"),
+        ));
+    }
+    Ok(())
+}
+
 fn cross_section_tetrahedral_decomposition(
     mesh: &FemMeshPayload,
     resource_label: &str,
 ) -> Result<(Vec<[u32; 4]>, Vec<u32>, Vec<u32>), ApiError> {
+    validate_quadratic_topology(mesh, resource_label)?;
     if mesh.cells.types.is_empty() {
         return Err(ApiError::conflict(format!(
             "{resource_label} requires non-empty FEM cell topology"
@@ -1433,7 +1447,7 @@ fn remap_overlay_parent_elements(
         (status = 304, description = "Cross-section geometry not modified for the supplied ETag"),
         (status = 204, description = "Not applicable (FDM)"),
         (status = 404, description = "No active workspace"),
-        (status = 409, description = "FEM topology unavailable or mixed topology is not supported for cross-section", body = crate::schemas::common::ApiErrorResponse),
+        (status = 409, description = "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells", body = crate::schemas::common::ApiErrorResponse),
     ),
     tag = "meshing"
 )]
@@ -1509,7 +1523,7 @@ pub async fn get_mesh_shared_domain_cross_section(
         (status = 204, description = "No FEM mesh or no data for the requested metric"),
         (status = 400, description = "Invalid query parameters"),
         (status = 404, description = "No active workspace"),
-        (status = 409, description = "FEM topology unavailable or mixed topology is not supported for cross-section image", body = crate::schemas::common::ApiErrorResponse),
+        (status = 409, description = "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image)", body = crate::schemas::common::ApiErrorResponse),
     ),
     tag = "meshing"
 )]
@@ -1674,7 +1688,7 @@ pub async fn get_mesh_shared_domain_cross_section_image(
         (status = 304, description = "Cross-section quality not modified for the supplied ETag"),
         (status = 204, description = "No per-element quality data artifact or requested metric available"),
         (status = 404, description = "No active workspace"),
-        (status = 409, description = "FEM topology unavailable or mixed topology is not supported for cross-section quality", body = crate::schemas::common::ApiErrorResponse),
+        (status = 409, description = "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality)", body = crate::schemas::common::ApiErrorResponse),
     ),
     tag = "meshing"
 )]
@@ -4592,6 +4606,7 @@ fn mesh_histogram_samples(
     metric: MeshHistogramMetric,
     quality_values: &[f64],
 ) -> Result<Vec<MeshHistogramSample>, ApiError> {
+    validate_quadratic_topology(mesh, "mesh histogram")?;
     let cell_count = mesh.cell_count();
     let mut samples = Vec::new();
     for element_index in element_indices {
