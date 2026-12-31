@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from copy import deepcopy
 import hashlib
+import json
+import os
+import tempfile
 from pathlib import Path
 import sys
 import unittest
@@ -110,10 +113,8 @@ class CloseTests(unittest.TestCase):
         finally:
             self.docker.containers.pop(HELPER_ID, None)
 
+    @unittest.skipUnless(hasattr(os, "fork"), "Linux retirement crash test")
     def test_interruption_after_every_persisted_close_step(self):
-        class Interrupt(BaseException):
-            pass
-
         def execute(cut=None):
             pair = CloseTests()
             pair.setUp()
@@ -125,7 +126,14 @@ class CloseTests(unittest.TestCase):
             def boundary(*value):
                 steps.append(value)
                 if cut == len(steps):
-                    raise Interrupt()
+                    # Persist only the fake daemon and control, never Python
+                    # execution state. An abrupt exit bypasses all finalizers.
+                    snapshot.write(json.dumps((steps, pair.records, pair.docker.volumes,
+                                               pair.docker.containers, pair.docker.removed,
+                                               pair.removed)).encode())
+                    snapshot.flush()
+                    os.fsync(snapshot.fileno())
+                    os._exit(73)
 
             write, engine = pair.control.write, pair.engine
 
@@ -143,8 +151,24 @@ class CloseTests(unittest.TestCase):
                 if cut is None:
                     pair.close()
                     return steps
-                with self.assertRaises(Interrupt):
-                    pair.close()
+                with tempfile.TemporaryFile() as snapshot:
+                    pid = os.fork()
+                    if pid == 0:
+                        try:
+                            pair.close()
+                        except BaseException:
+                            sys.excepthook(*sys.exc_info())
+                        finally:
+                            os._exit(74)
+                    self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 73)
+                    snapshot.seek(0)
+                    (steps, records, pair.docker.volumes, pair.docker.containers,
+                     pair.docker.removed, pair.removed) = json.load(snapshot)
+                    pair.records.clear()
+                    pair.records.update(records)
+                    # The old operation's helper is gone with the child. The
+                    # next admission must independently verify a new helper.
+                    pair.docker.containers.pop(HELPER_ID, None)
 
             if steps[-1][-1] == "started":
                 # We cannot know if the daemon saw the request. Never repeat it.
@@ -171,7 +195,7 @@ class CloseTests(unittest.TestCase):
         self.assertEqual(sum(step[-1] == "started" for step in steps), 2)
         for index, step in enumerate(steps, 1):
             with self.subTest(step=step):
-                self.assertEqual(execute(index)[-1][0], step[0])
+                self.assertEqual(tuple(execute(index)[-1][:2]), step[:2])
 
     def test_exact_stopped_pair_fenced_before_detach_helper_kept_and_retry_read_only(self):
         first = self.close()
