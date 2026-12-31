@@ -228,3 +228,54 @@ def test_export_rejects_unsupported_inputs(monkeypatch):
             fm.export_microlab_cpu_mpi_problem(value, engine=engine, steps=steps)
     with pytest.raises(TypeError):
         fm.export_microlab_cpu_mpi_problem(object(), engine="fdm", steps=10)
+
+
+@pytest.mark.parametrize("engine", ["fdm", "fem"])
+@pytest.mark.parametrize("nodes", [1, 5, 10, 15])
+def test_solve_and_status_match_confirmed_one_rank_per_node(monkeypatch, engine, nodes):
+    import hashlib
+    import json
+    from copy import deepcopy
+
+    snapshot = confirmed_snapshot()
+    allocation = snapshot["spec"]["allocation"]
+    allocation.update(nodes=nodes, ranks_per_node=1)
+    snapshot["allocation_sha256"] = hashlib.sha256(
+        json.dumps(allocation, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    hosts = [f"node{i:02}" for i in range(1, nodes + 1)]
+    worker = {**WORKER, "control_host": hosts[0], "allocated_hosts": hosts}
+    snapshot["reservations"] = [worker]
+    calls = []
+    incorrect_ranks = False
+
+    def request(self, method, path, *, headers, json_body):
+        calls.append(json_body)
+        reply = response(json_body) | dict(engine=engine, nodes=nodes,
+                                           ranks=nodes * 2 if incorrect_ranks else nodes)
+        return SimpleNamespace(json=lambda: reply)
+
+    monkeypatch.setattr(HttpTransport, "request", request)
+    result = fm.solve_microlab_cpu_mpi(
+        REQUEST, reservation=worker, confirmed_reservation=snapshot, solve_id=SOLVE,
+        problem=problem(engine), engine=engine, steps=10, **OPTIONS)
+    assert (result["nodes"], result["ranks"]) == (nodes, nodes)
+    released = {**worker, "status": "COMPLETED", "control_host": None, "allocated_hosts": []}
+    status = fm.microlab_cpu_mpi_solve_status(
+        REQUEST, reservation=released, confirmed_reservation=snapshot, solve_id=SOLVE, **OPTIONS)
+    assert (status["nodes"], status["ranks"]) == (nodes, nodes)
+    incorrect_ranks = True
+    with pytest.raises(MicroLabPoolError):
+        fm.microlab_cpu_mpi_solve_status(
+            REQUEST, reservation=released, confirmed_reservation=snapshot, solve_id=SOLVE, **OPTIONS)
+    assert [c["operation"] for c in calls] == [
+        "solve_cpu_mpi", "status_cpu_mpi_solve", "status_cpu_mpi_solve"]
+    assert calls[0]["model"]["engine"] == engine
+    assert "model" not in calls[1]
+
+    # A reservation cannot silently change its placement after confirmation.
+    changed = deepcopy(worker)
+    changed["allocated_hosts"][-1] = "other-node"
+    with pytest.raises(ValueError):
+        fm.microlab_cpu_mpi_solve_status(
+            REQUEST, reservation=changed, confirmed_reservation=snapshot, solve_id=SOLVE, **OPTIONS)
+    assert len(calls) == 3

@@ -9,7 +9,9 @@ import re
 from typing import Any, Literal
 from uuid import UUID
 
-from .microlab_cpu_mpi import _canonical, _plan, _send, _valid_task
+from .microlab_cpu_mpi import (
+    _canonical, _plan, _send, _valid_node_count, _valid_rank_count, _valid_task,
+)
 from .microlab_pool import MicroLabPoolError
 
 
@@ -23,7 +25,7 @@ def _uuid(value: str) -> bool:
 def _identity(request_id: str, reservation: dict[str, Any], solve_id: str) -> dict[str, Any]:
     try:
         hosts = reservation["allocated_hosts"]
-        if (not _uuid(request_id) or not _uuid(solve_id) or len(hosts) not in (2, 3)
+        if (not _uuid(request_id) or not _uuid(solve_id) or not _valid_node_count(len(hosts))
                 or not _valid_task(reservation, len(hosts))
                 or not isinstance(reservation["slurm_job_id"], str)):
             raise ValueError("Invalid reservation identity")
@@ -241,7 +243,7 @@ def _reply(reply: Any, body: dict[str, Any], nodes: int, ranks: int | None = Non
                  and all(reply[k] == v for k,v in identity.items()) and reply["operation"] == body["operation"]
                  and reply["engine"] in ("fdm", "fem") and reply["state"] in ("running", "succeeded", "failed")
                  and type(reply["nodes"]) is int and reply["nodes"] == nodes
-                 and type(reply["ranks"]) is int and reply["ranks"] in (reply["nodes"], 2*reply["nodes"])
+                 and _valid_rank_count(reply["nodes"], reply["ranks"])
                  and (ranks is None or reply["ranks"] == ranks)
                  and (s is not None) == (reply["state"] == "succeeded")
                  and ("model" not in body or reply["engine"] == body["model"]["engine"]))
