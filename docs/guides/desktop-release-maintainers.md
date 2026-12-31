@@ -146,8 +146,8 @@ dostępne są alternatywne skrypty oparte wyłącznie na `podman` (bez wywołań
 |---|---|---|
 | `just build-desktop-linux-podman` | `scripts/build_desktop_linux_podman.sh` | Buduje `fullmag-ui` (oraz opcjonalny statyczny eksport Control Room; szybki build Rust: `--profile debug --skip-frontend`) i eksportuje artefakty poza repozytorium (`--output-dir`). |
 | `just test-desktop-linux-podman` | `scripts/test_desktop_linux_podman.sh` | Uruchamia `check_linux_desktop_deps.sh`, `scripts/test_cargo_target_guard.py` oraz testy jednostkowe Rust `fullmag-desktop` (`fullmag-ui`). |
-| `just diag-desktop-linux-podman [ui_url]` | `scripts/test_desktop_linux_podman.sh --gui-diag` | Uruchamia zbudowane `fullmag-ui` w etapie `gui-diag` pod `Xvfb` + `Fluxbox` + `dbus-run-session`, mierzy czas mapowania okna, geometrię X11, logi WebKitGTK/EGL oraz opcjonalne zrzuty PNG (`--screenshots`, `--disable-dmabuf`, `--software-gl`). |
-| `just build-installer-linux-podman` | `scripts/build_installer_linux_podman.sh` | Buduje referencyjną paczkę linuksową (`.tar.zst` i samowypakowujący instalator `makeself` `.run`) poza drzewem źródeł (`--output-dir`). |
+| `just diag-desktop-linux-podman [url] [flagi]` | `scripts/test_desktop_linux_podman.sh --gui-diag` | Uruchamia zbudowane `fullmag-ui` w etapie `gui-diag` pod `Xvfb` + `Fluxbox` + `dbus-run-session`, mierzy czas mapowania okna, geometrię X11, logi WebKitGTK/EGL oraz opcjonalne zrzuty PNG (`--screenshots`, `--disable-dmabuf`, `--software-gl`, `--output-dir`). Akceptuje zarówno flagi (`--dry-run`), jak i goły adres `http(s)://...`. |
+| `just build-installer-linux-podman` | `scripts/build_installer_linux_podman.sh` | Buduje minimalną lokalną paczkę linuksową (`.tar.zst` i samowypakowujący instalator `makeself` `.run` bez osadzonego Pythona ani `release-manifest.json` z CI) poza drzewem źródeł (`--output-dir`). |
 
 Przykłady bezpośredniego wywołania:
 

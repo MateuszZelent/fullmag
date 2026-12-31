@@ -20,13 +20,17 @@ Options:
   --filter <pattern>        Optional test name filter forwarded to `cargo test`
   --skip-rust-tests         Skip Rust/Python unit tests (for GUI diagnostic runs only)
   --gui-diag                Launch built `fullmag-ui` under Xvfb + Fluxbox + dbus-run-session
-  --ui-url <url>            Optional `FULLMAG_UI_URL` for `--gui-diag` (e.g. http://127.0.0.1:3297/workspace/)
+  --ui-url <url>            Optional `FULLMAG_UI_URL` for `--gui-diag` (e.g. http://127.0.0.1:3297/workspace/;
+                            bare `http(s)://...` positional arg is also accepted with `--gui-diag`).
+                            With `--ui-url`, exits non-zero if the window fails to map; without `--ui-url`,
+                            runs a cold standalone startup diagnostic and reports sidecar exit details.
   --disable-dmabuf          Set `WEBKIT_DISABLE_DMABUF_RENDERER=1` during `--gui-diag`
   --software-gl             Set `LIBGL_ALWAYS_SOFTWARE=1` during `--gui-diag` (default: enabled)
   --no-software-gl          Do not set `LIBGL_ALWAYS_SOFTWARE=1` during `--gui-diag`
   --diag-duration <secs>    Seconds to observe window after map in `--gui-diag` (default: 6)
-  --screenshots             Capture early/mid/final PNG screenshots during `--gui-diag`
-  --output-dir <path>       Diagnostic output dir outside repo (default: $XDG_CACHE_HOME/fullmag/desktop-podman/<slug>/diagnostics)
+  --screenshots             Capture early/mid/final PNG screenshots into `<output-dir>/gui-diag` during `--gui-diag`
+  --output-dir <path>       Diagnostic output dir outside repo (requires `--gui-diag`;
+                            default: $XDG_CACHE_HOME/fullmag/desktop-podman/<slug>/diagnostics)
   --skip-image-build        Use existing Podman image without building
   --rebuild-image           Force rebuilding the Podman image
   --dry-run                 Print planned Podman commands and paths without executing them
@@ -121,6 +125,14 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0
       ;;
+    http://*|https://*)
+      if [[ "$GUI_DIAG" == "1" && -z "$UI_URL" ]]; then
+        UI_URL="$1"
+        shift
+      else
+        podman_desktop_die "Unexpected positional URL: $1 (pass --gui-diag or --ui-url <url>)"
+      fi
+      ;;
     *)
       podman_desktop_die "Unknown argument: $1 (use --help for usage)"
       ;;
@@ -148,8 +160,12 @@ if [[ -n "$UI_URL" && "$GUI_DIAG" == "0" ]]; then
   podman_desktop_die "--ui-url requires --gui-diag."
 fi
 
-if [[ "$GUI_DIAG" == "1" && -n "$OUTPUT_DIR_ARG" ]]; then
-  CAPTURE_SCREENSHOTS=1
+if [[ -n "$OUTPUT_DIR_ARG" && "$GUI_DIAG" == "0" ]]; then
+  podman_desktop_die "--output-dir requires --gui-diag."
+fi
+
+if [[ "$CAPTURE_SCREENSHOTS" == "1" && "$GUI_DIAG" == "0" ]]; then
+  podman_desktop_die "--screenshots requires --gui-diag."
 fi
 
 SOURCE_ROOT="$(podman_desktop_resolve_source_root "$SOURCE_ROOT_ARG" "$DEFAULT_REPO_ROOT")"
@@ -283,13 +299,15 @@ for _ in \$(seq 1 160); do
     UI_EXITED=1
     break
   fi
-  WIN_ID="\$(DISPLAY="\${DISP}" xprop -root _NET_CLIENT_LIST 2>/dev/null | grep -oE '0x[0-9a-f]+' | while read -r wid; do
+  client_list="\$(DISPLAY="\${DISP}" xprop -root _NET_CLIENT_LIST 2>/dev/null || true)"
+  win_ids="\$(printf '%s\n' "\${client_list}" | grep -oE '0x[0-9a-f]+' || true)"
+  for wid in \${win_ids}; do
     name="\$(DISPLAY="\${DISP}" xprop -id "\${wid}" WM_NAME 2>/dev/null || true)"
-    if echo "\${name}" | grep -q 'Fullmag'; then
-      echo "\${wid}"
+    if [[ "\${name}" == *Fullmag* ]]; then
+      WIN_ID="\${wid}"
       break
     fi
-  done)"
+  done
   if [[ -n "\${WIN_ID}" ]]; then
     T_MAP="\$(date +%s%3N)"
     echo "gui_diag_window_id=\${WIN_ID} map_ms=\$((T_MAP - T_START))"
@@ -350,6 +368,7 @@ RUN_ARGS=(
 
 if [[ "$GUI_DIAG" == "1" ]]; then
   RUN_ARGS+=(
+    --init
     -v "${OUTPUT_DIR}:/out:rw"
     -e "FM_DIAG_UI_URL=${UI_URL}"
     -e "FM_DIAG_SOFTWARE_GL=${SOFTWARE_GL}"

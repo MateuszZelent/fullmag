@@ -26,6 +26,14 @@ PODMAN_BIN=""
 PODMAN_ENGINE_MODE=""
 PODMAN_ENGINE_URL=""
 PODMAN_CMD=()
+PODMAN_DESKTOP_ACTIVE_CTX_DIR=""
+
+podman_desktop_cleanup_ctx() {
+  if [[ -n "${PODMAN_DESKTOP_ACTIVE_CTX_DIR:-}" && -d "${PODMAN_DESKTOP_ACTIVE_CTX_DIR}" ]]; then
+    rm -rf "${PODMAN_DESKTOP_ACTIVE_CTX_DIR}"
+  fi
+  PODMAN_DESKTOP_ACTIVE_CTX_DIR=""
+}
 
 podman_desktop_log() {
   printf '[fullmag-podman-desktop] %s\n' "$*"
@@ -54,20 +62,55 @@ podman_desktop_canonical_existing_dir() {
   (cd "$target" && pwd -P)
 }
 
-podman_desktop_normalize_output_path() {
+podman_desktop_lexical_abspath() {
   local raw="$1"
-  [[ -n "$raw" ]] || podman_desktop_die "Output directory path cannot be empty."
-  # Resolve relative paths against current working directory.
+  [[ -n "$raw" ]] || podman_desktop_die "Path cannot be empty."
   if [[ "$raw" != /* ]]; then
     raw="$(pwd -P)/${raw}"
   fi
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os, sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$raw"
+    python3 -c 'import os, sys; print(os.path.normpath(os.path.abspath(sys.argv[1])))' "$raw"
     return
   fi
-  # Pure-bash fallback if python3 is unavailable.
-  local dir_part="$raw"
-  local tail_parts=()
+  # Pure-bash lexical normalization (resolves `.` and `..` without following symlinks).
+  local IFS='/'
+  local -a parts=()
+  local -a stack=()
+  read -r -a parts <<< "$raw"
+  local part
+  for part in "${parts[@]}"; do
+    case "$part" in
+      ""|".") continue ;;
+      "..")
+        if [[ ${#stack[@]} -gt 0 ]]; then
+          unset 'stack[${#stack[@]}-1]'
+        fi
+        ;;
+      *) stack+=("$part") ;;
+    esac
+  done
+  if [[ ${#stack[@]} -eq 0 ]]; then
+    printf '/\n'
+  else
+    local joined=""
+    for part in "${stack[@]}"; do
+      joined+="/${part}"
+    done
+    printf '%s\n' "$joined"
+  fi
+}
+
+podman_desktop_real_abspath() {
+  local raw="$1"
+  [[ -n "$raw" ]] || podman_desktop_die "Path cannot be empty."
+  local lexical
+  lexical="$(podman_desktop_lexical_abspath "$raw")"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$lexical"
+    return
+  fi
+  local dir_part="$lexical"
+  local -a tail_parts=()
   while [[ ! -d "$dir_part" && "$dir_part" != "/" ]]; do
     tail_parts=("$(basename "$dir_part")" "${tail_parts[@]}")
     dir_part="$(dirname "$dir_part")"
@@ -83,6 +126,12 @@ podman_desktop_normalize_output_path() {
     fi
   done
   printf '%s\n' "$resolved"
+}
+
+podman_desktop_is_inside_dir() {
+  local candidate="$1"
+  local base="$2"
+  [[ "$candidate" == "$base" || "$candidate" == "${base}/"* ]]
 }
 
 podman_desktop_resolve_source_root() {
@@ -162,30 +211,39 @@ podman_desktop_resolve_output_dir() {
   local source_root="$2"
   local subdir="${3:-}"
   local dry_run="${4:-0}"
-  local out_dir=""
+  local raw_out=""
 
   if [[ -n "$requested" ]]; then
-    out_dir="$(podman_desktop_normalize_output_path "$requested")"
+    raw_out="$requested"
   else
     local slug
     slug="$(podman_desktop_worktree_slug "$source_root")"
-    local base_cache="${XDG_CACHE_HOME:-${HOME}/.cache}/fullmag/desktop-podman/${slug}"
+    raw_out="${XDG_CACHE_HOME:-${HOME}/.cache}/fullmag/desktop-podman/${slug}"
     if [[ -n "$subdir" ]]; then
-      base_cache="${base_cache}/${subdir}"
+      raw_out="${raw_out}/${subdir}"
     fi
-    out_dir="$(podman_desktop_normalize_output_path "$base_cache")"
   fi
 
-  # Refuse any output directory inside the source checkout (protects against
-  # writing into <repo>/target or dirtying the working tree).
-  if [[ "$out_dir" == "$source_root" || "$out_dir" == "${source_root}/"* ]]; then
-    podman_desktop_die "Output directory must be outside the source checkout (${source_root}); got: ${out_dir}"
+  local lexical_out real_out lexical_source real_source
+  lexical_out="$(podman_desktop_lexical_abspath "$raw_out")"
+  real_out="$(podman_desktop_real_abspath "$raw_out")"
+  lexical_source="$(podman_desktop_lexical_abspath "$source_root")"
+  real_source="$(podman_desktop_real_abspath "$source_root")"
+
+  # Refuse any output directory inside the source checkout whether checked
+  # lexically (catching outbound symlinks like `<repo>/target/release`) or
+  # after symlink resolution (catching external symlinks pointing into `<repo>`).
+  if podman_desktop_is_inside_dir "$lexical_out" "$real_source" \
+    || podman_desktop_is_inside_dir "$lexical_out" "$lexical_source" \
+    || podman_desktop_is_inside_dir "$real_out" "$real_source" \
+    || podman_desktop_is_inside_dir "$real_out" "$lexical_source"; then
+    podman_desktop_die "Output directory must be outside the source checkout (${real_source}); got: ${raw_out} (lexical=${lexical_out}, resolved=${real_out})"
   fi
 
   if [[ "$dry_run" != "1" ]]; then
-    mkdir -p "$out_dir"
+    mkdir -p "$real_out"
   fi
-  printf '%s\n' "$out_dir"
+  printf '%s\n' "$real_out"
 }
 
 podman_desktop_init_engine() {
@@ -307,11 +365,14 @@ podman_desktop_ensure_image() {
   # context directory so Podman does not archive the entire git checkout.
   local ctx_dir
   ctx_dir="$(mktemp -d "${TMPDIR:-/tmp}/fm-podman-ctx.XXXXXX")"
-  trap 'rm -rf "${ctx_dir:-}"' RETURN
+  PODMAN_DESKTOP_ACTIVE_CTX_DIR="$ctx_dir"
+  trap podman_desktop_cleanup_ctx EXIT INT TERM
   podman_desktop_log "Building Podman image ${image_tag} (stage=${stage})..."
-  "${PODMAN_CMD[@]}" build --target "$stage" -t "$image_tag" -f "$dockerfile" "$ctx_dir"
-  rm -rf "$ctx_dir"
-  trap - RETURN
+  local rc=0
+  "${PODMAN_CMD[@]}" build --target "$stage" -t "$image_tag" -f "$dockerfile" "$ctx_dir" || rc=$?
+  podman_desktop_cleanup_ctx
+  trap - EXIT INT TERM
+  return "$rc"
 }
 
 # Emit a shell snippet that constructs /workspace/fullmag inside the container

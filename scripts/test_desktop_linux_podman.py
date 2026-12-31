@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -36,24 +37,21 @@ ENTRYPOINT_SCRIPTS = (
 )
 
 
-def _create_podman_only_bin_dir(parent: Path) -> tuple[Path, Path]:
-    """Create a temp bin dir with a fake `podman` and NO `docker` binary."""
+def _create_podman_only_bin_dir(parent: Path, *, podman_exit: int = 0) -> tuple[Path, Path]:
+    """Create a temp bin dir with a fake `podman` and a failing `docker` trap."""
     bin_dir = parent / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     log_file = parent / "podman.log"
 
-    # Provide only essential POSIX utilities plus fake `podman` (deliberately
-    # omitting `docker` to prove zero dependency on the docker CLI).
     podman_shim = bin_dir / "podman"
     podman_shim.write_text(
         "#!/usr/bin/env bash\n"
         f"printf '%s\\n' \"$*\" >> {str(log_file)!r}\n"
-        "exit 0\n",
+        f"exit {podman_exit}\n",
         encoding="utf-8",
     )
     podman_shim.chmod(0o755)
 
-    # Also place a failing `docker` trap to guarantee nothing invokes `docker`.
     docker_trap = bin_dir / "docker"
     docker_trap.write_text(
         "#!/usr/bin/env bash\n"
@@ -77,6 +75,17 @@ def _clean_env(bin_dir: Path, **overrides: str) -> dict[str, str]:
     return env
 
 
+def _create_fake_source_repo(parent: Path) -> Path:
+    """Create a minimal fake checkout so symlink containment tests never touch ROOT."""
+    repo = parent / "fake-repo"
+    (repo / "apps/desktop/src-tauri").mkdir(parents=True)
+    (repo / "docker/linux-desktop").mkdir(parents=True)
+    (repo / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+    (repo / "apps/desktop/src-tauri/Cargo.toml").write_text("[package]\nname='fullmag-desktop'\n", encoding="utf-8")
+    (repo / "docker/linux-desktop/Dockerfile").write_text("FROM ubuntu:24.04 AS builder\n", encoding="utf-8")
+    return repo
+
+
 class PodmanDesktopScriptsTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="fm-podman-desktop-test-")
@@ -85,14 +94,15 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         self.bin_dir, self.podman_log = _create_podman_only_bin_dir(self.tmp)
 
     def test_scripts_exist_are_executable_and_pass_bash_syntax_check(self):
-        for script in PODMAN_SCRIPTS:
+        for script in (*PODMAN_SCRIPTS, SCRIPTS_DIR / "just_storage_shell.sh"):
             with self.subTest(script=script.name):
                 self.assertTrue(script.is_file(), f"Missing script: {script}")
-                mode = script.stat().st_mode
-                self.assertTrue(
-                    bool(mode & stat.S_IXUSR),
-                    f"Script must be executable (chmod +x): {script}",
-                )
+                if script in PODMAN_SCRIPTS:
+                    mode = script.stat().st_mode
+                    self.assertTrue(
+                        bool(mode & stat.S_IXUSR),
+                        f"Script must be executable (chmod +x): {script}",
+                    )
                 result = subprocess.run(
                     ["bash", "-n", str(script)],
                     capture_output=True,
@@ -114,7 +124,7 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
                 self.assertIn("--source-root", result.stdout)
                 self.assertIn("--dry-run", result.stdout)
 
-    def test_build_script_dry_run_enforces_podman_ro_mount_and_external_cargo_target(self):
+    def test_build_script_dry_run_skip_frontend_enforces_ro_mount_and_external_target(self):
         out_dir = self.tmp / "out-build"
         result = subprocess.run(
             [
@@ -147,19 +157,13 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         self.assertFalse(self.podman_log.exists(), "--dry-run must not execute podman")
         self.assertFalse(out_dir.exists(), "--dry-run must not create output directory")
 
-    def test_test_script_dry_run_supports_gui_diag_dmabuf_and_loopback_host_net(self):
-        out_dir = self.tmp / "out-diag"
+    def test_build_script_dry_run_full_frontend_includes_pnpm_store_static_export_and_filter(self):
+        out_dir = self.tmp / "out-full-fe"
         result = subprocess.run(
             [
-                str(SCRIPTS_DIR / "test_desktop_linux_podman.sh"),
+                str(SCRIPTS_DIR / "build_desktop_linux_podman.sh"),
                 "--source-root",
                 str(ROOT),
-                "--gui-diag",
-                "--ui-url",
-                "http://127.0.0.1:3297/workspace/",
-                "--disable-dmabuf",
-                "--software-gl",
-                "--screenshots",
                 "--output-dir",
                 str(out_dir),
                 "--dry-run",
@@ -170,17 +174,88 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         combined = result.stdout + result.stderr
-        self.assertIn("--target gui-diag", combined)
-        self.assertIn("--network host", combined)
-        self.assertIn("FM_DIAG_DISABLE_DMABUF=1", combined)
-        self.assertIn("FM_DIAG_SOFTWARE_GL=1", combined)
-        self.assertIn("FM_DIAG_SCREENSHOTS=1", combined)
+        self.assertIn("fullmag-podman-desktop-pnpm-v1", combined)
+        self.assertIn("PNPM_STORE_DIR=/opt/fullmag-podman/pnpm-store", combined)
+        self.assertIn("FULLMAG_CONTROL_ROOM_STATIC_EXPORT=1", combined)
+        self.assertIn("--filter @fullmag/control-room...", combined)
+        self.assertIn("stage_control_room_static_runtime.py", combined)
         self.assertIn(f"{ROOT.resolve()}:/src-ro:ro", combined)
-        self.assertIn("CARGO_TARGET_DIR=/opt/fullmag-podman/cargo-target", combined)
-        self.assertNotIn("FORBIDDEN: docker CLI", combined)
         self.assertFalse(self.podman_log.exists())
 
-    def test_installer_script_dry_run_uses_podman_and_external_output(self):
+    def test_test_script_dry_run_supports_gui_diag_dmabuf_init_and_explicit_screenshots(self):
+        out_dir = self.tmp / "out-diag"
+        # Without --screenshots, FM_DIAG_SCREENSHOTS must remain 0 even with --output-dir.
+        no_shots = subprocess.run(
+            [
+                str(SCRIPTS_DIR / "test_desktop_linux_podman.sh"),
+                "--source-root",
+                str(ROOT),
+                "--gui-diag",
+                "http://127.0.0.1:3297/workspace/",
+                "--disable-dmabuf",
+                "--software-gl",
+                "--output-dir",
+                str(out_dir),
+                "--dry-run",
+            ],
+            env=_clean_env(self.bin_dir, FULLMAG_PODMAN_MODE="local"),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(no_shots.returncode, 0, no_shots.stderr)
+        self.assertIn("--target gui-diag", no_shots.stdout)
+        self.assertIn("--network host", no_shots.stdout)
+        self.assertIn("--init", no_shots.stdout)
+        self.assertIn("FM_DIAG_UI_URL=http://127.0.0.1:3297/workspace/", no_shots.stdout)
+        self.assertIn("FM_DIAG_DISABLE_DMABUF=1", no_shots.stdout)
+        self.assertIn("FM_DIAG_SOFTWARE_GL=1", no_shots.stdout)
+        self.assertIn("FM_DIAG_SCREENSHOTS=0", no_shots.stdout)
+
+        with_shots = subprocess.run(
+            [
+                str(SCRIPTS_DIR / "test_desktop_linux_podman.sh"),
+                "--source-root",
+                str(ROOT),
+                "--gui-diag",
+                "--ui-url",
+                "http://127.0.0.1:3297/workspace/",
+                "--screenshots",
+                "--output-dir",
+                str(out_dir),
+                "--dry-run",
+            ],
+            env=_clean_env(self.bin_dir, FULLMAG_PODMAN_MODE="local"),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(with_shots.returncode, 0, with_shots.stderr)
+        self.assertIn("FM_DIAG_SCREENSHOTS=1", with_shots.stdout)
+        self.assertNotIn("FORBIDDEN: docker CLI", with_shots.stdout + with_shots.stderr)
+        self.assertFalse(self.podman_log.exists())
+
+    def test_test_script_rejects_gui_only_flags_without_gui_diag(self):
+        for flag_args in (
+            ["--output-dir", str(self.tmp / "unused")],
+            ["--screenshots"],
+            ["--ui-url", "http://127.0.0.1:3297/"],
+        ):
+            with self.subTest(flag_args=flag_args):
+                result = subprocess.run(
+                    [
+                        str(SCRIPTS_DIR / "test_desktop_linux_podman.sh"),
+                        "--source-root",
+                        str(ROOT),
+                        *flag_args,
+                        "--dry-run",
+                    ],
+                    env=_clean_env(self.bin_dir, FULLMAG_PODMAN_MODE="local"),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires --gui-diag", result.stderr)
+
+    def test_installer_script_dry_run_builds_three_named_bins_and_excludes_install_sh_from_tarball(self):
         out_dir = self.tmp / "out-installer"
         result = subprocess.run(
             [
@@ -202,31 +277,51 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         self.assertIn(f"{ROOT.resolve()}:/src-ro:ro", combined)
         self.assertIn("CARGO_TARGET_DIR=/opt/fullmag-podman/cargo-target", combined)
         self.assertIn("fullmag-podman-desktop-pnpm-v1", combined)
+        self.assertIn("--bin fullmag --bin fullmag-api --bin fullmag-ui", combined)
+        self.assertIn("--filter @fullmag/control-room...", combined)
+        self.assertIn("--exclude=", combined)
+        self.assertIn("install.sh", combined)
         self.assertIn(f"{out_dir.resolve()}:/out:rw", combined)
         self.assertNotIn("fullmag-shared-", combined)
         self.assertNotIn(f"{ROOT.resolve()}/target", combined)
         self.assertFalse(self.podman_log.exists())
 
-    def test_output_dir_inside_repo_is_rejected_fail_closed(self):
+    def test_output_dir_inside_repo_is_rejected_including_outbound_and_inbound_symlinks(self):
+        fake_repo = _create_fake_source_repo(self.tmp)
+        outside_dir = self.tmp / "outside-target"
+        outside_dir.mkdir()
+        # Outbound symlink `<repo>/target -> /tmp/.../outside-target`
+        (fake_repo / "target").symlink_to(outside_dir)
+        # Inbound symlink `/tmp/.../link-into-repo -> <repo>`
+        inbound_link = self.tmp / "link-into-repo"
+        inbound_link.symlink_to(fake_repo)
+
+        bad_outputs = [
+            fake_repo,
+            fake_repo / "target/release",
+            fake_repo / "apps/../target/release",
+            inbound_link / "nested-out",
+        ]
         for script in ENTRYPOINT_SCRIPTS:
-            with self.subTest(script=script.name):
-                extra = ["--gui-diag"] if script.name == "test_desktop_linux_podman.sh" else []
-                result = subprocess.run(
-                    [
-                        str(script),
-                        "--source-root",
-                        str(ROOT),
-                        *extra,
-                        "--output-dir",
-                        str(ROOT / "target/release"),
-                        "--dry-run",
-                    ],
-                    env=_clean_env(self.bin_dir, FULLMAG_PODMAN_MODE="local"),
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("outside the source checkout", result.stderr)
+            extra = ["--gui-diag"] if script.name == "test_desktop_linux_podman.sh" else []
+            for bad_out in bad_outputs:
+                with self.subTest(script=script.name, bad_out=str(bad_out)):
+                    result = subprocess.run(
+                        [
+                            str(script),
+                            "--source-root",
+                            str(fake_repo),
+                            *extra,
+                            "--output-dir",
+                            str(bad_out),
+                            "--dry-run",
+                        ],
+                        env=_clean_env(self.bin_dir, FULLMAG_PODMAN_MODE="local"),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0, f"Expected rejection for {bad_out}")
+                    self.assertIn("outside the source checkout", result.stderr)
 
     def test_podman_socket_override_switches_to_remote_url_without_docker(self):
         fake_sock = "/run/user/1000/test-fullmag-podman.sock"
@@ -249,12 +344,56 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         self.assertIn(f"--remote --url unix://{fake_sock}", result.stdout)
         self.assertNotIn("FORBIDDEN: docker CLI", result.stdout + result.stderr)
 
-    def test_dockerfile_matches_node_pnpm_rust_toolchain_and_multistage_contract(self):
+    def test_failed_image_build_does_not_leak_temp_context_directory(self):
+        fail_bin, _ = _create_podman_only_bin_dir(self.tmp / "fail", podman_exit=1)
+        scratch_tmp = self.tmp / "ctx-tmp"
+        scratch_tmp.mkdir()
+        out_dir = self.tmp / "out-fail"
+        result = subprocess.run(
+            [
+                str(SCRIPTS_DIR / "build_desktop_linux_podman.sh"),
+                "--source-root",
+                str(ROOT),
+                "--skip-frontend",
+                "--rebuild-image",
+                "--output-dir",
+                str(out_dir),
+            ],
+            env=_clean_env(fail_bin, FULLMAG_PODMAN_MODE="local", TMPDIR=str(scratch_tmp)),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        leaked = list(scratch_tmp.glob("fm-podman-ctx.*"))
+        self.assertEqual(leaked, [], f"Leaked temp build context dirs: {leaked}")
+
+    def test_gui_diag_window_poll_handles_empty_net_client_list_under_pipefail(self):
+        script_text = (SCRIPTS_DIR / "test_desktop_linux_podman.sh").read_text(encoding="utf-8")
+        # Ensure we no longer pipe `grep -oE` directly into `while` under pipefail.
+        self.assertNotIn("grep -oE '0x[0-9a-f]+' | while", script_text)
+        # Execute the exact polling pattern with empty xprop output under `set -euo pipefail`.
+        probe = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "set -euo pipefail\n"
+                "client_list='_NET_CLIENT_LIST:  not found.'\n"
+                "win_ids=\"$(printf '%s\\n' \"${client_list}\" | grep -oE '0x[0-9a-f]+' || true)\"\n"
+                "WIN_ID=''\n"
+                "for wid in ${win_ids}; do WIN_ID=\"${wid}\"; break; done\n"
+                "echo \"ok:${WIN_ID}\"\n",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout.strip(), "ok:")
+
+    def test_dockerfile_matches_node_pnpm_rust_toolchain_and_default_stage_is_builder(self):
         dockerfile = DOCKERFILE.read_text(encoding="utf-8")
         pkg = json.loads(PACKAGE_JSON.read_text(encoding="utf-8"))
         toolchain = RUST_TOOLCHAIN.read_text(encoding="utf-8")
 
-        # Node version matches root package.json engines.node (>=24.18.0 <25)
         node_match = re.search(r"^ARG NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", dockerfile, re.M)
         self.assertIsNotNone(node_match, "Dockerfile must pin ARG NODE_VERSION")
         node_version = node_match.group(1)
@@ -264,22 +403,22 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         )
         self.assertIn("sha256sum -c -", dockerfile)
 
-        # pnpm version matches root package.json packageManager
         expected_pnpm = pkg["packageManager"].removeprefix("pnpm@")
         self.assertIn(f"ARG PNPM_VERSION={expected_pnpm}", dockerfile)
 
-        # Legacy Ubuntu apt nodejs/npm packages must not be installed
         self.assertNotRegex(dockerfile, r"(?m)^\s+nodejs\s+\\$")
         self.assertNotRegex(dockerfile, r"(?m)^\s+npm\s+\\$")
 
-        # Rust toolchain components match rust-toolchain.toml
         for component in ("clippy", "rustfmt"):
             self.assertIn(component, toolchain)
             self.assertIn(f"--component {component}", dockerfile)
 
-        # Multi-stage targets
-        self.assertRegex(dockerfile, r"(?m)^FROM ubuntu:24\.04 AS builder$")
-        self.assertRegex(dockerfile, r"(?m)^FROM builder AS gui-diag$")
+        from_lines = re.findall(r"(?m)^FROM\s+.+$", dockerfile)
+        self.assertGreaterEqual(len(from_lines), 3)
+        self.assertEqual(from_lines[0], "FROM ubuntu:24.04 AS builder")
+        self.assertEqual(from_lines[1], "FROM builder AS gui-diag")
+        # Final default stage must inherit lean `builder`, not `gui-diag`.
+        self.assertRegex(from_lines[-1], r"^FROM builder(?:\s+AS\s+\S+)?$")
         for gui_pkg in ("xvfb", "fluxbox", "dbus-x11", "x11-utils", "imagemagick", "python3-xlib", "python3-psutil"):
             self.assertIn(gui_pkg, dockerfile)
 
@@ -291,11 +430,77 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
             ("diag-desktop-linux-podman", "./scripts/test_desktop_linux_podman.sh"),
             ("build-installer-linux-podman", "./scripts/build_installer_linux_podman.sh"),
         ):
-            self.assertRegex(justfile, rf"(?m)^{re.escape(recipe)}\b")
+            self.assertRegex(justfile, rf"(?m)^\[positional-arguments\]\n{re.escape(recipe)}\b")
             self.assertIn(script, justfile)
-        # Preserve existing Docker recipes intact
         self.assertIn("build-desktop-linux-docker:", justfile)
         self.assertIn("package-installer-linux-docker:", justfile)
+
+    @unittest.skipUnless(shutil.which("just"), "just is not installed on this runner")
+    def test_just_podman_recipes_preserve_flags_spaces_and_never_create_repo_links(self):
+        had_target = (ROOT / "target").exists() or (ROOT / "target").is_symlink()
+        had_fullmag = (ROOT / ".fullmag").exists() or (ROOT / ".fullmag").is_symlink()
+        env = _clean_env(self.bin_dir, FULLMAG_PODMAN_MODE="local")
+
+        # 1. `just diag-desktop-linux-podman --dry-run` must NOT swallow `--dry-run` as `--ui-url`.
+        diag_dry = subprocess.run(
+            ["just", "-f", str(JUSTFILE), "-d", str(ROOT), "diag-desktop-linux-podman", "--dry-run"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(diag_dry.returncode, 0, diag_dry.stderr)
+        self.assertIn("--target gui-diag", diag_dry.stdout)
+        self.assertNotIn("FM_DIAG_UI_URL=--dry-run", diag_dry.stdout)
+
+        # 2. `just diag-desktop-linux-podman http://... --screenshots --dry-run` forwards bare URL.
+        diag_url = subprocess.run(
+            [
+                "just",
+                "-f",
+                str(JUSTFILE),
+                "-d",
+                str(ROOT),
+                "diag-desktop-linux-podman",
+                "http://127.0.0.1:3297/workspace/",
+                "--screenshots",
+                "--dry-run",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(diag_url.returncode, 0, diag_url.stderr)
+        self.assertIn("FM_DIAG_UI_URL=http://127.0.0.1:3297/workspace/", diag_url.stdout)
+        self.assertIn("FM_DIAG_SCREENSHOTS=1", diag_url.stdout)
+
+        # 3. Arguments with spaces survive intact without word splitting.
+        spaced_out = self.tmp / "my output dir"
+        spaced_build = subprocess.run(
+            [
+                "just",
+                "-f",
+                str(JUSTFILE),
+                "-d",
+                str(ROOT),
+                "build-desktop-linux-podman",
+                "--skip-frontend",
+                "--output-dir",
+                str(spaced_out),
+                "--dry-run",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(spaced_build.returncode, 0, spaced_build.stderr)
+        self.assertIn(f"output_dir={spaced_out.resolve()}", spaced_build.stdout)
+
+        # 4. Neither `<repo>/target` nor `<repo>/.fullmag` may be created by Podman desktop recipes.
+        if not had_target:
+            self.assertFalse((ROOT / "target").exists() or (ROOT / "target").is_symlink())
+        if not had_fullmag:
+            self.assertFalse((ROOT / ".fullmag").exists() or (ROOT / ".fullmag").is_symlink())
+        self.assertFalse(self.podman_log.exists())
 
 
 if __name__ == "__main__":

@@ -10,14 +10,18 @@ usage() {
   cat <<'EOF'
 Usage: scripts/build_installer_linux_podman.sh [OPTIONS]
 
-Build and package the Linux reference desktop portable archive (`.tar.zst`) and
-self-extracting `makeself` installer (`.run`) inside Podman without requiring
-the `docker` CLI and without writing into `<repo>/target` or `<repo>/.fullmag`.
+Build and package a minimal local Linux desktop portable archive (`.tar.zst`)
+and self-extracting `makeself` installer (`.run`) inside Podman without
+requiring the `docker` CLI and without writing into `<repo>/target` or
+`<repo>/.fullmag`.
 
-By default builds the reference desktop binaries (`fullmag`, `fullmag-api`,
+By default builds the three reference binaries (`fullmag`, `fullmag-api`,
 `fullmag-ui`) and Control Room static web export inside a read-only source
 mount + persistent Podman named volumes, exporting final artifacts to
-`--output-dir`.
+`--output-dir`. Note: this is a lightweight local Linux package (it does not
+embed a CPython runtime, `runtimes/cpu-reference/manifest.json`, or a GitHub
+Actions `release-manifest.json`; official release archives are produced by
+`.github/workflows/release.yml`).
 
 Options:
   --source-root <path>   Git checkout or worktree to package (default: repo containing this script)
@@ -108,7 +112,7 @@ podman_desktop_ensure_volumes "$DRY_RUN" "${VOLUMES_TO_CREATE[@]}"
 INCLUDE_FRONTEND=$((1 - SKIP_FRONTEND))
 SHADOW_SNIPPET="$(podman_desktop_shadow_workspace_snippet "$INCLUDE_FRONTEND")"
 
-CARGO_BUILD_ARGS="-p fullmag-cli -p fullmag-api -p fullmag-desktop"
+CARGO_BUILD_ARGS="-p fullmag-cli -p fullmag-api -p fullmag-desktop --bin fullmag --bin fullmag-api --bin fullmag-ui"
 if [[ "$UI_ONLY" == "1" ]]; then
   CARGO_BUILD_ARGS="-p fullmag-desktop --bin fullmag-ui"
 fi
@@ -132,7 +136,7 @@ if [[ "$SKIP_FRONTEND" == "0" ]]; then
 
 echo "=== Building Control Room static export ==="
 export FULLMAG_CONTROL_ROOM_STATIC_EXPORT=1
-pnpm install --frozen-lockfile --store-dir "${PNPM_STORE_DIR}"
+pnpm install --frozen-lockfile --filter @fullmag/control-room... --store-dir "${PNPM_STORE_DIR}"
 pnpm --dir apps/control-room build
 EOF
 )"
@@ -233,7 +237,7 @@ chmod +x "\${BUNDLE_DIR}/install.sh"
 TARBALL_PATH="/out/\${BUNDLE_NAME}.tar.zst"
 RUN_PATH="/out/fullmag-\${GIT_SHORT}-linux-x86_64.run"
 rm -f "\${TARBALL_PATH}" "\${RUN_PATH}"
-tar --zstd -cf "\${TARBALL_PATH}" -C "\${STAGE_ROOT}" "\${BUNDLE_NAME}"
+tar --zstd --exclude="\${BUNDLE_NAME}/install.sh" -cf "\${TARBALL_PATH}" -C "\${STAGE_ROOT}" "\${BUNDLE_NAME}"
 makeself --zstd "\${BUNDLE_DIR}" "\${RUN_PATH}" "Fullmag \${GIT_SHORT} Installer" ./install.sh
 install -m 0755 "\${BUNDLE_DIR}/bin/fullmag-ui" /out/fullmag-ui
 

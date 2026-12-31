@@ -79,3 +79,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xauth \
     xvfb \
     && rm -rf /var/lib/apt/lists/*
+
+# Keep the default target (when `docker build` / `podman build` is invoked
+# without `--target`) identical to the lean `builder` stage so existing Docker
+# scripts do not pull headless GUI diagnostic packages by default.
+FROM builder AS default
+

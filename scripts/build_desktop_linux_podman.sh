@@ -150,7 +150,7 @@ if [[ "$SKIP_FRONTEND" == "0" ]]; then
 
 echo "=== Building Control Room static export ==="
 export FULLMAG_CONTROL_ROOM_STATIC_EXPORT=1
-pnpm install --frozen-lockfile --store-dir "${PNPM_STORE_DIR}"
+pnpm install --frozen-lockfile --filter @fullmag/control-room... --store-dir "${PNPM_STORE_DIR}"
 pnpm --dir apps/control-room build
 rm -rf /out/web
 mkdir -p /out/web
