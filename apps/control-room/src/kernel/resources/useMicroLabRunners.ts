@@ -424,7 +424,7 @@ export function useMicroLabRunners(
       !Number.isInteger(request.memory_gb) || request.memory_gb < PCSS_MINIMUM_MEMORY_GB) {
       updateSnapshot(current => ({
         ...current,
-        error: `New Fullmag PCSS shared runners require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores and ${PCSS_MINIMUM_MEMORY_GB} GB RAM.`,
+        error: `New shared Fullmag runners require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores and ${PCSS_MINIMUM_MEMORY_GB} GB RAM.`,
       }));
       return null;
     }

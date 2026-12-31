@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -492,7 +493,7 @@ export function MicroLabWorkloadInspector({
               >
                 <AlertTriangle aria-hidden="true" size={15} />
                 <div>
-                  <strong>{errorSummary ?? stateReason ?? `Workload failed (${status})`}</strong>
+                  <strong>{microLabMessage(errorSummary ?? stateReason ?? `Workload failed (${status})`)}</strong>
                   {exitCode != null && <p>{exitCodeMeaning(exitCode)}</p>}
                 </div>
               </div>
@@ -608,13 +609,13 @@ export function MicroLabWorkloadInspector({
                           {exitCodeMeaning(exitCode)}
                         </Badge>
                       )}
-                      {stateReason && <Badge variant="secondary">Reason: {stateReason}</Badge>}
+                      {stateReason && <Badge variant="secondary">Reason: {microLabMessage(stateReason)}</Badge>}
                     </div>
                   ) : null}
 
                   {pcssDiagnostic && (
                     <p className="fm-ml-note" role="status">
-                      {pcssDiagnostic}
+                      {microLabMessage(pcssDiagnostic)}
                     </p>
                   )}
 
@@ -623,7 +624,7 @@ export function MicroLabWorkloadInspector({
                       <summary>Exception &amp; Traceback</summary>
                       <div className="fm-ml-log-details__body">
                         <pre className="fm-ml-log-well">
-                          <code>{errorDetails ?? errorSummary}</code>
+                          <code>{errorDetails ?? (errorSummary && microLabMessage(errorSummary))}</code>
                         </pre>
                       </div>
                     </details>

@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import {
   AlertTriangle,
   Check,
@@ -145,7 +146,7 @@ export function MicroLabSection(props: MicroLabProps) {
             MicroLab integration is turned off
           </h1>
           <p className="fm-ml-disabled-card__desc">
-            Enable PCSS MicroLab to access interactive remote GPU sessions, headless Slurm sweeps, and SHA-256 verified local result syncing. Purely local Fullmag workflows remain unaffected.
+            Enable MicroLab to access interactive remote GPU sessions, headless Slurm sweeps, and SHA-256 verified local result syncing. Purely local Fullmag workflows remain unaffected.
           </p>
           <div className="fm-ml-disabled-card__actions">
             <Button
@@ -713,10 +714,10 @@ function ComputeHub({
       </section>
       {catalog?.enabled === false && (
         <p className="fm-ml-inline-notice" role="status">
-          A verified FullMag release is required to queue jobs on PCSS MicroLab.
+          A verified Fullmag release is required to queue jobs on MicroLab.
         </p>
       )}
-      {poolError && !launcherOpen && <p className="fm-ml-auth-form__error" role="alert">{poolError}</p>}
+      {poolError && !launcherOpen && <p className="fm-ml-auth-form__error" role="alert">{microLabMessage(poolError)}</p>}
 
       {/* Non-Destructive Outage / Resilience Banner */}
       {(connectionHealth === "degraded" || error) && (
@@ -727,7 +728,7 @@ function ComputeHub({
               <strong>
                 {outageOrigin === "local-api"
                   ? "Local Fullmag server unreachable"
-                  : "PCSS MicroLab temporarily unreachable"}
+                  : "MicroLab temporarily unreachable"}
               </strong>
               <span>
                 {error ?? "Could not refresh live workload status."}
@@ -757,7 +758,7 @@ function ComputeHub({
             <div>
               <strong>Live sync paused</strong>
               <span>
-                Background polling is suspended. Running allocations continue normally on PCSS MicroLab.
+                Background polling is suspended. Running allocations continue normally on MicroLab.
               </span>
             </div>
           </div>
@@ -822,7 +823,7 @@ function ComputeHub({
 
                         <MicroLabJobs
                           activeConnections={activeConnections}
-                          caption={`${label} on PCSS MicroLab`}
+                          caption={`${label} on MicroLab`}
                           empty={visiblePools.length > 0 && jobs.length === 0 ? null : empty}
                           isHistoryView={isHistory}
                           jobs={jobs}
@@ -973,7 +974,7 @@ function ComputeHub({
                   : "Fullmag will open the Remote workspace tab automatically as soon as the Proxima tunnel is ready."
                 : launcherMode === "pool"
                   ? "Distribute simulation points across headless MicroLab workers."
-                  : "Configure project scratch, PCSS partition, and Slurm resources."}
+                  : "Configure project scratch, MicroLab partition, and Slurm resources."}
             </DialogDescription>
             <DialogClose asChild>
               <Button className="fm-ml-launch-close" disabled={submittingLaunch} size="sm" type="button" variant="ghost">Close</Button>
@@ -1014,7 +1015,7 @@ function ComputeHub({
                 <h3><span role="status">
                   Remote #{launcherWaitingId} · {availableConnection ? "Connected" : waitingJob?.status ?? "No longer waiting"}
                 </span></h3>
-                {waitingJob?.errorSummary && <p role="alert">{waitingJob.errorSummary}</p>}
+                {waitingJob?.errorSummary && <p role="alert">{microLabMessage(waitingJob.errorSummary)}</p>}
                 {!availableConnection && !waitingJob?.errorSummary && (
                   <p>{waitingJob?.isTerminal
                     ? "The session ended before a connection was established."
@@ -1039,7 +1040,7 @@ function ComputeHub({
               />
             ) : !catalog ? (
               <p className="fm-ml-note fm-ml-sheet-note" role="status">
-                {status || "Loading projects and PCSS partitions…"}
+                {status || "Loading projects and MicroLab partitions…"}
               </p>
             ) : catalog.enabled && catalog.partitions?.length !== 0 ? (
               launcherMode === "pool" ? (
@@ -1089,7 +1090,7 @@ function ComputeHub({
               )
             ) : (
               <p className="fm-ml-note fm-ml-sheet-note" role="status">
-                A verified Fullmag release is required to queue jobs on PCSS MicroLab.
+                A verified Fullmag release is required to queue jobs on MicroLab.
               </p>
             )}
           </div>
@@ -1127,7 +1128,7 @@ function ComputeHub({
               Cancel {cancelTarget?.kind} #{cancelTarget?.id}?
             </AlertDialogTitle>
             <AlertDialogDescription>
-              This sends an immediate cancellation request to PCSS MicroLab for{" "}
+              This sends an immediate cancellation request to MicroLab for{" "}
               <strong>{cancelTarget?.name}</strong>
               {cancelTarget?.slurm ? ` (Slurm ${cancelTarget.slurm})` : ""}. Uncheckpointed
               in-memory progress will stop and allocated compute resources will be released.
@@ -1218,7 +1219,7 @@ function LaunchWaitingPanel({
               ? "Connecting to Fullmag"
               : starting
                 ? "Starting your session"
-                : "Waiting for PCSS"}
+                : "Waiting for MicroLab"}
         </h2>
         <p>
           {job?.name ?? "Remote session"} · #{id}

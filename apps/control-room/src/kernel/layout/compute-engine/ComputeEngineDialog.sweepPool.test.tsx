@@ -808,7 +808,7 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
 
       await mountDialog();
 
-      expect(document.body.textContent).toContain("Parametric Study Sweep — PCSS Parallel Pool");
+      expect(document.body.textContent).toContain("Parametric Study Sweep — MicroLab Parallel Pool");
       expect(document.body.textContent).toContain(
         "30 cases · effective 20 parallel workers on proxima GPU",
       );
@@ -1028,7 +1028,7 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
 
     // Switching partition to CPU-only 'standard' while GPU is requested must disable launch & show fail-closed alert.
     const partSelect = document.querySelector<HTMLSelectElement>(
-      'select[aria-label="Sweep PCSS partition"]',
+      'select[aria-label="Sweep MicroLab partition"]',
     )!;
     const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
     await act(async () => {

@@ -258,7 +258,7 @@ describe("ComputeEngineDialog", () => {
       temporary_engine_partitions: [], partitions: ["standard"], projects: [{ id: 8, name: "Ångström" }] });
     await mountDialog();
     await act(async () => radio("pcss").click());
-    expect(document.body.textContent).toContain("No PCSS image has passed Compute Engine verification");
+    expect(document.body.textContent).toContain("No MicroLab image has passed Compute Engine verification");
     expect(button("Apply").disabled).toBe(true);
     await act(async () => radio("local").click());
     expect(button("Apply").disabled).toBe(false);
@@ -276,7 +276,7 @@ describe("ComputeEngineDialog", () => {
     await act(async () => radio("pcss").click());
     expect(document.querySelector<HTMLOptionElement>('option[value="proxima"]')?.disabled).toBe(true);
     expect(button("Apply").disabled).toBe(true);
-    expect(document.body.textContent).toContain("Select an available PCSS partition.");
+    expect(document.body.textContent).toContain("Select an available MicroLab partition.");
   });
 
   it("blocks an open routing draft when the same session changes stages", async () => {
@@ -409,13 +409,15 @@ describe("ComputeEngineDialog", () => {
       reservations: [{
         ...policy.pcss_defaults, project_id: 8, reservation_id: "r1", status: "releasing",
         attached_workspace_project_id: "session-1", task_id: 99, created_at_ms: 500,
-        last_error: "Release unconfirmed",
+        last_error: "PCSS health check returned HTTP 503.",
       }],
     });
     await mountDialog();
     await act(async () => radio("pcss").click());
     await act(async () => document.querySelectorAll<HTMLInputElement>('.fm-ce__toggle input')[1].click());
     expect(document.body.textContent).not.toContain("Apply & reserve");
+    expect(document.body.textContent).toContain("MicroLab health check returned HTTP 503.");
+    expect(document.body.textContent).not.toContain("PCSS");
     expect(button("Retry release").disabled).toBe(false);
     await act(async () => button("Retry release").click());
     await act(async () => button("Confirm release").click());

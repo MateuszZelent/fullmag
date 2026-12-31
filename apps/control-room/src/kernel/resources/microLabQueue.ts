@@ -5,7 +5,7 @@ import type {
 } from "../api/apiTypes";
 import type { RemoteTab } from "./microLabResume";
 import { remoteBackends } from "../remote/remoteBackends";
-import { copyFile } from "./microLabCopy";
+import { copyFile, resolveCopyFolder } from "./microLabCopy";
 import { checkedSolve, type CpuMpiSolveCommand } from "./microLabCpuMpiSolve";
 export { parseCpuMpiBox, type CpuMpiBox, type CpuMpiSolveCommand, type CpuMpiSolveReply } from "./microLabCpuMpiSolve";
 import type { MicroLabClient } from "./useMicroLabSession";
@@ -527,13 +527,15 @@ export class MicroLabQueue {
     const { controller, folder, copied } = transfer;
     const signal = controller.signal;
     let newlyCopied = 0;
+    let job: FileSystemDirectoryHandle | undefined;
     do {
       const result = await this.#resultPage(id, cursor, signal);
       for (const file of result.files) {
         if (copied.get(file.path) === file.version) continue;
         this.#patch({ copying: `Copying #${id} · ${file.path} → ${folder.name}` });
+        job ??= await resolveCopyFolder(folder, id);
         await copyFile(
-          folder,
+          job,
           id,
           file,
           (request) => this.client.chunk(this.#handle, request, signal),

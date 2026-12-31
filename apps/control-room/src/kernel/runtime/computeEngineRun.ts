@@ -72,7 +72,7 @@ export async function routeStudyCompute(
         return settings("This session is attached to a shared runner under another or signed-out MicroLab account. Reconnect that account in HOME → Settings before computing.");
       }
       if (state.runs.some(run => run.workspace_project_id === sessionId && run.recovery)) {
-        return settings("Resume or stop the previous PCSS task before starting a new run.");
+        return settings("Resume or stop the previous MicroLab task before starting a new run.");
       }
       if (state.runs.some(run => run.workspace_project_id === sessionId && isEngineRunActive(run.status))) {
         return settings("This study is already running. Follow its progress in Compute Engine.");
@@ -89,18 +89,18 @@ export async function routeStudyCompute(
       if (!sessionId || revision == null) return settings("Wait for the current study to load.");
       const stages = extractStudyDagStages(current.scene);
       const targets = studyTargets(policy, stages);
-      if (!targets.length) return settings("Load the current study before computing on PCSS.");
+      if (!targets.length) return settings("Load the current study before computing on MicroLab.");
       if (targets.every(target => target === "local")) return null;
       const remoteTargets = new Set(targets.filter(target => target !== "local"));
       if (remoteTargets.has("pcss_runner") && remoteTargets.size !== 1) {
-        return settings("A study using a shared runner must route all PCSS stages through that runner.");
+        return settings("A study using a shared runner must route all MicroLab stages through that runner.");
       }
       if (remoteTargets.has("pcss_per_compute") &&
         (!Number.isInteger(policy.pcss_defaults.num_cpus) || policy.pcss_defaults.num_cpus < PCSS_MINIMUM_NUM_CPUS ||
           !Number.isInteger(policy.pcss_defaults.memory_gb) || policy.pcss_defaults.memory_gb < PCSS_MINIMUM_MEMORY_GB)) {
-        return settings(`New on-demand PCSS allocations require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores and ${PCSS_MINIMUM_MEMORY_GB} GB RAM. Update the resources in Compute Engine first.`);
+        return settings(`New on-demand MicroLab allocations require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores and ${PCSS_MINIMUM_MEMORY_GB} GB RAM. Update the resources in Compute Engine first.`);
       }
-      if (!handle || !state.auth_preflight.signed_in) return settings("Sign in to MicroLab before computing on PCSS.");
+      if (!handle || !state.auth_preflight.signed_in) return settings("Sign in to MicroLab before starting a remote calculation.");
       const projectId = policy.pcss_defaults.project_id;
       if ((!remoteTargets.has("pcss_runner") && !projectId) ||
           (projectId != null && (!Number.isSafeInteger(projectId) || projectId < 1))) {

@@ -44,7 +44,7 @@ export function MicroLabCpuMpi(props: Props) {
         <DialogHeader className="fm-ml-launch-sheet__head">
           <DialogTitle>Reserve CPU nodes</DialogTitle>
           <DialogDescription>
-            This reservation uses your PCSS quota until you release it or time runs out.
+            This reservation uses your MicroLab quota until you release it or time runs out.
             Reserve nodes first, then select a confirmed worker to run a CPU MPI solve when available.
           </DialogDescription>
           <DialogClose asChild><Button className="fm-ml-launch-close" type="button" size="sm" variant="ghost">Close</Button></DialogClose>

@@ -1364,7 +1364,7 @@ class AccountSession {
           toast.warning(
             outageOrigin === "local-api"
               ? "Local Fullmag server unreachable"
-              : "PCSS MicroLab temporarily unreachable",
+              : "MicroLab temporarily unreachable",
             "Retaining last known workloads and retrying automatically.",
             {
               dedupeKey: "microlab-connection-degraded",

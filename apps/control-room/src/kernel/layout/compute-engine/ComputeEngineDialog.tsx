@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import { Check, ChevronRight, Monitor, Network, Server, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
@@ -37,7 +38,7 @@ export interface ComputeEngineDialogProps {
 
 const modes = [
   { id: "local", icon: Monitor, title: "Local", hint: "This computer" },
-  { id: "pcss", icon: Server, title: "PCSS", hint: "Entire study" },
+  { id: "pcss", icon: Server, title: "MicroLab", hint: "Entire study" },
   { id: "hybrid", icon: Network, title: "Hybrid", hint: "Per stage" },
 ] as const;
 
@@ -66,7 +67,7 @@ function StageAssignments({ stages, local, assign }: {
               <label key={String(onLocal)}>
                 <input type="radio" name={group + index} checked={local.has(s.stage_id) === onLocal}
                   onChange={() => assign(s.stage_id, onLocal)} />
-                {onLocal ? "Local" : "PCSS"}
+                {onLocal ? "Local" : "MicroLab"}
               </label>
             ))}
           </div>
@@ -127,14 +128,14 @@ function AdvancedSettings({ p, target, change, stages, targets, snippet }: {
         </label>
       )}
       {target === "pcss_runner" && (
-        <p>Each submission joins the selected runner’s MicroLab queue. Closing this window leaves its PCSS allocation running.</p>
+        <p>Each submission joins the selected runner’s MicroLab queue. Closing this window leaves its allocation running.</p>
       )}
       <label className="fm-ce__field">Local results folder
         <input type="text" value={p.output_directory ?? ""} placeholder="Default Fullmag results folder"
           onChange={e => change({ output_directory: e.target.value || undefined })} />
       </label>
       {stages.length > 0 && (
-        <ol>{stages.map((s,i) => <li key={s.stage_id}>{s.label} · {targets[i] === "local" ? "Local" : "PCSS"}
+        <ol>{stages.map((s,i) => <li key={s.stage_id}>{s.label} · {targets[i] === "local" ? "Local" : "MicroLab"}
           {i > 0 && targets[i - 1] !== targets[i] && " · " + describeHandoff(targets[i - 1], targets[i]).label}
         </li>)}</ol>
       )}
@@ -259,7 +260,7 @@ function routingProblem(
     if (policy.pcss_defaults.cpu_mpi) return "This runner does not advertise MPI study execution. Select an MPI-capable engine or turn off distribution.";
     if (!sessionId) return "Open a Fullmag session before attaching a shared runner.";
     if (routing.targets.some(item => item !== "local" && item !== "pcss_runner")) {
-      return "Choose one shared runner for every PCSS stage in this study.";
+      return "Choose one shared runner for every MicroLab stage in this study.";
     }
     if (runnerLoading) return "Loading active shared runners…";
     if (runnerError) return "Could not load shared runners. Refresh and try again.";
@@ -391,7 +392,7 @@ function RoutingForm({ config, engine, connect, openMicroLab }: {
       )}
       {remote && !signedIn && !accountLocked && (
         <div className="fm-ce__results">
-          <div><strong>Connect MicroLab</strong><p>Sign in to choose a project and use PCSS.</p></div>
+          <div><strong>Connect MicroLab</strong><p>Sign in to choose a project and run remote calculations.</p></div>
           <Button type="button" onClick={connect}>Open settings</Button>
         </div>
       )}
@@ -486,11 +487,11 @@ function ComputeFeedback({ config, engine, message }: {
   const { activity, signedIn, routing: { draft } } = config;
   return (
     <>
-      {message && !draft && <p role="alert">{message}</p>}
+      {message && !draft && <p role="alert">{microLabMessage(message)}</p>}
       {signedIn && activity && (
         <ComputeActivity key={activity.run_id} run={activity} engine={engine} />
       )}
-      {engine.error && <div role="alert" className="fm-ce__line">{engine.error}
+      {engine.error && <div role="alert" className="fm-ce__line">{microLabMessage(engine.error)}
         <Button type="button" size="sm" onClick={() => void engine.refresh()}>Refresh</Button>
       </div>}
     </>
@@ -515,7 +516,7 @@ function ComputeFooter({ config, actions, saving }: {
       ) : (
         <>
           <span className="fm-ce__footnote">
-            {willReserve ? "Queues one PCSS reservation now." : "Applies to the next Compute."}
+            {willReserve ? "Queues one MicroLab reservation now." : "Applies to the next Compute."}
           </span>
           <Button type="button" variant="ghost" onClick={() => close("close")}>{draft ? "Cancel" : "Close"}</Button>
           <Button type="button" variant="primary" data-action="apply-compute-engine" disabled={!mayApply}

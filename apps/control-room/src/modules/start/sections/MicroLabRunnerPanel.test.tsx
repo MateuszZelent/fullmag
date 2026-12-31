@@ -176,7 +176,7 @@ it("checks a personal runner automatically when the account has no projects", as
     await act(async () => root.render(<MicroLabRunnerPanel accountId={22} catalog={catalog} runners={runners} />));
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Reserve a runner"]')!.click());
     const form = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-runner-form')!;
-    expect(form.textContent).toContain("No PCSS project");
+    expect(form.textContent).toContain("No MicroLab project");
     expect(runners.checkReadiness).toHaveBeenCalledExactlyOnceWith(null, "standard", expect.any(AbortSignal));
     expect(runners.reserve).not.toHaveBeenCalled();
     await act(async () => form.querySelector<HTMLButtonElement>("button[type=submit]")!.click());

@@ -69,7 +69,7 @@ function RemoteLauncher({ client, onOpenChange }: {
           <span className="fm-ml-logo"><Server size={19} aria-hidden="true" /></span>
           <div>
             <DialogTitle>Remote · MicroLab</DialogTitle>
-            <DialogDescription>Run Fullmag on PCSS</DialogDescription>
+            <DialogDescription>Run Fullmag on MicroLab</DialogDescription>
           </div>
           <Button type="button" variant="ghost" size="sm" onClick={() => setManual(true)}>
             Connect to an existing server

@@ -66,7 +66,7 @@ export function RemoteConnectionControl({
   const viewMode = resolveRemoteBackendViewMode(connection);
   const authSummary = formatRemoteAuthSummary(connection);
   const providerLabel =
-    connection.kind === "microlab" ? "PCSS MicroLab" : "Direct HTTP/HTTPS";
+    connection.kind === "microlab" ? "MicroLab" : "Direct HTTP/HTTPS";
   const viewModeSummary =
     viewMode === "live-session"
       ? "Live simulation"

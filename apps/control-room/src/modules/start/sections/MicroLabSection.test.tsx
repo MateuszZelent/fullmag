@@ -451,12 +451,13 @@ it("offers both ways to queue work only after a supported catalog reply", async 
   expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toBe(
     "https://amucontainers.orion.zfns.eu.org/dashboard/jobs/create?template=fullmag.template&project=8",
   );
-  expect(host.textContent).toContain("PCSS only");
+  expect(host.textContent).toContain("MicroLab only");
+  expect(host.textContent).not.toContain("PCSS");
   const headless = Array.from(host.querySelectorAll("button")).find(b => b.textContent?.includes("Headless tasks"));
   await act(async () => headless!.click());
   expect(host.querySelector("textarea")).not.toBeNull();
   expect(host.textContent).toContain("workspace/scratch/fullmag_scratch");
-  expect(host.textContent).not.toContain("PCSS only");
+  expect(host.textContent).not.toContain("MicroLab only");
 });
 
 it("keeps the original script and asks for a new selection when a cloned task's project or GPU queue disappeared", async () => {
@@ -475,7 +476,7 @@ it("keeps the original script and asks for a new selection when a cloned task's 
   await act(async () => clone.click());
   const form = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-queue-form')!;
   expect(form.querySelector("textarea")?.value).toBe("sweep/bias.py");
-  expect(form.querySelector('[aria-label="PCSS partition"] [aria-checked="true"]')).toBeNull();
+  expect(form.querySelector('[aria-label="MicroLab partition"] [aria-checked="true"]')).toBeNull();
   await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
   expect(form.textContent).toContain("Choose a project");
   expect(api.queue.mock.calls.some(([, request]) => request?.operation === "enqueue")).toBe(false);
@@ -490,7 +491,7 @@ it("keeps Proxima CPU in the WebUI link and the Remote submission", async () => 
   await launch();
   expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toContain("partition=proxima-cpu");
   expect(host.textContent).not.toContain("H100");
-  expect(host.querySelector('[aria-label="PCSS partition"]')).not.toBeNull();
+  expect(host.querySelector('[aria-label="MicroLab partition"]')).not.toBeNull();
   api.queue.mockResolvedValueOnce({ operation: "enqueue", ids: [17] });
   await act(async () => { host.querySelector("form.fm-queue-form")!.dispatchEvent(
     new Event("submit", { bubbles: true, cancelable: true }),
@@ -727,12 +728,14 @@ it("shows a WebUI join action and failed PCSS submissions with distinct dates, d
   const historyTab = await tab("History");
   expect(historyTab.textContent).toContain("Run B");
   expect(historyTab.textContent).toContain("Batch");
-  expect(historyTab.textContent).toContain("PCSS");
+  expect(historyTab.textContent).toContain("MicroLab");
+  expect(historyTab.textContent).not.toContain("PCSS");
   expect(historyTab.querySelector('time[datetime="2026-12-15T14:06:39Z"]')).toBeTruthy();
   const inspectRunB = historyTab.querySelector<HTMLButtonElement>('[aria-label="Inspect Run B #17"]')!;
   expect(api.queue.mock.calls.some(([, cmd]) => cmd.operation === "log")).toBe(false);
   await act(async () => inspectRunB.click());
-  expect(host.textContent).toContain("No PCSS log is available.");
+  expect(host.textContent).toContain("No MicroLab log is available.");
+  expect(host.textContent).not.toContain("No PCSS log");
   await tab("Overview");
   const steps = host.querySelectorAll(".fm-ml-stepper__item");
   expect(steps).toHaveLength(5);

@@ -730,7 +730,7 @@ function SweepLoopStageInspectorPanelView({
             </Button>
           ) : onOpenExecution ? (
             <Button size="sm" type="button" variant="secondary" onClick={onOpenExecution}>
-              Configure local or PCSS execution
+              Configure local or MicroLab execution
             </Button>
           ) : (
             <p className="fm-sweep-runtime-sizing__hint">{PILOT_UNAVAILABLE}</p>

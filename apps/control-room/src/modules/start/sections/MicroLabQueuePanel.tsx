@@ -71,7 +71,7 @@ function Panel({ queue, user, workspace, refresh, busy, onBackground }: {
           <MicroLabLaunchForm queue={queue} catalog={catalog} user={user} mode={mode} onMode={setMode}
             pending={pending} submitted={id => { setSubmitted(true); setTarget(id); void refresh(); }} />
         ) : (
-          <p className="fm-ml-note">A verified Fullmag release is required to queue jobs on PCSS.</p>
+          <p className="fm-ml-note">A verified Fullmag release is required to queue jobs on MicroLab.</p>
         )}
         {status && (catalog || focus) && (submitted || !status.startsWith("Queued ")) && !status.startsWith("Queued Remote #") && !status.endsWith("Waiting for the connection…") &&
           <p className="fm-ml-note" role="status">{status}</p>}
@@ -130,7 +130,7 @@ function Waiting({ id, job, onBackground, newRequest }: {
         <CircuitBoard size={19} />
       </div>
       <div role="status" aria-atomic="true">
-        <h2>{job?.record?.next_retry_at ? "Retry scheduled" : paused ? "Session paused" : connecting ? "Connecting to Fullmag" : starting ? "Starting your session" : "Waiting for PCSS"}</h2>
+        <h2>{job?.record?.next_retry_at ? "Retry scheduled" : paused ? "Session paused" : connecting ? "Connecting to Fullmag" : starting ? "Starting your session" : "Waiting for MicroLab"}</h2>
         <p>{job?.name ?? "Remote session"} · #{id}</p>
         <p>{[job?.project, job?.resources, job?.slurm && `Slurm ${job.slurm}`].filter(Boolean).join(" · ")}</p>
       </div>

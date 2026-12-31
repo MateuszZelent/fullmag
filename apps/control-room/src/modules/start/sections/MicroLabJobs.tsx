@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import {
   ArrowDown,
   ArrowUp,
@@ -257,7 +258,7 @@ function CompactRow({
       )}
       {job.record && <JobLog job={job} queue={queue} />}
       <JobTimeline job={job} />
-      {error && <p className="fm-ml-row__error" role="alert">{error}</p>}
+      {error && <p className="fm-ml-row__error" role="alert">{microLabMessage(error)}</p>}
     </li>
   );
 }
@@ -561,7 +562,7 @@ export function MicroLabJobs({
               <SelectContent>
                 <SelectItem value="all">All modes</SelectItem>
                 <SelectItem value="Remote">Remote Control Room</SelectItem>
-                <SelectItem value="WebUI">PCSS WebUI</SelectItem>
+                <SelectItem value="WebUI">MicroLab WebUI</SelectItem>
                 <SelectItem value="Headless">Headless &amp; Sweeps</SelectItem>
                 <SelectItem value="With UI">With UI</SelectItem>
                 {distinctPartitions.map((part) => (
@@ -643,7 +644,7 @@ export function MicroLabJobs({
         >
           <table className="fm-ml-table">
             <caption className="sr-only" id={captionId}>
-              {caption ?? "PCSS MicroLab workloads"}
+              {caption ?? "MicroLab workloads"}
             </caption>
             <thead>
               <tr>
@@ -744,9 +745,9 @@ export function MicroLabJobs({
                             {job.name}
                           </strong>
                           {(job.scriptPath || job.errorSummary) && (
-                            <span className="fm-ml-tr__sub" title={job.errorSummary ?? job.scriptPath ?? undefined}>
+                            <span className="fm-ml-tr__sub" title={job.errorSummary ? microLabMessage(job.errorSummary) : job.scriptPath ?? undefined}>
                               {job.isFailure && job.errorSummary
-                                ? job.errorSummary
+                                ? microLabMessage(job.errorSummary)
                                 : job.scriptPath}
                             </span>
                           )}
@@ -755,7 +756,7 @@ export function MicroLabJobs({
                       <JobTimeline job={job} />
                       {joinError && (
                         <p className="fm-ml-row__error" role="alert">
-                          {joinError}
+                          {microLabMessage(joinError)}
                         </p>
                       )}
                     </td>

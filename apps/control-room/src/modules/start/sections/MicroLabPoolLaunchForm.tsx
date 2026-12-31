@@ -187,7 +187,7 @@ export function MicroLabPoolLaunchForm({
       : requestedDevice === "gpu" && !hasProximaGpu
         ? "Proxima GPU partition is unavailable for this account. Switch requested device to Auto or CPU."
         : !partition
-          ? "Choose a PCSS partition."
+          ? "Choose a MicroLab partition."
           : requestedDevice === "gpu" && partition !== "proxima"
             ? "Forced GPU execution requires the Proxima GPU partition."
             : !Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32
@@ -298,7 +298,7 @@ export function MicroLabPoolLaunchForm({
         {/* Execution Device & Fail-Closed GPU Partition Lock */}
         <div className="fm-ml-field">
           <div className="fm-ml-label">
-            <span>Execution lane &amp; PCSS partition</span>
+            <span>Execution lane &amp; MicroLab partition</span>
             <Badge variant={requestedDevice === "gpu" ? "accent" : "secondary"}>
               {requestedDevice === "gpu"
                 ? "Strict GPU lane (no CPU fallback)"

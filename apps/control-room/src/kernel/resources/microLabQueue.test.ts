@@ -100,7 +100,10 @@ it("submits a batch once without ever waiting for a worker or opening a tab", as
   expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
 });
 
-vi.mock("./microLabCopy", () => ({ copyFile: vi.fn() }));
+vi.mock("./microLabCopy", () => ({
+  copyFile: vi.fn(),
+  resolveCopyFolder: vi.fn(async (folder: FileSystemDirectoryHandle) => folder),
+}));
 
 it("mirrors each completed run once and keeps polling while a previous copy is busy", async () => {
   const folder = { name: "Local results" } as FileSystemDirectoryHandle;
