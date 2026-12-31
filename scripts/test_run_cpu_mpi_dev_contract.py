@@ -46,10 +46,13 @@ class CpuMpiGateTests(unittest.TestCase):
         target = (root / "native/CMakeLists.txt").read_text().split(
             "add_custom_target(cpu_mpi_dev_contract", 1)[1].split("USES_TERMINAL", 1)[0]
         built = set(target.split("--target", 1)[1].split())
+        make_probe = (root / "Makefile").read_text().split(
+            '--build "$$cpu_probe_root" --target', 1)[1].split("--parallel", 1)[0]
         for executable in ("cpu_mpi_runtime_contract", "fem_mpi_exchange_contract",
-                           "fdm_mpi_exchange_contract"):
+                           "fdm_mpi_exchange_contract", "fullmag_cpu_mpi_solve"):
             with self.subTest(executable=executable):
                 self.assertIn(executable, built)
+                self.assertIn(executable, make_probe.split())
 
     def test_requires_exact_cases_and_rejects_skipped_results(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -101,7 +104,10 @@ class CpuMpiGateTests(unittest.TestCase):
             with patch.dict(gate.os.environ, env, clear=True), patch.object(
                     gate, "run_case", side_effect=lambda path, name, _: calls.append((path, name))):
                 gate.main()
-                self.assertEqual(len(set(calls)), 55)
+                self.assertEqual(len(set(calls)), 63)
+                for lane in ("fdm", "fem"):
+                    for ranks in range(1, 5):
+                        self.assertIn((fem / "cpu-mpi", f"cpu_mpi_solve_{lane}_{ranks}"), calls)
                 self.assertIn((fem / "cpu-mpi", "cpu_mpi_rejects_singleton_world"), calls)
                 self.assertIn((fem / "cpu-mpi/backends/fem", "fem_mpi_air_only_rank"), calls)
                 self.assertIn((fem / "cpu-mpi/backends/fem", "fem_mpi_rk4_collective_reject"), calls)
@@ -138,7 +144,7 @@ class CpuMpiGateTests(unittest.TestCase):
             with patch.dict(gate.os.environ, env, clear=True), patch.object(
                     gate, "run_case", side_effect=lambda path, name, _: calls.append(name)):
                 gate.main(early=True)
-                self.assertEqual(tuple(calls), gate.RUNTIME_CASES + gate.FEM_CASES + gate.FDM_EXCHANGE_CASES)
+                self.assertEqual(tuple(calls), gate.RUNTIME_CASES + gate.SOLVE_CASES + gate.FEM_CASES + gate.FDM_EXCHANGE_CASES)
                 # The final gate must still require the FDM build.
                 with self.assertRaises((KeyError, SystemExit)):
                     gate.main()

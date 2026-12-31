@@ -31,6 +31,7 @@ import {
 } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
+import { useInstanceTabHidden } from "@/kernel/layout/instanceTabVisibility";
 import { publishTextureOverlaySelection } from "@/kernel/resources/textureInteraction";
 import { projectTextureOverlayToPlane, texturePlaneCoordinate } from "@/shared/domain/analysis/textureSpatialGeometry";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
@@ -116,6 +117,7 @@ import { DIRECTION_COLORMAP, isDirectionColormap } from "@/shared/visualization/
 import { blochDisplay, type BlochPeriods, repeatBlochSlice } from "./blochWaveSlice";
 
 import { AnalyzeStateNotice } from "./AnalyzeStateNotice";
+import { DispersionPlaybackControls, type WaveSpeed } from "./DispersionPlaybackControls";
 import {
   buildSpatialModeGeometry3D,
   LivePhaseField3D,
@@ -201,6 +203,7 @@ export interface SpatialModeViewerPaneProps {
   readonly store?: AnalysisContextStore;
   readonly datasetRegistry?: DerivedDatasetRegistry;
   readonly phaseClock?: AnalysisFieldOverlayPhaseClock | null;
+  readonly dispersionDirection?: string;
   readonly primaryFieldRef?: ActiveResultFieldRef | null;
   readonly secondaryFieldRef?: ActiveResultFieldRef | null;
   readonly primaryData?: SpatialModeFieldData | null;
@@ -563,6 +566,7 @@ export function SpatialModeViewerPane({
   store: explicitStore,
   datasetRegistry: explicitDatasetRegistry,
   phaseClock: sharedPhaseClock = null,
+  dispersionDirection,
   primaryFieldRef: primaryFieldRefProp,
   secondaryFieldRef: secondaryFieldRefProp,
   primaryData: primaryDataProp,
@@ -630,6 +634,9 @@ export function SpatialModeViewerPane({
   const [chordAxis, setChordAxis] = useState<"u" | "v">("u");
   const [chordFraction, setChordFraction] = useState<number>(0.5);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [waveSpeed, setWaveSpeed] = useState<WaveSpeed>("1");
+  const isDispersion = Boolean(dispersionDirection);
+  const tabHidden = useInstanceTabHidden();
   // The clock owns the displayed phase. This component must not hold it in state:
   // playback would then render the whole pane on every animation frame.
   const [localPhaseClock] = useState(() => new AnalysisFieldOverlayPhaseClock());
@@ -674,6 +681,7 @@ export function SpatialModeViewerPane({
   if (spatialViz.component !== prevVizComp) {
     setPrevVizComp(spatialViz.component);
     if (spatialViz.component === "magnitude" || spatialViz.component === "direction") {
+      if (isDispersion) setIsPlaying(false);
       setRepresentation(isScalarQuantity ? "phasor" : "amplitude");
     } else {
       setRepresentation("phasor");
@@ -1304,20 +1312,20 @@ export function SpatialModeViewerPane({
     [drawAuxiliaryCanvases, phaseClock],
   );
 
-  // Advancing the clock invalidates pending raster work. Large Bloch maps
+  // Advancing the clock invalidates pending raster work. Large wave maps
   // must be allowed to finish the current frame before requesting another.
   const waveFramePending = useRef(false);
   const acknowledgeWaveFrame = useCallback(() => {
     waveFramePending.current = false;
   }, []);
-  const waitForWaveRaster = wave !== null && (spatialViz.showColor || showNodes);
+  const waitForWaveRaster = (wave !== null || (isDispersion && mode === "2d")) && (spatialViz.showColor || showNodes);
 
   // Harmonic phase playback never auto-starts (`isPlaying` defaults to `false`).
   // When OS `(prefers-reduced-motion: reduce)` is active, an explicit user click
   // on Play still runs on demand at a gentler angular cadence.
   useEffect(() => {
     if (!isPlaying) return;
-    if (isSavedRealField) return;
+    if (isSavedRealField || tabHidden) return;
 
     const reducedMotion =
       typeof window !== "undefined" &&
@@ -1325,7 +1333,10 @@ export function SpatialModeViewerPane({
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let rafId = 0;
     let lastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const omegaRadPerSec = reducedMotion ? Math.PI * 0.6 : Math.PI * 1.4;
+    // The projected mode already contains exp(-i k·r). Both signs advance in positive time.
+    const omegaRadPerSec = isDispersion
+      ? Math.PI * Number(waveSpeed) * (reducedMotion ? 0.5 : 1)
+      : reducedMotion ? Math.PI * 0.6 : Math.PI * 1.4;
 
     waveFramePending.current = false;
     const tick = (now: number) => {
@@ -1346,7 +1357,7 @@ export function SpatialModeViewerPane({
       cancelAnimationFrame(rafId);
       phaseClock.clearLivePhase(phaseClock.uniform.value);
     };
-  }, [isPlaying, isSavedRealField, phaseClock, waitForWaveRaster]);
+  }, [isDispersion, isPlaying, isSavedRealField, phaseClock, tabHidden, waitForWaveRaster, waveSpeed]);
 
   // Amplitude |m̃| and Stokes chirality s_3 are strictly phase-invariant, so
   // clicking Play or scrubbing φ automatically switches to the harmonic Phasor
@@ -1355,7 +1366,7 @@ export function SpatialModeViewerPane({
   const ensurePhaseAnimatedRepresentation = useCallback(() => {
     if (primaryRef?.sourceKind === "saved-field") return;
     if (effectiveRepresentation === "amplitude" || effectiveRepresentation === "chirality" ||
-        (waveK && effectiveRepresentation === "phase")) {
+        ((waveK || isDispersion) && effectiveRepresentation === "phase")) {
       setRepresentation("phasor");
       if (primaryRef) {
         store.setActiveResultFieldRef({
@@ -1376,6 +1387,7 @@ export function SpatialModeViewerPane({
     spatialViz.component,
     store,
     waveK,
+    isDispersion,
   ]);
 
   const handleTogglePhasePlayback = useCallback(() => {
@@ -1796,7 +1808,7 @@ export function SpatialModeViewerPane({
                   className="fm-spatial-viewer__seg-btn"
                   key={item.id}
                   onClick={() => {
-                    if (waveK && item.id !== "phasor") setIsPlaying(false);
+                    if ((waveK || isDispersion) && item.id !== "phasor") setIsPlaying(false);
                     setRepresentation(item.id);
                     if (primaryRef) {
                       store.setActiveResultFieldRef({
@@ -2128,6 +2140,18 @@ export function SpatialModeViewerPane({
           </div>
         </div>
       </header>
+
+      {dispersionDirection && !isSavedRealField && (
+        <DispersionPlaybackControls
+          clock={phaseClock}
+          direction={dispersionDirection}
+          playing={isPlaying}
+          speed={waveSpeed}
+          onToggle={handleTogglePhasePlayback}
+          onPhase={handlePhaseSliderChange}
+          onSpeed={setWaveSpeed}
+        />
+      )}
 
       <div className="fm-spatial-viewer__body" ref={stageContainerRef}>
         {primaryResolved.loading ? (
@@ -2570,7 +2594,7 @@ export function SpatialModeViewerPane({
       </div>
 
       <footer className="fm-spatial-viewer__footer">
-        {!isSavedRealField ? (
+        {!isSavedRealField && !isDispersion ? (
           <div className="fm-spatial-viewer__slider-row">
             <button
               aria-label={isPlaying ? "Pause phase animation" : "Play phase animation"}

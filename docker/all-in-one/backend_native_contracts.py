@@ -279,12 +279,14 @@ def _cpu_mpi_fem_inputs(native_root: Path, snapshot: str) -> dict[str, str]:
     _require_cmake_snapshot(cpu_root, snapshot, FEM_DEMAG_POISSON)
     return {
         "runtime_binary_sha256": _hash_regular_file(cpu_root / "cpu_mpi_runtime_contract"),
+        "solve_binary_sha256": _hash_regular_file(cpu_root / "fullmag_cpu_mpi_solve"),
         "exchange_binary_sha256": _hash_regular_file(cpu_root / "backends/fem/fem_mpi_exchange_contract"),
     }
 
 
 def _valid_cpu_mpi_fem_inputs(value: Any) -> bool:
     return (isinstance(value, Mapping) and _valid_sha256(value.get("runtime_binary_sha256"))
+            and _valid_sha256(value.get("solve_binary_sha256"))
             and _valid_sha256(value.get("exchange_binary_sha256")))
 
 

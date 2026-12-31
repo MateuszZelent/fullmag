@@ -246,6 +246,10 @@ magnetization with a demagnetizing tensor kernel.
 | $\mathbf{H}_{\mathrm{ant}}$ | antenna field contribution | A/m |
 | $\Omega_m$ | active magnetic support | $\mathrm{m^3}$ |
 | $\Omega_{\mathrm{air}}$ | inactive FDM cells in the same structured grid | $\mathrm{m^3}$ |
+| $\overline{\mathbf m}$ | średnia objętościowa magnetyzacji znormalizowanej | $1$ |
+| $N_c$ | liczba komórek | $1$ |
+| $\mathbf m_i$ | znormalizowana magnetyzacja komórki | $1$ |
+| $i$ | globalny indeks komórki | $1$ |
 
 (assumptions-and-validity)=
 ### 2.3 Assumptions and approximations
@@ -1076,6 +1080,29 @@ odrzucenie RK45 i błąd wejścia na jednej randze. Wyniki na jednym hoście nie
 kwalifikują transportu InfiniBand ani skalowania na węzłach PCSS. Stan wykonania
 bramek należy odczytać z aktualnych wyników testów i kwalifikacji klastra.
 
+### Sterownik FDM CPU MPI dla zarezerwowanych węzłów
+
+Sterownik uruchamia ten sam operator wymiany i krok RK4 na jednej lub wielu
+rangach. Zakres wejściowy obejmuje jednorodny materiał, jednorodny stan
+początkowy i stałe pole zewnętrzne z precesją. Opcjonalna demagnetyzacja
+korzysta z rozproszonego splotu Newella FFTW MPI o otwartych brzegach.
+Pole wejściowe jest natężeniem $\mathbf H_{\mathrm{ext}}$ w
+$\mathrm{A\,m^{-1}}$, a energie próbek są globalne w dżulach.
+
+Po każdym zaakceptowanym kroku sterownik zapisuje średnią objętościową
+magnetyzacji z komórek posiadanych przez wszystkie rangi.
+
+```{math}
+:label: fdm-mpi-volume-mean
+\overline{\mathbf m}=\frac{1}{N_c}\sum_{i=0}^{N_c-1}\mathbf m_i.
+```
+
+Redukcja obejmuje każdy punkt raz. Wyniki końcowe zachowują globalny indeks
+$x+n_x(y+n_y z)$ niezależnie od podziału. Czas pomiaru obejmuje pętlę
+kroków wraz z redukcjami obserwabli, bez przygotowania operatorów i
+materializacji punktów. Przenośność między węzłami i wydajność wymagają
+oddzielnej kwalifikacji na klastrze.
+
 (implementation-mapping)=
 ### Obwiednia walca i pole odmagnesowujące FDM w trybie T0
 
@@ -1411,6 +1438,7 @@ For this topic, `Exchange + Demag + Zeeman` are now executable in the public FDM
 | fdm_mpi_newell | `backends/fdm/cpu/distributed/newell.cpp` | `newell_tensor` | Oblicza tensor Newella dla przesunięcia komórek. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
 | fdm_mpi_fft | `backends/fdm/cpu/distributed/demag_fft.cpp` | `DemagOperator::apply` | Wykonuje rozproszony splot i oblicza lokalną energię. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
 | fdm_mpi_fft_layout | `backends/fdm/cpu/distributed/demag_fft.cpp` | `real_index` | Wyznacza pozycję komórki w pasie FFTW. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
+| fdm_mpi_reserved_solve | `native/mpi/solve_fdm.cpp` | `solve_fdm` | Steruje RK4, redukuje średnią i zachowuje indeksy punktów. | FDM CPU MPI | Kwalifikacja klastra wymagana |
 | fdm_mpi_llg_rhs | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::rhs` | Składa pola i oblicza pochodną LLG. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
 | fdm_mpi_fft_test | `backends/fdm/tests/mpi_demag_cases.hpp` | `serial_step` | Porównuje krok z bezpośrednim splotem. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
 | fdm_mpi_demag_binding | `backends/fdm/cpu/distributed/demag_fft.cpp` | `DemagOperator::cells` | Udostępnia tożsamość właściciela komórek. | FDM CPU MPI | Test powiązania |

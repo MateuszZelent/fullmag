@@ -272,6 +272,7 @@ export function LivePhaseSlider({
     <>
       <input
         aria-label="Harmonic phase"
+        aria-valuetext={formatPhaseDegrees(phaseRad)}
         className="fm-spatial-viewer__slider"
         max={Math.PI * 2}
         min={0}
@@ -280,7 +281,7 @@ export function LivePhaseSlider({
         type="range"
         value={phaseRad}
       />
-      <span>{formatPhaseDegrees(phaseRad)}</span>
+      <span className="min-w-[4ch] text-right tabular-nums">{formatPhaseDegrees(phaseRad)}</span>
     </>
   );
 }

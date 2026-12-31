@@ -1,5 +1,6 @@
 //! CPU MPI sizing and explicit resource reservations are separate from solver dispatch.
 pub(super) mod reservations;
+pub(super) mod solve;
 use super::Partition;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

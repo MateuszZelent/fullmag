@@ -352,6 +352,12 @@ jobs:
           src/modules/inspector/panels/ObjectAbsorbingBoundaryPanelModel.test.ts
           src/modules/inspector/panels/ObjectAbsorbingBoundaryPanel.dom.test.tsx
 
+      - name: Verify CPU MPI reservation recovery and solve summaries
+        run: >-
+          pnpm --dir apps/control-room exec vitest run
+          src/kernel/resources/microLabQueue.test.ts
+          src/modules/start/sections/MicroLabCpuMpi.test.tsx
+
       - name: Install Chromium for browser fixture smoke
         run: pnpm --dir apps/control-room exec playwright install --with-deps chromium
 
