@@ -591,6 +591,20 @@ case "${recipe}" in
     fi
     exec "$python_cmd" -B "$script_dir/docker_volume_idle_restart_interrupted.py" "${idle_interrupted_args[@]}"
     ;;
+  *"scripts/docker_volume_verification_interrupted.py"*" --interrupted-microlab "*)
+    verification_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_verification_interrupted.py\" --interrupted-microlab --source-root '([^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --helper-id '([0-9a-f]{64})' --backend-id '([0-9a-f]{64})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
+    if [[ ! "${recipe}" =~ ${verification_interrupted_pattern} ]]; then
+      echo "[fullmag just] invalid interrupted MicroLab verification recipe" >&2
+      exit 2
+    fi
+    verification_interrupted_args=(--interrupted-microlab --source-root "${BASH_REMATCH[1]}"
+      --attempt "${BASH_REMATCH[2]}" --receipt-sha256 "${BASH_REMATCH[3]}"
+      --helper-id "${BASH_REMATCH[4]}" --backend-id "${BASH_REMATCH[5]}")
+    if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
+      verification_interrupted_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[7]}")
+    fi
+    exec "${python_cmd}" -B "${script_dir}/docker_volume_verification_interrupted.py" "${verification_interrupted_args[@]}"
+    ;;
   *"scripts/docker_volume_verification_interrupted.py"*" --timed-out-microlab "*)
     verification_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_verification_interrupted.py\" --timed-out-microlab --source-root '([^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --helper-id '([0-9a-f]{64})' --backend-id '([0-9a-f]{64})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${verification_interrupted_pattern} ]]; then

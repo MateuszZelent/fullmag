@@ -524,7 +524,7 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                               for path in ('/build', '/opt/fullmag/control')]}
         control = mock.MagicMock(project='selected', volume='control', namespace='')
         control.subpath.side_effect = lambda name: name
-        receipt = {}
+        receipt = {'attempt': 'a' * 32}
         control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
         sequence = iter(results)
         with mock.patch.object(authoring.codegen, '_running_service', return_value=('a'*12, backend)), \
@@ -532,6 +532,11 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                 mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
                 mock.patch.object(authoring, 'docker_capture', side_effect=lambda *a, **k: _completed_guest(next(sequence), a)) as capture, mock.patch('builtins.print'):
             self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), expected)
+        if scope == 'microlab-runner-contracts' and sys.platform.startswith('linux'):
+            self.assertEqual(receipt['host_observer'], authoring.microlab_observer())
+            args = capture.call_args.args
+            self.assertEqual(args[args.index(authoring.CHECK_SCRIPT) + 1:],
+                             ('--microlab-attempt', receipt['attempt'], *receipt['commands'][0]))
         self.assertIn(backend["Id"], capture.call_args.args)
         self.assertEqual(package.call_args_list, [mock.call(backend["Id"], Path('.'), include_fem=True)] * (2 if native else 0))
         self.assertEqual(receipt['exit_code'], expected)

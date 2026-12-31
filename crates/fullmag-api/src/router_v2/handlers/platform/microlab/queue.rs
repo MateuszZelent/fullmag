@@ -12,6 +12,7 @@ const JOBS_API_PREFIX: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/jo
 const WORKLOAD: &str = "https://workloads.amucontainers.orion.zfns.eu.org";
 const FULLMAG_TEMPLATE: &str = "fullmag.template";
 const MAX_CHUNK: usize = 4 * 1024 * 1024;
+const MAX_MPI_ERROR_BYTES: usize = 4096;
 const MAX_DETAIL_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_REASON_CHARS: usize = 256;
 const MAX_SUMMARY_CHARS: usize = 512;
@@ -35,6 +36,14 @@ trait QueueTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<UpstreamHttpReply, StatusCode>>;
 }
 
+fn is_cpu_mpi_status_request(url: &str, body: Option<&serde_json::Value>) -> bool {
+    url == QUEUE_URL
+        && body
+            .and_then(|value| value.get("operation"))
+            .and_then(serde_json::Value::as_str)
+            == Some("status_cpu_mpi")
+}
+
 struct ReqwestQueueTransport;
 
 impl QueueTransport for ReqwestQueueTransport {
@@ -51,6 +60,7 @@ impl QueueTransport for ReqwestQueueTransport {
                 .get_or_init(ReqwestMicroLabAuthenticator::new)
                 .client()
                 .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let inspect_mpi_error = is_cpu_mpi_status_request(&url, json_body.as_ref());
             let mut builder = client
                 .request(method, url)
                 .bearer_auth(access_token)
@@ -77,6 +87,22 @@ impl QueueTransport for ReqwestQueueTransport {
                         return Err(StatusCode::BAD_GATEWAY);
                     }
                     bytes.extend_from_slice(&data);
+                }
+            } else if status == StatusCode::NOT_FOUND && inspect_mpi_error {
+                // An unreadable or oversized error remains a generic 404.
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(data))
+                            if bytes.len().saturating_add(data.len()) <= MAX_MPI_ERROR_BYTES =>
+                        {
+                            bytes.extend_from_slice(&data);
+                        }
+                        Ok(None) => break,
+                        _ => {
+                            bytes.clear();
+                            break;
+                        }
+                    }
                 }
             }
             Ok(UpstreamHttpReply {
@@ -125,8 +151,7 @@ fn failure(status: StatusCode) -> ApiError {
     ApiError::with_status_and_code(status, "microlab_queue_error", message)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[derive(utoipa::ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 #[schema(as = MicroLabRunnerPartition)]
 #[serde(rename_all = "kebab-case")]
 pub enum Partition {
@@ -145,6 +170,8 @@ enum Command {
         request_id: String,
     },
     ReleaseCpuMpi(cpu_mpi::reservations::Release),
+    SolveCpuMpi(cpu_mpi::solve::Solve),
+    StatusCpuMpiSolve(cpu_mpi::solve::Identity),
     Enqueue {
         project_id: u64,
         name: String,
@@ -246,9 +273,13 @@ enum Reply {
     ReserveCpuMpi(cpu_mpi::reservations::Receipt),
     StatusCpuMpi(cpu_mpi::reservations::Receipt),
     ReleaseCpuMpi(cpu_mpi::reservations::Receipt),
+    SolveCpuMpi(cpu_mpi::solve::Receipt),
+    StatusCpuMpiSolve(cpu_mpi::solve::Receipt),
     Catalog {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpu_mpi_max_nodes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpu_mpi_box_solve_enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpu_mpi_open_requests: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -433,6 +464,10 @@ fn valid_grant(token: &str) -> bool {
 
 fn compatible(command: &Command, reply: &Reply, username: &str) -> bool {
     match (command, reply) {
+        (Command::SolveCpuMpi(request), Reply::SolveCpuMpi(reply)) => request.accepts(reply),
+        (Command::StatusCpuMpiSolve(request), Reply::StatusCpuMpiSolve(reply)) => {
+            request.accepts(reply)
+        }
         (Command::PlanCpuMpi(request), Reply::PlanCpuMpi(plan)) => request.accepts(plan),
         (Command::ReserveCpuMpi(request), Reply::ReserveCpuMpi(reply)) => request.accepts(reply),
         (Command::ReleaseCpuMpi(request), Reply::ReleaseCpuMpi(reply)) => request.accepts(reply),
@@ -624,7 +659,10 @@ pub(super) async fn require_temporary_engine(
         .await
         .map_err(|_| "Could not check MicroLab Compute Engine support.".to_owned())?;
     if reply.status != StatusCode::OK {
-        return Err(format!("MicroLab project catalog returned HTTP {}.", reply.status));
+        return Err(format!(
+            "MicroLab project catalog returned HTTP {}.",
+            reply.status
+        ));
     }
     check_engine_catalog(&reply.bytes, partition)
 }
@@ -661,6 +699,7 @@ async fn send(
     let (session, user) = sessions.revalidate_session(&handle).await?;
     let unavailable = || failure(StatusCode::BAD_GATEWAY);
     let json_body = serde_json::to_value(body).map_err(|_| unavailable())?;
+    let inspect_mpi_error = is_cpu_mpi_status_request(url, Some(&json_body));
     let reply = transport
         .request(
             reqwest::Method::POST,
@@ -672,6 +711,19 @@ async fn send(
         .await
         .map_err(|_| unavailable())?;
     if reply.status != StatusCode::OK {
+        if inspect_mpi_error
+            && reply.status == StatusCode::NOT_FOUND
+            && reply.bytes.len() <= MAX_MPI_ERROR_BYTES
+            && serde_json::from_slice::<serde_json::Value>(&reply.bytes)
+                .ok()
+                .is_some_and(|value| value["detail"] == "MPI_RESERVATION_NOT_FOUND")
+        {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::NOT_FOUND,
+                "microlab_mpi_reservation_not_found",
+                "The requested MicroLab MPI reservation was not found.",
+            ));
+        }
         return Err(map_non_ok_status(reply.status));
     }
     if url == CHUNK_URL {
@@ -734,10 +786,8 @@ async fn execute_cancel_task(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "CANCELLED".to_string());
         let cancelled = parsed.cancelled.unwrap_or(true);
-        let message = workspace::redact_and_truncate(
-            parsed.message.0.or(parsed.detail.0),
-            MAX_SUMMARY_CHARS,
-        );
+        let message =
+            workspace::redact_and_truncate(parsed.message.0.or(parsed.detail.0), MAX_SUMMARY_CHARS);
         return Ok(Reply::Cancel {
             cancelled,
             status,
@@ -830,10 +880,8 @@ async fn execute_cancel_task(
             .status
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "CANCELLED".to_string());
-        let message = workspace::redact_and_truncate(
-            parsed.message.0.or(parsed.detail.0),
-            MAX_SUMMARY_CHARS,
-        );
+        let message =
+            workspace::redact_and_truncate(parsed.message.0.or(parsed.detail.0), MAX_SUMMARY_CHARS);
         return Ok(Reply::Cancel {
             cancelled: parsed.cancelled.unwrap_or(true),
             status,
@@ -963,10 +1011,8 @@ async fn execute_cancel_job(
             .status
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "CANCELLED".to_string());
-        let message = workspace::redact_and_truncate(
-            parsed.message.0.or(parsed.detail.0),
-            MAX_SUMMARY_CHARS,
-        );
+        let message =
+            workspace::redact_and_truncate(parsed.message.0.or(parsed.detail.0), MAX_SUMMARY_CHARS);
         return Ok(Reply::CancelJob {
             cancelled: parsed.cancelled.unwrap_or(true),
             status,
@@ -1114,6 +1160,16 @@ async fn queue(
             let reply =
                 execute_task_details(&sessions, transport.as_ref(), &headers, *task_id).await?;
             return Ok(Json(reply));
+        }
+        Command::SolveCpuMpi(request) => {
+            if !request.valid() {
+                return Err(failure(StatusCode::UNPROCESSABLE_ENTITY));
+            }
+        }
+        Command::StatusCpuMpiSolve(request) => {
+            if !request.valid_status() {
+                return Err(failure(StatusCode::UNPROCESSABLE_ENTITY));
+            }
         }
         Command::ReserveCpuMpi(request) => {
             if !request.valid() {
@@ -1284,6 +1340,84 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn only_explicit_cpu_mpi_status_not_found_gets_reservation_code() {
+        use tower::ServiceExt;
+        let sessions = Arc::new(MicroLabSessions::with_authenticator(Arc::new(MockAuth)));
+        let login = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        let status_request = serde_json::json!({
+            "operation": "status_cpu_mpi", "request_id": "9ed25cb0-eda3-45a1-88c9-eab60fa246b7"
+        });
+        let cases = [
+            (
+                status_request.clone(),
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": "MPI_RESERVATION_NOT_FOUND"}),
+                "microlab_mpi_reservation_not_found",
+            ),
+            (
+                status_request.clone(),
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": "another private error"}),
+                "microlab_queue_error",
+            ),
+            (
+                status_request.clone(),
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": {"code": "MPI_RESERVATION_NOT_FOUND"}}),
+                "microlab_queue_error",
+            ),
+            (
+                status_request,
+                StatusCode::CONFLICT,
+                serde_json::json!({"detail": "MPI_RESERVATION_NOT_FOUND"}),
+                "microlab_queue_error",
+            ),
+            (
+                serde_json::json!({"operation": "catalog"}),
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": "MPI_RESERVATION_NOT_FOUND"}),
+                "microlab_queue_error",
+            ),
+        ];
+        let transport = Arc::new(MockQueueTransport::new(
+            cases
+                .iter()
+                .map(|(_, status, body, _)| ExpectedCall {
+                    method: reqwest::Method::POST,
+                    url: QUEUE_URL.to_owned(),
+                    status: *status,
+                    body: body.clone(),
+                })
+                .collect(),
+        ));
+        let app = axum::Router::new().route(
+            "/queue",
+            routes_with_transport(sessions, transport.clone(), false),
+        );
+        for (request, status, _, code) in cases {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/queue")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(SESSION_HEADER, &login.session_handle)
+                        .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["code"], code);
+            assert!(!body.to_string().contains("private error"));
+            assert!(!body.to_string().contains("MPI_RESERVATION_NOT_FOUND"));
+        }
+        assert!(transport.expectations.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn catalog_only_returns_distinct_canonical_reservation_ids() {
         let id = "9ed25cb0-eda3-45a1-88c9-eab60fa246b7";
@@ -1296,9 +1430,14 @@ mod tests {
             let reply: Reply = serde_json::from_value(serde_json::json!({
                 "operation": "catalog", "enabled": true, "workers": [], "projects": [],
                 "cpu_mpi_max_nodes": 3, "cpu_mpi_open_requests": requests,
+                "cpu_mpi_box_solve_enabled": true,
             }))
             .unwrap();
             assert_eq!(compatible(&Command::Catalog {}, &reply, "user"), valid);
+            assert_eq!(
+                serde_json::to_value(reply).unwrap()["cpu_mpi_box_solve_enabled"],
+                true
+            );
         }
     }
 
@@ -1324,7 +1463,10 @@ mod tests {
         for version in [2, 1] {
             catalog["temporary_engine_protocol"] = version.into();
             let bytes = serde_json::to_vec(&catalog).unwrap();
-            assert_eq!(check_engine_catalog(&bytes, Partition::Standard).is_ok(), version == 1);
+            assert_eq!(
+                check_engine_catalog(&bytes, Partition::Standard).is_ok(),
+                version == 1
+            );
             assert!(check_engine_catalog(&bytes, Partition::Proxima).is_err());
         }
         catalog["enabled"] = false.into();
@@ -1637,10 +1779,8 @@ mod tests {
             }),
         }]));
 
-        let app = axum::Router::new().route(
-            "/queue",
-            routes_with_transport(sessions, transport, false),
-        );
+        let app =
+            axum::Router::new().route("/queue", routes_with_transport(sessions, transport, false));
 
         let resp = app
             .oneshot(
