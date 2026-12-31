@@ -674,7 +674,8 @@ def _check_timeout(scope, command):
         return 4 * 600 + 120
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
-    if (scope in ('static-field-probes', 'woodpile-rust-contracts', 'woodpile-ledger-contracts',
+    if (scope in ('static-field-probes', 'microlab-runner-contracts',
+                  'woodpile-rust-contracts', 'woodpile-ledger-contracts',
                   'woodpile-quadratic-geometry-rust') and '/root/.cargo/bin/cargo' in command):
         return 2 * 60 * 60
     return 30 * 60

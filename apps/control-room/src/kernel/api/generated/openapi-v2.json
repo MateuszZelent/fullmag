@@ -80631,6 +80631,188 @@
                   {
                     "additionalProperties": false,
                     "properties": {
+                      "duration_minutes": {
+                        "maximum": 10080,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "operation": {
+                        "enum": [
+                          "reserve_cpu_mpi"
+                        ],
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "spec": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "allocation": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "fabric": {
+                                "enum": [
+                                  "infiniband_required"
+                                ],
+                                "type": "string"
+                              },
+                              "memory_mib_per_node": {
+                                "maximum": 1048576,
+                                "minimum": 24576,
+                                "multipleOf": 1024,
+                                "type": "integer"
+                              },
+                              "nodes": {
+                                "maximum": 3,
+                                "minimum": 2,
+                                "type": "integer"
+                              },
+                              "ranks_per_node": {
+                                "maximum": 2,
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "schema": {
+                                "enum": [
+                                  "fullmag.microlab.cpu_mpi.v1"
+                                ],
+                                "type": "string"
+                              },
+                              "threads_per_rank": {
+                                "maximum": 124,
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "schema",
+                              "nodes",
+                              "ranks_per_node",
+                              "threads_per_rank",
+                              "memory_mib_per_node",
+                              "fabric"
+                            ],
+                            "type": "object"
+                          },
+                          "max_workers": {
+                            "description": "One except for independent workers in pool mode.",
+                            "maximum": 32,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "mode": {
+                            "enum": [
+                              "pcss_runner",
+                              "pcss_per_compute",
+                              "pcss_reserved",
+                              "headless",
+                              "remote-controlled",
+                              "remote",
+                              "pool"
+                            ],
+                            "type": "string"
+                          },
+                          "num_gpus": {
+                            "enum": [
+                              0
+                            ],
+                            "type": "integer"
+                          },
+                          "partition": {
+                            "enum": [
+                              "standard",
+                              "proxima-cpu"
+                            ],
+                            "type": "string"
+                          },
+                          "project_id": {
+                            "description": "Only a personal Shared Runner can omit the project.",
+                            "minimum": 1,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "mode",
+                          "partition",
+                          "allocation"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id",
+                      "duration_minutes",
+                      "spec"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "operation": {
+                        "enum": [
+                          "status_cpu_mpi"
+                        ],
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "expected_attempt_id": {
+                        "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                        "type": "string"
+                      },
+                      "expected_slurm_job_id": {
+                        "pattern": "^[1-9][0-9]{0,18}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "operation": {
+                        "enum": [
+                          "release_cpu_mpi"
+                        ],
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "task_id": {
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id",
+                      "task_id",
+                      "expected_attempt_id",
+                      "expected_slurm_job_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
                       "allocation": {
                         "additionalProperties": false,
                         "properties": {
@@ -80993,6 +81175,196 @@
                     {
                       "additionalProperties": false,
                       "properties": {
+                        "allocation_sha256": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "can_submit": {
+                          "enum": [
+                            false
+                          ],
+                          "type": "boolean"
+                        },
+                        "duration_minutes": {
+                          "maximum": 10080,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "operation": {
+                          "enum": [
+                            "reserve_cpu_mpi",
+                            "status_cpu_mpi",
+                            "release_cpu_mpi"
+                          ],
+                          "type": "string"
+                        },
+                        "request_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "reservations": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "allocated_hosts": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "maxItems": 3,
+                                "type": "array"
+                              },
+                              "attempt_id": {
+                                "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                                "type": "string"
+                              },
+                              "control_host": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "slurm_job_id": {
+                                "pattern": "^[1-9][0-9]{0,18}$",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "status": {
+                                "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                                "type": "string"
+                              },
+                              "task_id": {
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "task_id",
+                              "attempt_id",
+                              "slurm_job_id",
+                              "status",
+                              "control_host",
+                              "allocated_hosts"
+                            ],
+                            "type": "object"
+                          },
+                          "maxItems": 32,
+                          "minItems": 1,
+                          "type": "array"
+                        },
+                        "spec": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "allocation": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "fabric": {
+                                  "enum": [
+                                    "infiniband_required"
+                                  ],
+                                  "type": "string"
+                                },
+                                "memory_mib_per_node": {
+                                  "maximum": 1048576,
+                                  "minimum": 24576,
+                                  "multipleOf": 1024,
+                                  "type": "integer"
+                                },
+                                "nodes": {
+                                  "maximum": 3,
+                                  "minimum": 2,
+                                  "type": "integer"
+                                },
+                                "ranks_per_node": {
+                                  "maximum": 2,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                "schema": {
+                                  "enum": [
+                                    "fullmag.microlab.cpu_mpi.v1"
+                                  ],
+                                  "type": "string"
+                                },
+                                "threads_per_rank": {
+                                  "maximum": 124,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "schema",
+                                "nodes",
+                                "ranks_per_node",
+                                "threads_per_rank",
+                                "memory_mib_per_node",
+                                "fabric"
+                              ],
+                              "type": "object"
+                            },
+                            "max_workers": {
+                              "description": "One except for independent workers in pool mode.",
+                              "maximum": 32,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "mode": {
+                              "enum": [
+                                "pcss_runner",
+                                "pcss_per_compute",
+                                "pcss_reserved",
+                                "headless",
+                                "remote-controlled",
+                                "remote",
+                                "pool"
+                              ],
+                              "type": "string"
+                            },
+                            "num_gpus": {
+                              "enum": [
+                                0
+                              ],
+                              "type": "integer"
+                            },
+                            "partition": {
+                              "enum": [
+                                "standard",
+                                "proxima-cpu"
+                              ],
+                              "type": "string"
+                            },
+                            "project_id": {
+                              "description": "Only a personal Shared Runner can omit the project.",
+                              "minimum": 1,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "mode",
+                            "partition",
+                            "allocation"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "request_id",
+                        "duration_minutes",
+                        "spec",
+                        "allocation_sha256",
+                        "can_submit",
+                        "reservations"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
                         "allocation": {
                           "additionalProperties": false,
                           "properties": {
@@ -81284,6 +81656,21 @@
                             "type": "object"
                           },
                           "type": "array"
+                        },
+                        "cpu_mpi_max_nodes": {
+                          "description": "Per-owner node ceiling for explicit CPU reservations. Zero disables new requests.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "cpu_mpi_open_requests": {
+                          "description": "Open CPU MPI reservation requests owned by the current account, newest first.",
+                          "items": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "type": "array",
+                          "uniqueItems": true
                         },
                         "enabled": {
                           "type": "boolean"
