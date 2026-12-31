@@ -146,7 +146,7 @@ fn target(problem: &ProblemIR) -> Result<Option<&str>> {
         ensure!(
             p.format == fullmag_ir::AutosaveFormatIR::Zarr
                 && p.layout == fullmag_ir::AutosaveLayoutIR::Separate,
-            "use a separate Zarr target for the completed relaxation"
+            "script continuation needs format=\"zarr\" and layout=\"separate\" in the relaxation autosave"
         );
     }
     Ok(policy.map(|p| p.target.as_str()))

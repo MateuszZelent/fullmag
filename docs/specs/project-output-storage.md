@@ -118,8 +118,10 @@ values in the `--initial-magnetization-state` file.
 Use one P1 FP64 LLG time stage with physical-time Zarr tables or magnetization
 fields. LLB does not support continuation. A completed uncoupled FEM
 relaxation without currents can precede the LLG stage. It must use P1
-magnetization and any method except `tangent_newton`. Use separate targets for the
-two stages. Both stages save to `results` if the script names no target, and the
+magnetization and any method except `tangent_newton`. If the relaxation has an
+autosave policy, set `format="zarr"` and `layout="separate"` in it; the default
+`continuous` layout is refused. Use separate targets for the two stages. Both
+stages save to `results` if the script names no target, and the
 CLI refuses that before the first stage starts. Vortex diagnostics cannot resume. See [the state and solver limits](../physics/interactive-observation-and-restart-semantics.md).
 
 The runner saves the first nonterminal accepted step and then checks for
