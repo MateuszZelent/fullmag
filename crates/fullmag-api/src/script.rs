@@ -34,7 +34,8 @@ const BOUNDED_PYTHON_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 // A direct applied-script run config realizes the solver's geometry assets
 // and serializes the shared-domain mesh with the stage inputs. Keep its file
 // output and runtime bounded independently of ordinary authoring helpers.
-const BOUNDED_APPLIED_RUN_CONFIG_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const BOUNDED_APPLIED_RUN_CONFIG_TIMEOUT: Duration =
+    Duration::from_secs(crate::resource_limits::SCENE_PREPARATION_WAIT_SECONDS);
 const BOUNDED_APPLIED_RUN_CONFIG_OUTPUT_LIMIT: u64 = 128 * 1024 * 1024;
 const STREAMED_PYTHON_HELPER_LINE_LIMIT: usize = 16 * 1024;
 const STREAMED_PYTHON_HELPER_STDERR_LIMIT: usize = 128 * 1024;
@@ -7661,7 +7662,9 @@ mod python_command_env_tests {
         file.set_len(mesh_payload_bytes).unwrap();
         std::fs::write(&stderr, b"mesh export ready").unwrap();
         assert_eq!(authoring_deadline.as_secs(), 30);
-        assert_eq!(run_deadline.as_secs(), 900);
+        // Fullmag's 429,091-cell Ni-28 Q2 mesh took 23m50s in Build All.
+        assert!(run_deadline.as_secs() > 23 * 60 + 50);
+        assert_eq!(run_deadline.as_secs(), crate::resource_limits::SCENE_PREPARATION_WAIT_SECONDS);
         assert!(bounded_helper_log_size_with_limit(&stdout, &stderr, authoring_bytes).is_err());
         assert!(bounded_helper_log_size_with_limit(&stdout, &stderr, run_bytes).is_ok());
         file.set_len(run_bytes).unwrap();
