@@ -96,6 +96,45 @@ przeszukaniu. Nie zmieniano kodu Reacta ani działania aplikacji. To ustalenie
 dotyczy trybu deweloperskiego. Stabilność pamięci w wydaniu wymaga osobnego
 pomiaru.
 
+### Dwa rdzenie przy otwartej scenie 3D
+
+W dodatkowych próbach na Windows użyto Chrome 151 w osobnym profilu
+oraz tej samej grupy Docker DEV w WSL. W każdej próbie solver FDM CPU
+wykonał 3200 kroków. Zmieniano katalog wynikowy. Po włączeniu nakładki
+nie zmieniano sceny ani nie robiono zrzutów. Zapisano czasy publikacji
+w API, żądań danych znacznika i dwóch kolejnych `requestAnimationFrame`
+z tym samym identyfikatorem i dwoma widocznymi znacznikami. Zegary hostów
+porównane przed Compute różniły się o najwyżej 3 ms.
+
+| Rysowanie i wersja | Do API p50 / p95 [ms] | Żądanie klatki p50 / p95 [ms] | Do drugiego wywołania p50 / p95 [s] |
+|---|---:|---:|---:|
+| SwiftShader, przed zmianą | 123 / 696 | 13,77 / 15,88 | 10,465 / 13,398 |
+| RTX 4080 SUPER, przed zmianą | 116 / 584 | 12,31 / 14,83 | 7,721 / 10,377 |
+| RTX 4080 SUPER, po zmianie | 104 / 750 | 12,73 / 16,42 | 6,280 / 9,180 |
+
+Pierwsza i ostatnia kolumna czasu liczą od przekazania próbki przez solver.
+Środkowa obejmuje samo żądanie HTTP klatki. Każdy pomiar obejmował 17 chwil.
+W każdej próbie osobny klient odebrał 17 klatek w trakcie Solve, a przeglądarka
+wyświetliła wszystkie 17 do końca obserwacji. Kontekst WebGL2 pozostał aktywny.
+Powtórne obliczenie z Zarr potwierdziło 34 położenia i lokalne ładunki Q
+w każdej próbie bez różnic i zamian torów.
+
+Porównanie sprzętowe dotyczy wersji
+`1694d27935bb8923b26e4bfec55d8c6b67b93a5a` oraz
+`78b53f5b8cf7caaafd125a0eaf23a4b217fb6706`. W obu próbach włączono
+profilowanie JS z okresem 5 ms na tym samym urządzeniu przez ANGLE i D3D11.
+Czas własny `canonicalizeSessionResourcePath` w próbkach profilu spadł
+z 16,802 s w 220,549 s do 3,547 s w 216,669 s. Odbiorcy tej samej wersji
+zasobu korzystają ze wspólnego odczytu do chwili zmiany rewizji lub
+odłączenia ostatniego odbiorcy.
+
+Po zmianie mediana od publikacji do rozpoczęcia żądania wynosiła 3,945 s,
+a od odpowiedzi do aktualizacji znacznika w DOM 1,777 s. Opóźnienie obejmuje
+kolejkę zdarzeń i renderowanie deweloperskiej wersji aplikacji. Dwa wywołania
+przeglądarki wyznaczają okazję do prezentacji. Fizycznego odświeżenia
+monitora nie mierzono. Pojedyncze przebiegi nie wystarczają do oceny
+powtarzalności wyniku ani do kwalifikacji podglądu przy 5 klatkach na sekundę.
+
 ### Projekt i ustawienia
 
 Próba `31332a29f35c405d9fa8dc748eba3972` dotyczyła osobnej sesji z projektu
