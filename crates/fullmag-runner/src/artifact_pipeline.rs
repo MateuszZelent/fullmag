@@ -5077,7 +5077,7 @@ mod tests {
                 quantities: vec!["step".into()],
                 expressions: Vec::new(),
             });
-            let mut runtime = StageAutosaveRuntime::new(output.path(), config).unwrap();
+            let mut runtime = StageAutosaveRuntime::new(output.path(), config, None).unwrap();
             let mut expected: Vec<_> = (0..=66).map(|k| k as f64 * period).collect();
             if off_cadence {
                 expected.push(4e-9);
