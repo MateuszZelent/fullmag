@@ -92,7 +92,9 @@ describe("topologicalModesInstanceModel", () => {
           m_1: -1,
           m_2: 1,
           selection_rule_residual_hz: 1e6,
-          common_drive_rejected: false,
+          channel_kind: "spontaneous_3ms_candidate",
+          confirmed_3ms: true,
+          angular_momentum_conserved: true,
         },
         {
           f_pump_hz: 4e9,
@@ -103,7 +105,9 @@ describe("topologicalModesInstanceModel", () => {
           m_1: 0,
           m_2: 0,
           selection_rule_residual_hz: 0,
-          common_drive_rejected: true,
+          channel_kind: "driven_harmonic_artifact",
+          confirmed_3ms: false,
+          angular_momentum_conserved: true,
         },
       ],
       provenance: {
@@ -113,9 +117,20 @@ describe("topologicalModesInstanceModel", () => {
         analysis_device: "cpu",
       },
     };
-    const audit = auditBicoherenceChannels(bicoherence);
-    expect(audit.genuineChannels).toHaveLength(1);
-    expect(audit.commonDriveRejectedChannels).toHaveLength(1);
+    const first = bicoherence.detected_channels[0]!;
+    const rejected = bicoherence.detected_channels[1]!;
+    const periodic = { ...first, angular_momentum_conserved: null };
+    const inconsistent = { ...first, angular_momentum_conserved: false };
+    const partial = { ...first, confirmed_3ms: false };
+    const phase = { ...partial, channel_kind: "phase_coupled_candidate" };
+    const unknown = { ...first, channel_kind: "unknown" };
+    const audit = auditBicoherenceChannels({
+      ...bicoherence, detected_channels: [first, rejected, phase, periodic, inconsistent, unknown, partial],
+    });
+    expect(audit.selectionRuleCandidates).toEqual([first, periodic]);
+    expect(audit.phaseCoupledCandidates).toEqual([phase]);
+    expect(audit.commonDriveRejectedChannels).toEqual([rejected]);
+    expect(audit.unverifiedCandidates).toEqual([inconsistent, unknown, partial]);
 
     const floquet = evaluateFloquetStability([-1e7, 4.5e7], 1e7);
     expect(floquet.unstableModeDetected).toBe(true);

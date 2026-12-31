@@ -4,6 +4,7 @@ import {
   type TextureInputDescriptor,
   type TextureInputValidationResult,
 } from "@/shared/domain/analysis/magneticTextureInstances";
+import { classifyThreeMagnonChannel } from "@/shared/domain/analysis/threeMagnonChannels";
 import type { PhasorConvention } from "@/shared/domain/analysis/phasorConventionAdapter";
 import {
   pairTopologicalDoublets,
@@ -77,10 +78,10 @@ export interface MultipletSummary {
   readonly doublets: readonly TopologicalGyroscopicDoublet[];
 }
 
-export interface BicoherenceChannelAudit {
-  readonly genuineChannels: ThreeMagnonBicoherenceResourceV2["detected_channels"];
-  readonly commonDriveRejectedChannels: ThreeMagnonBicoherenceResourceV2["detected_channels"];
-}
+export type BicoherenceChannelAudit = Readonly<Record<
+  ReturnType<typeof classifyThreeMagnonChannel>,
+  ThreeMagnonBicoherenceResourceV2["detected_channels"]
+>>;
 
 export interface FloquetStabilitySummary {
   readonly maxRealExponentPerS: number | null;
@@ -176,23 +177,21 @@ export function computeCircularDichroism(
   return out;
 }
 
-/**
- * Separates genuine 3MS nonlinear channels from spurious common-RF-drive couplings
- * rejected by the bicoherence guard (Spec 35 §1.2 & §2.6).
- */
+/** Keep the same evidence categories in the summary and the per-channel table. */
 export function auditBicoherenceChannels(
   bicoherence: ThreeMagnonBicoherenceResourceV2,
 ): BicoherenceChannelAudit {
-  const genuineChannels = bicoherence.detected_channels.filter(
-    (channel) => channel.common_drive_rejected !== true,
-  );
-  const commonDriveRejectedChannels = bicoherence.detected_channels.filter(
-    (channel) => channel.common_drive_rejected === true,
-  );
-  return {
-    genuineChannels,
-    commonDriveRejectedChannels,
+  const groups: Record<ReturnType<typeof classifyThreeMagnonChannel>,
+    ThreeMagnonBicoherenceResourceV2["detected_channels"][number][]> = {
+    selectionRuleCandidates: [],
+    phaseCoupledCandidates: [],
+    commonDriveRejectedChannels: [],
+    unverifiedCandidates: [],
   };
+  for (const channel of bicoherence.detected_channels) {
+    groups[classifyThreeMagnonChannel(channel)].push(channel);
+  }
+  return groups;
 }
 
 export function evaluateFloquetStability(

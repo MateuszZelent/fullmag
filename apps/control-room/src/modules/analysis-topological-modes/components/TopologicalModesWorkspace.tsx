@@ -62,8 +62,10 @@ export function TopologicalModesWorkspace({
       </Badge>
       {dataset.bicoherenceAudit && (
         <Badge variant="secondary">
-          3MS: {dataset.bicoherenceAudit.genuineChannels.length} genuine /{" "}
-          {dataset.bicoherenceAudit.commonDriveRejectedChannels.length} RF-rejected
+          3MS candidates · {dataset.bicoherenceAudit.selectionRuleCandidates.length} selection-rule ·{" "}
+          {dataset.bicoherenceAudit.phaseCoupledCandidates.length} phase-coupled ·{" "}
+          {dataset.bicoherenceAudit.commonDriveRejectedChannels.length} RF-rejected ·{" "}
+          {dataset.bicoherenceAudit.unverifiedCandidates.length} unverified
         </Badge>
       )}
     </div>

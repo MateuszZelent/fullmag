@@ -283,6 +283,8 @@ describe("Magnetic Textures", () => {
       m_pump:2,m_1:1,m_2:1,selection_rule_residual_hz:0,angular_momentum_conserved:true,
       confirmed_3ms:true,channel_kind:"spontaneous_3ms_candidate"};
     expect(threeMagnonChannelLabel(channel)).toBe("Selection-rule candidate");
+    expect(threeMagnonChannelLabel({...channel,angular_momentum_conserved:null})).toBe("Selection-rule candidate");
+    expect(threeMagnonChannelLabel({...channel,angular_momentum_conserved:false})).toBe("Unverified candidate");
     expect(threeMagnonChannelLabel({...channel,channel_kind:"driven_harmonic_artifact",
       confirmed_3ms:false})).toBe("Drive harmonic rejected");
     expect(threeMagnonChannelLabel({...channel,channel_kind:"phase_coupled_candidate",

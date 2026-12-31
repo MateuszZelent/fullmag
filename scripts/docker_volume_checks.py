@@ -754,6 +754,10 @@ VISUALIZATION_COMMANDS = (
 
 
 ANALYZE_FILES = (
+    'src/shared/domain/analysis/threeMagnonChannels.ts',
+    'src/modules/analysis-topological-modes/components/TopologicalModesWorkspace.tsx',
+    'src/modules/analysis-topological-modes/topologicalModesInstanceModel.ts',
+    'src/modules/analysis-topological-modes/topologicalModesInstanceModel.test.ts',
     'src/modules/inspector/inspectorArchitectureGuard.test.ts',
     'src/modules/analysis-report-export/reportExportInstanceModel.ts',
     'src/modules/analysis-report-export/reportExportInstanceModel.test.ts',
