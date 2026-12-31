@@ -9,7 +9,7 @@ import { isEngineRunActive } from "@/kernel/resources/computeEngineStore";
 import type { useRemoteEngine } from "@/kernel/resources/useRemoteEngine";
 import { Button } from "@/shared/ui/Button";
 
-import { formatBytesCompact } from "./computeEngineModel";
+import { formatBytesCompact, unconfirmedRunLabel } from "./computeEngineModel";
 
 type Engine = ReturnType<typeof useRemoteEngine>;
 
@@ -107,7 +107,7 @@ function RunActions({ engine, run }: ActivityProps) {
     <div className="fm-ce__line">
       {confirm ? (
         <>
-          <span>Stop this run? Unverified files stay on PCSS.</span>
+          <span>Stop this run? Unverified files stay on MicroLab.</span>
           <Button size="sm" type="button" onClick={() => setConfirm(false)}>Back</Button>
           <Button size="sm" type="button" disabled={busy} variant="danger" onClick={async () => {
             await engine.controlRun(run.run_id, "cancel"); setConfirm(false);
@@ -128,8 +128,8 @@ function RunActions({ engine, run }: ActivityProps) {
 
 function RunStatus({ run, stage }: { run: HybridRunSummary; stage?: HybridRunDetail["stages"][number] }) {
   const active = isEngineRunActive(run.status);
-  const label = run.status === "running" && stage?.status === "provisioning" ? "Waiting for PCSS"
-    : run.status === "running" && stage?.status === "syncing" ? "Transferring files" : run.status;
+  const label = run.status === "running" && stage?.status === "provisioning" ? "Waiting for MicroLab"
+    : run.status === "running" && stage?.status === "syncing" ? "Transferring files" : unconfirmedRunLabel(run) ?? run.status;
   return (
     <div className="fm-ce__line" role="status">
       {active ? <LoaderCircle size={16} className="fm-ce__spin" aria-hidden />
@@ -155,15 +155,15 @@ export function ComputeActivity({ engine, run }: ActivityProps) {
         {stage?.worker_task_ids?.length ? " · " + stage.worker_task_ids.map(id => "#" + id).join(", ") : ""}
         {downloaded > 0 ? " · " + formatBytesCompact(downloaded) + " received" : ""}</p>
       {active && <progress aria-label="Completed study segments" max={run.total_stages} value={run.completed_stages} />}
-      {run.recovery === "resume_or_stop" && <p>Resume this task or stop it before a new Compute.</p>}
-      {run.recovery === "confirm_stop" && <p>PCSS has not confirmed the stop. Retry to check the same task.</p>}
+      {run.recovery === "resume_or_stop" && <p>MicroLab may still be running this task. Use Resume to check the same task or Stop to cancel it.</p>}
+      {run.recovery === "confirm_stop" && <p>MicroLab has not confirmed the stop. Retry to check the same task.</p>}
       {message && <p role="alert">{message}</p>}
       {problem && <div role="alert">{problem} <Button size="sm" type="button" onClick={() => retry(v => v + 1)}>Retry</Button></div>}
       <details>
         <summary>Local results and execution details</summary>
         <code>{run.output_directory}</code>
         {detail?.stages.map(s => (
-          <p key={s.stage_id}>{s.label} · {s.resolved_target === "local" ? "Local" : "PCSS"} · {s.status}
+          <p key={s.stage_id}>{s.label} · {s.resolved_target === "local" ? "Local" : "MicroLab"} · {s.status === "failed" ? unconfirmedRunLabel(run) ?? s.status : s.status}
             {s.worker_task_ids?.length ? " · " + s.worker_task_ids.map(id => "#" + id).join(", ") : ""}</p>
         ))}
       </details>
