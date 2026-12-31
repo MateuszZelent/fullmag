@@ -165,7 +165,12 @@ impl FmrMap {
         })))
     }
 
-    pub(super) fn for_retry(&self, selected: &HashSet<String>) -> Result<Arc<Self>, ApiError> {
+    pub(super) fn for_retry(
+        &self,
+        selected: &HashSet<String>,
+        request: &SubmitStudySweepDagRequest,
+    ) -> Result<Arc<Self>, ApiError> {
+        let limit = fmr_band_limit(request)?;
         let mut rows = self
             .rows
             .lock()
@@ -176,6 +181,14 @@ impl FmrMap {
                 .slots
                 .get(id)
                 .ok_or_else(|| sweep_invalid("Retry references an unknown FMR band."))?;
+            // Splitting a stored band would change its identity and the
+            // coverage of the checkpoint. Only bands being replayed need RAM.
+            if slot.count > limit {
+                return Err(sweep_invalid(format!(
+                    "FMR retry needs {} points in one band, but this allocation allows {limit}. Increase memory or start a new sweep with smaller bands.",
+                    slot.count
+                )));
+            }
             if slot.count == 0 {
                 // A new seed invalidates the entire remainder of the branch.
                 if self

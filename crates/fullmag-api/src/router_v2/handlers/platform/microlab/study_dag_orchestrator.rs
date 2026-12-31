@@ -2483,7 +2483,7 @@ fn collect_sequential_prefix_stage_ids(leaf_sweep: &SweepLoopNode) -> Vec<String
 
 /// Mirror the dense writer floor in accepted_artifacts. The full prepared
 /// native plan still performs authoritative memory, workspace and disk checks.
-fn fmr_band_limit(req: &SubmitStudySweepDagRequest) -> Result<Option<usize>, ApiError> {
+fn fmr_band_limit(req: &SubmitStudySweepDagRequest) -> Result<usize, ApiError> {
     let mut limit = req.fmr_max_band_size.unwrap_or(MAX_SWEEP_FREQUENCY_BAND_SIZE);
     if limit == 0 || limit > MAX_SWEEP_FREQUENCY_BAND_SIZE {
         return Err(sweep_invalid("fmr_max_band_size must be in 1..=252."));
@@ -2503,7 +2503,7 @@ fn fmr_band_limit(req: &SubmitStudySweepDagRequest) -> Result<Option<usize>, Api
         }
         limit = limit.min(capacity as usize);
     }
-    Ok(Some(limit))
+    Ok(limit)
 }
 
 fn build_plan_and_dag<'a>(
@@ -2556,7 +2556,7 @@ fn build_plan_and_dag<'a>(
 
     // 3. Expand the deterministic execution DAG (also classifies invalidation scope).
     let dag = expand_sweep_execution_dag_for_pool(
-        sweep_node, fmr_band_limit(req)?, MAX_POOL_TASKS, req.pilot_only,
+        sweep_node, Some(fmr_band_limit(req)?), MAX_POOL_TASKS, req.pilot_only,
     ).map_err(|err| sweep_invalid(err.to_string()))?;
     let invalidation_scope = dag.invalidation_scope;
     let state_policy = SweepStatePolicyKind::from(&dag.state_policy);
@@ -3657,8 +3657,15 @@ impl StudyDagOrchestrator {
             fmr_frequency_bands: orig_plan.fmr_frequency_bands.clone(),
         };
 
+        let mut updated_req = orig_req.clone();
+        updated_req.request_id = Uuid::new_v4();
+        updated_req.num_cpus = num_cpus;
+        updated_req.memory_gb = memory_gb;
+        updated_req.time_limit = time_limit;
+        updated_req.max_workers = requested_workers;
+        updated_req.retry_case_ids = Some(retry_cases_seen.into_iter().collect());
         let fmr_map = fmr_map
-            .map(|map| map.for_retry(&selected_shards)).transpose()?;
+            .map(|map| map.for_retry(&selected_shards, &updated_req)).transpose()?;
         let shard_events: Arc<Mutex<Vec<(String, ShardStatus)>>> = Arc::new(Mutex::default());
         let events_for_hook = Arc::clone(&shard_events);
         let hook: ShardCompletionHook = Arc::new(move |_pid: &str, shard: &PoolShardStatus| {
@@ -3667,13 +3674,6 @@ impl StudyDagOrchestrator {
             }
         });
 
-        let mut updated_req = orig_req.clone();
-        updated_req.request_id = Uuid::new_v4();
-        updated_req.num_cpus = num_cpus;
-        updated_req.memory_gb = memory_gb;
-        updated_req.time_limit = time_limit;
-        updated_req.max_workers = requested_workers;
-        updated_req.retry_case_ids = Some(retry_cases_seen.into_iter().collect());
         let _reservation = self.reserve_run()?;
         if let Some(map) = &fmr_map {
             map.set_registration(self.journal_path()?.as_deref(), &updated_req, &retry_plan, &retry_pool_req)?;
@@ -4550,7 +4550,9 @@ mod tests {
     #[test]
     fn fmr_partial_map_retries_only_the_gap_and_rejects_mixed_equilibria() {
         use super::super::pools::{FmrBand, FmrPoint, PoolOutputFile};
-        let (scene, req) = field_map_fixture();
+        let (scene, mut req) = field_map_fixture();
+        req.fmr_mesh_nodes = Some(52_500);
+        req.memory_gb = 96;
         let (plan, pool) = compile_study_sweep_pool_request(&scene, &req).unwrap();
         let map = fmr_map::FmrMap::from_tasks(&plan, &pool.tasks).unwrap().unwrap();
         let temp = tempfile::tempdir().unwrap();
@@ -4645,7 +4647,17 @@ mod tests {
             original[0] ^= 1;
             fs::write(path, original).unwrap();
         }
-        let retry = recovered.for_retry(&HashSet::from([pool.tasks[1].shard_id.clone()])).unwrap();
+        // A 150-point budget can replay the shorter band even when a
+        // different, already verified band contains 151 points.
+        let mut smaller = req.clone();
+        smaller.memory_gb = 24;
+        assert_eq!(fmr_band_limit(&smaller).unwrap(), 150);
+        let gap = HashSet::from([pool.tasks[1].shard_id.clone()]);
+        assert!(recovered.for_retry(&gap, &smaller).is_err());
+        let shorter = HashSet::from([pool.tasks[2].shard_id.clone()]);
+        assert!(recovered.for_retry(&shorter, &smaller).is_ok());
+        assert_eq!(partial, recovered.binary().unwrap());
+        let retry = recovered.for_retry(&gap, &req).unwrap();
         retry.prepare(dir).unwrap();
         assert_eq!(partial, retry.binary().unwrap());
         publish(&retry, 1, write_band(1, "a")).unwrap();
@@ -4660,7 +4672,7 @@ mod tests {
             assert_eq!(bytes[offset + 8*602 + i], 1);
         }
         assert_eq!(partial, map.binary().unwrap());
-        assert!(map.for_retry(&HashSet::from([pool.tasks[0].shard_id.clone()])).is_err());
+        assert!(map.for_retry(&HashSet::from([pool.tasks[0].shard_id.clone()]), &req).is_err());
         let generations = fs::read_dir(dir).unwrap().flatten()
             .filter(|e| e.path().extension().is_some_and(|s| s == "zarr")).count();
         assert_eq!(generations, 2);

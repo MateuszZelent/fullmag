@@ -132,7 +132,13 @@ Control Room pobiera binarną mapę `FMFMR001`. Kliknięcie próbki lub suwaki
 wybierają przekroje. Nachylenie pomiędzy kolejnymi wizytami uwzględnia
 znak kroku pola i pozostaje niewyznaczone dla luki lub powtórzonego pola.
 
-Zwykłe ponowienie wybiera nieukończone zadania. Ponowne wyznaczenie stanu
+Zwykłe ponowienie wybiera nieukończone zadania. Jeśli zmienia się pamięć
+wykonawcy, planista sprawdza ponownie limit dla każdego wznawianego pasma.
+Przykładowo dla 100 000 węzłów i 24 GiB mieści się 78 próbek według
+oszacowania zapisu. Ponowienie pasma 151 punktów wymaga wtedy zwiększenia
+pamięci albo nowego przebiegu z mniejszymi pasmami. Granice zapisanej
+próby pozostają stałe. Pasma zachowane w mapie nie zajmują miejsca
+w budżecie ponawianych obliczeń RF. Ponowne wyznaczenie stanu
 Relax unieważnia za to zależną część gałęzi. Dziennik SQLite
 `fmr-sweeps-v1.sqlite3` przy bazie workspace wiąże zgłoszenie z właścicielem
 i identyfikatorem puli przed startem workerów. Ponowne użycie tego samego

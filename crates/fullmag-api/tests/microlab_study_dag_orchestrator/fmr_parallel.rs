@@ -310,6 +310,8 @@ async fn two_field_fmr_bands_keep_their_own_handoff_across_parallel_relaxation()
     let orchestrator = StudyDagOrchestrator::new(manager);
     let scene = two_field_scene();
     let mut req = base_submit_request(10, Partition::ProximaCpu, RequestedDevice::Cpu);
+    req.fmr_mesh_nodes = Some(100_000);
+    req.memory_gb = 96;
     let preview = plan_study_sweep_dag(&scene, &req).expect("FMR plan");
     assert_eq!(preview.dag_effective_max_parallelism, 4);
     assert_eq!(preview.effective_max_workers, 4);
@@ -370,6 +372,23 @@ async fn two_field_fmr_bands_keep_their_own_handoff_across_parallel_relaxation()
         assert_eq!(manifest["complete"], true);
         assert_eq!(manifest["bands"].as_array().unwrap().len(), 2);
     }
+    // The checkpoint fixes the band boundaries. A smaller allocation must
+    // be rejected before reserving any new worker or replacing a row.
+    let rejected = orchestrator.retry_run_direct(
+        &submitted.pool_id,
+        TEST_OWNER_ID,
+        TEST_USERNAME.into(),
+        TEST_ACCESS_TOKEN.into(),
+        RetryStudySweepCasesRequest {
+            case_ids: Some(vec!["case_0001".into()]),
+            memory_gb: Some(24),
+            ..Default::default()
+        },
+    ).await.expect_err("the 151-point band needs more than 24 GiB at 100k nodes");
+    assert_eq!(rejected.code.as_deref(), Some("microlab_study_sweep_invalid"));
+    assert!(rejected.message.contains("78"), "{}", rejected.message);
+    assert_eq!(fs::read(root.join("mask/c/1/0")).unwrap(), vec![1; 301]);
+
     let mut allocated = driver.enqueued_tasks.lock().unwrap().clone();
     let mut released = driver.cancelled_tasks.lock().unwrap().clone();
     allocated.sort_unstable();
