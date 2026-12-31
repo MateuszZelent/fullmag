@@ -1174,6 +1174,48 @@ def _archive_bytes(
         temporary.unlink(missing_ok=True)
 
 
+def _write_retirement_record(
+    b: Any, archive: Path, document: Mapping[str, Any], name: str
+) -> None:
+    """Replace a record from separate staging so interruptions cannot pollute its archive."""
+    if archive.parent != _retirement_root(b) or not RETIREMENT_ARCHIVE_NAME_RE.fullmatch(archive.name):
+        _fail(b, "candidate retirement record is outside the archive namespace")
+    target = archive / RETIREMENT_RECORD_NAME
+    _old_data, before = b._read_regular(target, "previous candidate retirement record", 4 * 1024 * 1024)
+    if before.st_nlink != 1:
+        _fail(b, "candidate retirement record is multiply linked")
+    staging_root = _retirement_staging_root(b)
+    b._ensure_directory(staging_root, "candidate retirement staging namespace")
+    entries, staging_bytes = _scan_staging(b, staging_root)
+    data = b._canonical(document)
+    if len(entries) >= RETIREMENT_MAX_STAGING_ENTRIES:
+        _fail(b, "candidate retirement staging entry limit is exhausted")
+    _reserve_archive_bytes(b, 0, staging_bytes, 0, len(data), name)
+    stage = Path(tempfile.mkdtemp(prefix=".backend-package-candidate-staging-record-", dir=staging_root))
+    b._fsync_directory(staging_root, "candidate retirement staging namespace")
+    staged = stage / RETIREMENT_RECORD_NAME
+    try:
+        b._write_json(staged, document, name)
+        observed, metadata = b._read_regular(staged, "staged candidate retirement record", 4 * 1024 * 1024)
+        if observed != data or metadata.st_nlink != 1:
+            _fail(b, "staged candidate retirement record changed")
+        b._fsync_directory(stage, "staged candidate retirement record directory")
+        if b._file_signature(target.lstat()) != b._file_signature(before):
+            _fail(b, "candidate retirement record changed before publication")
+        os.replace(staged, target)
+        b._fsync_directory(archive, "candidate retirement archive")
+        b._fsync_directory(stage, "candidate retirement staging directory")
+    finally:
+        # Never recursively remove a staging tree after an interruption.
+        # Nonempty staging is retained and counted by the bounded scanner.
+        try:
+            stage.rmdir()
+        except OSError:
+            pass
+        else:
+            b._fsync_directory(staging_root, "candidate retirement staging namespace")
+
+
 def _reserve_archive_bytes(
     b: Any,
     existing_size: int,
@@ -1534,11 +1576,7 @@ def _delete_pending_candidate(
             "marker_deleted": True,
         }
     )
-    b._write_json(
-        archive / RETIREMENT_RECORD_NAME,
-        updated,
-        "candidate retirement record completion",
-    )
+    _write_retirement_record(b, archive, updated, "candidate retirement record completion")
     b._fsync_directory(archive, "candidate retirement archive")
     _validate_archive_contents(b, archive, updated, require_pending=False)
 
@@ -1666,11 +1704,7 @@ def _mark_prepared_archive_historical(
             "marker_deleted": True,
         }
     )
-    b._write_json(
-        archive / RETIREMENT_RECORD_NAME,
-        action_manifest,
-        "promoted candidate historical record",
-    )
+    _write_retirement_record(b, archive, action_manifest, "promoted candidate historical record")
     b._fsync_directory(archive, "candidate retirement archive")
     _validate_archive_contents(b, archive, action_manifest)
     return RetirementResult(
@@ -1879,11 +1913,7 @@ def retire_candidate(
             "marker_deleted": False,
         }
     )
-    b._write_json(
-        archive / RETIREMENT_RECORD_NAME,
-        action_manifest,
-        "candidate retirement deletion intent",
-    )
+    _write_retirement_record(b, archive, action_manifest, "candidate retirement deletion intent")
     b._fsync_directory(archive, "candidate retirement archive")
     normalized = _validate_archive_contents(
         b, archive, action_manifest, require_pending=True
