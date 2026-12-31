@@ -1,0 +1,34 @@
+# %%
+import fullmag as fm
+
+study = fm.study("fmr-field-map")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.wait_for_solve(True)
+film = study.geometry(fm.Box(100e-9, 100e-9, 10e-9), name="film")
+film.Ms = 140e3
+film.Aex = 3.5e-12
+film.alpha = 0.01
+film.m = fm.texture.uniform(1, 0, 0)
+study.exchange()
+study.demag(realization="poisson_robin")
+
+# %%
+# Compile the continuation through Compute Engine > Study Sweep.
+with study.sweep(
+    "bias",
+    axes=[fm.SweepAxis("Bx", fm.linspace(0.030, 0.029, 2), unit="T")],
+    state_policy="pipelined_continuation",
+) as sw:
+    study.b_ext(sw.Bx, 0.0, 0.0)
+    study.stages.add_relax(
+        stage_id="eq", algorithm="projected_gradient_bb", tolA=1e-4, max_steps=50000
+    )
+    study.stages.add_frequency_response(
+        stage_id="rf",
+        frequencies_hz=[1e9 + j * 10e6 for j in range(301)],
+        excitation_field_au_per_m=(0.0, 1.0, 0.0),
+        include_demag=True, equilibrium_source="relax", damping_policy="include",
+        observable="absorbed_power_density",
+    )
