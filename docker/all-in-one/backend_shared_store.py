@@ -452,6 +452,8 @@ def links_changed(root):
             raise StoreError("shared GC coordinator changed")
         # Use nanoseconds even on hosts with a coarse filesystem clock tick.
         os.utime(fd, ns=(expected.st_atime_ns, time.time_ns()))
+        # Persist the generation before any linked payload can be removed.
+        os.fsync(fd)
     finally:
         os.close(fd)
 

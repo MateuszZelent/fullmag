@@ -113,6 +113,95 @@ class EventGcTests(unittest.TestCase):
         shared.links_changed(self.root)
         self.assertEqual(self.run_gc()["gc_action"], "scanned")
 
+    def test_link_release_generation_is_synced_before_unlink(self):
+        with patch.object(shared.os, "fsync", wraps=os.fsync) as sync:
+            shared.links_changed(self.root)
+        self.assertEqual(sync.call_count, 1)
+
+    def test_removing_shared_candidate_invalidates_indexed_reference(self):
+        import backend_dev as backend
+
+        identity = {"n": "candidate-release"}
+        publisher = self.root / "publisher"
+        candidate = self.root / "restored"
+        with self.store.claim(identity) as entry:
+            receipt = payload(publisher)
+            receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                         "inputs": identity, "reuse": "publisher"}
+            entry.publish(publisher, receipt)
+            key = entry.key
+            candidate.mkdir()
+            entry.restore(candidate, entry.lookup_exact())
+        (publisher / "bin/worker").unlink()
+        (candidate / backend.PACKAGE_CANDIDATE_MARKER).write_text("fixture")
+        result = self.run_gc(max_entries=0)
+        self.assertIn(key, result["indexed"])
+        reference = shared._index(self.root) / key / "bin/worker"
+        self.assertEqual(reference.stat().st_nlink, 2)
+        with patch.object(shared, "ROOT", self.root), patch.dict(
+                os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(self.root)}):
+            backend._remove_shared_candidate(candidate)
+        self.assertEqual(reference.stat().st_nlink, 1)
+        result = self.run_gc(max_entries=0)
+        self.assertEqual(result["gc_action"], "scanned")
+        self.assertIn(key, result["released_references"])
+        self.assertFalse(reference.exists())
+
+    def test_interrupted_shared_candidate_removal_still_invalidates_gc(self):
+        import backend_dev as backend
+
+        candidate = self.root / "interrupted"
+        payload(candidate)
+        (candidate / backend.PACKAGE_CANDIDATE_MARKER).write_text("fixture")
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+        unlink = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == candidate / "bin/worker":
+                # A collector cannot acknowledge the signal while unlink is in progress.
+                with self.assertRaises(shared.StoreBusy):
+                    with shared.locked(self.root / ".gc.lock", timeout=0):
+                        pass
+                unlink(path, *args, **kwargs)
+                raise OSError("simulated interruption")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(shared, "ROOT", self.root), patch.dict(
+                os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(self.root)}), patch.object(Path, "unlink", interrupt):
+            with self.assertRaisesRegex(OSError, "simulated interruption"):
+                backend._remove_shared_candidate(candidate)
+        self.assertFalse((candidate / "bin/worker").exists())
+        self.assertTrue((candidate / backend.PACKAGE_CANDIDATE_MARKER).exists())
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+
+    def test_interrupted_backup_retirement_still_invalidates_gc(self):
+        import backend_dev as backend
+
+        control = self.root / "control"
+        name = ".backend-package-backup-fixture"
+        _, tombstone, _ = backend._retirement_target_paths(control, "backup", name)
+        tombstone.mkdir(parents=True)
+        link = tombstone / "payload"
+        os.link(self.root / "0/bin/worker", link)
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+
+        def interrupt(*args, **kwargs):
+            with self.assertRaises(shared.StoreBusy):
+                with shared.locked(self.root / ".gc.lock", timeout=0):
+                    pass
+            link.unlink()
+            raise OSError("simulated interruption")
+
+        document = {"backup_name": name, "target_kind": "backup", "state": "retiring"}
+        with patch.object(shared, "ROOT", self.root), patch.dict(
+                os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(self.root)}), patch.object(
+                    backend, "_validate_retirement_archive"), patch.object(
+                    backend, "_retire_tombstone_payload", interrupt):
+            with self.assertRaisesRegex(OSError, "simulated interruption"):
+                backend._resume_retirement_intent(self.root / "output", control, document)
+        self.assertFalse(link.exists())
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+
     def test_failed_or_untrusted_marker_never_skips_verification(self):
         with patch.object(shared.os, "setxattr", side_effect=OSError):
             self.assertFalse(self.run_gc()["gc_recorded"])

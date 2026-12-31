@@ -179,6 +179,7 @@ class SharedBackendIntegrationTests(unittest.TestCase):
             build = root / "build"
             build.mkdir(exist_ok=True)
             shared.Store(root)
+            (root / ".gc.lock").touch()
             with patch.object(backend, "PACKAGE_ROOT", package), patch.object(backend, "BUILD_ROOT", build), \
                     patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(root),
                                             "FULLMAG_DEV_SHARED_GC_PREVIEW": "invalid"}), \
@@ -202,6 +203,8 @@ class SharedBackendIntegrationTests(unittest.TestCase):
             package, _, _ = fixture._rotated_package_fixture(root, versions=3)
             build = root / "build"
             build.mkdir(exist_ok=True)
+            shared.Store(root)
+            (root / ".gc.lock").touch()
             with patch.object(backend, "PACKAGE_ROOT", package), patch.object(backend, "BUILD_ROOT", build), \
                     patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(root)}), \
                     patch.object(shared, "ROOT", root), patch.object(shared.Store, "collect",

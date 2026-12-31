@@ -22,7 +22,7 @@ from __future__ import annotations
 import argparse
 import errno
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -3961,20 +3961,43 @@ def _write_candidate_marker(
     _fsync_directory(candidate, "backend package candidate directory")
 
 
+@contextmanager
+def _shared_link_release():
+    import backend_shared_store as shared
+
+    configured = os.environ.get("FULLMAG_SHARED_BACKEND_STORE", "")
+    if not configured:
+        # A historical candidate can be recovered after shared storage was
+        # disabled. No managed shared root is available in that configuration.
+        yield
+        return
+    if configured != str(shared.ROOT):
+        _fail("shared link release requires the managed package store")
+    try:
+        # Signal before unlinking, under the same fence as other link releases.
+        # A crash during removal must leave the next GC with a new generation.
+        with shared.locked(shared.ROOT / ".gc.lock", exclusive=False, existing_only=True):
+            shared.links_changed(shared.ROOT)
+            yield
+    except shared.StoreError as error:
+        _fail(f"shared link release cannot acquire or signal the GC fence: {error}")
+
+
 def _remove_shared_candidate(candidate: Path) -> None:
     """Delete a qualified shared restore with its durable intent removed last."""
-    files, directories = _stage_tree_inventory(candidate)
-    for relative in sorted(files - {PACKAGE_CANDIDATE_MARKER}, reverse=True):
-        (candidate / relative).unlink()
-    for relative in sorted(directories, key=lambda item: (item.count("/"), item), reverse=True):
-        directory = candidate / relative
-        _fsync_directory(directory, "shared candidate directory before removal")
-        directory.rmdir()
-    _fsync_directory(candidate, "shared candidate payload removal")
-    (candidate / PACKAGE_CANDIDATE_MARKER).unlink()
-    _fsync_directory(candidate, "shared candidate marker removal")
-    candidate.rmdir()
-    _fsync_directory(candidate.parent, "shared candidate namespace")
+    with _shared_link_release():
+        files, directories = _stage_tree_inventory(candidate)
+        for relative in sorted(files - {PACKAGE_CANDIDATE_MARKER}, reverse=True):
+            (candidate / relative).unlink()
+        for relative in sorted(directories, key=lambda item: (item.count("/"), item), reverse=True):
+            directory = candidate / relative
+            _fsync_directory(directory, "shared candidate directory before removal")
+            directory.rmdir()
+        _fsync_directory(candidate, "shared candidate payload removal")
+        (candidate / PACKAGE_CANDIDATE_MARKER).unlink()
+        _fsync_directory(candidate, "shared candidate marker removal")
+        candidate.rmdir()
+        _fsync_directory(candidate.parent, "shared candidate namespace")
 
 
 def _discard_interrupted_building_candidate(
@@ -5435,16 +5458,15 @@ def _resume_retirement_intent(
         _validate_retention_archives(archive_root, verify_disposable_logs=False)
         if tombstone_exists:
             _validate_archive_retirement_content(tombstone, document, require_full=False)
-    if tombstone_exists:
-        _retire_tombstone_payload(
-            tombstone, document, tombstones_root, proof_last=(target_kind == "archive")
-        )
-    elif document["state"] != "retiring":
-        _fail(f"prepared backend package retirement lost its tombstone: {backup_name}")
-    if target_kind == "backup" and os.environ.get("FULLMAG_SHARED_BACKEND_STORE"):
-        import backend_shared_store as shared
-        if os.environ["FULLMAG_SHARED_BACKEND_STORE"] == str(shared.ROOT):
-            shared.links_changed(shared.ROOT)
+    release = (_shared_link_release() if target_kind == "backup"
+               and os.environ.get("FULLMAG_SHARED_BACKEND_STORE") else nullcontext())
+    with release:
+        if tombstone_exists:
+            _retire_tombstone_payload(
+                tombstone, document, tombstones_root, proof_last=(target_kind == "archive")
+            )
+        elif document["state"] != "retiring":
+            _fail(f"prepared backend package retirement lost its tombstone: {backup_name}")
     _remove_retirement_intent(intents_root, backup_name, target_kind)
 
 
