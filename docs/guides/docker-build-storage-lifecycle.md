@@ -300,6 +300,42 @@ Nie używamy globalnego `docker system prune`, usuwania volumes ani kasowania
 `fullmag-build-stage-cleanup` nie był dostępny podczas tego audytu; zastosowano
 reguły retencji z build-storage governance, bez usuwania danych użytkownika.
 
+### Przekroczenie limitu czasu testu API MicroLaba
+
+Jeśli klient stracił wynik `microlab-runner-contracts` po 1800 s, a pierwotny
+helper nadal trzyma blokadę, użyj poniższej procedury w źródłowym worktree.
+Obsługuje ona pierwszy test `verification` na działającej parze usług po
+udanej iteracji, przy braku wcześniejszych wpisów `current` i `verified` tej
+fazy. Sprawdza znane wersje skryptów testu i dyspozytora recept. Każda inna
+próba wymaga osobnej diagnozy.
+
+Podaj identyfikator próby, SHA-256 oryginalnego pliku `receipt.json` oraz
+pełne identyfikatory kontenerów właściciela blokady i backendu. Najpierw
+sprawdź podgląd, w tym projekt, czas uruchomienia i listę procesów.
+
+```bash
+just docker-dev-reconcile-timed-out-verification "$PWD" "$attempt" "$receipt_sha256" "$helper_id" "$backend_id"
+just docker-dev-reconcile-timed-out-verification "$PWD" "$attempt" "$receipt_sha256" "$helper_id" "$backend_id" true "$plan_sha256"
+```
+
+Procedura wymaga pustej kolejki i braku aktywnej sesji. Zajmuje blokadę
+testu w backendzie i sprawdza, czy wszystkie pozostałe procesy tego kontenera
+istniały przed próbą. Sprawdza też tożsamość obu usług i wyłączną blokadę
+pierwotnego właściciela. Przy zmianie dowodów przerywa operację. Nie usuwaj
+ręcznie pliku `active`.
+
+Oryginał i plan zostają w katalogu `interrupted` tej próby. Po przerwaniu
+zapisu można powtórzyć wykonanie z tym samym skrótem planu. Jeśli właściciel
+zdążył zwolnić blokadę, ponowienie tylko potwierdza istniejący wynik.
+Po kolejnej weryfikacji procedura odmawia potwierdzenia starego wpisu. Stan
+`failed-confirmed` dotyczy utraty wyniku przez kontroler. Wynik polecenia
+nadal jest nieznany. Dopiero po potwierdzeniu zwolnienia blokady przez
+pierwotnego właściciela ponów test.
+
+```bash
+just docker-dev-control-checks "$PWD" microlab-runner-contracts
+```
+
 ### Osierocony marker `active` przy zamykaniu worktree
 
 Każda operacja na wolumenie `fullmag-build-control-*` zapisuje plik

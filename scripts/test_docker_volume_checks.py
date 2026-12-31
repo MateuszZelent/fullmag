@@ -369,6 +369,16 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         self.assertEqual(receipt['runtime_qualification'], 'NOT VERIFIED')
         return receipt
 
+    def test_microlab_cold_api_compile_has_a_longer_observation_budget(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = 'microlab-runner-contracts'
+        result = subprocess.CompletedProcess([], 0, b"running 1 test\ntest result: ok. 1 passed\n", b"")
+        command, = self._check_authoring_scope(scope, [result], 0, native=False)['commands']
+        self.assertEqual(authoring._check_timeout(scope, command), 7200)
+        self.assertEqual(authoring._check_timeout(scope, ('/usr/bin/env', 'python3')), 1800)
+        self.assertEqual(authoring._check_timeout('authoring-contracts', command), 1800)
+
     def test_static_probe_cold_compile_budget_only_applies_to_its_cargo_commands(self):
         import docker_authoring_contract_checks as authoring
 

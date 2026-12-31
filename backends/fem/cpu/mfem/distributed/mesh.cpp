@@ -148,6 +148,10 @@ bool build_parallel_spaces(MPI_Comm comm, const mfem::Mesh &source,
     out.fec_ = std::move(fec);
     out.magnetic_space_ = std::move(magnetic);
     out.potential_space_ = std::move(potential);
+    out.mesh_sequence_ = out.mesh_->GetSequence();
+    out.nodes_sequence_ = out.mesh_->GetNodesSequence();
+    out.magnetic_sequence_ = out.magnetic_space_->GetSequence();
+    out.potential_sequence_ = out.potential_space_->GetSequence();
     out.element_ids_ = std::move(ids);
     out.stiffness_ = std::move(local_a);
     out.saturation_ = std::move(local_ms);
