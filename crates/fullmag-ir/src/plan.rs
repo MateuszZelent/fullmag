@@ -3105,6 +3105,16 @@ impl FdmFrequencyResponsePlanIR {
 }
 
 impl FemPlanIR {
+    /// A refresh interval can leave an accepted state with an earlier field.
+    pub fn has_demag_refresh_interval(&self) -> bool {
+        self.enable_demag
+            && self
+                .field_refresh
+                .as_ref()
+                .and_then(|policy| policy.demag_interval_s)
+                .is_some()
+    }
+
     pub fn is_lagrange_consistent(&self) -> bool {
         self.is_p2_magnetization() && self.relaxation.as_ref().is_some_and(|relax| {
             relax.algorithm == crate::RelaxationAlgorithmIR::TangentNewton
