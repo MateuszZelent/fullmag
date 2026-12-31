@@ -86,6 +86,14 @@ pozostają częścią badania. Przed eksportem zdalnym Fullmag odrzuca m.in.
 i przekroczenie dostępnej pamięci. Zgodność żądania z zasobami nie oznacza,
 że wykonawca obsługuje potrzebne operatory.
 
+Plik wskazany w `study.objects.mesh.defaults(source=...)` pozostaje częścią
+modelu przy eksporcie oraz ponownym wczytaniu. W Shared Runnerze klient
+odczytuje siatkę z katalogu modelu, sprawdza ograniczenia transferu
+i zastępuje ścieżkę lokalną nazwą powiązaną ze skrótem przesyłanej zawartości.
+Wymaga to również obsługi tego pola w MicroLabie. Zdalny tryb wysyłający
+sam skrypt odrzuca takie badanie przed wysłaniem. Zmiana liczby procesów
+nie upoważnia do ponownego wygenerowania siatki.
+
 Funkcja `fm.plan_microlab_cpu_mpi` pozwala policzyć zasoby przed rezerwacją.
 Wymaga uruchomionego lokalnego API Fullmaga, sesji MicroLaba w zmiennej
 `FULLMAG_MICROLAB_SESSION` albo w argumencie `session_handle` oraz wersji obu

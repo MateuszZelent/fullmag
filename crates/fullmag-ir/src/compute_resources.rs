@@ -453,6 +453,19 @@ impl ComputeResourcesIR {
                 {
                     errors.push("execution_intent_conflict: GPU UUID selector and legacy ordinal require explicit inventory resolution".into());
                 }
+            } else if matches!(
+                self.parallelism,
+                ComputeParallelismIR::Distributed { gpus_per_rank: 0, .. }
+            ) && (matches!(
+                selection.get("device").and_then(|v| v.as_str()),
+                Some("gpu" | "cuda")
+            ) || selection.get("gpu_count").and_then(|v| v.as_u64()).unwrap_or(0) > 0
+                || selection.get("device_index").is_some_and(|v| !v.is_null()))
+            {
+                errors.push(
+                    "execution_intent_conflict: distributed CPU resources contradict a GPU request"
+                        .into(),
+                );
             }
         }
         if errors.is_empty() {

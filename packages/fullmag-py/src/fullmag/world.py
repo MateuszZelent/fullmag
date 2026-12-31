@@ -9777,6 +9777,16 @@ def _validate_compute_resources_runtime_intent(
 
     gpu = compute_resources.get("gpu")
     if not isinstance(gpu, dict):
+        layout = compute_resources.get("parallelism")
+        if (
+            isinstance(layout, dict)
+            and layout.get("kind") == "distributed"
+            and layout.get("gpus_per_rank") == 0
+            and (device in {"gpu", "cuda"} or gpu_count > 0 or device_index is not None)
+        ):
+            raise ValueError(
+                "execution_intent_conflict: distributed CPU resources contradict a GPU request"
+            )
         return
     if device == "cpu":
         raise ValueError(
