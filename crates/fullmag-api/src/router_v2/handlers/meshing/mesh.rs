@@ -1374,9 +1374,16 @@ pub async fn get_mesh_shared_domain_quality(
 
 // The quadratic carrier in MeshIR is defined only for Tet4 corner topology.
 // Linear mixed cells have their own canonical decomposition and measurements.
-fn validate_quadratic_topology(mesh: &FemMeshPayload, resource_label: &str) -> Result<(), ApiError> {
+fn validate_quadratic_topology(
+    mesh: &FemMeshPayload,
+    resource_label: &str,
+) -> Result<(), ApiError> {
     if mesh.quadratic_geometry.is_some()
-        && mesh.cells.types.iter().any(|kind| *kind != fullmag_ir::FemCellTypeIR::Tet4)
+        && mesh
+            .cells
+            .types
+            .iter()
+            .any(|kind| *kind != fullmag_ir::FemCellTypeIR::Tet4)
     {
         return Err(ApiError::conflict_with_code(
             MIXED_TOPOLOGY_NOT_SUPPORTED,
