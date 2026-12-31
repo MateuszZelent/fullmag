@@ -10703,7 +10703,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
                 "\"hypre_execution_policy\":\"%s\","
                 "\"demag_provider_residency\":\"%s\","
                 "\"dynamic_demag_matrix_form\":\"%s\","
-                "\"mfem_coupled_block_assembly\":false,"
+                "\"mfem_coupled_block_assembly\":%s,"
                 "\"phi_nullspace_detected\":%s,"
                 "\"phi_gauge_policy\":\"%s\","
                 "\"phi_gauge_constraint_applied\":%s,"
@@ -10736,6 +10736,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
                 hypre_execution_policy,
                 demag_provider_residency,
                 dynamic_demag_matrix_form,
+                coupled_assembly_flag,
                 phi_gauge_diagnostics.phi_nullspace_detected ? "true" : "false",
                 phi_gauge_diagnostics.phi_gauge_policy,
                 phi_gauge_diagnostics.phi_gauge_constraint_applied ? "true" : "false",
