@@ -25,6 +25,55 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
+class HistoricalNamespaces(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.probe = FakeProbe(Path(self.temp.name))
+        self.target = self.probe.retirement_identity
+        self.project = self.probe.cache_project_id
+        self.unit = backend_cache._sha256({
+            "schema": "fullmag.private-group-cache-unit.v1", "project_id": self.project,
+            "worktree_id": self.probe.worktree_id, "source_root": str(self.probe.source_root),
+        })
+
+    def test_removed_source_can_be_matched_without_creating_checkout_or_control(self):
+        self.assertFalse(self.probe.source_root.exists())
+        report = reconcile.qualify_package_namespaces(self.target, self.project, [self.unit], {})
+        self.assertEqual(report["state"], "namespace-present")
+        self.assertEqual(report["target_keys"], [self.unit])
+        self.assertFalse(report["deletion_approved"])
+        self.assertFalse(self.probe.source_root.exists())
+
+    def test_absence_requires_real_listing_and_known_non_target_owners(self):
+        other = {"source_root": "/git/worktrees/different", "worktree_id": "different"}
+        known = backend_cache._sha256({"schema": "fullmag.private-group-cache-unit.v1",
+                                       "project_id": self.project, **other})
+        for keys, expected in (([], "absent"), ([known], "absent"), (["a" * 64], "unresolved-history")):
+            with self.subTest(keys=keys):
+                report = reconcile.qualify_package_namespaces(self.target, self.project, keys,
+                                                               {"different": other})
+                self.assertEqual(report["state"], expected)
+        for malformed in (None, {}, [known, known], ["../untrusted"]):
+            with self.subTest(malformed=malformed), self.assertRaises(reconcile.CompletedCacheReconcileError):
+                reconcile.qualify_package_namespaces(self.target, self.project, malformed, {})
+
+    def test_reader_lists_empty_groups_without_following_symlinks(self):
+        import subprocess
+        root = Path(self.temp.name)
+        groups = root / "groups"
+        (groups / self.unit).mkdir(parents=True)
+        def run():
+            return subprocess.run([sys.executable, "-IBS", "-", str(root)],
+                                  input=reconcile._NAMESPACE_LIST, capture_output=True)
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [self.unit])
+        (groups / ("f" * 64)).symlink_to(root, target_is_directory=True)
+        self.assertNotEqual(run().returncode, 0)
+        self.assertTrue((groups / self.unit).is_dir())
+
+
 class FakeControl:
     def __init__(self, identity, project, volume, labels, old_documents):
         self.identity = dict(identity)

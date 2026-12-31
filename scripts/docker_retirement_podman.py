@@ -6,6 +6,7 @@ import os
 import re
 
 import docker_build_control as builds
+from docker_engine_inventory import current_engine
 
 
 class InspectFailed(RuntimeError):
@@ -13,20 +14,30 @@ class InspectFailed(RuntimeError):
 
 
 def selected():
+    binding = current_engine()
+    if binding is not None:
+        return binding.engine == "podman"
     return os.environ.get("FULLMAG_CONTAINER_ENGINE") == "podman"
 
 
 def _inspect(ids):
-    endpoint = os.environ.get("DOCKER_HOST", "")
-    if (os.name != "posix" or os.environ.get("DOCKER_CONTEXT")
-            or not re.fullmatch(r"unix:///[a-zA-Z0-9._/-]+", endpoint)):
-        raise ValueError("Podman retirement requires one explicit local DOCKER_HOST and no Docker context")
-    components = json.loads(builds.docker_capture("version", "--format", "{{json .Server.Components}}").stdout)
-    if not any(item.get("Name") == "Podman Engine" and re.fullmatch(r"6\.[1-9]\d*\.\d+", item.get("Version", ""))
-               for item in components):
-        raise ValueError("Podman retirement requires Podman 6.1+ with native volume subpaths")
-    result = builds.bounded_capture(
-        ["podman", "--remote", "--url", endpoint, "container", "inspect", *ids], timeout=60)
+    binding = current_engine()
+    if binding is not None:
+        binding.recheck()
+        command = binding.native_argv("container", "inspect", *ids)
+    else:
+        endpoint = os.environ.get("DOCKER_HOST", "")
+        if (os.name != "posix" or os.environ.get("DOCKER_CONTEXT")
+                or not re.fullmatch(r"unix:///[a-zA-Z0-9._/-]+", endpoint)):
+            raise ValueError("Podman retirement requires one explicit local DOCKER_HOST and no Docker context")
+        components = json.loads(builds.docker_capture("version", "--format", "{{json .Server.Components}}").stdout)
+        if not any(item.get("Name") == "Podman Engine" and re.fullmatch(r"6\.[1-9]\d*\.\d+", item.get("Version", ""))
+                   for item in components):
+            raise ValueError("Podman retirement requires Podman 6.1+ with native volume subpaths")
+        command = ["podman", "--remote", "--url", endpoint, "container", "inspect", *ids]
+    result = builds.bounded_capture(command, timeout=60)
+    if binding is not None:
+        binding.recheck()
     if result.returncode:
         raise InspectFailed("Native Podman inspect failed")
     rows = json.loads(result.stdout)
@@ -86,6 +97,7 @@ def verify_helper(row, image, namespace):
     elif image != installed["Id"]:
         raise ValueError("Podman local image ID differs")
     if (row["Name"] != "/" + peer["Name"] or peer["State"]["Pid"] != row["State"]["Pid"]
+            or any(peer["Config"].get(k) != row["Config"].get(k) for k in ("Cmd", "User", "Entrypoint"))
             or peer["State"]["Running"] is not True or peer["EffectiveCaps"] not in (None, [])
             or len(peer["Mounts"]) != len(row["Mounts"])):
         raise ValueError("Podman control helper identity or privileges differ")

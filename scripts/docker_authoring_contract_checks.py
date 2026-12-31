@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -13,7 +14,8 @@ from uuid import uuid4
 
 from fullmag_storage import git
 
-from docker_build_control import BuildControlError, docker_capture
+from docker_build_control import BuildControlError, ControlOutcomeUnknown, docker_capture
+from docker_qa_target import EXIT_WITNESS, QA_TARGET, admit_backend_mounts, admit_cargo_home, apply_qa_environment
 import docker_dev_codegen as codegen
 
 FMR_NATIVE_SCOPE = 'fmr-native-contracts'
@@ -30,7 +32,8 @@ COMMAND = ('/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-d
 
 # A separate private target prevents unit-test compilation from changing the
 # published runtime package. The backend's normal build lock serializes Cargo.
-CHECK_SCRIPT = r'''import fcntl, os, pathlib, stat, subprocess, sys
+CHECK_SCRIPT = inspect.getsource(apply_qa_environment) + r'''
+import fcntl, os, pathlib, stat, subprocess, sys
 root = pathlib.Path('/build')
 fd = os.open(root / '.fullmag-backend-runtime.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o660)
 try:
@@ -56,14 +59,10 @@ try:
                 or receipt['scope'] != 'microlab-runner-contracts' or (folder / 'terminal.json').exists()):
             raise RuntimeError('inactive MicroLab verification')
         del sys.argv[1:3]
-    temp = root / 'verification' / 'authoring-contracts' / 'tmp'
-    temp.mkdir(parents=True, exist_ok=True)
     environment = dict(os.environ)
-    if environment.get('CARGO_HOME') != '/build/cargo':
-        raise RuntimeError('authoring checks require the admitted private Cargo home')
-    environment.update(CARGO_TARGET_DIR='/build/verification/authoring-contracts/target',
-                       TMPDIR=str(temp), CARGO_BUILD_JOBS='2')
-    result = subprocess.call(sys.argv[1:], cwd='/opt/fullmag/source', env=environment)
+    apply_qa_environment(root, environment)
+    environment["CARGO_BUILD_JOBS"] = "2"
+    result = subprocess.call(sys.argv[1:], cwd='/opt/fullmag/source', env=environment, pass_fds=(fd,))
 finally:
     os.close(fd)
 sys.exit(result)
@@ -78,10 +77,11 @@ def microlab_observer():
 
 
 def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False,
-                   woodpile: bool = False, prescribed_mel: bool = False,
+                   woodpile: bool = False, storage_integrity: bool = False, prescribed_mel: bool = False,
                    relax_stop: bool = False, models: bool = False, fmr: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
+                                         'scripts/docker_qa_target.py',
                                          'scripts/docker_diagnostic_source_checks.py',
                                          'scripts/docker_volume_checks.py',
                                          'scripts/just_storage_shell.sh')]
@@ -90,6 +90,13 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
                      if path.is_file() and path.suffix in ('.rs', '.toml'))
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
+    if storage_integrity:
+        paths.extend((selected / "docker/all-in-one").glob("backend*.py"))
+        paths.extend(selected / "scripts" / name for name in (
+            "docker_disk_budget.py", "test_docker_disk_budget.py", "test_backend_shared_store.py",
+            "test_backend_auto_maintenance.py", "test_backend_package_trial.py", "test_backend_package_metrics.py",
+            "test_docker_backend_dev.py",
+        ))
     if fmr:
         paths.append(selected / 'tests/fem_woodpile_validation/relaxation_contracts.py')
         paths.extend((selected / 'backends/fem/tests/frequency_domain').glob('driven_response*cpp'))
@@ -715,6 +722,58 @@ def _relaxation_contracts_passed(output):
     ))
 
 
+STORAGE_TESTS = {
+    'fullmag-session': (
+        'docker_desktop_storage::tests::development_receipt_allows_large_packages_but_still_bounds_reads',
+        'docker_desktop_storage::fem_library_tests::loaded_executable_mapping_matches_its_open_file',
+        'docker_desktop_storage::fem_library_tests::restore_crash_and_gc_during_hash_require_a_stable_final_read',
+        'docker_desktop_storage::fem_library_tests::no_retry_for_replaced_path_permission_change_tampering_or_remap',
+        'docker_desktop_storage::fem_library_tests::initial_size_hash_mapping_and_execution_mode_must_match',
+    ),
+    'fullmag-runner': (
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'publishes_auto_gpu_cudss_with_native_solver_provenance',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'open_cpu_labels_are_resolved_from_the_drive_without_replacing_phase',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'rejects_cudss_point_and_sweep_provenance_drift',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'rejects_cudss_diagnostic_count_and_residual_drift',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'rejects_gpu_moment_residual_when_auto_resolves_to_gpu',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'requires_periodic_pairs_and_budgets_their_publication',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'rejects_replaced_links_in_verified_native_reads',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'rejects_inconsistent_gpu_cudss_evidence_before_publication',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
+        'accepts_gpu_cudss_auto_pbc_and_relaxed_equilibrium_while_rejecting_gpu_to_cpu_fallback',
+    ),
+    'fullmag-api': (
+        'development_accepted_restore::terminal_observation::tests::'
+        'private_input_rejects_unknown_and_incomplete_controls',
+        'development_accepted_restore::terminal_observation::tests::'
+        'process_receipt_allows_only_supported_optional_annotation_shapes',
+        'development_accepted_restore::terminal_observation::tests::'
+        'historical_terminal_observation_annotation_accepts_producer_cas_bindings',
+        'development_accepted_restore::terminal_observation::tests::'
+        'historical_compute_terminal_observation_annotation_accepts_producer_cas_bindings',
+        'development_accepted_restore::terminal_observation::tests::'
+        'historical_terminal_observation_annotation_rejects_partial_tampered_and_foreign_pins',
+        'accepted_study_worker::fdm_gpu_charge::tests::'
+        'fdm_gpu_charge_rejects_unverified_publication_and_retries_incomplete_staging',
+        'worker_startup_gate::tests::runtime_children_reject_mixed_source_capsules',
+        'development_accepted_restore::tests::target_build_identity_is_the_compiled_commit_and_snapshot',
+        'router_v2::handlers::data::fields::tests::fdm_gpu_charge_zarr_resolves_saved_fields_after_solve',
+        'router_v2::handlers::data::fields::tests::fdm_gpu_charge_zarr_rejects_mismatched_metadata_or_payload',
+        'live_accepted_execution::tests::fdm_gpu_charge_defaults_preserve_authored_outputs',
+        'accepted_study_worker::completion_receipt_tests::fdm_gpu_charge_receipt_reopens_without_magnetic_steps',
+        'accepted_study_worker::fdm_gpu_charge::tests::fdm_gpu_charge_publishes_only_solver_artifacts',
+    ),
+}
+
+
 def _check_timeout(scope, command):
     if scope in ('woodpile-relaxation-contracts', FMR_OPERATOR_SCOPE):
         return 2 * 60 * 60
@@ -726,14 +785,30 @@ def _check_timeout(scope, command):
         return 4 * 600 + 120
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
-    if (scope in ('static-field-probes', 'microlab-runner-contracts', 'fmr-sweep-contracts', FMR_NATIVE_SCOPE,
+    if (scope in ('static-field-probes', 'microlab-runner-contracts', 'storage-integrity', 'fmr-sweep-contracts', FMR_NATIVE_SCOPE,
                   'woodpile-rust-contracts', 'woodpile-ledger-contracts',
                   'woodpile-quadratic-geometry-rust', FEM_LAGRANGE_CPU_SCOPE) and '/root/.cargo/bin/cargo' in command):
         return 2 * 60 * 60
     return 30 * 60
 
 
-def run(control, selected: Path, identity, *, scope="authoring-contracts") -> int:
+def _run_guest(operation, backend, cargo_home, command, timeout):
+    nonce = uuid4().hex
+    operation['daemon_pending'] = True
+    result = docker_capture('exec', '-e', 'CARGO_HOME=' + cargo_home, backend,
+                            '/bin/sh', '-c', EXIT_WITNESS, 'qa', nonce,
+                            '/usr/local/bin/python3', '-B', '-c', CHECK_SCRIPT, *command,
+                            allow_failure=True, timeout=timeout)
+    marker = f"\nFULLMAG_QA_EXIT={nonce}:{result.returncode}\n".encode()
+    if not result.stderr.endswith(marker):
+        raise ControlOutcomeUnknown("Backend QA client lost its guest exit record")
+    result.stderr = result.stderr[:-len(marker)]
+    operation['daemon_pending'] = False
+    operation['receipt'].setdefault('confirmed_guest_exits', []).append(result.returncode)
+    return result
+
+
+def run(control, selected: Path, identity, *, scope="authoring-contracts", layout=None) -> int:
     commands = {
         **WOODPILE_COMMANDS,
         "bdmm-contracts": (
@@ -1020,6 +1095,24 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-api', '--bin', 'fullmag-api', 'live_view_continuity'),
         ),
+        "storage-integrity": (
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', '-u', 'FULLMAG_SHARED_BACKEND_STORE',
+             '-u', 'FULLMAG_PRIVATE_GROUP_STORAGE', 'PYTHONPATH=/opt/fullmag/source/scripts',
+             '/usr/local/bin/python3', '-B', '-m', 'unittest', 'test_docker_disk_budget',
+             'test_backend_shared_store', 'test_backend_auto_maintenance', 'test_backend_package_metrics',
+             'test_backend_package_trial',
+             'test_docker_backend_dev.BackendPackageTests.test_make_default_and_direct_install_roots_are_distinct'),
+            *(('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG',
+               'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'CARGO_INCREMENTAL=0',
+               'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', '/root/.cargo/bin/cargo', 'test', '--locked',
+               '--profile', 'backend-dev', '-j1', '-p', crate, *target,
+               '--', '--test-threads=1', '--exact', *STORAGE_TESTS[crate])
+              for crate, target in (
+                  ('fullmag-session', ('--lib',)),
+                  ('fullmag-runner', ('--lib',)),
+                  ('fullmag-api', ('--bin', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker')),
+              )),
+        ),
         "accepted-runtime-ownership-contracts": tuple(
             # These tests allocate private native SessionStores under TMPDIR.
             # The live service's /state mount profile belongs to user sessions.
@@ -1173,29 +1266,32 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                          'model::imported_surface::tests', 'stl', 'authoring_open_tests')
         ),
     }[scope]
-    backend, document = codegen._running_service(control.project, 'backend', identity, selected)
+    selector, document = codegen._running_service(control.project, 'backend', identity, selected)
+    backend = document.get('Id', '')
+    if not re.fullmatch('[0-9a-f]{64}', backend) or selector not in (backend[:12], backend):
+        raise BuildControlError('Authoring backend identity changed during inspection')
     diagnostic = None
     if document.get('State', {}).get('Health', {}).get('Status') != 'healthy':
         if scope not in ('material-library-contracts', 'material-library-python-contracts', 'gpu-temperature-contracts'):
             raise BuildControlError('Authoring checks require a healthy selected backend')
         from docker_diagnostic_source_checks import admit_diagnostic_source_checks
         diagnostic = admit_diagnostic_source_checks(backend, document, control.volume)
-    mounts = {mount['Destination']: mount for mount in document.get('Mounts', [])}
-    if any(mounts.get(destination, {}).get('Type') != 'volume'
-           or mounts[destination].get('Name') != control.volume
-           for destination in ('/build', '/opt/fullmag/control')):
-        raise BuildControlError('Authoring checks require the selected private build/control volume')
+    admit_backend_mounts(document, control)
+    cargo_home = admit_cargo_home(document, layout or {})
     probes = scope == 'static-field-probes'
-    source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS,
-                          prescribed_mel=scope == 'fdm-cuda-prescribed-mel',
+    source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts',
+                          woodpile=scope in WOODPILE_COMMANDS, prescribed_mel=scope == 'fdm-cuda-prescribed-mel',
                           relax_stop=scope == 'fdm-cuda-relax-stop')
+    if scope == "storage-integrity":
+        source_options["storage_integrity"] = True
     models = scope == 'analyze-model-contracts'
     if models:
         source_options['models'] = True
     if scope == FMR_OPERATOR_SCOPE:
         source_options['fmr'] = True
     before = _source_hashes(selected, **source_options)
-    inputs = {'scope': scope, 'container_id': backend,
+    inputs = {'scope': scope, 'container_id': backend[:12], 'backend_container_id': backend, 'cargo_home': cargo_home,
+              'qa_target': QA_TARGET, 'controller_sha256': hashlib.sha256(CHECK_SCRIPT.encode()).hexdigest(),
               'image_id': document['Image'], 'source_hashes': before,
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
@@ -1268,11 +1364,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         exit_code = 0
         harness_error = None
         for command in commands:
-            operation['daemon_pending'] = True
-            result = docker_capture('exec', backend, '/usr/local/bin/python3', '-B', '-c',
-                                    CHECK_SCRIPT, *admission, *command, allow_failure=True,
-                                    timeout=_check_timeout(scope, command))
-            operation['daemon_pending'] = False
+            result = _run_guest(operation, backend, cargo_home, (*admission, *command),
+                                _check_timeout(scope, command))
             outputs.append((result.stdout, result.stderr))
             if result.returncode:
                 exit_code = result.returncode
@@ -1301,6 +1394,12 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
                 harness_error = 'Selected Rust test harness did not execute tests'
                 break
+            if scope == 'storage-integrity' and '/root/.cargo/bin/cargo' in command:
+                names = STORAGE_TESTS[command[command.index('-p') + 1]]
+                passed = set(output.splitlines())
+                if any(f'test {name} ... ok' not in passed for name in names):
+                    harness_error = 'Required storage integrity regressions did not all execute and pass'
+                    break
             if models and command[-1].endswith('/check_analyze_models.py'):
                 diagnostic_log = result.stderr.decode('utf-8', 'replace').rstrip()
                 if not re.search(r'(?m)^Ran [1-9][0-9]* tests in ', diagnostic_log) or not diagnostic_log.endswith('\nOK'):
@@ -1377,7 +1476,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             except (BuildControlError, ValueError) as error:
                 harness_error = str(error)
         after_backend, after = codegen._running_service(control.project, 'backend', identity, selected)
-        if after_backend != backend or after['State']['StartedAt'] != document['State']['StartedAt']:
+        if (after_backend != selector or after.get('Id') != backend
+                or after['State']['StartedAt'] != document['State']['StartedAt']):
             raise BuildControlError('Backend identity changed during authoring tests')
         if diagnostic is not None and admit_diagnostic_source_checks(backend, after, control.volume) != diagnostic:
             raise BuildControlError('Diagnostic source-check authority changed during tests')

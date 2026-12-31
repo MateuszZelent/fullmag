@@ -5,8 +5,11 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tauri::ipc::CapabilityBuilder;
+use tauri::webview::Color;
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow, WebviewWindowBuilder};
 use url::Url;
+
+pub(crate) const APP_DARK_BG: Color = Color(13, 13, 22, 255);
 
 pub(crate) fn capability(label: &str, ui: &Url) -> CapabilityBuilder {
     CapabilityBuilder::new(format!("window-controls-{label}"))
@@ -43,6 +46,14 @@ impl Frames {
         };
         *ready = true;
         true
+    }
+
+    fn is_attached(&self, label: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(label)
+            == Some(&true)
     }
 
     fn timed_out(&self, label: &str) -> bool {
@@ -93,10 +104,60 @@ fn initial_size<R: Runtime>(app: &AppHandle<R>) -> (f64, f64) {
         .unwrap_or((1200.0, 760.0))
 }
 
+pub(crate) fn arm_watchdog<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if app.state::<Frames>().is_attached(label) {
+        return;
+    }
+    let owner = app.clone();
+    let key = label.to_owned();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        if owner.state::<Frames>().timed_out(&key) {
+            if let Some(window) = owner.get_webview_window(&key) {
+                let _ = window.set_decorations(true);
+            }
+        }
+    });
+}
+
+pub(crate) fn reveal_owned_window<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+) -> Result<(), String> {
+    let window = app
+        .get_webview_window(label)
+        .ok_or_else(|| format!("Window {label} is unavailable"))?;
+    // Keep the GTK decoration order invariant: the window was built `visible(false)`
+    // with `decorations(false)`, so maximizing before `show()` prevents X11 from
+    // reserving space for a title bar.
+    let _ = window.maximize();
+    window.show().map_err(|error| error.to_string())?;
+    let _ = window.set_focus();
+    arm_watchdog(app, label);
+    Ok(())
+}
+
 pub(crate) fn build<'a, R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'a, R, M>,
     app: &AppHandle<R>,
     owned_label: Option<&str>,
+) -> tauri::Result<WebviewWindow<R>> {
+    build_with_options(builder, app, owned_label, false)
+}
+
+pub(crate) fn build_hidden<'a, R: Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+    app: &AppHandle<R>,
+    owned_label: Option<&str>,
+) -> tauri::Result<WebviewWindow<R>> {
+    build_with_options(builder, app, owned_label, true)
+}
+
+fn build_with_options<'a, R: Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+    app: &AppHandle<R>,
+    owned_label: Option<&str>,
+    defer_show: bool,
 ) -> tauri::Result<WebviewWindow<R>> {
     #[cfg(target_os = "linux")]
     let (width, height) = {
@@ -111,19 +172,33 @@ pub(crate) fn build<'a, R: Runtime, M: Manager<R>>(
     let builder = builder
         .inner_size(width, height)
         .min_inner_size(width.min(800.0), height.min(600.0))
+        .background_color(APP_DARK_BG)
         .center();
     let Some(label) = owned_label else {
+        let builder = if defer_show {
+            builder.visible(false)
+        } else {
+            builder
+        };
         return builder.build();
     };
     let frames = app.state::<Frames>();
     frames.start(label);
-    // Tao on GTK maps visible windows before setting their decorations.
-    // Delay the first map until the frame is configured so X11 doesn't
-    // reserve space for a title bar when maximizing.
-    #[cfg(target_os = "linux")]
-    let builder = builder.visible(false);
-    #[cfg(not(target_os = "linux"))]
-    let builder = builder.maximized(true);
+    let builder = if defer_show {
+        builder.visible(false)
+    } else {
+        // Tao on GTK maps visible windows before setting their decorations.
+        // Delay the first map until the frame is configured so X11 doesn't
+        // reserve space for a title bar when maximizing.
+        #[cfg(target_os = "linux")]
+        {
+            builder.visible(false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            builder.maximized(true)
+        }
+    };
     let window = builder
         .decorations(false)
         .build()
@@ -135,26 +210,19 @@ pub(crate) fn build<'a, R: Runtime, M: Manager<R>>(
             owner.state::<Frames>().forget(&key);
         }
     });
-    #[cfg(target_os = "linux")]
-    if let Err(error) = window.maximize().and_then(|_| window.show()) {
-        frames.forget(label);
-        let _ = window.destroy();
-        return Err(error);
-    }
-    let owner = app.clone();
-    let key = label.to_owned();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        if owner.state::<Frames>().timed_out(&key) {
-            if let Some(window) = owner.get_webview_window(&key) {
-                let _ = window.set_decorations(true);
-            }
+    if !defer_show {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = window.maximize().and_then(|_| window.show()) {
+            frames.forget(label);
+            let _ = window.destroy();
+            return Err(error);
         }
-    });
+        arm_watchdog(app, label);
+    }
     Ok(window)
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Action {
     Attach,
@@ -163,6 +231,9 @@ pub(crate) enum Action {
     ToggleMaximize,
     Minimize,
     Close,
+    #[serde(rename = "startup_stage", alias = "startup-stage")]
+    StartupStage,
+    Reveal,
 }
 
 #[derive(Serialize)]
@@ -175,11 +246,27 @@ pub(crate) struct WindowState {
 pub(crate) async fn desktop_window(
     window: WebviewWindow,
     action: Action,
+    stage: Option<String>,
+    progress: Option<u8>,
+    label: Option<String>,
 ) -> Result<Option<WindowState>, String> {
-    apply(&window, action).map_err(|error| error.to_string())
+    apply(
+        &window,
+        action,
+        stage.as_deref(),
+        progress,
+        label.as_deref(),
+    )
+    .map_err(|error| error.to_string())
 }
 
-fn apply(window: &WebviewWindow, action: Action) -> tauri::Result<Option<WindowState>> {
+fn apply(
+    window: &WebviewWindow,
+    action: Action,
+    stage: Option<&str>,
+    progress: Option<u8>,
+    label: Option<&str>,
+) -> tauri::Result<Option<WindowState>> {
     match action {
         Action::Attach => {
             let maximized = window.is_maximized()?;
@@ -205,6 +292,20 @@ fn apply(window: &WebviewWindow, action: Action) -> tauri::Result<Option<WindowS
         Action::Minimize => window.minimize()?,
         // The script supervisor can veto CloseRequested until the user confirms.
         Action::Close => window.close()?,
+        Action::StartupStage => {
+            if window.label() == "main" {
+                if let Some(controller) = window.try_state::<crate::splash::SplashController>() {
+                    controller.report_frontend_stage(window.app_handle(), stage, progress, label);
+                }
+            }
+        }
+        Action::Reveal => {
+            if window.label() == "main" {
+                if let Some(controller) = window.try_state::<crate::splash::SplashController>() {
+                    controller.reveal_main(window.app_handle());
+                }
+            }
+        }
     }
     Ok(None)
 }
@@ -242,9 +343,27 @@ mod tests {
             "toggle-maximize",
             "minimize",
             "close",
+            "startup_stage",
+            "startup-stage",
+            "reveal",
         ] {
-            assert!(serde_json::from_value::<Action>(serde_json::json!(name)).is_ok());
+            assert!(
+                serde_json::from_value::<Action>(serde_json::json!(name)).is_ok(),
+                "expected action {name} to parse"
+            );
         }
+        assert_eq!(
+            serde_json::from_value::<Action>(serde_json::json!("startup_stage")).unwrap(),
+            Action::StartupStage
+        );
+        assert_eq!(
+            serde_json::from_value::<Action>(serde_json::json!("startup-stage")).unwrap(),
+            Action::StartupStage
+        );
+        assert_eq!(
+            serde_json::from_value::<Action>(serde_json::json!("reveal")).unwrap(),
+            Action::Reveal
+        );
         for other in ["destroy", "eval", "set-url", "fullscreen", "open", "exit"] {
             assert!(serde_json::from_value::<Action>(serde_json::json!(other)).is_err());
         }
@@ -259,14 +378,17 @@ mod tests {
         let frames = Frames::default();
         frames.start("main");
         frames.start("script-run-512");
+        assert!(!frames.is_attached("main"));
         assert!(!frames.attach("external"));
         assert!(frames.attach("main"));
+        assert!(frames.is_attached("main"));
         assert!(!frames.timed_out("main"));
         assert!(frames.attach("main"));
         assert!(frames.timed_out("script-run-512"));
         assert!(!frames.attach("script-run-512"));
         assert!(!frames.timed_out("script-run-512"));
         frames.forget("main");
+        assert!(!frames.is_attached("main"));
         assert!(!frames.attach("main"));
         frames.start("closed-while-loading");
         frames.forget("closed-while-loading");

@@ -1083,22 +1083,13 @@ def _ensure_managed_link(link: Path, target: Path, name: str) -> None:
     _assert_no_links(link.parent, f"{name} parent")
     _assert_no_links(target, f"{name} target")
     try:
-        metadata = link.lstat()
+        link.lstat()
     except FileNotFoundError:
         try:
             link.symlink_to(target, target_is_directory=True)
         except OSError as error:
             _fail(f"cannot create managed frontend link {name}: {error}")
-        metadata = link.lstat()
-    if not stat.S_ISLNK(metadata.st_mode):
-        _fail(f"managed frontend path is not a symlink: {link}")
-    try:
-        resolved_link = link.resolve(strict=True)
-        resolved_target = target.resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        _fail(f"cannot resolve managed frontend link {name}: {error}")
-    if resolved_link != resolved_target:
-        _fail(f"managed frontend link mismatch: {link} -> {resolved_link}; expected {resolved_target}")
+    _validate_managed_link(link, target, name)
 
 
 def _ensure_node_modules_layout(inputs: DevelopmentInputs) -> Path:
@@ -1150,12 +1141,13 @@ def _validate_managed_link(link: Path, target: Path, name: str) -> None:
     if not stat.S_ISLNK(metadata.st_mode):
         _fail(f"managed frontend path is not a symlink: {link}")
     try:
+        literal = os.readlink(link)
         resolved_link = link.resolve(strict=True)
         resolved_target = target.resolve(strict=True)
     except (OSError, RuntimeError) as error:
         _fail(f"cannot resolve managed frontend link {name}: {error}")
-    if resolved_link != resolved_target:
-        _fail(f"managed frontend link mismatch: {link} -> {resolved_link}; expected {resolved_target}")
+    if literal != str(target) or resolved_link != resolved_target:
+        _fail(f"managed frontend link mismatch: {link} -> {literal}; expected {target}")
 
 
 def _validate_managed_frontend_layout(inputs: DevelopmentInputs) -> None:
@@ -2289,21 +2281,42 @@ def _next_binary(inputs: DevelopmentInputs) -> Path:
     return binary
 
 
+def _dependency_fingerprint(inputs: DevelopmentInputs, versions: Mapping[str, str]) -> str:
+    """Bind the install to the frozen dependency inputs and effective package manager."""
+    manifest = inputs.manifest
+    names = manifest.get("dependency_seed_files", [])
+    if not isinstance(names, list) or not all(isinstance(item, str) for item in names):
+        _fail("invalid dependency seed file inventory")
+    selected = REQUIRED_SEED_RELATIVES.union(names)
+    pinned = {seed.relative: seed.sha256 for seed in inputs.files if seed.relative in selected}
+    if selected != set(pinned):
+        _fail("missing pinned dependency seed file")
+    return _manifest_digest({
+        "schema": "fullmag.frontend-install.v1",
+        "files": pinned,
+        "dependency_seed_sha256": manifest.get("dependency_seed_sha256"),
+        "toolpins_sha256": manifest.get("toolpins_sha256"),
+        "cache_key": manifest.get("frontend_cache_key"),
+        "tool_versions": dict(versions),
+        "command": _pnpm_install_command(inputs),
+    })
+
+
 def _dependency_tree_ready(inputs: DevelopmentInputs) -> bool:
     """Require a real state-owned dependency tree before trusting its receipt."""
 
     _require_real_directory(inputs.workspace_root / "node_modules", "workspace node_modules")
     app_root = inputs.workspace_root / "apps" / "control-room"
     _require_real_directory(app_root / "node_modules", "Control Room node_modules")
+    virtual_store = inputs.workspace_root / "node_modules" / ".pnpm"
+    if virtual_store.is_symlink():
+        _fail("pnpm virtual store must be a state-owned directory")
     binary = app_root / NEXT_RELATIVE
     try:
         binary.lstat()
     except FileNotFoundError:
         return False
     _next_binary(inputs)
-    virtual_store = inputs.workspace_root / "node_modules" / ".pnpm"
-    if virtual_store.is_symlink():
-        _fail("pnpm virtual store must be a state-owned directory")
     try:
         installed = _bounded_bytes(virtual_store / "lock.yaml", "installed pnpm lockfile")
     except FileNotFoundError:
@@ -2709,13 +2722,20 @@ def start(stopping_event: Any) -> FrontendHandle:
         # diagnostic copy still records whether this cache was prepared. Use
         # that history only to avoid reinstalling dependencies; ownership
         # authorization remains exclusively on the ephemeral receipt above.
-        needs_install = history is None or history.get("dependency_install") != "ready"
-        if not needs_install and not _dependency_tree_ready(inputs):
-            needs_install = True
+        fingerprint = _dependency_fingerprint(inputs, receipt["tool_versions"])
+        receipt["dependency_fingerprint"] = fingerprint
+        tree_ready = _dependency_tree_ready(inputs)
+        needs_install = (
+            history is None or history.get("dependency_install") != "ready"
+            or history.get("tool_versions") != receipt["tool_versions"]
+            or history.get("dependency_fingerprint") != fingerprint
+            or not tree_ready
+        )
+        if needs_install and history is not None:
             _write_lifecycle_log(
                 "dependency_install_reconcile",
                 status="reinstall-required",
-                reason="state-owned dependency tree is missing or differs from the frozen lockfile",
+                reason="dependency fingerprint or state-owned tree differs from the frozen install",
                 log_path=LOG_PATH,
             )
         if needs_install:

@@ -5,6 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DesktopWindowFrame } from "./DesktopWindowFrame";
 import {
+  notifyDesktopStartupStage,
+  resetDesktopStartupHandoffForTests,
+  revealDesktopWindow,
+} from "../runtime/useDesktopWindow";
+import {
   installSimulationPreparationTestDom,
   TestEvent,
   type TestElement,
@@ -26,6 +31,7 @@ describe("desktop window frame", () => {
   const names = () => buttons().map((button) => button.getAttribute("aria-label"));
 
   beforeEach(() => {
+    resetDesktopStartupHandoffForTests();
     const dom = installSimulationPreparationTestDom();
     restore = dom.restore;
     container = dom.document.createElement("div");
@@ -46,6 +52,7 @@ describe("desktop window frame", () => {
 
   afterEach(async () => {
     await act(async () => root.unmount());
+    resetDesktopStartupHandoffForTests();
     restore();
   });
 
@@ -211,5 +218,56 @@ describe("desktop window frame", () => {
     expect(document.activeElement).toBe(keys[2]);
     await act(async () => press(2, "Home"));
     expect(document.activeElement).toBe(keys[0]);
+  });
+
+  it("forwards desktop startup stages and reveals the desktop window once (idempotently)", async () => {
+    await notifyDesktopStartupStage("mounting-ui", 80, "Mounting Control Room…");
+    await notifyDesktopStartupStage("loading-ui");
+    await revealDesktopWindow();
+    await revealDesktopWindow();
+    // Late startup stages after reveal are suppressed.
+    await notifyDesktopStartupStage("mounting-ui", 90, "Ignored after reveal");
+
+    expect(invoke.mock.calls).toEqual([
+      [
+        "desktop_window",
+        {
+          action: "startup_stage",
+          stage: "mounting-ui",
+          progress: 80,
+          label: "Mounting Control Room…",
+        },
+      ],
+      [
+        "desktop_window",
+        {
+          action: "startup_stage",
+          stage: "loading-ui",
+        },
+      ],
+      ["desktop_window", { action: "reveal" }],
+    ]);
+  });
+
+  it("treats startup_stage and reveal as safe no-ops outside a top-level Tauri window", async () => {
+    delete window.__TAURI__;
+    await expect(notifyDesktopStartupStage("mounting-ui", 80)).resolves.toBeUndefined();
+    await expect(revealDesktopWindow()).resolves.toBeUndefined();
+    expect(invoke).not.toHaveBeenCalled();
+
+    Object.assign(window, {
+      top: {},
+      __TAURI__: { core: { invoke } },
+    });
+    await expect(notifyDesktopStartupStage("mounting-ui", 80)).resolves.toBeUndefined();
+    await expect(revealDesktopWindow()).resolves.toBeUndefined();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("swallows host rejections when older desktop hosts do not implement startup_stage or reveal", async () => {
+    invoke.mockRejectedValue(new Error("unknown action"));
+    await expect(notifyDesktopStartupStage("mounting-ui", 80)).resolves.toBeUndefined();
+    await expect(revealDesktopWindow()).resolves.toBeUndefined();
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 });

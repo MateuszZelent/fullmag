@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 MAX_U64 = (1 << 64) - 1
+CUDSS_METHOD = "gpu_sparse_direct_cudss"
+CUDSS_POISSON_SOURCE = "exported_poisson_demag_sparse_blocks_cudss"
 
 
 def nonnegative_float_env(name: str, default: float) -> float:
@@ -453,16 +455,97 @@ def manifest_completed_frequency_point_count(manifest: dict) -> object:
     return diagnostics.get("completed_frequency_count")
 
 
-def require_excitation_provenance(point: dict, point_name: str) -> None:
+def require_response_resources(manifest: dict, interrupted: bool) -> None:
+    """Owned manifests retain artifact paths and clear aliases of the current session."""
+    resources = manifest.get("resources")
+    if not isinstance(resources, dict):
+        raise SystemExit("manifest.resources must be an object")
+    owned = "runtime_id" in manifest
+    if owned:
+        artifacts = manifest.get("artifacts")
+        if not isinstance(artifacts, dict):
+            raise SystemExit("manifest.artifacts must be an object")
+        for key in ("session_id", "run_id", "stage_id", "runtime_id"):
+            identity = require_non_empty_string(manifest.get(key), f"manifest.{key}")
+            token = identity.strip().lower()
+            if (token in ("current", "runtime:not_provided", "native-validation")
+                    or token.endswith(":current") or not identity.isprintable()):
+                raise SystemExit(f"manifest.{key} must name an exact artifact owner")
+        for version in ("v1", "v2"):
+            key = f"response_sweep_{version}_path"
+            require_equal(
+                artifacts.get(key), f"response/magnetic_response_sweep.{version}.json",
+                f"manifest.artifacts.{key}",
+            )
+    for key, route in (
+        ("response_sweep_resource_key", "magnetic-sweep"),
+        ("response_diagnostics_resource_key", "diagnostics/solver.v1"),
+        ("response_progress_resource_key", "progress.v1"),
+        ("response_cancel_requested_resource_key", "cancel-requested.v1" if interrupted else None),
+    ):
+        if route is not None and key not in resources:
+            raise SystemExit(f"manifest.resources.{key} is missing")
+        expected = None
+        if not owned and route is not None:
+            expected = f"/v2/sessions/current/analysis/frequency-domain/response/{route}"
+        require_equal(resources.get(key), expected, f"manifest.resources.{key}")
+
+
+def require_cudss_execution(manifest: dict, diagnostics: dict, completed: int) -> None:
+    resolved = manifest["resolved_execution"]
+    require_equal(resolved.get("backend_engine_id"), "native_fem_mfem", "resolved_execution.backend_engine_id")
+    if resolved.get("production_solver") is not True:
+        raise SystemExit("manifest.resolved_execution.production_solver must be true for cuDSS")
+    requested = diagnostics.get("requested_solver_method")
+    if requested not in ("auto", "gpu_sparse_direct"):
+        raise SystemExit("diagnostics.requested_solver_method does not admit cuDSS")
+    manifest_diagnostics = manifest.get("diagnostics")
+    if not isinstance(manifest_diagnostics, dict):
+        raise SystemExit("manifest.diagnostics must be an object")
+    for label, source in (("diagnostics", diagnostics), ("manifest.diagnostics", manifest_diagnostics)):
+        for key, expected in (
+            ("requested_solver_method", requested), ("resolved_solver_method", CUDSS_METHOD),
+            ("direct_solver_package", "nvidia_cudss"), ("matrix_type", "general_complex_f64"),
+            ("gpu_device_resident_solver", True), ("assembled_mfem_operator_solver", True),
+            ("matrix_free_solver", False), ("solver_fallback_reason", None),
+            ("symbolic_analysis_count", 1),
+        ):
+            actual = source.get(key)
+            if type(actual) is not type(expected) or actual != expected:
+                raise SystemExit(f"{label}.{key} must equal {expected!r} for cuDSS")
+        # Adaptive re-equilibration can require a second factorization.
+        count = source.get("numeric_factorization_count")
+        if type(count) is not int or count < completed:
+            raise SystemExit(f"{label}.numeric_factorization_count does not cover the sweep")
+        for key in ("estimated_peak_device_bytes", "device_budget_bytes"):
+            size = source.get(key)
+            if type(size) is not int or not 0 < size < 2**64:
+                raise SystemExit(f"{label}.{key} must be a positive uint64")
+        if source["estimated_peak_device_bytes"] > source["device_budget_bytes"]:
+            raise SystemExit(f"{label}.estimated_peak_device_bytes exceeds device_budget_bytes")
+        tolerance = require_positive_finite_number(
+            source.get("solver_relative_tolerance"), f"{label}.solver_relative_tolerance"
+        )
+        for key in ("max_magnetic_relative_residual_l2", "max_poisson_relative_residual_l2"):
+            require_non_negative_finite_number(source.get(key), f"{label}.{key}")
+            if source[key] > tolerance:
+                raise SystemExit(f"{label}.{key} exceeds solver_relative_tolerance")
+    for key in ("numeric_factorization_count", "estimated_peak_device_bytes", "device_budget_bytes",
+                "solver_relative_tolerance",
+                "max_magnetic_relative_residual_l2", "max_poisson_relative_residual_l2"):
+        require_equal(manifest_diagnostics[key], diagnostics[key], f"manifest.diagnostics.{key}")
+
+
+def require_excitation_provenance(point: dict, point_name: str, kind: str) -> None:
     provenance = point.get("excitation_provenance")
     if not isinstance(provenance, dict):
         raise SystemExit(
             "invalid frequency-domain runtime artifacts:\n"
             f"{point_name}.excitation_provenance must be an object"
         )
-    require_equal(provenance.get("kind"), "field", f"{point_name}.excitation_provenance.kind")
+    require_equal(provenance.get("kind"), kind, f"{point_name}.excitation_provenance.kind")
     phase_rad = provenance.get("phase_rad")
-    if not isinstance(phase_rad, (int, float)) or not math.isfinite(float(phase_rad)):
+    if type(phase_rad) not in (int, float) or not math.isfinite(float(phase_rad)):
         raise SystemExit(
             "invalid frequency-domain runtime artifacts:\n"
             f"{point_name}.excitation_provenance.phase_rad must be a finite number"
@@ -887,7 +970,7 @@ def require_response_series(point: dict, point_name: str) -> None:
     require_non_empty_string(point.get("residual_source"), f"{point_name}.residual_source")
 
 
-def require_response_observables(point: dict, point_name: str) -> None:
+def require_response_observables(point: dict, point_name: str, *, rf_phase: str | None) -> None:
     require_complex_pair_list(point.get("susceptibility_tensor"), f"{point_name}.susceptibility_tensor")
     provenance = point.get("susceptibility_tensor_provenance")
     if not isinstance(provenance, dict):
@@ -903,23 +986,28 @@ def require_response_observables(point: dict, point_name: str) -> None:
     )
     susceptibility_kind = provenance.get("kind")
     weighted = provenance.get("basis") == "applied_field_a_per_m"
-    if weighted:
+    tangent_rf = rf_phase is not None and provenance.get("basis") == "local_tangent_h_rf"
+    if tangent_rf or weighted:
+        basis = "local_tangent_h_rf" if tangent_rf else "applied_field_a_per_m"
         require_equal(susceptibility_kind, "drive_projected_si_susceptibility", f"{point_name}.projection.kind")
         require_equal(provenance.get("component_pair_count"), 1, f"{point_name}.projection.component_pair_count")
         require_equal(provenance.get("volume_weighted"), True, f"{point_name}.projection.volume_weighted")
-        require_equal(provenance.get("spatial_reduction"), "magnetic_lumped_mass", f"{point_name}.projection.spatial_reduction")
-    elif provenance.get("volume_weighted") or provenance.get("spatial_reduction") is not None:
-        raise SystemExit(f"{point_name}.legacy susceptibility has unexpected magnetic weights")
+        reduction = None if tangent_rf else "magnetic_lumped_mass"
+        require_equal(provenance.get("spatial_reduction"), reduction, f"{point_name}.projection.spatial_reduction")
+    else:
+        basis = "local_tangent_drive"
+        if provenance.get("volume_weighted") or provenance.get("spatial_reduction") is not None:
+            raise SystemExit(f"{point_name}.legacy susceptibility has unexpected magnetic weights")
     if susceptibility_kind == "drive_projected_si_susceptibility":
         require_expected(
             {
                 f"{point_name}.susceptibility_tensor_provenance.basis": (
                     provenance.get("basis"),
-                    "applied_field_a_per_m" if weighted else "local_tangent_drive",
+                    basis,
                 ),
                 f"{point_name}.susceptibility_tensor_provenance.response_quantity": (
                     provenance.get("response_quantity"),
-                    "delta_M_over_h_drive",
+                    "delta_M_over_h_rf" if tangent_rf else "delta_M_over_h_drive",
                 ),
                 f"{point_name}.susceptibility_tensor_provenance.response_units": (
                     provenance.get("response_units"),
@@ -939,7 +1027,8 @@ def require_response_observables(point: dict, point_name: str) -> None:
                 ),
                 f"{point_name}.susceptibility_tensor_provenance.normalization": (
                     provenance.get("normalization"),
-                    "sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))" if weighted
+                    "sum(w*Ms*q*conj(h_rf))/sum(w*abs(h_rf)^2)" if tangent_rf
+                    else "sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))" if weighted
                     else "sum(Ms*response*conj(drive))/sum(abs(drive)^2)",
                 ),
             }
@@ -999,17 +1088,24 @@ def require_response_observables(point: dict, point_name: str) -> None:
         "mu0_ms_factor_applied" in absorbed_provenance or absorbed_provenance["ms_factor_applied"] is not False
     ):
         raise SystemExit(f"{point_name}.absorbed_power_density_provenance has ambiguous Ms factors")
-    if weighted != (absorbed_kind == "volume_averaged_absorbed_power_density"):
+    if (weighted != (absorbed_kind == "volume_averaged_absorbed_power_density")
+            or tangent_rf != (absorbed_kind == "physical_absorbed_power_density")):
         raise SystemExit(f"{point_name}.susceptibility and absorption use different magnetic measures")
-    if weighted:
+    if weighted or tangent_rf:
         require_equal(absorbed_provenance.get("ms_source"), provenance["ms_source"], f"{point_name}.power.ms_source")
-        require_equal(absorbed_provenance.get("spatial_reduction"), "magnetic_lumped_mass", f"{point_name}.power.spatial_reduction")
-    if absorbed_kind in {"drive_projected_absorbed_power_density", "volume_averaged_absorbed_power_density"}:
+        reduction = "volume_weighted_average" if tangent_rf else "magnetic_lumped_mass"
+        require_equal(absorbed_provenance.get("spatial_reduction"), reduction, f"{point_name}.power.spatial_reduction")
+    if tangent_rf:
+        require_equal(absorbed_provenance.get("phase_convention"), rf_phase, f"{point_name}.power.phase_convention")
+    if absorbed_kind in {
+        "drive_projected_absorbed_power_density", "volume_averaged_absorbed_power_density",
+        "physical_absorbed_power_density",
+    }:
         require_expected(
             {
                 f"{point_name}.absorbed_power_density_provenance.basis": (
                     absorbed_provenance.get("basis"),
-                    "applied_field_a_per_m" if weighted else "local_tangent_drive",
+                    basis,
                 ),
                 f"{point_name}.absorbed_power_density_provenance.physical_power_density": (
                     absorbed_provenance.get("physical_power_density"),
@@ -1029,7 +1125,8 @@ def require_response_observables(point: dict, point_name: str) -> None:
                 ),
                 f"{point_name}.absorbed_power_density_provenance.normalization": (
                     absorbed_provenance.get("normalization"),
-                    "-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)" if weighted
+                    "-0.5*conv_sign*mu0*omega*imag(sum(w*Ms*q*conj(h_rf)))/sum(w)" if tangent_rf
+                    else "-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)" if weighted
                     else "0.5*mu0*omega*volume_integral(imag(conj(h_drive)*delta_m*Ms))/magnetic_volume",
                 ),
                 f"{point_name}.absorbed_power_density_provenance.volume_weighted": (
@@ -3180,13 +3277,8 @@ def require_floquet_airbox_gpu_unavailable_boundary(
             )
 
 
-def require_periodic_airbox_cpu_demag_solved_boundary(
-    root: Path,
-    *,
-    diagnostics: dict,
-    manifest: dict,
-    expected_execution_lane: str = "production_cpu",
-    require_frequency_point_artifacts: bool = True,
+def require_periodic_gmres_diagnostics(
+    root: Path, diagnostics: dict, manifest_diagnostics: dict, schur_coupled_block: bool
 ) -> None:
     progress = load_json(root / "response/progress.v1.json")
     iteration_budget = require_positive_integer(
@@ -3196,157 +3288,10 @@ def require_periodic_airbox_cpu_demag_solved_boundary(
     frequency_count = require_positive_integer(
         progress.get("total_frequency_points"), "progress.total_frequency_points"
     )
-    manifest_diagnostics = manifest.get("diagnostics")
-    if not isinstance(manifest_diagnostics, dict):
-        raise SystemExit(
-            "invalid frequency-domain runtime artifacts:\n"
-            "manifest.diagnostics must be an object"
-        )
-    physics = manifest.get("physics")
-    if not isinstance(physics, dict):
-        raise SystemExit(
-            "invalid frequency-domain runtime artifacts:\n"
-            "manifest.physics must be an object"
-        )
-    resolved_execution = manifest.get("resolved_execution")
-    if not isinstance(resolved_execution, dict):
-        raise SystemExit(
-            "invalid frequency-domain runtime artifacts:\n"
-            "manifest.resolved_execution must be an object"
-        )
-    capabilities = manifest.get("capabilities")
-    if not isinstance(capabilities, dict):
-        raise SystemExit(
-            "invalid frequency-domain runtime artifacts:\n"
-            "manifest.capabilities must be an object"
-        )
-    schur_coupled_block = (
-        diagnostics.get("periodic_airbox_coupled_block_solver") is True
-        or manifest_diagnostics.get("periodic_airbox_coupled_block_solver") is True
-        or resolved_execution.get("periodic_airbox_coupled_block_solver") is True
-    )
-    expected_operator_field = (
-        "dynamic_demag_operator_source"
-        if schur_coupled_block
-        else "demag_tangent_operator_source"
-    )
-    expected_operator_source = (
-        "matrix_free_mfem_demag_phi_consistency_schur_provider"
-        if schur_coupled_block
-        else "matrix_free_demag_tangent_provider"
-    )
-    expected_dynamic_demag_matrix_form = (
-        "schur_phi_consistency_provider" if schur_coupled_block else "magnetic_only"
-    )
     expected_residual_partition_status = (
         "magnetic_schur_phi_consistency_provider"
         if schur_coupled_block
         else "magnetic_only_demag_tangent_provider"
-    )
-    expected = {
-        "diagnostics.requested_execution_lane": (
-            diagnostics.get("requested_execution_lane"),
-            expected_execution_lane,
-        ),
-        "diagnostics.resolved_execution_lane": (
-            diagnostics.get("resolved_execution_lane"),
-            expected_execution_lane,
-        ),
-        "diagnostics.validation_fallback_used": (
-            diagnostics.get("validation_fallback_used"),
-            False,
-        ),
-        "diagnostics.periodic_airbox_coupled_block_solver": (
-            diagnostics.get("periodic_airbox_coupled_block_solver"),
-            schur_coupled_block,
-        ),
-        "diagnostics.mfem_coupled_block_assembly": (
-            diagnostics.get("mfem_coupled_block_assembly"),
-            False,
-        ),
-        f"diagnostics.{expected_operator_field}": (
-            diagnostics.get(expected_operator_field),
-            expected_operator_source,
-        ),
-        "diagnostics.dynamic_demag_matrix_form": (
-            diagnostics.get("dynamic_demag_matrix_form"),
-            expected_dynamic_demag_matrix_form,
-        ),
-        "diagnostics.requested_magnetostatic_bc": (
-            diagnostics.get("requested_magnetostatic_bc"),
-            "periodic_airbox_k0",
-        ),
-        "diagnostics.resolved_magnetostatic_bc": (
-            diagnostics.get("resolved_magnetostatic_bc"),
-            "periodic_airbox_k0",
-        ),
-        "manifest.resolved_execution.requested_execution_lane": (
-            resolved_execution.get("requested_execution_lane"),
-            expected_execution_lane,
-        ),
-        "manifest.resolved_execution.resolved_execution_lane": (
-            resolved_execution.get("resolved_execution_lane"),
-            expected_execution_lane,
-        ),
-        f"manifest.diagnostics.{expected_operator_field}": (
-            manifest_diagnostics.get(expected_operator_field),
-            expected_operator_source,
-        ),
-        "manifest.diagnostics.dynamic_demag_matrix_form": (
-            manifest_diagnostics.get("dynamic_demag_matrix_form"),
-            expected_dynamic_demag_matrix_form,
-        ),
-        "manifest.resolved_execution.dynamic_demag_matrix_form": (
-            resolved_execution.get("dynamic_demag_matrix_form"),
-            expected_dynamic_demag_matrix_form,
-        ),
-        "manifest.capabilities.dynamic_demag_matrix_form": (
-            capabilities.get("dynamic_demag_matrix_form"),
-            expected_dynamic_demag_matrix_form,
-        ),
-        "manifest.diagnostics.periodic_airbox_coupled_block_solver": (
-            manifest_diagnostics.get("periodic_airbox_coupled_block_solver"),
-            schur_coupled_block,
-        ),
-        "manifest.diagnostics.mfem_coupled_block_assembly": (
-            manifest_diagnostics.get("mfem_coupled_block_assembly"),
-            False,
-        ),
-        "manifest.physics.spin_wave_bc.kind": (
-            physics.get("spin_wave_bc", {}).get("kind")
-            if isinstance(physics.get("spin_wave_bc"), dict)
-            else None,
-            "periodic",
-        ),
-        "manifest.physics.periodic_or_floquet": (
-            physics.get("periodic_or_floquet"),
-            True,
-        ),
-        "manifest.physics.requested_magnetostatic_bc": (
-            physics.get("requested_magnetostatic_bc"),
-            "periodic_airbox_k0",
-        ),
-        "manifest.physics.resolved_magnetostatic_bc": (
-            physics.get("resolved_magnetostatic_bc"),
-            "periodic_airbox_k0",
-        ),
-    }
-    require_expected(expected)
-    require_periodic_mesh_certificate_consistency(diagnostics, manifest_diagnostics)
-    if expected_execution_lane == "production_gpu":
-        require_gpu_periodic_airbox_poisson_provenance(diagnostics, manifest)
-        require_gpu_periodic_airbox_operator_parity_probe(diagnostics, manifest_diagnostics)
-    require_periodic_airbox_delta_phi_seam_diagnostics(
-        diagnostics,
-        "diagnostics",
-    )
-    require_periodic_airbox_delta_phi_seam_diagnostics(
-        manifest_diagnostics,
-        "manifest.diagnostics",
-    )
-    require_periodic_airbox_delta_phi_seam_diagnostics(
-        physics,
-        "manifest.physics",
     )
     exchange_edge_count = require_non_negative_integer(
         diagnostics.get("exchange_edge_count"),
@@ -3405,7 +3350,6 @@ def require_periodic_airbox_cpu_demag_solved_boundary(
             diagnostics.get(field_name),
             f"manifest.diagnostics.{field_name}",
         )
-    require_frequency_response_demag_solver_policy(diagnostics, manifest_diagnostics)
     require_residual_consistency_diagnostics(diagnostics, manifest_diagnostics)
     if preconditioner_variant not in {"none", expected_preconditioner_variant, "block_jacobi"}:
         require_equal(
@@ -3744,6 +3688,197 @@ def require_periodic_airbox_cpu_demag_solved_boundary(
                 source.get(field_name),
                 f"{source_name}.{field_name}",
             )
+
+
+def require_periodic_cudss_assembly(manifest: dict, diagnostics: dict) -> None:
+    """A direct solve exports the assembled Poisson blocks, without a GMRES probe."""
+    for label, src in (
+        ("diagnostics", diagnostics), ("manifest.diagnostics", manifest["diagnostics"]),
+        ("resolved_execution", manifest["resolved_execution"]), ("capabilities", manifest["capabilities"]),
+    ):
+        for key in ("periodic_airbox_coupled_block_solver", "mfem_coupled_block_assembly"):
+            if src.get(key) is not True:
+                raise SystemExit(f"{label}.{key} must be true for periodic cuDSS")
+        require_equal(src.get("dynamic_demag_operator_source"), CUDSS_POISSON_SOURCE,
+                      f"{label}.dynamic_demag_operator_source")
+    for label, src in (("diagnostics", diagnostics), ("manifest.diagnostics", manifest["diagnostics"])):
+        require_equal(src.get("krylov_solver"), "none", f"{label}.krylov_solver")
+        if src.get("krylov_preconditioner_applied") is not False:
+            raise SystemExit(f"{label}.krylov_preconditioner_applied must be false for periodic cuDSS")
+    for key in ("magnetic_periodic_constraint_set_count", "magnetostatic_periodic_constraint_set_count",
+                "magnetostatic_periodic_node_pair_count", "delta_m_tangent_dof_count",
+                "delta_phi_dof_count", "coupled_complex_dof_count"):
+        value = require_positive_integer(diagnostics.get(key), f"diagnostics.{key}")
+        require_equal(manifest["physics"].get(key), value, f"manifest.physics.{key}")
+    require_equal(diagnostics["coupled_complex_dof_count"],
+                  diagnostics["delta_m_tangent_dof_count"] + diagnostics["delta_phi_dof_count"],
+                  "diagnostics.coupled_complex_dof_count")
+
+
+def require_periodic_airbox_cpu_demag_solved_boundary(
+    root: Path,
+    *,
+    diagnostics: dict,
+    manifest: dict,
+    expected_execution_lane: str = "production_cpu",
+    require_frequency_point_artifacts: bool = True,
+) -> None:
+    manifest_diagnostics = manifest.get("diagnostics")
+    if not isinstance(manifest_diagnostics, dict):
+        raise SystemExit(
+            "invalid frequency-domain runtime artifacts:\n"
+            "manifest.diagnostics must be an object"
+        )
+    physics = manifest.get("physics")
+    if not isinstance(physics, dict):
+        raise SystemExit(
+            "invalid frequency-domain runtime artifacts:\n"
+            "manifest.physics must be an object"
+        )
+    resolved_execution = manifest.get("resolved_execution")
+    if not isinstance(resolved_execution, dict):
+        raise SystemExit(
+            "invalid frequency-domain runtime artifacts:\n"
+            "manifest.resolved_execution must be an object"
+        )
+    capabilities = manifest.get("capabilities")
+    if not isinstance(capabilities, dict):
+        raise SystemExit(
+            "invalid frequency-domain runtime artifacts:\n"
+            "manifest.capabilities must be an object"
+        )
+    schur_coupled_block = (
+        diagnostics.get("periodic_airbox_coupled_block_solver") is True
+        or manifest_diagnostics.get("periodic_airbox_coupled_block_solver") is True
+        or resolved_execution.get("periodic_airbox_coupled_block_solver") is True
+    )
+    expected_operator_field = (
+        "dynamic_demag_operator_source"
+        if schur_coupled_block
+        else "demag_tangent_operator_source"
+    )
+    expected_operator_source = (
+        "matrix_free_mfem_demag_phi_consistency_schur_provider"
+        if schur_coupled_block
+        else "matrix_free_demag_tangent_provider"
+    )
+    expected_dynamic_demag_matrix_form = (
+        "schur_phi_consistency_provider" if schur_coupled_block else "magnetic_only"
+    )
+    cudss = resolved_execution.get("native_backend") == "native_mfem_gpu_cudss_direct"
+    if cudss:
+        require_equal(expected_execution_lane, "production_gpu", "cuDSS periodic airbox execution lane")
+        require_periodic_cudss_assembly(manifest, diagnostics)
+        expected_operator_source = CUDSS_POISSON_SOURCE
+    expected = {
+        "diagnostics.requested_execution_lane": (
+            diagnostics.get("requested_execution_lane"),
+            expected_execution_lane,
+        ),
+        "diagnostics.resolved_execution_lane": (
+            diagnostics.get("resolved_execution_lane"),
+            expected_execution_lane,
+        ),
+        "diagnostics.validation_fallback_used": (
+            diagnostics.get("validation_fallback_used"),
+            False,
+        ),
+        "diagnostics.periodic_airbox_coupled_block_solver": (
+            diagnostics.get("periodic_airbox_coupled_block_solver"),
+            schur_coupled_block,
+        ),
+        "diagnostics.mfem_coupled_block_assembly": (
+            diagnostics.get("mfem_coupled_block_assembly"),
+            cudss,
+        ),
+        f"diagnostics.{expected_operator_field}": (
+            diagnostics.get(expected_operator_field),
+            expected_operator_source,
+        ),
+        "diagnostics.dynamic_demag_matrix_form": (
+            diagnostics.get("dynamic_demag_matrix_form"),
+            expected_dynamic_demag_matrix_form,
+        ),
+        "diagnostics.requested_magnetostatic_bc": (
+            diagnostics.get("requested_magnetostatic_bc"),
+            "periodic_airbox_k0",
+        ),
+        "diagnostics.resolved_magnetostatic_bc": (
+            diagnostics.get("resolved_magnetostatic_bc"),
+            "periodic_airbox_k0",
+        ),
+        "manifest.resolved_execution.requested_execution_lane": (
+            resolved_execution.get("requested_execution_lane"),
+            expected_execution_lane,
+        ),
+        "manifest.resolved_execution.resolved_execution_lane": (
+            resolved_execution.get("resolved_execution_lane"),
+            expected_execution_lane,
+        ),
+        f"manifest.diagnostics.{expected_operator_field}": (
+            manifest_diagnostics.get(expected_operator_field),
+            expected_operator_source,
+        ),
+        "manifest.diagnostics.dynamic_demag_matrix_form": (
+            manifest_diagnostics.get("dynamic_demag_matrix_form"),
+            expected_dynamic_demag_matrix_form,
+        ),
+        "manifest.resolved_execution.dynamic_demag_matrix_form": (
+            resolved_execution.get("dynamic_demag_matrix_form"),
+            expected_dynamic_demag_matrix_form,
+        ),
+        "manifest.capabilities.dynamic_demag_matrix_form": (
+            capabilities.get("dynamic_demag_matrix_form"),
+            expected_dynamic_demag_matrix_form,
+        ),
+        "manifest.diagnostics.periodic_airbox_coupled_block_solver": (
+            manifest_diagnostics.get("periodic_airbox_coupled_block_solver"),
+            schur_coupled_block,
+        ),
+        "manifest.diagnostics.mfem_coupled_block_assembly": (
+            manifest_diagnostics.get("mfem_coupled_block_assembly"),
+            cudss,
+        ),
+        "manifest.physics.spin_wave_bc.kind": (
+            physics.get("spin_wave_bc", {}).get("kind")
+            if isinstance(physics.get("spin_wave_bc"), dict)
+            else None,
+            "periodic",
+        ),
+        "manifest.physics.periodic_or_floquet": (
+            physics.get("periodic_or_floquet"),
+            True,
+        ),
+        "manifest.physics.requested_magnetostatic_bc": (
+            physics.get("requested_magnetostatic_bc"),
+            "periodic_airbox_k0",
+        ),
+        "manifest.physics.resolved_magnetostatic_bc": (
+            physics.get("resolved_magnetostatic_bc"),
+            "periodic_airbox_k0",
+        ),
+    }
+    require_expected(expected)
+    require_periodic_mesh_certificate_consistency(diagnostics, manifest_diagnostics)
+    if expected_execution_lane == "production_gpu":
+        require_gpu_periodic_airbox_poisson_provenance(diagnostics, manifest)
+        if not cudss:
+            require_gpu_periodic_airbox_operator_parity_probe(diagnostics, manifest_diagnostics)
+    require_periodic_airbox_delta_phi_seam_diagnostics(
+        diagnostics,
+        "diagnostics",
+    )
+    require_periodic_airbox_delta_phi_seam_diagnostics(
+        manifest_diagnostics,
+        "manifest.diagnostics",
+    )
+    require_periodic_airbox_delta_phi_seam_diagnostics(
+        physics,
+        "manifest.physics",
+    )
+    require_frequency_response_demag_solver_policy(diagnostics, manifest_diagnostics)
+    if not cudss:
+        require_periodic_gmres_diagnostics(root, diagnostics, manifest_diagnostics, schur_coupled_block)
     for field_name in [
         "magnetic_periodic_constraint_set_count",
         "magnetostatic_periodic_constraint_set_count",
@@ -3812,7 +3947,7 @@ def require_periodic_airbox_cpu_demag_solved_boundary(
                 ),
                 f"{point_name}.demag_contribution.mfem_coupled_block_assembly": (
                     demag_contribution.get("mfem_coupled_block_assembly"),
-                    False,
+                    cudss,
                 ),
             }
         )
@@ -3853,6 +3988,19 @@ def require_periodic_airbox_cpu_demag_solved_boundary(
                 f"{point_name}.demag_contribution.unsupported_reason must be null or absent for solved periodic-airbox demag"
             )
         delta_phi_complex = demag_contribution.get("delta_phi_complex")
+        if cudss:
+            if demag_contribution.get("mfem_coupled_block_assembly") is not True:
+                raise SystemExit(f"{point_name}.demag_contribution requires assembled cuDSS blocks")
+            require_equal(demag_contribution.get("solver_model"), CUDSS_METHOD,
+                          f"{point_name}.demag_contribution.solver_model")
+            require_equal(expected_delta_m_tangent_dof_count, diagnostics["delta_m_tangent_dof_count"],
+                          f"{point_name}.delta_m_tangent_dof_count")
+            require_equal(point.get("delta_phi_dof_count"), diagnostics["delta_phi_dof_count"],
+                          f"{point_name}.delta_phi_dof_count")
+            require_equal(point.get("coupled_complex_dof_count"), diagnostics["coupled_complex_dof_count"],
+                          f"{point_name}.coupled_complex_dof_count")
+            if not isinstance(delta_phi_complex, list) or len(delta_phi_complex) != diagnostics["delta_phi_dof_count"]:
+                raise SystemExit(f"{point_name}.demag_contribution.delta_phi_complex size differs from cuDSS system")
         if delta_phi_complex is not None:
             require_complex_pair_list(
                 delta_phi_complex,
@@ -3866,11 +4014,11 @@ def require_periodic_airbox_cpu_demag_solved_boundary(
             )
         h_demag_complex = demag_contribution.get("h_demag_complex")
         if h_demag_complex is None:
-            if not schur_coupled_block:
+            if cudss or not schur_coupled_block:
                 raise SystemExit(
                     "invalid frequency-domain runtime artifacts:\n"
                     f"{point_name}.demag_contribution.h_demag_complex must be present "
-                    "for magnetic-only periodic-airbox demag tangent provider"
+                    "for this periodic-airbox demag provider"
                 )
         else:
             h_demag_pairs = require_complex_pair_list(
@@ -5157,12 +5305,6 @@ def main() -> int:
                 manifest.get("artifacts", {}).get("response_cancel_requested_v1_path"),
                 "response/cancel_requested.v1.json",
             ),
-            "manifest.resources.response_cancel_requested_resource_key": (
-                manifest.get("resources", {}).get(
-                    "response_cancel_requested_resource_key"
-                ),
-                "/v2/sessions/current/analysis/frequency-domain/response/cancel-requested.v1",
-            ),
         }
         require_expected(cancel_expected)
         require_progress_json_checkpoint(cancel_requested, "cancel_requested")
@@ -5170,11 +5312,7 @@ def main() -> int:
     expected_cancel_requested_artifact_path = (
         "response/cancel_requested.v1.json" if interrupted else None
     )
-    expected_cancel_requested_resource_key = (
-        "/v2/sessions/current/analysis/frequency-domain/response/cancel-requested.v1"
-        if interrupted
-        else None
-    )
+    require_response_resources(manifest, interrupted)
     expected_execution_lane = "production_gpu" if require_production_gpu else "production_cpu"
     expected_lane_classification = (
         "fem_gpu_production" if require_production_gpu else "fem_cpu_production"
@@ -5189,11 +5327,39 @@ def main() -> int:
         or manifest.get("diagnostics", {}).get("periodic_airbox_coupled_block_solver") is True
         or manifest.get("resolved_execution", {}).get("periodic_airbox_coupled_block_solver") is True
     )
+    cudss = manifest.get("resolved_execution", {}).get("native_backend") == "native_mfem_gpu_cudss_direct"
+    if cudss:
+        if not require_production_gpu:
+            raise SystemExit("a production CPU request cannot use the GPU cuDSS solver")
+        require_cudss_execution(manifest, diagnostics, expected_completed_frequency_points)
+    elif any(
+        source.get("resolved_solver_method") == CUDSS_METHOD
+        or source.get("requested_solver_method") == "gpu_sparse_direct"
+        or source.get("direct_solver_package") == "nvidia_cudss"
+        for source in (diagnostics, manifest.get("diagnostics", {}))
+    ):
+        raise SystemExit("manifest.resolved_execution.native_backend does not confirm cuDSS")
+    sweep_model = CUDSS_METHOD if cudss else "matrix_free_gmres"
     expected_solver_model = (
         "periodic_airbox_mfem_phi_consistency_schur"
-        if schur_coupled_block
-        else "matrix_free_gmres"
+        if schur_coupled_block and not cudss
+        else sweep_model
     )
+
+    # Raw native output predating the runner's excitation metadata uses
+    # "field" on points and "uniform_field" on the sweep.
+    excitation_kind = "field"
+    if "excitation" in manifest:
+        excitation = manifest["excitation"]
+        if not isinstance(excitation, dict):
+            raise SystemExit("manifest.excitation must be an object")
+        excitation_kind = excitation.get("kind")
+        if excitation_kind not in ("uniform_field", "spatial_rf_profile"):
+            raise SystemExit("manifest.excitation.kind is unsupported")
+        has_profile = excitation.get("has_spatial_profile")
+        if type(has_profile) is not bool or (excitation_kind == "spatial_rf_profile" and not has_profile):
+            raise SystemExit("manifest.excitation.has_spatial_profile contradicts the excitation kind")
+        require_finite_number(excitation.get("phase_rad"), "manifest.excitation.phase_rad")
 
     expected = {
         "sweep_v1.schema_version": (
@@ -5206,7 +5372,7 @@ def main() -> int:
         ),
         "sweep_v1.solver_model": (
             sweep_v1.get("solver_model"),
-            "matrix_free_gmres",
+            sweep_model,
         ),
         "sweep_v1.damping_policy": (
             sweep_v1.get("damping_policy"),
@@ -5218,11 +5384,11 @@ def main() -> int:
         ),
         "sweep_v1.matrix_layout": (
             sweep_v1.get("matrix_layout"),
-            "matrix_free_block_real",
+            "assembled_sparse_csr_complex" if cudss else "matrix_free_block_real",
         ),
         "sweep_v1.excitation_kind": (
             sweep_v1.get("excitation_kind"),
-            "uniform_field",
+            "uniform_field" if excitation_kind == "field" else excitation_kind,
         ),
         "sweep_v1.si_units.frequency": (
             sweep_v1.get("si_units", {}).get("frequency"),
@@ -5301,7 +5467,7 @@ def main() -> int:
         ),
         "diagnostics.assembled_mfem_operator_solver": (
             diagnostics.get("assembled_mfem_operator_solver"),
-            False,
+            cudss,
         ),
         "diagnostics.dense_block_real_solver": (
             diagnostics.get("dense_block_real_solver"),
@@ -5309,9 +5475,9 @@ def main() -> int:
         ),
         "diagnostics.matrix_free_solver": (
             diagnostics.get("matrix_free_solver"),
-            True,
+            not cudss,
         ),
-        "diagnostics.krylov_solver": (diagnostics.get("krylov_solver"), "gmres"),
+        "diagnostics.krylov_solver": (diagnostics.get("krylov_solver"), "none" if cudss else "gmres"),
         "diagnostics.completed_frequency_point_count": (
             diagnostics.get("completed_frequency_point_count"),
             expected_completed_frequency_points,
@@ -5349,7 +5515,7 @@ def main() -> int:
         ),
         "manifest.resolved_execution.native_backend": (
             manifest.get("resolved_execution", {}).get("native_backend"),
-            "native_mfem_matrix_free",
+            "native_mfem_gpu_cudss_direct" if cudss else "native_mfem_matrix_free",
         ),
         "manifest.resolved_execution.reference_or_production": (
             manifest.get("resolved_execution", {}).get("reference_or_production"),
@@ -5357,7 +5523,7 @@ def main() -> int:
         ),
         "manifest.resolved_execution.solver_library": (
             manifest.get("resolved_execution", {}).get("solver_library"),
-            "native_gmres",
+            "nvidia_cudss" if cudss else "native_gmres",
         ),
         "manifest.resolved_execution.solver_model": (
             manifest.get("resolved_execution", {}).get("solver_model"),
@@ -5379,10 +5545,6 @@ def main() -> int:
             manifest.get("capabilities", {}).get("validation_artifact"),
             False,
         ),
-        "manifest.resources.response_sweep_resource_key": (
-            manifest.get("resources", {}).get("response_sweep_resource_key"),
-            "/v2/sessions/current/analysis/frequency-domain/response/magnetic-sweep",
-        ),
         "manifest.artifacts.response_map_v1_path": (
             manifest.get("artifacts", {}).get("response_map_v1_path"),
             None,
@@ -5403,14 +5565,6 @@ def main() -> int:
             manifest.get("artifacts", {}).get("response_progress_v1_path"),
             "response/progress.v1.json",
         ),
-        "manifest.resources.response_diagnostics_resource_key": (
-            manifest.get("resources", {}).get("response_diagnostics_resource_key"),
-            "/v2/sessions/current/analysis/frequency-domain/response/diagnostics/solver.v1",
-        ),
-        "manifest.resources.response_progress_resource_key": (
-            manifest.get("resources", {}).get("response_progress_resource_key"),
-            "/v2/sessions/current/analysis/frequency-domain/response/progress.v1",
-        ),
         "manifest.resources.response_map_resource_key": (
             manifest.get("resources", {}).get("response_map_resource_key"),
             None,
@@ -5418,10 +5572,6 @@ def main() -> int:
         "manifest.artifacts.response_cancel_requested_v1_path": (
             manifest.get("artifacts", {}).get("response_cancel_requested_v1_path"),
             expected_cancel_requested_artifact_path,
-        ),
-        "manifest.resources.response_cancel_requested_resource_key": (
-            manifest.get("resources", {}).get("response_cancel_requested_resource_key"),
-            expected_cancel_requested_resource_key,
         ),
         "manifest.diagnostics.completed_frequency_point_count": (
             manifest_completed_frequency_point_count(manifest),
@@ -5626,6 +5776,8 @@ def main() -> int:
     if not sweep_v1_points and expected_completed_frequency_points != 0:
         raise SystemExit("invalid frequency-domain runtime artifacts:\nsweep_v1.points is empty")
     residual_sources = set()
+    require_equal(len(sweep_v1_points), expected_completed_frequency_points, "sweep_v1.points length")
+    rf_phase = manifest["physics"]["phase_convention"] if require_production_gpu or "excitation" in manifest else None
     for index, point in enumerate(sweep_v1_points):
         if not isinstance(point, dict):
             raise SystemExit(
@@ -5633,7 +5785,7 @@ def main() -> int:
                 f"sweep_v1.points[{index}] must be an object"
             )
         residual_sources.add(point.get("residual_source"))
-        require_excitation_provenance(point, f"sweep_v1.points[{index}]")
+        require_excitation_provenance(point, f"sweep_v1.points[{index}]", excitation_kind)
         require_sweep_reuse(point, f"sweep_v1.points[{index}]")
     if expected_completed_frequency_points == 0:
         if residual_sources:
@@ -5641,11 +5793,11 @@ def main() -> int:
                 "invalid frequency-domain runtime artifacts:\n"
                 "sweep_v1.points must be empty when completed_frequency_points is 0"
             )
-    elif residual_sources != {"matrix_free_gmres"}:
+    elif residual_sources != {sweep_model}:
         raise SystemExit(
             "invalid frequency-domain runtime artifacts:\n"
             f"sweep_v1 residual_source values: got {sorted(residual_sources)!r}, "
-            "expected ['matrix_free_gmres']"
+            f"expected {[sweep_model]!r}"
         )
 
     completed_count = sweep.get("completed_frequency_point_count")
@@ -5837,7 +5989,7 @@ def main() -> int:
             point_value.get("absorbed_power_density"),
             f"sweep.points[{index}].absorbed_power_density",
         )
-        require_response_observables(point_value, f"sweep.points[{index}]")
+        require_response_observables(point_value, f"sweep.points[{index}]", rf_phase=rf_phase)
         require_response_series(point_value, f"sweep.points[{index}]")
         require_sweep_reuse(point_value, f"sweep.points[{index}]")
         require_finite_number(
@@ -5859,7 +6011,12 @@ def main() -> int:
                 f"expected {expected_payload_path!r}"
             )
         require_finite_number(point_value.get("phase_rad"), f"sweep.points[{index}].phase_rad")
-        require_excitation_provenance(point_value, f"sweep.points[{index}]")
+        require_excitation_provenance(point_value, f"sweep.points[{index}]", excitation_kind)
+        # The tangent drive can include a spatial phase shift. Compare its
+        # recorded phase across copies, separately from the authored RF phase.
+        if not json_values_close(sweep_v1_points[index]["excitation_provenance"],
+                                 point_value["excitation_provenance"]):
+            raise SystemExit(f"sweep.points[{index}].excitation_provenance differs from sweep_v1")
         point_artifact = load_json(root / expected_point_path)
         require_equal(
             point_artifact.get("schema_version"),
@@ -5871,9 +6028,20 @@ def main() -> int:
             index,
             f"{expected_point_path}.frequency_index",
         )
-        require_response_observables(point_artifact, expected_point_path)
+        if cudss:
+            for key in ("requested_solver_method", "resolved_solver_method", "direct_solver_package"):
+                require_equal(point_artifact.get(key), diagnostics[key], f"{expected_point_path}.{key}")
+            if point_artifact.get("gpu_device_resident_solver") is not True:
+                raise SystemExit(f"{expected_point_path}.gpu_device_resident_solver must be true for cuDSS")
+            require_equal(point_artifact.get("solver_fallback_reason"), None, f"{expected_point_path}.solver_fallback_reason")
+            require_equal(point_artifact.get("residual_source"), CUDSS_METHOD, f"{expected_point_path}.residual_source")
+            residual = point_artifact.get("relative_residual_l2_norm")
+            require_non_negative_finite_number(residual, f"{expected_point_path}.relative_residual_l2_norm")
+            if residual > diagnostics["solver_relative_tolerance"]:
+                raise SystemExit(f"{expected_point_path}.relative_residual_l2_norm exceeds solver_relative_tolerance")
+        require_response_observables(point_artifact, expected_point_path, rf_phase=rf_phase)
         require_response_series(point_artifact, expected_point_path)
-        require_excitation_provenance(point_artifact, expected_point_path)
+        require_excitation_provenance(point_artifact, expected_point_path, excitation_kind)
         require_sweep_reuse(point_artifact, expected_point_path)
         for observable_key in [
             "angular_frequency_rad_per_s",
@@ -5990,38 +6158,47 @@ def main() -> int:
             target_sweep=sweep,
         )
 
-    if require_periodic_airbox_cpu_demag_solved or require_periodic_airbox_gpu_demag_solved:
+    # Explicit checks can demand this boundary, but a completed direct
+    # periodic solve always has to prove it, even for the generic GPU gate.
+    direct_airbox = cudss and (schur_coupled_block or expected_progress_demag_mode(manifest) == "periodic_airbox_k0")
+    if require_periodic_airbox_cpu_demag_solved or require_periodic_airbox_gpu_demag_solved or direct_airbox:
         progress_json = require_native_frequency_response_progress_observability(
             progress,
             expected_demag_mode=expected_progress_demag_mode(manifest),
             expected_converged=True,
         )
-        max_iterations = require_non_negative_integer(
-            diagnostics.get("max_iterations_for_frequency"),
-            "diagnostics.max_iterations_for_frequency",
-        )
-        iteration_budget = require_positive_integer(
-            progress.get("native_max_iterations_for_frequency"),
-            "progress.native_max_iterations_for_frequency",
-        )
-        if max_iterations > iteration_budget:
-            raise SystemExit(
-                "invalid frequency-domain runtime artifacts:\n"
-                "diagnostics.max_iterations_for_frequency must be <= "
-                "progress.native_max_iterations_for_frequency"
+        if not cudss:
+            max_iterations = require_non_negative_integer(
+                diagnostics.get("max_iterations_for_frequency"),
+                "diagnostics.max_iterations_for_frequency",
             )
-        total_iterations = require_positive_integer(
-            diagnostics.get("total_iteration_count"),
-            "diagnostics.total_iteration_count",
-        )
-        native_iteration_count = require_positive_integer(
-            progress.get("native_iteration_count"),
-            "progress.native_iteration_count",
-        )
-        if native_iteration_count > max_iterations:
-            raise SystemExit(
-                "invalid frequency-domain runtime artifacts:\n"
-                "progress.native_iteration_count must be <= diagnostics.max_iterations_for_frequency"
+            iteration_budget = require_positive_integer(
+                progress.get("native_max_iterations_for_frequency"),
+                "progress.native_max_iterations_for_frequency",
+            )
+            if max_iterations > iteration_budget:
+                raise SystemExit(
+                    "invalid frequency-domain runtime artifacts:\n"
+                    "diagnostics.max_iterations_for_frequency must be <= "
+                    "progress.native_max_iterations_for_frequency"
+                )
+            total_iterations = require_positive_integer(
+                diagnostics.get("total_iteration_count"),
+                "diagnostics.total_iteration_count",
+            )
+            native_iteration_count = require_positive_integer(
+                progress.get("native_iteration_count"),
+                "progress.native_iteration_count",
+            )
+            if native_iteration_count > max_iterations:
+                raise SystemExit(
+                    "invalid frequency-domain runtime artifacts:\n"
+                    "progress.native_iteration_count must be <= diagnostics.max_iterations_for_frequency"
+                )
+            require_equal(
+                progress_json.get("native_max_iterations_for_frequency"),
+                iteration_budget,
+                "progress.progress_json.native_max_iterations_for_frequency vs progress.native_max_iterations_for_frequency",
             )
         require_periodic_airbox_cpu_demag_solved_boundary(
             root,
@@ -6029,7 +6206,7 @@ def main() -> int:
             manifest=manifest,
             expected_execution_lane=(
                 "production_gpu"
-                if require_periodic_airbox_gpu_demag_solved
+                if require_periodic_airbox_gpu_demag_solved or direct_airbox
                 else "production_cpu"
             ),
         )

@@ -9,6 +9,35 @@ python -B scripts/test_docker_volume_preowner_probe_stop.py -v
 python -B scripts/test_backend_native_contracts.py -v
 python -B scripts/test_docker_native_contract_integration.py -v
 python -B -m unittest scripts.test_analyze_accepted_cuda_trace -v
+PYTHONPATH=scripts python -B -m unittest -v test_docker_engine_inventory
+PYTHONPATH=scripts python -B -m unittest -v test_docker_storage_inventory
+PYTHONPATH=scripts python -B -m unittest -v test_docker_group_close test_docker_group_preservation
+PYTHONPATH=scripts python -B -m unittest -v test_backend_package_metrics
+PYTHONPATH=scripts python -B -m unittest -v test_backend_package_profile
+PYTHONPATH=scripts python -B -m unittest -v test_backend_package_trial
+PYTHONPATH=scripts python -B -m unittest -v test_backend_package_aliases
+PYTHONPATH=scripts python -B -m unittest -v test_backend_dev_inputs
+PYTHONPATH=scripts python -B -m unittest -v test_docker_storage_writers test_podman_storage_readback test_podman_storage_performance
+# Desktop release targets are checkout-specific and locked through export.
+PYTHONPATH=scripts python -B -m unittest -v \
+  test_desktop_linux_podman.PodmanDesktopScriptsTests.test_target_identity_lock_image_inputs_and_volume_ownership \
+  test_desktop_linux_podman.PodmanDesktopScriptsTests.test_desktop_export_lock_covers_the_entire_container_script
+PYTHONPATH=scripts python -B -m unittest -v test_docker_toolchain_catalog
+PYTHONPATH=scripts python -B -m unittest -v test_docker_volume_verification_interrupted
+PYTHONPATH=scripts python -B -m unittest -v test_docker_nf_common_volume test_docker_boris_host_admission
+# The full GSG study uses operator-owned mesh inputs outside the git checkout.
+PYTHONPATH=scripts python -B -m unittest -v \
+  test_docker_gsg_reference \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_prepared_request_readback_rejects_replaced_compact_mesh \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_retained_host_receipt_does_not_claim_old_input_validation \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_guest_output_cannot_escape_through_an_intermediate_directory \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_lost_client_retains_pending_and_never_retries \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_absent_reap_proof_after_client_exit_retains_pending \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_missing_guest_completion_preserves_bootstrap_error_and_pending_lease
+PYTHONPATH=scripts python -B -m unittest -v test_rkky_summary
+PYTHONPATH=scripts python -B -m unittest -v test_verify_mtj_qualification
+PYTHONPATH=scripts python -B -m unittest -v test_mtj_authoring_parameter_parity
+PYTHONPATH=scripts python -B -m unittest -v test_docker_volume_cache_maintenance test_docker_worktree_images test_docker_disk_budget test_podman_admission test_podman_storage_watch
 python -B scripts/test_docker_shared_build_storage.py -v
 python -B scripts/test_backend_shared_store.py -v
 python -B scripts/test_backend_shared_integration.py -v

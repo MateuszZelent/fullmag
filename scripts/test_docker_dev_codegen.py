@@ -6,7 +6,6 @@ import hashlib
 import stat
 import os
 import shutil
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +18,170 @@ import docker_dev_codegen as codegen  # noqa: E402
 
 
 class DockerDevCodegenTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "guest probe uses Linux directory semantics")
+    def test_source_probe_refuses_borrowed_paths_and_removes_only_its_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = Path(temporary).resolve()
+            parent = fixture / "codegen-source-probe"
+            outside = fixture / "outside"
+            outside.mkdir()
+            token = "d"*32
+            sentinel = outside / token / "retained"
+            sentinel.parent.mkdir()
+            sentinel.write_bytes(b"only copy")
+            (fixture / "backend_source.py").write_text("""
+def capture_live_source_manifest(source, git, root):
+    target = root / '.fullmag-live-source' / 'manifest.json'
+    target.parent.mkdir()
+    target.write_bytes(b'{}')
+    return target
+""")
+            source = codegen.SOURCE_PROBE_SCRIPT.replace("/build/codegen-source-probe", str(parent))
+            source = source.replace('"/opt/fullmag"', repr(str(fixture)))
+            def probe():
+                return subprocess.run([sys.executable, "-B", "-c", source, token], cwd=fixture,
+                                      capture_output=True, timeout=5)
+            parent.symlink_to(outside, target_is_directory=True)
+            self.assertNotEqual(probe().returncode, 0)
+            self.assertEqual(sentinel.read_bytes(), b"only copy")
+            parent.unlink()
+            (parent / token).mkdir(parents=True)
+            borrowed = parent / token / "existing"
+            borrowed.write_bytes(b"retained")
+            self.assertNotEqual(probe().returncode, 0)
+            self.assertEqual(borrowed.read_bytes(), b"retained")
+            token = "a"*32 + "-f"
+            fresh = probe()
+            self.assertEqual(fresh.returncode, 0, fresh.stderr)
+            self.assertEqual(fresh.stdout, b"{}\n")
+            self.assertFalse((parent / token).exists())
+
+    @unittest.skipUnless(os.name == "posix", "guest staging uses Linux directory semantics")
+    def test_frontend_stage_binds_owner_and_does_not_remove_unknown_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / "stage"
+            outside = root.parent / "outside"
+            outside.mkdir()
+            token, owner = "a"*64, "b"*32
+            stage = root / token
+            source = codegen.STAGE_SCRIPT.replace("/state/development/codegen", str(root))
+            def execute(mode, filename="", key=owner, data=b"payload"):
+                return subprocess.run([sys.executable, "-B", "-c", source, token, key, mode, filename],
+                                      input=data, capture_output=True, timeout=5)
+            root.symlink_to(outside)
+            self.assertNotEqual(execute("write", "stdout.raw.json").returncode, 0)
+            self.assertFalse(list(outside.iterdir()))
+            root.unlink()
+            write = execute("write", "stdout.raw.json")
+            self.assertEqual(write.returncode, 0, write.stderr)
+            self.assertNotEqual(execute("write", "stdout.raw.json", data=b"foreign").returncode, 0)
+            self.assertEqual((stage/"stdout.raw.json").read_bytes(), b"payload")
+            self.assertEqual(execute("write", "codegen-proof.json").returncode, 0)
+            self.assertNotEqual(execute("cleanup", key="c"*32).returncode, 0)
+            generated = stage/"openapi-v2.json"
+            before = outside/"results"
+            before.write_bytes(b"retained")
+            generated.symlink_to(before)
+            self.assertNotEqual(execute("read", generated.name).returncode, 0)
+            self.assertNotEqual(execute("cleanup").returncode, 0)
+            generated.unlink()
+            generated.write_bytes(b"generated")
+            self.assertEqual(execute("read", generated.name).stdout, b"generated")
+            unknown = stage/"other"
+            unknown.write_bytes(b"foreign")
+            self.assertNotEqual(execute("cleanup").returncode, 0)
+            self.assertEqual(unknown.read_bytes(), b"foreign")
+            self.assertEqual(generated.read_bytes(), b"generated")
+            unknown.rename(outside/"other")
+            cleanup = execute("cleanup")
+            self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
+            self.assertFalse(stage.exists())
+            self.assertEqual(before.read_bytes(), b"retained")
+
+    @unittest.skipUnless(os.name == "posix", "uses Linux symlinks")
+    def test_codegen_refuses_redirected_checkout_or_control_ancestors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary).resolve()
+            outside = source/"other"
+            outside.mkdir()
+            (source/"apps").symlink_to(outside)
+            (outside/"control-room/src/kernel/api/generated").mkdir(parents=True)
+            names = ("openapi-v2.json", "openapi-v2-types.ts", "openapi-v2-client.ts", "openapi-v2-paths.ts")
+            with self.assertRaises(codegen.CodegenError):
+                codegen._output_baseline(source, names)
+            with self.assertRaises(codegen.CodegenError):
+                codegen._publish_outputs(source, dict.fromkeys(names, b"foreign"), dict.fromkeys(names))
+            control = source / "control"
+            control.mkdir()
+            (control/"backend").symlink_to(outside)
+            script = codegen.ATOMIC_CONTROL_WRITE_SCRIPT.replace("/opt/fullmag/control", str(control))
+            receipt = control/"backend/codegen/openapi-v2/last-failure.json"
+            result = subprocess.run([sys.executable, "-B", "-c", script, str(receipt)],
+                                    input=b"{}", capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((outside/"codegen").exists())
+
+    @unittest.skipUnless(os.name == "posix", "guest check uses POSIX shell")
+    def test_frontend_checks_preserve_guest_exit_and_detect_lost_transport(self):
+        def fixture(_container, argv, **_kwargs):
+            result = subprocess.run(argv, capture_output=True, timeout=5)
+            if result.returncode:
+                raise codegen.CodegenError("failed", exit_code=result.returncode, stdout=result.stdout,
+                                           stderr=result.stderr)
+            return result.stdout, result.stderr
+
+        with mock.patch.object(codegen, "_exec", side_effect=fixture):
+            stdout, stderr = codegen._run_frontend("frontend", ["/bin/echo", "ok"], confirm_exit=True)
+            self.assertEqual((stdout, stderr), (b"ok\n", b""))
+            with self.assertRaises(codegen.CodegenError) as failed:
+                codegen._run_frontend("frontend", ["/bin/sh", "-c", "echo bad >&2; exit 7"], confirm_exit=True)
+            self.assertEqual(failed.exception.stderr, b"bad\n")
+            self.assertEqual(failed.exception.exit_code, 7)
+            self.assertFalse(failed.exception.reconciliation_required)
+        with mock.patch.object(codegen, "_exec", side_effect=codegen.CodegenError("lost client", exit_code=1)):
+            with self.assertRaises(codegen.CodegenError) as unknown:
+                codegen._run_frontend("frontend", ["opaque"], confirm_exit=True)
+            self.assertTrue(unknown.exception.reconciliation_required)
+
+    def test_qa_selection_and_exec_use_the_same_engine_and_native_subpaths(self):
+        import docker_engine_inventory as inventory
+
+        binding = mock.Mock(engine="podman", prefix=["docker", "--host", "unix:///runtime/podman.sock"])
+        binding.argv.side_effect = lambda *args: [*binding.prefix, *args]
+        binding.native_argv.side_effect = lambda *args: ["podman", *args]
+        selected, identity, services = self._wsl_services()
+        document = services["backend"]
+        for mount in document["Mounts"]:
+            if mount["Type"] == "volume":
+                mount["Source"] = "/volumes/" + mount["Name"]
+            if mount["Destination"] == "/opt/fullmag/source":
+                mount["Source"] = str(selected)
+        native = json.loads(json.dumps(document))
+        next(m for m in native["Mounts"] if m["Destination"] == "/build")["SubPath"] = "private/backend"
+        with mock.patch.object(inventory, "resolve_engine", return_value=binding), inventory.engine_scope(), \
+                mock.patch.object(codegen, "_capture", return_value=(document["Id"].encode(), b"")) as capture, \
+                mock.patch.object(inventory, "_json", side_effect=[[document], [native]]) as probes:
+            self.assertEqual(codegen._docker_argv(["exec", document["Id"], "probe"]),
+                             [*binding.prefix, "exec", document["Id"], "probe"])
+            identifier, actual = codegen._running_service("project", "backend", identity, selected)
+            self.assertEqual(identifier, document["Id"])
+            self.assertIn("--no-trunc", capture.call_args.args[0])
+            self.assertEqual([call.args[0][0] for call in probes.call_args_list], ["docker", "podman"])
+            self.assertEqual(codegen._mount_for(actual, "/build")["SubPath"], "private/backend")
+
+    def test_qa_inspection_refuses_short_ids_and_conflicting_subpaths_without_fallback(self):
+        import docker_engine_inventory as inventory
+
+        binding = mock.Mock(engine="podman", prefix=["docker"])
+        with mock.patch.object(inventory, "resolve_engine", return_value=binding), inventory.engine_scope(), \
+                mock.patch.object(inventory, "_json", side_effect=inventory.EngineError("conflict")) as probes, \
+                mock.patch.object(codegen, "_capture", side_effect=AssertionError("unbound inspect")):
+            with self.assertRaises(codegen.CodegenError):
+                codegen._inspect("a" * 12)
+            probes.assert_not_called()
+            with self.assertRaisesRegex(codegen.CodegenError, "conflict"):
+                codegen._inspect("b" * 64)
+
     def test_failed_command_retains_both_streams_and_exit_code(self) -> None:
         command = [sys.executable, '-B', '-c',
                    'import sys; print("compiler diagnostic"); print("wrapper failure", file=sys.stderr); sys.exit(7)']
@@ -123,6 +286,14 @@ class DockerDevCodegenTests(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(json.loads(result.stdout)[3:],
                              ["maintain-cache","--attempt","a"*32,"--config-sha256","b"*64,"--source-root",source])
+            trial = body.replace("maintain-cache", "measure-package")
+            for profile in ("baseline-v1", "candidate-zlib-v1"):
+                result = invoke(trial + " --profile '" + profile + "'")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)[3:],
+                                 ["measure-package","--attempt","a"*32,"--config-sha256","b"*64,
+                                  "--source-root",source,"--profile",profile])
+            self.assertEqual(invoke(trial + " --profile 'arbitrary'").returncode, 2)
             for rejected in (body+"; true",body+" --max-shared-entries '1'",body.replace("a"*32,"a"*31)):
                 with self.subTest(rejected=rejected):
                     result=invoke(rejected)
@@ -171,6 +342,33 @@ class DockerDevCodegenTests(unittest.TestCase):
         self.assertTrue(codegen._source_matches(probe, backend))
         self.assertFalse(codegen._source_matches({**probe, "source_snapshot_sha256": "t" * 64}, backend))
         self.assertFalse(codegen._source_matches({**probe, "native_source_identity": {"n": 2}}, backend))
+
+    def test_codegen_can_verify_a_guest_staging_proof_without_relabelling_the_binary(self):
+        receipt_sha = "1" * 64
+        native = {"source_snapshot_sha256": "a" * 64, "source_snapshot_dirty": True}
+        backend = {"commit": "e" * 40, "snapshot": "a" * 64, "source_digest": "b" * 64,
+                   "native": native, "worktree_state": "dirty"}
+        doc = {"schema": "fullmag.docker-backend-live-source.v1", "resolved_commit": "e" * 40,
+               "source_snapshot_sha256": "c" * 64, "source_digest": "d" * 64,
+               "native_source_identity": {**native, "source_snapshot_sha256": "c" * 64}}
+        binding = {"schema": "fullmag.dev-git-index.v1", "receipt_sha256": receipt_sha,
+                   "build_snapshot": backend["snapshot"], "checkout_snapshot": doc["source_snapshot_sha256"],
+                   "manifest_sha256": codegen._sha256(codegen._canonical_json(doc))}
+        observed = codegen._canonical_json({"manifest": doc, "git_index": binding})
+        with mock.patch.object(codegen, "_exec", return_value=(observed, b"")):
+            with self.assertRaises(codegen.CodegenError):
+                codegen._probe_source("id", "abcd")
+            probe, _ = codegen._probe_source("id", "abcd", dev_index=True)
+        self.assertFalse(codegen._source_matches(probe, backend))
+        self.assertTrue(codegen._dev_source_matches(probe, backend, receipt_sha))
+        self.assertFalse(codegen._dev_source_matches(probe, backend, "2" * 64))
+        self.assertFalse(codegen._dev_source_matches({**probe, "source_digest": "3" * 64}, backend, receipt_sha))
+        self.assertFalse(codegen._dev_source_matches(probe, {**backend, "snapshot": "f" * 64}, receipt_sha))
+        proof = codegen._build_proof("project", "b", "f", probe, backend, receipt_sha,
+                                     "4" * 64, "5" * 64, b"{}", b"")
+        self.assertEqual(proof["source_identity"]["source_snapshot_sha256"], backend["snapshot"])
+        self.assertEqual(proof["source_identity"]["source_digest"], backend["source_digest"])
+        self.assertEqual(proof["git_index"]["checkout_snapshot"], doc["source_snapshot_sha256"])
 
     def test_source_probe_uses_backend_module_root(self) -> None:
         self.assertIn('sys.path.insert(0, "/opt/fullmag")', codegen.SOURCE_PROBE_SCRIPT)

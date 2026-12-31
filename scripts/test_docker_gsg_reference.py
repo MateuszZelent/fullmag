@@ -84,6 +84,9 @@ class BackendPreparationAdmissionTests(unittest.TestCase):
 
 class ManagedReferenceTests(unittest.TestCase):
     def setUp(self):
+        argv = patch.object(reference, "docker_argv", side_effect=lambda *args: ["docker", *args])
+        argv.start()
+        self.addCleanup(argv.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.selected = Path(self.temp.name)
@@ -116,6 +119,8 @@ class ManagedReferenceTests(unittest.TestCase):
         self.assertEqual(len([p for p in self.control.files if "/prepared/" in p]), 5)
         self.assertEqual(self.control.operations[0][0], "gsg-reference")
         self.assertEqual(self.control.operations[0][1]["request_sha256"], digest)
+        pins = self.control.operations[0][2]["receipt"]["retained_control_sha256"]
+        self.assertEqual(pins, {path:reference.sha(data) for path,data in self.control.files.items()})
 
     def test_preflight_requires_exact_prepared_pin(self):
         self.prepare(); self.args.mode = "preflight"; self.args.request_sha256 = "d" * 64
@@ -129,6 +134,9 @@ class ManagedReferenceTests(unittest.TestCase):
             self.assertEqual(self.execute(), 0)
         self.assertEqual(capture.call_args.args[-1], "preflight")
         attached.assert_not_called()
+        pins = self.control.operations[-1][2]["receipt"]["retained_control_sha256"]
+        preflight = reference.ROOT + "/snapshots/" + self.args.request_sha256 + "/preflight.json"
+        self.assertEqual(pins[preflight], reference.sha(self.control.files[preflight]))
 
     def test_nonzero_preflight_evaluation_refuses(self):
         _, self.args.request_sha256 = self.prepare(); self.args.mode = "preflight"
@@ -312,6 +320,9 @@ class FineManagedReferenceTests(unittest.TestCase):
             reference.make_fine_request(self.pins,self.files,canonical(changed))
 
     def setUp(self):
+        argv = patch.object(reference, "docker_argv", side_effect=lambda *args: ["docker", *args])
+        argv.start()
+        self.addCleanup(argv.stop)
         from test_run_gsg_junction_reference import fixture
         import run_gsg_junction_reference as junction
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)

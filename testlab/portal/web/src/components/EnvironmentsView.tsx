@@ -45,7 +45,6 @@ export interface EnvironmentsViewProps {
   readonly remoteStatus?: RemoteStatusResponse | null;
   readonly activeTargetCommitSha?: string | null;
   readonly canAdmin?: boolean;
-  readonly cleaningNodeId?: string | null;
   readonly evictingSlotKey?: string | null;
   readonly resettingHistory?: boolean;
   readonly selectedNode: string;
@@ -55,7 +54,6 @@ export interface EnvironmentsViewProps {
   readonly onSelectEnvironment: (envId: string) => void;
   readonly onSelectBuiltCommit?: (commitSha: string) => void;
   readonly onEvictSlot?: (slotId: string, nodeId: string) => void;
-  readonly onCleanupBuildCache?: (nodeId: string) => void;
   readonly onResetExecutionHistory?: () => void;
   readonly onRefresh: () => void;
 }
@@ -188,7 +186,6 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
   } = props;
 
   const buildsCaptionId = useId();
-  const [confirmCleanupNode, setConfirmCleanupNode] = useState<string | null>(null);
   const [confirmEvict, setConfirmEvict] = useState<{ slotId: string; nodeId: string } | null>(null);
   const [confirmResetHistory, setConfirmResetHistory] = useState(false);
 
@@ -196,13 +193,6 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
     () => buildUnifiedBuiltVersions(provisionSlots, buildInventories, remoteStatus),
     [provisionSlots, buildInventories, remoteStatus],
   );
-
-  const primaryInventory = buildInventories[0] ?? null;
-  const cleanupNodeId =
-    primaryInventory?.node_id ??
-    nodes.find((n) => n.status === "online")?.node_id ??
-    provisionSlots[0]?.node_id ??
-    null;
 
   const normalizedActiveSha = activeTargetCommitSha?.trim().toLowerCase() ?? null;
 
@@ -238,27 +228,14 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
             <PackageCheck size={17} aria-hidden="true" /> Zbudowane wersje Fullmaga i pamięć podręczna (
             {builtRows.length})
           </h2>
-          {canAdmin && buildInventories.length === 0 && cleanupNodeId && props.onCleanupBuildCache ? (
-            <button
-              type="button"
-              className="fm-button fm-button--secondary"
-              disabled={props.cleaningNodeId === cleanupNodeId}
-              data-testid="cleanup-build-cache-btn"
-              onClick={() => setConfirmCleanupNode(cleanupNodeId)}
-            >
-              <Trash2 size={14} aria-hidden="true" />
-              {props.cleaningNodeId === cleanupNodeId ? "Sprzątanie…" : "Posprzątaj cache teraz"}
-            </button>
-          ) : null}
         </div>
 
         {buildInventories.length > 0 && (
           <div className="tl-builds-metrics" data-testid="builds-storage-summary">
-            {buildInventories.map((inv, invIndex) => {
+            {buildInventories.map((inv) => {
               const pkgCount = inv.packages.length;
-              const maxVersions = inv.max_built_versions || 3;
+              const maxVersions = inv.max_built_versions;
               const overQuota = pkgCount > maxVersions;
-              const isCleaningThisNode = props.cleaningNodeId === inv.node_id;
               return (
                 <div className="tl-builds-node-bar" key={inv.node_id}>
                   <div className="tl-builds-node-bar__facts">
@@ -274,34 +251,13 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
                       className={`tl-pill ${overQuota ? "tl-pill--warn" : "tl-pill--ok"}`}
                       data-testid="builds-retention-counter"
                     >
-                      Pakiety w cache: {pkgCount} / {maxVersions} (max {maxVersions})
+                      Indeks pakietów · {pkgCount} / {maxVersions}
                     </span>
                     {inv.active_cuda_architectures && (
                       <span className="tl-pill tl-pill--mono">
                         CUDA stacji: {inv.active_cuda_architectures}
                       </span>
                     )}
-                    {canAdmin && props.onCleanupBuildCache ? (
-                      <button
-                        type="button"
-                        className="fm-button fm-button--secondary fm-button--sm"
-                        style={{ marginLeft: "auto" }}
-                        disabled={isCleaningThisNode}
-                        data-testid={
-                          invIndex === 0
-                            ? "cleanup-build-cache-btn"
-                            : `cleanup-build-cache-btn-${inv.node_id}`
-                        }
-                        onClick={() => setConfirmCleanupNode(inv.node_id)}
-                      >
-                        <Trash2 size={13} aria-hidden="true" />
-                        {isCleaningThisNode
-                          ? "Sprzątanie…"
-                          : buildInventories.length > 1
-                            ? `Posprzątaj cache (${inv.node_id})`
-                            : "Posprzątaj cache teraz"}
-                      </button>
-                    ) : null}
                   </div>
 
                   {inv.shared_volumes.length > 0 && (
@@ -335,6 +291,7 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
                       {inv.last_cleanup.evicted_package_keys.length} pakietów i{" "}
                       {inv.last_cleanup.removed_slot_images.length + inv.last_cleanup.removed_dev_tags.length} starych
                       obrazów.
+                      {inv.last_cleanup.errors.length > 0 && <span> {inv.last_cleanup.errors[0]}</span>}
                     </p>
                   )}
                 </div>
@@ -346,7 +303,7 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
         {builtRows.length === 0 ? (
           <p className="tl-builds-empty">
             Brak zbudowanych wersji Fullmaga na podłączonych stacjach. Pierwsze uruchomienie zbuduje wybrany commit i
-            automatycznie zapisze go w pamięci podręcznej (limit: 3 wersje na dysku).
+            zapisze go w pamięci podręcznej. Retencją zarządza launcher Fullmaga.
           </p>
         ) : (
           <div
@@ -674,19 +631,6 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
           <p>Nie zarejestrowano wykonawców.</p>
         )}
       </section>
-
-      <ConfirmDialog
-        open={confirmCleanupNode !== null}
-        title="Posprzątać pamięć podręczną buildów?"
-        message={`Stacja '${confirmCleanupNode ?? ""}' przytnie magazyn zbudowanych wersji do maksymalnie 3 najnowszych pakietów, usunie stare tagi obrazów slotów i nadmiar BuildKit. Wspólne cache Cargo i pnpm pozostaną nienaruszone.`}
-        confirmLabel="Posprzątaj teraz"
-        onCancel={() => setConfirmCleanupNode(null)}
-        onConfirm={() => {
-          const target = confirmCleanupNode;
-          setConfirmCleanupNode(null);
-          if (target) props.onCleanupBuildCache?.(target);
-        }}
-      />
 
       <ConfirmDialog
         open={confirmEvict !== null}

@@ -16,9 +16,12 @@ import subprocess
 import sys
 import time
 
+from docker_dev_host import docker_argv
+from docker_qa_target import QA_TARGET
+from docker_qualification import qualification, qualified_binary
 from run_mtj_qualification import (
     CONTAINER_BUILD_RECEIPT, CONTAINER_NATIVE_LIB_DIR, CONTAINER_REPO_ROOT,
-    _docker_exec, _container_sha256, ANSI_ESCAPE_RE, CARGO_SUMMARY_RE, capture_source_identity,
+    _container_sha256, ANSI_ESCAPE_RE, CARGO_SUMMARY_RE, capture_source_identity,
 )
 
 INTEGRATION = {
@@ -58,7 +61,7 @@ def single_target_summary(output: str) -> tuple[int, int, int]:
 
 
 def checked(*args: str) -> str:
-    return subprocess.check_output(args, text=True).strip()
+    return subprocess.check_output(docker_argv(*args[1:]) if args[0] == "docker" else args, text=True).strip()
 
 
 def main() -> int:
@@ -70,36 +73,26 @@ def main() -> int:
     if args.case and args.suite != "operators":
         parser.error("--case requires --suite operators")
     root = Path(__file__).resolve().parents[1]
-    config = json.loads(checked(sys.executable, "-B", str(root / "scripts/fullmag_storage.py"),
-                                "resolve", "--repo-root", str(root)))
-    project = "fullmag-worktree-" + config["worktree_id"]
-    if str(root) != config["repo_root"] or root.parent.name != "worktrees":
-        raise RuntimeError("run inside an isolated registered Fullmag worktree")
-    service = project + "-backend-1"
-    inspect = json.loads(checked("docker", "inspect", service))[0]
-    labels = inspect["Config"]["Labels"]
-    if (labels["com.docker.compose.project"] != project
-            or labels["com.docker.compose.service"] != "backend"
-            or inspect["State"].get("Health", {}).get("Status") != "healthy"):
-        raise RuntimeError("managed backend is not ready")
-    src, = [m for m in inspect["Mounts"] if m["Destination"] == CONTAINER_REPO_ROOT]
-    # Docker Desktop replaces the WSL bind path by the digest of its canonical path.
-    digest = hashlib.sha256(str(root).encode()).hexdigest()
-    if (src["RW"] or labels.get("org.fullmag.source.worktree-id") != config["worktree_id"]
-            or labels.get("com.docker.compose.project.working_dir") != str(root)
-            or (src["Source"] != str(root) and Path(src["Source"]).name != digest)):
-        raise RuntimeError(f"mismatched source mount {src['Source']}")
     identity = capture_source_identity(root)
     source = identity["source"]
     if args.source != "snapshot" and (source["git_dirty"] or args.source != source["git_sha"]):
         raise RuntimeError("expected a clean checkout at the requested revision")
+    with qualification(root, identity, "rkky", None) as session:
+        return _run_selected(root, identity, args, session)
+
+
+def _run_selected(root, identity, args, session) -> int:
+    source = identity["source"]
+    service = session.backend
+    project = session.operation["receipt"]["compose_project"]
+    pins = session.operation["receipt"]["inputs"]
     print("RKKY source", identity["source_snapshot_id"], source["git_sha"], flush=True)
     env = {
         "FULLMAG_SOURCE_GIT_COMMIT": source["git_sha"],
         "FULLMAG_SOURCE_WORKTREE_STATE": "dirty" if source["git_dirty"] else "clean",
         "FULLMAG_SOURCE_SNAPSHOT_SHA256": identity["canonical_source_snapshot_sha256"],
-        "CARGO_TARGET_DIR": "/workspace/.fullmag-build/cargo-targets/rkky",
-        "FULLMAG_CARGO_TARGET_DIR": "/workspace/.fullmag-build/cargo-targets/rkky",
+        "CARGO_TARGET_DIR": QA_TARGET,
+        "FULLMAG_CARGO_TARGET_DIR": QA_TARGET,
         "FULLMAG_FEM_LIB_DIR": CONTAINER_NATIVE_LIB_DIR,
         "FULLMAG_FDM_LIB_DIR": CONTAINER_NATIVE_LIB_DIR,
         "FULLMAG_POSTPROCESS_LIB_DIR": CONTAINER_NATIVE_LIB_DIR,
@@ -109,9 +102,6 @@ def main() -> int:
         "OMP_NUM_THREADS": "1", "FULLMAG_CPU_THREADS": "1",
         "RAYON_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
     }
-    for value in inspect["Config"]["Env"]:
-        if value == "FULLMAG_SHARED_CARGO_HOME=/opt/fullmag/shared-cargo":
-            env["CARGO_HOME"] = "/opt/fullmag/shared-cargo"
     package = json.loads(checked("docker", "exec", service, "cat", CONTAINER_BUILD_RECEIPT))
     package_source = package["native_source_identity"]
     package_sha = package_source["head_commit_full"]
@@ -129,7 +119,7 @@ def main() -> int:
                                            "co_ru_fig3.csv", "fig1a_easy_axis.csv", "fig2b_vna_fmr.csv")},
         "c04_training_sha256": hashlib.sha256((c04 / "training.json").read_bytes()).hexdigest(),
         "schema": "fullmag.rkky.development.v1", "suite": args.suite,
-        "source": identity, "project": project, "backend_image": inspect["Image"], "case": args.case,
+        "source": identity, "project": project, "backend_image": pins["image_id"], "qa_target": QA_TARGET, "case": args.case,
         "package_sha256": _container_sha256(service, CONTAINER_BUILD_RECEIPT),
         "gpu": checked("docker", "exec", service, "nvidia-smi", "--id=0",
                        "--query-gpu=name,driver_version", "--format=csv,noheader"),
@@ -144,7 +134,7 @@ def main() -> int:
     print(receipt["gpu"], project, flush=True)
 
     def invoke(cmd: list[str], *, test: bool = False) -> str:
-        proc = _docker_exec(service, cmd, workdir=CONTAINER_REPO_ROOT, env=env)
+        proc = session.execute(service, cmd, workdir=CONTAINER_REPO_ROOT, env=env)
         if proc.returncode:
             errors = proc.stderr
             if "panicked at " in errors:
@@ -277,6 +267,7 @@ def main() -> int:
             for target in targets:
                 binary, = [r["executable"] for r in artifacts if r.get("executable")
                            and r["target"]["name"] == target]
+                binary = qualified_binary(binary)
                 receipt[target] = _container_sha256(service, binary)
                 tests = [s.removesuffix(": test") for s in invoke([binary, "--list"]).splitlines()
                          if s.endswith(": test")]
@@ -303,8 +294,7 @@ def main() -> int:
             cli_matrix("check_cli_box", "PARITY_BOX ", 8)
         if not receipt["tests"]:
             raise RuntimeError("no tests selected")
-        if capture_source_identity(root)["source_snapshot_id"] != identity["source_snapshot_id"]:
-            raise RuntimeError("the checkout changed during this run")
+        session.finish(0)
         receipt["passed"] = True
         return 0
     finally:

@@ -64,6 +64,13 @@ def validate_interrupted_receipt(record, attempt, project, volume, backend, imag
     inputs = dict(scope="microlab-runner-contracts", commands=[COMMAND], container_id=backend[:12],
                   image_id=image, diagnostic_source_admission=None, runtime_qualification="NOT VERIFIED",
                   source_hashes=hashes)
+    # A previous terminal may predate QA target metadata. Only acknowledge it
+    # after checking the archived plan and the exact published bytes.
+    if not replay or "cargo_home" in record:
+        home = record.get("cargo_home")
+        require(home in ("/build/cargo", "/opt/fullmag/shared-cargo"), "Unexpected Cargo home for MicroLab QA")
+        inputs.update(backend_container_id=backend, cargo_home=home, qa_target=checks.QA_TARGET,
+                      controller_sha256=sha(checks.CHECK_SCRIPT.encode()))
     expected = dict(schema="fullmag.docker-build-operation.v1", phase="verification", attempt=attempt,
                     state="running", compose_project=project, control_volume=volume,
                     helper_container="fullmag-control-" + attempt, qualification="source tests only",
@@ -394,6 +401,13 @@ def run(args):
             require(all(mounts[key]["Name"] == control.volume and mounts[key]["RW"] is True
                         for key in ("/build", "/opt/fullmag/control")), "Backend volume changed")
             require(instance["Image"] == record["image_id"], "Original backend image changed")
+            if args.interrupted_observer:
+                from docker_dev import STORAGE_PROFILE
+                from fullmag_storage import resolve_layout
+
+                checks.admit_backend_mounts(row, control)
+                home = checks.admit_cargo_home(row, resolve_layout(selected, STORAGE_PROFILE))
+                require(record["cargo_home"] == home, "Original QA Cargo mount changed")
         services[service] = instance
     consumers = docker_capture("ps", "--all", "--quiet", "--no-trunc", "--filter",
                                "volume=" + control.volume).stdout.decode().split()

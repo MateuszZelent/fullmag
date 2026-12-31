@@ -144,6 +144,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -171,6 +173,11 @@ jobs:
 
       - name: Verify source-adjacent FMS publication on Windows
         run: cargo test -p fullmag-api --bin fullmag-api session_output_target_tests --no-fail-fast
+
+      - name: Test desktop startup and owned processes for desktop changes
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash scripts/ci/check_desktop_startup.sh
 
   generated-api-determinism:
     if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') }}
@@ -367,6 +374,9 @@ jobs:
 
       - name: Install Chromium for browser fixture smoke
         run: pnpm --dir apps/control-room exec playwright install --with-deps chromium
+
+      - name: Verify the desktop splash retry and event fallback in Chromium
+        run: node --test apps/control-room/scripts/desktop-splash.node-test.mjs
 
       - name: Setup Python for browser proof contract regressions
         uses: actions/setup-python@v7

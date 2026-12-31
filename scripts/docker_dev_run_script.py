@@ -13,6 +13,7 @@ import sys
 import time
 from typing import Any
 
+from docker_engine_inventory import EngineError, managed_engine
 from docker_build_control import ActivationWindowFull, BuildControlError, ControlOutcomeUnknown, docker_capture
 
 
@@ -349,7 +350,7 @@ def _probe_with_retry(backend_container_id: str, mode: str, **identity: str) -> 
             if value.get("state") == "observed":
                 return value
             last_error = ControlOutcomeUnknown("managed API did not confirm the pinned identity")
-        except (BuildControlError, ControlOutcomeUnknown, OSError, ValueError) as error:
+        except (BuildControlError, ControlOutcomeUnknown, EngineError, OSError, ValueError) as error:
             last_error = error
         if attempt + 1 < OBSERVER_RETRIES:
             time.sleep(0.25)
@@ -421,13 +422,14 @@ def _cancel_run(backend_container_id: str, base: dict[str, Any],
         return _result("terminal", "interrupted", 130, status=status, **base,
                        session_epoch=identity["session_epoch"],
                        request_scope_epoch=identity["request_scope_epoch"])
-    except (KeyboardInterrupt, BuildControlError, ControlOutcomeUnknown, OSError, ValueError):
+    except (KeyboardInterrupt, BuildControlError, ControlOutcomeUnknown, EngineError, OSError, ValueError):
         message = "Run cancellation could not be confirmed; check the web interface. Stop was not replayed."
         output(message)
         return _result("unknown", "cancellation_unconfirmed", 130, status="unknown",
                        **base, message=message)
 
 
+@managed_engine
 def run_script(
     repo_root: Path | str,
     script: Path | str,
@@ -482,7 +484,7 @@ def run_script(
             expected_attempt=attempt, expected_config_sha256=config_sha256,
             frontend_required=not headless,
         )
-    except (BuildControlError, OSError, ValueError) as error:
+    except (BuildControlError, EngineError, OSError, ValueError) as error:
         return _result(
             "rejected",
             "group_admission_failed",
@@ -523,7 +525,7 @@ def run_script(
             config_sha256=pins.config_sha256,
             message="API identity observation was interrupted; activation was not attempted.",
         )
-    except (BuildControlError, ControlOutcomeUnknown, OSError, ValueError):
+    except (BuildControlError, ControlOutcomeUnknown, EngineError, OSError, ValueError):
         return _result(
             "unknown",
             "api_identity_unavailable",
@@ -642,7 +644,7 @@ def run_script(
             api_instance_id=api_instance_id,
             message=_activation_error_message(error),
         )
-    except (ControlOutcomeUnknown, OSError, ValueError) as error:
+    except (ControlOutcomeUnknown, EngineError, OSError, ValueError) as error:
         return _result(
             "unknown",
             "activation_outcome_unknown",
@@ -739,7 +741,7 @@ def run_script(
                     request_scope_epoch=status_scope,
                     log_offset=log_offset,
                 )
-            except (BuildControlError, ControlOutcomeUnknown, OSError, ValueError):
+            except (BuildControlError, ControlOutcomeUnknown, EngineError, OSError, ValueError):
                 return _result(
                     "unknown",
                     "run_observation_unknown",

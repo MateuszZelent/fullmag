@@ -15,6 +15,7 @@ import subprocess
 import sys
 import uuid
 
+from docker_engine_inventory import current_engine, managed_engine
 from docker_build_control import BuildControl, BuildControlError, bounded_capture, canonical, docker_capture, toolchain_configuration
 from docker_volume_offline_reconcile import _control_raw, _read_only_control_args, _line
 from docker_volume_reconcile import fingerprint, require
@@ -104,6 +105,16 @@ def transaction_payload(attempt, records, original_receipt, proof):
              "error":"Source verification interrupted by external Docker host stop; result unavailable",
              "reconciliation":{"schema":SCHEMA, "proof_sha256":sha(canonical(proof)),
                                "native_drain":False, "solve_replayed":False}}
+    if "disk_reservation" in original_receipt:
+        pair = proof.get("containers", {})
+        require(proof.get("attempt") == attempt and proof.get("receipt_sha256") == sha(canonical(original_receipt) + b"\n")
+                and re.fullmatch("[a-f0-9]{64}", proof.get("original_helper_absence_sha256") or "")
+                and len(pair) == 2 and len(set(proof.get("consumers", []))) == 2
+                and sorted(item["id"] for item in pair.values()) == sorted(proof["consumers"])
+                and all(item["state"].get("Running") is False and item["state"].get("Status") == "exited"
+                        and item["state"].get("Pid") == 0 for item in pair.values()),
+                "Interrupted reservation lacks exact stopped consumers or helper absence")
+        final["disk_dispatch_confirmed"] = True
     raw = canonical(final) + b"\n"
     pins = {name:None if data is None else sha(data) for name,data in records.items()}
     pins.setdefault(root + "/terminal.json", None)
@@ -120,7 +131,7 @@ def _read_regular(path):
             raise RuntimeError("Linked control parent")
     if not os.path.lexists(path):
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     descriptor = os.open(path, flags)
     try:
         before = os.fstat(descriptor)
@@ -398,6 +409,32 @@ def validate_attempt_artifacts(entries, prepared=False):
     return names
 
 
+def _observed_engine(args):
+    identifier = docker_capture("info", "--format", "{{.ID}}").stdout.decode().strip()
+    binding = current_engine()
+    if binding is not None and binding.engine == "podman":
+        binding.recheck()
+        require(identifier == "podman-v1-" + binding.store_sha256, "Podman store identity differs")
+    else:
+        require(not identifier.startswith("podman-v1-"), "Podman observation requires a pinned store")
+    require(identifier == args.engine_id, "Container engine identity differs")
+    return identifier
+
+
+def _retained_pair(previous):
+    from docker_volume_dev import docker_text
+    pins = {service: previous.get(service + "_container") for service in ("backend", "frontend")}
+    require(all(isinstance(key, str) and re.fullmatch("[a-f0-9]{64}", key) for key in pins.values())
+            and len(set(pins.values())) == 2, "Two immutable retained service identities required")
+    # The compatibility inspect alone omits effective Podman volume subpaths.
+    rows = json.loads(docker_text("inspect", *pins.values()))
+    require(isinstance(rows, list) and len(rows) == 2 and all(isinstance(row, dict) for row in rows),
+            "Retained service observation is ambiguous")
+    actual = {row.get("Id"): row for row in rows}
+    require(set(actual) == set(pins.values()), "Retained service pair changed")
+    return {service: actual[key] for service, key in pins.items()}
+
+
 def observe(args, *, allowed_helper=None):
     import fullmag_storage as storage
     from docker_compose_identity import compose_project_identity
@@ -411,8 +448,7 @@ def observe(args, *, allowed_helper=None):
     helper_image = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity,helper_image)
     require(control.namespace == "" and _control_volume_exists(control), "Initial verification requires its existing root control volume")
-    engine = docker_capture("info","--format","{{.ID}}").stdout.decode().strip()
-    require(engine == args.engine_id, "Docker engine identity differs")
+    engine = _observed_engine(args)
     root = "verification/attempts/" + args.attempt
     paths = ["active",root+"/receipt.json",root+"/terminal.json",
              "verification/current.json","verification/verified.json",
@@ -431,6 +467,11 @@ def observe(args, *, allowed_helper=None):
     require(sha(original) == args.receipt_sha256, "Interrupted verification receipt CAS differs")
     receipt = json.loads(original)
     validate_receipt(receipt,args.attempt,control.project,control.volume)
+    import podman_admission as admission
+    try:
+        admission.validate_reservation(current_engine(), receipt, running=True)
+    except (RuntimeError, ValueError, OSError, TypeError, KeyError) as error:
+        raise BuildControlError("Interrupted Podman reservation differs") from error
     previous_raw = _control_raw(control,"development/attempts/"+args.development_attempt+"/terminal.json")
     require(sha(previous_raw) == args.development_terminal_sha256, "Development terminal CAS differs")
     previous = json.loads(previous_raw)
@@ -452,22 +493,19 @@ def observe(args, *, allowed_helper=None):
     environment = document["services"]["backend"]["environment"]
     validate_startup_intent(environment)
     image = inputs["image_id"]
-    actual = {}
-    for service in ("backend","frontend"):
-        identifier = previous[service+"_container"]
-        rows = json.loads(docker_capture("inspect",identifier).stdout)
-        require(len(rows)==1, "Retained service observation is ambiguous")
-        value=rows[0]
+    actual = _retained_pair(previous)
+    for service, value in actual.items():
+        identifier = previous[service + "_container"]
         validate_stopped(value,identifier,image,previous[service+"_started_at"],control.project,identity["worktree_id"])
         require(value.get("HostConfig",{}).get("RestartPolicy",{}).get("Name") == "no", "Automatic service restart remains enabled")
         from docker_volume_dev import _validate_retained_service
         image_config=json.loads(docker_capture("image","inspect",image).stdout)[0]["Config"]
         _validate_retained_service(document,value,service,image_config)
-        actual[service]=value
     require(receipt.get("container_id") == actual["backend"]["Id"][:12]
             and receipt.get("image_id") == image, "Verification backend/image differs from original development")
     consumers = _consumers(control,[value["Id"] for value in actual.values()],allowed_helper)
     helper_absence = _probe_helper_absence("fullmag-control-"+args.attempt)
+    require(helper_absence is not None, "Original verification helper remains present")
     state = storage.validate_path(Path(previous["state_root"]),layout["runtime_root"],"retained runtime state")
     store_root = state/"runs/docker-all/session-store"
     # The attempt may contain only these logs. The guest checks this inventory again under lock.
@@ -567,24 +605,62 @@ def _validate_helper(control, name, command, store_root):
     from run_managed_browser import host_path
     rows=json.loads(docker_capture("inspect",name).stdout)
     require(len(rows)==1,"Recovery helper identity is ambiguous")
-    value=rows[0];config=value.get("Config",{});host=value.get("HostConfig",{});state=value.get("State",{})
+    value = rows[0]
+    state = value.get("State", {})
     expected={**control.labels,**source_labels(control.identity),"com.docker.compose.project":control.project,
               "com.docker.compose.service":"build-control"}
-    labels=config.get("Labels",{})
-    require(value.get("Name")=="/"+name and value.get("Image")==control.image
-            and config.get("Image")==control.image and config.get("User")=="65532:65532"
-            and config.get("Entrypoint")==["/bin/bash"]
-            and config.get("Cmd")==["-euo","pipefail","-c",command]
-            and all(labels.get(key)==val for key,val in expected.items())
-            and state.get("Running") is True and type(state.get("Pid")) is int and state["Pid"]>0
-            and host.get("NetworkMode")=="none" and host.get("ReadonlyRootfs") is True
-            and host.get("Privileged") is False and "ALL" in (host.get("CapDrop") or [])
-            and not host.get("Binds") and not host.get("Tmpfs"), "Recovery helper isolation differs")
-    mounts=host.get("Mounts",[])
-    require(len(mounts)==3,"Recovery helper mount set differs")
     expected_mounts={"/control":("volume",control.volume,False,""),
                      "/store":("bind",str(store_root),True,""),
                      "/host-ledger":("volume",control.volume,True,"private/ledger")}
+    binding = current_engine()
+    podman = binding is not None and binding.engine == "podman"
+    documents = [value]
+    identifier = value.get("Id")
+    require(isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{64}", identifier)
+            and value.get("Name") == "/" + name and value.get("Image") == control.image,
+            "Recovery helper identity differs")
+    if podman:
+        from docker_engine_inventory import EngineError, _normalize, native_helper
+        peer = native_helper(binding, identifier)
+        require(peer.get("Id") == identifier and peer.get("Name") == name
+                and "sha256:" + str(peer.get("Image")).removeprefix("sha256:") == control.image
+                and peer.get("State", {}).get("Pid") == state.get("Pid")
+                and peer.get("EffectiveCaps", False) in (None, []), "Recovery helper identity or capabilities differ")
+        try:
+            _normalize(value, peer)
+        except (EngineError, KeyError, TypeError, ValueError) as error:
+            raise BuildControlError("Recovery helper mount observations conflict") from error
+        documents.append(peer)
+    for doc in documents:
+        config, host, state = doc.get("Config", {}), doc.get("HostConfig", {}), doc.get("State", {})
+        labels = config.get("Labels", {})
+        require(config.get("User") == "65532:65532" and config.get("Entrypoint") == ["/bin/bash"]
+                and config.get("Cmd") == ["-euo", "pipefail", "-c", command]
+                and all(labels.get(key) == val for key, val in expected.items())
+                and state.get("Running") is True and type(state.get("Pid")) is int and state["Pid"] > 0
+                and host.get("NetworkMode") == "none" and host.get("ReadonlyRootfs") is True
+                and host.get("Privileged") is False and not host.get("Tmpfs"), "Recovery helper isolation differs")
+        if podman:
+            binds = host.get("Binds")
+            expected_binds = {source + ":" + target for target, (_, source, _, _) in expected_mounts.items()}
+            require("no-new-privileges" in (host.get("SecurityOpt") or []) and not host.get("Mounts")
+                    and isinstance(binds, list) and len(binds) == len(expected_binds)
+                    and all(isinstance(item, str) for item in binds)
+                    and {item.rsplit(":", 1)[0] for item in binds} == expected_binds, "Podman helper binds differ")
+        else:
+            require(config.get("Image") == control.image and "ALL" in (host.get("CapDrop") or [])
+                    and not host.get("Binds"), "Recovery helper isolation differs")
+    if podman:
+        require(len(value["Mounts"]) == len(expected_mounts), "Podman helper mount set differs")
+        for mount in value["Mounts"]:
+            pin = expected_mounts.get(mount["Destination"])
+            require(pin is not None and mount["RW"] is not pin[2] and mount["Type"] == pin[0]
+                    and mount.get("SubPath", "") == pin[3]
+                    and (mount.get("Name") if pin[0] == "volume" else mount["Source"]) == pin[1],
+                    "Podman helper mount identity/mode differs")
+        return identifier
+    mounts = host.get("Mounts", [])
+    require(len(mounts) == 3, "Recovery helper mount set differs")
     for mount in mounts:
         target=mount.get("Target");expected_mount=expected_mounts.pop(target,None)
         require(expected_mount is not None,"Unexpected recovery helper mount")
@@ -602,6 +678,7 @@ def _validate_helper(control, name, command, store_root):
     return value["Id"]
 
 
+@managed_engine
 def run(args):
     validate_options(args)
     context=observe(args)
@@ -624,7 +701,8 @@ def run(args):
         helper_id=_validate_helper(probe,name,command,context["store_root"])
         fresh=observe(args,allowed_helper=helper_id)
         require(fresh["payload"]==payload,"Pinned Docker/control observations changed under recovery lock")
-        _validate_helper(probe,name,command,context["store_root"])
+        require(_validate_helper(probe,name,command,context["store_root"]) == helper_id,
+                "Recovery helper changed under the operation lock")
         process.stdin.write(b"COMMIT\n");process.stdin.flush()
         require(_line(process,timeout=60)=="COMPLETED","Recovery commit acknowledgement is unknown; records retained")
         process.stdin.close()
@@ -647,7 +725,12 @@ def validate_options(args):
         require(re.fullmatch("[0-9a-f]{64}",getattr(args,key,"")) is not None,"Invalid "+key)
     for key in ("engine_id","boot_id"):
         value=getattr(args,key,"")
-        require(str(uuid.UUID(value))==value,"Invalid "+key)
+        if key == "engine_id" and re.fullmatch("podman-v1-[0-9a-f]{64}", value):
+            continue
+        try:
+            require(str(uuid.UUID(value)) == value, "Invalid " + key)
+        except ValueError as error:
+            raise BuildControlError("Invalid " + key) from error
     require(bool(args.apply)==bool(args.expected_plan_sha256),"Apply requires exactly one preview plan digest")
     if args.expected_plan_sha256:
         require(re.fullmatch("[0-9a-f]{64}",args.expected_plan_sha256) is not None,"Invalid prepared plan digest")

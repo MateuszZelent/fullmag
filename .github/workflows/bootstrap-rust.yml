@@ -13,6 +13,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -564,6 +566,8 @@ jobs:
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::thumbnail::tests:: --no-fail-fast
           cargo test --locked -p fullmag-workspace-inspect --lib an_accepted_run_folder_is_named_after_its_results_container
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_study_worker::accepted_live_field_cadence_tests:: --no-fail-fast
+          cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker fdm_gpu_charge_ --no-fail-fast
+          cargo test --locked -p fullmag-api --bin fullmag-api fdm_gpu_charge_ --no-fail-fast
           cargo test -p fullmag-plan --lib preparation::tests::fdm_
           cargo test -p fullmag-api --bin fullmag-api docker_startup::tests
           cargo test --locked -p fullmag-api --bin fullmag-api stage_recovery --no-fail-fast
@@ -1124,3 +1128,8 @@ jobs:
           # test worker stack large enough for its nested serde traversal.
           RUST_MIN_STACK: 8388608
         run: ./scripts/ci/run_frontend3d_required_gate.sh rust-quantity-api-cli-contracts
+
+      - name: Test desktop startup and owned processes for desktop changes
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash scripts/ci/check_desktop_startup.sh

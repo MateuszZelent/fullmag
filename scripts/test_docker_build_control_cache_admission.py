@@ -125,7 +125,86 @@ def _toolchain_config(repo, *, cuda_target="86-real"):
     }
 
 
+class ComposeBuilderTests(unittest.TestCase):
+    def test_podman_client_failure_never_confirms_daemon_exit(self):
+        for code in (-9, 1, 125):
+            with self.subTest(code=code):
+                process = mock.Mock()
+                process.stdout.read1.return_value = b""
+                process.wait.return_value = code
+                operation = {"receipt": {}}
+                with mock.patch.object(control, "current_engine", return_value=mock.Mock(engine="podman")), \
+                        mock.patch.object(control, "docker_argv", return_value=["compose"]), \
+                        mock.patch.object(control.subprocess, "Popen", return_value=process):
+                    with self.assertRaises(control.ControlOutcomeUnknown):
+                        control.BuildControl.build(mock.Mock(project="task"), operation, {}, "backend")
+                self.assertTrue(operation["daemon_pending"])
+                self.assertNotEqual(operation["receipt"].get("state"), "failed-confirmed")
+
+
+    def test_only_pinned_podman_selects_the_native_build_path(self):
+        for engine in ("docker", "podman"):
+            process = mock.Mock()
+            process.stdout.read1.return_value = b""
+            process.wait.return_value = 0
+            operation = {"receipt": {}}
+            binding = mock.Mock(engine=engine)
+            with mock.patch.object(control, "current_engine", return_value=binding), \
+                    mock.patch.object(control, "docker_argv", return_value=["docker", "compose"]), \
+                    mock.patch.object(control.subprocess, "Popen", return_value=process) as start:
+                control.BuildControl.build(mock.Mock(project="task"), operation, {}, "backend")
+            self.assertIn("task", start.call_args.args[0])
+            if engine == "podman":
+                self.assertEqual(start.call_args.kwargs["env"]["COMPOSE_BAKE"], "false")
+                self.assertEqual(start.call_args.kwargs["env"]["DOCKER_BUILDKIT"], "0")
+                self.assertEqual(operation["receipt"]["image_builder"], "podman")
+            else:
+                self.assertNotIn("env", start.call_args.kwargs)
+
+
 class BuildSpaceAdmissionTests(unittest.TestCase):
+    def test_bootstrap_pins_one_engine_across_dependency_and_runtime_images(self):
+        import bootstrap_docker_toolchain as bootstrap
+        import docker_engine_inventory as engine
+
+        repo = Path(__file__).resolve().parents[1]
+        binding = mock.Mock(engine="podman")
+        seen = []
+
+        @engine.managed_engine
+        def prepare(*args, **kwargs):
+            seen.append(engine.current_engine(for_command=True))
+            return {"inputs": {"build_args": {"FULLMAG_CUDA_BASE_IMAGE": HELPER}}}
+
+        def wrappers(*args):
+            seen.append(engine.current_engine())
+
+        with mock.patch.object(engine, "resolve_engine", return_value=binding) as resolve, \
+                mock.patch("docker_dev_host.require_host"), \
+                mock.patch("docker_dev_defaults.resolve_defaults", return_value=mock.Mock(source_root=repo)), \
+                mock.patch("docker_compose_identity.compose_source_identity", return_value={}), \
+                mock.patch.object(bootstrap, "build", prepare), mock.patch.object(control, "BuildControl"), \
+                mock.patch.object(control, "build_volume_runtime_images", side_effect=wrappers):
+            self.assertEqual(bootstrap.main(["--direct-development", "--prepare-development-images"]), 0)
+        self.assertEqual(seen, [binding, binding])
+        resolve.assert_called_once_with()
+        self.assertIsNone(engine.current_engine())
+
+    def test_standalone_runtime_resolves_podman_before_fingerprinting(self):
+        import docker_engine_inventory as engine
+
+        repo = Path(__file__).resolve().parents[1]
+        binding = mock.Mock(engine="podman")
+        with mock.patch.object(engine, "resolve_engine", return_value=binding), \
+                mock.patch.object(control, "require_host"), \
+                mock.patch.object(control, "validate_host_path", return_value=repo), \
+                mock.patch.object(control, "validate_linux_mounts"), \
+                mock.patch.object(control, "runtime_context_paths", side_effect=StopAfterPrepare) as paths, \
+                self.assertRaises(StopAfterPrepare):
+            control.build_volume_runtime_images(repo, mock.Mock(), {"image_id": PARENT_IMAGE})
+        self.assertIs(paths.call_args.args[2], binding)
+        self.assertIsNone(engine.current_engine())
+
     def _run_toolchain(self, fake, *, base_present=True, inspected_image=IMAGE,
                        pull_events=None, cuda_target="86-real", installed_manifest=None):
         repo = Path(__file__).resolve().parent
@@ -269,6 +348,7 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
 
         with mock.patch.object(control, "require_host"), \
              mock.patch.object(control, "validate_host_path", return_value=repo), \
+             mock.patch.object(control, "current_engine", return_value=mock.Mock(engine="docker")), \
              mock.patch.object(control, "docker_capture", side_effect=capture), \
              mock.patch.object(bootstrap, "read_input",
                                side_effect=lambda _repo, _path: b"runtime input\n"):
@@ -309,6 +389,7 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
         with mock.patch.object(control, "require_host"), \
              mock.patch.object(control, "validate_host_path", return_value=repo), \
              mock.patch.object(control, "validate_linux_mounts"), \
+             mock.patch.object(control, "current_engine", return_value=mock.Mock(engine="docker")), \
              mock.patch.object(control, "docker_capture", side_effect=capture):
             results[first.project] = control.build_volume_runtime_images(
                 repo, first, {"image_id": PARENT_IMAGE}
@@ -511,6 +592,41 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
         expected.extend(("pull", "construct", "prepare", "helper"))
         self.assertEqual(events, expected)
 
+    @unittest.skipIf(control.os.name == "nt", "rootless Podman runs on Linux")
+    @mock.patch("podman_admission.pull", side_effect=lambda _, project, helper, spec:
+                control.compose_capture(spec, "pull", "build-control", timeout=1800))
+    def test_podman_cold_pull_and_image_build_require_graph_space_even_without_a_volume(self, pull):
+        binding = mock.Mock(engine="podman")
+        floor = control.MIN_FREE_BUILD_BYTES
+        for free, nodes, error in ((floor - 1, 1000, "32 GiB"), (floor, 0, "inode"), (floor, 1000, None)):
+            events = []
+            fake = FakeControl(receipt=None, events=events, stop_after_prepare=True)
+            graph = dict(available_bytes=free, available_inodes=nodes)
+            operation = {"receipt": {}}
+            with self.subTest(free=free, nodes=nodes), \
+                    mock.patch.object(control, "current_engine", return_value=binding), \
+                    mock.patch("docker_engine_inventory.podman_graph_capacity", return_value=graph) as probe:
+                instance = mock.Mock()
+                instance.space.return_value = {"available_bytes": floor * 2}
+                if error:
+                    with self.assertRaisesRegex(control.BuildControlError, error):
+                        self._run_toolchain(fake, base_present=False)
+                    self.assertEqual(events, [])
+                    with self.assertRaisesRegex(control.BuildControlError, error):
+                        control.BuildControl.require_build_space(instance, operation=operation)
+                else:
+                    with self.assertRaises(StopAfterPrepare):
+                        self._run_toolchain(fake, base_present=False)
+                    self.assertEqual(events[0], "pull")
+                    control.BuildControl.require_build_space(instance, operation=operation)
+                self.assertEqual(probe.call_args_list, [mock.call(binding), mock.call(binding)])
+                self.assertEqual(operation["receipt"]["filesystem_before_build"]["podman_graph_root"], graph)
+        with mock.patch.object(control, "current_engine", return_value=binding), \
+                mock.patch("docker_engine_inventory.podman_graph_capacity", return_value=graph), \
+                mock.patch.dict(control.os.environ, {"FULLMAG_DEV_SHARED_TOOLCHAIN": "0"}):
+            result, _ = self._run_toolchain(FakeControl(require_error=False), base_present=False)
+            self.assertEqual(result["podman_graph_before_pull"], graph)
+
     def test_bounded_budget_does_not_start_zero_space_lease(self):
         identity = {"project_name": "fullmag-cache-test", "worktree_id": "test"}
         with mock.patch("docker_control_namespace.resolve_namespace", return_value=None):
@@ -533,6 +649,39 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
             mock.call("version", timeout=90),
             mock.call("version", timeout=90),
         ])
+
+    def test_desktop_parent_can_refuse_a_pull_even_with_free_vm_space(self):
+        binding = mock.Mock(engine="docker", windows_desktop_id="desktop-engine")
+        response = dict(daemon_id="desktop-engine", data_disk_root=r"D:\DockerDrive\disk",
+                        filesystem="NTFS", volume_serial="volume-d", capacity_bytes=200 * 1024**3,
+                        available_bytes=1024**3)
+        with mock.patch.object(control, "current_engine", return_value=binding), \
+                mock.patch.object(control, "bounded_capture", return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps(response).encode(), b"")) as probe:
+            with self.assertRaisesRegex(control.BuildControlError, "32 GiB"):
+                control.BuildControl.assert_windows_pre_pull_space()
+            backing = control.BuildControl._windows_backing_volume()
+            self.assertEqual(backing["data_disk_root"], response["data_disk_root"])
+            space = {"available_bytes": 100 * 1024**3, "windows_backing_volume": backing}
+            self.assertEqual(control._available_space(space), 1024**3)
+            self.assertEqual(probe.call_count, 2)
+        events = []
+        with mock.patch.object(control, "current_engine", return_value=binding):
+            with self.assertRaises(StopAfterPrepare):
+                self._run_toolchain(FakeControl(events=events, stop_after_prepare=True), base_present=False)
+        self.assertEqual(events[:2], ["windows-pre-pull", "pull"])
+
+    def test_unverified_desktop_parent_never_falls_back_to_vm_space(self):
+        binding = mock.Mock(engine="docker", windows_desktop_id="desktop-engine")
+        sample = dict(daemon_id="desktop-engine", data_disk_root=r"D:\DockerDrive\disk",
+                      filesystem="NTFS", volume_serial="volume-d", capacity_bytes=256, available_bytes=128)
+        for override in (dict(daemon_id="wrong"), dict(available_bytes=True), dict(available_bytes=257),
+                         dict(available_bytes=-1), dict(volume_serial=""), dict(data_disk_root="")):
+            with self.subTest(override=override), mock.patch.object(control, "current_engine", return_value=binding), \
+                    mock.patch.object(control, "bounded_capture", return_value=subprocess.CompletedProcess(
+                        [], 0, json.dumps({**sample, **override}).encode(), b"")):
+                with self.assertRaises(control.BuildControlError):
+                    control.BuildControl._windows_backing_volume()
 
     def test_windows_pre_pull_guard_uses_physical_backing_measurement(self):
         with mock.patch.object(control.BuildControl, "_windows_backing_volume", return_value={
@@ -651,6 +800,95 @@ class BuildAttemptWindowTests(unittest.TestCase):
             with self.subTest(blocker=blocker):
                 self.assertNotEqual(self._admission("toolchain", 0, blocker), 0)
 
+    def test_small_idle_stop_budget_cannot_start_a_build_or_ignore_inode_pressure(self):
+        instance = self._control()
+        minimum = control.MIN_FREE_CONTROL_BYTES
+        request = dict(idle_stop_only=True, attempt="a" * 32, config_sha256="b" * 64,
+                       source_root="/worktrees/example", image_id=IMAGE, ui_mode="gui")
+        with mock.patch.object(instance, "space", return_value={**LOW_SPACE, "available_inodes": 0}), \
+                mock.patch.object(instance, "helper_args", return_value=["helper"]), \
+                mock.patch.object(control.subprocess, "Popen") as start:
+            for phase, inputs in (("iteration", {}), ("development", request),
+                                  ("iteration", dict(request, restart_backend=True)),
+                                  ("iteration", dict(request, capture_native_terminal=True)),
+                                  ("iteration", dict(request, idle_stop_only=1))):
+                with self.subTest(phase=phase, inputs=inputs), self.assertRaisesRegex(control.BuildControlError,
+                                                                                   "Invalid build-space"):
+                    with instance.operation(phase, inputs, minimum_free_bytes=minimum):
+                        self.fail("unsupported operation entered")
+            with self.assertRaisesRegex(control.BuildControlError, "inode"):
+                with instance.operation("iteration", request, minimum_free_bytes=minimum):
+                    self.fail("stop accepted without a durable journal")
+            with self.assertRaisesRegex(control.BuildControlError, "32 GiB"):
+                with instance.operation("iteration", {}):
+                    self.fail("ordinary restart entered")
+            start.assert_not_called()
+
+    def test_plain_idle_stop_under_32_gib_rechecks_the_pinned_volume_before_any_stop(self):
+        minimum = control.MIN_FREE_CONTROL_BYTES
+        inputs = dict(idle_stop_only=True, attempt="a" * 32, config_sha256="b" * 64,
+                      source_root="/worktrees/example", image_id=IMAGE, ui_mode="headless")
+        for inodes in (0, 2048):
+            instance = self._control()
+            space = {**LOW_SPACE, "available_inodes": 2048}
+            logger = mock.Mock(stdin=io.BytesIO())
+            logger.wait.return_value = 0
+            with self.subTest(inodes=inodes), mock.patch.dict(control.os.environ, {}, clear=True), \
+                 mock.patch.object(instance, "space", side_effect=[space, dict(space, available_inodes=inodes),
+                                                                    space]) as measure, \
+                 mock.patch.object(instance, "helper_args", return_value=["helper"]), \
+                 mock.patch.object(instance, "_line", side_effect=["READY", "LOGGED"]), \
+                 mock.patch.object(instance, "_pin_operation_helper", return_value="b" * 64), \
+                 mock.patch.object(instance, "write") as write, \
+                 mock.patch.object(control.subprocess, "Popen", return_value=logger) as spawn, \
+                 mock.patch.object(control, "mirror_console"):
+                entered = False
+                try:
+                    with instance.operation("iteration", inputs, minimum_free_bytes=minimum) as operation:
+                        entered = True
+                        self.assertEqual(operation["receipt"]["minimum_free_bytes"], minimum)
+                        with self.assertRaisesRegex(control.BuildControlError, "stop"):
+                            instance.build(operation, {}, "backend")
+                        operation["receipt"]["state"] = "succeeded"
+                except control.BuildControlError as error:
+                    self.assertIn("inode", str(error))
+                self.assertEqual(entered, bool(inodes))
+                spawn.assert_called_once()
+                self.assertEqual(measure.call_args_list[:2], [mock.call(count_inodes=True)] * 2)
+                terminal, = [c.args[1] for c in write.call_args_list if c.args[0].endswith("/terminal.json")]
+                self.assertEqual(terminal["state"], "succeeded" if inodes else "failed-confirmed")
+                self.assertEqual(terminal["filesystem_after"]["minimum_free_bytes"], minimum)
+
+    def test_terminal_retry_admission_failures_preserve_pinned_current_only_before_handoff(self):
+        for stage in ("reserve", "recheck", "started", "ordinary"):
+            instance = self._control()
+            logger = mock.Mock(stdin=io.BytesIO())
+            logger.wait.return_value = 0
+            inputs = {} if stage == "ordinary" else {
+                "completed_recreation": {"failed_start_sha256": "c" * 64}, "terminal_observation": {}}
+            error = control.BuildControlError("admission failed")
+            with self.subTest(stage=stage), \
+                 mock.patch.dict(control.os.environ, {}, clear=True), \
+                 mock.patch.object(instance, "space", return_value={"available_bytes": 64 * 1024**3}), \
+                 mock.patch.object(instance, "helper_args", return_value=["helper"]), \
+                 mock.patch.object(instance, "_line", side_effect=["READY", "LOGGED"]), \
+                 mock.patch.object(instance, "_pin_operation_helper", return_value="b" * 64), \
+                 mock.patch.object(instance, "write") as write, \
+                 mock.patch.object(control.subprocess, "Popen", return_value=logger), \
+                 mock.patch.object(control, "current_engine", return_value=mock.Mock(engine="podman")), \
+                 mock.patch.object(instance, "_reserve", side_effect=error if stage == "reserve" else None), \
+                 mock.patch.object(control, "mirror_console"):
+                with self.assertRaisesRegex(control.BuildControlError, "admission failed"):
+                    with instance.operation("development", inputs) as operation:
+                        if stage == "started":
+                            operation.pop("terminal_retry_pending")
+                        raise error
+                terminal, = [c.args[1] for c in write.call_args_list if c.args[0].endswith("/terminal.json")]
+                self.assertEqual(terminal["state"], "failed-confirmed")
+                paths = [c.args[0] for c in write.call_args_list]
+                self.assertEqual("development/current.json" in paths, stage in ("ordinary", "started"))
+                self.assertNotIn("development/verified.json", paths)
+
     def test_receipt_reports_the_phase_specific_attempt_limit(self):
         for phase, limit in (("toolchain", 128), ("iteration", 128),
                              ("verification", 256), ("activation", 128),
@@ -671,10 +909,15 @@ class BuildAttemptWindowTests(unittest.TestCase):
                 with instance.operation(phase, {}) as operation:
                     operation["receipt"]["state"] = "succeeded"
                     self.assertEqual(operation["receipt"]["attempt_limit"], limit)
+                    self.assertEqual(operation["writer_lease"].phase, phase)
+                    self.assertNotIn("writer_receipt", operation)
                 terminal = [call.args[1] for call in write.call_args_list
                             if call.args[0].endswith("/terminal.json")]
                 self.assertEqual(len(terminal), 1)
                 self.assertEqual(terminal[0]["attempt_limit"], limit)
+                self.assertEqual(operation["writer_receipt"].attempt, terminal[0]["attempt"])
+                self.assertNotIn("writer_lease", terminal[0])
+                self.assertNotIn("writer_receipt", terminal[0])
 
 
 class DevelopmentCachePublicationTests(unittest.TestCase):
@@ -712,6 +955,19 @@ class DevelopmentCachePublicationTests(unittest.TestCase):
         self.control._active_operation = None
         self.assertEqual(self.control.space()["used_bytes"], 10240)
         self.control.helper_args.assert_called_once_with("df -Pk /control")
+
+    def test_idle_control_space_observes_bytes_and_inodes_on_the_same_mount(self):
+        self.control._windows_backing_volume = lambda: None
+        sample = b"Filesystem blocks used free capacity path\n/dev/sda 30 10 20 33% /control\n"
+        self.capture.return_value.stdout = sample + sample
+        observed = self.control.space(count_inodes=True)
+        self.assertEqual(observed["available_bytes"], 20480)
+        self.assertEqual(observed["available_inodes"], 20)
+        self.assertIn("df -Pi /control", self.capture.call_args.args[0][-1])
+        for extra in (b"", sample.replace(b"sda", b"sdb"), sample.replace(b" 20 ", b" - ")):
+            self.capture.return_value.stdout = sample + extra
+            with self.assertRaises(control.BuildControlError):
+                self.control.space(count_inodes=True)
 
     def test_space_rejects_lost_lease_before_or_during_measurement(self):
         self.operation["logger"].poll.return_value = 1

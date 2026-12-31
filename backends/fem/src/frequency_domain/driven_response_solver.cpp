@@ -7083,6 +7083,14 @@ const char *resolved_excitation_kind_label(
     return "field";
 }
 
+const char *sweep_excitation_kind_label(
+    const DrivenFrequencyResponseSolveRequest &request) noexcept
+{
+    const char *label = resolved_excitation_kind_label(request);
+    // Keep the original sweep spelling for legacy unlabelled field drives.
+    return std::strcmp(label, "field") == 0 ? "uniform_field" : label;
+}
+
 ResponsePointObservableJson build_response_point_observable_json(
     const double *response_real,
     const double *response_imag,
@@ -8761,13 +8769,14 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
         "\"damping_policy\":\"linearized_llg_tangent\","
         "\"lane_classification\":\"%s\","
         "\"matrix_layout\":\"%s\","
-        "\"excitation_kind\":\"uniform_field\","
+        "\"excitation_kind\":\"%s\","
         "\"si_units\":{\"frequency\":\"Hz\",\"angular_frequency\":\"rad/s\"},"
         "\"point_count\":%llu,"
         "\"points\":%s}",
         solver_model,
         lane_classification,
         matrix_layout,
+        escape_json_string(sweep_excitation_kind_label(request)).c_str(),
         static_cast<unsigned long long>(validation_result.completed_frequency_count),
             points_json.c_str())) {
         return FrequencyDomainStatus::artifact_error;
@@ -10705,7 +10714,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
                 "\"hypre_execution_policy\":\"%s\","
                 "\"demag_provider_residency\":\"%s\","
                 "\"dynamic_demag_matrix_form\":\"%s\","
-                "\"mfem_coupled_block_assembly\":false,"
+                "\"mfem_coupled_block_assembly\":%s,"
                 "\"phi_nullspace_detected\":%s,"
                 "\"phi_gauge_policy\":\"%s\","
                 "\"phi_gauge_constraint_applied\":%s,"
@@ -10738,6 +10747,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
                 hypre_execution_policy,
                 demag_provider_residency,
                 dynamic_demag_matrix_form,
+                coupled_assembly_flag,
                 phi_gauge_diagnostics.phi_nullspace_detected ? "true" : "false",
                 phi_gauge_diagnostics.phi_gauge_policy,
                 phi_gauge_diagnostics.phi_gauge_constraint_applied ? "true" : "false",
@@ -11055,13 +11065,14 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
             "\"damping_policy\":\"linearized_llg_tangent\","
             "\"lane_classification\":\"%s\","
             "\"matrix_layout\":\"%s\","
-            "\"excitation_kind\":\"uniform_field\","
+            "\"excitation_kind\":\"%s\","
             "\"si_units\":{\"frequency\":\"Hz\",\"angular_frequency\":\"rad/s\"},"
             "\"point_count\":%llu,"
             "\"points\":%s}",
             sweep_solver_model,
             lane_classification,
             sweep_matrix_layout,
+            escape_json_string(sweep_excitation_kind_label(request)).c_str(),
             static_cast<unsigned long long>(validation_result.completed_frequency_count),
             points_json.c_str()) ||
         !append_format(
@@ -15318,13 +15329,18 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
                 return result.status;
             }
 
-            const std::string cudss_fields =
+            std::string cudss_fields =
                 build_cudss_success_diagnostics_fields_json(request, cudss_outcome);
             const char *operator_source = "exported_poisson_demag_sparse_blocks_cudss";
             ResponseArtifactPath manifest_path{};
             char artifact_error[128]{};
-            const FrequencyDomainStatus artifact_status =
-                write_periodic_airbox_coupled_block_artifacts(
+            // Both airbox artifacts take the effective tolerance from the solver-specific fields.
+            const bool serialized = append_format(
+                cudss_fields, artifact_error, "\"solver_relative_tolerance\":%.17g,",
+                validation_result.solver_relative_tolerance);
+            const FrequencyDomainStatus artifact_status = !serialized
+                ? FrequencyDomainStatus::artifact_error
+                : write_periodic_airbox_coupled_block_artifacts(
                     request,
                     validation_result,
                     phi_gauge_diagnostics,

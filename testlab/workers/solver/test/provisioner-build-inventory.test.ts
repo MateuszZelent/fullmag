@@ -22,7 +22,7 @@ import {
   sweepNeverStartedHelpers,
 } from "../../../adapters/fullmag-provisioner/build-inventory.mjs";
 import { RefcountedNetworkRegistry } from "../../../adapters/fullmag-provisioner/network-attachments.mjs";
-import { runConcurrentProvisionerLoops } from "../../../adapters/fullmag-provisioner/server.mjs";
+import { executeCleanupJob, runConcurrentProvisionerLoops } from "../../../adapters/fullmag-provisioner/server.mjs";
 import { SlotPoolManager } from "../../../adapters/fullmag-provisioner/slot-pool.mjs";
 
 const STORAGE_CTX = {
@@ -286,147 +286,38 @@ describe("Provisioner build-inventory scanner and safe post-build cleanup", () =
     assert.equal(inv.packages[2]?.compatible_with_node, false, "dirty package must be incompatible");
   });
 
-  it("runs hardened fallback Store.collect(max=3), retries StoreBusy, trims cache, and removes ONLY unused non-preparing valid-slot-* image tags", async () => {
-    const removedImages: string[] = [];
-    const dockerRunArgs: string[][] = [];
-    let collectAttempts = 0;
-
-    const execCommand = async (bin: string, args: string[]) => {
-      if (bin === "docker" && args[0] === "volume" && args[1] === "ls") {
-        return {
-          exitCode: 0,
-          stdout: `${STORAGE_CTX.volumes.packages}\n${STORAGE_CTX.volumes.cargo}\n${STORAGE_CTX.volumes.pnpm}\n`,
-          stderr: "",
-        };
-      }
-      if (bin === "docker" && args[0] === "volume" && args[1] === "inspect") {
-        return { exitCode: 0, stdout: validPackagesVolumeInspect(), stderr: "" };
-      }
-      if (bin === "docker" && args[0] === "image" && args[1] === "ls") {
-        if (args.includes("{{.Repository}}:{{.Tag}}\t{{.CreatedAt}}")) {
-          return {
-            exitCode: 0,
-            stdout: "fullmag/development-backend:inputs-aaaa1111\t2026-12-19 07:00:00 +0000 UTC\n",
-            stderr: "",
-          };
-        }
-        return {
-          exitCode: 0,
-          stdout: [
-            // Active container image -> MUST KEEP
-            "sha256:1111111111111111111111111111111111111111111111111111111111111111\tfullmag/fullmag-worktree-valid-slot-1-0123456789abcdef-base:sha-active",
-            // Preparing slot image -> MUST KEEP
-            "sha256:2222222222222222222222222222222222222222222222222222222222222222\tfullmag/fullmag-worktree-valid-slot-2-fedcba9876543210-base:sha-prep",
-            // Foreign developer worktree image -> MUST KEEP
-            "sha256:3333333333333333333333333333333333333333333333333333333333333333\tfullmag/fullmag-worktree-dev-feature-abcdef0123456789-base:sha-foreign",
-            // Unused old valid-slot-4 image -> MUST REMOVE
-            "sha256:4444444444444444444444444444444444444444444444444444444444444444\tfullmag/fullmag-worktree-valid-slot-4-2b09bda1c244646a-base:sha-old",
-          ].join("\n"),
-          stderr: "",
-        };
-      }
-      if (bin === "docker" && args[0] === "run") {
-        dockerRunArgs.push(args);
-        if (args.includes("3") && args.includes(String(24 * 1024 ** 3))) {
-          collectAttempts += 1;
-          if (collectAttempts === 1) {
-            return { exitCode: 75, stdout: JSON.stringify({ state: "deferred-busy", evicted: [] }), stderr: "" };
-          }
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({ state: "succeeded", evicted: ["9".repeat(64)], cache_logical_bytes: 18e9 }),
-            stderr: "",
-          };
-        }
-        // Fallback RO scan
-        return { exitCode: 0, stdout: JSON.stringify({ packages: [] }), stderr: "" };
-      }
-      if (bin === "python3" && args.includes("trim-cache")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            removed_dev_tags: ["fullmag/development-backend:inputs-old99"],
-            buildkit_prune_summary: "Total: 2.5GB",
-            errors: [],
-          }),
-          stderr: "",
-        };
-      }
-      if (bin === "docker" && args[0] === "ps" && args[1] === "-aq") {
-        return { exitCode: 0, stdout: "cid1\n", stderr: "" };
-      }
-      if (bin === "docker" && args[0] === "ps") {
-        return { exitCode: 0, stdout: "", stderr: "" };
-      }
-      if (bin === "docker" && args[0] === "inspect") {
-        return {
-          exitCode: 0,
-          stdout: "sha256:1111111111111111111111111111111111111111111111111111111111111111\n",
-          stderr: "",
-        };
-      }
-      if (bin === "docker" && args[0] === "image" && args[1] === "rm") {
-        assert.ok(!args.includes("--force") && !args.includes("-f"), "must NEVER pass --force to docker image rm");
-        removedImages.push(args[2]!);
-        return { exitCode: 0, stdout: "", stderr: "" };
-      }
-      return { exitCode: 0, stdout: "", stderr: "" };
-    };
-
-    // Simulate slot-2 starting a fresh build DURING Step 2 (stale initial snapshot must not delete its image!)
-    let currentSlots: Array<{ slot_id: string; compose_project: string; state: string }> = [
-      {
-        slot_id: "valid-slot-2",
-        compose_project: "fullmag-worktree-valid-slot-2-fedcba9876543210",
-        state: "empty",
-      },
-    ];
-    const wrappedExecCommand = async (bin: string, args: string[]) => {
-      if (bin === "python3" && args.includes("trim-cache")) {
-        currentSlots = [
-          {
-            slot_id: "valid-slot-2",
-            compose_project: "fullmag-worktree-valid-slot-2-fedcba9876543210",
-            state: "preparing",
-          },
-        ];
-      }
-      return execCommand(bin, args);
-    };
-
-    const { report } = await runPostBuildCleanup({
-      mainRepo: "/repo/fullmag",
-      nodeId: "eos",
-      slots: currentSlots,
-      getSlots: () => currentSlots,
-      trigger: "post_build",
-      maxBuiltVersions: DEFAULT_MAX_BUILT_VERSIONS,
-      storageContext: STORAGE_CTX,
-      execCommand: wrappedExecCommand,
-      diskProbe: async () => ({ freeBytes: 890 * 1024 ** 3, usedPct: 7 }),
-      sleep: async () => {},
-      retryDelaysMs: [1],
-    });
-
-    assert.equal(report.status, "succeeded");
-    assert.equal(collectAttempts, 2, "must retry once after StoreBusy (exit 75)");
-    assert.deepEqual(report.evicted_package_keys, ["9".repeat(64)]);
-    assert.deepEqual(report.removed_dev_tags, ["fullmag/development-backend:inputs-old99"]);
-    assert.deepEqual(removedImages, [
-      "fullmag/fullmag-worktree-valid-slot-4-2b09bda1c244646a-base:sha-old",
-    ]);
-    assert.ok(
-      dockerRunArgs.some(
-        (a) =>
-          a.includes("--network") &&
-          a.includes("none") &&
-          a.includes("--read-only") &&
-          a.includes("--cap-drop") &&
-          a.includes("ALL") &&
-          a.some((arg) => arg.includes("volume-nocopy")),
-      ),
-      "fallback docker run container must be hardened and pass volume-nocopy",
-    );
+  it("never invokes a second collector, image eviction or builder trim on post-build or manual requests", async () => {
+    for (const trigger of ["post_build", "manual"]) {
+      const calls: string[][] = [];
+      const scanState = createInventoryScanState();
+      scanState.packages = [PACKAGE];
+      const { report } = await runPostBuildCleanup({
+        mainRepo: "/repo/fullmag",
+        nodeId: "eos",
+        storageContext: STORAGE_CTX,
+        trigger,
+        // A legacy caller cannot change the launcher's policy.
+        maxBuiltVersions: 1,
+        maxBuiltBytes: 1024 ** 3,
+        scanState,
+        execCommand: async (bin: string, args: string[]) => {
+          calls.push([bin, ...args]);
+          return { exitCode: 1, stdout: "", stderr: "engine unavailable" };
+        },
+        diskProbe: async () => ({ freeBytes: 1, usedPct: 99 }),
+      });
+      assert.deepEqual(calls, [], "no mutating fallback even with pressure or an unknown engine");
+      assert.deepEqual(scanState.packages, [PACKAGE]);
+      assert.equal(report.status, "failed");
+      assert.match(report.errors[0], /blocked/);
+      assert.equal(report.kept_built_versions, 1);
+      assert.equal(report.max_built_versions, DEFAULT_MAX_BUILT_VERSIONS);
+      assert.deepEqual(report.evicted_package_keys, []);
+      assert.deepEqual(report.removed_slot_images, []);
+      assert.deepEqual(report.removed_dev_tags, []);
+      assert.equal(report.buildkit_summary, null);
+      assert.equal(report.free_disk_bytes_after, null);
+    }
   });
 
   it("triggers onPostBuildCleanupNeeded ONLY after a fresh build settles to warm_idle (never on warm slot reuse)", async () => {
@@ -490,7 +381,24 @@ describe("Provisioner build-inventory scanner and safe post-build cleanup", () =
     }
   });
 
-  it("handles manual evict_slot and cleanup_build_cache jobs on the provisioner cleanup lane end-to-end", async () => {
+  it("rejects manual cleanup jobs received from an older portal without reporting success", async () => {
+    const completions: Array<{ status: string; error_code?: string }> = [];
+    await executeCleanupJob(
+      { job_id: "old-request", payload: { mode: "cleanup", action: "cleanup_build_cache", max_built_versions: 3 } },
+      {
+        claimedBy: "old-portal",
+        portalRequest: async (target: string, value: { status: string; error_code?: string }) => {
+          if (target.endsWith("/complete")) completions.push(value);
+        },
+        runBuildCacheCleanup: async () => (await runPostBuildCleanup({ trigger: "manual" })).report,
+      },
+    );
+    assert.equal(completions.length, 1);
+    assert.equal(completions[0]?.status, "failed");
+    assert.equal(completions[0]?.error_code, "CLEANUP_BLOCKED");
+  });
+
+  it("handles manual evict_slot but never offers queued cleanup_build_cache jobs to an older client", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-prov-cleanup-lane-"));
     const store = new TestLabStore({ dbPath: ":memory:", artifactsDir: dir });
     const server = createPortalServer({ store, provisionerToken: "prov-tok" });
@@ -567,9 +475,6 @@ describe("Provisioner build-inventory scanner and safe post-build cleanup", () =
       pollIdleMs: 25,
       signal: ac.signal,
       execCommand: async (bin: string, args: string[]) => {
-        if (bin === "python3" && args.includes("trim-cache")) {
-          return { exitCode: 0, stdout: JSON.stringify({ removed_dev_tags: [], errors: [] }), stderr: "" };
-        }
         if (bin === "docker" && args[0] === "ps") return { exitCode: 0, stdout: "", stderr: "" };
         if (bin === "docker" && args[0] === "image") return { exitCode: 0, stdout: "", stderr: "" };
         return { exitCode: 1, stdout: "", stderr: "unavailable" };
@@ -603,7 +508,7 @@ describe("Provisioner build-inventory scanner and safe post-build cleanup", () =
         const j1 = store.getProvisionJob(evictJob.job_id);
         const j2 = store.getProvisionJob(cleanupJob.job_id);
         const j3 = store.getProvisionJob(blockedEvictJob.job_id);
-        if (j1?.status === "completed" && j2?.status === "completed" && j3?.status === "failed") break;
+        if (j1?.status === "completed" && j2?.status === "cancelled" && j3?.status === "failed") break;
         await new Promise((r) => setTimeout(r, 40));
       }
 
@@ -611,7 +516,9 @@ describe("Provisioner build-inventory scanner and safe post-build cleanup", () =
       assert.equal(store.getProvisionJob(blockedEvictJob.job_id)?.status, "failed");
       assert.match(store.getProvisionJob(blockedEvictJob.job_id)?.error_detail ?? "", /dirty worktree/);
       assert.deepEqual(evictedSlots.sort(), ["valid-slot-1", "valid-slot-2"]);
-      assert.equal(store.getProvisionJob(cleanupJob.job_id)?.status, "completed");
+      assert.equal(store.getProvisionJob(cleanupJob.job_id)?.status, "cancelled");
+      assert.equal(store.getProvisionJob(cleanupJob.job_id)?.attempt_count, 0);
+      assert.equal(store.getProvisionJob(cleanupJob.job_id)?.error_code, "CLEANUP_BLOCKED");
     } finally {
       ac.abort();
       await loopPromise.catch(() => {});
@@ -914,29 +821,25 @@ describe("Provisioner helper container lifecycle", () => {
     assert.ok(docker.calls.filter((c) => c[0] === "rm").every((c) => !c.includes("--force")));
   });
 
-  it("removes a never-started Store.collect container but never kills a running eviction", async () => {
-    for (const status of ["created", "running"] as const) {
-      const docker = createFakeDocker();
-      docker.onRun = async (args) => {
-        const name = args[args.indexOf("--name") + 1]!;
-        if (name.startsWith("fullmagvalid-store-collect-")) {
-          docker.add(name, args, status);
-          return { exitCode: 124, stdout: "", stderr: "" };
-        }
-        return { exitCode: 0, stdout: JSON.stringify({ packages: [] }), stderr: "" };
-      };
+  it("preserves helpers from an older collector and defers the report while other slots are active", async () => {
+    const docker = createFakeDocker({ now: () => Date.now() - 3_600_000 });
+    const args = (await captureScanRunArgs()).map((value) =>
+      value.startsWith(`${HELPER_LABEL}=`) ? `${HELPER_LABEL}=store-collect` : value,
+    );
+    docker.add("legacy-collector", args);
+    await sweepNeverStartedHelpers({ packagesVolume: STORAGE_CTX.volumes.packages, execCommand: docker.execCommand });
+    for (const state of ["leased", "preparing", "promoting_frontend", "resetting", "evicting", "unknown"]) {
       const { report } = await runPostBuildCleanup({
         mainRepo: "/repo/fullmag",
         nodeId: "eos",
         storageContext: STORAGE_CTX,
+        getSlots: () => [{ state }],
         execCommand: docker.execCommand,
-        diskProbe: async () => ({ freeBytes: 500 * 1024 ** 3, usedPct: 20 }),
-        sleep: async () => {},
       });
-      assert.equal(docker.names().length, status === "running" ? 1 : 0);
-      assert.ok(docker.calls.filter((c) => c[0] === "rm").every((c) => !c.includes("--force")));
-      assert.ok(report.errors.some((e: string) => e.includes("kod 124")));
+      assert.equal(report.status, "deferred_busy");
     }
+    assert.deepEqual(docker.names(), ["legacy-collector"]);
+    assert.equal(docker.runs().length, 0);
   });
 
   it("sweeps leftovers on start and again while a slot is leased, without starting new scans", async () => {
@@ -966,14 +869,19 @@ describe("Provisioner helper container lifecycle", () => {
       buildInventoryIntervalMs: 5_000,
       fetchImpl: async () => new Response(null, { status: 204 }),
       signal: ac.signal,
-      execCommand: async (bin: string, args: string[]) =>
-        bin === "python3"
-          ? {
-              exitCode: 0,
-              stdout: JSON.stringify({ project_id: STORAGE_CTX.projectId, volumes: STORAGE_CTX.volumes }),
-              stderr: "",
-            }
-          : docker.execCommand(bin, args),
+      execCommand: async (bin: string, args: string[]) => {
+        if (bin === "python3") {
+          const result = args.includes("--engine-capacity")
+            ? { schema: "fullmag.engine-capacity.v1", engine: "docker", endpoint: "unix:///docker.sock",
+                store_sha256: "a".repeat(64), session_sha256: "b".repeat(64),
+                graph: "deferred-to-launcher", authorizes_writes: false }
+            : { project_id: STORAGE_CTX.projectId, volumes: STORAGE_CTX.volumes };
+          return { exitCode: 0, stdout: JSON.stringify(result), stderr: "" };
+        }
+        assert.equal(bin, "docker");
+        assert.deepEqual(args.slice(0, 2), ["--host", "unix:///docker.sock"]);
+        return docker.execCommand(bin, args.slice(2));
+      },
     });
     const until = async (done: () => boolean) => {
       const deadline = Date.now() + 15_000;
