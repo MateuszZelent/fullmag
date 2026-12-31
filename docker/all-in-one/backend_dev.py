@@ -3322,7 +3322,9 @@ def _rotation_validate_partitions(
     return moved_old, moved_new, output_children, candidate_children, backup_children
 
 
-def _recover_package_start(output: Path, build_root: Path) -> Path:
+def _recover_package_start(
+    output: Path, build_root: Path, *, recover_provenance: bool = False
+) -> Path:
     """Run only under the runtime build lock. Maintenance must still refuse temporaries."""
     control = output / PACKAGE_DEVELOPMENT_DIRNAME
     _assert_no_links(output, "backend package output")
@@ -3336,15 +3338,45 @@ def _recover_package_start(output: Path, build_root: Path) -> Path:
                 pending = item
     if pending is None:
         control = _ensure_package_development_root(output)
-        _recover_pending_package_rotation(output, control, build_root)
+        _recover_pending_package_rotation(
+            output, control, build_root, recover_provenance=recover_provenance
+        )
     else:
         _ensure_package_development_root(output, pending=pending)
-        _recover_pending_package_rotation(output, control, build_root, pending=pending)
+        _recover_pending_package_rotation(
+            output, control, build_root, pending=pending, recover_provenance=recover_provenance
+        )
     return control
 
 
+def _recover_published_runtime_provenance(
+    output: Path,
+    current: Mapping[str, Any],
+    previous: Mapping[str, Any] | None,
+    old_sha256: str | None,
+    new_sha256: str,
+) -> None:
+    """Finish provenance while the verified rotation journal still proves both trees."""
+    module = sys.modules[__name__]
+    existing = _snapshot_bound_provenance()
+    if existing is not None:
+        try:
+            candidate_retirement._current_provenance_hash(module, output, current, new_sha256)
+            return
+        except BackendBuildError:
+            if previous is None or old_sha256 is None:
+                _fail("pending rotation runtime provenance is not bound to a verified generation")
+        candidate_retirement._current_provenance_hash(module, output, previous, old_sha256)
+    elif previous is not None:
+        _fail("pending rotation has no provenance for its verified predecessor")
+    _publish_runtime_provenance(output)
+    _fsync_directory(PROVENANCE_PATH.parent, "recovered runtime provenance directory")
+    candidate_retirement._current_provenance_hash(module, output, current, new_sha256)
+
+
 def _recover_pending_package_rotation(
-    output: Path, control_root: Path, build_root: Path, *, pending: Path | None = None
+    output: Path, control_root: Path, build_root: Path, *, pending: Path | None = None,
+    recover_provenance: bool = False,
 ) -> None:
     """Recover one exact journaled rotation while the runtime lock is held."""
 
@@ -3402,11 +3434,12 @@ def _recover_pending_package_rotation(
             rotation["new_identity"],
             output=True,
         )
+        previous = None
         if old_names:
             if backup is None:
                 _fail("published pending rotation has no verified rollback namespace")
             backup_expected = old_names | (backup_children or set())
-            _rotation_validate_full(
+            previous, _ = _rotation_validate_full(
                 backup,
                 "pending backend package backup",
                 rotation,
@@ -3427,6 +3460,9 @@ def _recover_pending_package_rotation(
                     _canonical(current["artifacts"])
                 ):
                     _fail("published pending candidate marker differs from current package")
+        if recover_provenance:
+            _recover_published_runtime_provenance(output, current, previous, old_sha256, new_sha256)
+        if candidate.exists() or candidate.is_symlink():
             _finalize_published_candidate(candidate, rotation)
         finish_journal()
         return
@@ -6787,7 +6823,7 @@ def _start(args: argparse.Namespace) -> int:
     # build lock after execvpe.  A failed build therefore cannot start API.
     with _runtime_build_lock(build_root):
         try:
-            control_root = _recover_package_start(output, build_root)
+            control_root = _recover_package_start(output, build_root, recover_provenance=True)
             previous_receipt: tuple[dict[str, Any], bytes, dict[str, tuple[int, int, int, int, int]]] | None
             existing_children = _package_children(
                 output,
