@@ -2,7 +2,16 @@
 
 31 grudnia 2026 r. · [Masterplan i kryteria odbioru](fullmag-masterplan-storage-p0-p4.md) · [PR 1031](https://github.com/MateuszZelent/fullmag/pull/1031)
 
-**Trwa wdrożenie.** Środowiskiem pomiarowym jest rootless Podman 6.1.3 w Linux/WSL.
+**Odbiór jest otwarty.** Wykonano wszystkie 16 prób dla Podmana. W opisanym
+zakresie 14 ma wynik `PASS`. Dla [T04 i T15](#macierz-t01t16) wynik
+pozostaje `NOT VERIFIED`. Rezerwacje chronią start operacji współpracujących
+klientów. Stare uruchomienia, ręczne zapisy i niezmienione wersje launchera
+mogą ominąć tę kontrolę. Nie rozszerzono domyślnej retencji starszych pakietów.
+Okres obserwacji trwa od 30 grudnia 2026 do 13 stycznia 2027 r.
+Wolumenu 534,18 GB z pierwotnego zestawienia nie odnaleziono w tym
+magazynie. Nie przypisujemy mu żadnego odzysku miejsca.
+
+Środowiskiem pomiarowym jest rootless Podman 6.1.3 w Linux/WSL.
 Nazwy recept `docker-*` są historyczne. Adapter sprawdza gniazdo, użytkownika,
 tożsamość magazynu oraz natywne mounty Podmana. Zgodność z interfejsem Docker
 API i testy na atrapach nie stanowią kwalifikacji osobnego Docker Engine.
@@ -42,19 +51,19 @@ Tego silnika nie uruchamiano na hoście użytkownika.
 | P0.1 | `docker_engine_inventory.py`, weryfikacja podkatalogów, CDI, cgroups i wznowienie obserwacji bez ponawiania buildu. | Pozostałe przypadki odzyskiwania. Odbiór tego wdrożenia obejmuje wyłącznie Podmana. |
 | P0.2 | `docker_storage_inventory.py` i `backend_storage_inventory.py`. Przebiegi po deskryptorach, rozdzielenie kosztu wyłącznego, współdzielonego i nieznanego, stan workera. | Brak czytnika zostawia `unknown`. Osobny pomiar obrazów i SizeRw nie ustala łącznej alokacji. Dziennik pojemności mierzy także wolne bajty nośnika nadrzędnego WSL. Brakuje pełnego rozliczenia warstw Buildah. |
 | P0.3 | `docker_group_close.py` wymaga potwierdzenia bezczynności i zakończenia, sprawdza dokładne ID usług, sieć oraz stan grupy. Start na Podmanie weryfikuje generację pod blokadą wspólną z zamknięciem. Kontrola obrazu poprzedza zapis planu. | Pełne zamknięcie po integracji. Brak automatycznej likwidacji niezakwalifikowanych rekordów przez GC. |
-| P0.4 | Rejestr generacji i właścicieli, dziennik v2 na poziomie pliku, rozpoznanie historycznych namespace i przypadków zajętej blokady. | Dawne grupy bez pełnych dowodów pozostają zablokowane. Odtworzenie po awarii każdego kroku wymaga T08. |
+| P0.4 | Rejestr generacji i właścicieli, dziennik v2 na poziomie pliku, rozpoznanie historycznych namespace i przypadków zajętej blokady. | Dawne grupy bez pełnych dowodów pozostają zablokowane. Próby T08 objęły przerwania w testowych zasobach oraz odmowę wobec niejednoznacznych wyników. |
 | P0.5 | Osobne porównanie chronionych rekordów control i ledger przed i po wycofaniu cache. | Brak zweryfikowanego eksportu i odtworzenia całego control. Jego usunięcie pozostaje zablokowane. |
 | P1.1 | Inwentaryzacja ELF, SHA i bloków, eksperymenty na odrębnej kopii pod blokadą w przypiętym backendzie. | Porównanie wariantu linkera, wydzielonych symboli, narzędzi i diagnostyki we wszystkich rolach. |
 | P1.2–P1.3 | Profil `link-zlib-v1`, wersje narzędzi i zasady aliasów SONAME mają bramki kwalifikacji. | Brak zatwierdzonych dowodów dla produkcji. Domyślna publikacja pozostaje bazowa. |
 | P2.1 | Opcjonalny katalog obrazów, pojedynczy producent na klucz. Stary obraz zachowuje status `legacy-private`. | Równoległe zimne wejścia i odtworzenie po awarii rzeczywistego producenta. |
 | P2.2 | Przy wycofaniu nowy czytnik może zatrzymać zapieczętowany katalog producenta przez rename, gdy wszystkie pliki mają inne dowiązania. Limit 16 wpisów i 64 GiB logicznych w `maintenance-v1/references`. | Utrata wszystkich dowodów producenta daje chybienie. Powrót do odrębnego czytnika przeszedł na danych testowych T12. Produkcyjne rozszerzenie trafień czeka na kwalifikację. |
 | P2.3 | Porównanie pochodzenia v2 w trybie obserwacji. `authorizes_reuse=false`. | Przy zmianie commita, profilu lub obrazu pozostaje rygorystyczna decyzja v1. |
-| P2.4 | Odczyt zapieczętowanych plików przez stały deskryptor i kontrola bibliotek FEM w Rust. | Potrzebne pomiary w trakcie pracy solvera i GC. |
+| P2.4 | Odczyt zapieczętowanych plików przez stały deskryptor i kontrola bibliotek FEM w Rust. | T10 potwierdził równoległość z Solve. Marginesy T15 pozostają otwarte. |
 | P3.1–P3.2 | Ponowienia przy zajętej blokadzie, kod 75, weryfikacja metadanych i trwały spis plików odpinanych do stagingu. Wznowienie po przerwaniu po pierwszym unlink. | Nieprzypisany staging blokuje GC. Potrzebny pomiar pod pełnym obciążeniem. |
 | P3.3–P3.4 | Globalne przydziały dla współpracujących launcherów rootless Podmana. Weryfikacja w dwóch magazynach i przy rzeczywistym zaniku procesu. | Starsze launchery pozostają poza protokołem. Brak twardych limitów dla procesów zewnętrznych. |
 | P3.5 | Usunięcie niezależnych ścieżek GC w TestLabie, spis tagów, bramka dla wtórnego aliasu obrazu. Sprawdzenie pojemności Podmana przed zajęciem slotu i dołączeniem frontendu. | Bez odrębnego dowodu buildera automatyczne przycinanie pozostaje wyłączone. |
 | P4.1–P4.2 | Rejestr zapisujących control, odrębny target QA, pomiar jego unikalnych bloków i progu przeglądu 32 GiB, protokół potwierdzenia wyjścia gościa, kontrole Cargo oraz MTJ i RKKY. | Potwierdzenia agentów i selektywne odzyskanie prywatnego targetu QA. Nie usuwać nieprzypisanych danych. |
-| P4.3–P4.4 | Klucz instalacji pnpm, limity prób i logów, zachowanie oraz kontrola materiałów BORIS, GSG, MTJ, eksportów i testów przeglądarki. | T13 z realnym projektem i świadome wycofanie historycznych pozostałości. |
+| P4.3–P4.4 | Klucz instalacji pnpm, limity prób i logów, zachowanie oraz kontrola materiałów BORIS, GSG, MTJ, eksportów i testów przeglądarki. | T13 potwierdził odczyt projektu i wznowienie obserwacji zakończonego GPU. Historyczne pozostałości wymagają odrębnej decyzji. |
 
 Zasady i kolejność wdrażania opisują propozycje
 [ADR 0096](../adr/0096-dev-storage-admission-and-retirement.md) i
@@ -1240,31 +1249,662 @@ grozi równoczesnym wejściem dwóch producentów. Test nie daje podstaw
 do usuwania tych plików. Wyniki dotyczą puli pakietów i nie obejmują
 50 pełnych kompilacji, logów wszystkich klientów i kosztu całego graphroot.
 
+### Przekazanie kompletnego pakietu w trzech grupach B
+
+W T02 powtórzono publikację w pustym indeksie na pełnym pakiecie
+z uprzedniego buildu B. Próba weryfikacji
+`7ecefd221a694a0d802d2247aa0e97d5` użyła trzech grup
+`fullmag-qualification-42124badf7d047a9`, portów 33061, 33349 i 44671,
+trzech prywatnych wolumenów i wspólnej jednorazowej puli. Wszystkie
+grupy używały czytnika z tego samego obrazu B.
+
+* SHA-256 dokumentu producenta wynosi
+  `b5c3a1691a09189c4a29c31234a15b397c5bfe6ab9d127f31de17bba5e898730`.
+  Manifest źródeł liczy 4 748 469 B i ma SHA-256
+  `43b5cdf5c32e0113d5b9c759a3af077d6de1df1a61c4b8bb6406b503c163448a`.
+* Czytnik przeliczył klucz
+  `c8abba7bc1914ef156bbb59b725918982897044586408dd57b49f1cb0567b5f6`
+  z manifestu, tożsamości toolchaina, helperów obrazu i celu `89-real`.
+  Wymagano zgodności wszystkich wejść i 25 plików o łącznym rozmiarze
+  6 426 558 412 B. Źródło skontrolowano pod blokadą klucza. Strumień do
+  wydzielonej puli trwał 57,016 s. Kopia służy wyłącznie izolacji próby.
+* Po wspólnej barierze trzy żądania weszły w ciągu 9 ms. Różne wartości
+  inode katalogów zapisu i dowodów potwierdziły rozdzielenie wyników.
+  W każdej grupie sprawdzono pakiet funkcją `_validated_package`,
+  zgodność z manifestem i tożsamość każdego pliku z wpisem producenta.
+  Wspólny SHA-256 uporządkowanych par urządzenie i inode wyniósł
+  `46030dbda4eb82022226c11bac55c9be22fb6104cee0d6cdb9239c2e9720aaaa`.
+
+| Grupa | Rola | Wejście do blokady od początku serii [ms] | Koniec [ms] | Inode dowodu | Inode katalogu zapisu |
+|---|---|---:|---:|---:|---:|
+| 2 | Publikacja | 0 | 14 146 | 2385256 | 2407255 |
+| 0 | Odtworzenie | 14 282 | 26 775 | 2407263 | 2407254 |
+| 1 | Odtworzenie | 26 909 | 40 387 | 2407273 | 2407253 |
+
+Wynik T02 dotyczy jednego producenta przy pustym indeksie i dwóch
+niezależnych odtworzeń przez dowiązania. W pomiarze nie uruchamiano
+kompilatora. Oczekiwanie na ten sam klucz obejmowało weryfikację dużych
+plików poprzedniego odbiorcy. Nie należy traktować 40,387 s jako
+pomiaru pełnego buildu ani jako dowodu nieograniczonej skalowalności.
+W `package-readback.json` zapisano dane potrzebne do kontroli wyników.
+Wycofano trzy kontenery testowe i ich cztery tymczasowe wolumeny.
+W pełnym zestawie `e11c7139fb3b49f5` w B wykonano 281 testów kontraktów
+bez pominięć. Dla niezależnych kluczy T03 wspólny przedział trwał
+319,6 ms. Ponowienie po zmianach odzyskiwania `9496c09912a84f46`
+również ukończyło 281 testów kontraktów.
+
+#### Warunek użycia indeksu odwołań
+
+Domyślną decyzję opisuje [procedura współdzielenia](../guides/shared-build-storage.md#dodatkowy-indeks-odwołań-do-pakietów).
+Dodatkowy indeks P2.2 wymaga jawnego dopuszczenia. Operacja odzyskiwania
+przypina ten sam tryb i niezależne ustawienie podglądu GC przed wymianą
+usług. Producent odzyskany po przerwaniu musi być widoczny dla kolejnego
+zwykłego odczytu. Przetestowano przeniesienie dowodu do indeksu przez inną
+grupę oraz powrót do domyślnego trybu v1. Rozszerzenie dopasowania
+wejść P2.3 nadal nie może samodzielnie autoryzować trafienia.
+
+### Próby rzeczywistych danych T13 i pomiary Solve T15
+
+[Surowe pary pomiarowe](fullmag-dev-storage-solve-pairs.csv) obejmują
+46 wywołań. Identyfikator `run_id` oznacza run API. Wewnętrzny manifest
+próby ma sufiks `-1`. Zestaw zawiera 40 wyników w 20 parach, osobną
+parę interaktywną FDM GPU i cztery odmowy w dwóch innych przykładach.
+Zachowano skróty skryptu, manifestu oraz dla udanych wyników także
+inwentarza i pliku `m_final.json`. Każdy odczyt sprawdzał żądany oraz
+rzeczywisty backend i urządzenie, tryb `strict` i precyzję `double`.
+Pole `git_commit` w plikach `m_final.json` wskazuje rzeczywisty build
+`eb20ee4f5e37f23caf1776e1a2653b88aba42950`.
+
+#### Dane i wznowienie
+
+1. Publiczny projekt `public_docs/site/_static/tutorials/skyrmion-fege/fege-pulse.fms`
+   otwarto przez `/v2/persistence/projects/open`, a potem otwarto ponownie
+   zwrócone bajty. Oba odczyty w trybie `memory_only` wskazały
+   `project-9ed6a61e26c44bb7b13ce6cd0054a28b`. Zgadzały się wszystkie
+   sześć plików oraz 9426 B archiwum o SHA-256
+   `1ef7537d53ff6851eeb4d6b4017ae51088142a02e989e080899ed8fbe1e324de`.
+   Pomiar HTTP wyniósł 118,7 i 5,3 ms. ID instancji, epoka i run pozostały
+   bez zmian.
+2. [Czytnik odtwarzający inwentarz](../../scripts/podman_storage_readback.py)
+   odczytał ponownie 42 udane wyniki wraz z sąsiednimi skryptami. Zgadzały
+   się skróty z chwili zakończenia. Oddzielny przebieg FDM CPU o długości
+   1000 kroków zachował 11 plików, 42 397 466 B i skrót inwentarza
+   `f6244714321f5ce271a3e06aa6d27158dd3fe31f5ced2e7a2ef5e8174ac5bdea`.
+3. Dla każdej próby odpowiedzi FEM CPU sprawdzono rekordy metadanych,
+   `response/field_payloads.zarr`, 2420 wartości f64 dla 242 węzłów,
+   część rzeczywistą i urojoną oraz próbkę skalarów. Porównano długości
+   i skończoność liczb. Osobny skrypt
+   `verify_fem_frequency_domain_runtime_artifacts.py` zatrzymał się, gdy
+   pola `response_sweep_resource_key`, `response_diagnostics_resource_key`
+   i `response_progress_resource_key` miały wartość `null` w utrwalonym
+   wyniku. Nie pomijano tego wymagania w bramce runtime. Sam odczyt plików
+   nie kwalifikuje fizyki.
+4. Próba zapisu checkpointu przez API dla końcowego FDM GPU z kroku 10
+   dała HTTP 400 i komunikat `checkpoint capture requires live state`.
+   Metoda `LiveCheckpointProvider::from_snapshot` wymaga obecności
+   bieżącego wektora solvera. Lista checkpointów w tej sesji była pusta
+   przed i po próbie. Nie dodano sztucznego stanu ani nie powtórzono Solve.
+   Ponowne otwarcie obserwacji zakończonego runu i odtworzenie checkpointu
+   solvera mają różne wymagania.
+
+#### Jak odtworzyć porównanie czasów
+
+Wiersze `series=paired` łączy się według przykładu i numeru pary.
+Próba `base` ma zero dodatkowych skanów, `gc` uruchamia w sąsiedniej
+grupie podgląd GC z `nice 19` i odstępem 10 ms. Łącznie wykonano 97 028
+skanów. To obciążenie testowe ponad zwykły harmonogram. Test nie usuwa
+wyników ani aktywnego pakietu. W FDM GPU do serii automatycznej wyłączono
+interakcję oraz oczekiwanie na Solve w obu kopiach skryptu. W obrębie
+każdej pary wymagano identycznych skrótów skryptu. Czas przebiegu jest
+różnicą znaczników końca i początku z manifestu zaokrągloną do ms.
+`launcher_ms` obejmuje także aktywację. Stosunek przepustowości dla
+identycznej pracy to czas bazowy podzielony przez czas z dodatkowym GC.
+Dla każdej metryki zastosowano medianę stosunków z pięciu par,
+4000 próbek bootstrap ze zwracaniem i ziarno 1031. Przedziały 95%
+są orientacyjne przy tak małej próbie.
+
+| Realizacja i przypadek | GC jako pierwsze | Mediana przebiegu baza / GC [ms] | Czas GC / baza [95%] | Przepustowość GC / baza [95%] | Mediana z uruchomieniem baza / GC [ms] |
+|---|---:|---:|---:|---:|---:|
+| FDM CPU, relaksacja | 2/5 | 1483 / 1451 | 1,003 [0,849–1,059] | 0,997 [0,944–1,178] | 79 987 / 80 669 |
+| FDM GPU, wizualizacja pola | 2/5 | 1374 / 986 | 0,656 [0,622–1,279] | 1,524 [0,782–1,608] | 75 363 / 76 341 |
+| FEM CPU, odpowiedź częstotliwościowa | 2/5 | 787 / 908 | 1,082 [0,950–1,884] | 0,924 [0,531–1,053] | 75 108 / 74 084 |
+| FEM GPU, relaksacja | 3/5 | 1218 / 1374 | 1,144 [0,617–1,574] | 0,874 [0,635–1,621] | 84 479 / 83 585 |
+
+Identyczne były układ danych, czas modelu, krok integratora, skróty
+plików `.bin` i `scalars.csv` w parach. Maksymalna różnica pojedynczej
+składowej `m_final` wyniosła 0 dla FDM CPU, FDM GPU i FEM CPU oraz
+3,33 × 10⁻¹⁶ dla FEM GPU. We wszystkich czterech przedziałach dolna
+granica przepustowości jest poniżej 0,98. **Brak podstaw do włączenia
+nowego domyślnego profilu GC lub kompresji**. Przebiegi trwają około
+sekundy przy ponad minucie kosztu uruchomienia. Nie są miarą
+granicznej przepustowości długich symulacji.
+
+W obu wariantach `fdm_gpu_charge_public.py` zakończył się błędem
+`total_energy output requires a final runner step`.
+W obu wariantach `fem_frequency_response_gpu_free_smoke.py` nie
+potwierdził odpowiedzi produkcyjnego solvera MFEM. Cztery wpisy
+`negative` pozostają w CSV. Nie zmieniano żądań GPU na CPU ani
+kryteriów akceptacji wyniku.
+
+### Weryfikacja kontrolera oraz obsługa błędu Browser QA
+
+Pierwszy przebieg zakresu `all` ujawnił 133 błędy i 25 niespełnionych
+asercji. Między innymi atrapy próbowały rozwiązać metadane hostowego Git
+z bind mountu i odczytywały domyślną ścieżkę dowodu procesu działającego
+API. Zakresy interpretera dostały izolowane ustawienia domyślne.
+Jawne ścieżki i testy odmowy nadal korzystają z właściwych walidatorów.
+Dostosowano testy do wersji Pythona w obrazie, obsługę adresu bez parametrów
+i kontrolę niezmienności pochodzenia po nieudanym zapisie porównania.
+Do 12 testów referencyjnych przekazano przez control plik
+`mpmath-1.3.0-py3-none-any.whl` o rozmiarze 536 198 B ze sprawdzonym
+skrótem z repozytorium. Próba zapisu `18cc95dbfa4c40b999ddc4e1ea781247`
+odbyła się pod własną rezerwacją bez instalacji na hoście.
+
+* Lokalnie przeszło 201 testów interpretera z dostępem do loopback.
+  Odrębny zakres 126 kontroli przeglądarki, odbudowy i rezerwacji miał
+  dwa pominięcia. Siedem testów wymagających Node było niedostępnych
+  w samym Pythonie hosta. Włączono je do próby w obrazie.
+* Zakres `all` w stałym backendzie B z przypiętym pakietem mpmath
+  zakończył się kodem 0. Próba `f8e1d0609acf42819c250e7098a6ab8d`
+  liczyła 2453 testy i 26 pominięć. Po zmianie obsługi Podmana próba
+  `72aa2893ddd94c4581271190720bc721` liczyła 2457 testów, 2431
+  zaliczonych i 26 pominiętych. Oba przebiegi obejmują test przechwytywania
+  źródeł. Testy interpretera ładowały skrypty z wybranego checkoutu.
+  Aplikacja używała wcześniej zbudowanego pakietu B.
+* Podczas zimnej kompilacji trasy aplikacji pierwsze sprawdzenie
+  `/workspace` przekroczyło 30 s. Po rozgrzaniu uzyskano HTTP 200.
+  Próba przeglądarkowa `0d9d2ad98d0a4c46a37e9cb96dd89e75` ujawniła
+  Playwright 1.65.2 w wolumenie przy wymaganym 1.66.1. Zachowano
+  `runner-output.json` ze skrótem
+  `77bdb52202b6ac099a6314fc7bfee94e814e30fcd9f6cba7bf2622b49c19f454`.
+* Natywny Podman rozwija `cap_drop: ALL` do listy, zwraca pusty zbiór
+  uprawnień efektywnych i granicznych oraz inaczej przedstawia brak
+  entrypointu. Odbiór wymaga zgodności obu inwentarzy, jawnego braku
+  dodatkowych uprawnień, poprawnego obrazu, ID, kodu wyjścia i mountów.
+  Wznowienie wykorzystuje trwały dowód po odłączeniu pomocnika.
+  Przy nieobecnym pełnym ID konieczne są dwa potwierdzenia, gdyż
+  ogólne `inspect` potrafi szukać obrazu o tej nazwie.
+* Po automatycznym wycofaniu pomocnika zabrakło odpowiedzi `wait`.
+  Odczyt i powtórzenie potwierdziły brak aktywnej blokady, zgodność
+  pliku końcowego o SHA-256
+  `b690fb8505dd400be56ba31702c622598774f829188b0e0b7b7f87490db770f9`
+  i stan `failed-confirmed` z `output_lost=false`. Następna weryfikacja
+  rozliczyła 16 GiB tej próby w dzienniku. Odtworzenie blokady nie
+  zmienia wyniku testu przeglądarkowego na pozytywny.
+
+### Przerwanie odłączania rzeczywistych zasobów Podmana w T08
+
+W magazynie B przeprowadzono dodatkową próbę
+`5afe8c7b08df407aa2ed12c28e5163b1`. Każdy wariant utworzył
+trzy osobne grupy sond. Dwie sondy o potwierdzonym zakończeniu z kodem 0
+przejęły role usług w planie `docker_group_close.execute_close`.
+Trzecia usługa zapisywała potwierdzenia na swoim wolumenie z synchronizacją
+pliku i katalogu. Zawsze sprawdzano jej niezmienione ID i odpowiedź.
+Dziecko kończyło się kodem 73 natychmiast po wybranym kroku. Po wznowieniu
+wykonano jeszcze jedno powtórzenie. Wynik nie obejmuje przerwania
+serwera Podmana ani zatrzymania działającego solvera.
+
+| Grupa | Granica przerwania | Oba ponowienia | SHA-256 planu |
+|---|---|---|---|
+| `fullmag-qualification-356c6105a0b2450c` | Frontend, trwały zamiar | Odmowa ponownego usuwania | `8408c87f86e2f31cd2670a213a7dc58afabacb6ef190083ec8e37b31e95420ad` |
+| `fullmag-qualification-6147f8d716d24b68` | Frontend, po usunięciu ID | Zgodne potwierdzenie zamknięcia | `a072eae3cda73526ed6c4265c03b1153e0a31dc225d6ef4a2f597fa962631ca5` |
+| `fullmag-qualification-7904167b75954b38` | Frontend, potwierdzenie braku | Zgodne potwierdzenie zamknięcia | `9122e7c5fdb6ec1a8cc25dfe09cc34d9cafaa704402d3e03962dc486c257eb3e` |
+| `fullmag-qualification-f546abe9dd7e478d` | Backend, trwały zamiar | Odmowa ponownego usuwania | `45d31b88bcecaa26e6f401f85b9f24c2ef30bfd50ecaf540e4a542b683a54940` |
+| `fullmag-qualification-f66029fb7c54429e` | Backend, po usunięciu ID | Zgodne potwierdzenie zamknięcia | `ff3ab86958db3c5d1be919c0bd20cd2b54b30276d24942341707cf465b0b24f0` |
+| `fullmag-qualification-8dbf385ccd084965` | Backend, potwierdzenie braku | Zgodne potwierdzenie zamknięcia | `c198dbb8d82c062aa9f5a59b80bf09948805453891045b058c3167a971aae46a` |
+
+Osobno przy kompilacji w B użyto próby `2b339ed6ecc4444ca0b9d3f067978fc5`
+i kodu `1a2d99f96b103ca260c235a2c8a49099478ab149`. Dla pustej sieci
+`693a76f7ea561a2a1ceac5b6720977fae50d700b4912fcdc70a3d23c85f8d24f`
+zakończenie procesu nastąpiło przed poleceniem usunięcia, dla sieci
+`7b63ee3b036a05ef08f9ec21153ccabeef03f8f4e3ea4634db6b57e88ceeb8ca`
+bezpośrednio po nim. Po wznowieniu funkcja `_retire_network` usunęła
+tylko pierwszy cel. Kolejne wywołanie nie miało już celu w żadnym wariancie.
+Sprawdzono ID, etykiety, brak podłączeń, niezmienioną sieć grupy B oraz ID
+i czasy startu jej backendu i frontendu. Przydział weryfikacji rozliczono.
+Zatrzymane cele, wycofanie sieci i część Git są oddzielnymi próbami.
+
+### Rozliczenie całego graphroot w magazynie A po T14
+
+Dodatkowy przebieg `2cc07f2c28a3493d938c90b3a195a559` z serią
+`22788578ade84d15` na kodzie `1a2d99f96b103ca260c235a2c8a49099478ab149`
+użył obrazów `sha256:ee72aed386e2f2f7a29c36f40305f20e0c40bff3fa12f4745561b83f3ed4ed7b`
+i `sha256:9890a96e48f0e9c2d4453b5c4c23eb2689df96bc2b11de6a9a13ec5303f4d892`. Równocześnie w B
+kompilował się backend. W A przed próbą był tylko jeden techniczny wolumen
+control i nieczynny kontener Buildah `84b2e649b765e94fbfb14dfb8c86e362826ecac61b567a7f3200dbd4fa62345c`.
+Zarejestrowano niezmienne ID obrazów i sprawdzono stan zasobów przed
+próbą i po niej. Pomiary `du -x -B1` wykonano w przestrzeni Podmana
+z niskim priorytetem dyskowym. Podano bajty zajętych bloków.
+Dla wszystkich 41 punktów 10–50 zmierzono wolumeny, pliki głównego
+katalogu i metadane. Pełny pomiar łącznie z warstwami wykonano w pięciu
+punktach tabeli.
+
+| Moment | Cały graphroot | Wolumeny | Archiwum prób | Niesklasyfikowane pliki puli |
+|---|---:|---:|---:|---:|
+| Przed | 23 394 795 520 | 1 028 096 | 0 | — |
+| 10 | 23 395 139 584 | 1 372 160 | 40 960 | 0 |
+| 25 | 23 395 201 024 | 1 433 600 | 102 400 | 0 |
+| 50 | 23 395 303 424 | 1 536 000 | 204 800 | 0 |
+| Po wycofaniu wyłącznie sztucznej grupy kontrolnej i jej puli | 23 394 795 520 | 1 028 096 | 0 | — |
+
+Od cyklu 10 do 50 każdy przyrost wyniósł dokładnie 4096 B,
+łącznie 163 840 B. To całość przyrostu archiwum. Po jego odjęciu
+i uwzględnieniu stałych 303 104 B środowiska próby saldo w każdym
+z tych punktów wynosiło 0 B. Sam katalog warstw miał stale
+23 359 729 664 B. Zakończyły się 282 testy bez pominięć.
+Ponowione GC nie wycofało żadnych dodatkowych danych.
+W grupie odniesienia zachowano 16 384 B przypiętych plików. Powtórzenie
+korzystało z zerowego limitu niezwiązanych wpisów. Po próbie zniknęły
+tylko zasoby jednorazowe z właściwą etykietą, po sprawdzeniu braku
+konsumentów. Pierwotne zasoby A zostały na miejscu.
+
+Wcześniejsza próba `f7fb28a1cce34501ab531b6d9e2f2719` napotkała
+jeszcze działające testy w punkcie 10. Po wyjściu procesu dwukrotnie
+potwierdzono brak jego kontenerów i wolumenów. Przydział 32 GiB rozliczono
+ze stanem `failed`. Powtórzenie czekało na zakończenie równoległych testów
+przed pomiarem. Budżet B w wysokości 56 GiB pozostał zabezpieczony.
+
+Wynik dotyczy 50 cykli rzeczywistych worktree Git i jednorazowych
+grup Compose z kontrolowanym ładunkiem. Blokadom nowych kluczy
+nadal odpowiadają dodatkowe inode. Wynik nie wyznacza długookresowego
+kosztu utrzymywania historycznych wolumenów control i ledgerów pełnej
+aplikacji. Nie usuwano żadnego takiego wolumenu.
+
+### Odtwarzanie po odmowie dostępu do zachowanych wyników GPU
+
+Po wykonaniu `just docker-dev-capture-terminal` próba
+`80f97a7b59c441529aacc3bccc128040` zachowała wynik FDM GPU
+`run-live-9f08b5ac921aba92070f90f37a6a281eab4815b75924f3c3088bec0d6080adcf`
+oraz dowód zakończenia o SHA-256
+`82d87174cb43fcf1331a6b77e25e45db2248843f3764c5e28c013b72e2f77b64`.
+Obie usługi zakończyły się kodem 0. Podczas `just docker-dev-restore-terminal`
+operacja `2eaca5d8a3ee455eb846b70602a0adf3` potwierdziła usunięcie tylko
+dwóch wskazanych ID. Zapisano decyzję o zachowaniu sesji, control
+i prywatnych wolumenów. Kontroler nie uruchamiał ponownie skryptu.
+
+Próba `ccd3dd304ab04e51bafb96b5bb29d3fc` zaktualizowała certyfikat wstępny,
+ale nie opublikowała Compose. Otwieranie zachowanych katalogów
+`.fullmag-tmp/fullmag-*` kończyło się `EACCES`. Cztery katalogi
+o prawach 0700 należały do UID 65532 w przestrzeni Podmana.
+Każdy miał znacznik właściciela i katalog danych. Dwa zawierały
+częściowe wyniki. Nie wykonano chmod, chown ani usunięcia.
+Poprawiona kontrola potwierdziła 512 katalogów bez zmiany ACL.
+Używa mapy UID silnika i niezależnej kontroli w lokalnej przestrzeni
+Podmana. Porównuje identyfikatory montowań również na tym samym
+urządzeniu, tożsamość korzenia i kompletność istniejących ACL.
+
+Przy odmowie przed publikacją Compose najpierw sprawdzić, czy
+`development/verified.json` odpowiada oryginalnemu zakończonemu
+startowi. Wymagane są jego identyfikator i suma konfiguracji,
+potwierdzona operacja usunięcia, jej dokładny `terminal.json`
+oraz `terminal.json` nieudanego startu zgodny z `development/current.json`.
+Skróty liczy się z całych zachowanych bajtów łącznie z końcowym LF.
+Kolejność argumentów polecenia w tym samym worktree jest następująca.
+
+```bash
+just docker-dev-continue-terminal "$original_attempt" "$config_sha256" "$PWD" \
+  "$removal_attempt" "$removal_sha256" "$failed_start_sha256" "$port"
+```
+
+Dla tej próby skróty usunięcia i nieudanego startu to odpowiednio
+`4fd249be317ba52ae29a79ee21b02910b2bcb6ebcd3305c3952e70144a952a84`
+i `94da7e0c7403b4bea03825ab7f29302e307b7f77aa30625ce295e9bfa4510892`.
+Konieczna jest zgodność markera z certyfikatem, oryginalnego
+katalogu wyników, poprzedniego obrazu, potwierdzeń usunięcia,
+tożsamości grupy i dowodów przebiegu. Kontroler odtwarza grant
+przekazany poprzednio przez proces. Konflikt z nowym adresem,
+zmieniona zawartość dowodu albo istniejąca publikacja przerywa operację.
+Przed rozpoczęciem zapisu sprawdzenie odbywa się ponownie pod blokadą.
+Odmowa przydziału przy ponowieniu zachowuje własny dokument końcowy
+oraz dotychczasowe przypięcie. W przypadku następnej odmowy ACL
+sprawdzany jest łańcuch poprzednich prób, maksymalnie 16 przejść.
+
+### Rozliczenie diagnostyki odtworzenia T13
+
+Kontynuacja `a3f8b5e3bdbd4d639958c9c4dbd5ff0a` po ponowieniu dostępu do zachowanych
+wyników zbudowała pakiet ze źródeł `1a2d99f96b103ca260c235a2c8a49099478ab149`.
+Przy uruchamianiu API składnia historycznego potwierdzenia nie przeszła
+kontroli Rust. Python zapisuje opcjonalne `api_instance_id`. Rust odrzucał
+to pole jako nieznane. Nowy czytnik wymaga zgodności z historycznym
+preflightem, kanonicznego UUID i wartości innej niż zerowa. Dawne dokumenty
+bez pola nadal są czytelne, pozostałe nieznane pola pozostają błędem.
+Procesy init Podmana i stan podkatalogów są weryfikowane na podstawie
+natywnej obserwacji. Brak `HostConfig.Mounts` w interfejsie zgodności
+wymaga ponownego potwierdzenia dokładnie tej samej usługi i ścieżki.
+Odczyt nie może rozszerzyć montowania z `private/ledger` na cały wolumen.
+
+Po uruchomieniu w trybie diagnostycznym wciąż istniała aktywna blokada
+raportująca nieznany wynik. Potwierdzono PID i tożsamość pomocnika,
+brak aktywnego klienta tej próby, oba ID usług, czas ich startu, stan
+grupy cgroup, przejście od budowania do API, odpowiedzi HTTP 200 i 503,
+brak sesji i aktywnego solvera oraz gotowość frontendu. Tuż przed zapisem
+powtórzono kontrolę pod blokadą pierwotnego pomocnika. Zapisano błąd
+według planu `c292371a6f76eae1b684c70f3b5b07f178d500f8decb9d5020efd2a1bf46c7fe`.
+Archiwum oryginału ma SHA-256
+`e4e6c5bff58723210d23db23130684150bf8ba60d3d9913fe8d0bcd5994471c8`,
+wynik `failed-confirmed` ma SHA-256
+`cfc3e4201b9e7271d7a0baaf1582b3f98de14e0f6087c30e9652d3234837d2aa`.
+Zachowano `development/verified.json` o skrócie
+`25adf50dd512f47236abad9d60fffb010d7f022e18d06746b22e5bc9f636cdb8`.
+Po potwierdzeniu wyjścia pomocnika i braku aktywnej blokady rozliczono
+56 GiB, globalny stan rezerwacji wyniósł 0 B. Nie jest to pomiar
+uwolnionych bloków systemu plików.
+
+Zarządzany podgląd `6083507301a748ddb1c44f79f22c8afa` potwierdził
+brak aktywnych lease i wolną blokadę właściciela. Zatrzymanie
+`c5054d92e55648c0a7c70ec9c947321b` sprawdziło ten sam plan i zapisało
+dziennik `8ac3dd45c04585c88a1ef0966da40283271d174071419b7eec9c2e0214ef5b9a`.
+Oczekiwane kody dla tej odmowy to 1 dla diagnostycznego backendu i 0
+dla frontendu. Nie wykonywano drugiego drain. Poprzedni wynik rozliczono
+jednorazową transakcją kontrolera. Osobna regresja launchera sprawdza,
+że dla kolejnych takich prób stabilny dowód diagnostyczny umożliwia
+normalne zapisanie błędu i rozliczenie budżetu. Zmiana procesów, brak
+świeżego przekazania sterowania lub niegotowy frontend utrzymują blokadę.
+
+### Koszt globalnej rezerwacji na Podmanie
+
+[Odczyty przed i po zmianie](fullmag-dev-storage-admission-pairs.csv)
+mierzą czas rozpoznania koordynatora na rozgrzanym dzienniku.
+W każdej parze porównano kod sekwencyjny z wersją wykonującą równolegle
+odczyt wersji i natywnego `info` oraz, przy dwóch gniazdach, odczyt obu
+magazynów. Połączenie wyników poprzedza zapis. Podmiana gniazda lub
+magazynu przerywa operację także przy braku wolumenu koordynatora.
+
+| Magazyn | Liczba par | Mediana przed i po [ms] | p95 przed i po [ms] | Mediana ilorazów po/przed i przedział 95% |
+|---|---|---|---|---|
+| Główny | 30 | 731,66 i 544,39 | 810,63 i 608,29 | 0,752 [0,730–0,771] |
+| B | 30 | 926,18 i 545,97 | 1016,92 i 573,57 | 0,581 [0,563–0,603] |
+
+W 60 parach wariant równoległy był szybszy. Użyto 4000 losowań
+bootstrap ze zwracaniem dla mediany ilorazów. W kolejnej kontroli B
+po wdrożeniu zmiany w checkoutcie mediany z pięciu obserwacji wyniosły
+520,02 ms dla inicjalizacji, 0,67 ms dla pojemności i 1,25 ms dla
+odczytu rejestru. Nie wyprowadza się z tego czasu startu aplikacji
+ani gwarancji wydajności Solve.
+
+### P2.1 przyrostowa warstwa FFTW
+
+Po integracji z `master` porównano wszystkie wejścia recepty zależności.
+Różnił się tylko końcowy krok instalacji FFTW w `docker/fem-gpu/Dockerfile`.
+Do testu w B ustawiono `FULLMAG_DEV_TOOLCHAIN_PARENT_ATTEMPT` na
+`3a7f20b67fea4712b93892987f07051a` przy `just docker-dev-toolchain`.
+Wartość musi wskazywać aktualny zweryfikowany terminal prywatny tej
+grupy. Funkcja działa wyłącznie na żądanie na Podmanie bez katalogu
+współdzielonych obrazów. Nie wpisywać tego identyfikatora do konfiguracji
+innej grupy. Zwykła recepta pozostaje dostępna bez tego parametru.
+
+[Walidator](../../scripts/docker_toolchain_extension.py) porównuje
+bajty końcowej instrukcji z [przyrostową receptą](../../docker/all-in-one/Dockerfile.toolchain-fftw),
+odtwarza skrót poprzedniego Dockerfile, sprawdza pełną listę pozostałych
+wejść, argumenty, cel CUDA i lokalny alias przypięty do ID rodzica.
+Sprawdza je ponownie po buildzie, wymaga całego łańcucha warstw,
+dodatkowej warstwy, właściwej etykiety i wersji czterech pakietów.
+Niezgodność zatrzymuje tę ścieżkę. Aktualna recepta obsługuje
+tylko ten konkretny krok FFTW.
+
+Próba `48b0b77bdb5b445d88f0d72c4f473d61` na Podmanie B trwała
+18,12 s według czasów kontrolera. Oznaczono ją jako build,
+`cache_hit=false`. Rodzic
+`sha256:49d61f46b7709d3e7e20c524ff99f4feee76edbecc5c3527f73a9d5edfb9c2ed`
+miał 37 warstw. Obraz
+`sha256:51d07b4c4bc53c9ee06fc7bdd0c5829224dcd03676b5385ce78538ac0739f088`
+ma tych samych 37 i jedną dodatkową. Różnica rozmiaru z inspekcji
+wyniosła 27 564 120 B. Manifest
+`f660865116283a62cc7296260f450972333f716a41eb57fd4e8172223aa2e80d`
+potwierdził wersję `3.3.8-2ubuntu8` dla `libfftw3-dev`,
+`libfftw3-mpi-dev`, `libfftw3-double3` i `libfftw3-mpi3`.
+Sprawdzono odrębnie zgodność dokumentu zweryfikowanego z końcowym.
+Wynik nie zastępuje testu zimnego buildu całego toolchaina.
+
+### Powrót do zapisanego wyniku FDM GPU
+
+Operacja `d145063d74a74da4b07da4bab87f1c54` zweryfikowała
+potwierdzenie pre-owner i oryginalny dowód
+`f23379fccdf2bbc8dfa6b063f430a079f735e342cdf7fbf710be2be8e2617979`.
+Wybrano zarządzane odtworzenie bez `fresh-state` i bez skryptu.
+Próba toolchaina `305cd0d88a674d5ca3d19a51f0c1797a` nastąpiła już
+bez zmiennej wyboru rodzica i potwierdziła trafienie w ten sam obraz. Następne dwie operacje to
+`cfc2eac77a764b32806995f45fbad3fb` i `bcfa959896224492bb4710dbd03a543a`.
+Wynikowy obraz backendu ma ID
+`sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83`.
+Próba `7998ebe8baa247668f26d996e6d9129a` na kodzie
+`6aeeb1a618602ddd6bb30b8a18f6579d60379667` użyła zachowanego
+katalogu i wcześniejszych dowodów. Po wymianie kontenerów, jeszcze
+podczas kompilacji, niezależny odczyt potwierdził zgodność 42 zakończonych
+wyników i inwentarzy 47 katalogów z pomiarem przed wymianą usług.
+
+Po kompilacji zakończonej kodem 0 w 1 147 547 ms kontroler
+zapisał `succeeded` i `backend_package_cache_hit=false`.
+Zgodność próby, konfiguracji i commita potwierdzono w `receipt.json`,
+`terminal.json` i `development/verified.json`. Skrót konfiguracji to
+`4a17b2dd47a422ad13462810866c5b3d56953a5927b322732e80267478e2d332`.
+Nowe ID usług to `c6c4ebfda66cacc254ca2792610d6317b9a263d4d4f81e3ed362926d90160d04`
+i `2795fa6bd4db335d202e945fd30e8c70fd04d18a6aa1fff9b1bb38a6983518ab`.
+
+Zapytania GET do bieżącej sesji i listy checkpointów potwierdziły
+nową instancję API `328e841e-5dc7-4c60-adec-86ebcce5224a` przy
+niezmienionym runie
+`run-live-9f08b5ac921aba92070f90f37a6a281eab4815b75924f3c3088bec0d6080adcf`.
+Pozostały ten sam skrypt, 10 kroków, stan `completed`, żądanie
+`strict` z FDM GPU i wykonanie na GPU. Solver był w stanie
+`awaiting_command`. Nie było checkpointu do odtworzenia. Niezależny
+czytnik po starcie potwierdził 42 wyniki i ponownie porównał
+47 drzew o łącznym rozmiarze 51 494 066 B i 1039 plikach. Zgodne
+pozostały dane, metadane, numery inode, tryby i czasy ostatniej
+modyfikacji z wcześniejszego inwentarza.
+
+Przy pierwszym wejściu do `/workspace` inicjalizacja Next.js trwała
+71,69 s. W tym czasie kontrola strony głównej
+`866c5e8003a649d392e0686b587b1714` zwróciła HTTP 502. Po
+potwierdzeniu odpowiedzi 200 powtórzenie Browser QA
+`2c6db0e1c14d4fb8893ff3ca7e368291` zakończyło się kodem 0.
+Skrót `result.json` wynosi
+`75e686f598312b506a7faea41f66b083fa1923d01ebd73ce64d1e27e24ac74db`.
+Dwa odczyty potwierdziły widoczny canvas, bufor 673 × 468 oraz brak
+utraty kontekstu. Liczba błędów strony i konsoli wyniosła 0.
+Zakres `--canvas-only` używa SwiftShader i nie mierzy szybkości
+renderowania sprzętowego ani wszystkich interakcji interfejsu.
+
+### T03 i T04 z uruchamialnymi programami Rust
+
+[Trzy raporty z prób](fullmag-dev-storage-compiler-probes.json)
+dotyczą trybu `--compilers` w
+[recepturze kwalifikacji](../../scripts/qualify_podman_storage.py).
+Pierwszy obejmuje klucz produkcyjny. Drugi zawiera także wyniki
+porównania v2. Trzeci dodaje przejście między obrazami. W każdej próbie T03 uruchomiono trzy kontrolowane grupy
+z limitem 1 GiB i 1 CPU na grupę, odrębnymi katalogami roboczymi
+i jednym pustym magazynem testowym. Wykorzystano obraz
+`sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83` i kompilator
+`rustc 1.103.0-nightly (087137af9 2026-12-26)`.
+Programy kontrolne nie zawierają kodu solvera.
+
+| Seria | Porty | Wspólny czas procesów rustc | Dowód zakończenia jednej grupy |
+|---|---|---|---|
+| `eb84cd458a8e47fe` | 41959, 36073, 46087 | 342 365 847 ns | Grupy 1 i 2 zachowały ID, czasy startu i odpowiedzi na swoich portach |
+| `6bec29b4ceb8446e` | 41479, 41321, 46261 | 77 071 249 ns | Ten sam warunek przed i po kontroli T04 |
+| `117ccda891fc4dd8` | 32771, 44441, 38581 | 158 902 335 ns | Te same dwie usługi działały również po uruchomieniu i zatrzymaniu czwartej grupy |
+
+Czas wspólny obliczono od najpóźniejszego powrotu z utworzenia
+procesu do najwcześniejszej ostatniej obserwacji działającego dziecka.
+Bariera wstępna, publikacja i odczyt leżą poza tym zakresem. Każdy
+program miał odrębny klucz, położenie docelowe, inode i SHA-256.
+Po publikacji wykonano program odtworzony z indeksu i sprawdzono
+wbudowaną tożsamość. Nie wyciąga się z tego wniosku o przepustowości
+trzech pełnych buildów Fullmaga. Limit pamięci tej maszyny po dwóch
+wcześniejszych OOM przy 10 GiB i równoległym obciążeniu innych
+użytkowników nie dawał bezpiecznego zapasu na trzy grupy po 16 GiB.
+
+Dla T04 czytnik obrazu odczytał rzeczywisty roboczy Git. We wszystkich trzech próbach
+wystąpiły cztery trafienia i sześć publikacji. Edycja UI, dokumentacji
+i zapis tych zmian do indeksu dały trafienie. Zmiana treści Rust,
+dodanie jej do indeksu, commit, zmiana parametru architektury CUDA
+i zmiana ID obrazu dawały odrębne klucze. Te dwa ostatnie wejścia w macierzy dziesięciu zmian są symulowane. Powrót do wcześniejszego
+klucza po commicie dał trafienie. Dla każdej operacji porównano wersję
+z uruchomionego programu z bieżącym commitem, skrótem źródeł,
+parametrem architektury, ID obrazu oraz wartością stałej ze źródeł.
+Zmianę celu CUDA badano jako wejście do obliczenia klucza. Kodu
+GPU na docelową architekturę innej karty nie kompilowano.
+
+Samo `git add` pliku Rust zmieniło klucz v1, mimo że treść była taka
+sama. W drugiej próbie skrót porównania v2 pozostał równy
+`e76e320498633570f24e69b79cf3c600a9948cced5992b571c1f0a83687ce1d3`.
+Skrót indeksu zmienił się z
+`1d98eb6ff17671e9f189f8b13831034709b11f6ac5ce24d041ef0593414acd1a` na
+`b6387ca5fd6e3b3e64066c80aef02f0ec4f8db5d4f81e7277d3531f152196fb8`.
+Kontrola potwierdza różnicę w kosztach. Zasada z ADR 0097 nadal
+wymaga odrębnych dowodów pochodzenia i kwalifikacji konsumentów
+przed użyciem tej równoważności przy uruchamianiu Fullmaga.
+
+#### Zmiana rzeczywistego obrazu
+
+Przegląd wykazał, że podstawowa macierz kontroluje identyfikator obrazu na wejściu
+do klucza. Dlatego w serii `117ccda891fc4dd8` przeprowadzono dodatkowo dwie zimne
+kompilacje w osobnych kontenerach i ciepłe odtworzenie w pierwszym z nich.
+Kontroler sprawdził ID, czas startu, etykiety, źródła i wolumeny przed każdym
+wywołaniem i po nim. Obie grupy utworzyły identyczny commit testowego Git
+`b618c8f1c04046cc832b5e904e4ef3ca5247ac96`. Skrót źródeł wykonawczych to
+`370ead9be8c6f1779a0bf1fe2cafd1e1e1370d4c77a890ec0594fdfcc9a9030c`.
+
+| Obraz | Kompilacja | SHA-256 uruchomionego programu |
+|---|---|---|
+| `10181449b1b1` | Tak | `1d12de8509d908cd44d8932f306013d18a3649369eb0e2a3c70eaa266a94a195` |
+| `e3a0eb28242d` | Tak | `e74ae427eca90c61d38d9ed30a5b7b97e66ebc3f512a6de8f54570a02089e44f` |
+| `10181449b1b1` | Trafienie | `1d12de8509d908cd44d8932f306013d18a3649369eb0e2a3c70eaa266a94a195` |
+
+Pełne ID są w `T04_images` w JSON. Obrazy miały tę samą wersję rustc.
+Nie przeprowadzono zmiany wersji kompilatora ani kwalifikacji zgodności
+v2 przez wszystkie komponenty uruchomieniowe. T04 pozostaje otwarte.
+
+### Odzyskanie przydziału po przekroczeniu czasu obserwacji QA
+
+W magazynie B kontroler przerwał oczekiwanie po 1800 s w próbie
+`8297e813899d40d79bb6cbf86e257395`. Rust nadal kompilował API na
+prywatnym targecie QA. Przez cały ten czas rezerwacja 32 GiB była aktywna.
+Próba wejścia na zajętą blokadę zakończyła się prawidłową odmową.
+Zakończenie Cargo nastąpiło samoczynnie. Oryginalny SHA-256 raportu to
+`9b0ba74fddd0d93ee7c59e20b463503ef4a3fd1b68c945bd0bd9d218c7093562`.
+
+Po potwierdzeniu sześciu niezmienionych procesów sprzed próby, pustej
+kolejki, stanu oczekiwania, tego samego wyniku T13 i obu usług
+jednorazowa transakcja weryfikacyjna zachowała poprzedni `current`,
+oryginał i plan w `interrupted/`. Pod blokadą wykonania i przy nadal
+działającym właścicielu zapisano wynik `failed-confirmed` dla błędu
+obserwatora z `command_result=unknown`. Poprzedni `verified` pozostał
+nienaruszony. Pomocnik sam zwolnił blokadę po odczycie `terminal.json`.
+Podstawowy mechanizm słusznie odrzucił rozliczenie bez potwierdzenia
+zakończenia polecenia. Nie dopisywano takiego potwierdzenia do raportu.
+
+[Odrębny weryfikator](../../scripts/podman_verification_settlement.py)
+działa jedynie po takiej archiwizacji. Wymaga pierwotnego magazynu,
+tych samych usług, identyfikatorów i czasu uruchomienia, nieobecności
+poprzedniego pomocnika, niezmienionych procesów oraz wolnych blokad
+operacji i wykonania. Pod blokadami ponownie potwierdza stan gościa.
+Domyślnie zwraca podgląd. Tylko parametr `--apply` może rozliczyć
+konkretną rewizję przydziału jako nieudaną. Nie modyfikuje plików
+kontrolnych i nie usuwa wolumenów. To narzędzie nie tworzy archiwum
+i nie daje prawa do automatycznego rozliczenia innych przerwanych prób.
+
+* SHA-256 planu wyniósł `211d509c582d7a04b50f9c4b61e346cd18153a4f13be259eea37888d604a99db`.
+* SHA-256 raportu końcowego wyniósł `5b1eda1acf3d855c4f23d0def7772044a9a0779ac873521f720ab583109e9ebf`.
+* Podgląd wykazał 34 359 738 368 B przydziału. Po rozliczeniu pozostało 0 B.
+  Jest to zmiana zobowiązania. Nie oznacza zwolnienia bloków na dysku.
+* Po przeglądzie dodano odczyt nieblokujący plików specjalnych oraz
+  niezależny limit 180 s dla świadka blokad. Obie odmowy odtworzono
+  w testach. Te dwa zabezpieczenia dodano już po rozliczeniu próby.
+
+Dla Cargo w `storage-integrity` obowiązuje limit obserwacji 7200 s.
+Pozostałe polecenia tej bramki zachowują 1800 s. Ponowienie
+`c3416c3f309e4ac89f23595a908f42bf` na rozgrzanym targecie trwało
+14,56 s. Przeszło 88 testów Python, 4 nazwane testy bibliotek FEM
+i 5 nazwanych testów obserwacji sesji w API. Kontroler wymaga każdego
+z tych dziewięciu wyników Rust. Zweryfikowano trzy kody 0 i identyczny
+SHA-256 `fa799047fd684074f92261d32aa7a84a4b3b17282405f52358ad6160dd13c58b`
+w raporcie próby, terminalu, `current` i `verified`. Saldo powróciło do zera.
+
+### Weryfikacja po integracji zmian z PR
+
+Zintegrowano kod PR `47d79dea9dcf2113aa2add92a0ac0a82761612e6`
+z bazą `de2b921d52ded6321a3e49c098535eb2af475a60`.
+Porównanie Git potwierdziło te same drzewa lokalnego i opublikowanego
+punktu wyjścia. Po rozwiązaniu konfliktów uzyskano drzewo
+`bbb67dedcef9a12fc3ce9e43a02ad14625382a61`. Zmienił się jeszcze
+test uprawnień, omawiany poniżej. Drzewo z tą zmianą ma identyfikator
+`ad4c3ed6eb3503c0f9af82a4198b16698fd8e478`.
+
+Wśród 488 testów hosta osiem wymagało niedostępnego Node. Wykonanie
+w kontenerze B miało Node. Dwa nowe testy konfiguracji tworzyły plik
+z prawidłowym trybem, ale z GID zastrzeżonym dla usługi, więc walidator
+poprawnie odmówił. W testach pozytywnych modelowana jest jedynie zwykła
+grupa właściciela, jeśli plik ma GID usługi. Dołączono odmowy dla
+GID 0 i 65532. Kod aplikacji nadal odrzuca oba.
+
+| Zakres w B | Próba | Testy | Pominięte | SHA-256 potwierdzonego raportu |
+|---|---|---|---|---|
+| `all` | `3e285bca1655470887c02048a0b2046f` | 2495 | 26 | `33c52f5bd4c4d35d594d5fc4ea99da27d19a8bca808bfbf5d6fbf15fb1085ab1` |
+| `storage-lifecycle` | `5012077781cd4cc5a3b5a1d4e801776c` | 616 | 1 | `dd10775c8ee30377f0be7827de37ec2c577ebbe81191474221ada6fb2b778cf7` |
+
+W obu przypadkach kontroler zakończył polecenie kodem 0. Porównano
+`receipt.json`, `terminal.json`, `current.json` i `verified.json`.
+Zakresy mają wspólne testy. Wynik dotyczy źródeł. Backend nadal wykonuje
+program z `6aeeb1a618602ddd6bb30b8a18f6579d60379667`.
+Ponowna weryfikacja `development` po obu kontrolach potwierdziła skrót
+`d21c95212b3ed0ce08a09c3ef46c7ef4353f0992a9443e4d2db52ffed81d3d9b`
+i brak aktywnej operacji. Po integracji ponownie odczytano 42 wyniki i
+47 inwentarzy bez różnic.
+
+### Awaria frontendu podczas pracy na aktywnych źródłach
+
+Po aktualizacji źródeł 31 grudnia o 03:38:37 UTC Podman zgłosił
+`OOMKilled=true` i kod 1 kontenera frontendu B. Limit wynosił 8 GiB.
+Next.js zakończył się z kodem 0 według opiekuna procesu. Podman zachował
+historyczne `healthy` również przy stanie `exited`. Weryfikacja wykryła
+brak procesu mimo tej etykiety. Przyczyną wyjścia według silnika był
+brak pamięci. Samo następstwo zdarzeń nie dowodzi przyczyny wzrostu RAM.
+
+Odzyskanie `e0678563fb5047cb8a8072ceff2e8553` objęło wyłącznie
+wznowienie kontenera `2795fa6bd4db335d202e945fd30e8c70fd04d18a6aa1fff9b1bb38a6983518ab`.
+Nowy proces wystartował o 03:48:16 UTC. Podczas wznowienia wywołano
+kontrolę zdrowia przewidzianą w obrazie. Potwierdzono `succeeded`,
+`native_build_executed=false` oraz ten sam czas startu backendu
+02:24:32 UTC. API odpowiedziało przez frontend kodem 200. Nadal były
+dostępne wynik T13, 10 kroków, ten sam identyfikator API, sesja oraz
+epoka żądań. Nie uruchomiono ponownie Solve.
+
+Po tym incydencie do launchera włączono wywołanie kontroli zdrowia
+w trakcie oczekiwania na Podmana. Przegląd wykazał, że dwa jednakowe
+odczyty mogły dotyczyć innego, już wcześniej wybranego wyniku.
+Dodatkowa kontrola wiąże aktualne API, sesję, wynik, stan końcowy,
+rewizję sceny i epokę z dokumentami `proof`, `launch` i `installed`
+w rejestrze procesu. Potwierdzono ją odczytem w B i uruchomiono
+209 testów na hoście. Odrębny przegląd statyczny nie wskazał kolejnych
+blokerów P0 ani P1. Nie wymuszano kolejnego wyczerpania pamięci.
+
+<a id="macierz-t01t16"></a>
 ### Macierz T01–T16
 
-Status dotyczy pełnego kryterium z [rozdziału 10](fullmag-masterplan-storage-p0-p4.md#testy).
+Status dotyczy kryterium i wskazanego ładunku z [rozdziału 10](fullmag-masterplan-storage-p0-p4.md#testy).
 Środowiskiem odbioru jest Podman. Niezależny przegląd kodu do
 `c584b22558621f9a34a2bce57f49e8c5df9a187d` wykazał problemy z odzyskiwaniem,
 wyścigiem zamknięcia i wiarygodnością pomiarów. Poprawki mają testy regresji.
 Po kolejnych zmianach wykonano dodatkowe przeglądy statyczne. Odbiór wyników runtime pozostaje otwarty.
 
-| Próba | Stan pełnej próby na Podmanie | Dowód i ograniczenie |
+| Próba | Stan na Podmanie | Dowód i ograniczenie |
 |---|---|---|
 | T01 | PASS | [Próba C](#t01-na-podmanie-po-naprawie-inicjalizacji) przed wdrożeniem rezerwacji. Jedna publikacja, 10 trafień, bez zmiany ID i wzrostu bloków. |
-| T02 | NOT VERIFIED | Jedna publikacja, dwa odtworzenia w trzech grupach, oddzielne zapisywalne cele. Brak trzech jednoczesnych kompilacji od zimnego obrazu. |
-| T03 | NOT VERIFIED | Trzy różne klucze w B. Wspólny czas publikacji 399,7 ms w najnowszym pomiarze. Brak trzech jednoczesnych kompilatorów. |
-| T04 | NOT VERIFIED | Rzeczywisty Git i czytnik obrazu, zmiany UI, dokumentów, indeksu, źródeł, CUDA i toolchaina. Bez pełnej kompilacji po każdej edycji. |
+| T02 | PASS | W B jeden producent udostępnił kwalifikowany pakiet 6 426 558 412 B. Dwie inne grupy odtworzyły go po wspólnej barierze. Sprawdzono osobne porty, dowody i miejsca zapisu. Pakiet utworzono przed próbą. |
+| T03 | PASS | Trzy przebiegi z trzema niezależnymi kluczami i procesami rustc. Czas wspólny 342,37 ms, 77,07 ms i 158,90 ms. Odłączenie jednej grupy bez restartu pozostałych. Ograniczony ładunek testowy. |
+| T04 | NOT VERIFIED | Sprawdzono programy po 10 zmianach wejść, także osobne klucze CUDA i obrazu. W dwóch rzeczywistych obrazach z tą samą wersją rustc sprawdzono zimne publikacje i powrót do pierwszego pakietu. V1 może przebudowywać po git add kodu, v2 pozostaje obserwacją. Brak dowodu dla wszystkich konsumentów wersji Fullmaga. |
 | T05 | PASS | Na testowych generacjach A–E po przerwaniu procesu pozostały D i rollback C. A i B wycofano. |
 | T06 | PASS | Inna grupa odtworzyła pakiet z referencji po wycofaniu wpisu. Po ukryciu drugiego indeksu nastąpiło chybienie bez dowodu producenta. Po jego przywróceniu identyczny inode 1793271 i niezmienione SHA rollbacku. |
 | T07 | PASS | W kontrolowanych grupach B potwierdzono obcą i zatrzymaną usługę, inicjalizator, skaner TestLaba, zmianę mountu i gniazda. Bez zwolnienia blokady przed odłączeniem. Test skanera nie obejmował serwera TestLab. |
-| T08 | NOT VERIFIED | 451/451 przerwań na wolumenie, 14 granic zamknięcia usług i 8 przerwań z rzeczywistym Git. Kontrole protokołu przeszły. Zmiany sieci i pełne zamknięcie usług po przerwaniu badano z atrapą silnika. |
+| T08 | PASS | 451 przerwań na wolumenie, 14 granic zamknięcia, 8 przerwań Git, 6 przy rzeczywistych usługach testowych i 2 na sieciach. Dwie niejednoznaczne operacje nadal zablokowane zgodnie z kontraktem. |
 | T09 | PASS | Trzy grupy na osobnym dzienniku. Rzeczywista śmierć producenta, odtworzenie i FIFO. Pojemność, ENOSPC oraz wyczerpanie inode symulowane. |
 | T10 | PASS | Rzeczywisty Solve FDM CPU, kroki 23–25 obejmują GC i QA w odizolowanym magazynie. 1000 kroków, zakończenie, stałe ID i czasy startu. |
 | T11 | PASS | Katalog pozostał zablokowany jako `namespace-present`, obca historia jako `unresolved-history`. Brak dodatkowego control. |
 | T12 | PASS | Różne obrazy i czytniki otworzyły nawzajem swoje testowe generacje przed migracją i po powrocie. Oba GC wykonane w B. |
-| T13 | NOT VERIFIED | Próba 50 cykli, odczyt rekordów control i rzeczywiste pliki wynikowe. Trwa weryfikacja ponownego odczytu FEM oraz wznowienia. |
-| T14 | NOT VERIFIED | Dwie serie po 50 cykli. 0 B niesklasyfikowanych w badanej puli, ale rosną archiwum i liczba inode. Brak potwierdzenia dla całych środowisk z kompilacją aplikacji. |
-| T15 | NOT VERIFIED | 90 par HMR, 1800 żądań API i aktywny Solve. Niepewność przekracza próg. Dwa wybrane przykłady GPU zakończyły się błędami. |
+| T13 | PASS | Projekt, Zarr i zapisane wartości FEM odczytane. Po wymianie usług ta sama sesja zakończonego FDM GPU i 10 kroków bez Solve. Próba dotyczy wznowienia obserwacji. Odrębne ograniczenia checkpointu i kwalifikacji naukowej opisano wyżej. |
+| T14 | PASS | W odizolowanym A wykonano 50 cykli z 282 testami równoległymi. Brak niewyjaśnionych bajtów w badanym magazynie. Osobno ujęto ślad blokad i archiwum. Użyto kontrolowanego ładunku. |
+| T15 | NOT VERIFIED | 90 par HMR, 1800 żądań API oraz 20 par Solve na czterech realizacjach. Przedziały nie potwierdzają progów 2% i 5%. Dwa dodatkowe przykłady GPU zakończyły się błędami w obu wariantach. |
 | T16 | PASS | Dwukrotne dodanie i wycofanie wyłącznie własnego testowego tagu przy trzech użytkownikach obrazu. Zachowane oryginalne tagi, ID i odpowiedzi usług. |
 
 ## Jak powtórzyć odczyt
@@ -1443,3 +2083,25 @@ Status całego etapu wynika z powyższej macierzy.
 | `140034cc38a42137fba3ddef821887fac4bc87bd` | [`3d60046f2c71`](https://github.com/MateuszZelent/fullmag/commit/3d60046f2c71fdc217a02d3943c5d4245e06865b) | Rozmiar historii przed promocją i ponowne użycie PID. 43 testy, 206 kontroli lokalnych i 451/451 w B. |
 | `90fa9f058a98680e528a41fdd6e8874cbdd0b717` | [`67c330adf009`](https://github.com/MateuszZelent/fullmag/commit/67c330adf009abc73ab7beb3eab2b400698b654f) | Przerwania zamykania i Git. 128 kontroli lokalnych i 276 w B. |
 | `a44ad78688aec94c75538735ccc3ff8e27637f42` | [`7863d24fdbfd`](https://github.com/MateuszZelent/fullmag/commit/7863d24fdbfd0ef66275c189ff453b3bd30846ac) | Trwały zapis stanu atrapy i twarde przerwanie procesu. Ponowienie 276 testów w B. |
+| `afde15a7760a87808d66bd54e179ef35313bd0c6` | [`b6a64306d3e2`](https://github.com/MateuszZelent/fullmag/commit/b6a64306d3e24b64bf7612484e3cb87c6ddeb82e) | Odbiór ról konsumentów, kosztu archiwum i 451 przerwań na Podmanie. |
+| `f7541f162301bb0935c7e31a592af30177a37dec` | [`a648aa9e68c3`](https://github.com/MateuszZelent/fullmag/commit/a648aa9e68c36161f8945e316288d217d3584987) | Osobny przełącznik indeksu i odzyskiwanie, 304 testy. |
+| `7d2781353660e3a048c8b58d363a8ad631e680da` | [`fa1f8ad86a68`](https://github.com/MateuszZelent/fullmag/commit/fa1f8ad86a68221043a4e8a64634dc6f2f94f199) | Integracja 6f91b4c8b479e743e23c45f814a38496c2c2f383 z odzyskiwaniem po trafieniu cache, 29 testów. |
+| `6819ad0895f45d908da59d56e29c9c9537a3fb3d` | [`348c33adb839`](https://github.com/MateuszZelent/fullmag/commit/348c33adb839fd2f4f66999f4ea301411b6bad37) | Izolacja odczytów procesu API i konfiguracji Git, zestawy 2453 i 201 testów. |
+| `2012944281a2689845f82181f6fb672f9059c37a` | [`9dd4ee0de34c`](https://github.com/MateuszZelent/fullmag/commit/9dd4ee0de34cd6271763373e3fd7b86dc4f0f91d) | Integracja cfd8bb90c4ac8e18032ec82bdaff74796b94c0ad, 12 testów. |
+| `985ba4e1553a071aecc7913bb5086adab15176e7` | [`46d3fd014bf4`](https://github.com/MateuszZelent/fullmag/commit/46d3fd014bf45388610e5a8f3816bcbfb53245ef) | Odbiór odłączenia Browser QA i zachowanie błędu, 126 testów z 2 pominiętymi oraz 2457 z 26 pominiętymi. |
+| `f8510cfccd38fa6918be780126fc5184b0121b1a` | [`8624a8a30ecc`](https://github.com/MateuszZelent/fullmag/commit/8624a8a30eccfbc1f7f1dc405486edc9fee5279b) | Weryfikacja uprawnień wyników, 25 testów ACL i 512 sprawdzonych katalogów. |
+| `070348f33d49d6f6bd78400497f1a4e1db9d3ffb` | [`ad5e865f4e85`](https://github.com/MateuszZelent/fullmag/commit/ad5e865f4e85e0ebd1fc4bd12667d4c1c94388d9) | Ponowienie odtwarzania na podstawie zachowanych uprawnień, 413 testów. |
+| `1a2d99f96b103ca260c235a2c8a49099478ab149` | [`4cb4c33f0350`](https://github.com/MateuszZelent/fullmag/commit/4cb4c33f03507e6c43ef860f2aa64cdb3c23881a) | Zachowanie przypięcia po odmowie przydziału, 176 testów rezerwacji i powłoki. |
+| `681bf83aa4eb8ad252646506daefee62ca2740ba` | [`b1ad0603a2e1`](https://github.com/MateuszZelent/fullmag/commit/b1ad0603a2e1f19d7fa8a7adf73de64192041f6a) | Integracja 3974b41a63f0095474f9f8b4dd854fe6c0b7e832 i zachowanie obu zakresów kontroli po 150 testach. |
+| `d42111dd358dbdb3e92e3abacdec982576c17e6b` | [`60b8b7095e55`](https://github.com/MateuszZelent/fullmag/commit/60b8b7095e553300b0a40b98d12bf9f9c9daa08b) | Zgodność tożsamości API w Pythonie i Rust. 114 testów Python i odczyt działającego procesu diagnostycznego. |
+| `1b665735550dbd74373c89153da742321dfff2de` | [`358a90a48cef`](https://github.com/MateuszZelent/fullmag/commit/358a90a48cef09ff31db67abb68114bf6d82ccf7) | Równoległe odczyty Podmana, 184 testy i 60 par pomiarowych. |
+| `cf8e154b47af4e9e857f4d90dd3974b0f86b0b0b` | [`cf27d371ffdd`](https://github.com/MateuszZelent/fullmag/commit/cf27d371ffdde306f2ae786b9f3fb4547a2f8f7c) | Ponowna kontrola przed utworzeniem wolumenu i przy jego braku, 203 testy. |
+| `9f8c48cfb0724882655af96046cea290b842f62f` | [`21f4df47efd0`](https://github.com/MateuszZelent/fullmag/commit/21f4df47efd02aa2e547aaafc08a4feadb2acbc2) | Uwierzytelnienie podkatalogów z inspekcji natywnej, 247 testów i potwierdzony stop diagnostyczny. |
+| `6d6caeac8e963bc063447213bbd0ad6bb2e98cf4` | [`de5df9d04550`](https://github.com/MateuszZelent/fullmag/commit/de5df9d04550a938663f118228e3caacaa933111) | Dodatkowa warstwa FFTW. 193 testy, zweryfikowany rodzic i niezależna kontrola manifestu wynikowego w B. |
+| `6aeeb1a618602ddd6bb30b8a18f6579d60379667` | [`0693fb341cc5`](https://github.com/MateuszZelent/fullmag/commit/0693fb341cc5c9eb754c8af15273c80ce9bc4d3f) | Rozliczenie po potwierdzonym przejściu w tryb diagnostyczny, 278 testów. |
+| `4a1edb75c47f6fa017b1cd7a3f7b5acd634a7a98` | [`24f3978d3328`](https://github.com/MateuszZelent/fullmag/commit/24f3978d33283971d3d83336742a90ce6214c2cf) | Dwie próby kompilacji, wspólne przedziały rustc, weryfikacja metadanych i odczyt binarny. 313 testów. |
+| `d3345d38ad96c2847aef61f4957b55a176da4ff7` | [`fd37695e41f0`](https://github.com/MateuszZelent/fullmag/commit/fd37695e41f03015a2e0c94dbf21614b73e342bb) | Czas obserwacji i wymagane nazwy testów. 109 testów na hoście oraz ponowienie storage-integrity w B. |
+| `0f97ab4af26cfcb659a6ac609a15eb9073163637` | [`a2ff0f207809`](https://github.com/MateuszZelent/fullmag/commit/a2ff0f207809340f19f3a20d685e22e5a59fa674) | Rozliczenie rezerwacji po utracie obserwatora. 196 testów, podgląd i rozliczenie w B. |
+| `d9dfaf2e96f41c394b8f671eb298c26df1d6848a` | [`0b3ff5db4c7a`](https://github.com/MateuszZelent/fullmag/commit/0b3ff5db4c7a1ac309a16dcdf37980868ac8f6e7) | Zimna kompilacja w dwóch obrazach i ciepły powrót. 26 testów i próba 117ccda891fc4dd8. |
+| `57b280134a9a8dd3e6f07b65b6b7ae699ff1e76f` | [`4959a3ba412d`](https://github.com/MateuszZelent/fullmag/commit/4959a3ba412d40ca375ae942157f4c7baaa76226) | Integracja 47d79dea9dcf2113aa2add92a0ac0a82761612e6 wraz z poprawką testów grup hosta. W B zakresy all i storage-lifecycle. |
+| `57b03bea84c71209b9eefaf47f48bde12d9a5f9d` | [`8216bf82d63d`](https://github.com/MateuszZelent/fullmag/commit/8216bf82d63dcf33e0cca276288d4647ae088d95) | Wznowienie frontendu po wyczerpaniu pamięci. 209 testów, kontrola stanu w B i dowodów instalacji. |
