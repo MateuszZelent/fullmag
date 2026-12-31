@@ -265,6 +265,11 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertIn("Storage is busy", r.stderr)
         self.assertFalse(self.probe.exists())
 
+    def test_diagnostic_close_requires_preserving_host_evidence(self):
+        with patch.dict(os.environ, {"FULLMAG_CLOSE_DIAGNOSTIC_TERMINAL_SHA256": "a" * 64}):
+            with self.assertRaisesRegex(lifecycle.LifecycleError, "no-cleanup-ephemera"):
+                lifecycle.close_worktree(self.main, "task", "codex", "incident")
+
     def test_close_refuses_main_checkout(self):
         with self.assertRaisesRegex(lifecycle.LifecycleError, "main checkout"):
             lifecycle.close_worktree(self.main, "task", "antigravity", "done")

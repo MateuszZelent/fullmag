@@ -448,6 +448,20 @@ Brak, uszkodzenie lub niepotwierdzone zwolnienie właściciela blokuje
 potwierdzenie. Historyczny plik `.part` sam w sobie nie uprawnia do zmiany
 właściciela. Testy tej kolejności wykonuje `storage-integrity`.
 
+Po potwierdzonym błędzie startu w trybie diagnostycznym operator może
+zamknąć pustą grupę przez `worktree-close` z przypiętym SHA-256 pliku
+`development/current.json` w `FULLMAG_CLOSE_DIAGNOSTIC_TERMINAL_SHA256`.
+Obsługiwany jest wyłącznie terminal `failed-confirmed` z dowodem
+`fullmag.podman-session-release.v1` po weryfikacji incydentu. Wymaga
+wcześniejszego potwierdzenia `drained` w tej samej sesji, zgodnego właściciela,
+zachowanej odmowy startu, obu zatrzymanych kontenerów i dokładnego
+zapisu `shutdown_unknown` procesu diagnostycznego bez nowego właściciela.
+Kontrola ponawia odczyt zwolnionego rekordu pod istniejącymi blokadami
+i odrzuca stan z zadaniami lub rezerwacjami. Zgoda dotyczy odłączenia
+kontenerów. Nie daje prawa do zmiany właściciela ani ponownego Solve.
+Dla takiego incydentu zachowaj katalog stanu przez `--no-cleanup-ephemera`.
+Nie ustawiaj zmiennej globalnie.
+
 Opcjonalny ostatni argument `true` recepty `docker-dev-restart-idle` przekazuje
 istniejący tryb `--allow-prepared-session`. Pozwala zachować nigdy niewykonane,
 wstrzymane zadania Study również po zakończonym zadaniu. Nadal wymagane są

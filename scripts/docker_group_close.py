@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from typing import TypedDict
 
@@ -52,8 +53,8 @@ def _records(control, evidence):
     return read
 
 
-def _terminal(control, read, phase):
-    row = read(phase + "/current.json")
+def _terminal(control, read, phase, *, predecessor=False):
+    row = read(phase + ("/verified.json" if predecessor else "/current.json"))
     attempt = row.get("attempt")
     _require(row.get("schema") == "fullmag.docker-build-operation.v1"
              and row.get("phase") == phase and row.get("state") == "succeeded"
@@ -69,9 +70,114 @@ def _terminal(control, read, phase):
     return base, row
 
 
+def _released_session(control, backend, expected):
+    """Observe the stopped store read-only, including its existing native locks."""
+    import shlex
+    import docker_volume_preowner_drained as base
+    from docker_volume_linux_supervision_stop import readonly_mount
+    from docker_build_control import bounded_capture
+
+    _require(re.fullmatch("[a-f0-9]{64}", expected), "Missing released writer pin")
+    code = r"""import fcntl, hashlib, json, os, stat
+from pathlib import Path
+root = Path('/state/runs/docker-all/session-store')
+def regular(p):
+    if p.resolve(strict=True) != p: raise ValueError('linked session record')
+    f = os.fdopen(os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb')
+    st = os.fstat(f.fileno())
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not os.path.samestat(p.stat(), st):
+        raise ValueError('invalid session record')
+    return f
+held = []
+for p in (root/'WRITER.lock', Path('/control/runtime-control/runtime-services/OWNER.lock'),
+          Path('/control/runtime-control/runtime-services/LAUNCH.lock'),
+          Path('/control/runtime-control/runtime-services/STARTUP-GATE.lock')):
+    f = regular(p)
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    held.append(f)
+for name in ('runs', 'manifests', 'recovery', 'objects/pins', 'live_command_journals'):
+    p = root/name
+    if p.resolve(strict=True) != p or any(p.iterdir()): raise ValueError('nonempty session')
+with regular(root/'WRITER.owner.json') as f:
+    data = f.read(65537)
+    owner = json.loads(data)
+    if len(data)>65536 or owner.get('schema')!='fullmag.writer.v1' or owner.get('released') is not True:
+        raise ValueError('unreleased writer')
+    if f.read() or any(not os.path.samestat(os.stat(lock.name), os.fstat(lock.fileno())) for lock in held):
+        raise ValueError('unstable owner or lock')
+    print(hashlib.sha256(data).hexdigest())
+"""
+    command = base._python_helper_args(control, "python3 -I -B -c " + shlex.quote(code), backend["Image"])
+    offset = command.index("--entrypoint")
+    command[offset:offset] = ["--mount", readonly_mount(backend, "/state")]
+    result = bounded_capture(command, data=b"", timeout=60, maximum=4096)
+    _require(result.returncode == 0 and result.stdout == (expected + "\n").encode(),
+             "Session release, emptiness or native locks not confirmed")
+
+
+def _diagnostic_successor(control, previous, read, evidence, approval):
+    """A later startup refusal cannot replace a native drain or authorize a restart."""
+    row = read("development/current.json")
+    token = row["attempt"]
+    _require(re.fullmatch("[a-f0-9]{32}", token)
+             and evidence["development/current.json"] == approval and row["state"] == "failed-confirmed"
+             and all(row[k] == previous[k] for k in ("schema", "phase", "compose_project", "control_volume", "state_root"))
+             and row["inputs"]["source_root"] == previous["inputs"]["source_root"], _STOP)
+    base = f"development/attempts/{token}/"
+    folder = f"verification/session-writer-release/{token}/"
+    proof = row["reconciliation"]
+    original = read(base + "unknown-receipt.json")
+    post = read(folder + "post.json")
+    _require(proof["schema"] == "fullmag.podman-session-release.v1"
+             and proof["services_started"] is False and proof["solve_replayed"] is False
+             and post["attempt"] == token and proof["request_sha256"] == evidence[folder + "post.json"]
+             and proof["original_receipt_sha256"] == post["receipt_sha256"] == evidence[base + "unknown-receipt.json"]
+             and original["state"] == "outcome-unknown-resources-retained"
+             and dict(original, state="failed-confirmed", disk_dispatch_confirmed=True, reconciliation=proof)
+             == row == read(base + "terminal.json") == read(base + "receipt.json"), _STOP)
+    guest = post["guest"]
+    process = read(base + "process-failure.json")
+    _require(guest["active_session"] is False and guest["health_state"] == "degraded"
+             and guest["current_status"] == 404 and process == guest["process_receipt"]
+             and process["schema"] == "fullmag.docker-process-tree.v1"
+             and process["state"] == "failed_outcome_retained" and process["api_diagnostic_only"] is True
+             and process["bootstrap"]["created"] is False
+             and not {"runtime_pid", "service_owner", "terminal_service_owner"}.intersection(process)
+             and read("runtime-control/runtime-service/process-tree.json") == read(folder + "shutdown.json")
+             == dict(process, state="shutdown_unknown", api_exit_code=-15,
+                     shutdown_error="no pinned runtime service owner was available for authenticated drain"), _STOP)
+    pair = read(folder + "stopped.json")
+    document = read(base + "compose.json")
+    _require(set(pair) == set(_SERVICES) and document["name"] == control.project
+             and hashlib.sha256(canonical(document)).hexdigest() == row["config_sha256"], _STOP)
+    for role, pin in pair.items():
+        state = pin["State"]
+        labels = pin["Config"]["Labels"]
+        validate_source_labels(pin, control.identity)
+        _require(pin["Id"] == row[role + "_container"] == post["ids"][role]
+                 and re.fullmatch("[0-9a-f]{64}", pin["Id"])
+                 and pin["Id"] != previous[role + "_container"]
+                 and pin["Image"] == document["services"][role]["image"]
+                 and labels["com.docker.compose.project"] == control.project
+                 and labels["com.docker.compose.service"] == role
+                 and state["StartedAt"] == row[role + "_started_at"] and state["FinishedAt"]
+                 and state["Status"] == "exited" and state["Pid"] == 0 and not state.get("Error")
+                 and all(state[k] is False for k in ("Running", "OOMKilled", "Paused", "Restarting", "Dead"))
+                 and type(state["ExitCode"]) is int and state["ExitCode"] == int(role == "backend"), _STOP)
+    mounts = [m for m in pair["backend"]["Mounts"] if m["Destination"] == "/state"]
+    owner = "runtime-control/runtime-services/OWNER.json"
+    _require(len(mounts) == 1 and mounts[0]["Type"] == "bind" and mounts[0]["Source"] == row["state_root"]
+             and post["pins"][owner] == evidence[owner]
+             and post["locks"]["hashes"]["/state/runs/docker-all/session-store/WRITER.owner.json"]
+             == proof["release_sha256"], _STOP)
+    _released_session(control, pair["backend"], proof["release_sha256"])
+    return pair, document
+
+
 def _drain(control, identity, evidence):
     read = _records(control, evidence)
-    _, development = _terminal(control, read, "development")
+    approval = os.environ.get("FULLMAG_CLOSE_DIAGNOSTIC_TERMINAL_SHA256")
+    _, development = _terminal(control, read, "development", predecessor=approval is not None)
     base, stop = _terminal(control, read, "iteration")
     document = read(base + "/compose.json")
     config = hashlib.sha256(canonical(document)).hexdigest()
@@ -111,10 +217,17 @@ def _drain(control, identity, evidence):
     _require(snapshot["frontend"]["Id"] != snapshot["backend"]["Id"], _STOP)
     proof = read(base + "/backend-drain.json")
     path = "runtime-control/runtime-service/process-tree.json"
-    tree = read(path)
+    if approval is not None:
+        # A diagnostic-only startup has its own process tree. Verify the
+        # previous native drain against the immutable stop receipt instead.
+        tree = proof["process_receipt"]
+        tree_sha = hashlib.sha256(canonical(tree) + b"\n").hexdigest()
+    else:
+        tree = read(path)
+        tree_sha = evidence[path]
     _require(proof.get("schema") == "fullmag.docker-idle-restart-drain.v1"
              and proof["backend_container_id"] == snapshot["backend"]["Id"]
-             and proof["process_receipt_sha256"] == evidence[path] and proof["process_receipt"] == tree
+             and proof["process_receipt_sha256"] == tree_sha and proof["process_receipt"] == tree
              and tree["schema"] == "fullmag.docker-process-tree.v1" and tree["state"] == "drained", _STOP)
     owner = read("runtime-control/runtime-services/OWNER.json")
     ready = tree["service_owner"]
@@ -127,6 +240,14 @@ def _drain(control, identity, evidence):
              and native._owner_fingerprint(terminal) == native._owner_fingerprint(owner)
              and _owner_identity_key(ready, "ready owner") == _owner_identity_key(owner, "drained owner"),
              "Native drain does not match the retained owner")
+    if approval is not None:
+        from docker_engine_inventory import current_engine
+        engine = current_engine()
+        binding = development["engine_binding"]
+        _require(engine is not None and engine.engine == binding["engine"] == "podman"
+                 and engine.store_sha256 == binding["store_sha256"]
+                 == read("development/current.json")["engine_binding"]["store_sha256"], _STOP)
+        snapshot, document = _diagnostic_successor(control, development, read, evidence, approval)
     evidence["ledger_sha256"] = drained._ledger_observation(control, document, snapshot)
     return snapshot, document
 

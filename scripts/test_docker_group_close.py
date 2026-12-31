@@ -252,6 +252,64 @@ class CloseTests(unittest.TestCase):
         self.close()
         self.assertEqual(self.removed, ["b" * 64, "a" * 64])
 
+    def test_only_exact_failed_successor_can_follow_a_verified_idle_drain(self):
+        from docker_group_close import _diagnostic_successor
+        verified = self.records["development/verified.json"]
+        verified["state_root"] = "/state-root"
+        for role, row in self.pair.items():
+            verified[role + "_container"] = row["Id"]
+        diagnostic = deepcopy(self.pair)
+        for role, row in diagnostic.items():
+            row["Id"] = ("d" if role == "backend" else "e") * 64
+        diagnostic["backend"]["State"]["ExitCode"] = 1
+        diagnostic["backend"]["Mounts"].append({"Destination": "/state", "Type": "bind", "Source": "/state-root"})
+        attempt = "1" * 32
+        common = dict(verified, attempt=attempt, disk_dispatch_confirmed=True,
+                      **{role + "_container": row["Id"] for role, row in diagnostic.items()},
+                      **{role + "_started_at": row["State"]["StartedAt"] for role, row in diagnostic.items()})
+        before = dict(common, state="outcome-unknown-resources-retained")
+        before.pop("disk_dispatch_confirmed")
+        proc = dict(state="failed_outcome_retained", api_diagnostic_only=True, api_pid=42,
+                    schema="fullmag.docker-process-tree.v1", bootstrap={"created": False})
+        shutdown = dict(proc, state="shutdown_unknown", api_exit_code=-15,
+                        shutdown_error="no pinned runtime service owner was available for authenticated drain")
+        guest = dict(process_receipt=proc, active_session=False, health_state="degraded", current_status=404)
+        owner = "runtime-control/runtime-services/OWNER.json"
+        writer = "/state/runs/docker-all/session-store/WRITER.owner.json"
+        post = dict(attempt=attempt, guest=guest, receipt_sha256=_digest(before),
+                    pins={owner: "1" * 64}, locks={"hashes": {writer: "b" * 64}},
+                    ids={k: v["Id"] for k, v in diagnostic.items()})
+        reconciliation = dict(schema="fullmag.podman-session-release.v1", solve_replayed=False,
+                              services_started=False, original_receipt_sha256=_digest(before),
+                              request_sha256=_digest(post), release_sha256="b" * 64)
+        failed = dict(common, state="failed-confirmed", reconciliation=reconciliation)
+        doc = self.records[self.base + "/compose.json"]
+        docs = {"development/current.json": failed, "runtime-control/runtime-service/process-tree.json": shutdown}
+        for name, value in (("terminal", failed), ("receipt", failed), ("unknown-receipt", before),
+                            ("compose", doc), ("process-failure", proc)):
+            docs[f"development/attempts/{attempt}/{name}.json"] = value
+        for name, value in (("stopped", diagnostic), ("shutdown", shutdown), ("post", post)):
+            docs[f"verification/session-writer-release/{attempt}/{name}.json"] = value
+        def verify():
+            evidence = {owner: "1" * 64}
+
+            def read(path):
+                evidence[path] = _digest(docs[path])
+                return docs[path]
+            return _diagnostic_successor(self.control, verified, read, evidence, _digest(failed))
+        with mock.patch("docker_group_close._released_session") as probe:
+            self.assertEqual(verify(), (diagnostic, doc))
+            probe.assert_called_once()
+            for row, key, value in ((shutdown, "api_exit_code", 0), (proc, "service_owner", {}),
+                                    (diagnostic["backend"]["State"], "Running", True),
+                                    (diagnostic["frontend"]["State"], "ExitCode", 137),
+                                    (diagnostic["backend"]["Mounts"][-1], "Source", "/foreign"),
+                                    (guest, "active_session", True), (before, "state_root", "/other"),
+                                    (reconciliation, "solve_replayed", True)):
+                with self.subTest(key=key), mock.patch.dict(row, {key: value}):
+                    with self.assertRaises(retirement.CacheRetirementError):
+                        verify()
+
     def test_mount_or_ledger_changed_between_plan_and_fence(self):
         self.ledger_probe.side_effect = ["a" * 64, "b" * 64]
         with self.assertRaises(retirement.CacheRetirementError):

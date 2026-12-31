@@ -219,6 +219,8 @@ def close_worktree(
     """Retire an already drained group. Never issue an unfenced stop or repeat a Solve."""
     if remove_retired_control_volume:
         raise LifecycleError("Removal of control and ledger requires a separate verified external archive")
+    if cleanup_ephemera and "FULLMAG_CLOSE_DIAGNOSTIC_TERMINAL_SHA256" in os.environ:
+        raise LifecycleError("Diagnostic close requires --no-cleanup-ephemera to preserve incident evidence")
     layout = storage.resolve_layout(repo_root)
     if storage._is_main_checkout(layout):
         raise LifecycleError("worktree-close cannot target the main checkout")
