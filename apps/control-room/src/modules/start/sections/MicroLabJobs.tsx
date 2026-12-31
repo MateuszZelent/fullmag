@@ -63,10 +63,10 @@ export function useCopyFolder(queue: MicroLabQueue) {
   const [folder, setFolder] = useState<FileSystemDirectoryHandle | null>(null);
   const [pickerError, setPickerError] = useState(false);
 
-  async function pick(taskId?: number) {
+  async function pick(taskId?: number, terminal = false) {
     try {
       const chosen = await selectCopyFolder();
-      if (taskId) queue.attach(taskId, chosen, true);
+      if (taskId) queue.attach(taskId, chosen, { copyOnly: true, terminal });
       else setFolder(chosen);
       setPickerError(false);
     } catch (error) {
@@ -173,7 +173,7 @@ function CompactRow({
   readonly job: Workload;
   readonly waiting: readonly number[];
   readonly view: (id: number) => void;
-  readonly pick?: (id: number) => void;
+  readonly pick?: (id: number, terminal: boolean) => void;
   readonly queue: MicroLabQueue;
   readonly snapshot: MicroLabQueueSnapshot;
 }) {
@@ -244,7 +244,7 @@ function CompactRow({
           {pick && job.slurm && (
             <Button
               aria-label={`Copy or resume results for ${job.name} #${job.id}`}
-              onClick={() => pick(job.id)}
+              onClick={() => pick(job.id, job.isTerminal)}
               size="icon"
               title="Copy or resume results in a local folder"
               type="button"
@@ -887,7 +887,7 @@ export function MicroLabJobs({
                         {canCopy && job.sourceKind === "task" && (
                           <Button
                             aria-label={`Sync results folder for ${job.name} #${job.id}`}
-                            onClick={() => void pick(job.id)}
+                            onClick={() => void pick(job.id, job.isTerminal)}
                             size="icon"
                             title="Copy or resume SHA-256 verified results to a local folder"
                             type="button"

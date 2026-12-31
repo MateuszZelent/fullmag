@@ -368,3 +368,74 @@ it("checks the exact Solve identity without re-submitting on a different receipt
   request.mockResolvedValueOnce({ ...running, operation: status.operation });
   await expect(queue.cpuMpiSolve(status)).resolves.toMatchObject({ state: "running" });
 });
+
+it("checks publication on demand without connecting, polling, or copying", async () => {
+  const signal = new AbortController().signal;
+  const before = queue.snapshot();
+  const file = { path: "run/result.zarr/zarr.json", size: 2, version: "b".repeat(64) };
+  request
+    .mockResolvedValueOnce({ operation: "results", files: [file], next_cursor: 1 })
+    .mockResolvedValueOnce({ operation: "results", files: [], next_cursor: null })
+    .mockResolvedValueOnce({ operation: "results", files: [file], next_cursor: 0 });
+  await expect(queue.publishedFiles(42, signal)).resolves.toEqual({ count: 1, more: true });
+  expect(request).toHaveBeenCalledWith(
+    "test-only-session", { operation: "results", task_id: 42, cursor: 0 }, expect.any(AbortSignal),
+  );
+  await expect(queue.publishedFiles(42, signal)).resolves.toEqual({ count: 0, more: false });
+  await expect(queue.publishedFiles(42, signal)).rejects.toThrow("Invalid result page");
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(queue.snapshot()).toBe(before);
+  const closed = new AbortController();
+  closed.abort();
+  await expect(queue.publishedFiles(42, closed.signal)).rejects.toMatchObject({ name: "AbortError" });
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+it("does not mark an empty terminal sync as verified", async () => {
+  request.mockImplementation(async (_handle, cmd) =>
+    cmd.operation === "catalog" ? catalog("CANCELLED") : { operation: "results", files: [], next_cursor: null },
+  );
+  await queue.attach(42, { name: "test" } as FileSystemDirectoryHandle, { copyOnly: true });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(queue.snapshot().transfers[42]).toMatchObject({ verified: false, active: false, files: [] });
+  expect(queue.snapshot().copying).not.toContain("verified");
+});
+
+it("follows a progressing empty page on sync while keeping the on-demand check bounded", async () => {
+  const file = { path: "run/result.zarr/zarr.json", size: 2, version: "c".repeat(64) };
+  request.mockImplementation(async (_handle, cmd) => {
+    if (cmd.operation === "catalog") return catalog("COMPLETED");
+    return cmd.cursor === 0
+      ? { operation: "results", files: [], next_cursor: 1 }
+      : { operation: "results", files: [file], next_cursor: null };
+  });
+  await expect(queue.publishedFiles(42, new AbortController().signal)).resolves.toEqual({ count: 0, more: true });
+  expect(request).toHaveBeenCalledTimes(1);
+  await queue.attach(42, { name: "test" } as FileSystemDirectoryHandle, { copyOnly: true });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(queue.snapshot().transfers[42]).toMatchObject({ verified: true, active: false, files: [file.path] });
+});
+
+it.each([false, true])("respects terminal history when the worker is absent (retry %s)", async (retry) => {
+  request.mockImplementation(async (_handle, cmd) => cmd.operation === "catalog"
+    ? { ...catalog("CANCELLED"), workers: [], activity: retry
+        ? [{ mode: "remote-controlled", id: 42, status: "ERROR", next_retry_at: "2027-01-02T00:00:00Z" }]
+        : [] }
+    : { operation: "results", files: [], next_cursor: null });
+  await queue.attach(42, { name: "test" } as FileSystemDirectoryHandle, { copyOnly: true, terminal: true });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(queue.snapshot().transfers[42]).toMatchObject({ verified: false, active: retry, files: [] });
+  const pages = request.mock.calls.filter(([, cmd]) => cmd.operation === "results").length;
+  if (retry) expect(pages).toBeGreaterThan(1);
+  else expect(pages).toBe(1);
+});
+
+it("discards failed attempt details if a retry cannot refresh the same task", async () => {
+  request.mockResolvedValueOnce({ operation: "details", task_id: 42, status: "ERROR", exit_code: 1 })
+    .mockRejectedValueOnce(new Error("details unavailable"));
+  await queue.fetchTaskDetails(42);
+  expect(queue.snapshot().detailsByTaskId[42]?.status).toBe("ERROR");
+  await queue.fetchTaskDetails(42);
+  expect(queue.snapshot().detailsByTaskId[42]).toBeUndefined();
+});

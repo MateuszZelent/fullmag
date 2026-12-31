@@ -478,7 +478,7 @@ class AccountSession {
       ) {
         toast.success(
           `Session "${t.name}" is ready`,
-          `Allocation #${t.id} is running on PCSS MicroLab.`,
+          `Allocation #${t.id} is running on MicroLab.`,
           {
             dedupeKey: `ml-ready-${key}`,
             source: "resource",
@@ -495,10 +495,20 @@ class AccountSession {
             },
           },
         );
-      } else if (curr === "COMPLETED" && prev !== "COMPLETED") {
+      } else if (curr === "COMPLETED" && t.exit_code != null && t.exit_code !== 0) {
+        toast.error(
+          `Workload "${t.name}" reported exit code ${t.exit_code}`,
+          `Inspect MicroLab task #${t.id} before using its results.`,
+          {
+            dedupeKey: `ml-fail-${key}:exit-${t.exit_code}`,
+            source: "resource",
+            action: { label: "Inspect diagnostics", onClick: () => this.focusWorkload(key, "diagnostics") },
+          },
+        );
+      } else if (curr === "COMPLETED") {
         toast.success(
-          `Workload "${t.name}" completed`,
-          `Task #${t.id} finished cleanly on PCSS MicroLab.`,
+          `Allocation "${t.name}" completed`,
+          `MicroLab task #${t.id} is marked as completed.`,
           {
             dedupeKey: `ml-done-${key}`,
             source: "resource",

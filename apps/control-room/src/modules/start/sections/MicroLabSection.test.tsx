@@ -733,6 +733,11 @@ it("shows a WebUI join action and failed PCSS submissions with distinct dates, d
   expect(api.queue.mock.calls.some(([, cmd]) => cmd.operation === "log")).toBe(false);
   await act(async () => inspectRunB.click());
   expect(host.textContent).toContain("No PCSS log is available.");
+  await tab("Overview");
+  const steps = host.querySelectorAll(".fm-ml-stepper__item");
+  expect(steps).toHaveLength(5);
+  expect(steps[1]!.hasAttribute("data-done")).toBe(false);
+  expect(steps[2]!.hasAttribute("data-done")).toBe(false);
 });
 
 it("explains that Retry failed shards requires a Study Sweep DAG pool when backend returns microlab_study_sweep_run_not_found", async () => {
@@ -793,4 +798,47 @@ it("explains that Retry failed shards requires a Study Sweep DAG pool when backe
   expect(host.textContent).toContain(
     "Selective shard retry is available for pools launched from a Study Sweep DAG (Study → Compute Engine)",
   );
+});
+
+it("separates allocation exit from calculation success and checks files before picking a folder", async () => {
+  await signIn();
+  api.workspace.mockResolvedValue({
+    ...workspace,
+    history_tasks: [{
+      ...workspace.history_tasks![0]!, status: "CANCELLED", exit_code: 0, error_summary: null, error_details: null,
+    }],
+  });
+  let checks = 0;
+  api.queue.mockImplementation(async (_h, cmd) => {
+    if (cmd.operation === "details") return { operation: "details", task_id: 90, status: "CANCELLED", exit_code: 0 };
+    if (cmd.operation === "results") {
+      checks++;
+      if (checks === 1) throw new Error("offline");
+      if (checks === 2) return { operation: "results", files: [], next_cursor: null };
+      if (checks === 3) return { operation: "results", files: [], next_cursor: 1 };
+      return { operation: "results", files: [{ path: "x", size: 1, version: "a".repeat(64) }], next_cursor: 1 };
+    }
+    return { operation: "catalog", enabled: true, workers: [], projects: [] };
+  });
+  await show();
+  await tab("History");
+  await act(async () => findButton("Inspect Eigenmode B_ext pool #90").click());
+  const inspector = host.querySelector('[data-slot="inspector-root"]')!;
+  expect(inspector.textContent).toContain("Allocation ended (CANCELLED)");
+  await tab("Diagnostics");
+  expect(inspector.textContent).toContain("Allocation exit code 0");
+  expect(inspector.textContent).not.toContain("Clean exit");
+  await tab("Files");
+  expect(checks).toBe(0);
+  expect(inspector.textContent).not.toContain("Results remain stored");
+  const check = () => act(async () => findButton("Check published files").click());
+  await check();
+  expect(inspector.textContent).toContain("Could not check published files");
+  await check();
+  expect(inspector.textContent).toContain("No completed results are available to sync");
+  await check();
+  expect(inspector.textContent).toContain("Later pages may contain files");
+  await check();
+  expect(inspector.textContent).toContain("At least 1 published file");
+  expect(api.chunk).not.toHaveBeenCalled();
 });

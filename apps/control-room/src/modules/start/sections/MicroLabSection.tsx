@@ -879,7 +879,7 @@ function ComputeHub({
               onCloneToLauncher={handleCloneToLauncher}
               onClose={() => setSelectedKey(null)}
               onOpenWorkload={handleOpenWorkload}
-              onPickSyncFolder={canCopy ? (taskId) => void pick(taskId) : undefined}
+              onPickSyncFolder={canCopy ? pick : undefined}
               onRequestCancel={setCancelTarget}
               queue={queue}
               queueSnapshot={queueSnapshot}
@@ -919,7 +919,7 @@ function ComputeHub({
                 onCloneToLauncher={handleCloneToLauncher}
                 onClose={() => setSelectedKey(null)}
                 onOpenWorkload={handleOpenWorkload}
-                onPickSyncFolder={canCopy ? (taskId) => void pick(taskId) : undefined}
+                onPickSyncFolder={canCopy ? pick : undefined}
                 onRequestCancel={setCancelTarget}
                 queue={queue}
                 queueSnapshot={queueSnapshot}

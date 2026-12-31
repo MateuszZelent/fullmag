@@ -114,6 +114,26 @@ użytkownik się nie wylogował i zezwolił na automatyczne logowanie.
 Bezpośrednie połączenia HTTP i HTTPS pozostają dostępne. Wyłączenie modułu
 nie kończy prac na PCSS ani nie unieważnia tokenu CLI w MicroLabie.
 
+## Sprawdzanie wyników po zakończeniu zadania
+
+W **Home → MicroLab → History** wybierz **Inspect** przy zadaniu.
+W **Diagnostics** sprawdź stan alokacji, kod zakończenia i dziennik Fullmaga.
+Kod 0 dotyczy alokacji. Proces obliczeń mógł wcześniej zgłosić błąd.
+Przy anulowaniu przed startem Inspector pozostawia niewykonane kroki bez potwierdzenia.
+
+W **Files** kliknij **Check published files**. Fullmag pobiera pierwszą stronę
+listy wyników dla tego zadania. Nie wybiera katalogu, nie pobiera zawartości
+plików i nie uruchamia obliczeń. Gdy są kolejne strony, liczba jest dolną
+granicą. Pusta lista oznacza brak wyników udostępnionych do synchronizacji.
+Dane częściowe mogą nadal istnieć po stronie MicroLaba. Po błędzie odczytu
+aplikacja sygnalizuje brak odpowiedzi i pozwala powtórzyć sprawdzenie.
+
+**Choose local sync folder…** rozpoczyna kopiowanie i sprawdzanie sum SHA-256.
+Potwierdzenie wymaga co najmniej jednego zweryfikowanego pliku. Dla zadania
+zakończonego synchronizacja kończy się po przejściu wszystkich stron. Dla
+aktywnego zadania lub zaplanowanego ponowienia Fullmag nadal sprawdza,
+czy pojawiły się kolejne wyniki.
+
 ## Dostęp do kolejki, anulowanie i inspekcja błędów
 
 Control Room wywołuje `POST /v2/platform/microlab/queue` przez lokalne API:
