@@ -68,6 +68,9 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::shared::frozen::tests::woodpile_dimensions_are_not_shell_commands -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::shared::mesh::tests::new_runner_inputs_omit_only_solid_woodpile_defaults -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::runners::tests::large_validation_errors_still_report_a_definite_rejection -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::runners::tests::rejects_html_accepted_and_never_echoes_upstream_input -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::shared::submit::poll::tests::only_transient_status_reads_back_off -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::shared::submit::poll::tests::status_retries_are_bounded_and_stop_interrupts_in_flight_reads -- --exact
 
       - name: Verify pinned CPU MPI solve and status contracts
         run: |
