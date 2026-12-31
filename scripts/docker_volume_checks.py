@@ -754,6 +754,7 @@ VISUALIZATION_COMMANDS = (
 
 
 ANALYZE_FILES = (
+    'src/modules/inspector/inspectorArchitectureGuard.test.ts',
     'src/modules/analysis-report-export/reportExportInstanceModel.ts',
     'src/modules/analysis-report-export/reportExportInstanceModel.test.ts',
     'src/shared/domain/analysis/magneticTextureInstances.ts',

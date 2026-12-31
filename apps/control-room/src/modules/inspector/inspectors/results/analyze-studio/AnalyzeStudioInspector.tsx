@@ -77,6 +77,9 @@ import {
   createLinkedReferenceBinding,
   createPinnedReferenceBinding,
   datasetKindForAnalyticalQuantity,
+  extractErrorMessage,
+  isAbortError,
+  nextInspectorAttemptId,
   resolveOperationForInstance,
   resolveTrajectoryPathForInstance,
 } from "./analyzeStudioInspectorHelpers";
@@ -115,33 +118,6 @@ function getAnalyticalModelsEvaluateApi(
     api as { analysis?: { analyticalModels?: AnalyticalModelsEvaluateApiLike } }
   ).analysis?.analyticalModels;
   return typeof evalApi?.evaluate === "function" ? evalApi : null;
-}
-
-function extractErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message.trim().length > 0) {
-    return error.message;
-  }
-  if (typeof error === "string" && error.trim().length > 0) {
-    return error;
-  }
-  return fallback;
-}
-
-function isAbortError(error: unknown): boolean {
-  return (
-    error instanceof DOMException
-      ? error.name === "AbortError"
-      : error instanceof Error &&
-        (error.name === "AbortError" ||
-          error.message.toLowerCase().includes("abort"))
-  );
-}
-
-let inspectorAttemptNonce = 0;
-
-function nextInspectorAttemptId(prefix: string, id: string): string {
-  inspectorAttemptNonce += 1;
-  return `${prefix}:${id}:${Date.now().toString(36)}:${inspectorAttemptNonce}`;
 }
 
 /**

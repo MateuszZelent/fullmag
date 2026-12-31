@@ -91,35 +91,13 @@ interface InstanceInspectorDraft {
 const EMPTY_ERRORS: ReadonlyMap<string, string> = new Map();
 const EMPTY_TOUCHED: ReadonlySet<string> = new Set();
 
-function statusToneForInstance(status: AnalysisInstance["status"]): InspectorTone {
-  switch (status) {
-    case "ready":
-      return "ok";
-    case "running":
-      return "live";
-    case "stale":
-      return "stale";
-    case "failed":
-      return "err";
-    case "draft":
-      return "neutral";
-  }
-}
-
-function statusLabelForInstance(status: AnalysisInstance["status"]): string {
-  switch (status) {
-    case "ready":
-      return "Ready";
-    case "running":
-      return "Running";
-    case "stale":
-      return "Stale";
-    case "failed":
-      return "Failed";
-    case "draft":
-      return "Draft";
-  }
-}
+const INSTANCE_STATUS = {
+  draft: { tone: "neutral", label: "Draft" },
+  running: { tone: "live", label: "Running" },
+  ready: { tone: "ok", label: "Ready" },
+  stale: { tone: "stale", label: "Stale" },
+  failed: { tone: "err", label: "Failed" },
+} satisfies Record<AnalysisInstance["status"], { tone: InspectorTone; label: string }>;
 
 function draftFromInstance(
   instance: AnalysisInstance,
@@ -839,10 +817,7 @@ export function AnalyzeInstanceInspector({
         renameFieldKey: "label",
         kindLabel: definition?.title ?? "Analysis Instance",
         entityId: instance.instanceId,
-        statePill: () => ({
-          tone: statusToneForInstance(instance.status),
-          label: statusLabelForInstance(instance.status),
-        }),
+        statePill: () => INSTANCE_STATUS[instance.status],
       },
       facts: () => facts,
       notices: () => notices,
