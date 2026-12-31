@@ -856,8 +856,24 @@ build-desktop:
 build-desktop-linux-docker:
     ./scripts/build_desktop_linux_container.sh
 
+[positional-arguments]
+build-desktop-linux-podman *args:
+    @./scripts/build_desktop_linux_podman.sh --source-root "{{repo_root}}" "$@"
+
+[positional-arguments]
+test-desktop-linux-podman *args:
+    @./scripts/test_desktop_linux_podman.sh --source-root "{{repo_root}}" "$@"
+
+[positional-arguments]
+diag-desktop-linux-podman *args:
+    @./scripts/test_desktop_linux_podman.sh --source-root "{{repo_root}}" --gui-diag "$@"
+
 package-installer-linux-docker:
     ./scripts/build_installer_linux_container.sh
+
+[positional-arguments]
+build-installer-linux-podman *args:
+    @./scripts/build_installer_linux_podman.sh --source-root "{{repo_root}}" "$@"
 
 check-desktop-linux-deps:
     ./scripts/check_linux_desktop_deps.sh
