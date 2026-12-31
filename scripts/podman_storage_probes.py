@@ -480,6 +480,8 @@ CASES = {
             "test_docker_backend_dev.BackendPackageTests.test_retention_keeps_direct_rollback_and_archives_verified_obsolete_chain"],
     "T07": ["test_docker_group_close", "test_docker_engine_inventory"],
     "T08": ["test_docker_retirement_crash_boundary", "test_backend_package_backup_retirement", "test_backend_group_retirement",
+            "test_docker_candidate_retirement",
+            "test_worktree_lifecycle.WorktreeLifecycleTests.test_interrupted_close_preserves_git_and_registry_evidence",
             "test_backend_shared_recovery", "test_docker_group_preservation",
             "test_docker_worktree_finish.WorktreeFinishTests.test_preflight_validates_installed_modules_without_storage_before_binding_plan",
             "test_docker_build_control_cache_admission.ComposeBuilderTests",

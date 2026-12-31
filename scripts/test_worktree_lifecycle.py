@@ -308,6 +308,118 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(result["branch_deleted"], "codex/task-close")
         self.assertFalse(wt.exists())
 
+    @unittest.skipUnless(hasattr(os, "fork"), "Linux worktree crash test")
+    def test_interrupted_close_preserves_git_and_registry_evidence(self):
+        for index, boundary in enumerate(("fenced", "network", "archive", "cleanup-intent",
+                                          "cleanup", "completed", "checkout", "branch")):
+            with self.subTest(boundary=boundary):
+                task = f"interrupt-{index}"
+                wt = self._add_worktree(task)
+                layout = storage.resolve_layout(wt)
+                root = Path(layout["storage_root"])
+                self.assertTrue(root.resolve().is_relative_to(self.project))
+                record = storage.register(layout, task, "codex", "start")
+                key = layout["worktree_id"]
+                project = f"fullmag-worktree-{key}"
+                history = root / "index" / f"{key}.json"
+                ephemera = self._ephemera(key)
+                protected = root / "results" / task
+                protected.parent.mkdir(exist_ok=True, parents=True)
+                protected.write_bytes(b"independent output")
+                proof = {"state": "succeeded", "mode": "no-docker-state", "control_preserved": False,
+                         "retired_control_volume_removed": False, "control_reason": "no-docker-state",
+                         "control_preservation": {"state": "absent", "allocated_bytes": 0},
+                         "container_cleanup": {"compose_project": project,
+                         "removed_containers": [], "removed_container_ids": [], "stopped_containers": []}}
+                save, clean, git = storage.atomic_json, storage.cleanup_worktree_ephemera, lifecycle._git
+                network = self.project / f"{task}.network"
+                network.touch()
+
+                def step(event):
+                    if event == boundary:
+                        os._exit(73)
+
+                def docker(*args, **kwargs):
+                    listing = ""
+                    if args[:2] == ("network", "ls") and network.exists():
+                        listing = "a" * 64 + "\t" + project + "_default\n"
+                    if args[:2] == ("network", "rm"):
+                        self.assertEqual(args[2:], ("a" * 64,))
+                        network.unlink()
+                        step("network")
+                    return subprocess.CompletedProcess(args, 0, listing, "")
+
+                def checkpoint(path, data):
+                    save(path, data)
+                    if Path(path) == history:
+                        if data["state"] == "completed":
+                            step("completed")
+                        elif data.get("ephemera_cleanup", {}).get("state") == "pending":
+                            step("cleanup-intent")
+                        elif data.get("group_close", {}).get("state") == "pending":
+                            step("fenced")
+
+                def cleanup(*args, **kwargs):
+                    result = clean(*args, **kwargs)
+                    if not kwargs.get("dry_run"):
+                        step("cleanup")
+                    return result
+
+                def observed_git(repo, *args, **kwargs):
+                    result = git(repo, *args, **kwargs)
+                    if args[:2] == ("worktree", "remove"):
+                        step("checkout")
+                    if args[:2] == ("branch", "-d"):
+                        step("branch")
+                    return result
+
+                def close():
+                    return lifecycle.close_worktree(wt, task, "codex", "merged", remove_worktree=True)
+
+                with patch.object(lifecycle, "_docker", side_effect=docker), \
+                        patch("docker_result_archive.stop_workspace_archive"), \
+                        patch("docker_worktree_finish.finish", return_value=proof):
+                    pid = os.fork()
+                    if pid == 0:
+                        try:
+                            with patch.object(storage, "atomic_json", checkpoint), \
+                                    patch.object(storage, "cleanup_worktree_ephemera", cleanup), \
+                                    patch.object(lifecycle, "_git", observed_git), \
+                                    patch("docker_result_archive.stop_workspace_archive",
+                                          side_effect=lambda _: step("archive")):
+                                close()
+                        except BaseException:
+                            sys.excepthook(*sys.exc_info())
+                        finally:
+                            os._exit(74)
+                    self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 73)
+                    observed = json.loads(history.read_bytes())
+                    self.assertEqual(observed["generation"], record["generation"])
+                    self.assertEqual(observed["docker_cache_retirement"], proof)
+                    self.assertEqual(observed["state"], "blocked" if index < 5 else "completed")
+                    self.assertEqual(network.exists(), boundary == "fenced")
+                    self.assertEqual(ephemera.exists(), index < 4)
+                    self.assertEqual(wt.exists(), index < 6)
+                    self.assertEqual(f"codex/{task}" in self._branches(), index < 7)
+                    if wt.exists():
+                        boundary = None
+                        result = close()
+                        self.assertTrue(result["worktree_removed"])
+                    elif boundary == "checkout":
+                        # Only the branch remains. Pin it to the original, already merged commit.
+                        ref = "codex/" + task
+                        head = git(self.main, "rev-parse", "refs/heads/" + ref).stdout.strip()
+                        self.assertEqual(head, observed["head"])
+                        _git(self.main, "merge-base", "--is-ancestor", head, "master")
+                        _git(self.main, "branch", "-d", "--", ref)
+                final = json.loads(history.read_bytes())
+                self.assertEqual(final["state"], "completed")
+                self.assertEqual(final["generation"], record["generation"])
+                self.assertEqual(final["docker_cache_retirement"], proof)
+                self.assertFalse(network.exists())
+                self.assertEqual(protected.read_bytes(), b"independent output")
+                self.assertNotIn(f"codex/{task}", self._branches())
+
     def test_close_does_not_remove_git_or_ephemera_after_network_failure(self):
         wt = self._add_worktree("network-busy")
         layout = storage.resolve_layout(wt)

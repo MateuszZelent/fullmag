@@ -110,6 +110,69 @@ class CloseTests(unittest.TestCase):
         finally:
             self.docker.containers.pop(HELPER_ID, None)
 
+    def test_interruption_after_every_persisted_close_step(self):
+        class Interrupt(BaseException):
+            pass
+
+        def execute(cut=None):
+            pair = CloseTests()
+            pair.setUp()
+            self.addCleanup(pair.doCleanups)
+            original = deepcopy(pair.records)
+            shared = {k: v for k, v in pair.docker.volumes.items() if k.startswith("fullmag-shared-")}
+            steps = []
+
+            def boundary(*value):
+                steps.append(value)
+                if cut == len(steps):
+                    raise Interrupt()
+
+            write, engine = pair.control.write, pair.engine
+
+            def checkpoint(path, value):
+                write(path, value)
+                boundary("write", path, value.get("state"))
+
+            def command(*args):
+                result = engine(*args)
+                if args[0] == "rm" or args[:2] == ("volume", "rm"):
+                    boundary(*args)
+                return result
+
+            with mock.patch.object(pair.control, "write", checkpoint), mock.patch.object(pair, "engine", command):
+                if cut is None:
+                    pair.close()
+                    return steps
+                with self.assertRaises(Interrupt):
+                    pair.close()
+
+            if steps[-1][-1] == "started":
+                # We cannot know if the daemon saw the request. Never repeat it.
+                before = list(pair.removed)
+                for _ in range(2):
+                    with self.assertRaisesRegex(retirement.CacheRetirementError, "Unconfirmed previous"):
+                        pair.close()
+                self.assertEqual(pair.removed, before)
+                self.assertFalse(pair.docker.removed)
+                self.assertNotIn(retirement.RESULT_PATH, pair.records)
+            else:
+                result = pair.close()
+                self.assertEqual(pair.close(), result)
+                self.assertEqual(pair.removed, ["b" * 64, "a" * 64])
+                self.assertEqual(len(set(pair.docker.removed)), len(pair.docker.removed))
+                self.assertNotIn(pair.control.volume, pair.docker.removed)
+                self.assertEqual(pair.docker.volumes, shared)
+            for path, value in original.items():
+                self.assertEqual(pair.records[path], value)
+            return steps
+
+        steps = execute()
+        self.assertTrue(any(step[:2] == ("volume", "rm") for step in steps))
+        self.assertEqual(sum(step[-1] == "started" for step in steps), 2)
+        for index, step in enumerate(steps, 1):
+            with self.subTest(step=step):
+                self.assertEqual(execute(index)[-1][0], step[0])
+
     def test_exact_stopped_pair_fenced_before_detach_helper_kept_and_retry_read_only(self):
         first = self.close()
         self.assertEqual(self.removed, ["b" * 64, "a" * 64])
