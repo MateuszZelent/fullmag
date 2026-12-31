@@ -1407,7 +1407,9 @@ from the current runs.
 | `crates/fullmag-runner/src/types.rs` | `CertifiedFemEquilibriumFields::from_fields` | Freezes the accepted FEM field snapshot as `CertifiedFemEquilibriumFields.v1` and computes its exact content digest. |
 | `crates/fullmag-runner/src/fem/relax/finalize.rs` | `finalize_native_fem_relaxation` | Writes the certified field bundle only from the final accepted native FEM state. |
 | `crates/fullmag-runner/src/fem_eigen.rs` | `validate_fem_relaxation_producer_source_scope` | Decide whether an endpoint can supply a modal equilibrium certificate. |
-| `backends/fem/cpu/mfem/integrators/llb_integrator.cpp` | `add_llb_longitudinal_field_aos` | Add the LLB longitudinal field to the effective field. |
+| `backends/fem/cpu/mfem/integrators/llb_integrator.cpp` | `add_llb_longitudinal_field_aos` | Add the LLB longitudinal field to the effective field on the CPU. |
+| `backends/fem/gpu/cuda/integrators/rk/rk_llb_fp64.cu` | `llb_add_longitudinal_field_kernel` | Add the LLB longitudinal field to the effective field on the GPU. |
+| `crates/fullmag-runner/src/fem/equilibrium_identity.rs` | `validate_supported_relax_source` | Refuse equilibrium signatures for an LLB plan. |
 | `crates/fullmag-cli/src/orchestrator.rs` | `needs_modal_relaxation_certificate` | Skip modal artifact reads for an LLB producer. |
 | `crates/fullmag-cli/src/orchestrator.rs` | `fem_llb_endpoint_has_no_llg_modal_certificate` | Check LLB exclusion and the passive LLG control. |
 | `crates/fullmag-runner/src/artifacts.rs` | `fem_relaxation_producer_provenance_artifact` | Validate the exact marker against the accepted endpoint and exclude conflicting modal artifacts. |

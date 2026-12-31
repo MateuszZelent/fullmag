@@ -10387,6 +10387,58 @@ mod tests {
         run.auxiliary_artifacts.push(encode(&marker));
         assert!(check(&plan, &run).is_err());
 
+        // An LLB endpoint has no modal certificate, and its magnitude can change.
+        let mut llb_plan = plan.clone();
+        let BackendPlanIR::Fem(fem) = &mut llb_plan.backend_plan else { unreachable!() };
+        fem.llb = Some(fullmag_ir::ResolvedLlbPlanIR {
+            temperature_k: 50.0,
+            spin_s: 1.5,
+            lambda_damp: 0.02,
+            mu_at: 2.78e-23,
+            stochastic: false,
+            thermal_seed: None,
+            m_reg: 1.0e-12,
+            curie_temperature_k: 560.0,
+            curie_temperature_field: None,
+        });
+        let reason = crate::validate_fem_relaxation_producer_source_scope(fem).unwrap_err();
+        assert!(crate::fem_relax_equilibrium_identity_signatures(fem).is_err());
+        let accepted = crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
+            &fem.material, fem.mtj_interfaces.as_ref(),
+        );
+        let mut llb_marker = marker.clone();
+        llb_marker["reason"] = serde_json::json!(reason.message);
+        let mut llb_run = final_execution_test_run(ExecutionProvenance::default());
+        llb_run.result.final_magnetization = vec![[0.9, 0.0, 0.0]; 4];
+        // The marker must give the LLB reason, not the P2 reason.
+        llb_run.auxiliary_artifacts = vec![encode(&marker)];
+        assert!(check(&llb_plan, &llb_run).is_err());
+        llb_run.auxiliary_artifacts = vec![encode(&llb_marker)];
+        assert!(check(&llb_plan, &llb_run).unwrap().is_none());
+        llb_run.auxiliary_artifacts.push(encode(&llb_marker));
+        llb_run.auxiliary_artifacts[1].relative_path = accepted.into();
+        assert!(check(&llb_plan, &llb_run).is_err());
+        let path_on_disk = std::env::temp_dir().join(format!(
+            "fullmag-llb-final-{}-{}.json",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        write_field_file(
+            &path_on_disk,
+            &build_field_context(&problem, &llb_plan),
+            &ExecutionProvenance::default(),
+            "m",
+            1,
+            0.0,
+            0.0,
+            &llb_run.result.final_magnetization,
+        )
+        .unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path_on_disk).unwrap()).unwrap();
+        fs::remove_file(&path_on_disk).unwrap();
+        assert_eq!(written["values"], serde_json::json!(vec![[0.9, 0.0, 0.0]; 4]));
+
         let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else { unreachable!() };
         fem.fe_order = 2;
         let controls = fem.mesh.p2_tet4_dof_count().unwrap();
