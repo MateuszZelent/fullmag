@@ -5,7 +5,8 @@
   "local": true,
   "windows": ["splash"],
   "permissions": [
-    "core:event:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "allow-splash-window"
   ]
 }

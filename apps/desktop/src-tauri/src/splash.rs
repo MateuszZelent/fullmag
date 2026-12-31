@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::webview::Color;
-use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
+};
 
 pub(crate) const SPLASH_WINDOW_LABEL: &str = "splash";
 pub(crate) const SPLASH_WINDOW_TITLE: &str = "Fullmag Startup";
@@ -249,6 +252,7 @@ struct SplashInner {
     boot_in_progress: bool,
     boot_generation: u64,
     main_created: bool,
+    reveal_pending: bool,
     revealed: bool,
     splash_closed: bool,
 }
@@ -264,6 +268,7 @@ impl SplashInner {
             boot_in_progress: mode == SplashMode::Standalone,
             boot_generation: 1,
             main_created: false,
+            reveal_pending: false,
             revealed: false,
             splash_closed: false,
         }
@@ -324,7 +329,7 @@ impl SplashInner {
         progress: Option<u8>,
         label: Option<&str>,
     ) -> Option<StartupState> {
-        if self.revealed || self.state.stage == "failed" {
+        if self.revealed || self.reveal_pending || self.state.stage == "failed" {
             return None;
         }
         let next_stage = match stage.map(str::trim) {
@@ -355,20 +360,37 @@ impl SplashInner {
         Some(self.state.clone())
     }
 
-    fn begin_reveal(&mut self) -> Option<(bool, StartupState)> {
-        if self.revealed {
+    fn begin_reveal(&mut self, retry: bool) -> Option<bool> {
+        if !self.main_created
+            || self.revealed
+            || self.reveal_pending
+            || (self.state.stage == "failed") != retry
+        {
             return None;
         }
-        self.revealed = true;
-        self.boot_in_progress = false;
-        self.set_stage("completing", Some(100), "Opening Control Room…");
-        let maximize_owned = self.mode == SplashMode::Standalone;
-        Some((maximize_owned, self.state.clone()))
+        self.reveal_pending = true;
+        self.set_stage("mounting-ui", Some(99), "Opening Control Room…");
+        Some(self.mode == SplashMode::Standalone)
+    }
+
+    fn finish_reveal(&mut self, result: Result<(), String>) -> StartupState {
+        self.reveal_pending = false;
+        match result {
+            Ok(()) => {
+                self.revealed = true;
+                self.set_stage("completing", Some(100), "Opening Control Room…");
+            }
+            Err(error) => {
+                self.set_stage("failed", None, "Could not open Control Room");
+                self.state.detail = Some(error);
+            }
+        }
+        self.state.clone()
     }
 
     fn mark_painted(&mut self) -> (bool, StartupState) {
+        let should_show = !self.painted && !self.revealed && !self.splash_closed;
         self.painted = true;
-        let should_show = !self.revealed && !self.splash_closed;
         (should_show, self.state.clone())
     }
 
@@ -377,7 +399,7 @@ impl SplashInner {
     }
 
     fn mark_splash_closed(&mut self) -> bool {
-        if self.splash_closed {
+        if !self.revealed || self.splash_closed {
             return false;
         }
         self.splash_closed = true;
@@ -400,7 +422,12 @@ impl SplashController {
         )
     }
 
-    fn with_version(mode: SplashMode, launch_intent: String, version: String, opaque: bool) -> Self {
+    fn with_version(
+        mode: SplashMode,
+        launch_intent: String,
+        version: String,
+        opaque: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(SplashInner::new(
                 mode,
@@ -477,43 +504,57 @@ impl SplashController {
         show_splash_window(app);
     }
 
-    pub(crate) fn reveal_main<R: Runtime>(&self, app: &AppHandle<R>) -> bool {
-        let Some((maximize_owned, state)) = self.lock().begin_reveal() else {
-            return false;
+    pub(crate) fn reveal_main<R: Runtime>(&self, app: &AppHandle<R>) {
+        self.request_reveal(app, false);
+    }
+
+    fn request_reveal<R: Runtime>(&self, app: &AppHandle<R>, retry: bool) {
+        let Some(maximize_owned) = self.lock().begin_reveal(retry) else {
+            return;
         };
         let app_for_main = app.clone();
         let controller = self.clone();
-        let state_for_emit = state.clone();
         let dispatched = app.run_on_main_thread(move || {
-            if maximize_owned {
-                desktop_window::reveal_owned_window(&app_for_main, "main");
-            } else if let Some(main_win) = app_for_main.get_webview_window("main") {
-                let _ = main_win.show();
-                let _ = main_win.set_focus();
+            let result = if maximize_owned {
+                desktop_window::reveal_owned_window(&app_for_main, "main")
+            } else if let Some(window) = app_for_main.get_webview_window("main") {
+                window.show().map_err(|error| error.to_string()).map(|()| {
+                    let _ = window.set_focus();
+                })
+            } else {
+                Err("Control Room window is unavailable".to_string())
+            };
+            let shown = result.is_ok();
+            let state = controller.lock().finish_reveal(result);
+            controller.emit_state(&app_for_main, &state);
+            if shown {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(SPLASH_CLOSE_FALLBACK_MS)).await;
+                    controller.close_splash(&app_for_main);
+                });
+            } else {
+                show_splash_window(&app_for_main);
             }
-            controller.emit_state(&app_for_main, &state_for_emit);
         });
-        if dispatched.is_err() {
+        if let Err(error) = dispatched {
+            let state = self.lock().finish_reveal(Err(error.to_string()));
             self.emit_state(app, &state);
         }
-
-        let app_for_close = app.clone();
-        let controller_for_close = self.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(SPLASH_CLOSE_FALLBACK_MS)).await;
-            controller_for_close.close_splash(&app_for_close);
-        });
-        true
     }
 
     pub(crate) fn close_splash<R: Runtime>(&self, app: &AppHandle<R>) {
-        if !self.lock().mark_splash_closed() {
-            return;
-        }
         let app_handle = app.clone();
+        let controller = self.clone();
         let _ = app.run_on_main_thread(move || {
+            if !controller.lock().mark_splash_closed() {
+                return;
+            }
             if let Some(splash) = app_handle.get_webview_window(SPLASH_WINDOW_LABEL) {
-                let _ = splash.close();
+                if splash.close().is_err() {
+                    // Let the fallback timer retry a failed close request.
+                    controller.lock().splash_closed = false;
+                    return;
+                }
             }
             if let Some(main_win) = app_handle.get_webview_window("main") {
                 let _ = main_win.set_focus();
@@ -594,7 +635,11 @@ fn rollback_failed_boot<R: Runtime>(app: &AppHandle<R>) {
     app.state::<LocalWindowBridgeRegistry>().remove("main");
 }
 
-pub(crate) fn spawn_standalone_boot(app: AppHandle, controller: SplashController, launch_intent: String) {
+pub(crate) fn spawn_standalone_boot(
+    app: AppHandle,
+    controller: SplashController,
+    launch_intent: String,
+) {
     let app_for_task = app.clone();
     let ctrl_for_task = controller.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -749,21 +794,18 @@ pub(crate) fn spawn_standalone_boot(app: AppHandle, controller: SplashController
                     .initialization_script(MAIN_DESKTOP_SPLASH_INIT_SCRIPT)
                     .title("Fullmag");
 
-                    let window = match desktop_window::build_hidden(
-                        builder,
-                        &app_for_ui,
-                        Some("main"),
-                    ) {
-                        Ok(window) => window,
-                        Err(error) => {
-                            rollback_failed_boot(&app_for_ui);
-                            ctrl_for_ui.fail_boot(
-                                &app_for_ui,
-                                format!("Failed to create main window: {error}"),
-                            );
-                            return;
-                        }
-                    };
+                    let window =
+                        match desktop_window::build_hidden(builder, &app_for_ui, Some("main")) {
+                            Ok(window) => window,
+                            Err(error) => {
+                                rollback_failed_boot(&app_for_ui);
+                                ctrl_for_ui.fail_boot(
+                                    &app_for_ui,
+                                    format!("Failed to create main window: {error}"),
+                                );
+                                return;
+                            }
+                        };
 
                     if let Some(bootstrap) = window_bridge_bootstrap {
                         let setup_res = bootstrap
@@ -774,18 +816,16 @@ pub(crate) fn spawn_standalone_boot(app: AppHandle, controller: SplashController
                                     format!("failed to parse window bridge static cookie: {error}")
                                 })
                             })
-                            .and_then(|cookie| {
-                                window.set_cookie(cookie).map_err(|e| e.to_string())
-                            })
-                            .and_then(|()| {
-                                window.navigate(parsed_url).map_err(|e| e.to_string())
-                            });
+                            .and_then(|cookie| window.set_cookie(cookie).map_err(|e| e.to_string()))
+                            .and_then(|()| window.navigate(parsed_url).map_err(|e| e.to_string()));
                         if let Err(error) = setup_res {
                             let _ = window.destroy();
                             rollback_failed_boot(&app_for_ui);
                             ctrl_for_ui.fail_boot(
                                 &app_for_ui,
-                                format!("Failed to initialize bridged Control Room session: {error}"),
+                                format!(
+                                    "Failed to initialize bridged Control Room session: {error}"
+                                ),
                             );
                             return;
                         }
@@ -870,6 +910,8 @@ pub(crate) fn desktop_splash_retry(
         spawn_standalone_boot(app, controller.inner().clone(), launch_intent);
         return Ok(state);
     }
+    // A window that failed to show still owns its already-running engine.
+    controller.request_reveal(&app, true);
     Ok(controller.snapshot())
 }
 
@@ -1046,11 +1088,14 @@ mod tests {
             .is_none());
 
         // Reveal is strictly one-shot and idempotent.
-        let (maximize, completing) = inner.begin_reveal().expect("first reveal wins");
+        inner.main_created = true;
+        inner.boot_in_progress = false;
+        let maximize = inner.begin_reveal(false).expect("first reveal wins");
+        let completing = inner.finish_reveal(Ok(()));
         assert!(maximize);
         assert_eq!(completing.stage, "completing");
         assert_eq!(completing.progress, Some(100));
-        assert!(inner.begin_reveal().is_none());
+        assert!(inner.begin_reveal(false).is_none());
 
         // After reveal, frontend stages and retries are ignored.
         assert!(inner
@@ -1071,9 +1116,12 @@ mod tests {
 
         let (should_show, _) = inner.mark_painted();
         assert!(should_show);
+        assert!(!inner.mark_painted().0, "polling must not remap the window");
         assert!(!inner.should_show_on_fallback());
 
-        let (maximize, _) = inner.begin_reveal().unwrap();
+        inner.main_created = true;
+        let maximize = inner.begin_reveal(false).unwrap();
+        inner.finish_reveal(Ok(()));
         assert!(!maximize, "preview mode must not force owned maximize");
 
         // Late paint signal after reveal (even before close) must NEVER re-show the always-on-top splash.
@@ -1089,6 +1137,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_show_keeps_the_splash_and_retries_only_the_existing_window() {
+        let mut inner = SplashInner::new(
+            SplashMode::Standalone,
+            "hub".to_string(),
+            "0.1.0".to_string(),
+            false,
+        );
+        assert!(inner.begin_reveal(false).is_none());
+        assert!(!inner.mark_splash_closed());
+        inner.main_created = true;
+        inner.boot_in_progress = false;
+        assert_eq!(inner.begin_reveal(false), Some(true));
+        assert!(inner.begin_reveal(false).is_none());
+        assert!(!inner.revealed);
+        assert!(!inner.mark_splash_closed());
+
+        let failed = inner.finish_reveal(Err("show failed".into()));
+        assert_eq!(failed.stage, "failed");
+        assert_eq!(failed.detail.as_deref(), Some("show failed"));
+        assert!(!inner.revealed);
+        assert!(!inner.mark_splash_closed());
+        assert!(inner.mark_painted().0);
+        assert!(inner.try_begin_retry().is_none());
+        assert!(inner.begin_reveal(false).is_none(), "late timeout");
+        assert_eq!(inner.begin_reveal(true), Some(true));
+        assert!(inner.begin_reveal(true).is_none(), "double click");
+        assert_eq!(inner.finish_reveal(Ok(())).stage, "completing");
+        assert!(inner.revealed);
+        assert!(inner.mark_splash_closed());
+        assert_eq!(inner.boot_generation, 1);
+    }
+
+    #[test]
     fn mark_painted_still_shows_splash_when_boot_already_failed() {
         let mut inner = SplashInner::new(
             SplashMode::Standalone,
@@ -1100,7 +1181,10 @@ mod tests {
         assert_eq!(failed.stage, "failed");
 
         let (should_show, snapshot) = inner.mark_painted();
-        assert!(should_show, "failed splash must still be shown when paint settles");
+        assert!(
+            should_show,
+            "failed splash must still be shown when paint settles"
+        );
         assert_eq!(snapshot.stage, "failed");
         assert_eq!(snapshot.detail.as_deref(), Some("fullmag-api missing"));
     }
@@ -1112,19 +1196,32 @@ mod tests {
         assert_eq!(cap["identifier"], "splash-capability");
         assert_eq!(cap["local"], true);
         assert_eq!(cap["windows"], serde_json::json!(["splash"]));
-        assert!(cap.get("remote").is_none(), "splash must never allow remote URLs");
+        assert!(
+            cap.get("remote").is_none(),
+            "splash must never allow remote URLs"
+        );
         assert_eq!(
             cap["permissions"],
-            serde_json::json!(["core:event:default", "allow-splash-window"])
+            serde_json::json!([
+                "core:event:allow-listen",
+                "core:event:allow-unlisten",
+                "allow-splash-window"
+            ])
         );
     }
 
     #[test]
     fn bounded_timeout_parsing_uses_defaults_and_clamps_extremes() {
         assert_eq!(parse_bounded_ms(None, 8_000, 1_000, 30_000), 8_000);
-        assert_eq!(parse_bounded_ms(Some("invalid"), 8_000, 1_000, 30_000), 8_000);
+        assert_eq!(
+            parse_bounded_ms(Some("invalid"), 8_000, 1_000, 30_000),
+            8_000
+        );
         assert_eq!(parse_bounded_ms(Some("50"), 8_000, 1_000, 30_000), 1_000);
-        assert_eq!(parse_bounded_ms(Some("999999"), 8_000, 1_000, 30_000), 30_000);
+        assert_eq!(
+            parse_bounded_ms(Some("999999"), 8_000, 1_000, 30_000),
+            30_000
+        );
         assert_eq!(parse_bounded_ms(Some("3200"), 8_000, 1_000, 30_000), 3_200);
     }
 }

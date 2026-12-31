@@ -106,6 +106,8 @@ function initSplash() {
   let previousTs = null;
   let rafId = 0;
   let closing = false;
+  let listening = false;
+  let stateVersion = 0;
   let stageWidth = 0;
   let stageHeight = 0;
   let drawRenderer = null;
@@ -247,7 +249,8 @@ function initSplash() {
   }
 
   function applyState(state) {
-    if (!state || typeof state !== "object") return;
+    if (closing || !state || typeof state !== "object") return;
+    stateVersion += 1;
     if (typeof state.opaque === "boolean") {
       applyOpaqueWindowMode(state.opaque);
       measureStage();
@@ -312,13 +315,28 @@ function initSplash() {
     void safeInvoke("desktop_splash_start_dragging");
   });
 
-  retryBtn?.addEventListener("click", () => {
-    applyState({
-      stage: "starting-api",
-      progress: null,
-      label: STAGE_DEFAULT_LABELS["starting-api"],
-    });
-    void safeInvoke("desktop_splash_retry");
+  // A failed subscription must not leave the user staring at a stale boot
+  // snapshot. Stop refreshing as soon as the user can act or the window closes.
+  function refreshWithoutEvents() {
+    if (listening || isTerminalStage(currentStage) || !getTauriInvoke()) return;
+    window.setTimeout(async () => {
+      if (closing || isTerminalStage(currentStage)) return;
+      const snapshot = await safeInvoke("desktop_splash_ready");
+      applyState(snapshot);
+      refreshWithoutEvents();
+    }, 500);
+  }
+
+  retryBtn?.addEventListener("click", async () => {
+    const before = stateVersion;
+    retryBtn.disabled = true;
+    const snapshot = await safeInvoke("desktop_splash_retry");
+    retryBtn.disabled = false;
+    // Keep the error and all actions visible on rejection. A live event
+    // delivered during the request is more recent than its response.
+    if (before === stateVersion) applyState(snapshot);
+    if (currentStage === "failed") retryBtn.focus();
+    refreshWithoutEvents();
   });
 
   openLogBtn?.addEventListener("click", () => {
@@ -375,8 +393,9 @@ function initSplash() {
           }
           applyState(event?.payload);
         });
+        listening = true;
       } catch {
-        // Continue with snapshot returned by desktop_splash_ready.
+        // Continue with snapshots returned by desktop_splash_ready.
       }
     }
 
@@ -393,6 +412,7 @@ function initSplash() {
         applyState(initialSnapshot);
       }
     }
+    refreshWithoutEvents();
     startLoop();
   })();
 }

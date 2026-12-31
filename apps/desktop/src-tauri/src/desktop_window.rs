@@ -120,17 +120,21 @@ pub(crate) fn arm_watchdog<R: Runtime>(app: &AppHandle<R>, label: &str) {
     });
 }
 
-pub(crate) fn reveal_owned_window<R: Runtime>(app: &AppHandle<R>, label: &str) {
-    let Some(window) = app.get_webview_window(label) else {
-        return;
-    };
+pub(crate) fn reveal_owned_window<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+) -> Result<(), String> {
+    let window = app
+        .get_webview_window(label)
+        .ok_or_else(|| format!("Window {label} is unavailable"))?;
     // Keep the GTK decoration order invariant: the window was built `visible(false)`
     // with `decorations(false)`, so maximizing before `show()` prevents X11 from
     // reserving space for a title bar.
     let _ = window.maximize();
-    let _ = window.show();
+    window.show().map_err(|error| error.to_string())?;
     let _ = window.set_focus();
     arm_watchdog(app, label);
+    Ok(())
 }
 
 pub(crate) fn build<'a, R: Runtime, M: Manager<R>>(

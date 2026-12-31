@@ -123,12 +123,13 @@ pub(crate) fn with_live_sidecar(handler: impl Fn(Invoke) -> bool) -> impl Fn(Inv
         // The local startup splash window must work BEFORE the sidecar is ready
         // and AFTER a boot failure, strictly limited to its own splash commands
         // and bundled Tauri local origin.
-        let current_url = view.url().ok();
-        if splash_window_command(
-            invoke.message.command(),
-            view.label(),
-            current_url.as_ref(),
-        ) {
+        if view.label() == crate::splash::SPLASH_WINDOW_LABEL
+            && splash_window_command(
+                invoke.message.command(),
+                view.label(),
+                view.url().ok().as_ref(),
+            )
+        {
             return handler(invoke);
         }
         // A script has its own verified API and can only handle its own frame.
