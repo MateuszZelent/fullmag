@@ -34,8 +34,13 @@ Odbiór wymaga wykonania następujących prób na tym samym wydaniu.
    widmo czasowe oraz mapę czasoprzestrzenną. Sprawdzić położenie maksimum,
    [pochodzenie pól](../specs/frontend-v2/36-analyze-studio.md#rozróżnienie-wyników-modalnych-i-transformacji-trajektorii)
    i ponowne otwarcie dwóch profili bez kolejnego żądania obliczeń. Brak etapu
-   Eigensolve nie blokuje tych transformacji. Profil `all k` nie kwalifikuje
-   ekstrakcji pojedynczej gałęzi przy zadanym k.
+   Eigensolve nie blokuje tych transformacji.
+6. W trajektorii wielowarstwowej umieścić dwie fale z różnymi k przy tym
+   samym f. Po włączeniu `Pick mode` wskazać kolejno oba piki. Porównać
+   zespolone pola i ich średnie po grubości z rozwiązaniem wzorcowym.
+   Profil `all k` ma zachować sumę obu fal. Sprawdzić zmianę 2D ↔ 3D bez
+   kolejnego żądania, powrót do mapy, zmianę rewizji, odrzucenie odpowiedzi
+   bez potwierdzenia k i dostęp z powiązanego `Dispersion & IFC`.
 
 [Macierz dowodów odbioru](#macierz-dowodów-odbioru) rejestruje wcześniejsze
 pomiary z portu 3255. Wyniki dla obecnej integracji należy oznaczać osobno.

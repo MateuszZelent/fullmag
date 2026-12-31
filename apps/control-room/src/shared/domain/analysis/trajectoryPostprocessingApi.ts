@@ -219,6 +219,8 @@ export interface TrajectoryPipelineSpec {
   operation: TrajectoryOperation;
   axis_angle_deg?: number | null;
   focus_frequency_hz?: number | null;
+  /** Signed [k] or [kx, ky] for projection of one temporal FFT field. */
+  mode_wavevector_rad_per_m?: number[] | null;
   focus_frequencies_hz?: number[];
   extract_mode_3d?: boolean;
   space_window?: TrajectoryWindow;
@@ -263,6 +265,7 @@ export interface TrajectorySurface3D {
 }
 
 export interface TrajectoryModeSlice2D {
+  mode_wavevector_rad_per_m?: number[] | null;
   /** Row-major `ny * nx` (index `y * nx + x`) amplitude `|m_tilde(x, y, f0)|`. */
   amplitude: number[];
   /** Row-major `ny * nx` (index `y * nx + x`) phase `arg(m_tilde(x, y, f0))` in radians `[-pi, pi]`. */
@@ -276,6 +279,7 @@ export interface TrajectoryModeSlice2D {
 }
 
 export interface TrajectoryModeVolume3D {
+  mode_wavevector_rad_per_m?: number[] | null;
   focus_frequency_hz: number;
   nx: number;
   ny: number;
@@ -2748,6 +2752,9 @@ export function runLocalTrajectoryTransform(
   spec: TrajectoryPipelineSpec,
   input?: LocalTrajectorySignalInput,
 ): TrajectoryPostprocessResult {
+  if (spec.mode_wavevector_rad_per_m) {
+    throw new Error("A signed dispersion mode requires the original trajectory and a backend FFT.");
+  }
   const cacheKey = deterministicHashHex(JSON.stringify(spec));
   const pythonScript = generateTrajectoryPythonScript(spec);
   const padFactor =

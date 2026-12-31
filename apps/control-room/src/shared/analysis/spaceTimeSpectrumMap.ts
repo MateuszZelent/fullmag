@@ -12,6 +12,8 @@ export type SpectrumMapSource = SpaceTimeSpectrumData | {
 
 export type SpectrumView = "power" | "folded" | "ridge";
 
+export type WavevectorBins = readonly [number] | readonly [number, number];
+
 export interface SpectrumCell {
   readonly x: number;
   readonly y: number;
@@ -23,7 +25,7 @@ export interface SpectrumMap {
   readonly yTicks: number[];
   readonly cells: SpectrumCell[];
   readonly peakIndex: number;
-  readonly frequencyBins: readonly number[];
+  readonly sourceBins: readonly (readonly [number, number])[];
   readonly reduced: boolean;
 }
 
@@ -81,7 +83,7 @@ export function buildSpectrumMap(output: SpectrumMapSource, view: SpectrumView):
   const xAt = (i: number) => output.outputKind === "stft" ? x[i] * 1e9 : x[i] / 1e6;
   const yAt = (i: number) => y[i] / (plane ? 1e6 : 1e9);
   const cells: SpectrumCell[] = [];
-  const frequencyBins: number[] = [];
+  const sourceBins: [number, number][] = [];
   let peakIndex = 0;
   for (let j = 0; j < height; j++) {
     for (let i = 0; i < width; i++) {
@@ -102,7 +104,7 @@ export function buildSpectrumMap(output: SpectrumMapSource, view: SpectrumView):
       }
       const value = view === "ridge" ? best / 1e9 : best;
       if (value > (cells[peakIndex]?.value ?? -Infinity)) peakIndex = cells.length;
-      if (!plane) frequencyBins.push(by);
+      sourceBins.push([bx, by]);
       cells.push({ x: xAt(bx), y: yAt(by), value });
     }
   }
@@ -111,7 +113,7 @@ export function buildSpectrumMap(output: SpectrumMapSource, view: SpectrumView):
     xTicks: Array.from({ length: width }, (_, i) => (xAt(xEdge(i)) + xAt(xEdge(i + 1) - 1)) / 2),
     yTicks: Array.from({ length: height }, (_, i) => (yAt(yEdge(i)) + yAt(yEdge(i + 1) - 1)) / 2),
     cells,
-    frequencyBins,
+    sourceBins,
     peakIndex,
     reduced: width < x.length || height < y.length,
   };

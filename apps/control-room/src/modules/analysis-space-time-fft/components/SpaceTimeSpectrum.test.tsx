@@ -102,8 +102,36 @@ it("keeps the original bin coordinates of a narrow peak when reducing a large ma
     heatmap_2d: { shape: [3, axis.length], values },
   }), "power");
   expect(map?.reduced).toBe(true);
-  expect(map && map.frequencyBins[map.peakIndex]).toBe(1);
+  expect(map && map.sourceBins[map.peakIndex]).toEqual([371, 1]);
   expect(map && map.cells[map.peakIndex]).toEqual({ x: 371, y: 2, value: 15 });
+});
+
+it("picks signed bins on demand, ignores DC and keeps the published slice frequency", async () => {
+  const request = vi.fn();
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const pick = () => Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Pick mode")?.click();
+  const click = (dataIndex: number) => chart.onPointSelect?.({ dataIndex, seriesIndex: 0, value: [] });
+  try {
+    await act(async () => root.render(<SpaceTimeSpectrum output={output(false)} onPickMode={request} />));
+    await act(async () => click(2));
+    expect(request).not.toHaveBeenCalled();
+    await act(async () => pick());
+    await act(async () => click(0));
+    expect(request).not.toHaveBeenCalled();
+    await act(async () => click(2));
+    expect(request).toHaveBeenCalledExactlyOnceWith(1, [0]);
+    request.mockClear();
+    await act(async () => root.render(<SpaceTimeSpectrum output={output(true)} draftFrequencyHz={4e9} onPickMode={request} />));
+    await act(async () => pick());
+    await act(async () => click(4));
+    expect(request).toHaveBeenCalledExactlyOnceWith(1, [0, 2]);
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-value="ridge"]')?.click());
+    await act(async () => click(3));
+    expect(request).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });
 
 it("requests a line profile only on click and uses the selected frequency instead of the maximum", async () => {

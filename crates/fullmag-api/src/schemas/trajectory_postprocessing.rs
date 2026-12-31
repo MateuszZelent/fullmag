@@ -529,6 +529,9 @@ pub struct TrajectoryPipelineSpec {
     pub axis_angle_deg: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_frequency_hz: Option<f64>,
+    /// Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_wavevector_rad_per_m: Option<Vec<f64>>,
     /// Optional batch of focus frequencies for simultaneous multi-peak mode extraction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub focus_frequencies_hz: Vec<f64>,
@@ -620,6 +623,9 @@ pub struct TrajectoryModeSlice2D {
     pub nx: usize,
     pub ny: usize,
     pub focus_frequency_hz: f64,
+    /// Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_wavevector_rad_per_m: Option<Vec<f64>>,
     /// Effective spatial cell spacing `[dx, dy, dz]` in meters after striding/downsampling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_size_m: Option<[f64; 3]>,
@@ -635,6 +641,9 @@ pub struct TrajectoryModeSlice2D {
 #[serde(rename_all = "snake_case")]
 pub struct TrajectoryModeVolume3D {
     pub focus_frequency_hz: f64,
+    /// Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_wavevector_rad_per_m: Option<Vec<f64>>,
     pub nx: usize,
     pub ny: usize,
     pub nz: usize,

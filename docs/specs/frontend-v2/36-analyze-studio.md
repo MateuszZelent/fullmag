@@ -65,7 +65,9 @@ Analyze Studio
 │  │  └─ Mode · 31.25 GHz
 │  ├─ Space-Time FFT
 │  │  ├─ Dispersion · S(k, f)
-│  │  └─ Profile · 31.25 GHz · all k
+│  │  ├─ Profile · 31.25 GHz · all k
+│  │  ├─ Mode · k = −8 rad/µm · 31.25 GHz · 2D
+│  │  └─ Mode · k = −8 rad/µm · 31.25 GHz · 3D
 │  ├─ FFT · Free Layer                        Ready
 │  │  ├─ Spectrum
 │  │  ├─ Peaks
@@ -89,6 +91,7 @@ Analyze Studio
 | `Solver Results → Eigensolve · FMR` | Etap modalny FMR lub odpowiadający mu zapisany wynik | Etap, rewizja, identyfikator modu własnego. |
 | `Solver Results → Eigensolve · Multi-k → Modal Dispersion` | Etap dla wielu punktów k lub zapisane widmo modalne na ścieżce k | Etap, rewizja, punkt k i identyfikator modu. Widok pola wymaga zapisanych wektorów. |
 | `Postprocessing → FFT Spectrum → Peaks → Extract Spatial Mode` | Widmo czasowe. Do ekstrakcji potrzebna jest trajektoria przestrzenna. | Instancja, rewizja widma i próbka piku. Pole jest zespoloną składową czasową odpowiedzi w wybranej częstotliwości. |
+| `Postprocessing → Space-Time FFT → Dispersion → Pick mode` | Pełna mapa S(k, f) lub przekrój S(kₓ, kᵧ, f) o znanej dodatniej częstotliwości. Wymaga oryginalnej trajektorii na regularnej siatce. | Instancja, rewizja, indeks częstotliwości, indeksy k z zachowaniem znaku i widok 2D lub 3D. |
 | `Postprocessing → Space-Time FFT → Dispersion → Extract profile · all k` | Trajektoria na regularnej siatce z równomiernym próbkowaniem czasu. Wybór punktu na mapie lub dodatniej częstotliwości bieżącego przekroju. | Instancja, rewizja mapy i indeks częstotliwości. W polu sumują się wkłady wszystkich k dla tej częstotliwości. |
 
 W `Postprocessing` widok `FMR & Resonance` może korzystać z wyniku
@@ -101,7 +104,8 @@ oznaczenie braku kalibracji. Kontury IFC wymagają dwóch osi k.
 
 O dostępnych osiach decyduje siatka wybranej warstwy po przycięciu zakresu.
 Jeśli zmienia się tylko Y, transformacja 1D korzysta z kierunku 90°.
-Przy pierwszej ekstrakcji pola `Mode settings` pokazuje częstotliwość,
+Przy pierwszej ekstrakcji profilu `all k` lub pola widma czasowego
+`Mode settings` pokazuje częstotliwość,
 rewizję widma, czas, obszar i filtry. Dla siatki FDM użytkownik może
 wybrać inną składową oraz przekrój 2D lub objętość 3D. Objętość wymaga
 więcej niż jednej warstwy w wybranym zakresie Z. Zmiana składowej nie
@@ -110,7 +114,7 @@ i składową w ramach tej samej rewizji. Dla FEM profil używa wektorów
 w węzłach. Obliczenia rozpoczyna `Compute mode`. Ponowne otwarcie zachowanego
 pola nie wymaga obliczeń. Zmiana obszaru, czasu lub filtrów wymaga
 edycji źródłowego widma w Inspectorze i ponownego `Compute`.
-Profil z dyspersji obejmuje wszystkie wektory falowe dla wybranej częstotliwości.
+Profil `all k` obejmuje wszystkie wektory falowe dla wybranej częstotliwości.
 
 Testy formularzy, Inspectora, obliczeń i widoków uruchamia
 `just docker-dev-control-checks "$PWD" frontend-analyze` w działającej grupie
@@ -121,9 +125,27 @@ Samo LLG z zapisanymi polami wystarcza do dodania obu transformacji.
 Przy samym średnim przebiegu czasowym brakuje informacji o rozkładzie przestrzennym.
 Pole przy wybranym f pochodzi z ponownego odczytu oryginalnej trajektorii na jawne
 żądanie. Z mapy mocy nie odtwarza się fazy. Wybór innego k w tym samym wierszu
-mapy daje ten sam profil `all k`. Izolacja jednej fali lub jednej gałęzi przy
-wspólnej częstotliwości wymaga osobnego filtru przestrzennego i walidacji.
-Takiego rozdzielenia nie wolno wnioskować z etykiety piku ani z wyniku Eigensolve.
+mapy daje ten sam profil `all k`.
+
+W `Space-Time FFT` i powiązanym `Dispersion & IFC` kliknięcie standardowo
+pokazuje próbkę. `Extract mode` otwiera ustawienia dla zaznaczenia. Po włączeniu
+`Pick mode` kliknięcie punktu w wybranym paśmie otwiera to samo okno ze znakiem
+wektora falowego, częstotliwością, składową i filtrami. Dopiero `Compute mode`
+zleca obliczenie. Gotowy widok można otworzyć bez przeliczania, a dla tej samej
+próbki wybrać inną składową w `Mode settings`. W pomniejszonej
+mapie obowiązują indeksy maksimum danego bloku przed redukcją. Dla przekroju
+liczy się częstotliwość opublikowanego wyniku. Suwak kolejnego obliczenia nie
+zmienia wyboru. Widoki strefy złożonej i częstotliwości szczytowej oraz 0 Hz
+nie oferują tej komendy.
+
+Jedno żądanie `temporal_fft` zachowuje zakres trajektorii, parametry czasowe
+i maskę. Przekazuje `focus_frequency_hz` oraz `mode_wavevector_rad_per_m`
+w postaci `[k]` lub `[kx, ky]`. Widok wymaga zgodnych współrzędnych zwróconych
+przez API. [Rzut pola zespolonego](../../physics/1090-analysis-target-scope-and-fem-physical-roi-weighting.md)
+poprzedza uśrednienie po grubości. Dla wielu warstw 2D i 3D są dostępne
+z jednej odpowiedzi. Przy jednej warstwie `3D layer` pokazuje ją w przestrzeni
+bez powielania w Z. Powrót do mapy zachowuje wybór, a zmiana widoku nie
+zleca obliczeń. Fale o wspólnym k i f pozostają nałożone.
 
 ## 2. Jedna powierzchnia pracy
 

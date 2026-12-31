@@ -191,6 +191,40 @@ e^{-i\mathbf{k}\cdot\mathbf{r}_i}\,\tilde{m}_{i,c}(f_k)
 \right\rvert^2.
 ```
 
+### 2.5. Pojedyncza składowa fali na siatce FDM
+
+Punkt pełnej mapy wyznacza liczbę falową wraz ze znakiem oraz częstotliwość.
+Widmo mocy nie zawiera fazy. Z oryginalnej trajektorii obliczamy zespolone
+pole czasowe $U_{j,c}$ z tą samą obróbką czasu i znakiem wykładnika
+$-2\pi \mathrm{i} f_k t$. Dla każdej składowej i grupy aktywnych komórek
+wyznaczamy rzut ortogonalny na jedną falę biegnącą.
+
+```{math}
+:label: eq-target-fdm-single-k
+A_{G,c}(\mathbf{q}, f_k) =
+\frac{1}{\lvert G\rvert}\sum_{j\in G} U_{j,c}(f_k)
+ \exp(+\mathrm{i}\mathbf{q}\cdot\mathbf{r}_j),
+\qquad
+U^{\mathrm{iso}}_{j,c}(\mathbf{q},f_k)=
+A_{G,c}(\mathbf{q},f_k)\exp(-\mathrm{i}\mathbf{q}\cdot\mathbf{r}_j).
+```
+
+Znak odpowiada maksimum dla dodatniego k na mapie fali
+$\cos(\mathbf{q}\cdot\mathbf{r}_j-2\pi f_k t)$. Początek współrzędnych
+znosi się w iloczynie. Wzdłuż X lub Y rzut zachowuje profil każdej linii
+poprzecznej i warstwy. Na mapie dwóch osi k oraz dla ukośnego kierunku
+rzut obejmuje osobno każdą płaszczyznę XY. Puste grupy i komórki poza
+maską wnoszą zero. Wybór dominującej składowej oraz zespolone uśrednienie
+po grubości dla widoku 2D następują po projekcji.
+
+Przestrzenne okno mapy służy wykrywaniu pików. Rzut stosuje jednakowe
+wagi aktywnych próbek, dzięki czemu dla pełnej prostokątnej siatki różne
+harmoniczne bazowej DFT są ortogonalne. Maska, skończona długość i punkty
+pomiędzy harmonicznymi mogą powodować przeciek. Dopełnienie zerami zagęszcza
+próbkowanie widma. Rzut nie rozróżnia gałęzi zdegenerowanych w tym samym
+punkcie. Dla kierunku ukośnego liczymy rzut na wskazany wektor, podczas gdy
+mapa interpoluje przekrój. Widmo złożone do strefy Brillouina łączy różne k.
+
 (analysis-target-roi-symbols-and-si-units)=
 ## 3. Symbole i jednostki SI
 
@@ -245,6 +279,15 @@ e^{-i\mathbf{k}\cdot\mathbf{r}_i}\,\tilde{m}_{i,c}(f_k)
 | $\tilde{m}_{i,c}$ | Zespolone widmo czasowe składowej $c$ w węźle $i$ | $1$ |
 | $S_{\mathrm{FEM}}$ | Ważone natężenie dyspersji fal spinowych FEM | $1$ |
 | $c$ | Indeks składowej magnetyzacji | $1$ |
+| $\mathbf{q}$ | Wybrany wektor falowy w płaszczyźnie siatki | $\mathrm{rad\,m^{-1}}$ |
+| $j$ | Indeks aktywnej komórki | $1$ |
+| $\mathbf{r}_j$ | Położenie komórki na efektywnej siatce FDM | $\mathrm{m}$ |
+| $G$ | Niepusta grupa aktywnych komórek jednej linii lub płaszczyzny | $1$ |
+| $\lvert G\rvert$ | Liczba aktywnych komórek w grupie | $1$ |
+| $\mathrm{i}$ | Jednostka urojona | $1$ |
+| $U_{j,c}$ | Zespolona składowa czasowa przed rzutem | $1$ |
+| $A_{G,c}$ | Zespolona amplituda wybranej fali w grupie | $1$ |
+| $U^{\mathrm{iso}}_{j,c}$ | Zespolone pole wybranej składowej po rekonstrukcji | $1$ |
 
 (analysis-target-roi-assumptions-and-validity)=
 ## 4. Założenia, przybliżenia i zakres ważności
@@ -392,6 +435,18 @@ domyślny kąt wynosi 0° i obowiązuje krok $d_x$. Wybór jawnego kąta
 niezgodnego z jedyną dostępną osią zatrzymuje obliczenie w Analyze.
 Siatka rozciągnięta tylko wzdłuż $z$ nie dostarcza próbek w płaszczyźnie.
 
+W API v2 pole `TrajectoryPipelineSpec.mode_wavevector_rad_per_m` ma domyślnie
+wartość pustą. W operacji `temporal_fft` dla jednej dodatniej częstotliwości
+`focus_frequency_hz` można przekazać jedną wartość k wzdłuż osi mapy
+(`axis_angle_deg`) lub parę kx, ky w rad/m. Rzut w Rust po czasowej FFT
+CPU albo GPU jest krokiem rekonstrukcji na CPU. Odpowiedź pola powtarza
+współrzędne wyboru. Parametr uczestniczy w kluczu cache i dotyczy
+postprocessingu bez zmian w Python DSL i `ProblemIR`. Dla FEM węzłowego
+opcja jest niedostępna na obu urządzeniach. Test z dwiema falami o tym
+samym f i przeciwnych znakach k porównuje składowe rzeczywiste i urojone
+w obu warstwach z rozwiązaniem analitycznym z tolerancją bezwzględną
+$10^{-5}$ dla wejścia float32.
+
 ### 8.2. Realizacja FEM CPU (oraz granica FEM GPU)
 
 Dla `fem_nodal` przed jakąkolwiek transformatą czasową wyznaczana jest tablica
@@ -477,6 +532,7 @@ w rozdziale 13 (`source-code-index`) oraz pliku sąsiednim `.source-map.json`.
 | `rust-fdm-disp` | `crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_postprocessing.rs` | `run_dispersion_1d` | Dobór osi przestrzennej i prążków dyspersji FDM na siatce regularnej | `source_only_unqualified` |
 | `cuda-fdm-disp` | `backends/postprocess/gpu/cuda/postprocess_cuda.cu` | `cuda_run_dispersion` | Jednowymiarowa transformata wzdłuż wybranej osi na CUDA | `source_only_unqualified` |
 | `fdm-disp-axis-test` | `backends/postprocess/tests/postprocess_contract_test.cpp` | `void test_dispersion_y_only_grid` | Próba fali biegnącej na siatce o jednej kolumnie | `source_only_unqualified` |
+| `fdm-single-k` | `crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_mode_projection.rs` | `project_spatial_mode` | Rzut składowych zespolonych na wskazany wektor falowy po masce i przed redukcją do 2D | `source_only_unqualified` |
 | `mode-xyz` | `apps/control-room/src/shared/domain/analysis/fftModeChannels.ts` | `modeChannelAxes` | Przeliczenie zespolonych składowych z bazy poprzecznej na osie XYZ | `source_only_unqualified` |
 | `native-cpp-fem-disp` | `backends/postprocess/cpu/postprocess_cpu.cpp` | `fullmag_pp_fem_dispersion` | Ważona dyspersja nieustrukturyzowana FEM (OpenMP GEMM + CUDA cuBLAS ZGEMM) | `source_only_unqualified` |
 | `fem-mag-node-set` | `crates/fullmag-api/src/router_v2/handlers/data/fields.rs` | `magnetic_node_index_set` | Wyznaczanie magnetycznych węzłów kanonicznych FEM | `source_only_unqualified` |

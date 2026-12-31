@@ -15,8 +15,10 @@ import type { KernelApi } from "@/kernel/types";
 import { dispersionAnalysisPlugin } from "@/modules/analysis-dispersion/public";
 import { resonanceAnalysisPlugin } from "@/modules/analysis-resonance/public";
 import { resolveScientificChartPalette, type ScientificEChartProps } from "@/shared/charts/ScientificEChart";
+import * as trajectory from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import type { TrajectoryPostprocessResult } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
+import { dispersionSample, resolveModeWavevector } from "./dispersionMode";
 import { getPublishedSpectrum } from "./useParentSpectrum";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -57,7 +59,7 @@ function setup(operation: "temporal_fft" | "dispersion_1d" | "dispersion_3d" = "
   function publish(patch: Partial<RegisterDerivedDatasetInput<TrajectoryPostprocessResult>> = {}) {
     const revision = instance("parent").resultRevision + 1;
     const payload: TrajectoryPostprocessResult = {
-      operation, cache_key: "same-key", cached: false,
+      operation, cache_key: "same-key", cached: false, effective_grid_shape: [2, 1, 2],
       frequencies_hz: [0, 2e9, 4e9], psd: [0, 42, 7], psd_unit: "1/Hz", chi_real: [], chi_imag: [],
       peaks: [{ frequency_hz: 2e9, power: 42, fwhm_hz: 1e9 }, { frequency_hz: 4e9, power: 7 }],
       k_axis_rad_per_m: fft ? [] : [-8e6, 8e6],
@@ -76,7 +78,7 @@ function setup(operation: "temporal_fft" | "dispersion_1d" | "dispersion_3d" = "
       } },
       payload, ...patch,
     });
-    workspace.markInstanceComputed("parent", { resultDatasetId: id });
+    workspace.markInstanceComputed("parent", { resultDatasetId: id, attemptId: instance("parent").activeAttempt?.attemptId });
   }
   const pin = {
     kind: "instance_output", instanceId: "parent", outputId, role, outputRevision: "1",
@@ -103,7 +105,7 @@ function setup(operation: "temporal_fft" | "dispersion_1d" | "dispersion_3d" = "
       </KernelContext.Provider>,
     );
   });
-  return { workspace, registry, source, pin, instance, add, publish, show, container, fetch };
+  return { workspace, registry, kernel, source, pin, instance, add, publish, show, container, fetch };
 }
 
 it("reads only the pinned FFT, offers an explicit fit and scopes selected peaks to each child", async () => {
@@ -178,6 +180,95 @@ it("displays the published (kx, ky) slice without recomputing, and hides it on e
   expect(container.querySelector("[data-chart]")).toBeNull();
   expect(container.querySelector("button")).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("resolves native signed coordinates only for the published plane and a current cache key", () => {
+  const { registry, publish } = setup("dispersion_3d");
+  const map = {
+    operation: "dispersion_3d", cache_key: "same-key", frequencies_hz: [0, 2e9, 4e9],
+    k_axis_rad_per_m: [-8.123456789e6, 8e6], k2_axis_rad_per_m: [-5e6, 0, 5e6],
+    surface_3d_freq_hz: { shape: [2, 3], values: [0, 0, 3e9, 2e9, 4e9, 0], focus_frequency_hz: 2.2e9 },
+  } as TrajectoryPostprocessResult;
+  publish({ payload: map });
+  const parent = registry.get("result:1")!;
+  const sample = dispersionSample(1, 2e9, [0, 1]);
+  expect(resolveModeWavevector(registry, parent, sample)).toEqual([-8.123456789e6, 0]);
+  expect(resolveModeWavevector(registry, parent, dispersionSample(1, 2e9, [1, 2]))).toEqual([8e6, 5e6]);
+  expect(resolveModeWavevector(registry, parent, { ...sample, kBins: [1, 1] })).toBeNull();
+  expect(resolveModeWavevector(registry, parent, dispersionSample(1, 2e9, [1, 3]))).toBeNull();
+  expect(resolveModeWavevector(registry, parent, dispersionSample(1, 2e9, [1]))).toBeNull();
+  expect(resolveModeWavevector(registry, parent, dispersionSample(2, 4e9, [1, 1]))).toBeNull();
+  expect(resolveModeWavevector(registry, { ...parent, cacheKey: "changed" }, sample)).toBeNull();
+  registry.evictAll();
+  expect(resolveModeWavevector(registry, parent, sample)).toBeNull();
+});
+
+it("opens both mode views from a linked dispersion without activating the producer or repeating the request", async () => {
+  const { add, publish, show, container, instance, workspace, kernel } = setup("dispersion_1d");
+  Object.assign(kernel, { api: {} });
+  workspace.beginInstanceCompute("parent", { attemptId: "map" });
+  publish();
+  add("linked");
+  const run = vi.fn(async (spec: trajectory.TrajectoryPipelineSpec) => {
+    const focus = { focus_frequency_hz: spec.focus_frequency_hz!, mode_wavevector_rad_per_m: spec.mode_wavevector_rad_per_m };
+    return {
+      operation: "temporal_fft", cached: false, cache_key: "mode",
+      mode_slice_2d: { ...focus, nx: 2, ny: 1, component: spec.component, amplitude: [1, 1], phase: [0, 0.1] },
+      mode_volumes_3d: [{ ...focus, nx: 2, ny: 1, nz: 2, components: [spec.component], cell_size_m: [2e-9, 3e-9, 4e-9],
+        re: [1, 1, 1, 1], im: [0, 0, 0, 0] }],
+    };
+  });
+  const spy = vi.spyOn(trajectory, "createTrajectoryPostprocessingClient").mockReturnValue({
+    runTrajectoryPipeline: run,
+  } as unknown as trajectory.TrajectoryPostprocessingClient);
+  try {
+    await show("linked");
+    const selection = workspace.get().selection;
+    const click = async (label: string) => {
+      const root = document.querySelector("[data-mode-settings]") ?? container;
+      const button = Array.from(root.querySelectorAll("button")).find((item) => item.textContent === label);
+      expect(button, container.textContent ?? "").toBeDefined();
+      await act(async () => button!.click());
+    };
+    expect(run).not.toHaveBeenCalled();
+    await click("Pick mode");
+    await act(async () => chart.onPointSelect?.({ dataIndex: 2, seriesIndex: 0, value: [] }));
+    expect(run).not.toHaveBeenCalled();
+    expect(document.querySelector("[data-mode-settings]")?.textContent).toContain("k = -8 rad/µm");
+    await click("Cancel");
+    expect(run).not.toHaveBeenCalled();
+    await click("Extract mode · 2D + 3D");
+    await click("Compute mode");
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      path: "/signal.h5", component: "mz", operation: "temporal_fft", mode_wavevector_rad_per_m: [-8e6],
+      focus_frequency_hz: 2e9, window: "hann", extract_mode_3d: true,
+    });
+    const children = instance("parent").views.filter((view) => view.kind === "spatial-mode");
+    expect(children).toHaveLength(2);
+    expect(container.querySelector("[data-chart]")).toBeNull();
+    expect(children[0].datasetId).not.toBe(children[1].datasetId);
+    expect(children.every((view) => view.label.includes("-8 rad/µm"))).toBe(true);
+    await click("3D");
+    await click("2D");
+    await click("Back to dispersion");
+    expect(container.querySelector("output")?.textContent).toContain("k = -8 rad/µm");
+    await click("Open mode · 2D + 3D");
+    expect(run).toHaveBeenCalledTimes(1);
+    await click("Back to dispersion");
+    await click("Mode settings · selected k");
+    await click("mx");
+    await click("Compute mode");
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[1]?.[0]).toMatchObject({ component: "mx", mode_wavevector_rad_per_m: [-8e6] });
+    expect(instance("parent").views.filter(view => view.kind === "spatial-mode")).toHaveLength(4);
+    await click("3D");
+    await click("2D");
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(instance("parent").resultRevision).toBe(1);
+    expect(workspace.get().selection).toEqual(selection);
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 it("rejects foreign, wrong-kind, synthetic and stale products even with a matching cache key", () => {
