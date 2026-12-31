@@ -8,6 +8,63 @@ import podman_storage_watch as watch
 
 
 class WatchTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "Podman journal uses POSIX locks")
+    def test_busy_day_retries_transient_inventory_but_keeps_partial_owners_and_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            binding = Mock(engine="podman", store_sha256="b" * 64)
+            args = Mock(action="start", run="daily", store=binding.store_sha256)
+            root = base / args.run
+            start = 1800000000
+            good = dict(quality="stable", volume_list_changed=False, packages=[
+                dict(id="v", quality="stable", unknown_bytes=0, unresolved=0, accounting=None)])
+            busy = dict(good, quality="partial", volume_list_changed=True)
+            partial = dict(good, quality="partial", packages=[dict(good["packages"][0], unresolved=1)])
+            with (patch.object(watch, "metadata_volume", return_value=(base, args.store)),
+                  patch.object(watch.time, "time", return_value=start) as now,
+                  patch.object(watch.time, "sleep"),
+                  patch.object(watch, "sample", return_value=good) as scan):
+                watch.run(binding, args)
+                baseline = watch.path_for(root, 0).read_bytes()
+                args.action = "sample"
+                now.return_value += watch.DAY
+                scan.side_effect = [busy, partial]
+                report = watch.run(binding, args)
+                self.assertEqual(report["days"][1]["packages"][0]["unresolved"], 1)
+                self.assertEqual(len(report["days"][1]["prior_attempts"]), 1)
+                self.assertEqual(report["uncertain_days"], [1])
+                watch.run(binding, args)
+                self.assertEqual(scan.call_count, 3)
+                now.return_value += watch.DAY
+                scan.side_effect = [busy] * 3
+                report = watch.run(binding, args)
+                self.assertEqual(len(report["days"][2]["prior_attempts"]), 2)
+                self.assertEqual(report["uncertain_days"], [1, 2])
+                self.assertEqual(watch.path_for(root, 0).read_bytes(), baseline)
+
+    @unittest.skipUnless(os.name == "posix", "Podman journal uses POSIX locks")
+    def test_status_reads_previous_publications_while_a_writer_is_sampling(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "daily"
+            root.mkdir(mode=0o700)
+            binding = Mock(engine="podman", store_sha256="b" * 64)
+            args = Mock(action="status", run="daily", store=binding.store_sha256)
+            watch.publish(root, 0, dict(schema=watch.SCHEMA, store=args.store, quality="partial",
+                                        day=0, epoch=int(watch.time.time())))
+            fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(watch, "metadata_volume", return_value=(base, args.store)):
+                    self.assertEqual(watch.run(binding, args)["observed_days"], [0])
+                    args.action = "sample"
+                    with self.assertRaises(BlockingIOError):
+                        watch.run(binding, args)
+            finally:
+                os.close(fd)
+
     def test_calendar_never_backfills_or_claims_early_success(self):
         start = 1800000000
         self.assertEqual(watch.slot(start, start + 86399), 0)

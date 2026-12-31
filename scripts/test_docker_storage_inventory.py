@@ -575,6 +575,19 @@ class HostTests(unittest.TestCase):
                 self.assertRaises(host.EngineError):
             host.measure_current(binding, "fullmag-master")
 
+    def test_aliases_and_volume_wide_consumers_do_not_confer_group_ownership(self):
+        import docker_storage_inventory as host
+        prefix = "groups/" + A
+        sources = [("/volume/" + prefix, ""), ("/volume", prefix + "/current"),
+                   ("/volume", ""), ("/volume/groups", ""), ("/foreign", prefix),
+                   ("/volume/groups/" + B, ""), ("/volume/" + prefix, "groups/" + B)]
+        consumers = [dict(id=i, subpath=subpath) for i, (_, subpath) in enumerate(sources)]
+        attached, wider = host._package_consumers(consumers, [p for p, _ in sources], "/volume", A)
+        self.assertEqual([m["id"] for m in attached], [0, 1])
+        self.assertEqual([m["id"] for m in wider], [2, 3, 4, 6])
+        self.assertEqual(attached[0]["subpath"], prefix)
+        self.assertEqual(consumers[0]["subpath"], "")
+
     def test_docker_volume_root_needs_the_exact_effective_subpath(self):
         import docker_storage_inventory as host
         row, doc, identities = _managed_reader()

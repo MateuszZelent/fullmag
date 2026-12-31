@@ -233,6 +233,31 @@ def _consumers(documents, name):
                   for doc in documents for m in doc["Mounts"] if m.get("Name") == name)
 
 
+def _package_consumers(consumers, sources, root, key):
+    """Distinguish group mounts from broader access and ambiguous mount evidence."""
+    attached, wider = [], []
+    target = "groups/" + key
+    for consumer, source in zip(consumers, sources, strict=True):
+        declared = consumer["subpath"]
+        if source == root:
+            effective = declared
+        elif source.startswith(root + "/"):
+            effective = source[len(root) + 1:]
+            if declared and declared != effective:
+                wider.append(consumer)
+                continue
+        else:
+            wider.append(consumer)
+            continue
+        if not effective or any(part in ("", ".", "..") for part in effective.split("/")):
+            wider.append(consumer)
+        elif effective == target or effective.startswith(target + "/"):
+            attached.append(dict(consumer, subpath=effective))
+        elif target.startswith(effective + "/"):
+            wider.append(consumer)
+    return attached, wider
+
+
 def _classify(row, identities, documents, mode, binding):
     name, role = row["Name"], _role(row)
     users = _consumers(documents, name)
@@ -274,9 +299,13 @@ def _classify(row, identities, documents, mode, binding):
             if measurement["quality"] != "stable":
                 result.update(classification="unknown", reason="unstable-observation")
             if role == "packages":
+                sources = [user[-1] for user in users]
                 for key, group in measurement["groups"].items():
-                    attached = [c for c in result["consumers"] if c["subpath"] == "groups/" + key]
+                    attached, wider = _package_consumers(result["consumers"], sources, root, key)
                     group["consumers"] = attached
+                    # Root visibility is normal for publishers. It prevents inferring
+                    # absence but cannot establish ownership of every group.
+                    group["broader_or_ambiguous_consumer_ids"] = sorted({c["id"] for c in wider})
                     group["classification"] = ("active" if any(c["running"] for c in attached)
                                                else "protected" if attached else "unknown")
                     group["reason"] = "consumer-pin" if attached else "reconcile-owner-and-generation"

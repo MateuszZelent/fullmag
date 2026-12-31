@@ -167,6 +167,28 @@ def timestamp(value):
     return dt.datetime.fromtimestamp(value, dt.timezone.utc).isoformat()
 
 
+def _daily_sample(binding, day, start, now):
+    """Retry transient scans before sealing a slot. Never rewrite a published day."""
+    attempts = []
+    observed = sample(binding)
+    for delay in (5, 15):
+        if (not observed["volume_list_changed"] and observed["packages"]
+                and all(row["quality"] == "stable" for row in observed["packages"])):
+            break  # Owner or capacity uncertainty alone does not warrant more I/O.
+        if slot(start, int(time.time()) + delay) != day:
+            break
+        time.sleep(delay)
+        retry = int(time.time())
+        if slot(start, retry) != day:
+            break
+        attempts.append(dict(epoch=now, quality=observed["quality"],
+                             volume_list_changed=observed["volume_list_changed"],
+                             package_qualities=[row["quality"] for row in observed["packages"]]))
+        now, observed = retry, sample(binding)
+    return dict(schema=SCHEMA, day=day, epoch=now, observed_utc=timestamp(now), store=binding.store_sha256,
+                late_seconds=now - start - day * DAY, prior_attempts=attempts, **observed)
+
+
 def run(binding, args):
     if os.name != "posix":
         raise ValueError("Podman storage observation requires POSIX ownership and flock")
@@ -187,7 +209,10 @@ def run(binding, args):
         raise ValueError("unsafe observation root")
     fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Published records are immutable. Status must not wait on a deep scan or
+        # repair an incomplete publication while the writer owns the directory.
+        if args.action != "status":
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         pinned = os.fstat(fd)
         if pinned.st_uid != os.getuid() or pinned.st_mode & 0o077:
             raise ValueError("unsafe observation permissions")
@@ -210,8 +235,10 @@ def run(binding, args):
         if args.action == "start" and samples and day:
             raise ValueError("watch already running")
         if args.action != "status" and day <= DAYS and day not in samples:
-            item = dict(schema=SCHEMA, day=day, epoch=now, observed_utc=timestamp(now), store=args.store,
-                        late_seconds=now - start - day * DAY, **sample(binding))
+            item = _daily_sample(binding, day, start, now)
+            if day == 0:
+                start = item["epoch"]
+                item["late_seconds"] = 0
             if identity(root) != (pinned.st_dev, pinned.st_ino) or root.resolve(strict=True) != root:
                 raise ValueError("observation root changed")
             # Keep the original aggregate sample even for very large inventories.
@@ -221,6 +248,8 @@ def run(binding, args):
                 item["accounting_omitted"] = "size-limit"
             publish(root, day, item)
             samples[day] = item
+        if identity(root) != (pinned.st_dev, pinned.st_ino) or root.resolve(strict=True) != root:
+            raise ValueError("observation root changed")
         return dict(**summary(samples), start_epoch=start, start_utc=timestamp(start),
                     due_utc=timestamp(start + DAYS * DAY), changes=changes(samples), days=samples)
     finally:
