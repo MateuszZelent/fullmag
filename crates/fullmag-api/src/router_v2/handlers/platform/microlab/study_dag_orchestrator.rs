@@ -4635,8 +4635,9 @@ mod tests {
         // and replacing the bad band. It cannot certify or republish that band.
         let legacy = map.for_retry(&HashSet::new(), &req).unwrap();
         legacy.seed_legacy_band(wrong.clone());
-        legacy.prepare(dir).unwrap();
-        let restored = fmr_map::FmrMap::recover(dir, &legacy.snapshot().unwrap()).unwrap();
+        let archive = tempfile::tempdir().unwrap();
+        legacy.prepare(archive.path()).unwrap();
+        let restored = fmr_map::FmrMap::recover(archive.path(), &legacy.snapshot().unwrap()).unwrap();
         assert!(restored.binary().unwrap_err().message.contains("Negative absorbed power"));
         let unaffected = HashSet::from([pool.tasks[2].shard_id.clone()]);
         assert!(restored.for_retry(&unaffected, &req).is_err());
