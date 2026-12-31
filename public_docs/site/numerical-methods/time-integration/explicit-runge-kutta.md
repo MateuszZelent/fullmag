@@ -5,7 +5,7 @@ doc_kind: reference
 audience: user
 owner: fullmag-public-docs
 last_updated: 2026-11-26
-reviewed_revision: f4db560b4e9a05cc1c244cabc132d249ddefcb47
+reviewed_revision: 3348e96d4b07de4b6587e3b6fa45aed6627bfee7
 source_of_truth: "LLG and AdaptiveTimestep validation, ProblemIR lowering, and explicit RK/ABM3 lane implementations"
 ---
 
@@ -273,4 +273,4 @@ study.stages.add_run(until=0.1e-9, stage_id="fixed_pulse")
 | FDM Engine | [`crates/fullmag-engine/src/fdm/cpu/integrators.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/integrators.rs#L4322) | [`abm3_step_soa_state_buf`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/integrators.rs#L4322) | FDM CPU SoA `abm3` predictor–corrector step |
 | FDM Engine | [`crates/fullmag-engine/src/fdm/cpu/state.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/state.rs#L29) | [`FdmCpuSolverCheckpointV1`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/state.rs#L29) | FDM CPU multistep (`abm3`) checkpoint state representation |
 | FDM Runner | [`crates/fullmag-runner/src/lib.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/lib.rs#L7288) | [`resume_reference_fdm_from_abm3_checkpoint`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/lib.rs#L7288) | Resumes FDM CPU `abm3` execution from a saved multistep checkpoint |
-| Planner | [`crates/fullmag-plan/src/validate.rs`](https://github.com/MateuszZelent/fullmag/blob/f4db560b4e9a05cc1c244cabc132d249ddefcb47/crates/fullmag-plan/src/validate.rs#L535) | [`planned_study_controls`](https://github.com/MateuszZelent/fullmag/blob/f4db560b4e9a05cc1c244cabc132d249ddefcb47/crates/fullmag-plan/src/validate.rs#L535) | Resolve the automatic time integrator and keep the request. |
+| Planner | [`crates/fullmag-plan/src/validate.rs`](https://github.com/MateuszZelent/fullmag/blob/3348e96d4b07de4b6587e3b6fa45aed6627bfee7/crates/fullmag-plan/src/validate.rs#L566) | [`planned_study_controls`](https://github.com/MateuszZelent/fullmag/blob/3348e96d4b07de4b6587e3b6fa45aed6627bfee7/crates/fullmag-plan/src/validate.rs#L566) | Resolve the automatic time integrator and keep the request. |
