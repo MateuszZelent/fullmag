@@ -195,20 +195,23 @@ fn resolve_live_texture_input_impl(
     include_magnetization: bool,
 ) -> Result<Value, ApiError> {
     use std::borrow::Cow;
-    let completed = snapshot.run.as_ref()
-        .filter(|run| matches!(run.status.as_str(), "completed" | "succeeded"));
+    // Metadata requests describe the worker's individual accepted sample.
+    // Replaying the stream after Solve starts at step zero, not the last step.
+    let completed_batch = snapshot.run.as_ref().filter(|run| {
+        include_magnetization && matches!(run.status.as_str(), "completed" | "succeeded")
+    });
     // A final publication outranks a retained (possibly older) live step.
     // Never use the latter as a fallback for a rejected publication.
     let published = snapshot.accepted_terminal_field_generation.is_some()
         || snapshot.latest_fields.get("m").is_some();
-    let (values, grid, step, time) = if include_magnetization && completed.is_some() && published {
+    let (values, grid, step, time) = if completed_batch.is_some() && published {
         let (values, grid, step, time) = terminal_magnetization(snapshot)?;
         (Cow::Owned(values), grid, step, time)
     } else {
         let (values, grid, step) = crate::session::qualified_live_magnetization(snapshot)
             .ok_or_else(|| invalid("No qualified physical magnetization frame is available"))?;
         let state = snapshot.live_state.as_ref().ok_or_else(|| invalid("No live frame"))?;
-        if completed.is_some_and(|run| {
+        if completed_batch.is_some_and(|run| {
             run.session_id != snapshot.session.session_id
                 || run.run_id != snapshot.session.run_id
                 || run.final_time != Some(state.latest_step.time)

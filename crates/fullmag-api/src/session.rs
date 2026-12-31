@@ -8444,6 +8444,14 @@ mod tests {
         let mut older = live_state_with_magnetization(0, vec![1.0, 0.0, 0.0]);
         older.latest_step.grid = [1, 1, 1];
         retained.live_state = Some(older);
+        // A newly subscribed worker replays earlier accepted samples from the
+        // run journal while a batch request still targets the final field.
+        let sample = crate::analysis::live_texture_input::resolve_live_texture_metadata(
+            &retained, "film", &Default::default(),
+        ).unwrap();
+        assert_eq!(sample["step"], 0);
+        assert_eq!(sample["time_s"], 0.0);
+        assert!(sample.get("latest_magnetization").is_none());
         let resolved = resolve(&retained).unwrap();
         assert_eq!(resolved["step"], 1);
         assert_eq!(resolved["latest_magnetization"], input["latest_magnetization"]);
