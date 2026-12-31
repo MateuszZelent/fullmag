@@ -656,6 +656,80 @@ def _mock_browser_qa_reconciliation(qa, case):
 
 
 class DockerDevBrowserQaContractTests(unittest.TestCase):
+    def test_podman_browser_proves_expanded_drops_in_both_engine_views(self):
+        from unittest.mock import Mock
+        qa = self.qa
+        caps = "CHOWN DAC_OVERRIDE FOWNER FSETID KILL NET_BIND_SERVICE SETFCAP SETGID SETPCAP SETUID SYS_CHROOT".split()
+        host = dict(CapDrop=caps, CapAdd=[], SecurityOpt=["no-new-privileges"], Privileged=False, ReadonlyRootfs=True)
+        doc = dict(Id="d"*64, Image="sha256:"+"e"*64, HostConfig=host, State=dict(Running=False, ExitCode=1))
+        peer = dict(Id=doc["Id"], Image="e"*64, EffectiveCaps=None, BoundingCaps=None, State=doc["State"],
+                    HostConfig=dict(host, CapDrop=["CAP_"+k for k in caps]), Mounts=[])
+        engine = Mock(engine="podman")
+        with patch.object(qa.inventory, "current_engine", return_value=engine), patch.object(
+                qa.inventory, "native_helper", return_value=peer):
+            self.assertEqual(qa._browser_privileges(doc), peer)
+            for key, value in (("EffectiveCaps", ["CAP_KILL"]), ("BoundingCaps", ["CAP_SYS_ADMIN"]),
+                               ("Id", "a"*64), ("Image", "f"*64), ("State", {"Running": True, "ExitCode": 1})):
+                with self.subTest(field=key), self.assertRaises(qa.ControlOutcomeUnknown):
+                    qa._browser_privileges(doc, dict(peer, **{key: value}))
+            for key, value in (("CapAdd", ["KILL"]), ("CapDrop", caps[1:]), ("SecurityOpt", []),
+                               ("Privileged", True), ("ReadonlyRootfs", False)):
+                with self.subTest(field=key), self.assertRaises(qa.ControlOutcomeUnknown):
+                    qa._browser_privileges(dict(doc, HostConfig=dict(host, **{key: value})), peer)
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._browser_privileges(doc, {k:v for k,v in peer.items() if k != "BoundingCaps"})
+        with patch.object(qa.inventory, "current_engine", return_value=None):
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._browser_privileges(doc)
+
+    def test_only_podman_can_render_an_absent_image_entrypoint_as_an_empty_list(self):
+        same = self.qa._same_browser_entrypoint
+        self.assertTrue(same(None, [], podman=True))
+        self.assertTrue(same(["node"], ["node"], podman=True))
+        self.assertFalse(same(None, [], podman=False))
+        for value in (["sh"], [""], "", False, {}):
+            self.assertFalse(same(None, value, podman=True))
+        self.assertFalse(same(["node"], [], podman=True))
+
+    def test_auto_removed_podman_lease_requires_exact_terminal_and_both_absences(self):
+        from unittest.mock import Mock
+        import docker_volume_activation_reconcile as activation
+        qa = self.qa
+        control = Mock()
+        helper = "1" * 64
+        root = "browser-qa/attempts/" + "a" * 32
+        payload = b"terminal"
+        with patch.object(qa.inventory, "current_engine", return_value=Mock(engine="podman")), patch.object(
+                activation, "_wait_for_helper_exit", side_effect=AssertionError("wait races --rm")), patch.object(
+                activation, "_probe_helper_absence") as absent:
+            control.read_bytes.return_value = payload
+            absent.side_effect = ("id", "name")
+            qa._confirm_browser_lease_exit(control, helper, root, payload)
+            control.read_bytes.assert_called_once_with(root + "/terminal.json")
+            self.assertEqual([c.args[0] for c in absent.call_args_list], [helper, "fullmag-control-" + "a"*32])
+            absent.side_effect = ("id", None)
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._confirm_browser_lease_exit(control, helper, root, payload)
+            absent.side_effect = ("id", "name")
+            control.read_bytes.return_value = b"changed"
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._confirm_browser_lease_exit(control, helper, root, payload)
+
+    def test_browser_recovery_rechecks_captured_output_instead_of_reporting_loss(self):
+        qa = self.qa
+        root = "browser-qa/attempts/" + "a"*32
+        raw = qa.canonical({"schema": "fullmag.docker-dev-browser-qa-runner-output.v1", "exit_code": 1,
+                            "stdout": "partial", "stderr_tail": "failed"}) + b"\n"
+        digest = hashlib.sha256(raw).hexdigest()
+        receipt = {"retained_control_sha256": {root+"/runner-output.json":digest}}
+        self.assertEqual(qa._captured_runner(receipt, root, raw, 1), digest)
+        for data, code in ((raw+b"x", 1), (raw, 0), (None, 1)):
+            with self.assertRaises(qa.BuildControlError):
+                qa._captured_runner(receipt, root, data, code)
+        self.assertIsNone(qa._captured_runner({}, root, None, 1))
+        with self.assertRaises(qa.BuildControlError):
+            qa._captured_runner({}, root, raw, 1)
+
     def test_podman_browser_uses_native_subpaths_only_with_an_identical_compatibility_mount(self):
         import docker_engine_inventory as inventory
         from unittest.mock import Mock

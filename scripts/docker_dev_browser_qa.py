@@ -351,7 +351,7 @@ def _volume_mount_source(mountpoint: object, subpath: str) -> str:
     return str(root.joinpath(*subpath.split("/"))) if subpath else str(root)
 
 
-def _mount_declarations(document):
+def _mount_declarations(document, peer=None):
     """Libpod exposes effective volume subpaths outside Docker HostConfig."""
     host = document.get("HostConfig") or {}
     binding = inventory.current_engine()
@@ -363,7 +363,7 @@ def _mount_declarations(document):
     try:
         # Join the actual engine and compatibility records, including RW,
         # source, name and duplicate targets. Never infer a missing subpath.
-        native = inventory.native_helper(binding, identifier)
+        native = inventory.native_helper(binding, identifier) if peer is None else peer
         if native.get("Id") != identifier:
             raise BuildControlError("Podman browser observation changed container")
         checked = dict(document, Mounts=[dict(row) for row in document["Mounts"]])
@@ -395,12 +395,13 @@ def _validate_group_volume_mounts(
     control: BuildControl,
     volume: Mapping[str, object],
     expected: Mapping[str, tuple[str, bool]],
+    peer=None,
 ) -> None:
     """Match Docker declarations and resolved mounts for selected private leaves."""
     host = document.get("HostConfig")
     if not isinstance(host, Mapping):
         raise BuildControlError("Selected service HostConfig is malformed")
-    host_mounts, native = _mount_declarations(document)
+    host_mounts, native = _mount_declarations(document, peer)
     actual_mounts = document.get("Mounts")
     if not isinstance(host_mounts, list) or not isinstance(actual_mounts, list):
         raise BuildControlError("Selected service does not expose both configured and resolved mounts")
@@ -1757,8 +1758,54 @@ def _compose_document(
     }
 
 
-def _validate_browser_helper_source_mount(document, selected: Path, relative_source: str, target: str) -> None:
-    host_mounts, _ = _mount_declarations(document)
+def _browser_privileges(document, peer=None):
+    """Prove the effect of drop=ALL even when Libpod expands it to individual names."""
+    host = document["HostConfig"]
+    binding = inventory.current_engine()
+    if binding is None or binding.engine != "podman":
+        if peer is not None or "ALL" not in set(host.get("CapDrop") or []) or host.get("CapAdd"):
+            raise ControlOutcomeUnknown("Browser helper did not drop all capabilities")
+        if "no-new-privileges:true" not in set(host.get("SecurityOpt") or []):
+            raise ControlOutcomeUnknown("Browser helper lacks no-new-privileges")
+        return None
+
+    identifier = document.get("Id")
+    if not isinstance(identifier, str) or not SHA256_RE.fullmatch(identifier):
+        raise ControlOutcomeUnknown("Missing Podman browser ID")
+    if peer is None:
+        native = inventory.native_helper(binding, identifier)
+        # Keep only the evidence needed to validate a replay after detachment.
+        peer = {k: native[k] for k in ("Id", "Image", "EffectiveCaps", "BoundingCaps", "Mounts") if k in native}
+        peer["HostConfig"] = {k: native["HostConfig"][k] for k in (
+            "CapAdd", "CapDrop", "SecurityOpt", "Privileged", "ReadonlyRootfs") if k in native["HostConfig"]}
+        peer["State"] = {k: native["State"][k] for k in ("Running", "ExitCode") if k in native["State"]}
+    binding.recheck()
+    # Null represents the empty set on the pinned engine. A missing field
+    # supplies no evidence. Check both bounding and effective capabilities.
+    if (not isinstance(peer, Mapping) or peer.get("Id") != identifier
+            or peer.get("Image") != document["Image"].removeprefix("sha256:")
+            or peer.get("EffectiveCaps", False) not in (None, [])
+            or peer.get("BoundingCaps", False) not in (None, [])
+            or peer.get("State", {}).get("Running") is not False
+            or peer["State"].get("ExitCode") != document["State"]["ExitCode"]):
+        raise ControlOutcomeUnknown("Podman browser capability or identity proof differs")
+    drops = []
+    for view in (host, peer.get("HostConfig", {})):
+        options = view.get("SecurityOpt")
+        removed = view.get("CapDrop")
+        if (view.get("Privileged") is not False or view.get("ReadonlyRootfs") is not True
+                or view.get("CapAdd", False) not in (None, []) or not isinstance(removed, list)
+                or not removed or not all(isinstance(v, str) and v for v in removed)
+                or options not in (["no-new-privileges"], ["no-new-privileges:true"])):
+            raise ControlOutcomeUnknown("Podman browser privilege restrictions differ")
+        drops.append({v.removeprefix("CAP_") for v in removed})
+    if drops[0] != drops[1]:
+        raise ControlOutcomeUnknown("Podman browser capability declarations differ")
+    return peer
+
+
+def _validate_browser_helper_source_mount(document, selected: Path, relative_source: str, target: str, peer=None) -> None:
+    host_mounts, _ = _mount_declarations(document, peer)
     resolved_mounts = document.get("Mounts") or []
     configured = [mount for mount in host_mounts or [] if isinstance(mount, Mapping) and mount.get("Target") == target]
     resolved = [mount for mount in resolved_mounts if isinstance(mount, Mapping) and mount.get("Destination") == target]
@@ -1800,6 +1847,7 @@ def _validate_browser_helper(
     study_stage_rerun_source_sha256: Mapping[str, str] | None = None,
     study_stage_rerun_resume_evidence: Mapping[str, object] | None = None,
     expect_fdm_cell_physics: bool = False,
+    browser_peer=None,
 ) -> None:
     if type(expect_fdm_cell_physics) is not bool:
         raise ControlOutcomeUnknown("FDM cell physics helper expectation must be boolean")
@@ -2080,11 +2128,7 @@ def _validate_browser_helper(
         raise ControlOutcomeUnknown("Browser helper unexpectedly publishes a port")
     if set(networks) != {identity["network_name"]}:
         raise ControlOutcomeUnknown("Browser helper is outside the selected private network")
-    cap_drop = set(host.get("CapDrop") or [])
-    if "ALL" not in cap_drop:
-        raise ControlOutcomeUnknown("Browser helper did not drop all capabilities")
-    if "no-new-privileges:true" not in set(host.get("SecurityOpt") or []):
-        raise ControlOutcomeUnknown("Browser helper lacks no-new-privileges")
+    peer = _browser_privileges(document, browser_peer)
     if set(host.get("Tmpfs") or {}) != {"/tmp"}:
         raise ControlOutcomeUnknown("Browser helper temporary filesystem differs")
     mounts = document.get("Mounts") or []
@@ -2108,10 +2152,10 @@ def _validate_browser_helper(
         try:
             _validate_group_volume_mounts(document, control, volume, {
                 "/state/development": (frontend_subpath, True),
-            })
+            }, peer)
         except BuildControlError as error:
             raise ControlOutcomeUnknown(str(error)) from error
-        host_mounts, _ = _mount_declarations(document)
+        host_mounts, _ = _mount_declarations(document, peer)
         expected_mount_count = 4 if study_stage_rerun is not None else 2
         if not isinstance(host_mounts, list) or len(host_mounts) != expected_mount_count:
             raise ControlOutcomeUnknown("Browser helper has a missing or unknown configured mount")
@@ -2153,7 +2197,7 @@ def _validate_browser_helper(
             raise ControlOutcomeUnknown(str(error)) from error
         if _study_stage_rerun_source_sha256(selected, study_stage_rerun) != study_stage_rerun_source_sha256:
             raise ControlOutcomeUnknown("Browser helper Study stage source pins changed")
-        configured_mounts, _ = _mount_declarations(document)
+        configured_mounts, _ = _mount_declarations(document, peer)
         if (not isinstance(configured_mounts, list) or len(configured_mounts) != 4
                 or {mount.get("Target") for mount in configured_mounts if isinstance(mount, Mapping)} != expected):
             raise ControlOutcomeUnknown("Browser helper configured mount inventory differs from the pinned P22 sources")
@@ -2164,13 +2208,13 @@ def _validate_browser_helper(
                 or state_configured[0].get("ReadOnly") is not True):
             raise ControlOutcomeUnknown("Browser helper configured state volume differs from the frontend")
         _validate_browser_helper_source_mount(
-            document, selected, "apps/control-room/scripts", "/state/development/workspace/apps/control-room/scripts",
+            document, selected, "apps/control-room/scripts", "/state/development/workspace/apps/control-room/scripts", peer,
         )
         _validate_browser_helper_source_mount(
-            document, selected, "apps/control-room/src", STUDY_STAGE_RERUN_SRC_TARGET,
+            document, selected, "apps/control-room/src", STUDY_STAGE_RERUN_SRC_TARGET, peer,
         )
         _validate_browser_helper_source_mount(
-            document, selected, STUDY_STAGE_RERUN_SOURCES["fixture"], STUDY_STAGE_RERUN_FIXTURE_TARGET,
+            document, selected, STUDY_STAGE_RERUN_SOURCES["fixture"], STUDY_STAGE_RERUN_FIXTURE_TARGET, peer,
         )
 
 
@@ -6931,13 +6975,31 @@ def _probe_prestart_browser_qa(control, selected, identity, args, receipt, helpe
             "development_fence_sha256": current["development_fence_sha256"]}
 
 
+def _confirm_browser_lease_exit(control, helper_id, root, payload):
+    """Libpod may auto-remove the helper before a wait client can attach."""
+    from docker_volume_activation_reconcile import _probe_helper_absence, _wait_for_helper_exit
+    binding = inventory.current_engine()
+    if binding is None or binding.engine != "podman":
+        _wait_for_helper_exit(helper_id)
+        return
+    deadline = time.monotonic() + 90
+    while _probe_helper_absence(helper_id) is None:
+        if time.monotonic() >= deadline:
+            raise ControlOutcomeUnknown("Podman QA helper did not release its lease")
+        time.sleep(0.5)
+    name = "fullmag-control-" + root.rsplit("/", 1)[1]
+    if (_probe_helper_absence(name) is None or control.read_bytes(root + "/terminal.json") != payload):
+        raise ControlOutcomeUnknown("Podman QA lease identity or terminal changed during release")
+
+
 def _reconcile_prestart_qa(control, selected, identity, args, receipt, helper_id, helper_log, *, cache_project_id):
-    from docker_volume_activation_reconcile import _control_bytes, _wait_for_helper_exit
+    from docker_volume_activation_reconcile import _control_bytes
     root = "browser-qa/attempts/" + args.reconcile_attempt
     before = _probe_prestart_browser_qa(control, selected, identity, args, receipt, helper_id, cache_project_id=cache_project_id)
     if _probe_prestart_browser_qa(control, selected, identity, args, receipt, helper_id, cache_project_id=cache_project_id) != before:
         raise BuildControlError("Prestart QA absence/session proof changed")
     terminal = {**receipt, "state": "failed-confirmed", "browser_state": "NOT RUN",
+        **({"disk_dispatch_confirmed": True} if "disk_reservation" in receipt else {}),
         "error": "Host controller lost before browser launch; browser QA was not run",
         "verification": "NOT VERIFIED", "finished_at": time.time(),
         "prestart_reconciliation": {**before, "helper_id": helper_id, "helper_log": helper_log,
@@ -6953,18 +7015,37 @@ def _reconcile_prestart_qa(control, selected, identity, args, receipt, helper_id
     result = bounded_capture(control.helper_args(script), data=payload, timeout=90)
     if result.returncode:
         raise ControlOutcomeUnknown("Prestart QA terminal publication was not confirmed")
-    _wait_for_helper_exit(helper_id)
+    _confirm_browser_lease_exit(control, helper_id, root, payload)
     if _control_bytes(control, "active", optional=True) is not None:
         raise ControlOutcomeUnknown("Prestart QA original helper did not release its lease")
     mirror_console(json.dumps({"state": "failed-confirmed", "attempt": args.reconcile_attempt,
         "browser_state": "NOT RUN", "lease_released": True, "verification": "NOT VERIFIED"}) + "\n")
 
 
+def _same_browser_entrypoint(expected, observed, *, podman):
+    return expected == observed or (podman and expected is None and observed == [])
+
+
+def _captured_runner(receipt, root, raw, exit_code):
+    """Keep the original failed run's captured evidence and distinguish actual loss."""
+    pin = receipt.get("retained_control_sha256", {}).get(root + "/runner-output.json")
+    if raw is None and pin is None:
+        return None
+    if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != pin:
+        raise BuildControlError("QA captured output differs from retained receipt")
+    payload = json.loads(raw)
+    if (not isinstance(payload, dict) or payload.get("schema") != "fullmag.docker-dev-browser-qa-runner-output.v1"
+            or type(payload.get("exit_code")) is not int or payload["exit_code"] != exit_code
+            or not isinstance(payload.get("stdout"), str) or not isinstance(payload.get("stderr_tail"), str)):
+        raise BuildControlError("QA captured exit differs from the stopped browser")
+    return pin
+
+
 def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=None):
     """Close one stopped, failed QA attempt; never infer a successful proof."""
     from docker_volume_activation_reconcile import (
         _control_bytes, _probe_helper_absence, _validate_helper,
-        _validate_helper_logged, _wait_for_helper_exit,
+        _validate_helper_logged,
     )
     attempt = args.reconcile_attempt
     prestart = bool(getattr(args, "reconcile_prestart", False))
@@ -7006,6 +7087,17 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
                 "control_volume": control.volume, "state": "starting" if prestart else ("running" if interrupted else "outcome-unknown-resources-retained")}
     if any(receipt.get(key) != value for key, value in required.items()):
         raise BuildControlError("QA reconciliation receipt identity/outcome differs")
+    import podman_admission
+    binding = inventory.current_engine()
+    podman = binding is not None and binding.engine == "podman"
+    reserved = "disk_reservation" in receipt
+    if not already_released or reserved:
+        # A released replay may already have settled its reservation.
+        podman_admission.validate_reservation(
+            binding, retained_terminal if already_released else receipt, running=not already_released)
+    if reserved and receipt.get("disk_helper_id") != args.expected_helper_id:
+        raise BuildControlError("QA reconciliation reservation helper differs")
+
     def require_lost_capture():
         # A terminated compose client can leave a running receipt even after the
         # exact browser has stopped. Never consume a still-owned or captured run.
@@ -7351,7 +7443,10 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
             raise BuildControlError("QA reconciliation release is not authenticated")
         helper_id, helper_log = args.expected_helper_id, retained_evidence.get("helper_log")
     else:
-        _, helper_id = _validate_helper(control, helper_name, attempt, phase="browser-qa")
+        if podman:
+            helper_id = control._inspect_operation_helper({"receipt": receipt}, expected_id=args.expected_helper_id)
+        else:
+            _, helper_id = _validate_helper(control, helper_name, attempt, phase="browser-qa")
         if helper_id != args.expected_helper_id:
             raise BuildControlError("QA reconciliation lease helper incarnation differs")
         helper_log = _validate_helper_logged(helper_id)
@@ -7386,6 +7481,12 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     image_id, _ = _validate_browser_image_document(image, browser_image, allow_retained=True)
     if receipt.get("browser_image_id") != image_id:
         raise BuildControlError("QA reconciliation browser image pin differs")
+    peer = None
+    if podman:
+        saved = retained_evidence.get("browser_podman") if browser_absent else None
+        if browser_absent and not isinstance(saved, dict):
+            raise BuildControlError("QA reconciliation has no retained Podman browser evidence")
+        peer = _browser_privileges(observed, saved)
     _validate_browser_helper(observed, control, identity, inputs["frontend_volume"],
         image_id, state["ExitCode"], selected,
         canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack or mesh_scenario
@@ -7415,15 +7516,21 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         saved_playback_item_id=saved_playback_item_id,
         source_script_sha256=source_script_sha256,
         expect_planar_airbox=expect_planar_airbox_input,
-        private_group_storage=private_group_storage)
+        private_group_storage=private_group_storage, browser_peer=peer)
     service = document["services"]["browser-qa"]
     if (observed["Config"].get("Cmd") != service["command"]
-            or observed["Config"].get("Entrypoint") != image["Config"].get("Entrypoint")):
+            or not _same_browser_entrypoint(image["Config"].get("Entrypoint"),
+                                            observed["Config"].get("Entrypoint"), podman=podman)):
         raise BuildControlError("QA reconciliation browser command differs")
     if interrupted:
         require_lost_capture()
+    runner_pin = _captured_runner(receipt, root,
+        _control_bytes(control, root + "/runner-output.json", optional=True), state["ExitCode"])
+    output_lost = runner_pin is None
     evidence = {"schema": "fullmag.browser-qa-reconciliation.v1", "state": "failed-confirmed",
-        "attempt": attempt, "compose_project": control.project, "output_lost": True,
+        "attempt": attempt, "compose_project": control.project, "output_lost": output_lost,
+        **({"browser_podman": peer} if podman else {}),
+        **({"runner_output_sha256": runner_pin} if runner_pin else {}),
         "observed_exit_code": state["ExitCode"], "browser_container_id": observed["Id"],
         "receipt_sha256": args.expected_receipt_sha256, "compose_sha256": args.expected_compose_sha256,
         "helper_id": helper_id, "helper_log": helper_log, "browser_inspect": observed,
@@ -7446,8 +7553,11 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     absence = _probe_helper_absence(observed["Id"])
     if absence is None:
         raise BuildControlError("QA browser absence is not confirmed")
-    terminal = {**receipt, "state": "failed-confirmed", "output_lost": True,
-        "error": "Browser QA failed; output lost after client timeout", "exit_code": state["ExitCode"],
+    terminal = {**receipt, "state": "failed-confirmed", "output_lost": output_lost,
+        **({"disk_dispatch_confirmed": True} if reserved else {}),
+        "error": ("Browser QA failed; output lost after client timeout" if output_lost
+                  else "Browser QA failed with captured output during helper validation"),
+        "exit_code": state["ExitCode"],
         "browser_container_id": observed["Id"], "browser_absence_sha256": absence,
         "reconciliation_evidence_sha256": hashlib.sha256(canonical(evidence) + b"\n").hexdigest(),
         "finished_at": evidence["reconciled_at"], "verification": "NOT VERIFIED"}
@@ -7456,9 +7566,12 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
                 or _control_bytes(control, "active", optional=True) is not None):
             raise BuildControlError("Completed QA reconciliation terminal/fence differs")
         mirror_console(json.dumps({"state": "failed-confirmed", "attempt": attempt,
-            "output_lost": True, "lease_released": True, "verification": "NOT VERIFIED"}) + "\n")
+            "output_lost": output_lost, "lease_released": True, "verification": "NOT VERIFIED"}) + "\n")
         return
     no_output = ""
+    if runner_pin:
+        path = control.path(root + "/runner-output.json")
+        no_output = f"""test "$(sha256sum '{path}' | cut -d' ' -f1)" = '{runner_pin}'; """
     if interrupted:
         _assert_no_qa_controller(selected)
         no_output = "".join(
@@ -7482,11 +7595,11 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     result = bounded_capture(control.helper_args(script), data=payload, timeout=90)
     if result.returncode:
         raise ControlOutcomeUnknown("QA technical terminal publication was not confirmed")
-    _wait_for_helper_exit(helper_id)
+    _confirm_browser_lease_exit(control, helper_id, root, payload)
     if _control_bytes(control, "active", optional=True) is not None:
         raise ControlOutcomeUnknown("QA lease remained after authenticated helper exit")
     mirror_console(json.dumps({"state": "failed-confirmed", "attempt": attempt,
-        "output_lost": True, "lease_released": True, "verification": "NOT VERIFIED"}) + "\n")
+        "output_lost": output_lost, "lease_released": True, "verification": "NOT VERIFIED"}) + "\n")
 
 
 @inventory.managed_engine
