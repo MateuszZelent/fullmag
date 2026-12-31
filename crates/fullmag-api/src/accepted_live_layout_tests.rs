@@ -118,6 +118,9 @@ impl LiveFixture {
             recent_clock: VecDeque::new(),
             reported_failure: false,
             terminal_spool: None,
+            texture_spool: crate::accepted_texture_spool::TextureSpoolWriter::new(
+                &attempt_dir, RUN_ID, TASK_ID, ATTEMPT_ID, 1, None, false, 0, vec![], STEP_ID,
+            ),
             terminal_storage_budget: 0,
             terminal_field_budget: 0,
             live_demand,

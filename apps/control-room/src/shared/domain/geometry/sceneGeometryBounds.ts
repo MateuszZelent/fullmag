@@ -171,7 +171,7 @@ export function transformSceneGeometryBounds(
   const tx = asRecord(transform);
   if (!tx) return bounds;
 
-  const translation = asVec3(tx.translation ?? tx.offset ?? tx.delta) ?? [0, 0, 0];
+  const translation = asVec3(tx.translation ?? tx.by ?? tx.offset ?? tx.delta) ?? [0, 0, 0];
   const scale = asVec3(tx.scale) ?? [1, 1, 1];
   const pivot = asVec3(tx.pivot) ?? [0, 0, 0];
   const rawQuat = asVec4(tx.rotation_quat ?? tx.rotationQuat);
@@ -423,7 +423,7 @@ function computeLocalSceneGeometryBoundsMeters(
   }
 
   if (rawKind === "ellipsoid") {
-    const radii = asVec3(params.radii);
+    const radii = asVec3(params.radii) ?? asVec3([params.rx, params.ry, params.rz]);
     if (radii) {
       return centeredBounds([radii[0] * 2, radii[1] * 2, radii[2] * 2], center);
     }
@@ -509,8 +509,9 @@ function computeLocalSceneGeometryBoundsMeters(
   }
 
   if (rawKind === "ellipse") {
-    const rx = asPositiveNumber(params.rx ?? params.radius_x ?? params.semi_major);
-    const ry = asPositiveNumber(params.ry ?? params.radius_y ?? params.semi_minor);
+    const radii = Array.isArray(params.radii) ? params.radii : [];
+    const rx = asPositiveNumber(radii[0] ?? params.rx ?? params.radius_x ?? params.semi_major);
+    const ry = asPositiveNumber(radii[1] ?? params.ry ?? params.radius_y ?? params.semi_minor);
     const h = asPositiveNumber(params.height ?? params.thickness) ?? 10e-9;
     if (rx === null || ry === null) return null;
     return centeredBounds([rx * 2, ry * 2, h], center);

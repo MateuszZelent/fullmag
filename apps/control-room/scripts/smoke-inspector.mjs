@@ -5,11 +5,13 @@ import { PerspectiveCamera, Vector3 } from "three";
 import { resolve } from "node:path";
 import { startBrowserQaLoopbackProxy } from "./lib/browser-qa-loopback-proxy.mjs";
 import { installInspectorCommitTrace } from "./lib/inspector-commit-trace.mjs";
+import { verifyPendingMeshHistory, verifyReadOnlyNavigation } from "./lib/workspace-navigation-browser.mjs";
 
 import {
   countInspectorActionRequests,
   createInspectorRequestBudgetState,
   inspectorVisualizationMutationTarget,
+  isInspectorCameraPersistencePatch,
   recordInspectorRequestBudget,
   resetInspectorDocumentBudget,
 } from "./lib/inspector-request-budget.mjs";
@@ -506,7 +508,8 @@ try {
     waitUntil: "domcontentloaded",
     timeout: 60_000,
   }, "initial-workspace");
-  const inspector = page.locator(".fm-inspector");
+  // Inactive Inspector tabs retain their drafts in hidden, inert panels.
+  const inspector = page.locator(".fm-inspector:visible");
   try {
     await inspector.waitFor({ state: "visible", timeout: 30_000 });
   } catch (error) {
@@ -773,6 +776,9 @@ try {
       viewportAfterPanelHide.width >= viewportBeforePanelToggle.width,
     "Hiding Inspector did not preserve or expand the viewport.",
   );
+  // The object-move reload retains Geometry. Panel belongs to Workspace.
+  await page.locator("#fm-ribbon-tab-home").click();
+  await page.locator('#fm-ribbon-tab-home[aria-selected="true"]').waitFor({ state: "visible" });
   const panelAction = page.locator('[data-action-id="ws-panel"]').first();
   assert(await panelAction.count() === 1, "Ribbon Panel action is unavailable.");
   await panelAction.click();
@@ -1171,62 +1177,38 @@ try {
   const visualizationStabilityObservations = await qualifyVisualizationMutationStability(page, inspector, fixture);
   const planarLayerStabilityObservations = await qualifyPlanarLayerListStability(page, inspector, fixture);
 
-  await reloadInspectorDocument(page, fixture, {
-    waitUntil: "domcontentloaded",
-    timeout: 60_000,
-  }, "mesh-policy-reset");
-  await inspector.waitFor({ state: "visible" });
-  await expandInspectorNode(page, "model:objects", fixture);
-  await expandInspectorNode(page, "model:object:film", fixture);
-  const objectMeshNode = page.locator('[data-node-id="model:object:film:mesh"]').first();
+  const pendingHistory = await verifyReadOnlyNavigation(page, () =>
+    verifyPendingMeshHistory(page, inspector, selectInspectorNode, () =>
+      reloadInspectorDocument(page, fixture, {
+        waitUntil: "domcontentloaded",
+        timeout: 60_000,
+      }, "mesh-policy-reset"),
+    ),
+  );
   const geometryNode = page.locator('[data-node-id="model:object:film:geometry"]').first();
-  if (await objectMeshNode.count()) {
-    await selectInspectorNode(page, inspector, "model:object:film:mesh", {
-      owner: "object-mesh-policy",
-      label: "Film Mesh",
-    });
-    const customPolicyOption = inspector.getByRole("radio", {
-      name: "Custom object policy",
-      exact: true,
-    });
-    await customPolicyOption.click();
-    await page.waitForTimeout(150);
-    const stagedApplyBtn = inspector
-      .locator('[data-slot="commit-bar-staged-actions"] button')
-      .last();
-    assert(
-      !(await stagedApplyBtn.isDisabled()),
-      "A valid object-mesh draft did not enable Apply.",
-    );
-    assert(
-      !(await inspector.getByRole("button", { name: "Revert", exact: true }).isDisabled()),
-      "A dirty object-mesh draft did not enable Revert.",
-    );
+  await geometryNode.click();
+  const dirtyDialog = page.locator('[role="alertdialog"], [role="dialog"]').filter({
+    hasText: /Unapplied Inspector changes/,
+  });
+  await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
+  assert(
+    (await inspector.getAttribute("data-inspector-owner")) === "object-mesh-policy",
+    "Dirty selection changed before the user decided what to do.",
+  );
+  const keepEditingBtn = dirtyDialog.getByRole("button", {
+    name: /^(?:Keep editing|Cancel)$/,
+  });
+  await keepEditingBtn.click();
+  await dirtyDialog.waitFor({ state: "hidden", timeout: 5_000 });
 
-    await geometryNode.click();
-    const dirtyDialog = page.locator('[role="alertdialog"], [role="dialog"]').filter({
-      hasText: /Unapplied Inspector changes/,
-    });
-    await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
-    assert(
-      (await inspector.getAttribute("data-inspector-owner")) === "object-mesh-policy",
-      "Dirty selection changed before the user decided what to do.",
-    );
-    const keepEditingBtn = dirtyDialog.getByRole("button", {
-      name: /^(?:Keep editing|Cancel)$/,
-    });
-    await keepEditingBtn.click();
-    await dirtyDialog.waitFor({ state: "hidden", timeout: 5_000 });
-
-    await geometryNode.click();
-    await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
-    await dirtyDialog.getByRole("button", { name: /^Discard\b/ }).click();
-    await page.waitForFunction(
-      () => document.querySelector(".fm-inspector")?.getAttribute("data-inspector-owner") === "geometry-object",
-      undefined,
-      { timeout: 5_000 },
-    );
-  }
+  await geometryNode.click();
+  await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
+  await dirtyDialog.getByRole("button", { name: /^Discard\b/ }).click();
+  await page.waitForFunction(
+    () => document.querySelector(".fm-inspector")?.getAttribute("data-inspector-owner") === "geometry-object",
+    undefined,
+    { timeout: 5_000 },
+  );
 
   const webglPreFinal = await assertHealthyViewportCanvas(page, "pre-physics-guard");
   objectMoveProof.objectAndAirboxStability =
@@ -1248,6 +1230,7 @@ try {
         visualizationStabilityObservations,
         planarLayerStabilityObservations,
         dirtySelectionGuard: "verified",
+        pendingHistory,
         webglHealth: webglPreFinal,
       },
       null,
@@ -1331,6 +1314,7 @@ try {
         optionalResponseAbsenceProof,
         objectMoveGesture: objectMoveProof,
         dirtySelectionGuard: "verified",
+        pendingHistory,
         inspectorPanelToggle: "verified; header icon and ribbon restore",
         previewRequests: previewRequests.length,
         physicsScopeExclusivity: "verified; both directions blocked before mutation",
@@ -2275,6 +2259,24 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
     .locator('button[data-action-id="builder-tool-move"][data-active="true"]')
     .waitFor({ state: "visible", timeout: 10_000 });
 
+  // The tool can become active before the camera and gizmo finish rendering.
+  // Require a stable projection across painted frames before targeting the shaft.
+  await page.waitForFunction(async () => {
+    const sample = () => {
+      const viewport = document.querySelector(".fm-viewport-3d");
+      const canvas = viewport?.querySelector("canvas");
+      if (!canvas) return null;
+      const { left, top, width, height } = canvas.getBoundingClientRect();
+      return JSON.stringify([left, top, width, height, viewport.dataset.cameraPosition,
+        viewport.dataset.cameraTarget, viewport.dataset.cameraUp]);
+    };
+    const before = sample();
+    for (let frame = 0; frame < 3; frame += 1) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      if (!before || sample() !== before) return false;
+    }
+    return true;
+  }, undefined, { timeout: 10_000 });
   const webglBefore = await assertHealthyViewportCanvas(page, "Object move before drag");
   const initialDiagnostics = await readViewportProjectionDiagnostics(page);
   const renderedObjectIds = initialDiagnostics.primitiveObjectIds
@@ -2330,9 +2332,9 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
   // The inner half overlaps the primitive, whose pointer handler stops propagation.
   // Hit the exposed outer shaft with native input, then drag from the captured handle.
   startWorld[0] += axisLength * 0.9;
-  // Use a longer native drag so the readiness header cannot reduce the
-  // projected movement below the unchanged production 3 px threshold.
-  endWorld[0] += axisLength * 1.5;
+  // Drag the captured shaft inward. Moving outward displaces the next
+  // handle toward the bottom edge and can put the pending drag off-canvas.
+  endWorld[0] += axisLength * 0.3;
   const startPoint = projectViewportWorldPoint(initialDiagnostics, startWorld);
   const endPoint = projectViewportWorldPoint(initialDiagnostics, endWorld);
   assertProjectedPointInCanvas(initialDiagnostics, startPoint, "X-axis drag start");
@@ -2644,8 +2646,14 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
   fixture.geometryPatchDelayMs = 0;
   fixture.geometryMutationBodies.length = 0;
   fixture.requestCounts.clear();
+  const geometryTab = page.locator('#fm-ribbon-tab-geometry[aria-selected="true"]');
+  await geometryTab.waitFor({ state: "visible", timeout: 30_000 });
+  await page.waitForURL((url) => url.searchParams.get("context") === "geometry");
   await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
   await waitForPresentedWorkspace(page);
+  await geometryTab.waitFor({ state: "visible", timeout: 30_000 });
+  assert(new URL(page.url()).searchParams.get("context") === "geometry",
+    "Object move reload lost the Geometry ribbon tab address.");
   await inspector.waitFor({ state: "visible", timeout: 30_000 });
   return proof;
 }
@@ -2953,7 +2961,7 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
     waitUntil: "domcontentloaded",
     timeout: 60_000,
   }, "texture-mutation-reset");
-  await page.locator(".fm-inspector").waitFor({ state: "visible", timeout: 60_000 });
+  await page.locator(".fm-inspector:visible").waitFor({ state: "visible", timeout: 60_000 });
   const resetBrowserErrors = await classifyInspectorBrowserErrors();
   assert(
     resetBrowserErrors.unexpected404Responses.length === 0 &&
@@ -2980,7 +2988,40 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
   notFoundResponseEvidenceTasks.length = 0;
 }
 
-async function stageConflictingPhysicsTerm(inspector, fixture, conflictMessage, label) {
+// CameraRegistryController uses an 8s idle flush. Let earlier viewport work
+// settle before measuring the physics action, validating every camera payload.
+// The guard itself still rejects every mutation except the existing read-only
+// client acknowledgement and script analysis requests.
+async function waitForPhysicsGuardViewportIdle(page, fixture) {
+  const requestStart = fixture.requests.length;
+  const bodyStart = fixture.visualizationMutationBodies.length;
+  const deadline = Date.now() + 30_000;
+  let quietSince = Date.now();
+  let previousPatchCount = 0;
+  while (Date.now() < deadline) {
+    const mutations = fixture.requests.slice(requestStart)
+      .filter((request) => /^(PATCH|POST|PUT|DELETE) /.test(request));
+    const cameraRequests = mutations.filter((request) =>
+      request === "PATCH /v2/sessions/current/visualization/state");
+    const unexpected = mutations.filter((request) =>
+      request !== "PATCH /v2/sessions/current/visualization/state" &&
+      request !== "POST /v2/sessions/current/visualization/client-acks" &&
+      request !== "POST /v2/sessions/current/model/script/analyze");
+    const bodies = fixture.visualizationMutationBodies.slice(bodyStart);
+    assert(unexpected.length === 0, `Unexpected mutation before physics guard: ${JSON.stringify(unexpected)}.`);
+    assert(bodies.length === cameraRequests.length && bodies.every(isInspectorCameraPersistencePatch),
+      `Non-camera or invalid visualization mutation before physics guard: ${JSON.stringify(bodies)}.`);
+    if (cameraRequests.length !== previousPatchCount) {
+      previousPatchCount = cameraRequests.length;
+      quietSince = Date.now();
+    }
+    if (Date.now() - quietSince >= 8_500) return;
+    await page.waitForTimeout(100);
+  }
+  throw new Error("Viewport did not become idle before the physics guard.");
+}
+
+async function stageConflictingPhysicsTerm(page, inspector, fixture, conflictMessage, label) {
   const section = inspector.locator('[data-section-id="physics-module-params"]');
   const sectionTrigger = section.getByRole("button", {
     name: "Interaction parameters",
@@ -3001,7 +3042,9 @@ async function stageConflictingPhysicsTerm(inspector, fixture, conflictMessage, 
     `${label} must start disabled in the fixture.`,
   );
 
+  await waitForPhysicsGuardViewportIdle(page, fixture);
   const requestStart = fixture.requests.length;
+  const bodyStart = fixture.visualizationMutationBodies.length;
   await enableTerm.click();
   await inspector.getByText(conflictMessage).first().waitFor({ state: "visible", timeout: 5_000 });
   assert(
@@ -3016,7 +3059,7 @@ async function stageConflictingPhysicsTerm(inspector, fixture, conflictMessage, 
     await stagedApply.isDisabled(),
     `${label} must lock Apply while the DMI scopes conflict.`,
   );
-  return requestStart;
+  return { requestStart, bodyStart };
 }
 
 async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
@@ -3064,15 +3107,15 @@ async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
     { timeout: 60_000 },
   );
 
-  const requestStart = await stageConflictingPhysicsTerm(
+  const { requestStart, bodyStart } = await stageConflictingPhysicsTerm(
+    page,
     inspector,
     fixture,
     /Rotated interfacial DMI conflicts with active object-scoped interfacial_dmi/,
     "Rotated interfacial DMI",
   );
   await page.waitForTimeout(200);
-  // A delayed viewport client ACK or non-executing CST script analyze check does
-  // not mutate authored physics. Keep every other mutation in this guard assertion.
+  // Client acknowledgements and script analysis do not author physics.
   const guardRequests = fixture.requests
     .slice(requestStart)
     .filter((request) => /^(PATCH|POST|PUT|DELETE) /.test(request) &&
@@ -3080,7 +3123,7 @@ async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
       request !== "POST /v2/sessions/current/model/script/analyze");
   assert(
     guardRequests.length === 0,
-    `Rotated DMI guard emitted a mutation: ${JSON.stringify(guardRequests)}.`,
+    `Rotated DMI guard emitted a mutation: ${JSON.stringify(guardRequests)}; visualization payloads: ${JSON.stringify(fixture.visualizationMutationBodies.slice(bodyStart))}.`,
   );
   assert(
     fixture.scene.study.rotated_interfacial_dmi === undefined,
@@ -3107,7 +3150,8 @@ async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
     owner: "physics-graph-module",
     label: "Object interfacial DMI recovery",
   });
-  const inverseRequestStart = await stageConflictingPhysicsTerm(
+  const { requestStart: inverseRequestStart, bodyStart: inverseBodyStart } = await stageConflictingPhysicsTerm(
+    page,
     inspector,
     fixture,
     /Object-scoped interfacial_dmi conflicts with active study-level rotated interfacial DMI/,
@@ -3121,7 +3165,7 @@ async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
       request !== "POST /v2/sessions/current/model/script/analyze");
   assert(
     inverseRequests.length === 0,
-    `Object DMI inverse guard emitted a mutation: ${JSON.stringify(inverseRequests)}.`,
+    `Object DMI inverse guard emitted a mutation: ${JSON.stringify(inverseRequests)}; visualization payloads: ${JSON.stringify(fixture.visualizationMutationBodies.slice(inverseBodyStart))}.`,
   );
   assert(
     objectDmi.enabled === false,
@@ -3422,8 +3466,8 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
           controlRoomApiBase: baseUrl,
           disableRealtime: true,
         };
-        // Analysis has no surface tabs (ADR 0054 stage 3b): start from a stored
-        // Dispersion preference so the Results leaf selection must reroute it.
+        // A stored surface must neither bypass the chooser nor win over an explicit
+        // Results selection once the live chart is mounted (ADR 0054 stage 3b).
         try {
           window.localStorage.setItem(
             "fm:analysis-view-preferences:v2",
@@ -3441,32 +3485,17 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
         { waitUntil: "domcontentloaded", timeout: 60_000 },
         `resonance-leaf-${resultCase.id}`,
       );
-      const inspector = page.locator(".fm-inspector");
+      const inspector = page.locator(".fm-inspector:visible");
       await inspector.waitFor({ state: "visible", timeout: 30_000 });
       await openAnalysisPlotsForResonanceLeafProof(page);
-
-      assert(
-        (await page.locator(".fm-analysis-plots [role='tablist']").count()) === 0,
-        `${resultCase.label}: Analysis must not render surface tabs; Explorer selection owns the surface`,
-      );
-      await page.waitForFunction(
-        () =>
-          document
-            .querySelector(".fm-analysis-plots__surface-title")
-            ?.getAttribute("data-analysis-surface-title") === "dispersion" &&
-          document
-            .querySelector(".fm-analysis-plots [data-analysis-surface]")
-            ?.getAttribute("data-analysis-surface") === "dispersion",
-        undefined,
-        { timeout: 60_000 },
-      );
       const before = await inspectorResonanceLeafRoutingState(page);
       assert(
         before.activeViewportModule === "analysis-plots" &&
-          before.analysisSurface === "dispersion" &&
-          before.dispersionSelected === true &&
-          before.resonanceSelected === false,
-        `${resultCase.label}: Analysis did not start on the selected Dispersion surface: ${JSON.stringify(before)}`,
+          before.storedSurface === "dispersion" &&
+          before.entrySections.join(",") === "solver-results,postprocessing,analytical-studies" &&
+          before.analysisSurface === null &&
+          before.surfaceTitle === null,
+        `${resultCase.label}: Analyze did not start at the three-section chooser with the saved Dispersion preference: ${JSON.stringify(before)}`,
       );
 
       await openResultsExplorerTab(page);
@@ -3494,13 +3523,21 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
         heading: resultCase.heading,
         label: resultCase.label,
       });
-      await page.waitForFunction(
-        () =>
-          document
-            .querySelector(".fm-analysis-plots [data-analysis-surface]")
-            ?.getAttribute("data-analysis-surface") === "resonance-fmr",
-        undefined,
-        { timeout: 60_000 },
+      const resultView = page.locator(
+        '[data-slot-id="viewport-main"][data-active-module-id="analysis-plots"] ' +
+          '.fm-analyze-studio [data-analyze-selection-kind="explorer-result"] .fm-analysis-plots',
+      );
+      await resultView.locator('[data-analysis-surface="resonance-fmr"]').waitFor({
+        state: "visible",
+        timeout: 60_000,
+      });
+      await resultView.locator('[data-analysis-surface-title="resonance-fmr"]').waitFor({
+        state: "visible",
+        timeout: 60_000,
+      });
+      assert(
+        (await resultView.locator('[role="tablist"]').count()) === 0,
+        `${resultCase.label}: Explorer selection must own the Analysis surface without surface tabs`,
       );
       await page.waitForFunction(
         () =>
@@ -3512,6 +3549,13 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
       );
       await waitForInspectorRequestQuiet(page, fixture);
 
+      const expectedSubview = resultCase.analysisProduct === "modal_eigen"
+        ? "resonance.eigenmodes"
+        : "resonance.frequency-response";
+      await resultView.locator(`[data-analysis-subview="${expectedSubview}"]`).waitFor({
+        state: "visible",
+        timeout: 60_000,
+      });
       const requiredAnalysisPath =
         resultCase.analysisProduct === "modal_eigen"
           ? "/v2/sessions/current/analysis/frequency-domain/eigen/spectrum.v2"
@@ -3527,7 +3571,9 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
 
       const after = await inspectorResonanceLeafRoutingState(page, nodeId);
       assert(
-        after.analysisSurface === "resonance-fmr" &&
+        after.activeViewportModule === "analysis-plots" &&
+          after.entrySections.length === 0 &&
+          after.analysisSurface === "resonance-fmr" &&
           after.resonanceSelected === true &&
           after.dispersionSelected === false,
         `${resultCase.label}: selected Results leaf did not route Analysis to Resonance & FMR: ${JSON.stringify(after)}`,
@@ -3556,6 +3602,17 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
       assert(
         pageErrors.length === 0,
         `${resultCase.label}: browser page errors: ${pageErrors.join("\n")}`,
+      );
+      // In a one-point sweep the current frequency equals the whole range.
+      const progressChips = await page.locator(
+        ".fm-footer-telemetry__freq-strip:visible",
+      ).evaluateAll((strips) => strips.map((strip) =>
+        Array.from(strip.querySelectorAll(".fm-footer-telemetry__freq-strip-chip"), (chip) => chip.textContent),
+      ));
+      assert(
+        progressChips.every((labels) => new Set(labels).size === labels.length) &&
+          !consoleErrors.some((text) => text.includes("two children with the same key")),
+        `${resultCase.label}: duplicated frequency progress labels: ${JSON.stringify(progressChips)}`,
       );
       const expectedCancelAbsenceCount =
         resultCase.id === "driven-frequency-points" ? 1 : 0;
@@ -3673,29 +3730,50 @@ async function openAnalysisPlotsForResonanceLeafProof(page) {
   await page
     .locator("[data-slot-id='viewport-main'][data-active-module-id='analysis-plots']")
     .waitFor({ state: "attached", timeout: 60_000 });
-  await page.locator(".fm-analysis-plots").waitFor({
-    state: "visible",
-    timeout: 60_000,
-  });
+  const chooser = page.locator(
+    '[data-slot-id="viewport-main"][data-active-module-id="analysis-plots"] ' +
+      '.fm-analyze-studio [data-analyze-entry-sections="true"]',
+  );
+  for (const section of ["solver-results", "postprocessing", "analytical-studies"]) {
+    await chooser.locator(`[data-analyze-entry-section="${section}"]`).waitFor({
+      state: "visible",
+      timeout: 60_000,
+    });
+  }
 }
 
 async function inspectorResonanceLeafRoutingState(page, expectedNodeId = null) {
   return page.evaluate((expectedNodeId) => {
-    const surface = document.querySelector(
-      ".fm-analysis-plots [data-analysis-surface]",
-    );
-    const surfaceTitle = document
-      .querySelector(".fm-analysis-plots__surface-title")
+    const viewport = document.querySelector('[data-slot-id="viewport-main"]');
+    const studio = viewport?.querySelector(".fm-analyze-studio");
+    const surface = studio?.querySelector(".fm-analysis-plots [data-analysis-surface]");
+    const surfaceTitle = studio
+      ?.querySelector(".fm-analysis-plots__surface-title")
       ?.getAttribute("data-analysis-surface-title") ?? null;
+    let storedSurface = null;
+    try {
+      storedSurface = JSON.parse(
+        window.localStorage.getItem("fm:analysis-view-preferences:v2") ?? "null",
+      )?.activeSurface ?? null;
+    } catch {
+      // Report the missing preference in the before-state proof.
+    }
+    const entrySections = Array.from(
+      studio?.querySelectorAll("[data-analyze-entry-section]") ?? [],
+      (node) => node.getAttribute("data-analyze-entry-section"),
+    );
     const ribbon = document.querySelector("#fm-ribbon-tab-analysis-context");
     const selectedNode = expectedNodeId
       ? document.querySelector(`[data-node-id="${expectedNodeId}"]`)
       : document.querySelector(
           '.fm-explorer [role="treeitem"][aria-selected="true"]',
         );
-    const inspector = document.querySelector(".fm-inspector");
-    const viewport = document.querySelector('[data-slot-id="viewport-main"]');
+    const inspector = document.querySelector(
+      ".fm-inspector-contexts__content:not([hidden]):not([inert]) .fm-inspector",
+    );
     return {
+      storedSurface,
+      entrySections,
       activeViewportModule: viewport?.getAttribute("data-active-module-id") ?? null,
       analysisSurface: surface?.getAttribute("data-analysis-surface") ?? null,
       surfaceTitle,
@@ -4643,7 +4721,10 @@ async function selectResultInspectorNode(page, inspector, nodeId, { owner, headi
     { timeout: 60_000 },
   );
   await page.waitForFunction(
-    (expectedOwner) => document.querySelector(".fm-inspector")?.getAttribute("data-inspector-owner") === expectedOwner,
+    (expectedOwner) =>
+      document
+        .querySelector(".fm-inspector-contexts__content:not([hidden]):not([inert]) .fm-inspector")
+        ?.getAttribute("data-inspector-owner") === expectedOwner,
     owner,
     { timeout: 60_000 },
   );
@@ -5309,6 +5390,28 @@ async function installInspectorFixtureApi(page, fixture) {
     }
     if (path === "/v2/workspace/items" && request.method() === "GET") {
       return fulfillJson(route, { items: [], outcome: { state: "ready" } });
+    }
+    if (path === "/v2/workspace/analytical-models" && request.method() === "GET") {
+      return fulfillJson(route, {
+        revision: 1,
+        contract_version: "fullmag.analytical_model_contract.v2",
+        implementation_version: "fullmag-analytical-models/0.2.0",
+        models: [],
+        user_models: [],
+      });
+    }
+    if (path === "/v2/analysis/runs/inspector-run/datasets" && request.method() === "GET") {
+      // The fixture publishes frequency artifacts but no indexed datasets.
+      return fulfillJson(route, {
+        schema_version: "fullmag.analysis.result_dataset_index.v1",
+        run_id: "inspector-run",
+        revision: "inspector-run-datasets-v1",
+        status: "unsupported",
+        items: [],
+        next_cursor: null,
+        total_count: 0,
+        unsupported_reason: "no validated result dataset artifacts are published",
+      });
     }
     if (path === "/v2/analysis/runs" && request.method() === "GET") {
       return fulfillJson(route, {
@@ -6079,7 +6182,7 @@ async function installInspectorFixtureApi(page, fixture) {
       return fulfillJson(route, { size_field: null, revision: 7 });
     }
     if (/^\/v2\/sessions\/current\/meshing\/meshes\/objects\/[^/]+\/topology$/.test(path)) {
-      return fulfillJson(route, { topology: null, revision: 7 });
+      return fulfillTopology(route, fixture.topology, fixture.manifest);
     }
     if (path === "/v2/sessions/current/meshing/builds/current") {
       const failedCandidate = process.env.CONTROL_ROOM_INSPECTOR_RETAINED_MESH === "1";
@@ -6216,19 +6319,25 @@ async function installInspectorFixtureApi(page, fixture) {
     });
     if (path === "/v2/sessions/current/data/tables") return fulfillJson(route, { revision: fixture.revision, tables: [] });
     if (path === "/v2/sessions/current/persistence/checkpoints") return fulfillJson(route, { checkpoints: [], revision: fixture.revision });
-    if (path === "/v2/sessions/current/simulation/runs/current") return fulfillJson(route, {
-      artifact_dir: "/tmp/inspector-run",
-      requested_backend: "fem",
-      requested_device: "cpu",
-      requested_mode: "frequency-domain",
-      requested_precision: "double",
-      revision: fixture.revision,
-      run_id: "inspector-run",
-      session_id: "inspector-routing-smoke",
-      started_at: "2026-08-11T12:00:00Z",
-      status: "completed",
-      total_steps: 1,
-    });
+    if (
+      request.method() === "GET" &&
+      (path === "/v2/sessions/current/simulation/runs/current" ||
+        path === "/v2/sessions/current/simulation/runs/inspector-run")
+    ) {
+      return fulfillJson(route, {
+        artifact_dir: "/tmp/inspector-run",
+        requested_backend: "fem",
+        requested_device: "cpu",
+        requested_mode: "frequency-domain",
+        requested_precision: "double",
+        revision: fixture.revision,
+        run_id: "inspector-run",
+        session_id: "inspector-routing-smoke",
+        started_at: "2026-08-11T12:00:00Z",
+        status: "completed",
+        total_steps: 1,
+      });
+    }
     if (path === "/v2/sessions/current/simulation/objects/film/metrics") return fulfillJson(route, inspectorObjectMetrics());
     if (/^\/v2\/sessions\/current\/analysis\/results\/runs\/[^/]+\/datasets$/.test(path)) {
       return fulfillJson(route, {
@@ -6439,7 +6548,7 @@ function inspectorSessionStatus(fixture) {
       visualization_state_revision: fixture.visualization.revision,
       workspace_revision: 1,
     },
-    // The app reads /simulation/runs/current only when status advertises a run.
+    // Analyze resolves the same run both as current and by its published ID.
     run: {
       requested_device: "cpu",
       resolved_device: "cpu",

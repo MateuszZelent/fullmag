@@ -136,6 +136,24 @@
       "responsibility": "Install the local size field"
     },
     {
+      "id": "section",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_section.py",
+      "symbol": "section_mesh",
+      "responsibility": "Cut parent cells by a coordinate plane"
+    },
+    {
+      "id": "curved-section",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_section.py",
+      "symbol": "curved_section",
+      "responsibility": "Draw the original cell faces on a quadratic map"
+    },
+    {
+      "id": "curved-probe",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_section.py",
+      "symbol": "curved_intervals",
+      "responsibility": "Measure intervals on quadratic faces"
+    },
+    {
       "id": "probe",
       "path": "packages/fullmag-py/src/fullmag/meshing/_section.py",
       "symbol": "line_probe",

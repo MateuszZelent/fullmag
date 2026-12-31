@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isMicroLabDeviceRead, NO_MICROLAB_ACCOUNT } from "./lib/microlab-device-fixture.mjs";
 import { startBrowserQaLoopbackProxy } from "./lib/browser-qa-loopback-proxy.mjs";
 import {
   createInspectorRequestBudgetState,
@@ -20,6 +21,7 @@ const sourceFiles = {
   runner: new URL("./check-inspector-ack-browser.mjs", import.meta.url),
   loopback_proxy: new URL("./lib/browser-qa-loopback-proxy.mjs", import.meta.url),
   request_budget: new URL("./lib/inspector-request-budget.mjs", import.meta.url),
+  microlab_fixture: new URL("./lib/microlab-device-fixture.mjs", import.meta.url),
 };
 const reportDir = "/tmp/fullmag-inspector-ack";
 const statusPath = "/v2/sessions/current/status";
@@ -248,6 +250,14 @@ export async function runInspectorAck() {
       const method = request.method();
       try {
         record(method, path);
+        // Keep account resumption out of this local proof. Count the device
+        // read and continue rejecting all MicroLab session writes.
+        if (isMicroLabDeviceRead(path, method)) {
+          return await route.fulfill({
+            headers: { "x-api-contract-version": "1.0.0" },
+            json: NO_MICROLAB_ACCOUNT,
+          });
+        }
         if (!["GET", "HEAD"].includes(method)) {
           if (method === "PATCH" && path === objectPath && pinned) {
             const body = request.postDataJSON();

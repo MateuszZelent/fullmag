@@ -54,6 +54,28 @@ class PreacceptedClockTests(unittest.TestCase):
         exec(compile(self.code, "<real-preacceptance-probe>", "exec"), env)
         return env["startup_failed_preacceptance"](deepcopy(self.status), None, self.identity)
 
+    def test_fallback_requires_consistent_bounded_rejection_and_failed_preparation(self):
+        from docker_startup_script import _bounded_rejection_message
+
+        failure = self.preparation["failure"]
+        original = "ż" * 1006 + "K" + "L" * 17 + " traceback" * 130
+        failure.update(error_code="docker_startup_failed", summary=original[:1024])
+        message = _bounded_rejection_message(original)
+        self.activation["rejection"]["message"] = message
+        self.assertEqual(self.probe()["preparation"], self.preparation)
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            self.probe(mutate_second=lambda p: p["failure"].update(summary="other"))
+        for bad in (message[1:], message[:-1], message.replace("K", "X"),
+                    message.replace("middle", "muddle"), " " + message[:-1]):
+            with self.subTest(length=len(bad)):
+                self.activation["rejection"]["message"] = bad
+                with self.assertRaisesRegex(RuntimeError, "terminal failed-preparation"):
+                    self.probe()
+        self.activation["rejection"]["message"] = message
+        failure["summary"] = original[:1007]
+        with self.assertRaisesRegex(RuntimeError, "terminal failed-preparation"):
+            self.probe()
+
     def test_clock_step_preserves_raw_times_and_admits_only_graceful_drain(self):
         self.preparation["completed_at_unix_ms"] = 900
         result = self.probe()

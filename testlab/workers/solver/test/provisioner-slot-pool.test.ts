@@ -150,30 +150,29 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
             c.includes("scripts/worktree_lifecycle.py") &&
             c.includes("close") &&
             c.includes("--remove-worktree") &&
-            c.includes("--allow-unmerged") &&
-            c.includes("--remove-retired-control-volume"),
+            c.includes("--allow-unmerged"),
         ),
       );
       assert.equal(
-        commands.some((c) => c.includes("--force")),
+        commands.some((c) => c.includes("--force") || c.includes("--remove-retired-control-volume")),
         false,
         "git worktree remove --force is strictly forbidden",
       );
       await pool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-4" });
 
-      // 4. Disk pressure < 20 GiB triggers WARM_IDLE eviction + trim-cache --apply and fails closed with DISK_PRESSURE_ABORT if still < 20 GiB
+      // Pressure must not evict healthy slots, including on an explicit rebuild.
+      const beforePressure = commands.length;
       freeBytes = 12 * 1024 ** 3;
       await assert.rejects(
         () => pool.acquireSlot({ attemptId: "att-low-disk", commitSha: "4".repeat(40), needsUi: false }),
         /DISK_PRESSURE_ABORT/,
       );
-      assert.ok(
-        commands.some((c) => c.includes("scripts/worktree_lifecycle.py") && c.includes("trim-cache") && c.includes("--apply")),
+      await assert.rejects(
+        () => pool.acquireSlot({ attemptId: "att-rebuild", commitSha: sha3, needsUi: false, forceRebuild: true }),
+        /DISK_PRESSURE_ABORT/,
       );
-      // Both previously warm_idle slots were evicted cleanly to empty
-      for (const s of pool.listSlots()) {
-        assert.equal(s.state, "empty");
-      }
+      assert.deepEqual(commands.slice(beforePressure), []);
+      for (const slot of pool.listSlots()) assert.equal(slot.state, "warm_idle");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -317,7 +316,7 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
     }
   });
 
-  it("evicts dirty or forceEvict slots during releaseSlot and recovers when trim-cache lowers usedPct below 90%", async () => {
+  it("evicts dirty or forceEvict slots during releaseSlot and waits for new capacity without self-eviction", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "fmv-slot-reset-evict-"));
     const mainRepo = path.join(root, "fullmag");
     const commands: string[][] = [];
@@ -333,10 +332,6 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
       diskProbe: async () => ({ freeBytes, usedPct }),
       execCommand: async (bin: string, args: string[]) => {
         commands.push([bin, ...args]);
-        if (args.includes("scripts/worktree_lifecycle.py") && args.includes("trim-cache") && args.includes("--apply")) {
-          usedPct = 70;
-          freeBytes = 35 * 1024 ** 3;
-        }
         return { exitCode: 0, stdout: storageReply(args), stderr: "" };
       },
       checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
@@ -361,12 +356,21 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
       await pool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-r2" });
       assert.equal(pool.listSlots()[0]?.state, "warm_idle");
 
-      // High usedPct (>= 90%) triggers eviction of warm_idle + trim-cache --apply; once usedPct drops to 70%, acquire succeeds!
       usedPct = 92;
+      await assert.rejects(
+        () => pool.acquireSlot({ attemptId: "att-pressure", commitSha: sha2, needsUi: false }),
+        /DISK_PRESSURE_ABORT/,
+      );
+      const reused = await pool.acquireSlot({ attemptId: "att-reuse", commitSha: sha1, needsUi: false });
+      const released = await pool.releaseSlot({ slotId: reused.slotId, attemptId: "att-reuse" });
+      assert.equal(released.state, "warm_idle");
+      assert.equal(commands.some((args) => args.includes("trim-cache")), false);
+      usedPct = 70;
+      freeBytes = 35 * 1024 ** 3;
       const recovered = await pool.acquireSlot({ attemptId: "att-r3", commitSha: sha2, needsUi: false });
-      assert.equal(recovered.slotId, "valid-slot-1");
+      assert.equal(recovered.slotId, "valid-slot-2");
       const forceReleased = await pool.releaseSlot({
-        slotId: "valid-slot-1",
+        slotId: recovered.slotId,
         attemptId: "att-r3",
         forceEvict: true,
       });
@@ -374,6 +378,24 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("blocks a new build on an unknown probe before touching slots or another project's resources", async () => {
+    const calls: string[][] = [];
+    const pool = new SlotPoolManager({
+      mainRepo: "/repo/fullmag", nodeId: "eos", maxSlots: 1,
+      diskProbe: async () => ({ freeBytes: Number.NaN, usedPct: 2 }),
+      execCommand: async (bin: string, args: string[]) => {
+        calls.push([bin, ...args]);
+        return { exitCode: 1, stdout: "", stderr: "engine unavailable" };
+      },
+    });
+    await assert.rejects(
+      () => pool.acquireSlot({ attemptId: "att-unknown", commitSha: "a".repeat(40), needsUi: false }),
+      /DISK_PROBE/,
+    );
+    assert.deepEqual(calls, []);
+    assert.equal(pool.listSlots()[0]?.state, "empty");
   });
 
   it("rejects BINARY_COMMIT_MISMATCH fail-closed, guards releaseSlot lease ownership, and parses POSIX df -Pk output", async () => {
@@ -453,6 +475,7 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
       diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
       execCommand: async (_bin: string, args: string[]) => {
         await new Promise((r) => setTimeout(r, 5));
+        assert.ok(!args.includes("--remove-retired-control-volume") && !args.includes("trim-cache"));
         return { exitCode: 0, stdout: storageReply(args), stderr: "" };
       },
       checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({

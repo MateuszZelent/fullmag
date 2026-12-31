@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "fullmag-analytical"
+version = "0.1.0"
+description = "Lightweight native analytical micromagnetic model library for Fullmag (no solver or CUDA dependencies)."
+requires-python = ">=3.10"
+license = "GPL-3.0-or-later"
+dependencies = [
+    "numpy>=1.24,<3",
+]
+
+[tool.maturin]
+manifest-path = "../../crates/fullmag-analytical-py/Cargo.toml"
+module-name = "_fullmag_analytical"
+features = ["pyo3/extension-module"]

@@ -35,6 +35,7 @@ export function referenceOverlaySeries(
   return definitions.flatMap((definition): ChartSeries[] => {
     if (
       definition.module_id !== "analysis.dispersion" ||
+      !definition.data_ref ||
       definition.data_ref.run_id !== identity.runId ||
       definition.data_ref.dataset_id !== identity.stageId ||
       definition.data_ref.dataset_revision !== String(identity.artifactRevision)

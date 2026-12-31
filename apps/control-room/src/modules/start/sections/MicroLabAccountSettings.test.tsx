@@ -157,6 +157,12 @@ describe("MicroLab account in Home settings", () => {
     await submit(token);
     expect(host.textContent).toContain("test-user");
 
+    const remember = host.querySelector<HTMLButtonElement>('.fm-start-account__profile-settings [role="switch"]')!;
+    expect(remember.disabled).toBe(true);
+    await act(async () => remember.click());
+    expect(api.configureDevice).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("Forget saved host token");
+
     const enabledSwitch = host.querySelector<HTMLButtonElement>('[role="switch"]')!;
     await act(async () => enabledSwitch.click());
     expect(api.configureDevice).toHaveBeenCalledWith(expect.objectContaining({ module_enabled: false }));
@@ -341,8 +347,8 @@ describe("MicroLab account in Home settings", () => {
     };
     await act(async () => root.render(<MicroLabAccountSettings client={localApi} />));
 
-    const submitBtn = host.querySelector<HTMLButtonElement>('button[type="submit"]')!;
-    expect(submitBtn.disabled).toBe(true);
+    const submitBtn = () => host.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(submitBtn().disabled).toBe(true);
     expect(host.querySelector("[data-disabled-reason]")?.textContent).toContain(
       "Paste your MicroLab CLI token",
     );
@@ -374,6 +380,20 @@ describe("MicroLab account in Home settings", () => {
     });
     expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
 
+    // A temporary sign-in cannot implicitly discard a different window's saved access.
+    const remember = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => remember.click());
+    expect(submitBtn().disabled).toBe(true);
+    expect(host.textContent).toContain("To sign in temporarily");
+    await submit(token);
+    expect(localApi.signIn).not.toHaveBeenCalled();
+    await click("Forget saved host token");
+    const dialog = document.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain("all local Fullmag instances");
+    const cancel = dialog.querySelector<HTMLButtonElement>('[data-slot="alert-dialog-cancel"]')!;
+    await act(async () => cancel.click());
+    expect(localApi.signOut).not.toHaveBeenCalled();
+
     // Saved host token banner offers 1-click resume and forget
     expect(host.textContent).toContain("Host token saved");
     localApi.device.mockResolvedValueOnce({
@@ -384,6 +404,35 @@ describe("MicroLab account in Home settings", () => {
     await confirmAccessChange("Forget saved host token");
     expect(localApi.signOut).toHaveBeenCalledWith(null, { forgetHost: true });
     expect(host.textContent).not.toContain("Resume with saved host token");
+    expect(submitBtn().disabled).toBe(false);
+    await submit(token);
+    expect(localApi.signIn).toHaveBeenCalledWith(token, { rememberOnHost: false });
+  });
+
+  it("refreshes saved access after another instance prevents a temporary login", async () => {
+    const localApi = {
+      ...client(),
+      resumeTarget: () => "http://127.0.0.1:3241",
+      device: vi.fn(async () => ({ available: true, host_token_saved: false, can_resume: false })),
+    };
+    const oldStatus = { available: true, host_token_saved: false, can_resume: false };
+    let finishInitialProbe!: () => void;
+    localApi.device.mockImplementationOnce(() => new Promise((resolve) => {
+      finishInitialProbe = () => resolve(oldStatus);
+    }));
+    await act(async () => root.render(<MicroLabAccountSettings client={localApi} />));
+    localApi.signIn.mockRejectedValueOnce(
+      new ControlRoomApiError("conflict", 409, null, "microlab_saved_login_conflict"),
+    );
+    localApi.device.mockResolvedValue({ available: true, host_token_saved: true, can_resume: true });
+    await act(async () => host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    await submit(token);
+    expect(host.textContent).toContain("Resume with saved host token");
+    expect(host.textContent).toContain("already saved");
+    await act(async () => finishInitialProbe());
+    expect(host.textContent).toContain("Resume with saved host token");
+    expect(input().value).toBe("");
+    expect(localApi.signOut).not.toHaveBeenCalled();
   });
 });
 

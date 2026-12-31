@@ -123,4 +123,63 @@ describe("DerivedDatasetRegistry & DerivedPayloadCache", () => {
     expect(cache.stats().usedBytes).toBe(64);
     expect(cache.stats().entryCount).toBe(1);
   });
+
+  it("tracks multi-parent descriptors, output revisions, availability, and TTL lease expiry without mutating identities", () => {
+    const registry = createDerivedDatasetRegistry({ maxPayloadBytes: 1024 * 1024 });
+
+    const produced = registry.register({
+      cacheKey: "fft_inst_1_r3",
+      label: "FFT Spectrum · Layer A (r3)",
+      parentSourceId: "saved-run:run-1",
+      parentSourceKind: "saved-run",
+      parentInputs: [
+        { kind: "source_dataset", id: "saved-run:run-1", revision: "rev-1" },
+        { kind: "instance_output", id: "inst-stfft-1", outputId: "dsf", revision: "2" },
+      ],
+      producerInstanceId: "inst-fft-1",
+      outputId: "spectrum",
+      outputRevision: 3,
+      datasetKind: "fmr_spectrum",
+      recipe: { kind: "single-trajectory", spec: SPEC_3D },
+      payload: new Float64Array(32),
+      leaseTtlMs: 5_000,
+      nowMs: 1_000,
+    });
+
+    expect(produced.parentInputs).toHaveLength(2);
+    expect(produced.producerInstanceId).toBe("inst-fft-1");
+    expect(produced.outputId).toBe("spectrum");
+    expect(produced.outputRevision).toBe(3);
+
+    expect(registry.listForProducer("inst-fft-1")).toHaveLength(1);
+    expect(registry.getByOutputRevision("inst-fft-1", "spectrum", 3)?.id).toBe(produced.id);
+    expect(registry.getByOutputRevision("inst-fft-1", "spectrum", 2)).toBeNull();
+    expect(registry.listConsumersOfParent("inst-stfft-1")).toHaveLength(1);
+    expect(registry.getAvailability(produced.id, undefined, 2_000)).toBe("in-cache");
+
+    // Advance past lease TTL -> payload expires cleanly while metadata identity stays intact
+    expect(registry.pruneExpiredPayloads(7_500)).toEqual([produced.payloadLeaseId]);
+    expect(registry.hasPayload(produced.payloadLeaseId, 7_500)).toBe(false);
+    expect(registry.get(produced.id)?.outputRevision).toBe(3);
+    expect(registry.getAvailability(produced.id, undefined, 7_500)).toBe("evicted-unavailable");
+
+    // Explicit acquire/releasePayloadLease(evictWhenUnused) clears buffer without dropping metadata
+    const fresh = registry.register({
+      cacheKey: "fft_inst_1_r4",
+      label: "FFT Spectrum · Layer A (r4)",
+      parentSourceId: "saved-run:run-1",
+      parentSourceKind: "saved-run",
+      producerInstanceId: "inst-fft-1",
+      outputId: "spectrum",
+      outputRevision: 4,
+      datasetKind: "fmr_spectrum",
+      recipe: { kind: "single-trajectory", spec: SPEC_3D },
+      payload: new Float64Array(16),
+      nowMs: 8_000,
+    });
+    expect(registry.acquirePayloadLease(fresh.payloadLeaseId, 8_100)).toBe(true);
+    expect(registry.releasePayloadLease(fresh.payloadLeaseId, { evictWhenUnused: true })).toBe(true);
+    expect(registry.hasPayload(fresh.payloadLeaseId, 8_200)).toBe(false);
+    expect(registry.get(fresh.id)?.label).toBe("FFT Spectrum · Layer A (r4)");
+  });
 });

@@ -1,9 +1,8 @@
-"""Opposing-motion two-core skyrmion benchmark for multi-object tracking.
+"""Resolve the motion of two Néel skyrmions in a chiral nanotrack.
 
-Initializes two well-separated Neel skyrmions of opposite core polarity inside
-a shared chiral nanotrack and drives them with opposite localized field/current
-response so their trajectories move at distinct velocities while single-moment
-global tracking would collapse to the midpoint.
+The two cores have the same polarity. Equal and opposite in-plane fields
+are applied to the two seed disks during the driven stage. The displacement
+of each core is measured separately from the centre of the pair.
 """
 
 from __future__ import annotations
@@ -11,13 +10,14 @@ from __future__ import annotations
 import os
 
 import fullmag as fm
+from fullmag.model.texture_monitor import TextureMonitorConfig, TextureSupportSpec
 
 
 LENGTH_M = 400.0e-9
 WIDTH_M = 120.0e-9
 THICKNESS_M = 2.0e-9
 CELL_M = (2.0e-9, 2.0e-9, 2.0e-9)
-CURRENT_DENSITY_A_M2 = float(os.environ.get("FULLMAG_TWO_CORES_CURRENT_A_M2", "6.0e10"))
+DRIVE_FIELD_T = 8.0e-3
 RUN_DURATION_S = float(os.environ.get("FULLMAG_TWO_CORES_DURATION_S", "3.0e-9"))
 SAMPLE_PERIOD_S = float(os.environ.get("FULLMAG_TWO_CORES_SAMPLE_S", "50.0e-12"))
 
@@ -85,45 +85,21 @@ right_seed.texture = (
     .translate(100.0e-9, 0.0, 0.0)
 )
 
-left_drive_half = track.add_region(
-    "left_drive_half",
-    fm.Box(size=(0.5 * LENGTH_M, WIDTH_M, THICKNESS_M), name="left_half_box").translate(
-        (-0.25 * LENGTH_M, 0.0, 0.0)
-    ),
-    region_id="left-drive-half",
-    priority=1,
-)
-right_drive_half = track.add_region(
-    "right_drive_half",
-    fm.Box(size=(0.5 * LENGTH_M, WIDTH_M, THICKNESS_M), name="right_half_box").translate(
-        (0.25 * LENGTH_M, 0.0, 0.0)
-    ),
-    region_id="right-drive-half",
-    priority=2,
-)
-
-study.spin_torque(
-    fm.ZhangLiSTT(
-        current_density=(-CURRENT_DENSITY_A_M2, 0.0, 0.0),
-        degree=0.7,
-        beta=0.10,
-        id="stt_left_inward",
-        target=fm.RegionRef("nanotrack", "left-drive-half"),
-        lande_g=2.0,
-        operator_version="zl_mumax3_central_v1",
+# Drive disjoint disks. Both fields share the stage clock and switch on together.
+for seed, sign in ((left_seed, 1.0), (right_seed, -1.0)):
+    study.field_drives.add(
+        fm.RegionalFieldDrive(
+            id=f"opposing-{seed.region_id}",
+            name=f"Opposing drive on {seed.region_id}",
+            target=fm.FieldTarget.region(seed.owner_object, seed.region_id),
+            amplitude_B_T=DRIVE_FIELD_T,
+            direction=(sign, 0.0, 0.0),
+            spatial_profile=fm.UniformFieldProfile(),
+            waveform=fm.Constant(),
+            time_origin="stage_local",
+            activation=fm.DriveActivation.stage_ids(["drive_opposing"]),
+        )
     )
-)
-study.spin_torque(
-    fm.ZhangLiSTT(
-        current_density=(CURRENT_DENSITY_A_M2, 0.0, 0.0),
-        degree=0.7,
-        beta=0.10,
-        id="stt_right_inward",
-        target=fm.RegionRef("nanotrack", "right-drive-half"),
-        lande_g=2.0,
-        operator_version="zl_mumax3_central_v1",
-    )
-)
 
 study.solver(
     integrator="rk45",
@@ -138,28 +114,28 @@ study.runtime_metadata(
     {
         "scenario": "two_cores",
         "expected_core_count": 2,
-        "opposing_drive_current_A_m2": CURRENT_DENSITY_A_M2,
+        "opposing_drive_field_T": DRIVE_FIELD_T,
     },
 )
 
-study.stages.set_spin_torque_enabled(
-    module_id="stt_left_inward", enabled=False, stage_id="disable_left_stt"
+# The monitor writes live tracks; saved magnetization remains available for replay.
+study.monitors.add_textures(
+    monitor_id="two_cores-textures",
+    name="two_cores_textures",
+    stage_id="drive_opposing",
+    support=TextureSupportSpec(plane="xy", slice_mode="midplane", object_id="nanotrack"),
+    every_s=SAMPLE_PERIOD_S,
+    storage="tracks",
+    config=TextureMonitorConfig(texture_family="skyrmion", max_cores=2),
+    analysis_device="cpu",
 )
-study.stages.set_spin_torque_enabled(
-    module_id="stt_right_inward", enabled=False, stage_id="disable_right_stt"
-)
+
 study.stages.add_relax(
     stage_id="relax",
     algorithm="llg_overdamped",
     dt=2.0e-13,
     tolT=1.0e-5,
     max_steps=40_000,
-)
-study.stages.set_spin_torque_enabled(
-    module_id="stt_left_inward", enabled=True, stage_id="enable_left_stt"
-)
-study.stages.set_spin_torque_enabled(
-    module_id="stt_right_inward", enabled=True, stage_id="enable_right_stt"
 )
 study.stages.add_run(RUN_DURATION_S, stage_id="drive_opposing").autosave(
     fm.StageAutosave(

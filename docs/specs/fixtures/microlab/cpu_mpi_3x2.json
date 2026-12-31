@@ -1,0 +1,47 @@
+{
+  "request": {
+    "operation": "plan_cpu_mpi",
+    "mode": "pool",
+    "project_id": 1,
+    "partition": "proxima-cpu",
+    "max_workers": 3,
+    "allocation": {
+      "schema": "fullmag.microlab.cpu_mpi.v1",
+      "nodes": 3,
+      "ranks_per_node": 2,
+      "threads_per_rank": 8,
+      "memory_mib_per_node": 65536,
+      "fabric": "infiniband_required"
+    },
+    "num_gpus": 0
+  },
+  "reply": {
+    "operation": "plan_cpu_mpi",
+    "mode": "pool",
+    "project_id": 1,
+    "partition": "proxima-cpu",
+    "max_workers": 3,
+    "allocation": {
+      "schema": "fullmag.microlab.cpu_mpi.v1",
+      "nodes": 3,
+      "ranks_per_node": 2,
+      "threads_per_rank": 8,
+      "memory_mib_per_node": 65536,
+      "fabric": "infiniband_required"
+    },
+    "allocation_sha256": "e129386472728a71a9b26afb2309d2d1154cd02644abbe78fcdaeda0febff19a",
+    "budget": {
+      "ranks": 6,
+      "solver_cpus": 48,
+      "allocated_cpus": 60,
+      "allocated_cpus_per_node": 20,
+      "memory_mib": 196608,
+      "slurm_cpus_per_task": 10,
+      "concurrent_nodes": 9
+    },
+    "can_submit": false,
+    "reasons": [
+      "MPI_RUNTIME_UNQUALIFIED"
+    ]
+  }
+}

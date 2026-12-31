@@ -1,3 +1,7 @@
 **
 !docker/
 !docker/**
+!scripts/
+scripts/**
+!scripts/docker_startup_script.py
+!scripts/fullmag_storage.py

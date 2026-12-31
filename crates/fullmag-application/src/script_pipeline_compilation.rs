@@ -51,12 +51,7 @@ pub fn script_execution_id(
     authored_step_id: &str,
     expansion_index: u64,
 ) -> Result<String, serde_json::Error> {
-    let digest = fullmag_ir::canonical_ir_json_sha256(&serde_json::json!({
-        "schema": "fullmag.script-execution-identity.v1",
-        "authored_step_id": authored_step_id,
-        "expansion_index": expansion_index,
-    }))?;
-    Ok(format!("script-execution-{digest}"))
+    fullmag_plan::study_lowering::script_execution_id(authored_step_id, expansion_index)
 }
 
 /// Materialize through the existing sequential owner exactly once. The binding
@@ -111,7 +106,7 @@ pub fn materialize_script_pipeline_with_output_policy_bounded(
         .collect();
     let mut execution_ids = BTreeSet::new();
     let mut executions = Vec::with_capacity(stages.len());
-    for stage in stages {
+    for mut stage in stages {
         let source = stage
             .provenance
             .as_ref()
@@ -136,6 +131,19 @@ pub fn materialize_script_pipeline_with_output_policy_bounded(
             bail!("duplicate generated script execution identity");
         }
         node.execution_ids.push(execution_id.clone());
+        // A live texture subscription can be added after compilation even
+        // without an authored monitor. Preserve the expansion identity for
+        // every time-evolution execution so it can be verified then.
+        if source.expansion_index != 0
+            && (matches!(stage.ir.study, fullmag_ir::StudyIR::TimeEvolution { .. })
+                || stage.ir.study.sampling().outputs.iter()
+                    .any(|output| matches!(output, fullmag_ir::OutputIR::TextureMonitor(_))))
+        {
+            stage.ir.problem_meta.runtime_metadata.insert(
+                fullmag_plan::study_lowering::SCRIPT_EXECUTION_EXPANSION_INDEX_KEY.into(),
+                serde_json::json!(u64::try_from(source.expansion_index)?),
+            );
+        }
         executions.push(CompiledScriptExecution {
             execution_id,
             stage,

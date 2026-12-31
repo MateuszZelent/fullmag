@@ -504,6 +504,10 @@ pub struct FdmGridCertificateIR {
     /// Canonical object identities represented by this single-grid realization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_ids: Vec<String>,
+    /// Magnetic state owner of a single-grid FDM plan. Other objects in
+    /// `object_ids` may participate in transport without owning magnetization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetic_object_id: Option<String>,
     /// SHA-256 of the canonical region legend, when a realized region mask exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region_legend_fingerprint: Option<String>,
@@ -608,6 +612,7 @@ impl FdmGridCertificateIR {
             grid_fingerprint,
             region_legend: Vec::new(),
             object_ids: Vec::new(),
+            magnetic_object_id: None,
             region_legend_fingerprint: None,
         };
         certificate.validate()?;
@@ -632,8 +637,17 @@ impl FdmGridCertificateIR {
         self
     }
 
+    /// Record the owner of the magnetic state independently of transport objects.
+    pub fn with_magnetic_object_id(mut self, object_id: String) -> Self {
+        self.magnetic_object_id = Some(object_id);
+        self
+    }
+
     /// Validate intrinsic consistency before a runner consumes the certificate.
     pub fn validate(&self) -> Result<(), String> {
+        if self.magnetic_object_id.as_ref().is_some_and(|id| id.trim().is_empty()) {
+            return Err("FDM magnetic object ID must not be empty".to_string());
+        }
         if self
             .origin_m
             .iter()
@@ -3091,6 +3105,16 @@ impl FdmFrequencyResponsePlanIR {
 }
 
 impl FemPlanIR {
+    /// A refresh interval can leave an accepted state with an earlier field.
+    pub fn has_demag_refresh_interval(&self) -> bool {
+        self.enable_demag
+            && self
+                .field_refresh
+                .as_ref()
+                .and_then(|policy| policy.demag_interval_s)
+                .is_some()
+    }
+
     pub fn is_lagrange_consistent(&self) -> bool {
         self.is_p2_magnetization() && self.relaxation.as_ref().is_some_and(|relax| {
             relax.algorithm == crate::RelaxationAlgorithmIR::TangentNewton

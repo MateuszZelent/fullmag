@@ -321,10 +321,10 @@ export async function installWorkspaceApi(page, options = {}) {
     } else if (path === "/v2/workspace/items" && request.method() === "POST") {
       await route.fulfill(json(JSON.parse(request.postData() ?? "{}").kind === "script" ? scriptItem : projectItem));
     } else if (path === "/v2/workspace/roots" && request.method() === "GET") {
-      await route.fulfill(json({ roots: state.roots }));
+      await route.fulfill(json({ roots: state.roots, revision: JSON.stringify(state.roots) }));
     } else if (path === "/v2/workspace/roots" && request.method() === "PUT") {
       state.roots = JSON.parse(request.postData() ?? "{}").roots ?? state.roots;
-      await route.fulfill(json({ roots: state.roots }));
+      await route.fulfill(json({ roots: state.roots, revision: JSON.stringify(state.roots) }));
     } else if (path === "/v2/workspace/scan") {
       await route.fulfill(json({ scanned: 482, added: 3, updated: 5, missing: 1, skipped: 12, warnings: ["D:\\sim\\old: permission denied"] }));
     } else if (/\/thumbnail$/.test(path)) {

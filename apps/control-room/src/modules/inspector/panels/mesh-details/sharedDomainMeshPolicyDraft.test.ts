@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildSharedDomainPolicyConfig,
   draftFromSharedDomainResource,
+  isSharedDomainDraftDirty,
 } from "./sharedDomainMeshPolicyDraft";
 
 // Shape returned by GET /meshing/policies/shared-domain for a fresh session:
@@ -57,7 +58,10 @@ describe("shared-domain mesh policy draft", () => {
 
     expect(draft).toMatchObject({ hMax: "1e-8", hMin: "3e-9", optimize: true, optimizeMethod: "HighOrder" });
     expect(buildSharedDomainPolicyConfig(draft)).toMatchObject({
-      config: { hmax: "1e-8", hmin: "3e-9", optimize: "HighOrder" },
+      ok: false, error: expect.stringMatching(/HighOrder requires quadratic connectivity/i),
+    });
+    expect(buildSharedDomainPolicyConfig({ ...draft, optimizeMethod: "Netgen" })).toMatchObject({
+      ok: true, config: { hmax: "1e-8", hmin: "3e-9", optimize: "Netgen" },
     });
   });
 
@@ -97,6 +101,42 @@ describe("shared-domain mesh policy draft", () => {
     expect(buildSharedDomainPolicyConfig(draft)).toEqual({
       error: "Global maximum element size (h_max) must be greater than 0.",
       ok: false,
+    });
+  });
+
+  it("detects optimizeMethod and order changes in isSharedDomainDraftDirty", () => {
+    const base = draftFromSharedDomainResource({
+      config: { ...BACKEND_DEFAULT_POLICY, optimize: "Netgen", order: 1 },
+    });
+    expect(isSharedDomainDraftDirty(base, { ...base, optimizeMethod: "Relocate3D" })).toBe(true);
+    expect(isSharedDomainDraftDirty(base, { ...base, order: "2" })).toBe(true);
+  });
+
+  it("rejects inverted sizes and quadratic connectivity", () => {
+    const invalidRange = {
+      ...draftFromSharedDomainResource({ config: BACKEND_DEFAULT_POLICY }),
+      hMax: "3e-9",
+      hMin: "5e-9",
+    };
+    expect(buildSharedDomainPolicyConfig(invalidRange)).toEqual({
+      error:
+        "Global maximum element size (h_max) must be greater than or equal to minimum element size (h_min).",
+      ok: false,
+    });
+
+    const p2 = {
+      ...draftFromSharedDomainResource({ config: BACKEND_DEFAULT_POLICY }),
+      hMax: "1e-8",
+      hMin: "3e-9",
+      order: "2" as const,
+    };
+    expect(buildSharedDomainPolicyConfig(p2)).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/connectivity order must be 1/i),
+    });
+    expect(buildSharedDomainPolicyConfig({ ...p2, order: "1" })).toMatchObject({
+      ok: true,
+      config: { hmax: "1e-8", hmin: "3e-9", order: 1 },
     });
   });
 });

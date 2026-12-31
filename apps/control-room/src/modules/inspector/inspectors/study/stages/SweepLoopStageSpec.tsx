@@ -11,7 +11,7 @@ import {
   SlidersHorizontal,
   Table2,
 } from "lucide-react";
-import { useContext, useMemo, useState } from "react";
+import { useCallback, useContext, useMemo, useState } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
@@ -75,6 +75,8 @@ export {
   type SweepLoopStageTestSnapshot,
   type SweepPilotRunRequest,
 };
+
+const PILOT_UNAVAILABLE = "Pilot runs are unavailable in this Inspector. The case table shows planned inputs only.";
 
 export function SweepLoopStageInspectorPanel({
   selection,
@@ -168,6 +170,16 @@ function SweepLoopStageInspectorPanelView({
   // so editing them never dirties CommitBar or vanishes after Apply.
   const [pilotPartition, setPilotPartition] = useState("proxima");
   const [pilotFirst, setPilotFirst] = useState(true);
+  const runPilot = useCallback(
+    (draft: SweepLoopStageDraft) => onRunPilotCase?.({
+      sweepId: draft.sweepId,
+      caseIndex: 0,
+      label: draft.label || draft.sweepId,
+      partition: pilotPartition,
+      pilotFirst,
+    }),
+    [onRunPilotCase, pilotFirst, pilotPartition],
+  );
 
   const sweepId =
     testSnapshot?.id ??
@@ -198,29 +210,15 @@ function SweepLoopStageInspectorPanelView({
         primaryHeaderAction: {
           label: "Run Pilot Case (#0)",
           icon: Play,
-          onRun: async (ctx) => {
-            const payload: SweepPilotRunRequest = {
-              sweepId: ctx.draft.sweepId,
-              caseIndex: 0,
-              label: ctx.draft.label || ctx.draft.sweepId,
-              partition: pilotPartition,
-              pilotFirst,
-            };
-            if (onRunPilotCase) {
-              await onRunPilotCase(payload);
-            } else {
-              ctx.notify(
-                "Pilot case (#0) queued",
-                `Sizing pilot run for ${payload.label} (${payload.sweepId})`,
-              );
-            }
-          },
+          disabledReason: onRunPilotCase ? undefined : PILOT_UNAVAILABLE,
+          onRun: ({ draft }) => runPilot(draft),
         },
         extraMenuActions: [
           {
             id: "preview-case-0",
             label: "Preview Case in 3D",
             icon: Eye,
+            disabledReason: onPreviewCaseIn3D ? undefined : "3D case preview is unavailable in this Inspector.",
             onSelect: (ctx) => {
               const firstCase =
                 computeSweepAxisCaseCount(ctx.draft.axes, ctx.draft.combinator)
@@ -242,15 +240,10 @@ function SweepLoopStageInspectorPanelView({
                       ),
                     }
                   : null;
-              if (firstCase && onPreviewCaseIn3D) {
-                onPreviewCaseIn3D(firstCase);
+              if (firstCase) {
+                onPreviewCaseIn3D?.(firstCase);
               } else {
-                ctx.notify(
-                  "3D case preview requested",
-                  firstCase
-                    ? `Previewing ${firstCase.caseId} for ${ctx.draft.sweepId}`
-                    : "No valid cases available for 3D preview.",
-                );
+                ctx.notify("3D preview unavailable", "Define a valid sweep axis first.");
               }
             },
           },
@@ -339,7 +332,7 @@ function SweepLoopStageInspectorPanelView({
         { id: "axes", label: "Axes & Range" },
         { id: "state", label: "State & Retention" },
         { id: "cases", label: "Case Table" },
-        { id: "pcss", label: "PCSS Sizing" },
+        { id: "compute", label: "Compute" },
       ],
       notices: (d) => buildSweepLoopNotices(d, lastAuthoringError),
       sections: [
@@ -618,26 +611,17 @@ function SweepLoopStageInspectorPanelView({
                   statePolicyKind={ctx.draft.statePolicyKind}
                   storeEquilibriumM={ctx.draft.storeEquilibriumM}
                   sweepLabel={ctx.draft.label || ctx.draft.sweepId}
-                  onPreviewCaseIn3D={(row) => {
-                    if (onPreviewCaseIn3D) {
-                      onPreviewCaseIn3D(row);
-                    } else {
-                      ctx.notify(
-                        "3D case preview requested",
-                        `Case #${row.caseIndex} (${row.caseId})`,
-                      );
-                    }
-                  }}
+                  onPreviewCaseIn3D={onPreviewCaseIn3D}
                 />
               ),
             },
           ],
         },
         {
-          id: "pcss-sizing",
-          title: "Compute Routing & PCSS Sizing",
+          id: "compute-sizing",
+          title: "Execution target and resources",
           icon: Cpu,
-          modeTabId: "pcss",
+          modeTabId: "compute",
           defaultOpen: true,
           summary: (d) =>
             `${d.routingTarget === "microlab_pool" ? "MicroLab Pool" : d.routingTarget === "local" ? "Local" : "Auto"} · ${d.maxWorkers} workers`,
@@ -699,7 +683,8 @@ function SweepLoopStageInspectorPanelView({
             },
             {
               type: "custom",
-              label: "Pilot submission options (session-local)",
+              label: "Pilot options",
+              showWhen: () => Boolean(onRunPilotCase),
               wide: true,
               render: ({ draft }) => (
                 <div className="fm-sweep-runtime-sizing">
@@ -723,39 +708,24 @@ function SweepLoopStageInspectorPanelView({
                     />
                   </div>
                   <p className="fm-sweep-runtime-sizing__hint">
-                    Session-local submission parameters used when launching Pilot Case (#0);
-                    not persisted in study_pipeline.v3.
+                    Pilot options apply to this session only.
                   </p>
                 </div>
               ),
             },
           ],
-          footer: (ctx) => (
+          footer: ({ draft }) => onRunPilotCase ? (
             <Button
               size="sm"
               type="button"
               variant="secondary"
-              onClick={() => {
-                const payload: SweepPilotRunRequest = {
-                  sweepId: ctx.draft.sweepId,
-                  caseIndex: 0,
-                  label: ctx.draft.label || ctx.draft.sweepId,
-                  partition: pilotPartition,
-                  pilotFirst,
-                };
-                if (onRunPilotCase) {
-                  void onRunPilotCase(payload);
-                } else {
-                  ctx.notify(
-                    "Pilot case (#0) queued",
-                    `Sizing pilot run for ${payload.label} (${payload.sweepId})`,
-                  );
-                }
-              }}
+              onClick={() => void runPilot(draft)}
             >
               <Play aria-hidden="true" data-icon="inline-start" size={12} />
               Run Pilot Case (#0)
             </Button>
+          ) : (
+            <p className="fm-sweep-runtime-sizing__hint">{PILOT_UNAVAILABLE}</p>
           ),
         },
       ],
@@ -831,6 +801,7 @@ function SweepLoopStageInspectorPanelView({
       onRunPilotCase,
       pilotFirst,
       pilotPartition,
+      runPilot,
       sweepId,
       titleLabel,
     ],

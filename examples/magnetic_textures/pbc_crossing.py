@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 
 import fullmag as fm
+from fullmag.model.texture_monitor import TextureMonitorConfig, TextureSupportSpec
 
 
 LENGTH_M = 320.0e-9
@@ -83,6 +84,18 @@ study.runtime_metadata(
         "periodic_axes": [True, True],
         "initial_seed_x_m": 110.0e-9,
     },
+)
+
+# The monitor writes live tracks; saved magnetization remains available for replay.
+study.monitors.add_textures(
+    monitor_id="pbc_crossing-textures",
+    name="pbc_crossing_textures",
+    stage_id="cross_seam",
+    support=TextureSupportSpec(plane="xy", slice_mode="midplane", object_id="periodic_track"),
+    every_s=SAMPLE_PERIOD_S,
+    storage="tracks",
+    config=TextureMonitorConfig(texture_family="skyrmion", max_cores=4),
+    analysis_device="cpu",
 )
 
 study.stages.set_spin_torque_enabled(

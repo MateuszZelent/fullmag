@@ -1046,6 +1046,18 @@ def _match_relocated_geometry_sources(
     return {**current, "geometries": normalized}
 
 
+def mesh_inputs_match(saved: Mapping[str, object], current: Mapping[str, object]) -> bool:
+    """Compare already verified bindings independently of the Build command."""
+    def inputs(document: Mapping[str, object]) -> dict[str, object]:
+        result = dict(document)
+        if isinstance(defaults := result.get("default_mesh"), Mapping):
+            result["default_mesh"] = {k: v for k, v in defaults.items() if k != "build_requested"}
+        return result
+
+    normalized = _match_relocated_geometry_sources(saved, current)
+    return mesh_authoring_fingerprint(inputs(saved)) == mesh_authoring_fingerprint(inputs(normalized))
+
+
 def _load_mesh_artifact_full_audit(
     path: str | Path,
     *,
@@ -2129,7 +2141,7 @@ def import_comsol_mesh(
         if comsol_kind in _COMSOL_IGNORED_LOWER_DIMENSIONAL_ARITIES:
             continue
         kind = _COMSOL_TO_FULLMAG_TYPES[comsol_kind]
-        if kind in {"tri3", "quad4"}:
+        if kind in {"tri3", "quad4", "tri6"}:
             for row, marker in zip(rows, markers, strict=True):
                 facet_types.append(kind)
                 facet_nodes.extend(row)

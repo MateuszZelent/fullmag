@@ -13,6 +13,7 @@ import {
   hasActiveViewport3DFemFieldData,
   resolveViewport3DFdmSurfaceObjectIds,
   resolveViewport3DFdmTextureColors,
+  resolveViewport3DFemSurfaceObjectIds,
   resolveViewport3DLiveFieldCoveredObjectIds,
   resolveViewport3DProjectionCameraClip,
   shouldApplyViewport3DProjectionCameraClip,
@@ -1606,5 +1607,39 @@ describe("Viewport3DScene region overlay visibility", () => {
         null,
       ),
     ).toBe(baseSettings);
+  });
+
+  it("only marks FEM objects as surface-active when effective part shaderVisible is true (MO-9b)", () => {
+    const primitiveModel = {
+      objects: [{ objectId: "bottom-fm" }, { objectId: "top-fm" }],
+    } as never;
+    const topologyModel = {
+      magneticParts: [
+        { part: { id: "p-bottom", object_id: "bottom-fm" }, surfaceIndices: new Uint32Array([0, 1, 2]) },
+        { part: { id: "p-top", object_id: "top-fm" }, surfaceIndices: new Uint32Array([0, 1, 2]) },
+      ],
+    } as never;
+
+    // Field-free Geometry mode before solver run: effective shaderVisible is false
+    expect(
+      resolveViewport3DFemSurfaceObjectIds({
+        enabled: true,
+        getPartSettings: () => ({ ...DEFAULT_OBJECT_VISUALIZATION, shaderVisible: false, visible: true }),
+        primitiveModel,
+        topologyFreshness: "current",
+        topologyModel,
+      }),
+    ).toBeUndefined();
+
+    // After solver run / Solid mode: effective shaderVisible is true
+    expect(
+      resolveViewport3DFemSurfaceObjectIds({
+        enabled: true,
+        getPartSettings: () => ({ ...DEFAULT_OBJECT_VISUALIZATION, shaderVisible: true, visible: true }),
+        primitiveModel,
+        topologyFreshness: "current",
+        topologyModel,
+      }),
+    ).toEqual(new Set(["bottom-fm", "top-fm"]));
   });
 });

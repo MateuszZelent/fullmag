@@ -20,7 +20,7 @@ from prepare_fmr_frozen_magnetic_submesh import (
 
 
 def _frozen_mesh() -> MeshData:
-    return MeshData(
+    return MeshData.from_legacy_tet4(
         nodes=np.asarray(
             [
                 [0.0, 0.0, 0.0],

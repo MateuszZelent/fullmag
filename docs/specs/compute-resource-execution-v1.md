@@ -722,8 +722,15 @@ publikuje ograniczone nim zasoby. Fullmag nie rezerwuje całego hosta obok
 tego przydziału. Provider job ID wiąże się z admission/attempt; utrata ACK
 powoduje lookup tego samego joba. Requeue zewnętrzny jest nowym uzgodnionym
 attemptem, nie równoległą drugą próbą. Polityka CPU/GPU/RAM jest przecięciem
-limitu klastra, operatora i requestu. Pierwsza integracja wielowęzłowa powinna
-przenosić niezależne cases; pojedynczy distributed solve ma dodatkową §11.
+limitu klastra, operatora i requestu. Niezależne przypadki mogą zajmować
+osobne przydziały. Jedno obliczenie rozproszone wymaga dodatkowo §11.
+[Planowanie CPU MPI w MicroLabie](microlab-remote-engine-v1.md#planowanie-jednego-obliczenia-cpu-na-dwóch-lub-trzech-węzłach)
+korzysta z `ComputeResources.parallelism` i jawnego celu `pool`. Podział musi
+być równomierny. `ranks=5` przy `ranks_per_node=2` pozostaje poprawnym
+żądaniem w IR, ale adapter v1 odmawia zaplanowania takiego przydziału.
+Ustawienie `fabric=infiniband_required` jest wymaganiem wykonania. Nie jest
+dowodem użycia transportu RDMA. Żadna odpowiedź z planowania nie rozszerza
+macierzy możliwości FDM ani FEM.
 
 Przed wywołaniem providera runtime zapisuje trwały submission record związany
 z `run_id`, `task_id`, `attempt_id`, `ownership_epoch` i admitted `resource_id`.

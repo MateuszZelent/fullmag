@@ -63,6 +63,18 @@ class HistoryInventoryTests(unittest.TestCase):
             with self.subTest(root=name),self.assertRaises(HistoryError):control_references(self.root,TOKEN)
             path.unlink();path.parent.rmdir()
 
+    def test_registered_qualification_and_recovery_roots_are_scanned_for_pins(self):
+        self.terminal(TOKEN, RUN)
+        for root in ("claimed-runtime-checks", "nf-scientific", "group-ledger-bootstrap",
+                     "succeeded-namespace-stop", "stop-scheduler-timeout", "console"):
+            path = self.put(root + "/current.json", {"activation": TOKEN})
+            with self.subTest(root=root):
+                refs = control_references(self.root, "0" * 32)
+                self.assertIn(TOKEN, refs["protected"])
+                self.assertIn(root + "/current.json", refs["pins"])
+            path.unlink()
+            path.parent.rmdir()
+
     def test_bootstrap_proof_roots_keep_activation_path_pins(self):
         self.terminal(TOKEN, RUN)
         activation_path = "/control/activation/attempts/" + TOKEN + "/receipt.json"

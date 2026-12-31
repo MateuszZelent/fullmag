@@ -19,9 +19,11 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentPropsWithRef,
   type MouseEventHandler,
   type PointerEventHandler,
@@ -29,6 +31,9 @@ import {
 } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
+import { useInstanceTabHidden } from "@/kernel/layout/instanceTabVisibility";
+import { publishTextureOverlaySelection } from "@/kernel/resources/textureInteraction";
+import { projectTextureOverlayToPlane, texturePlaneCoordinate } from "@/shared/domain/analysis/textureSpatialGeometry";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import {
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
@@ -96,8 +101,9 @@ import {
   DropdownMenuTrigger,
 } from "@/shared/ui/DropdownMenu";
 import {
-  extractModeChordCut,
+  prepareModeChordCut,
   sliceComplexMode2D,
+  type ModeChordCutResult,
   type ModeComponentSelector,
   type ModeScalarRepresentation,
 } from "@/shared/domain/analysis/modeDiagnostics";
@@ -107,9 +113,11 @@ import {
   fetchRunScopedVectorField,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { cn } from "@/shared/utils/className";
-import { DIRECTION_COLORMAP } from "@/shared/visualization/directionColor";
+import { DIRECTION_COLORMAP, isDirectionColormap } from "@/shared/visualization/directionColor";
+import { blochDisplay, type BlochPeriods, repeatBlochSlice } from "./blochWaveSlice";
 
 import { AnalyzeStateNotice } from "./AnalyzeStateNotice";
+import { DispersionPlaybackControls, type WaveSpeed } from "./DispersionPlaybackControls";
 import {
   buildSpatialModeGeometry3D,
   LivePhaseField3D,
@@ -195,6 +203,7 @@ export interface SpatialModeViewerPaneProps {
   readonly store?: AnalysisContextStore;
   readonly datasetRegistry?: DerivedDatasetRegistry;
   readonly phaseClock?: AnalysisFieldOverlayPhaseClock | null;
+  readonly dispersionDirection?: string;
   readonly primaryFieldRef?: ActiveResultFieldRef | null;
   readonly secondaryFieldRef?: ActiveResultFieldRef | null;
   readonly primaryData?: SpatialModeFieldData | null;
@@ -217,6 +226,33 @@ const REPRESENTATIONS: readonly {
 
 const PLANES: readonly ActiveResultFieldPlane[] = ["xy", "xz", "yz"];
 const CLIP_AXES: readonly SpatialClipAxis[] = ["z", "y", "x"];
+
+type ChordSampler = (phaseRad: number) => ModeChordCutResult;
+
+// Reuse the most recent chord
+// for the canvas and the live readout, regardless of which subscriber runs first.
+function createChordSampler(extract: ChordSampler): ChordSampler {
+  let latest: { phaseRad: number; chord: ModeChordCutResult } | undefined;
+  return (phaseRad) => {
+    if (!latest || latest.phaseRad !== phaseRad) {
+      latest = { phaseRad, chord: extract(phaseRad) };
+    }
+    return latest.chord;
+  };
+}
+
+function LiveChordZeroCrossings({
+  clock,
+  sample,
+}: {
+  readonly clock: AnalysisFieldOverlayPhaseClock;
+  readonly sample: ChordSampler;
+}) {
+  const subscribe = useCallback((listener: () => void) => clock.subscribe(listener), [clock]);
+  const crossings = () => sample(clock.uniform.value).zeroCrossings;
+  const count = useSyncExternalStore(subscribe, crossings, crossings);
+  return <strong>{count}</strong>;
+}
 
 function Spatial3DContextStage({
   children,
@@ -530,6 +566,7 @@ export function SpatialModeViewerPane({
   store: explicitStore,
   datasetRegistry: explicitDatasetRegistry,
   phaseClock: sharedPhaseClock = null,
+  dispersionDirection,
   primaryFieldRef: primaryFieldRefProp,
   secondaryFieldRef: secondaryFieldRefProp,
   primaryData: primaryDataProp,
@@ -597,6 +634,9 @@ export function SpatialModeViewerPane({
   const [chordAxis, setChordAxis] = useState<"u" | "v">("u");
   const [chordFraction, setChordFraction] = useState<number>(0.5);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [waveSpeed, setWaveSpeed] = useState<WaveSpeed>("1");
+  const isDispersion = Boolean(dispersionDirection);
+  const tabHidden = useInstanceTabHidden();
   // The clock owns the displayed phase. This component must not hold it in state:
   // playback would then render the whole pane on every animation frame.
   const [localPhaseClock] = useState(() => new AnalysisFieldOverlayPhaseClock());
@@ -641,11 +681,37 @@ export function SpatialModeViewerPane({
   if (spatialViz.component !== prevVizComp) {
     setPrevVizComp(spatialViz.component);
     if (spatialViz.component === "magnitude" || spatialViz.component === "direction") {
+      if (isDispersion) setIsPlaying(false);
       setRepresentation(isScalarQuantity ? "phasor" : "amplitude");
     } else {
       setRepresentation("phasor");
     }
   }
+
+  const appliedTexturePlaneKey = useRef<string | null>(null);
+  useEffect(() => {
+    const key = effectiveOverlaySpec?.interactionKey;
+    if (!key) { appliedTexturePlaneKey.current = null; return; }
+    if (appliedTexturePlaneKey.current === key || !primaryResolved.data ||
+        primaryRef?.sourceId !== effectiveOverlaySpec?.sourceId || !effectiveOverlaySpec) return;
+    appliedTexturePlaneKey.current = key;
+    const support = effectiveOverlaySpec.support;
+    const coordinate = texturePlaneCoordinate(support);
+    const field = primaryResolved.data;
+    const axis = support.plane === "xy" ? 2 : support.plane === "xz" ? 1 : 0;
+    let min = Infinity, max = -Infinity;
+    if (field.kind === "fdm-grid" && field.bounds) {
+      min = field.bounds[axis * 2]; max = field.bounds[axis * 2 + 1];
+    } else if (field.kind === "fem-surface") {
+      for (let i = axis; i < field.positions.length; i += 3) {
+        const v = field.positions[i];
+        if (Number.isFinite(v)) { min = Math.min(min, v); max = Math.max(max, v); }
+      }
+    }
+    const fraction = Number.isFinite(min) && Number.isFinite(max) && max > min &&
+      coordinate >= min && coordinate <= max ? (coordinate - min) / (max - min) : null;
+    store.patchSpatialVisualization({plane:support.plane, ...(fraction != null ? {sliceFraction:fraction} : {})});
+  }, [effectiveOverlaySpec, primaryRef?.sourceId, primaryResolved.data, store]);
 
   const plane = spatialViz.plane;
   const sliceFraction = spatialViz.sliceFraction;
@@ -711,7 +777,7 @@ export function SpatialModeViewerPane({
   const compareBCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const compareDiffCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const primarySlice = useMemo(() => {
+  const unitSlice = useMemo(() => {
     if (!primaryResolved.data) return null;
     return sliceComplexMode2D(
       toComplexMode3DSource(primaryResolved.data),
@@ -720,6 +786,21 @@ export function SpatialModeViewerPane({
       sliceResolution,
     );
   }, [plane, primaryResolved.data, sliceFraction, sliceResolution]);
+
+  const [selectedPeriods, setSelectedPeriods] = useState<BlochPeriods | null>(null);
+  const waveK = primaryResolved.data?.kind === "fdm-grid" ? primaryResolved.data.blochKRadPerM : null;
+  const { wave, periods, primarySlice } = useMemo(() => {
+    if (mode !== "2d" || plane !== "xy" || !unitSlice || !waveK || !Math.hypot(waveK[0], waveK[1])) {
+      return { wave: null, periods: 1, primarySlice: unitSlice };
+    }
+    const display = blochDisplay(unitSlice, waveK);
+    const count: BlochPeriods = selectedPeriods && display.options.includes(selectedPeriods)
+      ? selectedPeriods
+      : effectiveRepresentation === "phasor" || effectiveRepresentation === "phase"
+        ? display.defaultPeriods
+        : 1;
+    return { wave: display, periods: count, primarySlice: repeatBlochSlice(unitSlice, waveK, count) };
+  }, [effectiveRepresentation, mode, plane, selectedPeriods, unitSlice, waveK]);
 
   const secondarySlice = useMemo(() => {
     if (!secondaryResolved.data) return null;
@@ -746,29 +827,23 @@ export function SpatialModeViewerPane({
   );
 
   // Build validated 2D & 3D texture overlay models (strictly guarded against source/revision mismatch)
-  const overlayModel2D = useMemo(
-    () =>
-      effectiveOverlaySpec && effectiveOverlaySpec.support.plane === plane
-        ? buildTextureOverlayModel(effectiveOverlaySpec, {
-            activeSourceId: primaryRef?.sourceId ?? null,
-            activeRevision: primaryRef?.fieldRevision ?? primaryRef?.datasetRevision ?? null,
-            phaseTauRad: phaseClock.uniform.value,
-            modeSliceForDynamicContour: primarySlice,
-          })
-        : null,
-    [
-      effectiveOverlaySpec,
-      phaseClock.uniform.value,
-      plane,
-      primaryRef?.datasetRevision,
-      primaryRef?.fieldRevision,
-      primaryRef?.sourceId,
-      primarySlice,
-    ],
-  );
+  const primarySourceId = primaryRef?.sourceId;
+  const primaryRevision = primaryRef?.fieldRevision ?? primaryRef?.datasetRevision ?? null;
+  const overlayModel2D = useMemo(() => {
+    if (!effectiveOverlaySpec || !primarySlice || primarySourceId !== effectiveOverlaySpec.sourceId ||
+        effectiveOverlaySpec.support.plane !== plane) return null;
+    const coordinate = texturePlaneCoordinate(effectiveOverlaySpec.support);
+    if (Math.abs(primarySlice.sliceCoordinate - coordinate) > Math.max(1e-15, Math.abs(coordinate)*1e-12)) return null;
+    const model = buildTextureOverlayModel(effectiveOverlaySpec, {
+      activeSourceId:effectiveOverlaySpec.sourceId,
+      activeRevision:primaryRevision,
+      phaseTauRad:phaseClock.uniform.value, modeSliceForDynamicContour:primarySlice,
+    });
+    return projectTextureOverlayToPlane(model, plane);
+  }, [effectiveOverlaySpec, plane, phaseClock.uniform.value, primarySourceId, primaryRevision, primarySlice]);
 
   const overlayModel3D = useMemo(() => {
-    if (!effectiveOverlaySpec || mode !== "3d") return null;
+    if (!effectiveOverlaySpec || mode !== "3d" || primaryRef?.sourceId !== effectiveOverlaySpec.sourceId) return null;
     const rawSpan =
       primaryResolved.data?.kind === "fdm-grid" && primaryResolved.data.bounds
         ? Math.max(
@@ -824,7 +899,23 @@ export function SpatialModeViewerPane({
     max: spatialViz.rangeMax,
   };
 
-  const [chordZeroCrossings, setChordZeroCrossings] = useState<number>(0);
+  const chordAtPhase = useMemo(() => {
+    if (mode !== "2d" || !primarySlice) return null;
+    return createChordSampler(
+      prepareModeChordCut(primarySlice, chordAxis, chordFraction, primaryResolved.data?.m0Dir, {
+        component: effectiveComponent ?? "transverse_1",
+        phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+      }),
+    );
+  }, [
+    chordAxis,
+    chordFraction,
+    effectiveComponent,
+    mode,
+    primaryRef?.phasorConvention,
+    primaryResolved.data?.m0Dir,
+    primarySlice,
+  ]);
 
   // Only phase-independent metadata (compatibility, overlap, gauge) is read from
   // this result; the canvas draws the difference at the displayed phase.
@@ -864,7 +955,6 @@ export function SpatialModeViewerPane({
 
   // Draw docked 1D chord cut (in 2D mode) and Mode A vs B comparison canvases
   const themeRevision = useThemeRevision();
-  const [canvasResizeRevision, setCanvasResizeRevision] = useState(0);
 
   useEffect(() => {
     if (!roiBrushArmed) return;
@@ -932,25 +1022,8 @@ export function SpatialModeViewerPane({
     };
   }, [mode, primaryRef?.sourceKind]);
 
-  useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return;
-    // Observe the bounded wrapper containers rather than <canvas> elements
-    // directly so writing canvas.width/height for HiDPI never triggers a
-    // vertical layout growth loop (especially in A/B compare mode).
-    const targets = [
-      chordHostRef.current,
-      compareAHostRef.current,
-      compareBHostRef.current,
-      compareDiffHostRef.current,
-    ].filter((el): el is HTMLDivElement => el !== null);
-    if (targets.length === 0) return;
-    const ro = new ResizeObserver(() => setCanvasResizeRevision((v) => v + 1));
-    for (const el of targets) ro.observe(el);
-    return () => ro.disconnect();
-  }, [mode, primarySlice, secondarySlice]);
-
   const drawAuxiliaryCanvases = useCallback(
-    (phaseRad: number) => {
+    (phaseRad: number, resizeOnly = false) => {
       if (mode === "3d") return;
       const m0Dir = primaryResolved.data?.m0Dir ?? [0, 0, 1];
       const themeColors = resolveSpatialThemeColors(
@@ -972,6 +1045,7 @@ export function SpatialModeViewerPane({
         const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
         const backingW = Math.round(cssW * dpr);
         const backingH = Math.round(cssH * dpr);
+        if (resizeOnly && canvas.width === backingW && canvas.height === backingH) return null;
         if (canvas.width !== backingW || canvas.height !== backingH) {
           canvas.width = backingW;
           canvas.height = backingH;
@@ -980,25 +1054,18 @@ export function SpatialModeViewerPane({
         return { ctx, width: cssW, height: cssH };
       };
 
-      if (mode === "2d" && primarySlice) {
+      if (chordAtPhase) {
         const chordCanvas = chordCanvasRef.current;
         const prepared = chordCanvas
           ? prepareHiDpiCanvas(chordCanvas, chordHostRef.current, 380, 76)
           : null;
         if (prepared) {
-          const chord = extractModeChordCut(primarySlice, chordAxis, chordFraction, phaseRad, m0Dir, {
-            component: effectiveComponent ?? "transverse_1",
-            phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
-          });
           renderModeChordCutToCanvas(
             prepared.ctx,
-            chord,
+            chordAtPhase(phaseRad),
             prepared.width,
             prepared.height,
             themeColors,
-          );
-          setChordZeroCrossings((prev) =>
-            prev === chord.zeroCrossings ? prev : chord.zeroCrossings,
           );
         }
         return;
@@ -1183,8 +1250,7 @@ export function SpatialModeViewerPane({
       }
     },
     [
-      chordAxis,
-      chordFraction,
+      chordAtPhase,
       effectiveColormap,
       effectiveComponent,
       effectiveOverlaySpec,
@@ -1215,23 +1281,51 @@ export function SpatialModeViewerPane({
     ],
   );
 
+  // The host elements outlive FFT peak and eigenmode changes. A ResizeObserver
+  // reports an initial size on every subscription. Feeding those reports back
+  // through React state can repeatedly recreate the slices and the observer.
+  const redrawResizedCanvases = useEffectEvent(() => {
+    drawAuxiliaryCanvases(phaseClock.uniform.value, true);
+  });
+  const hasPrimaryCanvas = Boolean(primarySlice) && mode !== "3d";
+  const hasSecondaryCanvas = mode === "compare-ab" && Boolean(secondarySlice);
+  const hasDifferenceCanvas = hasSecondaryCanvas && compareDifference?.compatible !== false;
   useEffect(() => {
-    void canvasResizeRevision;
+    if (!hasPrimaryCanvas || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => redrawResizedCanvases());
+    const hosts = [
+      mode === "2d" ? chordHostRef.current : compareAHostRef.current,
+      hasSecondaryCanvas ? compareBHostRef.current : null,
+      hasDifferenceCanvas ? compareDiffHostRef.current : null,
+    ];
+    for (const host of hosts) if (host) observer.observe(host);
+    return () => observer.disconnect();
+  }, [hasDifferenceCanvas, hasPrimaryCanvas, hasSecondaryCanvas, mode]);
+
+  useEffect(() => {
     void themeRevision;
     drawAuxiliaryCanvases(phaseClock.uniform.value);
-  }, [canvasResizeRevision, drawAuxiliaryCanvases, phaseClock, themeRevision]);
+  }, [drawAuxiliaryCanvases, phaseClock, themeRevision]);
 
   useEffect(
     () => phaseClock.subscribe(() => drawAuxiliaryCanvases(phaseClock.uniform.value)),
     [drawAuxiliaryCanvases, phaseClock],
   );
 
+  // Advancing the clock invalidates pending raster work. Large wave maps
+  // must be allowed to finish the current frame before requesting another.
+  const waveFramePending = useRef(false);
+  const acknowledgeWaveFrame = useCallback(() => {
+    waveFramePending.current = false;
+  }, []);
+  const waitForWaveRaster = (wave !== null || (isDispersion && mode === "2d")) && (spatialViz.showColor || showNodes);
+
   // Harmonic phase playback never auto-starts (`isPlaying` defaults to `false`).
   // When OS `(prefers-reduced-motion: reduce)` is active, an explicit user click
   // on Play still runs on demand at a gentler angular cadence.
   useEffect(() => {
     if (!isPlaying) return;
-    if (isSavedRealField) return;
+    if (isSavedRealField || tabHidden) return;
 
     const reducedMotion =
       typeof window !== "undefined" &&
@@ -1239,14 +1333,22 @@ export function SpatialModeViewerPane({
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let rafId = 0;
     let lastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const omegaRadPerSec = reducedMotion ? Math.PI * 0.6 : Math.PI * 1.4;
+    // The projected mode already contains exp(-i k·r). Both signs advance in positive time.
+    const omegaRadPerSec = isDispersion
+      ? Math.PI * Number(waveSpeed) * (reducedMotion ? 0.5 : 1)
+      : reducedMotion ? Math.PI * 0.6 : Math.PI * 1.4;
 
+    waveFramePending.current = false;
     const tick = (now: number) => {
-      const dt = Math.min(0.1, Math.max(0, (now - lastTime) / 1000));
-      lastTime = now;
-      phaseClock.setLivePhaseRad(
-        (phaseClock.uniform.value + omegaRadPerSec * dt) % (Math.PI * 2),
-      );
+      // A detached or resized surface can drop its acknowledgment.
+      if (!waveFramePending.current || now - lastTime >= 500) {
+        const dt = Math.min(0.1, Math.max(0, (now - lastTime) / 1000));
+        lastTime = now;
+        waveFramePending.current = waitForWaveRaster;
+        phaseClock.setLivePhaseRad(
+          (phaseClock.uniform.value + omegaRadPerSec * dt) % (Math.PI * 2),
+        );
+      }
       rafId = requestAnimationFrame(tick);
     };
 
@@ -1255,7 +1357,7 @@ export function SpatialModeViewerPane({
       cancelAnimationFrame(rafId);
       phaseClock.clearLivePhase(phaseClock.uniform.value);
     };
-  }, [isPlaying, isSavedRealField, phaseClock]);
+  }, [isDispersion, isPlaying, isSavedRealField, phaseClock, tabHidden, waitForWaveRaster, waveSpeed]);
 
   // Amplitude |m̃| and Stokes chirality s_3 are strictly phase-invariant, so
   // clicking Play or scrubbing φ automatically switches to the harmonic Phasor
@@ -1263,7 +1365,8 @@ export function SpatialModeViewerPane({
   // visibly oscillates.
   const ensurePhaseAnimatedRepresentation = useCallback(() => {
     if (primaryRef?.sourceKind === "saved-field") return;
-    if (effectiveRepresentation === "amplitude" || effectiveRepresentation === "chirality") {
+    if (effectiveRepresentation === "amplitude" || effectiveRepresentation === "chirality" ||
+        ((waveK || isDispersion) && effectiveRepresentation === "phase")) {
       setRepresentation("phasor");
       if (primaryRef) {
         store.setActiveResultFieldRef({
@@ -1283,17 +1386,14 @@ export function SpatialModeViewerPane({
     primaryResolved.data,
     spatialViz.component,
     store,
+    waveK,
+    isDispersion,
   ]);
 
   const handleTogglePhasePlayback = useCallback(() => {
-    setIsPlaying((prev) => {
-      const next = !prev;
-      if (next) {
-        ensurePhaseAnimatedRepresentation();
-      }
-      return next;
-    });
-  }, [ensurePhaseAnimatedRepresentation]);
+    if (!isPlaying) ensurePhaseAnimatedRepresentation();
+    setIsPlaying(!isPlaying);
+  }, [ensurePhaseAnimatedRepresentation, isPlaying]);
 
   const handlePhaseSliderChange = useCallback(
     (nextPhase: number) => {
@@ -1708,6 +1808,7 @@ export function SpatialModeViewerPane({
                   className="fm-spatial-viewer__seg-btn"
                   key={item.id}
                   onClick={() => {
+                    if ((waveK || isDispersion) && item.id !== "phasor") setIsPlaying(false);
                     setRepresentation(item.id);
                     if (primaryRef) {
                       store.setActiveResultFieldRef({
@@ -2040,6 +2141,18 @@ export function SpatialModeViewerPane({
         </div>
       </header>
 
+      {dispersionDirection && !isSavedRealField && (
+        <DispersionPlaybackControls
+          clock={phaseClock}
+          direction={dispersionDirection}
+          playing={isPlaying}
+          speed={waveSpeed}
+          onToggle={handleTogglePhasePlayback}
+          onPhase={handlePhaseSliderChange}
+          onSpeed={setWaveSpeed}
+        />
+      )}
+
       <div className="fm-spatial-viewer__body" ref={stageContainerRef}>
         {primaryResolved.loading ? (
           <AnalyzeStateNotice
@@ -2189,7 +2302,8 @@ export function SpatialModeViewerPane({
                 m0Dir={primaryResolved.data.m0Dir}
                 projection={projection}
                 range={rangeSelection}
-                sampleKey={`${primaryRef?.id ?? "field"}:${plane}:${sliceFraction.toFixed(3)}:${effectiveRepresentation}:${effectiveComponent ?? "auto"}`}
+                includeWorldVectors={showArrows || spatialViz.showStreamlines || isDirectionColormap(effectiveColormap)}
+                sampleKey={`${primaryRef?.id ?? "field"}:${plane}:${sliceFraction.toFixed(3)}:${effectiveRepresentation}:${effectiveComponent ?? "auto"}:${periods}`}
                 slice={primarySlice}
               >
                 {(inputs, viewerRangeProps) => (
@@ -2205,6 +2319,7 @@ export function SpatialModeViewerPane({
                       overlayModel2D ? (
                         <PlanarTextureOverlay
                           model={overlayModel2D}
+                          onSelectTrack={(id, additive) => publishTextureOverlaySelection(overlayModel2D, id, additive)}
                           viewportBoundsUvM={inputs.bounds}
                         />
                       ) : null
@@ -2219,6 +2334,7 @@ export function SpatialModeViewerPane({
                     rasterOpacity={spatialViz.rasterOpacity}
                     resolution={inputs.resolution}
                     sampleIdentity={inputs.sampleIdentity}
+                    onFrameRendered={waitForWaveRaster ? acknowledgeWaveFrame : undefined}
                     scalar={inputs.scalar}
                     showArrows={showArrows}
                     showColor={spatialViz.showColor}
@@ -2338,13 +2454,13 @@ export function SpatialModeViewerPane({
               ) : null}
             </div>
 
-            {primarySlice ? (
+            {chordAtPhase ? (
               <div className="fm-spatial-viewer__chord">
                 <div className="fm-spatial-viewer__chord-header">
                   <span>
                     1D Chord Cut (<span className="fm-spatial-viewer__sym">Re</span> /{" "}
-                    <span className="fm-spatial-viewer__sym">Im</span> / |m̃|) · Zero crossings:{" "}
-                    <strong>{chordZeroCrossings}</strong>
+                    <span className="fm-spatial-viewer__sym">{waveK ? "φ + 90°" : "Im"}</span> / |m̃|) · Zero crossings:{" "}
+                    <LiveChordZeroCrossings clock={phaseClock} sample={chordAtPhase} />
                   </span>
                   <div className="fm-spatial-viewer__controls">
                     <button
@@ -2425,6 +2541,7 @@ export function SpatialModeViewerPane({
                       surfaceRenderStyle={spatialViz.surfaceRenderStyle3D}
                       targetLabel={titleLabel}
                       textureOverlay={overlayModel3D}
+                      onSelectTextureTrack={(id, additive) => publishTextureOverlaySelection(overlayModel3D, id, additive)}
                       vectorBudget={spatialViz.vectorBudget}
                       vectorColorMode={spatialViz.vectorColorMode}
                       vectorLengthMode={spatialViz.vectorLengthMode}
@@ -2477,7 +2594,7 @@ export function SpatialModeViewerPane({
       </div>
 
       <footer className="fm-spatial-viewer__footer">
-        {!isSavedRealField ? (
+        {!isSavedRealField && !isDispersion ? (
           <div className="fm-spatial-viewer__slider-row">
             <button
               aria-label={isPlaying ? "Pause phase animation" : "Play phase animation"}
@@ -2494,9 +2611,34 @@ export function SpatialModeViewerPane({
               type="button"
             >
               {isPlaying ? <Pause aria-hidden="true" size={11} /> : <Play aria-hidden="true" size={11} />}
-              <span>φ</span>
+              <span>{wave ? (isPlaying ? "Pause" : "Play wave") : "φ"}</span>
             </button>
             <LivePhaseSlider clock={phaseClock} onChange={handlePhaseSliderChange} />
+          </div>
+        ) : null}
+
+        {wave ? (
+          <div className="fm-spatial-viewer__controls">
+            <div className="fm-spatial-viewer__seg" role="group" aria-label="Bloch cells in xy">
+              {wave.options.map((n) => (
+                <button
+                  aria-label={`Show ${n} × ${n} Bloch cells`}
+                  aria-pressed={periods === n}
+                  className="fm-spatial-viewer__seg-btn"
+                  key={n}
+                  onClick={() => setSelectedPeriods(n)}
+                  type="button"
+                >
+                  {n}×{n}
+                </button>
+              ))}
+            </div>
+            <span
+              className="fm-spatial-viewer__meta"
+              title="Bloch wavelength along k and phase step to the next cell along +x and +y"
+            >
+              λ<sub>B</sub> {Number(wave.wavelengthUm.toPrecision(4))} µm · Δφ ({wave.phaseXDeg}°, {wave.phaseYDeg}°)
+            </span>
           </div>
         ) : null}
 

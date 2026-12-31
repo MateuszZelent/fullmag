@@ -227,6 +227,8 @@ export function SweepCasePreviewTable({
                     size="sm"
                     type="button"
                     variant="secondary"
+                    disabled={!onPreviewCaseIn3D}
+                    disabledReason={onPreviewCaseIn3D ? undefined : "3D case preview is unavailable in this Inspector."}
                     onClick={() => onPreviewCaseIn3D?.(row)}
                   >
                     <Eye aria-hidden="true" data-icon="inline-start" size={12} />

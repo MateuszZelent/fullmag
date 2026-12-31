@@ -930,7 +930,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             // Stage-synchronized multilayer magnetic + mechanical stepping happens INSIDE step_multilayer!
             {
                 let _thermal_guard =
-                    MultilayerThermalStepGuard::enter(&contexts, dt_step, step_count);
+                    MultilayerThermalStepGuard::enter(&contexts, dt_step, step_count, plan)?;
                 step_multilayer(
                     &contexts,
                     &mut states,
@@ -1031,7 +1031,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
 
             if let Some((grid, field_cadence, layout, on_step)) = live.as_mut() {
                 let magnetization = field_cadence
-                    .multilayer_field_due(latest_stats.step)
+                    .multilayer_field_due_at(latest_stats.step, latest_stats.is_physical_observation().then_some(latest_stats.time))
                     .then(|| flatten_vectors(&observables.magnetization));
                 let magnetization_carrier = magnetization.as_ref().and_then(|_| {
                     crate::types::fdm_multilayer_live_magnetization_carrier(
@@ -1928,7 +1928,7 @@ impl PersistentCpuMultilayerMtjSession {
         let wall_start = Instant::now();
         {
             let _thermal_guard =
-                MultilayerThermalStepGuard::enter(&self.contexts, dt_s, self.step_count);
+                MultilayerThermalStepGuard::enter(&self.contexts, dt_s, self.step_count, &self.plan)?;
             step_multilayer(
                 &self.contexts,
                 &mut self.states,
@@ -3229,6 +3229,12 @@ fn resolve_multilayer_thermal_seed(
     if temp <= 0.0 {
         return Ok(None);
     }
+    if let Some(seed) = seed_config.and_then(fullmag_ir::ThermalSeedConfig::resolved_seed) {
+        if seed == 0 {
+            return Err(RunError { message: "multilayer thermal seed must be positive".into() });
+        }
+        return Ok(Some(seed));
+    }
     let seed = match seed_config.map(|cfg| (cfg.policy, cfg.seed)) {
         Some((fullmag_ir::SeedPolicy::Fixed, Some(seed))) if seed > 0 => seed,
         Some((fullmag_ir::SeedPolicy::Fixed, _)) => {
@@ -3266,14 +3272,19 @@ struct MultilayerThermalStepGuard<'a> {
 }
 
 impl<'a> MultilayerThermalStepGuard<'a> {
-    fn enter(contexts: &'a [LayerContext], dt: f64, step_index: u64) -> Self {
+    fn enter(
+        contexts: &'a [LayerContext], dt: f64, accepted: u64, plan: &FdmMultilayerPlanIR,
+    ) -> Result<Self, RunError> {
+        let offset = plan.thermal_seed_config.as_ref().map_or(0, |seed| seed.interval_offset());
+        let step_index = offset.checked_add(accepted).filter(|n| *n < u64::MAX)
+            .ok_or_else(|| RunError { message: "thermal_interval_exhausted".into() })?;
         for ctx in contexts {
             if ctx.problem.temperature > 0.0 {
                 ctx.problem.restore_thermal_step(step_index);
                 ctx.problem.set_thermal_dt(dt);
             }
         }
-        Self { contexts }
+        Ok(Self { contexts })
     }
 }
 

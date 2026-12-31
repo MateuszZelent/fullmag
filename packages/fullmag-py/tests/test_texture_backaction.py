@@ -160,6 +160,10 @@ def test_w0_w5_control_protocol_alignment_and_transient_velocity_reversal() -> N
     # W3 used a pinning trap without W1_trap -> warning recorded, and quantitative magnonic force withheld!
     assert "unmatched_w3_pinning_trap" in aligned.warnings
     assert not aligned.magnonic_force_attributed
+    missing_control = align_waveguide_control_protocol({"W4": runs["W4"]})
+    assert missing_control.net_wave_displacement_s_m is None
+    assert missing_control.net_wave_velocity_s_m_s is None
+    assert "missing_w2_no_wave_drift_control" in missing_control.warnings
 
 
 def test_moving_scattering_sidebands_and_probe_collision_window_rejection() -> None:
@@ -196,6 +200,7 @@ def test_moving_scattering_sidebands_and_probe_collision_window_rejection() -> N
         window_duration_s=0.8e-9,
         window_step_s=0.4e-9,
         probe_exclusion_margin_m=12.0e-9,
+        wave_separation_valid=np.ones(nt, dtype=bool),
         carrier_frequency_hz=f_in,
     )
     # Early windows are accepted, late windows colliding with s = +150 nm probe MUST be rejected!
@@ -238,6 +243,7 @@ def test_non_stationary_transmission_withheld_and_backaction_config() -> None:
         core_s_m=np.zeros(nt, dtype=np.float64),
         core_radius_m=15.0e-9,
         probe_positions_s_m=(-200.0e-9, 200.0e-9),
+        wave_separation_valid=np.ones(nt, dtype=bool),
         window_duration_s=0.8e-9,
         window_step_s=0.4e-9,
         carrier_frequency_hz=f_in,

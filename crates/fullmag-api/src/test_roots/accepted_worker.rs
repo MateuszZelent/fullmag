@@ -18,6 +18,8 @@ mod accepted_field_binary;
 mod accepted_field_materialization_worker;
 #[path = "../accepted_live_demand.rs"]
 mod accepted_live_demand;
+#[path = "../accepted_texture_spool.rs"]
+mod accepted_texture_spool;
 #[path = "../accepted_observation_spool.rs"]
 mod accepted_observation_spool;
 #[path = "../resource_limits.rs"]

@@ -71,6 +71,7 @@ import {
   fieldMapDisplayStore,
   useFieldMapDisplayOptions,
   useFieldMapMeshTruncated,
+  usePlanarSamplingState,
 } from "@/modules/field-map/public";
 import { resourceHasDisplayableData } from "@/kernel/resources/resourceState";
 
@@ -397,6 +398,8 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
   // The base sample carries the frame, section and mesh evidence of every layer.
   const quantityId = planar?.quantity_id ?? "";
   const quantityComponent = planar?.component ?? "magnitude";
+  const samplingState = usePlanarSamplingState({ enabled: coverage.supported, scene, source });
+  const sampleEnabled = coverage.supported && planar !== null && samplingState === "sample";
   const meta = usePlanarFieldMetaResource(
     quantityId,
     source,
@@ -409,14 +412,14 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
           scope_kind: planar.view_scope.kind,
         }
       : {},
-    { enabled: coverage.supported && planar !== null },
+    { enabled: sampleEnabled },
   );
   const canonicalSample = meta.data ? planarFieldQueryFromMeta(quantityId, source, meta.data) : null;
   const mask = usePlanarMaskResource(
     quantityId,
     source,
     canonicalSample?.ok ? canonicalSample.query : {},
-    { enabled: coverage.supported && planar !== null && canonicalSample?.ok === true },
+    { enabled: sampleEnabled && canonicalSample?.ok === true },
   );
 
   const resetDisplay = useCallback(() => {
@@ -745,7 +748,7 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
   const resolutionPresets = source.kind === "default" ? planarGridResolutionPresets(sectionGeometry) : [];
 
   const visibleLayerCount = fieldLayers.filter(layerVisible).length;
-  const dataState = visibleLayerCount === 0
+  const layerState = visibleLayerCount === 0
     ? "No visible field layer"
     : surfaceEvidence === "ready"
       ? "Live"
@@ -758,7 +761,10 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
             : meta.status === "error"
               ? "Unavailable"
               : "Loading";
-  const meshState = capabilities.mesh.enabled ? "Mesh ready" : "Mesh unavailable";
+  const empty = samplingState === "empty";
+  const dataState = empty ? "No objects" : layerState;
+  const meshState = empty ? "No mesh" : capabilities.mesh.enabled ? "Mesh ready" : "Mesh unavailable";
+  const meshTone = empty ? "neutral" : capabilities.mesh.enabled ? "success" : "degraded";
   const discretizationBadge = discretization === "fem" ? "FEM" : discretization === "fdm" ? "FDM" : null;
 
   const planarTargetOverride = planarTarget && planarTargetReason === undefined
@@ -780,7 +786,7 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
         role="status"
       >
         <span className="fm-planar-status-line__item" data-tone={dataState === "Live" ? "success" : "neutral"}>{dataState}</span>
-        <span className="fm-planar-status-line__item" data-tone={capabilities.mesh.enabled ? "success" : "degraded"}>{meshState}</span>
+        <span className="fm-planar-status-line__item" data-tone={meshTone}>{meshState}</span>
         {discretizationBadge ? (
           <span className="fm-planar-status-line__pill" data-lane={discretization}>
             {discretizationBadge}

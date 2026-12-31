@@ -286,6 +286,26 @@ terminates without committing the candidate. RK23 must use legal intervals
 or fail before crossing the endpoint. Ordinary accepted steps retain the
 controller's usual bounds.
 
+For a fixed step on the FDM CPU solver clock, repeated additions may leave
+a positive remainder at the nominal end of a stage. The solver stops when the
+remaining interval in seconds is at most the smallest of a trillionth of the
+absolute endpoint, `1e-18` s and a billionth of the current step. The first
+step is bounded by the stage duration. The accepted time stamp remains the
+time evaluated by the integrator. A run with 3200 steps of `1e-13` s must
+produce exactly 17 magnetization samples at a stride of 200 steps, including
+the initial state. A resolvable final interval still requires a step. Coupled
+transport, mechanics and adaptive stepping keep their own endpoint contracts.
+
+The CUDA conditional graph clips every proposed interval to the remaining
+physical time, including differences of one floating-point ULP. A roundoff
+comparison must never permit an interval larger than the remainder. Ordinary
+RK23 and RK45 batches still enforce `dt_min` after clipping. Only the explicit
+RK45 stage-end ABI may attempt a positive subminimum interval, with one
+attempt and no retry below the floor. A rejection leaves the accepted state,
+time and step count unchanged. The FP32 and FP64 device realizations share this
+FP64 clock policy; FP32 stage arithmetic still has its own rounding. The native
+ABI regression exercises both precisions and both embedded pairs directly.
+
 Historical proportional-controller proposal (actual acceptance, PI history,
 representable shrink and floor handling are owned by note 0960 and the runtime):
 
@@ -713,6 +733,7 @@ rejection/floor handling and CPU/GPU parity for the requested workload.
 | crates/fullmag-ir/src/study.rs | AdaptiveTimeStepIR | Typed adaptive time policy. |
 | crates/fullmag-plan/src/fdm.rs | plan_fdm | Single-grid FDM execution resolution. |
 | crates/fullmag-plan/src/fdm.rs | plan_fdm_multilayer | Multilayer method/adaptive legality. |
+| crates/fullmag-runner/src/fdm/cpu/reference.rs | stage_endpoint_reached | Bounded fixed-step remainder without timestamp relabelling. |
 | crates/fullmag-runner/src/fdm/mod.rs | reject_adaptive_multilayer_plan | Fail-closed runtime admission, separate BB policy. |
 | crates/fullmag-engine/src/fdm/cpu/fields.rs | llg_rhs_from_field | Cell LLG field right-hand side. |
 | crates/fullmag-engine/src/fdm/cpu/integrators.rs | rk23_step_buf | CPU projected Bogacki-Shampine stages. |
@@ -723,4 +744,6 @@ rejection/floor handling and CPU/GPU parity for the requested workload.
 | backends/fdm/gpu/cuda/integrators/multilayer_explicit_rk.cu | launch_multilayer_rk23_step_fp64 | Fixed staged CUDA FP64 RK23 realization. |
 | packages/fullmag-py/tests/test_rk32_alias.py | class Rk32AliasTests | Executable runtime-independent normalization and mutual-exclusion tests. |
 | docs/physics/0480-fdm-higher-order-and-adaptive-time-integrators.md | DOC-ANCHOR:fdm-rk-research-proposals | Historical proposed controller/RK families, not executable support evidence. |
-| crates/fullmag-runner/src/lib.rs | adaptive_fdm_cuda_identity_is_explicit_but_unvalidated_until_controller_artifact | Separate adaptive CUDA FP32/FP64 identity, without qualification inheritance. |
+| crates/fullmag-runner/src/lib.rs | adaptive_fdm_cuda_identity_requires_a_verified_build_binding | Separate adaptive CUDA FP32/FP64 identity, without qualification inheritance. |
+| backends/fdm/gpu/cuda/runtime/adaptive_graph.cu | prepare_adaptive_step_device | Clip the CUDA graph attempt to the physical remainder. |
+| backends/fdm/tests/adaptive_endpoint_contract.cpp | make_plan | Direct native ABI endpoint and rollback regression. |

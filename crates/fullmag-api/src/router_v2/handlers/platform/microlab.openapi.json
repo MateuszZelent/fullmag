@@ -21,7 +21,7 @@
                   },
                   "remember_on_host": {
                     "type": "boolean",
-                    "description": "Encrypt and store the CLI token in the shared Windows-user profile for 1-click and automatic local resumption. False clears any older saved token."
+                    "description": "Save this login on the host. False or omitted requests a temporary session. In the trusted local UI this returns 409 if a login is already saved. Forget the saved login explicitly first."
                   }
                 }
               },
@@ -66,6 +66,7 @@
       "400": { "description": "Invalid login request" },
       "401": { "description": "Missing or rejected credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
       "403": { "description": "Account inactive, two-factor setup required, or host vault unavailable" },
+      "409": { "description": "A saved login prevents a temporary session, or the shared profile changed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
       "429": { "description": "Rate limit reached" },
       "502": { "description": "Invalid MicroLab response" },
       "503": { "description": "Service unavailable" },

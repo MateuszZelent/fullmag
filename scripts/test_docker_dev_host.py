@@ -14,6 +14,11 @@ import bootstrap_docker_toolchain as bootstrap
 
 
 class DockerDevHostTests(unittest.TestCase):
+    def setUp(self):
+        isolated = mock.patch.object(host, "container_settings", return_value={"FULLMAG_CONTAINER_ENGINE": "docker"})
+        isolated.start()
+        self.addCleanup(isolated.stop)
+
     def test_linux_keeps_configured_docker_endpoint(self):
         with mock.patch.object(host, "os", SimpleNamespace(name="posix")), \
                 mock.patch.object(host.sys, "platform", "linux"):
@@ -122,7 +127,7 @@ class DockerDevHostTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[1]
         with mock.patch.object(host.storage,
                                "resolve_layout", return_value={}), \
-                mock.patch("docker_compose_identity.compose_project_identity", return_value={"project_name": "fullmag-master"}), \
+                mock.patch("docker_compose_identity.compose_source_identity", return_value={"project_name": "fullmag-master"}), \
                 mock.patch.object(control, "local_volume"), \
                 mock.patch.object(control, "toolchain_configuration", side_effect=RuntimeError("compose reached")), \
                 mock.patch.object(host.storage, "filesystem_type", return_value="ext4"):
@@ -194,8 +199,8 @@ class DockerDevHostTests(unittest.TestCase):
                 "1 0 8:96 / / rw - ext4 /dev/sdg rw\n"
                 f"5039 1 8:96 {root} {alias_path} rw - ext4 /dev/sdg rw\n"
             )
-            fake_root_stat = SimpleNamespace(st_dev=2144, st_ino=1001)
-            fake_alias_stat = SimpleNamespace(st_dev=2144, st_ino=9999)
+            fake_root_stat = SimpleNamespace(st_mode=0o40755, st_dev=2144, st_ino=1001)
+            fake_alias_stat = SimpleNamespace(st_mode=0o40755, st_dev=2144, st_ino=9999)
 
             def fake_lstat(path):
                 if Path(path) == alias_path:

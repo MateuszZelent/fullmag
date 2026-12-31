@@ -729,6 +729,16 @@ fn accepted_preparation_recovery_error(
     {
         return None;
     }
+    if let (Some(failed_rev), Some(current_rev)) = (
+        startup
+            .get("scene_revision")
+            .and_then(serde_json::Value::as_u64),
+        snapshot.scene_document.as_ref().map(|scene| scene.revision),
+    ) {
+        if current_rev > failed_rev {
+            return None;
+        }
+    }
     let run_id = snapshot
         .run
         .as_ref()
@@ -1622,12 +1632,51 @@ fn accepted_preparation_failure_metadata(
             "status": "failed",
             "run_id": run_id,
             "step_ids": step_ids,
+            "scene_revision": snapshot.scene_document.as_ref().map(|scene| scene.revision),
             "preparation_status": "failed",
             "preparation_error_code": preparation_error.code.clone(),
             "preparation_error": preparation_error.message.clone(),
         }),
     );
     metadata
+}
+
+/// Clears any latched preparation-failure state so a newer scene edit, mesh
+/// rebuild, or explicit runtime restore unblocks `Prepare` and `Compute`.
+pub(crate) fn clear_accepted_preparation_failure(snapshot: &mut SessionStateResponse) {
+    if let Some(metadata) = snapshot.metadata.as_mut() {
+        if let Some(object) = metadata.as_object_mut() {
+            if object
+                .get("accepted_preparation")
+                .and_then(|record| record.get("preparation_status"))
+                .and_then(serde_json::Value::as_str)
+                == Some("failed")
+            {
+                object.remove("accepted_preparation");
+            }
+            if let Some(startup) = object
+                .get_mut("docker_startup")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                if startup
+                    .get("preparation_status")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("failed")
+                {
+                    startup.remove("preparation_status");
+                    startup.remove("preparation_error_code");
+                    startup.remove("preparation_error");
+                }
+            }
+        }
+    }
+    if snapshot
+        .simulation_preparation
+        .as_ref()
+        .is_some_and(|prep| prep.status == "failed")
+    {
+        snapshot.simulation_preparation = None;
+    }
 }
 
 async fn publish_preparation_failure_realtime(
@@ -2237,17 +2286,17 @@ fn resolve_applied_script_execution(
     let Some(applied) = applied_script else {
         return Ok(AppliedScriptResolution::None);
     };
+    if applied.generated_canonical {
+        // Untouched Fullmag-generated starter/canonical script is strictly a
+        // projection of SceneDocument (never user-edited Python). Compute uses
+        // the canonical SceneDocument directly so it never raises a spurious
+        // 409 script_scene_unpatched_conflict when behind and never bypasses
+        // live CAS mesh reuse via ExecuteDirectly when synchronized.
+        return Ok(AppliedScriptResolution::None);
+    }
 
     let revision_mismatch = applied.scene_revision != scene.revision;
     if applied.unpatched_scene_drift || revision_mismatch {
-        if applied.generated_canonical {
-            // Untouched Fullmag-generated starter/canonical script fell behind
-            // GUI authoring (e.g. while physics was incomplete or before the
-            // frontend auto-sync finished). Because the user never applied custom
-            // Python, Compute uses the canonical SceneDocument directly instead
-            // of raising a spurious 409 script_scene_unpatched_conflict.
-            return Ok(AppliedScriptResolution::None);
-        }
         let drift_reason = match (applied.unpatched_scene_drift, revision_mismatch) {
             (true, true) => format!(
                 "unpatched_scene_drift=true and applied scene_revision {} != current scene revision {}",
@@ -2907,7 +2956,7 @@ fn prepare_live_accepted_with_session_dir(
         LiveAcceptedSubmission::Startup { .. } => None,
     };
     let selected_step_id = selected_step_index.map(|index| study.steps[index].step_id.clone());
-    apply_live_accepted_observation_output_defaults(&mut study);
+    let mut defaulted_observations = apply_live_accepted_observation_output_defaults(&mut study);
 
     let closed_loop = has_closed_loop_inspection_pipeline(scene);
     if selected_step_index.is_some() && closed_loop {
@@ -3012,6 +3061,15 @@ fn prepare_live_accepted_with_session_dir(
             if path.starts_with(crate::docker_startup::CONTAINER_SOURCE_ROOT)
     ) && scene.study.requested_backend.eq_ignore_ascii_case("fdm")
         && scene.study.stages.iter().any(|stage| stage.kind == "set_spin_torque_enabled");
+    // Scripted texture monitors carry stage-specific sampling outputs. Capture
+    // the original stage snapshots when the startup pipeline already requires
+    // source binding, just as for scripted STT. Scene-only submissions continue
+    // through the normal SceneDocument projection.
+    let capture_texture_stages = matches!(
+        &submission,
+        LiveAcceptedSubmission::Startup { source_path: Some(_), .. }
+    ) && !scene.monitors.textures.is_empty();
+    let capture_authored_stages = capture_fdm_stt_stages || capture_texture_stages;
     let mut closed_capture = if source_bound_pipeline {
         let source_path = match (&submission, &generated_scene_source, &staged_applied_capture) {
             (_, None, Some(staged)) => &staged.entry_path,
@@ -3036,7 +3094,7 @@ fn prepare_live_accepted_with_session_dir(
                 workspace_root,
                 source_path,
                 None,
-                capture_fdm_stt_stages,
+                capture_authored_stages,
                 session_dir,
             )?
         };
@@ -3142,7 +3200,7 @@ fn prepare_live_accepted_with_session_dir(
             }
             if let Some(mut config) = capture.config.take() {
                 if config.stages.is_empty() {
-                    return Err(ApiError::unprocessable("scripted FDM STT capture has no stage snapshots"));
+                    return Err(ApiError::unprocessable("scripted startup capture has no stage snapshots"));
                 }
                 let problems = std::iter::once(&mut config.ir)
                     .chain(config.stages.iter_mut().map(|stage| &mut stage.ir));
@@ -3407,7 +3465,7 @@ fn prepare_live_accepted_with_session_dir(
         )?);
         let prepared_request = preparation_constraints.for_problem(&bound.problem)
             .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-        let mut config = if capture_fdm_stt_stages {
+        let mut config = if capture_authored_stages {
             config
         } else if is_direct_s2_applied {
             if effective_scene.study.requested_backend.eq_ignore_ascii_case("fem")
@@ -3539,6 +3597,8 @@ fn prepare_live_accepted_with_session_dir(
         ).map_err(|error| ApiError::unprocessable_with_code("accepted_script_compilation_failed",
             format!("canonical closed-loop compilation failed: {error:#}")))?;
         study = compiled.study;
+        // An independently compiled Study owns its ports, even if step IDs coincide.
+        defaulted_observations.clear();
         script_assets = Some((capture, compiled.source_bytes, compiled.source_reference));
         (compiled.catalog, None)
     } else if let (
@@ -3651,7 +3711,7 @@ fn prepare_live_accepted_with_session_dir(
         )
     })?;
     let mut step_ids = Vec::new();
-    let mut spectral_outputs_derived = false;
+    let mut outputs_derived = false;
     for execution_step in &lowered.steps {
         if !matches!(execution_step.status, fullmag_plan::StudyStepLoweringStatus::Planned) {
             continue;
@@ -3678,6 +3738,18 @@ fn prepare_live_accepted_with_session_dir(
                 return Err(accepted_gpu_scope_error(&execution_step.step_id));
             }
         }
+        if crate::accepted_study_worker::fdm_gpu_charge::module_id(&execution_plan.backend_plan).is_some() {
+            let problem = entries.iter().find(|entry| entry.step_id() == execution_step.step_id)
+                .map(|entry| entry.problem())
+                .ok_or_else(|| ApiError::internal("missing FDM charge problem"))?;
+            crate::accepted_study_worker::fdm_gpu_charge::validate_charge_graph(problem)
+                .map_err(|error| ApiError::unprocessable_with_code(
+                    "accepted_fdm_gpu_charge_graph_required", error.to_string(),
+                ))?;
+            let step = study.steps.iter_mut().find(|step| step.step_id == execution_step.step_id)
+                .ok_or_else(|| ApiError::internal("missing FDM charge step for output binding"))?;
+            outputs_derived |= bind_live_fdm_gpu_charge_outputs(step, &defaulted_observations)?;
+        }
         if let Some(eigen) = execution_plan.backend_plan.bdmm_eigen() {
             let step = study.steps.iter_mut().find(|step| step.step_id == execution_step.step_id)
                 .ok_or_else(|| ApiError::internal("missing BDMM step for output binding"))?;
@@ -3689,7 +3761,7 @@ fn prepare_live_accepted_with_session_dir(
             {
                 return Err(unsupported("BDMM requires a standalone strict FDM CPU double stage with its own equilibrium".into()));
             }
-            spectral_outputs_derived |= step.outputs.is_empty();
+            outputs_derived |= step.outputs.is_empty();
             if step.outputs.is_empty() {
                 step.outputs.push(fullmag_authoring::StudyOutputPort {
                     port_id: fullmag_application::MODAL_EIGEN_OUTPUT_PORT.into(),
@@ -3713,20 +3785,6 @@ fn prepare_live_accepted_with_session_dir(
             let device = &requested_execution.device;
             let unsupported = |error: String| ApiError::unprocessable_with_code(
                 "accepted_frequency_response_unsupported", error);
-            crate::accepted_fem_frequency_response_worker::validate_plan_scope(problem, execution_plan, device)
-                .map_err(|error| unsupported(error.to_string()))?;
-            let expected_native_device = match device.as_str() {
-                "cpu" => Some("cpu"),
-                "gpu" => Some("gpu"),
-                _ => None,
-            };
-            let resolved_fr_device =
-                crate::accepted_fem_frequency_response_worker::validate_native_runtime(
-                    problem,
-                    execution_plan,
-                    expected_native_device,
-                )
-                .map_err(|error| unsupported(error.to_string()))?;
             let step = study.steps.iter_mut().find(|step| step.step_id == execution_step.step_id)
                 .ok_or_else(|| ApiError::internal("missing response step for output binding"))?;
             if crate::accepted_fem_frequency_response_worker::requires_relaxation_proof(
@@ -3751,40 +3809,39 @@ fn prepare_live_accepted_with_session_dir(
                     "accepted driven response requires Any acceptance and its captured equilibrium M0 (provided or from a preceding Relax stage), without a time-domain initial-state selector, solver profile, CUDA trace or seed".into(),
                 ));
             }
-            // Size a private preflight plan for a predecessor that has not run.
-            // Neither placeholder values nor the provided marker reach the accepted plan.
-            let awaiting_relaxation =
-                plan.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
-            let expand_p2 = plan.fe_order == 2
-                && plan.equilibrium_magnetization.len() == plan.mesh.nodes.len()
-                && step.inputs.iter().any(|input| {
-                    input.required && matches!(
-                        &input.source,
-                        fullmag_authoring::StudyInputSource::StepOutput { port, .. }
-                            if port == "final_state"
-                    )
-                });
-            let preflight_plan = if awaiting_relaxation || expand_p2 {
-                let mut sizing_plan = plan.clone();
-                if awaiting_relaxation && !plan.is_lagrange_consistent() {
-                    sizing_plan.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
-                }
-                if expand_p2 {
-                    let space = fullmag_runner::p2_magnetization_space(&plan.mesh)
-                        .map_err(|error| unsupported(error.message))?;
-                    sizing_plan.equilibrium_magnetization =
-                        space.expand_initial(&plan.equilibrium_magnetization)
-                            .map_err(|error| unsupported(error.message))?;
-                }
-                std::borrow::Cow::Owned(sizing_plan)
-            } else {
-                std::borrow::Cow::Borrowed(plan)
+            // Scope and runtime resolution both inspect the P2 coefficient count.
+            // Use the same private layout as resource admission, after checking the dependency.
+            let preview = crate::accepted_fem_frequency_response_worker::live_preflight_plan(
+                execution_plan, &step.inputs,
+            ).map_err(|error| unsupported(error.to_string()))?;
+            crate::accepted_fem_frequency_response_worker::validate_plan_scope(problem, &preview, device)
+                .map_err(|error| unsupported(error.to_string()))?;
+            let expected_native_device = match device.as_str() {
+                "cpu" => Some("cpu"),
+                "gpu" => Some("gpu"),
+                _ => None,
             };
+            let resolved_fr_device =
+                crate::accepted_fem_frequency_response_worker::validate_native_runtime(
+                    problem,
+                    &preview,
+                    expected_native_device,
+                )
+                .map_err(|error| unsupported(error.to_string()))?;
+            let fullmag_ir::BackendPlanIR::FemFrequencyResponse(response) = &preview.backend_plan else {
+                return Err(ApiError::internal("missing response preview"));
+            };
+            let mut preflight_plan = std::borrow::Cow::Borrowed(response);
+            if response.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+                && !response.is_lagrange_consistent()
+            {
+                preflight_plan.to_mut().equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+            }
             let estimate = crate::accepted_fem_frequency_response_worker::preflight_live_resources(
                 &preflight_plan, &step.inputs,
             ).map_err(|error| unsupported(error.to_string()))?;
             let count = plan.frequencies_hz.values_hz.len();
-            spectral_outputs_derived |= step.outputs.is_empty();
+            outputs_derived |= step.outputs.is_empty();
             bind_live_frequency_response_outputs(step, count)
                 .map_err(|error| unsupported(error.to_string()))?;
             let budget = run_budget.as_mut().ok_or_else(|| ApiError::internal("missing response resource budget"))?;
@@ -3824,11 +3881,11 @@ fn prepare_live_accepted_with_session_dir(
             "accepted study has no planned executable steps",
         ));
     }
-    // Lowering supplied the exact sweep sizes above. Output declarations are
-    // part of the Study digest, so bind the preserved captured inputs to the
-    // final derived Study before RunIntent materialization lowers it again.
-    if spectral_outputs_derived {
-        catalog = rebind_live_frequency_response_catalog(&study, catalog)
+    // Lowering determines the active transport route and exact sweep sizes.
+    // Output declarations enter the Study digest, so bind captured inputs to
+    // the final Study before RunIntent materialization lowers it again.
+    if outputs_derived {
+        catalog = rebind_live_output_catalog(&study, catalog)
             .map_err(|error| ApiError::unprocessable_with_code(
                 "accepted_execution_materialization_failed", error.to_string(),
             ))?;
@@ -4205,7 +4262,7 @@ fn bind_live_frequency_response_outputs(
     )
 }
 
-fn rebind_live_frequency_response_catalog(
+fn rebind_live_output_catalog(
     study: &fullmag_authoring::StudyPlan,
     catalog: fullmag_plan::StudyProblemCatalog,
 ) -> Result<fullmag_plan::StudyProblemCatalog, fullmag_plan::StudyCatalogError> {
@@ -4216,7 +4273,10 @@ fn rebind_live_frequency_response_catalog(
 /// Run/Relax workers when an enabled primitive has no authored outputs. The
 /// public authoring projection remains unchanged; explicit outputs and other
 /// primitive, macro, group, or unsupported steps retain their authored shape.
-fn apply_live_accepted_observation_output_defaults(study: &mut fullmag_authoring::StudyPlan) {
+fn apply_live_accepted_observation_output_defaults(
+    study: &mut fullmag_authoring::StudyPlan,
+) -> BTreeSet<String> {
+    let mut defaulted = BTreeSet::new();
     for step in &mut study.steps {
         if !step.enabled || !step.outputs.is_empty() {
             continue;
@@ -4231,6 +4291,7 @@ fn apply_live_accepted_observation_output_defaults(study: &mut fullmag_authoring
             _ => false,
         };
         if needs_observation_outputs {
+            defaulted.insert(step.step_id.clone());
             step.outputs = vec![
                 fullmag_authoring::StudyOutputPort {
                     port_id: "final_state".to_owned(),
@@ -4243,6 +4304,28 @@ fn apply_live_accepted_observation_output_defaults(study: &mut fullmag_authoring
             ];
         }
     }
+    defaulted
+}
+
+/// A standalone stationary charge solve preserves M but has no magnetic time
+/// step or E_total. Only the implicit energy port may be removed.
+fn bind_live_fdm_gpu_charge_outputs(
+    step: &mut fullmag_authoring::StudyStep,
+    defaulted: &BTreeSet<String>,
+) -> Result<bool, ApiError> {
+    let Some(index) = step.outputs.iter().position(|port| {
+        port.port_id == "total_energy" && port.data_kind == fullmag_authoring::StudyPortDataKind::Scalar
+    }) else {
+        return Ok(false);
+    };
+    if !defaulted.contains(&step.step_id) {
+        return Err(ApiError::unprocessable_with_code(
+            "accepted_fdm_gpu_charge_output_unsupported",
+            "stationary FDM GPU charge transport has no magnetic total_energy output",
+        ));
+    }
+    step.outputs.remove(index);
+    Ok(true)
 }
 
 fn accepted_gpu_scope_error(step_id: &str) -> ApiError {
@@ -5181,14 +5264,14 @@ mod tests {
         assert!(catalog.validate_for(&study).unwrap_err().to_string()
             .contains("different study revision or digest"));
 
-        let rebound = super::rebind_live_frequency_response_catalog(&study, catalog).unwrap();
+        let rebound = super::rebind_live_output_catalog(&study, catalog).unwrap();
         assert_eq!(study.revision, revision);
         assert_eq!(rebound.entries(), original_entries.as_slice());
         rebound.validate_for(&study).unwrap();
         fullmag_plan::lower_study_plan_with_catalog(&study, &rebound).unwrap();
         // Repeated preparation preserves explicit valid ports and the catalog.
         super::bind_live_frequency_response_outputs(&mut study.steps[0], 204).unwrap();
-        assert_eq!(super::rebind_live_frequency_response_catalog(&study, rebound.clone()).unwrap(), rebound);
+        assert_eq!(super::rebind_live_output_catalog(&study, rebound.clone()).unwrap(), rebound);
     }
 
     #[test]
@@ -5748,6 +5831,30 @@ mod tests {
                 data_kind: fullmag_authoring::StudyPortDataKind::Scalar,
             },
         ]
+    }
+
+    #[test]
+    fn fdm_gpu_charge_defaults_preserve_authored_outputs() {
+        use fullmag_authoring::{StudyOutputPort, StudyPortDataKind};
+
+        let (_, mut study, _, _) = selected_b_scene_plan();
+        study.steps[0].outputs.clear();
+        study.steps[1].outputs = default_observation_outputs();
+        study.steps[2].outputs.clear();
+        let defaults = apply_live_accepted_observation_output_defaults(&mut study);
+        // SaveState aliases can be bound after the live defaults.
+        let alias = StudyOutputPort {
+            port_id: "saved_m".into(),
+            data_kind: StudyPortDataKind::State,
+        };
+        study.steps[0].outputs.push(alias.clone());
+        assert!(super::bind_live_fdm_gpu_charge_outputs(&mut study.steps[0], &defaults).unwrap());
+        assert_eq!(study.steps[0].outputs, vec![default_observation_outputs()[0].clone(), alias]);
+        assert!(!super::bind_live_fdm_gpu_charge_outputs(&mut study.steps[0], &defaults).unwrap());
+        // A user declaring the same pair explicitly must get an error, never a partial result.
+        assert!(super::bind_live_fdm_gpu_charge_outputs(&mut study.steps[1], &defaults).is_err());
+        assert_eq!(study.steps[1].outputs, default_observation_outputs());
+        assert_eq!(study.steps[2].outputs, default_observation_outputs());
     }
 
     #[test]
@@ -8291,5 +8398,99 @@ study.stages.add_run(until=1e-12)
         let mut fem_problem = fdm_problem.clone();
         fem_problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
         assert!(bounded_gpu_scope(&fem_problem));
+    }
+
+    #[test]
+    fn failed_preparation_clears_when_scene_updates_or_mesh_rebuilds() {
+        let request = serde_json::from_value(json!({"session_id": "b5-2-recovery"})).unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let mut scene = fullmag_authoring::SceneDocument::default();
+        scene.revision = 10;
+        snapshot.scene_document = Some(scene.clone());
+
+        let err = AcceptedLiveStudyPreparationError {
+            code: "execution_intent_conflict".to_string(),
+            message: "GPU resources contradict runtime_selection.device=cpu".to_string(),
+        };
+        snapshot.metadata = Some(
+            accepted_preparation_failure_metadata(&snapshot, "run-failed-1", &["step-1".into()], &err)
+                .into(),
+        );
+        assert!(
+            accepted_preparation_recovery_error(&snapshot).is_some(),
+            "preparation failure at same scene_revision should report recovery error"
+        );
+
+        // Advancing scene_revision immediately supersedes the stale preparation failure.
+        scene.revision = 11;
+        snapshot.scene_document = Some(scene);
+        assert!(
+            accepted_preparation_recovery_error(&snapshot).is_none(),
+            "advancing scene_revision must unblock Compute/Prepare from older failed preparation"
+        );
+
+        // Explicit clear_accepted_preparation_failure (called on scene commit & mesh rebuild) removes latched metadata.
+        clear_accepted_preparation_failure(&mut snapshot);
+        assert!(
+            snapshot
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("accepted_preparation"))
+                .is_none(),
+            "clear_accepted_preparation_failure must remove latched accepted_preparation metadata"
+        );
+    }
+
+    #[test]
+    fn mo11b_synced_generated_canonical_script_returns_none_while_user_applied_executes_directly() {
+        let mut scene = fullmag_authoring::SceneDocument::default();
+        scene.revision = 13;
+        let source = "import fullmag as fm\n".to_string();
+        let source_sha256 = crate::script::sha256_hex(source.as_bytes());
+        let workspace_root = PathBuf::from("/tmp/mo11b-addendum-9e");
+        let script_path = workspace_root.join("scene_document.py");
+
+        let mut applied = crate::types::AppliedScriptSnapshot {
+            source,
+            source_sha256,
+            disk_sha256_at_apply: None,
+            scene_revision: 13,
+            bindings: Vec::new(),
+            runtime_trace: Vec::new(),
+            unpatched_scene_drift: false,
+            dependency_fingerprints: BTreeMap::new(),
+            generated_canonical: true,
+            generated_scene_sha256: None,
+        };
+
+        let synced_generated = resolve_applied_script_execution(
+            Some(&applied),
+            &scene,
+            Some(&script_path),
+            None,
+            &workspace_root,
+            false,
+        )
+        .expect("synchronized generated_canonical script should resolve cleanly");
+        assert!(
+            matches!(synced_generated, AppliedScriptResolution::None),
+            "synchronized auto-generated scene_document.py (generated_canonical=true) must return AppliedScriptResolution::None so Compute uses canonical SceneDocument and CAS mesh reuse"
+        );
+
+        // User-applied script (generated_canonical=false) at the same synced revision keeps verbatim ADR 0091 Option 1A ExecuteDirectly.
+        applied.generated_canonical = false;
+        let user_applied = resolve_applied_script_execution(
+            Some(&applied),
+            &scene,
+            Some(&script_path),
+            None,
+            &workspace_root,
+            false,
+        )
+        .expect("synchronized user-applied script should resolve cleanly");
+        assert!(
+            matches!(user_applied, AppliedScriptResolution::ExecuteDirectly { .. }),
+            "explicit user-applied script (generated_canonical=false) must continue returning AppliedScriptResolution::ExecuteDirectly"
+        );
     }
 }

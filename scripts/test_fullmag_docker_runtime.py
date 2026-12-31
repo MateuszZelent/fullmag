@@ -822,7 +822,8 @@ class DockerRuntimeContract(unittest.TestCase):
         self.assertNotIn("volumes", spec)
 
     def test_docker_timeout_preserves_unknown_operation_without_retry(self):
-        with patch.object(runtime.subprocess, "run", side_effect=subprocess.TimeoutExpired(["docker"], 3)) as run:
+        with patch("docker_dev_host.container_settings", return_value={"FULLMAG_CONTAINER_ENGINE": "docker"}), \
+                patch.object(runtime.subprocess, "run", side_effect=subprocess.TimeoutExpired(["docker"], 3)) as run:
             with self.assertRaises(runtime.DockerOutcomeUnknown) as caught:
                 runtime.docker("wait", "owned-container", timeout=3)
             self.assertEqual(caught.exception.operation, ["wait", "owned-container"])

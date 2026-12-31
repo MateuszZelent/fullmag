@@ -48,7 +48,6 @@ import {
 } from "../../panels/airbox/airboxMeshInspectorModel";
 import {
   draftFromEffectiveUniverseMeshPolicyResource,
-  formatUniverseMeshPolicyConfig,
   type AirboxMeshPolicyLane,
 } from "../../panels/airbox/airboxMeshPolicyDraft";
 import {
@@ -61,6 +60,7 @@ import {
   isConflictApiError,
   resolveFdmRoleEvidence,
   submitCanonicalUniversePolicy,
+  useUniversePolicyDraftBase,
   useSafeAirboxTargetVisualization,
   useSafeFdmRegionMembershipResource,
   useSafeGeometryDiagnosticsResource,
@@ -231,11 +231,8 @@ export function AirboxRootInspectorSpecPanel({
     viz.settings.wireframeVisible,
   ]);
 
-  const baseConfigText = useMemo(
-    () => formatUniverseMeshPolicyConfig(policyRes.data?.config),
-    [policyRes.data?.config],
-  );
-  const baseRevision = policyRes.data?.revision;
+  const { baseConfigText, baseRevision, onDraftDirtyChange } =
+    useUniversePolicyDraftBase(policyRes.data, sessionScopeKey);
   const authoredPresent =
     policyRes.data?.config !== null && policyRes.data?.config !== undefined;
 
@@ -629,7 +626,7 @@ export function AirboxRootInspectorSpecPanel({
                 `conflict:${Date.now()}`,
               );
               setConflictNotice(
-                "Universe or Study policy changed concurrently (HTTP 409). Latest state fetched — review and apply again.",
+                "Universe or Study policy changed concurrently (HTTP 409). Revert to load the latest settings before reapplying your edits.",
               );
             }
             throw err;
@@ -669,6 +666,7 @@ export function AirboxRootInspectorSpecPanel({
 
   return (
     <SpecInspectorHost
+      onDraftDirtyChange={onDraftDirtyChange}
       baseline={baseline}
       selection={selection}
       spec={spec}

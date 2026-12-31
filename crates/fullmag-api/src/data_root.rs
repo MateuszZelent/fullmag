@@ -260,6 +260,13 @@ impl DataRootPolicy {
         }
     }
 
+    #[cfg(test)]
+    pub fn locked_for_test(workspace_root: &Path) -> Self {
+        let mut policy = Self::local_for_workspace(workspace_root);
+        policy.locked = true;
+        policy
+    }
+
     pub fn server_mode(&self) -> ServerDeploymentMode {
         self.server_mode
     }

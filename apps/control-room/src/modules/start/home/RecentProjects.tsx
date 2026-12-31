@@ -1,5 +1,6 @@
 "use client";
 
+import { RefreshWarning } from "../ui/RefreshWarning";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowUpDown, FileCode2, FilePlus2, FolderClosed, FolderOpen, LayoutGrid, List, RefreshCw, Search, X } from "lucide-react";
 import {
@@ -925,6 +926,9 @@ export function RecentProjects({
         </p>
       ) : null}
 
+      {needArchivedResults && archivedState.kind === "ready" && (
+        <RefreshWarning label="Could not refresh archived results." retry={archivedState.retry} />
+      )}
       {needProjects && state.kind === "error" ? (
         <div className="fm-start-notice fm-start-notice--warning" role="alert">
           The recent-project index could not be read: {state.message} It is rebuilt from your

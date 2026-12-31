@@ -318,6 +318,81 @@ very short interval. If the driver requested exactly the difference
 between a scheduled event and the current time, the event itself remains
 the timestamp even when re-addition rounds to an adjacent float.
 
+When an interactive session resumes the live FEM solver after a pause,
+keep the same waveform origin for the field and the event schedule.
+For a stage-local drive, use the explicit waveform origin if present.
+Otherwise use the original stage start. The resume time starts a new
+output segment only. For example,
+a stage that starts at 10 ps and has a pulse from 100 ps to 1700 ps
+must switch the field off at 1710 ps even after a pause at 818 ps.
+Absolute drive times do not move.
+
+When a sample and an interior drive edge differ by at most two ULPs,
+use the drive time for both. The field changes at the prescribed time.
+If the adaptive upper bound would stop the solver just before this edge,
+take two legal steps to reach it. A nearby output time must not move the
+field transition.
+
+If an in-stage edge is up to two ULPs before the requested end, finish
+at the edge. Never extend a stage to reach a later edge. At the final
+boundary RK23 must leave room for a legal step. If the upper step limit
+would end one or two ULPs early, both adaptive solvers use two legal
+steps when possible. This keeps the final sample at the measured end.
+RK45 must still integrate any positive remainder, even when it is only
+one ULP. Keep the measured time for the next stage.
+
+Keep distinct interior pulse edges even when they are only one or two
+ULPs apart. The same applies to a pulse immediately after the stage start.
+Reject an interior interval if the adaptive lower bound cannot be met.
+
+For two output ticks within two ULPs, target the later tick. A step that
+ends two ULPs before this target is due for both outputs. Group earlier
+ticks against this target so that successive comparisons do not extend
+the tolerance. Stage boundaries and drive edges still take priority.
+
+When a sample tick rounds to one or two ULPs before the end, use the
+end as the deadline for both the table and the field. Apply the two-ULP
+test once to this deadline. For example, seven periods of 10 ps round
+to one ULP before 70 ps. A step three ULPs before 70 ps is too early.
+Save the initial state and seven samples. Keep every solver step,
+including the short final step. A separate tick three ULPs before the
+end must still produce its own sample.
+
+For fixed FEM steps, use the most recent physical event as the time origin.
+Count the full nominal steps from that origin to the current accepted time.
+If the reconstructed time agrees within two units in the last place (ULPs),
+compute the next target from the origin and the next step number. Request the
+difference between that target and the current time. For a state off this
+grid, keep the nominal proposal. Clip the proposal to the next event with the
+same two-ULP comparison. This avoids cumulative rounding and keeps a real
+partial interval at a drive edge or the end of a stage.
+
+The solver still integrates the requested interval. Checkpoint recovery
+reconstructs the grid from the same event list and accepted time. Removing
+a spurious short step also removes its thermal noise sample. The subsequent
+random sequence can therefore differ from that of an older run.
+
+For adaptive FEM time evolution, use the same event times for step selection
+and output in both headless and interactive runs. Include the end of the
+stage even when no sample falls inside it. If the proposed step would leave
+less than `dt_min` before an event, split the remaining interval in half when
+both halves fit the bounds. Otherwise try to reach the event in one legal
+step. If neither choice fits, report the incompatible bounds. Apply the
+short RK45 exception only at the physical end of the stage.
+
+For deterministic adaptive FEM time evolution, an interior output time can
+shorten a proposal. If the first attempt reaches that output with the exact
+requested step and the controller does not request a reduction, the runner
+uses the larger of the original proposal and the controller suggestion for
+the next step. It enforces the upper bound and clips the next step to its
+own events. At the lower bound a suggestion equal to the step can hide a
+reduction, so it remains in force. A retry, an intermediate step to respect
+the lower bound, a drive edge or a stage end keeps the controller suggestion.
+
+The recorded attempt, error, controller suggestion and PI history still
+describe the actual accepted step. The next proposal is a scheduling choice.
+The rule excludes relaxation, thermal sampling and coupled mechanics.
+
 The host comparison of an accepted CUDA decision must use the same
 interval classification as the solver. The ordinary comparison rejects
 steps below the configured lower bound. Only a verified first attempt of
@@ -884,6 +959,17 @@ te same momenty i ograniczenia co pierwszy podetap. Aktualizacja wartości
 chwilowej podczas odczytu nie może przesuwać stanu transportu, historii
 integratora ani indeksu losowania.
 
+Pauza między przyjętymi krokami w tej samej sesji zachowuje pole, zegar,
+propozycję następnego kroku w s, ostatni błąd regulatora i stan generatora
+szumu. Ponowienie odrzuconej próby dotyczy tego samego losowania.
+Wznowienie korzysta z kolejnego przedziału. Czas raportowany lokalnie
+przez solver dodajemy do czasu sesji tylko raz. Przy utracie kontekstu
+sam zapis magnetyzacji nie wystarcza do wiernego wznowienia.
+Testy rozdzielają adaptacyjną LLG bez szumu i termiczną LLG według
+[0406](0406-thermal-noise.md). Zakaz adaptacyjnego kroku termicznego
+dla FDM i FEM GPU pozostaje w mocy. Rozpoczęcie następnego etapu oraz
+odtworzenie procesu po awarii mają osobne procedury.
+
 W kwalifikacji FEM FP64 dla stałego pola $H_z=8\cdot10^5$ A/m,
 $\gamma_0=2{,}211\cdot10^5$ m/(A·s), $m(0)=(0{,}6,0,0{,}8)$
 i $t=2$ ps sprawdzamy wektor, normę, fazę i tłumienie z końcowego $m$.
@@ -908,6 +994,63 @@ wejść runtime z zawartością sprawdzonego artefaktu. Skrót snapshotu
 Sam nagłówek lub porównanie dwóch wyników nie stanowi kwalifikacji.
 Na GPU sprawdzamy też wykonanie wymaganych operacji dla planu przekazania
 stanu. Stanu kwalifikacji nie podnosimy bez pełnego dowodu.
+
+### 4.8 Zakres kwalifikacji algebraicznej RK45
+
+Dziesięć wpisów obejmuje stały i adaptacyjny krok dla FEM CPU i GPU FP64
+oraz FDM CPU FP64, CUDA FP64 i CUDA FP32. W tej próbie
+$\mathbf m(0)=(1,0,0)$, $\alpha=0{,}1$, $M_s=8\cdot10^5$ A/m,
+$H_z=8\cdot10^5$ A/m i $\gamma_0=2{,}211\cdot10^5$ m/(A·s).
+Wyłączamy pozostałe oddziaływania. Dla
+$\omega=\gamma_0 H_z/(1+\alpha^2)$ i $T=1{,}6/\omega$ rozwiązanie ma postać
+
+$$
+\mathbf m(t)=\left(
+\frac{\cos(\omega t)}{\cosh(\alpha\omega t)},
+\frac{\sin(\omega t)}{\cosh(\alpha\omega t)},
+\tanh(\alpha\omega t)
+\right).
+$$
+
+Energia Zeemana wynosi $E_Z=-\mu_0 M_s V H_z m_z$ w J. Objętość $V$
+to $(2\,\mathrm{nm})^3$ dla komórki FDM lub $(12\,\mathrm{nm})^3/6$
+dla czworościanu FEM. Wykonujemy ten sam przypadek na CPU i GPU.
+Dla stałego kroku sprawdzamy $T/N$ przy $N=4,8,16$ w FP64
+i $N=1,2,4$ w FP32. W FP32 drobniejszy podział zaciera rząd metody
+przez błąd zaokrąglenia. Powyżej progu zaokrągleń wymagamy
+$\log_2(e_N/e_{2N})\geq4$ dla błędu wektora $e_N$ na końcu przedziału.
+Osobno sprawdzamy dokładne warunki rzędu 5 i 4 obu formuł Dormanda–Prince'a.
+Krok adaptacyjny startuje od $T/2$ i musi wykazać odrzucenie próby.
+Progi dla normy, energii i błędu końcowego określa
+[walidator pomiaru](../../scripts/validate_llg_rk45_lane_evidence.py).
+
+Przed promocją wymagamy jednego kompletnego zestawu pomiarów, zgodności
+ze źródłami na początku i na końcu przebiegu, zgodności identyfikatora
+kompilacji w pomiarach oraz porównania CPU/GPU. Pomiary ze zmodyfikowanego
+drzewa służą wyłącznie diagnostyce. Wpis `algebra_validated` obejmuje
+współczynniki, zbieżność i tę próbę makrospinową. Osobnej weryfikacji
+wymagają niejednorodne konfiguracje oddziaływań, pełny zakres fizyki
+oraz wydanie produkcyjne. Archiwalny wynik pozostaje czytelny po zmianie
+kodu. Przypisanie go do wykonywanego programu wymaga zgodności źródeł,
+artefaktu i konfiguracji kompilacji. Skrót konfiguracji obejmuje obraz
+narzędzi, architekturę CUDA, profil i flagi kompilatorów przekazane
+zarządzanej recepcie. Recepta Make i jej powłoka wchodzą do skrótu
+źródeł. Test zgodnej kompilacji z zakwalifikowanym zestawem wymaga
+rozpoznania wszystkich dziesięciu wpisów. Zmiana flag lub architektury
+unieważnia ich zastosowanie do nowego programu.
+
+### 4.9 Krótka odpowiedź dynamiczna RKKY
+
+Dla dwóch warstw o grubości 2 nm i przekładki 1 nm używamy energii
+powierzchniowej z [noty 0104](0104-material-regions-parameter-fields-and-interface-couplings.md).
+W parze o $\mathbf m_1=(1,0,0)$ i $\mathbf m_2=(0{,}6,0{,}8,0)$
+współczynnik $J_1+2J_2(\mathbf m_1\cdot\mathbf m_2)$ jest ujemny dla
+$J_1=-0{,}5$ i $J_2=-0{,}1$ mJ/m². Znak precesji wymaga początkowego
+wzrostu średniej składowej $m_{1z}$ i spadku $m_{2z}$. Próbę RK4
+z 12 krokami po $2^{-47}$ s zestawiamy z przebiegiem o $J_1=J_2=0$.
+Porównujemy przyrost, wektory końcowe i energię na CPU i GPU osobno
+w obrębie każdej dyskretyzacji. Ten test nie określa dokładności map
+przestrzennych sprzężenia ani długookresowej dynamiki przełączania.
 
 (validation)=
 
@@ -1100,6 +1243,14 @@ increment, while each relaxation must independently hold a strict certificate.
 
 | Repository path | Symbol | Responsibility |
 |---|---|---|
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_fixed_event_dt` | Recover the fixed FEM grid and clip each interval to the next event. |
+| `crates/fullmag-runner/src/schedules.rs` | `next_deadline` | Align a rounded FEM output deadline with the end of the stage. |
+| `crates/fullmag-runner/src/time_events.rs` | `coalesce_native_fem_events` | Prefer the drive edge when an output tick rounds to a nearby time. |
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_event_end` | Stop at the in-stage edge when only rounding separates it from the end. |
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_physical_event_dt_with_terminal` | Keep adaptive intervals within bounds at a sample, drive edge or stage end. |
+| `crates/fullmag-runner/src/interactive_runtime.rs` | `native_interactive_fem_dt` | Use the same event grid and step limits during interactive FEM runs. |
+| `crates/fullmag-runner/src/interactive_runtime.rs` | `waveform_origin` | Keep the stage-local drive clock through a pause. |
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_next_dt` | Select the next proposal after an adaptive FEM output step. |
 | `backends/fem/cpu/mfem/integrators/rk_stage_rhs.cpp` | `evaluate_rk_stage_rhs` | Compose FEM CPU effective fields, LLG contribution, and enabled direct-torque terms for an RK stage. |
 | `backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu` | `gpu_rk_compute_rhs_for_magnetization` | Compose the FEM GPU effective-field, LLG, and direct-torque RHS for an RK stage. |
 | `backends/fem/cpu/mfem/interactions/effective_field.cpp` | `compute_effective_fields_for_magnetization` | Assemble the FEM CPU effective field consumed by the time integrator. |
@@ -1111,6 +1262,8 @@ increment, while each relaxation must independently hold a strict certificate.
 | `crates/fullmag-plan/src/fem_step_limit.rs` | `field_bound` | Compute the upper bound of the exchange eigenvalue. |
 | `crates/fullmag-ir/src/study.rs` | `AdaptiveTimeStepIR` | Preserve requested adaptive-timestep policy in ProblemIR. |
 | `crates/fullmag-ir/src/validation.rs` | `validate_adaptive_timestep` | Reject invalid adaptive settings and incompatible integrators. |
+| `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `PausedLlg` | Zachowanie etapu i planu wraz z tożsamością właściwego solvera podczas pauzy. |
+| `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `llg_pause_retains_thermal_stream_and_rejects_lost_runtime` | Odrzucenie wznowienia po utracie solvera i kontrola ziarna oraz przesunięcia. |
 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | Expose the public study-level solver authoring API. |
 | `backends/fem/tests/llg_rhs_contract.cpp` | `llg_rhs_uses_llg_gilbert_form_and_nodewise_damping` | Check the FEM LLG RHS convention and nodewise damping behavior. |
 | `backends/fem/tests/adaptive_dt_contract.cpp` | `adaptive_error_norm_uses_nodewise_vector_l2_scale` | Check the adaptive vector-error norm against nodewise golden expectations. |

@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { SESSIONS_PATH } from "../api/apiPaths";
 import { ControlRoomApi } from "../api/ControlRoomApi";
 import type { components } from "../api/generated/openapi-v2-types";
 import { EventBus } from "../events/EventBus";
@@ -78,6 +79,94 @@ describe("session collection facade", () => {
     );
 
     expect(apiTypes).not.toContain("interface SessionCollectionResource");
+  });
+
+  it("refreshes peers on the same backend after an overlapping list request, without echo", async () => {
+    vi.useFakeTimers();
+    const dom = installSimulationPreparationTestDom();
+    const channels = new Set<TestChannel>();
+    class TestChannel {
+      onmessage: (() => void) | null = null;
+      constructor(readonly name: string) {
+        channels.add(this);
+      }
+      postMessage() {
+        for (const peer of channels) {
+          if (peer !== this && peer.name === this.name) peer.onmessage?.();
+        }
+      }
+      close() {
+        channels.delete(this);
+      }
+    }
+    Object.assign(window, { BroadcastChannel: TestChannel });
+    const firstRead = Promise.withResolvers<void>();
+    let ids = ["original"];
+    function tab(port: number, wait?: Promise<void>) {
+      const bus = new EventBus<KernelEventMap>();
+      const resources = new ResourceInvalidationController(bus);
+      const fetchImpl = vi.fn(async () => {
+        const sessions = ids.map((id) => ({
+          current: id === "original", name: id, session_id: id, status: "active",
+        }));
+        await wait;
+        return Response.json({ schema_version: "2.0.0", sessions }, {
+          headers: { "x-api-contract-version": "1.0.0" },
+        });
+      });
+      const api = new ControlRoomApi({
+        baseUrl: `http://localhost:${port}`, sessionId: "original", fetchImpl,
+      });
+      const kernel = {
+        api, bus, resources, diagnosticRecorder: { record: vi.fn() },
+      } as unknown as KernelApi;
+      function Consumer() {
+        const { resource } = useSessionCollection();
+        return createElement("span", null, resource.data?.sessions.map((s) => s.name).join(","));
+      }
+      return {
+        api, resources, fetchImpl,
+        view: createElement(KernelContext.Provider, { value: kernel }, createElement(Consumer)),
+      };
+    }
+    const writer = tab(8765);
+    const reader = tab(8765, firstRead.promise);
+    const other = tab(8766);
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    const tick = async () => act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    try {
+      await act(async () => root.render(createElement("div", null, writer.view, reader.view, other.view)));
+      await tick();
+      expect(reader.fetchImpl).toHaveBeenCalledTimes(1);
+      ids = ["original", "parallel"];
+      await act(async () => {
+        writer.resources.invalidate(SESSIONS_PATH, "created");
+        writer.resources.invalidate(SESSIONS_PATH, "thumbnail");
+      });
+      await tick();
+      expect(reader.fetchImpl).toHaveBeenCalledTimes(1);
+      await act(async () => firstRead.resolve());
+      await tick();
+      await tick();
+      expect(reader.fetchImpl).toHaveBeenCalledTimes(2);
+      expect(container.firstChild?.childNodes[1]?.textContent).toBe("original,parallel");
+      expect(reader.api.getActiveSessionId()).toBe("original");
+      expect(other.fetchImpl).toHaveBeenCalledTimes(1);
+      expect(writer.fetchImpl).toHaveBeenCalledTimes(2);
+
+      ids = ["original"];
+      await act(async () => writer.resources.invalidate(SESSIONS_PATH, "closed"));
+      await tick();
+      await tick();
+      expect(container.firstChild?.childNodes[1]?.textContent).toBe("original");
+      expect(reader.fetchImpl).toHaveBeenCalledTimes(3);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+      vi.useRealTimers();
+    }
+    expect(channels.size).toBe(0);
   });
 
   it("coalesces focus and visibilitychange across multiple consumers into one debounced refresh", async () => {

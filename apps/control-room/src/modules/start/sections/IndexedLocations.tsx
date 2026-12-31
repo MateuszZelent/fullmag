@@ -1,5 +1,6 @@
 "use client";
 
+import { RefreshWarning } from "../ui/RefreshWarning";
 import { FolderOpen, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
 import { useId, useState } from "react";
 
@@ -20,6 +21,7 @@ import {
   KIND_LABEL,
   addRoot,
   describeScan,
+  mergeRoots,
   removeRoot,
   sameRoots,
   toggleKind,
@@ -43,7 +45,11 @@ interface IndexedLocationsProps {
 export function IndexedLocations({ workspace, onDirty }: IndexedLocationsProps) {
   const roots = useWorkspaceRoots();
   const baseId = useId();
-  const [draft, setDraft] = useState<readonly ApiWorkspaceRoot[] | null>(null);
+  const [editing, setEditing] = useState<{
+    base: readonly ApiWorkspaceRoot[];
+    revision: string;
+    draft: readonly ApiWorkspaceRoot[];
+  } | null>(null);
   const [path, setPath] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -60,12 +66,19 @@ export function IndexedLocations({ workspace, onDirty }: IndexedLocationsProps) 
   );
 
   const served = roots.state.kind === "ready" ? roots.state.roots : null;
+  const revision = roots.state.kind === "ready" ? roots.state.revision : null;
+  const draft = editing?.draft;
   const current = draft ?? served ?? [];
-  const dirty = draft !== null && served !== null && !sameRoots(draft, served);
+  const merge = editing && served && editing.revision !== revision
+    ? mergeRoots(editing.base, editing.draft, served) : null;
+  const dirty = Boolean(editing && !sameRoots(editing.draft, editing.base));
   const edit = (next: readonly ApiWorkspaceRoot[]) => {
     if (saving || workspace.scanning) return;
-    setDraft(next);
-    onDirty?.(Boolean(served && !sameRoots(next, served)));
+    if (!served || revision === null) return;
+    const base = editing?.base ?? served;
+    const changed = !sameRoots(next, base);
+    setEditing(changed ? { base, revision: editing?.revision ?? revision, draft: next } : null);
+    onDirty?.(changed);
     setSaved(false);
     setProblem(null);
     setReport(null);
@@ -105,13 +118,13 @@ export function IndexedLocations({ workspace, onDirty }: IndexedLocationsProps) 
   };
 
   const save = async () => {
-    if (!draft || !dirty || saving || workspace.scanning) return;
+    if (!editing || !draft || merge || !dirty || saving || workspace.scanning) return;
     setSaving(true);
     try {
-      const failure = await roots.save(draft);
+      const failure = await roots.save(draft, editing.revision);
       setProblem(failure);
       if (!failure) {
-        setDraft(null);
+        setEditing(null);
         onDirty?.(false);
         setSaved(true);
       }
@@ -143,7 +156,7 @@ export function IndexedLocations({ workspace, onDirty }: IndexedLocationsProps) 
     </Button>
   );
 
-  const saveDisabled = !dirty || saving || workspace.scanning;
+  const saveDisabled = Boolean(merge) || !served || !dirty || saving || workspace.scanning;
   const saveButton = (
     <Button
       disabled={saveDisabled}
@@ -203,6 +216,26 @@ export function IndexedLocations({ workspace, onDirty }: IndexedLocationsProps) 
       ) : null}
       {roots.state.kind === "unavailable" ? (
         <p className="fm-start-inspector__note">{roots.state.reason}</p>
+      ) : null}
+
+      {roots.state.kind === "ready" && (
+        <RefreshWarning label="Could not refresh indexed locations." retry={roots.state.retry} />
+      )}
+      {merge && served && revision && !saving ? (
+        <div role="alert" className="fm-start-scan">
+          <h3>Indexed locations changed elsewhere</h3>
+          <ul>{merge.changes.map(change => <li key={change}>{change}</li>)}</ul>
+          {merge.conflicts.length > 0 && (
+            <p>Combining keeps your edits for these conflicts: {merge.conflicts.join(", ")}.</p>
+          )}
+          <p>Review the combined list before saving, or revert to use the saved locations.</p>
+          <Button size="sm" type="button" variant="secondary" onClick={() => {
+            const changed = !sameRoots(merge.roots, served);
+            setEditing(changed ? { base: served, revision, draft: merge.roots } : null);
+            onDirty?.(changed);
+            setProblem(null);
+          }}>Combine changes</Button>
+        </div>
       ) : null}
 
       {current.length === 0 && roots.state.kind === "ready" ? (
@@ -341,7 +374,7 @@ export function IndexedLocations({ workspace, onDirty }: IndexedLocationsProps) 
         {dirty && (
           <Button
             disabled={saving}
-            onClick={() => { setDraft(null); setPath(""); setProblem(null); onDirty?.(false); }}
+            onClick={() => { setEditing(null); setPath(""); setProblem(null); onDirty?.(false); }}
             size="sm"
             type="button"
             variant="ghost"
@@ -350,7 +383,7 @@ export function IndexedLocations({ workspace, onDirty }: IndexedLocationsProps) 
         {saveDisabled ? (
           <DisabledReason
             reason={
-              saving
+              merge ? "Review the changes first." : saving
                 ? "Saving indexed locations…"
                 : "Modify indexed folders above before saving."
             }

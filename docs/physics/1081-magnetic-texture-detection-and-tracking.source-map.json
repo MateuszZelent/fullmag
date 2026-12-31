@@ -32,7 +32,7 @@
     {
       "id": "eq-1081-support-frame-and-berg-luscher",
       "symbols": ["n_vec", "e_u", "e_v", "Omega_k", "m_ak", "m_bk", "m_ck", "dQ_k", "Q_i", "k_tri", "N_tri", "w_ik", "Q_res", "Q_tot", "i_det", "N_det"],
-      "sources": ["src-topo-charge", "src-topo-qualify", "src-py-detector", "src-py-segmentation"]
+      "sources": ["src-topo-charge", "src-topo-qualify", "src-py-detector", "src-py-segmentation", "src-py-watershed", "src-py-watershed-test"]
     },
     {
       "id": "eq-1081-signed-moment-and-vortex-winding",
@@ -42,7 +42,7 @@
     {
       "id": "eq-1081-morphology-and-wall-profile",
       "symbols": ["r_eq_i", "A_i", "K_circ_i", "L_i", "I_geom_i", "Sigma_i", "r_perp", "R_geom_i", "dA", "Delta_w_i", "theta_prof", "r_rad"],
-      "sources": ["src-vortex", "src-py-detector"]
+      "sources": ["src-vortex", "src-py-detector", "src-py-clip", "src-py-clip-test"]
     },
     {
       "id": "eq-1081-fem-tet4-barycentric-cut-and-depth",
@@ -52,7 +52,7 @@
     {
       "id": "eq-1081-pbc-tracking-cost-and-velocity",
       "symbols": ["R_unw_i", "t_n", "R_wrap_i", "n_1i", "L_1", "n_2i", "L_2", "v_i", "t_prev", "C_ij", "R_cand_j", "R_pred_i", "sigma_gate", "lambda_Q", "Q_j", "Q_i", "lambda_r", "r_eq_j", "r_eq_i", "dC_amb_i", "C_i2", "C_i1"],
-      "sources": ["src-skyrmion", "src-vortex-overlay", "src-py-monitor", "src-ir-monitor", "src-runner-monitor", "src-py-tracker", "src-py-pbc", "src-py-events", "src-ui-tracks-layer", "src-ui-overlay-model"]
+      "sources": ["src-skyrmion", "src-vortex-overlay", "src-py-monitor", "src-ir-monitor", "src-runner-monitor", "src-py-tracker", "src-py-tracker-test", "src-py-pbc", "src-py-events", "src-ui-tracks-layer", "src-ui-overlay-model"]
     }
   ],
   "symbols": [
@@ -131,6 +131,13 @@
     {"id": "C_i1", "latex": "$C_{i,(1)}$", "meaning": "Koszt najlepszej hipotezy przypisania dla śladu $i$", "si_unit": "$1$"}
   ],
   "sources": [
+    {"id": "src-live-fdm-layer", "path": "crates/fullmag-api/src/analysis/live_texture_input.rs", "symbol": "resolve_fdm_layer", "responsibility": "Wybór warstwy FDM w ścieżce live, w tym dla parzystej liczby warstw.", "evidence_status": "implemented"},
+    {"id": "src-archive-fdm-layer", "path": "packages/fullmag-py/src/fullmag/analysis/textures/sources.py", "symbol": "_build_fdm_support_metadata", "responsibility": "Wybór warstwy FDM w czytniku archiwalnym i wyznaczenie jej środka.", "evidence_status": "implemented"},
+    {"id": "src-live-fdm-layer-test", "path": "crates/fullmag-api/src/analysis/live_texture_input.rs", "symbol": "fdm_midplane_matches_archived_reader_for_even_and_odd_grids", "responsibility": "Regresja wyboru warstwy dla parzystej i nieparzystej liczby warstw.", "evidence_status": "implemented"},
+    {"id": "src-py-texture-config", "path": "packages/fullmag-py/src/fullmag/analysis/textures/models.py", "symbol": "class TextureConfigV1", "responsibility": "Mapowanie i walidacja parametrów monitora oraz postprocessingu.", "evidence_status": "implemented"},
+    {"id": "src-py-core-selection", "path": "packages/fullmag-py/src/fullmag/analysis/textures/detectors.py", "symbol": "_qualify_core_candidates", "responsibility": "Progi i deterministyczny limit liczby basenów.", "evidence_status": "implemented"},
+    {"id": "src-py-core-fit", "path": "packages/fullmag-py/src/fullmag/analysis/textures/morphology.py", "symbol": "fit_vortex_core_subpixel", "responsibility": "Ważone dopasowanie i centroid zastępczy rdzenia wiru.", "evidence_status": "implemented"},
+    {"id": "src-py-core-config-test", "path": "packages/fullmag-py/tests/test_texture_live.py", "symbol": "test_core_limit_rejects_missing_charge_and_breaks_ties_spatially", "responsibility": "Regresja limitu, braku ładunku i remisów.", "evidence_status": "implemented"},
     {"id": "src-skyrmion", "path": "packages/fullmag-py/src/fullmag/analysis/skyrmion.py", "symbol": "track_skyrmion", "responsibility": "Referencyjny moment ladunku ze znakiem na pojedynczej warstwie FDM (fullmag.skyrmion.v1)."},
     {"id": "src-vortex", "path": "packages/fullmag-py/src/fullmag/analysis/vortex.py", "symbol": "extract_vortex_core_state", "responsibility": "Ekstrakcja stanu pojedynczego rdzenia vorteksu (x_m, y_m, P, C, r_core)."},
     {"id": "src-vortex-subpixel", "path": "packages/fullmag-py/src/fullmag/analysis/vortex_fit.py", "symbol": "track_vortex_core_subpixel", "responsibility": "Subpikselowe dopasowanie lokalnego profilu rdzenia vorteksu."},
@@ -142,6 +149,11 @@
     {"id": "src-runner-monitor", "path": "crates/fullmag-runner/src/texture_monitor.rs", "symbol": "TextureMonitorObserver", "responsibility": "Obserwator zaakceptowanych krokow z politykami preview, tracks i replayable.", "evidence_status": "implemented"},
     {"id": "src-py-detector", "path": "packages/fullmag-py/src/fullmag/analysis/textures/detectors.py", "symbol": "detect_textures", "responsibility": "Wielordzeniowa detekcja znakow topologicznych (Q, W, P, C, gamma_hel) i morfologii.", "evidence_status": "implemented"},
     {"id": "src-py-segmentation", "path": "packages/fullmag-py/src/fullmag/analysis/textures/segmentation.py", "symbol": "segment_texture_basins", "responsibility": "Segmentacja watershed ze sledzeniem obszaru nieprzypisanego i reszty Q_res.", "evidence_status": "implemented"},
+    {"id": "src-py-watershed", "path": "packages/fullmag-py/src/fullmag/analysis/textures/segmentation.py", "symbol": "_expand_proven_nonperiodic_watershed", "responsibility": "Przypisanie jednoznacznych ścieżek przed uruchomieniem kolejki priorytetowej.", "evidence_status": "implemented"},
+    {"id": "src-py-clip", "path": "packages/fullmag-py/src/fullmag/analysis/textures/morphology.py", "symbol": "_clip_mixed_triangles", "responsibility": "Wspólne przycinanie trójkątów na granicy rdzenia z zachowaniem kierunku konturu.", "evidence_status": "implemented"},
+    {"id": "src-py-watershed-test", "path": "packages/fullmag-py/tests/test_texture_watershed_proof.py", "symbol": "test_certified_watershed_matches_priority_queue_on_ties_masks_and_disconnected_paths", "responsibility": "Porównanie z kolejką dla remisów, masek i rozłącznych składowych.", "evidence_status": "implemented"},
+    {"id": "src-py-clip-test", "path": "packages/fullmag-py/tests/test_texture_morphology_batch.py", "symbol": "test_batched_mixed_triangles_match_scalar_clipping_and_direction", "responsibility": "Porównanie wierzchołków i kierunku konturu z pojedynczym przycięciem.", "evidence_status": "implemented"},
+    {"id": "src-py-tracker-test", "path": "packages/fullmag-py/tests/test_texture_tracking_gate_bounds.py", "symbol": "test_prediction_gate_preserves_distant_candidate_and_seams", "responsibility": "Kontrola przewidywanego położenia oraz niejednoznaczności na szwach.", "evidence_status": "implemented"},
     {"id": "src-py-tracker", "path": "packages/fullmag-py/src/fullmag/analysis/textures/tracking.py", "symbol": "class TextureTracker", "responsibility": "Sledzenie wielordzeniowe 1-do-1 z bramkowaniem i marginesem niejednoznacznosci.", "evidence_status": "implemented"},
     {"id": "src-py-fem-cut", "path": "packages/fullmag-py/src/fullmag/analysis/textures/support.py", "symbol": "cut_fem_p1_plane", "responsibility": "Barycentryczne ciecie plaszczyznowe czworoscianow FEM Tet4 P1 po object_id.", "evidence_status": "implemented"},
     {"id": "src-py-depth", "path": "packages/fullmag-py/src/fullmag/analysis/textures/depth.py", "symbol": "link_depth_tubes", "responsibility": "Laczenie przekrojow grubosciowych z w tuby 3D (pochylenie, ugiecie, skret).", "evidence_status": "implemented"},
@@ -261,7 +273,11 @@
         "meaning": "Minimalny margines kosztu $\\Delta C_{\\mathrm{amb}}$ dla zachowania `track_id`",
         "backend_support": "FDM/FEM CPU/GPU (postprocess)",
         "problem_ir": "`postprocess_only:analysis.textures.tracking.ambiguity_margin_min`"
-      }
+      },
+      {"python": "`TextureMonitorConfig.min_abs_mz`", "type": "`float`", "default": "`0.5`", "si_unit": "$1$", "validation": "Skończone, $0 \\leq \\text{min\\_abs\\_mz} \\leq 1$", "meaning": "Minimalna amplituda magnetyzacji normalnej w rdzeniu", "backend_support": "FDM/FEM CPU/GPU (źródło), CPU (analiza)", "problem_ir": "`study.sampling.outputs[].texture_monitor.config.min_abs_mz`"},
+      {"python": "`TextureMonitorConfig.charge_threshold`", "type": "`float`", "default": "`0.25`", "si_unit": "$1$", "validation": "Skończone, $0 < \\text{charge\\_threshold} \\leq 2$", "meaning": "Minimalny moduł ładunku basenu", "backend_support": "FDM/FEM CPU/GPU (źródło), CPU (analiza)", "problem_ir": "`study.sampling.outputs[].texture_monitor.config.charge_threshold`"},
+      {"python": "`TextureMonitorConfig.max_cores`", "type": "`int albo None`", "default": "`None`", "si_unit": "$1$", "validation": "Liczba całkowita co najmniej 1 lub `None`", "meaning": "Maksymalna liczba basenów przed parowaniem", "backend_support": "FDM/FEM CPU/GPU (źródło), CPU (analiza)", "problem_ir": "`study.sampling.outputs[].texture_monitor.config.max_cores`"},
+      {"python": "`TextureMonitorConfig.power`", "type": "`float`", "default": "`4.0`", "si_unit": "$1$", "validation": "Skończone i dodatnie", "meaning": "Wykładnik wagi dopasowania rdzenia wiru", "backend_support": "FDM/FEM CPU/GPU (źródło), CPU (analiza)", "problem_ir": "`study.sampling.outputs[].texture_monitor.config.power`"}
     ]
   }
 }

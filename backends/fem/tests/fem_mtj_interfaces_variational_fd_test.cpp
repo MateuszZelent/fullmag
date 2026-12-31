@@ -1100,12 +1100,24 @@ void test_c_abi_cpu_and_gpu_parity()
     cfg.mixed_certificate_v3 = &stack.cert;
     cfg.refresh_effective_fields = 1;
 
+    // Compare identical raw tangent-gradient directions on CPU and GPU.
+    // GPU auto may choose exchange-mass PCG, unlike the CPU reference below.
+    auto use_raw_gpu_direction = [&](fullmag_fem_backend *backend) {
+        check(fullmag_fem_backend_set_gpu_bb_preconditioner(backend, 1u) == FULLMAG_FEM_OK,
+              "set raw GPU tangent gradient");
+        fullmag_fem_gpu_bb_preconditioner_status status{};
+        check(fullmag_fem_backend_get_gpu_bb_preconditioner_status(backend, &status) == FULLMAG_FEM_OK &&
+                  status.requested_policy == 1u && status.resolved_enabled == 0u,
+              "verify raw GPU tangent gradient");
+    };
+
     // Change the law on a resident backend. Reusing the previous endpoint
     // energy or omitting the packed MTJ slot corrupts the next line search.
     auto ncg_energies = [&](int device) {
         auto *backend = make_backend(device);
         check(backend != nullptr, "create NCG backend");
         if (device >= 0) {
+            use_raw_gpu_direction(backend);
             check(fullmag_fem_backend_set_gpu_execution_request_v1(
                       backend, FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE) == FULLMAG_FEM_OK,
                   "strict NCG device request");
@@ -1159,6 +1171,9 @@ void test_c_abi_cpu_and_gpu_parity()
     check(child >= 0, "fork() failed for CPU MTJ parity subprocess");
     if (child == 0) {
         close(pipe_fds[0]);
+        // Keep the CPU reference policy local to the isolated parity child.
+        check(setenv("FULLMAG_FEM_DIRECT_MINIMIZER_DIRECTION_POLICY", "raw_tangent_gradient", 1) == 0,
+              "set raw CPU tangent gradient");
 
         fullmag_fem_backend *cpu = make_backend(-1);
         if (cpu == nullptr) {
@@ -1431,6 +1446,7 @@ void test_c_abi_cpu_and_gpu_parity()
                 fullmag_fem_backend_last_error(nullptr));
         }
         check(gpu != nullptr, "create GPU backend");
+        use_raw_gpu_direction(gpu);
         check(
             fullmag_fem_backend_set_gpu_execution_request_v1(
                 gpu, FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE) == FULLMAG_FEM_OK,

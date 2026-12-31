@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from "react";
 
-import type { MicroLabQueueReply } from "@/kernel/api/apiTypes";
+import type { MicroLabQueueReply, PcssEngineDefaults } from "@/kernel/api/apiTypes";
+import type { RemoteTarget } from "./computeEngineModel";
 import { useKernel } from "@/kernel/KernelContext";
 
 type Catalog = Extract<MicroLabQueueReply, { operation: "catalog" }>;
@@ -11,6 +12,7 @@ interface Selection {
   generation: number;
   projects: Catalog["projects"];
   partitions: NonNullable<Catalog["partitions"]>;
+  mpiLimit?: number;
   error?: string;
 }
 
@@ -38,7 +40,7 @@ export function useEngineProjects(handle: string | null) {
       if (!partitions.length) {
         throw new Error("No PCSS image has passed Compute Engine verification yet. You can still use Local.");
       }
-      setSelection({ handle, generation, projects: reply.projects, partitions });
+      setSelection({ handle, generation, projects: reply.projects, partitions, mpiLimit: reply.cpu_mpi_max_nodes });
     }).catch(error => {
       if (signal.aborted) return;
       setSelection({ handle, generation, projects: [], partitions: [],
@@ -51,7 +53,48 @@ export function useEngineProjects(handle: string | null) {
     loading: !!handle && !current,
     projects: current?.projects ?? [],
     partitions: current?.partitions ?? [],
+    mpiLimit: current?.mpiLimit,
     error: current?.error,
     retry: () => setGeneration(n => n + 1),
   };
+}
+
+/** Sizing has no reservation side effects. A Box capability cannot qualify a complete study. */
+export function useStudyMpiPlan(handle: string | null, data: PcssEngineDefaults, mode: RemoteTarget,
+  limit: number | undefined, eligible: boolean) {
+  const { api } = useKernel();
+  const { cpu_mpi: mpi, partition, project_id, memory_gb, num_cpus } = data;
+  const [result, setResult] = useState<{ handle: string; key: string; message: string }>();
+  const key = JSON.stringify([mode, project_id, partition, mpi, memory_gb, num_cpus, limit]);
+  const unavailable = !limit ? "MicroLab has not enabled CPU MPI reservations on this account."
+    : mpi && mpi.nodes > limit ? `This account allows up to ${limit} nodes.` : null;
+  useEffect(() => {
+    if (!eligible || !handle || !project_id || !mpi || unavailable || partition === "proxima") return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const save = (message: string) => {
+      if (!signal.aborted) setResult({ handle, key, message });
+    };
+    void api.microLab.queue(handle, {
+      operation: "plan_cpu_mpi", mode, project_id, partition, max_workers: 1, num_gpus: 0,
+      allocation: { ...mpi, schema: "fullmag.microlab.cpu_mpi.v1",
+        threads_per_rank: num_cpus / mpi.ranks_per_node, memory_mib_per_node: memory_gb * 1024 },
+    }, signal).then(reply => {
+      if (reply.operation !== "plan_cpu_mpi" || reply.project_id !== project_id || reply.mode !== mode
+        || reply.partition !== partition || reply.max_workers !== 1 || reply.allocation.nodes !== mpi.nodes
+        || reply.allocation.ranks_per_node !== mpi.ranks_per_node || reply.allocation.fabric !== mpi.fabric
+        || reply.allocation.threads_per_rank !== num_cpus / mpi.ranks_per_node
+        || reply.allocation.memory_mib_per_node !== memory_gb * 1024
+        || reply.budget.solver_cpus !== mpi.nodes * num_cpus
+        || reply.budget.allocated_cpus !== mpi.nodes * (num_cpus + 4)
+        || reply.budget.concurrent_nodes !== mpi.nodes || reply.budget.ranks !== mpi.nodes * mpi.ranks_per_node
+        || reply.budget.memory_mib !== mpi.nodes * memory_gb * 1024)
+        throw new Error("Unconfirmed MPI plan");
+      save(`${reply.budget.solver_cpus} solver CPUs · ${reply.budget.allocated_cpus} allocated CPUs · ${reply.budget.memory_mib / 1024} GiB total. MicroLab has not qualified MPI for full studies. No nodes reserved.`);
+    }).catch(() => save("MicroLab could not confirm the requested MPI allocation. No nodes reserved."));
+    return () => controller.abort();
+  }, [api.microLab, handle, key, eligible, mode, project_id, partition, mpi, memory_gb, num_cpus, unavailable]);
+  if (!eligible || !mpi) return null;
+  return unavailable ?? (result?.handle === handle && result.key === key
+    ? result.message : "Checking CPU MPI resources with MicroLab…");
 }

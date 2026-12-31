@@ -782,6 +782,63 @@ Regresje kontraktu i adaptera nie zastępują wykonania tej procedury na żywo.
 Kwalifikacja runtime pozostaje **NOT VERIFIED**, dopóki nie ma dowodu
 zakończenia, zwolnienia dokładnej rezerwacji i poprawnego nowego startu.
 
+## Lokalne testy CPU MPI dla MicroLaba
+
+Z zarejestrowanego worktree w Linux/WSL, po przygotowaniu obrazu przez
+`just docker-dev-toolchain`, wybierz wolny port swojej grupy. Przykład używa
+portu 3279. Polecenia nie wysyłają zadań do Slurma.
+
+```bash
+just docker-dev "$PWD" 3279 "" disabled cpu-mpi
+# Po zmianie schematu API odśwież klienta.
+just docker-dev-codegen "$PWD"
+just docker-dev-control-checks "$PWD" microlab-runner-contracts
+just docker-dev-control-checks "$PWD" frontend-microlab-profile
+```
+
+Obraz narzędzi zawiera biblioteki podwójnej precyzji FFTW i FFTW MPI.
+Profil `cpu-mpi` wymaga plików `fftw3.h`, `fftw3-mpi.h` oraz obu bibliotek.
+Brak któregokolwiek składnika zatrzymuje kwalifikację. W pozostałych profilach
+bez FFTW MPI dostępne są wymiana na siatce FDM i mechanika MPI. Rozproszony
+krok LLG z demagnetyzacją FFT jest wówczas niedostępny.
+W razie zmiany tych zależności zbuduj obraz narzędzi w tej samej grupie DEV.
+
+W GitHub Actions profil `fdm-cpu-mpi` zadania `bootstrap` sprawdza obie
+konfiguracje na jednym hoście bez GPU. Dla układu bez nagłówka MPI biblioteki
+FFTW uruchamia cztery testy wymiany. Z kompletem bibliotek wymaga wszystkich
+28 przypadków FDM. Test ten nie kwalifikuje sieci klastra ani obrazu DEV.
+
+W profilu `cpu-mpi` przed kompilacją aplikacji uruchamiamy 69 testów.
+Szesnaście z nich sprawdza wykonanie Solve na 1, 2, 3, 4, 5, 6, 10 i 15
+rangach FEM oraz FDM na jednym hoście. Liczba lokalnych rang może przekroczyć
+liczbę rdzeni przydzielonych do testu. Czasy tych prób nie mierzą skalowania.
+Sześć sprawdza własność sesji MPI. Dziewiętnaście obejmuje wymianę, rozwiązanie
+Poissona i kroki RK4 oraz RK45 dla FEM. Pozostałe 28 dotyczy FDM, w tym
+wymiany na granicach, kroków LLG, dalekiego pola i demagnetyzacji przez FFTW MPI.
+Osobna konfiguracja CMake wybiera MFEM CPU z MPI i bez CUDA. Wczesny target FDM używa tych samych
+źródeł i definicji CTest co pełny build, bez biblioteki CUDA FDM.
+
+Kontrola przed publikacją pakietu wykonuje ponownie testy na docelowych
+plikach wykonywalnych oraz dwa testy elastodynamiki FDM. Wymaga raportu CTest
+dla każdego z 71 testów i zgodności wejść oraz plików wykonywalnych z etapem
+przygotowania. Zwykły start DEV bez tego profilu nie uruchamia tej kontroli.
+
+Weryfikacja z 30.12.2026 przeszła w próbie DEV
+`8e4a28ffcdd84ea382463f6c34a9e844` dla źródeł roboczych. W logu
+`phase=native-contract state=complete` poprzedza publikację pakietu.
+Poprzednia próba z 29.12.2026 obejmowała 15 testów. Raport
+`232e7ac254f1434f91decd1353509c2d` dotyczył źródeł o skrócie SHA-256
+`31d350336eb352e9b2ba98fc49e7561694ca5a20314c042599265dd7a809e092`.
+Raport powstał w prywatnym wolumenie poprzedniej grupy DEV. Do ponownej
+weryfikacji służą powyższe polecenia.
+
+Procesy MPI działają na jednym hoście. Wynik dotyczy obsługi sesji, wymiany
+pól i energii w małych przypadkach porównawczych oraz obsługi błędów.
+Testy operatorów obejmują krótkie trajektorie LLG. Do oceny komunikacji między
+węzłami, transportu InfiniBand i produkcyjnego Solve potrzebne są osobne próby.
+[Kontrakt planowania zasobów](../specs/microlab-remote-engine-v1.md#planowanie-jednego-obliczenia-cpu-na-dwóch-lub-trzech-węzłach)
+pozostawia wysłanie zadania MPI wyłączone.
+
 ## Generowanie OpenAPI i klienta TypeScript
 
 Dla codziennego developmentu użyj PowerShella albo Linux/WSL z wybranego checkoutu:
@@ -911,6 +968,18 @@ Dla pustego magazynu w tym wariancie pomija się listy zadań. Próba wymaga
 pustego wykazu uruchomień i kontroli magazynu przez silnik w protokole v1.
 Dla zachowanych zadań zakończonych nadal obowiązują pełne dowody v3.
 Sam błąd połączenia nie upoważnia do wznowienia obliczeń ani usunięcia blokad.
+
+Dla zakończonych przebiegów V3 launcher weryfikuje sumy dużych stanów i pól
+strumieniowo. Obowiązują osobne limity dla wejść i wyników opisane w
+[ADR 0061](../adr/0061-docker-development-build-and-runtime-container.md).
+Nie zmieniaj katalogów ani skrótów, aby zmieścić się w limicie.
+
+Jeśli obcy kontener zniknie podczas kontroli montowań, launcher wymaga
+potwierdzenia nieobecności jego pełnego identyfikatora przez Docker.
+Następnie pobiera aktualny spis i ponownie weryfikuje nowe lub zmienione
+kontenery. Błąd uprawnień, ponowne pojawienie się znikającego kontenera
+podczas sprawdzania aliasu lub niestabilna lista przerywają procedurę.
+Niepełna odpowiedź zbiorcza z `docker inspect` nie stanowi dowodu izolacji.
 
 Wąski wariant recovery z historycznym ownerem dopuszcza osobny dowód
 `fullmag.docker-bootstrap-historical-namespace-absence.v1`. Dotyczy sytuacji,
