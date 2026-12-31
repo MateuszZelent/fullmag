@@ -1772,6 +1772,28 @@ bool test_floquet_nonzero_k_no_demag_parity_and_single_analysis()
     std::vector<double> m_mat;
     build_dense_magnetic_km(req, k_mat, m_mat);
 
+    // Exercise the device Krylov projection independently of the direct
+    // solver. A scratch/input alias erases the nonzero Bloch drive.
+    void *krylov_ctx = nullptr;
+    char projection_error[256]{};
+    CHECK(fullmag_fem_frequency_domain_create_mfem_gpu_operator_context(
+              nodes.size(), n_q, nodes.data(), 1, edges.data(), edges.size(),
+              1, h_ext, 1, aniso_axis, 2.0e4, nullptr, 0, nullptr, 0u,
+              nullptr, nullptr, 8.0e5, 0.03, kGamma0, &krylov_ctx,
+              projection_error, sizeof(projection_error)) == 0 && krylov_ctx != nullptr,
+          "Krylov Floquet operator must be available");
+    const unsigned long long pair_nodes[] = {0ull, 3ull};
+    std::vector<double> krylov_re(freqs.size() * n_q), krylov_im(freqs.size() * n_q);
+    FullmagFemGpuDeviceKrylovStats krylov_stats{};
+    const int krylov_rc = fullmag_fem_frequency_domain_solve_mfem_gpu_device_krylov(
+        krylov_ctx, freqs.data(), freqs.size(), 1.0, drive_re.data(), drive_im.data(),
+        nullptr, nullptr, pair_nodes, &theta, 1ull, 1.0e-11, 0.0, 256ull, 32ull,
+        nullptr, nullptr, krylov_re.data(), krylov_im.data(), res_l2.data(), rel_l2.data(),
+        &krylov_stats, projection_error, sizeof(projection_error));
+    fullmag_fem_frequency_domain_destroy_mfem_gpu_operator_context(krylov_ctx);
+    CHECK(krylov_rc == 0 && krylov_stats.completed_frequency_count == freqs.size(),
+          "GPU device Krylov must solve every projected Floquet frequency");
+
     // Dense Bloch reduction oracle: reduced nodes {0, 1, 2}, node 3 = exp(i*theta)*node 0.
     const std::size_t n_red = 6u;
     const std::array<std::size_t, 4> node_to_red = {0u, 1u, 2u, 0u};
@@ -1815,6 +1837,8 @@ bool test_floquet_nonzero_k_no_demag_parity_and_single_analysis()
         const double err = relative_l2_error(
             resp_re.data() + f * n_q, resp_im.data() + f * n_q, q_full);
         CHECK(err < 1.0e-10, "GPU cuDSS Floquet k!=0 no-demag diverged from Bloch oracle");
+        CHECK(relative_l2_error(krylov_re.data() + f*n_q, krylov_im.data() + f*n_q, q_full) < 1.0e-9,
+              "GPU device Krylov projection must agree with the dense Bloch oracle");
         for (std::size_t c = 0; c < 2u; ++c) {
             const Complex qa(resp_re[f * n_q + c], resp_im[f * n_q + c]);
             const Complex qb(resp_re[f * n_q + 6u + c], resp_im[f * n_q + 6u + c]);
@@ -2328,6 +2352,7 @@ int main()
         !test_physical_macrospin_sign_anisotropy_and_exchange_gpu_cudss()) {
         return 1;
     }
+    std::cout << "PASS: FEM GPU driven response and Floquet Krylov\n";
 #endif
     std::cout << "fem_driven_response_cudss_contract: ALL PASSED\n";
     return 0;

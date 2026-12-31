@@ -2340,7 +2340,9 @@ bool launch_device_block_operator(
     const unsigned long long n_q = context->tangent_dof_count;
     const unsigned long long block_count = n_q * 2ull;
     const double *op_in = d_block_in;
-    if (ws.d_static_rep != nullptr) {
+    // Projection reduces into ws.d_proj after clearing it. Preserve the
+    // input in the output buffer until both real half-operators have read it.
+    if (ws.d_static_rep != nullptr || floquet_pair_count > 0ull) {
         if (!cuda_success(
                 cudaMemcpyAsync(
                     d_block_out,
@@ -2348,7 +2350,7 @@ bool launch_device_block_operator(
                     static_cast<std::size_t>(block_count) * sizeof(double),
                     cudaMemcpyDeviceToDevice,
                     stream),
-                "cudaMemcpyAsync GPU Krylov static projection copy",
+                "cudaMemcpyAsync GPU Krylov projection copy",
                 error_message,
                 error_message_len) ||
             !launch_device_project_block(
@@ -2356,22 +2358,6 @@ bool launch_device_block_operator(
             return false;
         }
         op_in = d_block_out;
-    } else if (floquet_pair_count > 0ull) {
-        if (!cuda_success(
-                cudaMemcpyAsync(
-                    ws.d_proj,
-                    d_block_in,
-                    static_cast<std::size_t>(block_count) * sizeof(double),
-                    cudaMemcpyDeviceToDevice,
-                    stream),
-                "cudaMemcpyAsync GPU Krylov projection input",
-                error_message,
-                error_message_len) ||
-            !launch_device_project_block(
-                context, ws, floquet_pair_count, ws.d_proj, stream, error_message, error_message_len)) {
-            return false;
-        }
-        op_in = ws.d_proj;
     }
 
     if (!launch_device_real_half_operator(
@@ -2733,6 +2719,18 @@ extern "C" int fullmag_fem_frequency_domain_solve_mfem_gpu_device_krylov(
             return 1;
         }
         double residual_l2 = ws.h_scalars[0];
+        // Reuse only a better initial guess. No additional operator apply or
+        // scalar download is needed, even immediately above a narrow resonance.
+        if (!x_is_zero && std::isfinite(residual_l2) && residual_l2 >= rhs_l2) {
+            if (!cuda_success(cudaMemsetAsync(ws.d_x, 0, block_bytes, stream),
+                              "clear rejected Krylov warm start", error_message, error_message_len) ||
+                !cuda_success(cudaMemcpyAsync(ws.d_r, ws.d_rhs, block_bytes, cudaMemcpyDeviceToDevice, stream),
+                              "reset Krylov residual", error_message, error_message_len)) {
+                return 1;
+            }
+            x_is_zero = true;
+            residual_l2 = rhs_l2;
+        }
         double rel_res = residual_l2 / rhs_l2;
 
         auto converged_check = [&](double res, double rel) noexcept {

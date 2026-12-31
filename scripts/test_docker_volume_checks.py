@@ -7,6 +7,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import docker_volume_checks as checks
 
 
+class FmrOperatorScopeTests(unittest.TestCase):
+    def test_operator_contracts_reject_portable_only_gpu_success(self):
+        import docker_authoring_contract_checks as authoring
+
+        cpu = 'PASS: FEM CPU driven response\n'
+        portable = 'fem_driven_response_cudss_contract: ALL PASSED\n'
+        gpu = 'PASS: FEM GPU driven response and Floquet Krylov\n'
+        self.assertFalse(authoring._fmr_operators_passed(cpu + portable))
+        self.assertFalse(authoring._fmr_operators_passed(gpu))
+        self.assertTrue(authoring._fmr_operators_passed(cpu + gpu + portable))
+
+
 class FemLagrangeCpuScopeTests(unittest.TestCase):
     def test_scope_requires_native_feature_and_both_exact_passing_tests(self):
         import docker_authoring_contract_checks as authoring

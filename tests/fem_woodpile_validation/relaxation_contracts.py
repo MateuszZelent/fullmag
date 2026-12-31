@@ -15,7 +15,9 @@ def build_jobs(environment):
     return max(2, min(cpus, memory_gib // 3))
 
 
-def main(snapshot, arch):
+def main(snapshot, arch, suite="relaxation"):
+    if suite not in ("relaxation", "fmr"):
+        raise SystemExit("Unknown FEM contract suite")
     source = Path("/opt/fullmag/source")
     temporary = Path("/build/verification/authoring-contracts/tmp")
     if (Path.cwd() != source or Path(os.environ["TMPDIR"]) != temporary
@@ -30,7 +32,9 @@ def main(snapshot, arch):
                "fem_bernstein_mixed_cycle_contract",
                "fem_stage_completion_contract", "fem_rk_explicit_contract",
                "fem_pgbb_sphere_chord_contract", "fem_ni_prism_pgbb_contract")
-    with tempfile.TemporaryDirectory(dir=temporary, prefix="relaxation-") as name:
+    if suite == "fmr":
+        targets = ("fem_driven_response_contract", "fem_driven_response_cudss_contract")
+    with tempfile.TemporaryDirectory(dir=temporary, prefix=suite + "-") as name:
         build = Path(name)
         directory = build / "backends/fem"
         # Configure from the same read-only sources. Keep the published runtime untouched.
@@ -57,6 +61,8 @@ def main(snapshot, arch):
         # Each executable emits its own PASS marker after its last assertion.
         for target in targets:
             subprocess.run([directory / target], env=environment, check=True)
+        if suite == "fmr":
+            return
         # Reuse the same verified executable as the separate CPU CTest.
         subprocess.run([
             directory / "fem_ni_prism_pgbb_contract",
