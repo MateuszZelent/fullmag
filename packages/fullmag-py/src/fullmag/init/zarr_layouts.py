@@ -419,7 +419,16 @@ def _final_frame_m(path: Path, names: list[str]) -> str | None:
         name = f"{prefix}{frame.get('path')}"
         if name.endswith("/fields"):
             name += "/m"
-        return name if name in names else None
+        if name in names:
+            return name
+        # Mixed frames can record only the common parent folder. The stage id can still
+        # identify the array, but only when exactly one stage has it.
+        stage_id = frame.get("stage_id")
+        if not isinstance(stage_id, str) or not stage_id:
+            return None
+        folder = re.compile(rf"(?:.*/)?stages/stage_[0-9]+_{re.escape(stage_id)}/fields/m")
+        matches = [candidate for candidate in names if folder.fullmatch(candidate)]
+        return matches[0] if len(matches) == 1 else None
     return None
 
 

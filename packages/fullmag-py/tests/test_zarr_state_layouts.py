@@ -427,6 +427,29 @@ def test_whole_run_uses_the_final_stage_frame_index(
         assert load_magnetization(path / first).values == [(1.0, 0.0, 0.0)]
 
 
+@pytest.mark.parametrize("frame_path", [".", "fields/m"])
+@pytest.mark.parametrize(("stage_id", "expected"), [
+    ("drive", (0.0, 1.0, 0.0)), ("repeat", None), ("missing", None), (None, None),
+])
+def test_frame_without_an_array_path_uses_a_unique_stage_id(
+    tmp_path: Path, frame_path: str, stage_id: str | None, expected: tuple[float, ...] | None
+) -> None:
+    path = tmp_path / "run.zarr"
+    root = _open_mumax3_group(path, mode="w")
+    _write_stage_m(root, "artifacts/a.zarr/stages/stage_0000_repeat/fields/m", [1.0, 0.0, 0.0])
+    _write_stage_m(root, "artifacts/b.zarr/stages/stage_0000_drive/fields/m", [0.0, 1.0, 0.0])
+    _write_stage_m(root, "artifacts/c.zarr/stages/stage_0000_repeat/fields/m", [0.0, 0.0, -1.0])
+    frame = {"quantity_ids": ["m", "torque_stt"], "path": frame_path, "stage_id": stage_id}
+    (path / "artifacts/frames.json").write_text(json.dumps({
+        "schema": "fullmag.frames_index.v1", "frames": [frame],
+    }))
+    if expected is None:
+        with pytest.raises(ValueError, match="dataset="):
+            load_magnetization(path)
+    else:
+        assert load_magnetization(path).values == [expected]
+
+
 def test_one_autosave_target_orders_stages_by_numeric_index(tmp_path: Path) -> None:
     path = tmp_path / "main.zarr"
     root = _open_mumax3_group(path, mode="w")

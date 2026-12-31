@@ -49,7 +49,8 @@ flattened with x fastest, then y, then z, which is the OVF order and the FDM cel
 `sample=` selects the frame (the last one by default).
 
 For a Zarr run with several autosave targets, `m.loadfile("run.zarr")` uses the final
-stage's `artifacts/frames.json` to find the saved `m` array. Within a single target, it
+stage's `artifacts/frames.json` to find the saved `m` array. If the frame does not record that
+array's path, a stage id that occurs only once in the run selects it. Within a single target, it
 uses the largest numeric stage index that saved `m`. Use `dataset=` to choose another
 array or resolve an ambiguous stage order. Then `sample=` selects a frame in that array.
 Older stage arrays without `storage_layout` or `component_count` cannot be decoded.
