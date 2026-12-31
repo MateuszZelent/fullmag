@@ -137,14 +137,14 @@ class FdmCudaRelaxStopChecks(unittest.TestCase):
         result = subprocess.CompletedProcess([], 0, stdout=(digest + '  /opt/fullmag/package/bin/fullmag-bin\n').encode())
         with mock.patch.object(authoring.codegen, '_backend_documents', return_value=(receipt, provenance, '', '')), \
                 mock.patch.object(authoring, 'docker_capture', return_value=result) as capture:
-            self.assertEqual(authoring._relax_stop_cli_binding('backend'), digest)
+            self.assertEqual(authoring._published_cli_binding('backend'), digest)
             result.stdout = b'wrong  /opt/fullmag/package/bin/fullmag-bin\n'
             with self.assertRaises(authoring.BuildControlError):
-                authoring._relax_stop_cli_binding('backend')
+                authoring._published_cli_binding('backend')
             capture.reset_mock()
             provenance['binary_hashes']['fullmag-bin'] = 'b' * 64
             with self.assertRaises(authoring.BuildControlError):
-                authoring._relax_stop_cli_binding('backend')
+                authoring._published_cli_binding('backend')
             capture.assert_not_called()
 
     def test_scope_qualifies_only_after_gpu_and_complete_report(self):
@@ -165,7 +165,7 @@ class FdmCudaRelaxStopChecks(unittest.TestCase):
                         mock.patch.object(authoring, '_fdm_cuda_build', return_value={'package_receipt_sha256': 'd' * 64}), \
                         mock.patch.object(authoring.codegen, '_backend_documents', return_value=(
                             {'build': {'cuda_architectures': '89-real'}}, {}, 'd' * 64, '')), \
-                        mock.patch.object(authoring, '_relax_stop_cli_binding', return_value='a' * 64), \
+                        mock.patch.object(authoring, '_published_cli_binding', return_value='a' * 64), \
                         mock.patch.object(authoring, '_relax_stop_report', side_effect=(
                             None if report_ok else authoring.BuildControlError('incomplete')),
                             return_value={'satisfied_cases': 15, 'control_cases': 3}), \
@@ -1393,7 +1393,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                          ['--source-root', '/selected', '--scope', 'frontend-field-map'])
 
     def test_dispatches_closed_material_and_authoring_scopes(self):
-        for scope in ('fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
+        for scope in ('fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
                       'material-library-contracts',
                       'material-library-python-contracts', 'frontend-materials', 'frontend-materials-full'):
             with self.subTest(scope=scope):
