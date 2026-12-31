@@ -688,10 +688,31 @@ class InterpretedAdmissionTests(unittest.TestCase):
             self.assertEqual(call.call_count, 2 if self.args.scope == 'all' else 1)
             if self.args.scope == 'all':
                 command = call.call_args_list[0].args[0]
+                self.assertEqual(command[2:4], ['-m', 'docker_fixture_tests'])
                 for module in checks.STORAGE_CHECKS['storage-lifecycle']:
                     self.assertEqual(command.count(module), 1, module)
             self.assertIn('verify_accepted_source_scene_capture.py', call.call_args.args[0][2])
         return _completed_guest(subprocess.CompletedProcess([], 0, b'', b'ok'), args)
+
+    def test_interpreted_defaults_use_no_host_checkout_or_live_process_receipt(self):
+        import docker_fixture_tests
+        import docker_dev_host as host
+        import docker_startup_script as startup
+        old_paths = startup.DEFAULT_BACKEND_RECEIPT_PATHS
+        root = host.main_checkout_root
+        with mock.patch.dict(os.environ, {}, clear=True), docker_fixture_tests.isolated_defaults():
+            checkout = host.main_checkout_root()
+            self.assertTrue(checkout.is_dir())
+            self.assertIsNone(host.container_settings()["FULLMAG_CONTAINER_ENGINE"])
+            self.assertIsNone(startup._expected_api_instance_id())
+            self.assertFalse(startup._backend_receipt_candidate_paths())
+            os.environ["FULLMAG_CONTAINER_ENGINE"] = "podman"
+            os.environ["FULLMAG_BACKEND_RECEIPT_PATH"] = str(checkout / "process-tree.json")
+            self.assertEqual(host.container_settings()["FULLMAG_CONTAINER_ENGINE"], "podman")
+            self.assertEqual(startup._backend_receipt_candidate_paths(), [checkout / "process-tree.json"])
+        self.assertIs(host.main_checkout_root, root)
+        self.assertIs(startup.DEFAULT_BACKEND_RECEIPT_PATHS, old_paths)
+        self.assertFalse(checkout.exists())
 
     def test_storage_scopes_match_executed_modules_and_preserve_distinct_receipts(self):
         names = [f'storage-p{i}' for i in range(5)]

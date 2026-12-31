@@ -1593,8 +1593,9 @@ if sys.argv[1] == 'gsg-preparation':
         'test_antenna_gsg_convergence_reference.GsgConvergenceBudgetTests.test_corner12p5_cell_limit_profile_is_closed_and_preserves_completeness',
         'test_antenna_gsg_convergence_reference.GsgConvergenceBudgetTests.test_profile_is_exact_immutable_and_default_limits_stay_unchanged',
         'test_docker_volume_checks.FrontendAntennaShellBoundaryTests']
+command[3] = 'docker_fixture_tests'
 if storage_modules and sys.argv[1] != 'all':
-    result = subprocess.call([sys.executable, '-B', '-m', 'unittest', *storage_modules],
+    result = subprocess.call([sys.executable, '-B', '-m', 'docker_fixture_tests', *storage_modules],
                              cwd='/opt/fullmag/source/scripts', env=environment)
 elif sys.argv[1] == 'field-only':
     environment.update(PYTHONPATH='/opt/fullmag/source/packages/fullmag-py/src', FULLMAG_TEST_TEMP_ROOT='/build/verification-tmp')

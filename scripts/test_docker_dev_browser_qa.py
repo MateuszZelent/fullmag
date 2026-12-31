@@ -5883,6 +5883,14 @@ class TerminalFooterSampleClockTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.qa._validate_terminal_footer_sample_step(self.sample(label), "0")
 
+    def test_reload_without_query_skips_strict_parser_on_older_guest_python(self):
+        with patch.object(self.qa, "parse_qs", side_effect=ValueError("empty query")) as parse:
+            self.assertTrue(self.qa._session_reload_target("/session/s~ring/script", "s", "r"))
+            parse.assert_not_called()
+            self.assertFalse(self.qa._session_reload_target("/session/s~ring/script?", "s", "r"))
+            self.assertFalse(self.qa._session_reload_target("/session/s~ring/script?malformed", "s", "r"))
+            parse.assert_called_once()
+
     def test_reload_binds_the_complete_workspace_address_to_the_observed_session_and_run(self):
         qa = self.qa
         origin = "http://127.0.0.1:3242"

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import copy
 from io import StringIO
 from types import SimpleNamespace
@@ -148,9 +148,11 @@ class PodmanRetirementTests(unittest.TestCase):
         import docker_build_control as builds
         from docker_compose_identity import source_labels
 
+        stack = ExitStack()
+        self.addCleanup(stack.close)
         self.builds = builds
-        self.enterContext(mock.patch("docker_retirement_podman.os", SimpleNamespace(name="posix", environ=os.environ)))
-        self.enterContext(mock.patch.dict(os.environ, {
+        stack.enter_context(mock.patch("docker_retirement_podman.os", SimpleNamespace(name="posix", environ=os.environ)))
+        stack.enter_context(mock.patch.dict(os.environ, {
             "FULLMAG_CONTAINER_ENGINE": "podman", "DOCKER_HOST": "unix:///run/test.sock", "DOCKER_CONTEXT": "",
         }))
         identity = {"project_name": "fullmag-worktree-test", "worktree_id": "test",
@@ -182,8 +184,8 @@ class PodmanRetirementTests(unittest.TestCase):
                        "image": [self.image], "inspect": [self.row]}
             return Completed(stdout=json.dumps(payload[args[0]]).encode())
 
-        self.enterContext(mock.patch.object(builds, "docker_capture", side_effect=docker))
-        self.native_cli = self.enterContext(mock.patch.object(builds, "bounded_capture", side_effect=lambda *a, **k:
+        stack.enter_context(mock.patch.object(builds, "docker_capture", side_effect=docker))
+        self.native_cli = stack.enter_context(mock.patch.object(builds, "bounded_capture", side_effect=lambda *a, **k:
             Completed(stdout=json.dumps([self.native]).encode())))
 
     def verify(self):

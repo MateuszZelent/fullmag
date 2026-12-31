@@ -127,7 +127,7 @@ class DockerDevHostTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[1]
         with mock.patch.object(host.storage,
                                "resolve_layout", return_value={}), \
-                mock.patch("docker_compose_identity.compose_project_identity", return_value={"project_name": "fullmag-master"}), \
+                mock.patch("docker_compose_identity.compose_source_identity", return_value={"project_name": "fullmag-master"}), \
                 mock.patch.object(control, "local_volume"), \
                 mock.patch.object(control, "toolchain_configuration", side_effect=RuntimeError("compose reached")), \
                 mock.patch.object(host.storage, "filesystem_type", return_value="ext4"):
