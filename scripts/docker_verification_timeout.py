@@ -1,4 +1,4 @@
-"""Reconcile a timed-out MicroLab verification while the original lease is live."""
+"""Reconcile a timed-out or interrupted MicroLab check while the original lease is live."""
 from __future__ import annotations
 
 import argparse
@@ -59,7 +59,7 @@ def validate_receipt(record, attempt, project, volume, backend, image, hashes):
             "Invalid observation interval")
 
 
-def validate_interrupted_receipt(record, attempt, project, volume, backend, image, hashes):
+def validate_interrupted_receipt(record, attempt, project, volume, backend, image, hashes, *, replay=False):
     """Admit only the original running MicroLab check with its exact source inputs."""
     inputs = dict(scope="microlab-runner-contracts", commands=[COMMAND], container_id=backend[:12],
                   image_id=image, diagnostic_source_admission=None, runtime_qualification="NOT VERIFIED",
@@ -69,6 +69,15 @@ def validate_interrupted_receipt(record, attempt, project, volume, backend, imag
                     helper_container="fullmag-control-" + attempt, qualification="source tests only",
                     build_data_qualification="NOT VERIFIED", attempt_limit=256,
                     log_byte_limit=33554432, minimum_free_bytes=34359738368, inputs=inputs, **inputs)
+    if "host_observer" in record:
+        expected["host_observer"] = record["host_observer"]
+    if not replay:
+        observer = record.get("host_observer")
+        pid = observer.get("pid") if isinstance(observer, dict) else None
+        require(type(pid) is int and 0 < pid <= 2147483647
+                and observer == {**checks.microlab_observer(), "pid": pid}
+                and hashes.get(HARNESS) == sha(Path(checks.__file__).read_bytes()),
+                "Cannot prove original MicroLab observer namespace or guest admission check")
     require(set(record) == set(expected) | {"started_at", "filesystem_before"}
             and all(record[key] == value for key, value in expected.items()),
             "Expected the exact running MicroLab API check and its original inputs")
@@ -79,13 +88,22 @@ def validate_interrupted_receipt(record, attempt, project, volume, backend, imag
             and space["available_bytes"] >= 34359738368, "Invalid original admission evidence")
 
 
-def host_inactive(source, *, proc=Path("/proc")):
-    """Scan the current host PID namespace for the selected observer.
+def require_observer_exit(observer):
+    """Only ESRCH proves absence, even when /proc hides a live process."""
+    from docker_build_control import BuildControlError
 
-    Run on the original Linux host with visibility of its original PID namespace.
-    The receipt does not record that namespace. Remote Docker and isolated PID
-    namespaces cannot establish host inactivity and are unsupported.
-    """
+    try:
+        fd = os.pidfd_open(observer["pid"])
+    except ProcessLookupError:
+        return
+    except (AttributeError, OSError) as exc:
+        raise BuildControlError("Cannot establish original host observer exit") from exc
+    os.close(fd)
+    raise BuildControlError("Original host observer PID is still present or has been reused")
+
+
+def host_inactive(source, *, proc=Path("/proc")):
+    """Also check the original host namespace for a new observer of this checkout."""
     from docker_build_control import BuildControlError
 
     source = source.resolve(strict=True)
@@ -346,11 +364,16 @@ def run(args):
         raw = control.read_bytes(relative + "interrupted/original.json")
     require(sha(raw) == args.receipt_sha256, "Receipt digest differs")
     record = json.loads(raw)
-    validator = validate_interrupted_receipt if args.interrupted_observer else validate_receipt
-    # A replay archives the original receipt; the original is always validated.
-    validator(record, args.attempt, control.project, control.volume, args.backend_id,
-              record["image_id"], checks._source_hashes(selected))
-    if args.apply and control.read_bytes(relative + "terminal.json", optional=True) is not None:
+    replay = args.apply and control.read_bytes(relative + "terminal.json", optional=True) is not None
+    original = (record, args.attempt, control.project, control.volume, args.backend_id,
+                record["image_id"], checks._source_hashes(selected))
+    if args.interrupted_observer:
+        validate_interrupted_receipt(*original, replay=replay)
+        if not replay:
+            require_observer_exit(record["host_observer"])
+    else:
+        validate_receipt(*original)
+    if replay:
         print(json.dumps({"applied": True, **confirm_completion(control, args, raw)}, sort_keys=True))
         return
     iteration = control.read_bytes("iteration/current.json")
@@ -380,7 +403,7 @@ def run(args):
     observer = None
     if args.interrupted_observer:
         observer = dict(host=host_inactive(selected), source_root=str(selected),
-                        boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+                        boot=record["host_observer"]["boot_id"])
     code = guest_code()
     pin = dict(attempt=args.attempt, original_sha256=sha(raw), iteration_sha256=sha(iteration),
                started_at=record["started_at"], lease_inode=lease, services=services, owner=owner,

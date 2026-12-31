@@ -266,7 +266,8 @@ class RecipeDispatch(unittest.TestCase):
 class InterruptedObserver(unittest.TestCase):
     def setUp(self):
         self.token = "a" * 32
-        self.hashes = {recovery.HARNESS: "1" * 64, recovery.DISPATCH: "2" * 64}
+        self.hashes = {recovery.HARNESS: sha(Path(recovery.checks.__file__).read_bytes()),
+                       recovery.DISPATCH: "2" * 64}
         inputs = dict(scope="microlab-runner-contracts", commands=[recovery.COMMAND],
                       container_id="b" * 12, image_id="sha256:" + "5" * 64,
                       diagnostic_source_admission=None, runtime_qualification="NOT VERIFIED",
@@ -275,13 +276,14 @@ class InterruptedObserver(unittest.TestCase):
                             attempt=self.token, state="running", compose_project="project",
                             control_volume="volume", helper_container="fullmag-control-" + self.token,
                             qualification="source tests only", build_data_qualification="NOT VERIFIED",
-                            inputs=inputs, started_at=2000, attempt_limit=256,
+                            inputs=inputs, host_observer=recovery.checks.microlab_observer(),
+                            started_at=2000, attempt_limit=256,
                             log_byte_limit=33554432, minimum_free_bytes=34359738368,
                             filesystem_before={"available_bytes": 100000000000}, **inputs)
 
-    def verify(self, receipt):
+    def verify(self, receipt, *, replay=False):
         recovery.validate_interrupted_receipt(receipt, self.token, "project", "volume", "b" * 64,
-                                              "sha256:" + "5" * 64, self.hashes)
+                                              "sha256:" + "5" * 64, self.hashes, replay=replay)
 
     def test_running_receipt_is_only_an_unknown_result(self):
         self.verify(self.receipt)
@@ -303,6 +305,64 @@ class InterruptedObserver(unittest.TestCase):
         record["inputs"]["commands"] = [["true"]]
         with self.assertRaises(BuildControlError):
             self.verify(record)
+
+    def test_requires_original_boot_pid_namespace_and_verified_guest_script(self):
+        for field in ("boot_id", "pid_namespace", "script_sha256", "pid"):
+            with self.subTest(field=field), self.assertRaises(BuildControlError):
+                record = copy.deepcopy(self.receipt)
+                record["host_observer"][field] = "changed"
+                self.verify(record)
+        unbound = dict(self.receipt)
+        del unbound["host_observer"]
+        with self.assertRaises(BuildControlError):
+            self.verify(unbound)
+        self.verify(unbound, replay=True)  # Only an already published result can be acknowledged.
+        self.hashes[recovery.HARNESS] = "0" * 64
+        with self.assertRaises(BuildControlError):
+            self.verify(self.receipt)
+
+    def test_hidden_or_live_original_observer_blocks_recovery(self):
+        observer = self.receipt["host_observer"]
+        with self.assertRaises(BuildControlError):
+            recovery.require_observer_exit(observer)
+        with patch.object(os, "pidfd_open", side_effect=PermissionError, create=True):
+            with self.assertRaises(BuildControlError):
+                recovery.require_observer_exit(observer)
+        with patch.object(os, "pidfd_open", side_effect=ProcessLookupError, create=True) as lookup:
+            recovery.require_observer_exit(observer)
+            lookup.assert_called_once_with(os.getpid())
+
+    def test_late_exec_cannot_start_after_interrupted_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt = root / "verification" / "attempts" / self.token
+            attempt.mkdir(parents=True)
+            active, receipt = root / "active", attempt / "receipt.json"
+            active.write_text(self.token + "\n")
+            receipt.write_bytes(canonical(self.receipt))
+            check = recovery.checks.CHECK_SCRIPT.replace("pathlib.Path('/build')", f"pathlib.Path({directory!r})")
+            check = check.replace("pathlib.Path('/opt/fullmag/control')", f"pathlib.Path({directory!r})")
+            check = check.replace("cwd='/opt/fullmag/source'", "cwd=str(root)")
+
+            def invoke():
+                return subprocess.run(
+                    [sys.executable, "-IB", "-c", check, "--microlab-attempt", self.token,
+                     sys.executable, "-IB", "-c", "print('command ran')"],
+                    env={"CARGO_HOME": "/build/cargo"}, text=True, capture_output=True, timeout=5)
+
+            ok = invoke()
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout.strip(), "command ran")
+            for marker, changed in ((active, b"different\n"), (receipt, recovery.failed_receipt(
+                    canonical(self.receipt), "d" * 64)), (attempt / "terminal.json", b"{}")):
+                with self.subTest(marker=marker.name):
+                    marker.write_bytes(changed)
+                    stopped = invoke()
+                    self.assertNotEqual(stopped.returncode, 0)
+                    self.assertIn("inactive MicroLab verification", stopped.stderr)
+                    self.assertNotIn("command ran", stopped.stdout)
+                    active.write_text(self.token + "\n")
+                    receipt.write_bytes(canonical(self.receipt))
 
     def test_host_scan_resolves_nested_relative_source(self):
         with tempfile.TemporaryDirectory() as directory:
