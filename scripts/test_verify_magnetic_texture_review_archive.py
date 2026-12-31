@@ -37,7 +37,7 @@ def records():
     ]
 
 
-def archive_for(session_id, scene):
+def archive_for(session_id, scene, script="# Scene μ\n"):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("manifest/session.json", json.dumps({
@@ -46,6 +46,7 @@ def archive_for(session_id, scene):
             "session": {"session_id": session_id}, "scene_document": scene,
             "live_state": None, "scalar_rows": [], "latest_fields": {}}))
         archive.writestr("project/scene_document.json", json.dumps(scene))
+        archive.writestr("project/main.py", script)
     return buffer.getvalue()
 
 
@@ -59,6 +60,9 @@ class FakeAPI:
         self.writes = []
         self.bad_manifest = False
         self.bad_import_epoch = False
+        self.sync_result = {"written": True, "written_to": "script", "source": "# Scene μ\n",
+                            "bytes_written": len("# Scene μ\n".encode()), "scene_revision": 4}
+        self.archived_script = "# Scene μ\n"
         self.changed_source = False
 
     def request(self, path, *, body=None, scope=None):
@@ -110,11 +114,16 @@ class FakeAPI:
             self.writes.append(("scene", body))
             self.scene[sid] = {**copy.deepcopy(body["scene"]), "revision": 1}
             return {"scene_revision": 1}
+        if path.endswith("/model/syncs"):
+            assert sid == "target" and body == {"expected_scene_revision": self.scene[sid]["revision"]}
+            self.writes.append(("sync", body))
+            return self.sync_result
         if path.endswith("/persistence/exports"):
+            assert self.writes[-1][0] == "sync", "A new scene has no readable Python file before sync"
             assert sid == "target" and body["profile"] == "compact"
             self.writes.append(("export", body))
             scene = {**self.scene[sid], "analysis": {"postprocessing_definitions": self.defs[sid]}}
-            raw = archive_for(sid, scene)
+            raw = archive_for(sid, scene, self.archived_script)
             return {"session_id": sid, "profile": "compact", "size_bytes": len(raw),
                     "fms_base64": base64.b64encode(raw).decode()}
         if path.endswith("/persistence/imports"):
@@ -141,12 +150,28 @@ class ReviewArchiveTests(unittest.TestCase):
                                     lambda event, **values: events.append((event, values)))
             self.assertTrue(archive.is_file())
         self.assertEqual([kind for kind, _ in api.writes],
-                         ["create", "scene", "definition", "definition", "definition", "export", "import"])
+                         ["create", "scene", "definition", "definition", "definition", "sync", "export", "import"])
         self.assertEqual(api.owners["source"], SOURCE)
         self.assertEqual(events[-1][0], "verified")
         self.assertFalse(events[-1][1]["field_restored"])
         self.assertFalse(events[-1][1]["ui_rebound"])
         self.assertTrue(events[-1][1]["changed_proof_rejected"])
+
+    def test_rejects_stale_missing_or_mismatched_script_before_import(self):
+        for mismatch in ({"written": False}, {"scene_revision": 3}, {"written_to": "export_copy"},
+                         {"bytes_written": 1}, {"source": ""}, {"source": None}, {}):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as tmp:
+                api = FakeAPI()
+                api.sync_result.update(mismatch)
+                if not mismatch:
+                    api.archived_script = "# stale\n"
+                archive = Path(tmp) / "review.fms"
+                with self.assertRaisesRegex(ValueError, "script"):
+                    verify.verify_roundtrip(api, SOURCE, "run-source", archive, lambda *args, **kw: None)
+                writes = [kind for kind, _ in api.writes]
+                self.assertEqual("export" in writes, not mismatch)
+                self.assertNotIn("import", writes)
+                self.assertFalse(archive.exists())
 
     def test_nondefault_source_and_epoch_guard(self):
         for changed in (None, "source", "default"):
@@ -222,7 +247,7 @@ class ReviewArchiveTests(unittest.TestCase):
         scene = {"analysis": {"postprocessing_definitions": records()}}
         expected = verify.texture_records(scene, True)
         with self.assertRaisesRegex(ValueError, "identity"):
-            verify.inspect_compact(archive_for("other", scene), "target", expected)
+            verify.inspect_compact(archive_for("other", scene), "target", expected, b"# test")
 
     def test_output_is_exclusive(self):
         with tempfile.TemporaryDirectory() as tmp:

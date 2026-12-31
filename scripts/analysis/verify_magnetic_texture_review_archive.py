@@ -2,8 +2,9 @@
 
 Requires an explicitly scoped, completed source session with a saved
 workspace, track selection and analysis recipe. Creates one non-current slot,
-copies the authored scene, exports compact FMS and imports it into that same
-slot. The default session stays pinned even when the source is another tab.
+copies the authored scene, syncs its Python source, exports compact FMS
+and imports it into that same slot. The default session stays pinned even
+when the source is another tab.
 No Solve, activation, deletion or import into the source is performed.
 
 Compact FMS deliberately omits solver fields. This verifies scene registry
@@ -110,7 +111,7 @@ def texture_records(scene, require_source=False):
     return selected
 
 
-def inspect_compact(raw, owner_id, expected):
+def inspect_compact(raw, owner_id, expected, script):
     require(len(raw) <= MAX_ARCHIVE_BYTES, "Archive exceeds verification limit")
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         infos = z.infolist()
@@ -132,7 +133,9 @@ def inspect_compact(raw, owner_id, expected):
         scene = json.loads(z.read("project/scene_document.json"))
         require(scene == snapshot.get("scene_document"), "Archived scene and snapshot differ")
         require(texture_records(scene, True) == expected, "Archived texture registry differs")
-        return {"sha256": sha(raw), "bytes": len(raw), "session_id": owner_id}
+        require("project/main.py" in z.namelist() and z.read("project/main.py") == script,
+                "Archived script differs from the synchronized scene")
+        return {"sha256": sha(raw), "bytes": len(raw), "session_id": owner_id, "script_sha256": sha(script)}
 
 
 def safe_output(path):
@@ -325,17 +328,27 @@ def verify_roundtrip(api, owner, run_id, archive_path, journal):
     api.request(CURRENT + "/model/transactions", scope=target_scope, body={
         "kind": "replace_scene", "base_revision": 0, "scene": {k:v for k,v in scene.items() if k != "analysis"}})
     copy_records(api, target, expected)
-    _, target_registry = read_state(api, target)
+    target_scene, target_registry = read_state(api, target)
     target_records = texture_records(target_registry, True)
     require(without_revisions(target_records) == without_revisions(expected), "Copied registry differs")
     checked_status(api, target)
+    # A new scene-only slot has no Python file. Render the committed revision
+    # after copying all definitions, exclusively in this never-solved slot.
+    revision = target_scene["revision"]
+    sync = api.request(CURRENT + "/model/syncs", scope=target_scope,
+                       body={"expected_scene_revision": revision})
+    script = sync.get("source")
+    require(sync.get("written") is True and sync.get("written_to") == "script"
+            and sync.get("scene_revision") == revision and isinstance(script, str) and script.strip()
+            and sync.get("bytes_written") == len(script.encode()), "Invalid script sync for copied scene")
+    require(read_state(api, target) == (target_scene, target_registry), "Scene changed during script sync")
     exported = api.request(CURRENT + "/persistence/exports", scope=target_scope,
                            body={"profile": "compact", "name": name, "save_to_source": False})
     require(exported.get("session_id") == target_id and exported.get("profile") == "compact",
             "Export belongs to another slot")
     raw = base64.b64decode(exported["fms_base64"], validate=True)
     require(exported.get("size_bytes") == len(raw), "Export size differs")
-    archive = inspect_compact(raw, target_id, target_records)
+    archive = inspect_compact(raw, target_id, target_records, script.encode())
     write_new(archive_path, raw)
     journal("archive_verified", **archive)
     # Revalidate both ownership and target epoch immediately before import.
