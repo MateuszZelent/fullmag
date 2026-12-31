@@ -130,9 +130,13 @@ def metadata_volume(binding, role, *, create):
     label = role + "-v1-" + key
     names = _capture([*argv, "volume", "ls", "--format", "{{.Name}}"]).splitlines()
     if name not in names:
+        # The selected graph may have changed while the coordinator replied.
+        binding.recheck()
+        if endpoint != binding.endpoint:
+            _require(_store(endpoint) == (argv, graph, store_id), "coordinator store changed")
+        _require(_socket_identity(socket, podman=True) == pinned, "coordinator endpoint replaced")
         if not create:
             return None
-        _require(_socket_identity(socket, podman=True) == pinned, "coordinator endpoint replaced")
         _capture([*argv, "volume", "create", "--ignore", "--driver", "local", "--label",
                   f"{LABEL}={label}", name])
     rows = _json([*argv, "volume", "inspect", name])

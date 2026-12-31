@@ -91,6 +91,20 @@ class AdmissionPolicyTests(AdmissionFixture):
 
 @unittest.skipUnless(os.name == "posix", "Podman journal reservations require POSIX ownership and flock")
 class AdmissionTests(AdmissionFixture):
+    def test_missing_coordinator_checks_both_stores_before_return_or_create(self):
+        self.binding.endpoint = "unix://" + str(self.root / "other.sock")
+        self.binding.recheck.side_effect = disk.BudgetError("selection changed")
+        primary = self.root / "primary.sock"
+        for create in (False, True):
+            with patch.object(admission, "storage_dotenv", return_value={}), \
+                    patch.object(admission, "podman_socket", return_value=primary), \
+                    patch.object(admission, "_socket_identity", return_value=(1, 2)), \
+                    patch.object(admission, "_store", return_value=(["podman"], self.root, self.binding.store_sha256)), \
+                    patch.object(admission, "_capture", side_effect=["fs", "", AssertionError]) as capture:
+                with self.assertRaisesRegex(disk.BudgetError, "selection changed"):
+                    admission.metadata_volume(self.binding, "disk-budget", create=create)
+                self.assertEqual(capture.call_count, 2)
+
     def test_two_parallel_graph_reads_reject_a_changed_store_before_any_volume_operation(self):
         import threading
         primary = self.root / "primary.sock"
