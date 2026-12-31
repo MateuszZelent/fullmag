@@ -588,6 +588,62 @@ class HostTests(unittest.TestCase):
         self.assertEqual(attached[0]["subpath"], prefix)
         self.assertEqual(consumers[0]["subpath"], "")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Docker Desktop WSL")
+    def test_reader_requires_the_same_registered_wsl_directory_and_desktop_engine(self):
+        import hashlib
+        import docker_dev_host as dev
+        import docker_engine_inventory as engine
+        import docker_storage_inventory as host
+
+        row, doc, identities = _managed_reader()
+        mount = doc["Mounts"][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp).resolve() / "checkout"
+            source.mkdir()
+            identities["fullmag-master"]["source_root"] = str(source)
+            token = hashlib.sha256(os.fsencode(source)).hexdigest()
+            base = source.parent / "aliases"
+            alias = base / "Ubuntu2" / token
+            alias.parent.mkdir(parents=True)
+            prefix = "/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/"
+            mount["Source"] = original = prefix + "Ubuntu2/" + token
+            binding = SimpleNamespace(engine="docker", windows_desktop_id="desktop-engine")
+            real_lstat = os.lstat
+
+            def observe(path, *args, **kwargs):
+                # The alias is a bind mount of source, not a symlink.
+                return real_lstat(source if Path(path) == alias else path, *args, **kwargs)
+
+            def eligible():
+                return host.reader(doc, identities, row["Name"], row["Mountpoint"], "packages")
+
+            with (patch.dict(os.environ, WSL_DISTRO_NAME="Ubuntu2"),
+                  patch.object(dev, "_LOCAL_WSL_BIND_MOUNT_ROOT", base),
+                  patch.object(engine, "current_engine", return_value=binding)):
+                self.assertFalse(eligible())  # missing
+                alias.mkdir()
+                self.assertFalse(eligible())  # stale inode
+                with patch("os.lstat", side_effect=observe):
+                    self.assertTrue(eligible())
+                    for invalid in [prefix + "Ubuntu3/" + token, original + "/.", original + "/child",
+                                    prefix + "Ubuntu2/" + A, prefix + "Ubuntu2/../Ubuntu2/" + token]:
+                        with self.subTest(invalid=invalid):
+                            mount["Source"] = invalid
+                            self.assertFalse(eligible())
+                    mount["Source"] = original
+                    mount["RW"] = True
+                    self.assertFalse(eligible())
+                    mount["RW"] = False
+                    binding.windows_desktop_id = None
+                    self.assertFalse(eligible())
+                    binding.windows_desktop_id = "desktop-engine"
+                    binding.engine = "podman"
+                    self.assertFalse(eligible())
+                alias.rmdir()
+                alias.symlink_to(source, target_is_directory=True)
+                binding.engine = "docker"
+                self.assertFalse(eligible())
+
     def test_docker_volume_root_needs_the_exact_effective_subpath(self):
         import docker_storage_inventory as host
         row, doc, identities = _managed_reader()
