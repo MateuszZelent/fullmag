@@ -1,10 +1,12 @@
 """DEV shadow evidence never changes the package, its v1 key or its provenance."""
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -340,6 +342,228 @@ class ShadowTests(unittest.TestCase):
         with patch.object(shadow, "record", side_effect=OSError("disk full")):
             backend._record_dev_inputs_shadow(first[0], self.toolchain, None, first[1:], "published", ())
         self.assertFalse(self.report.exists())
+
+
+@unittest.skipUnless(os.name == "posix", "guest Git capture requires Linux pipes")
+class GitIndexReuseTests(unittest.TestCase):
+    """Run the real capture, store, startup and provenance paths with a tiny package."""
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
+
+    def capture(self):
+        return source.capture_live_source_manifest(self.repo, self.repo / ".git", self.build)
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.trace = io.StringIO()
+        stack.enter_context(redirect_stdout(self.trace))
+        stack.enter_context(redirect_stderr(self.trace))
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        unit = "a" * 64
+        store = self.root / "shared"
+        self.package = store / "groups" / unit
+        self.build = self.root / "build"
+        self.repo = self.root / "source"
+        self.control = self.root / "control/backend"
+        for path in (self.repo, self.build, self.package, self.control):
+            path.mkdir(parents=True)
+        self.receipt = self.package / "backend-build-receipt.json"
+        self.provenance = self.control / "runtime-provenance.json"
+        self.args = ["start", "--git-index-reuse", "--source-root", str(self.repo),
+                     "--git-common-root", str(self.repo / ".git"), "--build-root", str(self.build)]
+        fixture = fixtures.BackendPackageTests()
+        self.toolchain = fixture._toolchain_fixture()
+        stack.enter_context(patch.dict(os.environ, {
+            "PATH": os.environ["PATH"], "FULLMAG_DEV_GIT_INDEX_REUSE": "1",
+            "FULLMAG_PRIVATE_GROUP_STORAGE": "group-volume-v1",
+            "FULLMAG_SESSION_STORAGE_PROFILE": "linux-native-v1",
+            "FULLMAG_DOCKER_ROLE": "backend", "FULLMAG_BACKEND_CARGO_PROFILE": "backend-dev",
+            "FULLMAG_BACKEND_CACHE_UNIT_KEY": unit, "FULLMAG_DEV_CUDA_ARCHITECTURES": "86-real",
+            "FULLMAG_RUNTIME_IMAGE_ID": "sha256:" + "6" * 64,
+            "FULLMAG_TOOLCHAIN_IMAGE_ID": self.toolchain["image_id"],
+            "FULLMAG_SHARED_BACKEND_STORE": str(store), "FULLMAG_SHARED_BACKEND_GROUP": "groups/" + unit,
+        }, clear=True))
+        stack.enter_context(patch.object(shared, "ROOT", store))
+        stack.enter_context(patch.object(backend, "PACKAGE_ROOT", self.package))
+        stack.enter_context(patch.object(backend, "BACKEND_CONTROL_ROOT", self.control))
+        stack.enter_context(patch.object(backend, "PROVENANCE_PATH", self.provenance))
+        stack.enter_context(patch.object(backend, "_toolchain_identity",
+                                         return_value=(self.toolchain["image_id"], self.toolchain)))
+        self.serve = stack.enter_context(patch.object(backend, "_serve", return_value=0))
+        self.git("init", "-q")
+        self.git("config", "user.email", "dev@example.invalid")
+        self.git("config", "user.name", "DEV")
+        self.main = self.repo / "main.rs"
+        self.main.write_bytes(b"fn main() {}\n")
+        (self.repo / "Cargo.toml").write_text('[workspace]\n[workspace.package]\nversion = "1.2.3"\n')
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.main.write_bytes(b"fn main() { run() }\n")
+        (self.repo / "run.rs").write_bytes(b"fn run() {}\n")
+
+        def assemble(args, build, candidate, jobs, toolchain, direct, **kwargs):
+            workspace = fixture._package_workspace(self.root)
+            records = fixture._copy_into_marked_candidate(workspace, candidate, self.package, build)
+            doc, raw = backend._read_json(args.manifest, "test capture")
+            capsule, native, _, live = backend._validate_live_manifest(doc)
+            with patch.object(backend, "_copy_package", return_value=records):
+                return backend._publish_completed_build(
+                    workspace, candidate, {**capsule, "_live_manifest_sha256": live}, native, digest(raw), None,
+                    backend.LIVE_SOURCE_MODE, toolchain, ["/usr/bin/make", "install-cli-dev"], "backend-dev",
+                    cuda_architectures="86-real")
+
+        with patch.object(backend, "_prepare_locked", side_effect=assemble):
+            self.assertEqual(backend.main(self.args), 0, self.trace.getvalue())
+        self.before = self.receipt.read_bytes()
+        self.original_provenance = self.provenance.read_bytes()
+        self.publisher = json.loads(self.before)
+        self.git("add", ".")
+        self.manifest = self.capture()
+        self.document = json.loads(self.manifest.read_bytes())
+        self.assertFalse(backend._package_matches_fresh_live_manifest(
+            self.publisher, self.manifest, self.toolchain, "backend-dev"))
+
+    def proof(self):
+        return shadow.index_proof(backend, self.manifest, self.toolchain, self.publisher, self.before)
+
+    def test_git_add_preserves_verified_publisher_and_records_both_snapshot_identities(self):
+        inode = (self.package / "bin/fullmag-api").stat().st_ino
+        with patch.object(backend, "_prepare_with_shared_package", side_effect=AssertionError("unexpected build")), \
+                patch.object(backend, "_rotate_package", side_effect=AssertionError("unexpected generation")):
+            self.assertEqual(backend.main(self.args), 0, self.trace.getvalue())
+        self.assertEqual(self.serve.call_count, 2)
+        self.assertEqual((self.package / "bin/fullmag-api").stat().st_ino, inode)
+        self.assertEqual(self.receipt.read_bytes(), self.before)
+        self.assertEqual(self.provenance.read_bytes(), self.original_provenance)
+        report = json.loads((self.control / "dev-git-index-launch-v1.json").read_bytes())
+        self.assertEqual(report["build_origin"]["raw_receipt_sha256"], digest(self.before))
+        self.assertEqual(report["build_origin"]["shared_canonical_sha256"], digest(shared.canonical(self.publisher)))
+        self.assertEqual(report["build_origin"]["snapshot"], self.publisher["source"]["source_snapshot_sha256"])
+        self.assertEqual(report["launch_binding"]["checkout_snapshot"], self.document["source_snapshot_sha256"])
+        self.assertNotEqual(report["launch_binding"]["checkout_snapshot"], report["build_origin"]["snapshot"])
+        self.assertNotEqual(report["launch_binding"]["consumer"]["strict_key"],
+                            self.publisher["shared_package"]["key"])
+        self.assertEqual(report["dev_inputs_v2"]["effective_sha256"],
+                         report["launch_binding"]["consumer"]["effective_sha256"])
+        self.assertEqual(report["staged_files"], 2)
+
+    def test_incomplete_provenance_never_authorizes_index_reuse(self):
+        self.assertIsNotNone(self.proof())
+        for data in (None, b"{", b'{"a":1,"a":2}', b'[]'):
+            with self.subTest(data=data):
+                if data is None:
+                    self.provenance.unlink()
+                else:
+                    self.provenance.write_bytes(data)
+                self.assertIsNone(self.proof())
+
+    def test_index_hit_is_local_opt_in_and_requires_exact_build_and_runtime_qualifiers(self):
+        self.assertIsNotNone(self.proof())
+        for key, value in (("FULLMAG_DEV_GIT_INDEX_REUSE", "0"), ("FULLMAG_BACKEND_CACHE_UNIT_KEY", "b" * 64),
+                           ("FULLMAG_RUNTIME_IMAGE_ID", "sha256:" + "3" * 64), ("RUSTFLAGS", "-Clto"),
+                           ("FULLMAG_DEV_CUDA_ARCHITECTURES", "89-real"), ("FULLMAG_BACKEND_CARGO_PROFILE", "release"),
+                           ("FULLMAG_SOURCE_SNAPSHOT_SHA256", self.document["source_snapshot_sha256"]),
+                           ("FULLMAG_LLG_RK45_CONFIGURATION_SHA256", "9" * 64), ("FULLMAG_BUILD_VERSION", "pinned"),
+                           ("FULLMAG_DOCKER_PREVIOUS_CONFIG_SHA256", "9" * 64),
+                           ("FULLMAG_ACCEPTED_REATTACH_REQUEST", "request"), ("FULLMAG_CONTAINER_RECOVERY_TEST", "1")):
+            with self.subTest(key=key), patch.dict(os.environ, {key: value}):
+                self.assertIsNone(self.proof())
+        with patch.dict(self.toolchain, {"dependency_manifest_sha256": "1" * 64}):
+            self.assertIsNone(self.proof())
+        for name in ("dev_git_index_origin", "unknown", "native_contracts", "operation"):
+            altered = dict(self.publisher)
+            if name == "dev_git_index_origin":
+                del altered[name]
+            else:
+                altered[name] = "unknown"
+            self.assertIsNone(shadow.index_proof(backend, self.manifest, self.toolchain,
+                                                 altered, backend._canonical(altered)))
+
+    def test_running_comparison_keeps_bound_evidence_and_does_not_replace_launch_reports(self):
+        import docker_dev_up as up
+        probe = up._SOURCE_PROBE.replace(repr(up.IMAGE_HELPER_SOURCES), "()")
+        probe = probe.replace("/opt/fullmag/source-git", str(self.repo / ".git"))
+        probe = probe.replace("/opt/fullmag/source", str(self.repo))
+        output = io.StringIO()
+        with patch.object(backend, "BUILD_ROOT", self.build), patch.object(sys, "path", list(sys.path)), \
+                redirect_stdout(output):
+            exec(compile(probe, "<running-source-probe>", "exec"), {})
+        self.assertTrue(json.loads(output.getvalue().split("FULLMAG_SOURCE_MATCH_V1:")[1])["matches"])
+        self.assertFalse((self.control / "dev-git-index-launch-v1.json").exists())
+        report = json.loads((self.control / "dev-git-index-comparison-v1.json").read_bytes())
+        self.assertEqual(report["launch_binding"]["phase"], "running-comparison")
+        self.assertIn("probe_pid", report["launch_binding"])
+        self.assertIn("capture_id", report["launch_binding"])
+        self.assertEqual(self.provenance.read_bytes(), self.original_provenance)
+        self.assertEqual(self.receipt.read_bytes(), self.before)
+
+    def test_codegen_and_build_version_keep_the_compiled_source_identity(self):
+        import build_version
+        import docker_dev_codegen as codegen
+        def execute(container, arguments, **options):
+            probe = arguments[2].replace("/build/codegen-source-probe", str(self.build / "probe"))
+            probe = probe.replace("/opt/fullmag/source-git", str(self.repo / ".git"))
+            probe = probe.replace("/opt/fullmag/source", str(self.repo))
+            output = io.TextIOWrapper(io.BytesIO())
+            with patch.object(sys, "argv", ["-c", *arguments[3:]]), patch.object(sys, "path", list(sys.path)), \
+                    redirect_stdout(output):
+                exec(compile(probe, "<codegen-probe>", "exec"), {})
+            return output.buffer.getvalue(), b""
+
+        with patch.object(codegen, "_exec", side_effect=execute):
+            source_probe, _ = codegen._probe_source("backend", "1" * 32, dev_index=True)
+            strict_probe, _ = codegen._probe_source("backend", "2" * 32)
+        provenance = json.loads(self.original_provenance)
+        binary = provenance["binary_hashes"]["fullmag-api"]
+        build, _, _ = codegen._validate_backend(self.publisher, provenance, digest(self.before),
+                                                digest(self.original_provenance) + ":" + binary)
+        self.assertFalse(codegen._source_matches(strict_probe, build))
+        self.assertTrue(codegen._dev_source_matches(source_probe, build, digest(self.before)))
+        self.assertEqual(source_probe["git_index"]["build_snapshot"], build["snapshot"])
+        self.assertEqual(source_probe["git_index"]["checkout_snapshot"], self.document["source_snapshot_sha256"])
+        def version(native):
+            path = self.root / "source-identity.json"
+            path.write_bytes(backend._canonical(native))
+            return build_version.build_version_record(self.repo, path, source_date_epoch="1800000000")
+        compiled = version(self.publisher["native_source_identity"])
+        staged = version(source_probe["native_source_identity"])
+        self.assertEqual(compiled["git_commit"], staged["git_commit"])
+        self.assertNotEqual(compiled["version"], staged["version"])
+        self.assertEqual(compiled["source_snapshot_sha256"], build["snapshot"])
+        self.assertEqual(self.provenance.read_bytes(), self.original_provenance)
+
+    def test_damaged_projection_and_recovery_profiles_never_permit_a_hit(self):
+        with patch.dict(os.environ, {"FULLMAG_ISOLATED_SNAPSHOT_START": "/state"}):
+            self.assertIsNone(self.proof())
+        with patch.dict(os.environ, {"FULLMAG_DEVELOPMENT_TERMINAL_OBSERVATION_STDIN": "1"}):
+            self.assertIsNone(self.proof())
+        for value in (None, {}, {"dev_inputs_v2": "unknown"}):
+            bad = {**self.publisher, "dev_git_index_origin": value}
+            self.assertIsNone(shadow.index_proof(backend, self.manifest, self.toolchain, bad, backend._canonical(bad)))
+        for field in ("unknown", "cargo_profile", "qualification", "binary_hashes", "execution_lanes"):
+            with self.subTest(field=field):
+                provenance = {**json.loads(self.original_provenance), field: "foreign"}
+                self.provenance.write_bytes(backend._canonical(provenance))
+                self.assertIsNone(self.proof())
+
+    def test_source_drift_during_second_capture_aborts_before_handoff(self):
+        capture = backend._capture_start_manifest
+        count = 0
+        def edit(*args):
+            nonlocal count
+            count += 1
+            if count == 2:
+                self.main.write_bytes(b"fn main() { changed() }\n")
+            return capture(*args)
+        with patch.object(backend, "_capture_start_manifest", side_effect=edit), \
+                patch.object(backend, "_prepare_with_shared_package", side_effect=AssertionError("unexpected build")):
+            self.assertEqual(backend.main(self.args), 2)
+        self.assertEqual(count, 2)
+        self.assertEqual(self.serve.call_count, 1)
+        self.assertEqual(self.provenance.read_bytes(), self.original_provenance)
+        self.assertEqual(self.receipt.read_bytes(), self.before)
 
 
 if __name__ == "__main__":

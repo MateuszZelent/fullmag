@@ -531,7 +531,7 @@ def _discover_group(args: argparse.Namespace) -> RetainedGroup | None:
     )
 
 
-_SOURCE_PROBE = r'''import hashlib,json
+_SOURCE_PROBE = r'''import hashlib,json,os
 from pathlib import Path
 
 helper_pairs = __IMAGE_HELPER_SOURCES__
@@ -578,6 +578,13 @@ with backend_dev._runtime_build_lock(backend_dev.BUILD_ROOT):
     matches = backend_dev._package_matches_fresh_live_manifest(
         receipt, manifest, toolchain, backend_dev.BACKEND_CARGO_PROFILE
     )
+    if not matches and os.environ.get("FULLMAG_DEV_GIT_INDEX_REUSE") == "1":
+        import backend_dev_inputs
+        matches = backend_dev_inputs.confirm_index_reuse(
+            backend_dev, manifest, toolchain, receipt, _receipt_bytes,
+            lambda: capture_live_source_manifest(
+                Path("/opt/fullmag/source"), Path("/opt/fullmag/source-git"), backend_dev.BUILD_ROOT),
+            running=True)
 print("FULLMAG_SOURCE_MATCH_V1:" + json.dumps({
     "matches": bool(matches),
     "image_helpers_match": True,
@@ -1236,6 +1243,8 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
         shared_gc_preview,
         retained_package_references,
         package_references,
+        retained_git_index_reuse,
+        git_index_reuse,
         restart_idle,
         resume,
     )
@@ -1256,12 +1265,19 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
     requested_preview = shared_gc_preview(retained_preview)
     retained_references = retained_package_references(group.document)
     requested_references = package_references(retained_references)
+    retained_index = retained_git_index_reuse(group.document)
+    requested_index = git_index_reuse(retained_index)
     if mode != "busy-unhealthy-backend":
         try:
             _build_inputs_match(group)
         except BuildInputDrift:
             _recreate_after_drift(group, args, drain=group.backend_running)
             return
+    if requested_index != retained_index:
+        if mode == "busy-unhealthy-backend":
+            raise DockerDevUpError("Cannot change Git index reuse on an unhealthy backend")
+        _recreate_after_drift(group, args, drain=group.backend_running)
+        return
     if requested_references != retained_references:
         if mode == "busy-unhealthy-backend":
             raise DockerDevUpError("Cannot change package references on an unhealthy backend")

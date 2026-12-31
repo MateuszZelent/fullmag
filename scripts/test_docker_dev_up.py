@@ -591,6 +591,19 @@ class DockerDevUpReconciliationTests(unittest.TestCase):
             resume.assert_not_called()
             recreate.assert_called_once()
 
+    def test_index_reuse_change_cannot_resume_a_strict_service(self):
+        group = _group(backend_running=False, frontend_running=False)
+        with patch.dict("os.environ", {"FULLMAG_DEV_GIT_INDEX_REUSE": "1"}), \
+                patch.object(docker_dev_up, "_discover_group", return_value=group), \
+                patch.object(docker_dev_up, "_build_inputs_match"), \
+                patch.object(docker_dev_up, "_script_output_mapping_matches", return_value=True), \
+                patch.object(docker_dev_up, "_image_helpers_match", return_value=True), \
+                patch.object(docker_dev_up, "_recreate_after_drift") as recreate, \
+                patch("docker_volume_dev.resume") as resume:
+            docker_dev_up.ensure_up(_args())
+            resume.assert_not_called()
+            recreate.assert_called_once()
+
     def test_shared_preview_never_resumes_an_applying_group(self):
         group = _group(backend_running=False, frontend_running=False)
         with patch.dict("os.environ", {"FULLMAG_DEV_SHARED_GC_PREVIEW": "1"}), \

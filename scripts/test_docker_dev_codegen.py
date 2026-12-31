@@ -343,6 +343,33 @@ def capture_live_source_manifest(source, git, root):
         self.assertFalse(codegen._source_matches({**probe, "source_snapshot_sha256": "t" * 64}, backend))
         self.assertFalse(codegen._source_matches({**probe, "native_source_identity": {"n": 2}}, backend))
 
+    def test_codegen_can_verify_a_guest_staging_proof_without_relabelling_the_binary(self):
+        receipt_sha = "1" * 64
+        native = {"source_snapshot_sha256": "a" * 64, "source_snapshot_dirty": True}
+        backend = {"commit": "e" * 40, "snapshot": "a" * 64, "source_digest": "b" * 64,
+                   "native": native, "worktree_state": "dirty"}
+        doc = {"schema": "fullmag.docker-backend-live-source.v1", "resolved_commit": "e" * 40,
+               "source_snapshot_sha256": "c" * 64, "source_digest": "d" * 64,
+               "native_source_identity": {**native, "source_snapshot_sha256": "c" * 64}}
+        binding = {"schema": "fullmag.dev-git-index.v1", "receipt_sha256": receipt_sha,
+                   "build_snapshot": backend["snapshot"], "checkout_snapshot": doc["source_snapshot_sha256"],
+                   "manifest_sha256": codegen._sha256(codegen._canonical_json(doc))}
+        observed = codegen._canonical_json({"manifest": doc, "git_index": binding})
+        with mock.patch.object(codegen, "_exec", return_value=(observed, b"")):
+            with self.assertRaises(codegen.CodegenError):
+                codegen._probe_source("id", "abcd")
+            probe, _ = codegen._probe_source("id", "abcd", dev_index=True)
+        self.assertFalse(codegen._source_matches(probe, backend))
+        self.assertTrue(codegen._dev_source_matches(probe, backend, receipt_sha))
+        self.assertFalse(codegen._dev_source_matches(probe, backend, "2" * 64))
+        self.assertFalse(codegen._dev_source_matches({**probe, "source_digest": "3" * 64}, backend, receipt_sha))
+        self.assertFalse(codegen._dev_source_matches(probe, {**backend, "snapshot": "f" * 64}, receipt_sha))
+        proof = codegen._build_proof("project", "b", "f", probe, backend, receipt_sha,
+                                     "4" * 64, "5" * 64, b"{}", b"")
+        self.assertEqual(proof["source_identity"]["source_snapshot_sha256"], backend["snapshot"])
+        self.assertEqual(proof["source_identity"]["source_digest"], backend["source_digest"])
+        self.assertEqual(proof["git_index"]["checkout_snapshot"], doc["source_snapshot_sha256"])
+
     def test_source_probe_uses_backend_module_root(self) -> None:
         self.assertIn('sys.path.insert(0, "/opt/fullmag")', codegen.SOURCE_PROBE_SCRIPT)
 

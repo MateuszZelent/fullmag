@@ -309,7 +309,8 @@ class LegacyFrontendRecoveryTests(unittest.TestCase):
             self.assertEqual(doc['services']['backend'], before['services']['backend'])
             self.assertEqual(doc['services']['frontend']['image'], frontend_image)
             self.assertEqual(doc['services']['frontend']['mem_limit'], str(8 * 1024**3))
-            self.assertIn(dev._FRONTEND_OWNER_TMPFS + ':rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700',
+            flags = ('mode=0700,U,notmpcopyup' if fault == 'podman-health' else 'uid=65532,gid=65532,mode=0700')
+            self.assertIn(dev._FRONTEND_OWNER_TMPFS + ':rw,nosuid,nodev,noexec,size=1m,' + flags,
                           doc['services']['frontend']['tmpfs'])
             recreated.append(copy.deepcopy(doc))
             if fault == 'unknown-recreate':
@@ -324,6 +325,17 @@ class LegacyFrontendRecoveryTests(unittest.TestCase):
             return {'files': []}
 
         with ExitStack() as stack:
+            if fault == 'podman-health':
+                new_frontend['State']['Health']['Status'] = 'starting'
+                def ready(observed, expected):
+                    self.assertEqual(expected, new_frontend['Id'])
+                    new_frontend['State']['Health']['Status'] = 'healthy'
+                    return True
+                stack.enter_context(mock.patch.object(dev, 'container_engine', return_value='podman'))
+                check = stack.enter_context(mock.patch.object(dev, '_run_podman_healthcheck', side_effect=ready))
+                def wait(seconds):
+                    check.assert_called_once()
+                stack.enter_context(mock.patch.object(dev.time, 'sleep', side_effect=wait))
             # This retained Windows group uses the Docker-specific frontend tmpfs flags.
             stack.enter_context(mock.patch('docker_dev_host.container_settings',
                                            return_value={'FULLMAG_CONTAINER_ENGINE': 'docker'}))
@@ -354,8 +366,13 @@ class LegacyFrontendRecoveryTests(unittest.TestCase):
                 if fault is None:
                     raise
             stopped.assert_not_called()
+            if fault == 'podman-health':
+                check.assert_called_once()
         self.assertEqual(document, before)
         return writes, recreated, logger
+
+    def test_refresh_explicitly_triggers_pinned_podman_healthcheck(self):
+        self.run_legacy('podman-health')
 
     def test_legacy_recreation_uses_new_frontend_image_and_preserves_old_backend_and_active_scene(self):
         writes, recreated, logger = self.run_legacy()

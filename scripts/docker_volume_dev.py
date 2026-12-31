@@ -35,6 +35,7 @@ import docker_saved_authoring_generated as generated_authoring
 INCLUDE_UNTRACKED_ENV = "FULLMAG_DEV_INCLUDE_UNTRACKED"
 SHARED_PREVIEW_ENV = "FULLMAG_DEV_SHARED_GC_PREVIEW"
 PACKAGE_REFERENCES_ENV = "FULLMAG_DEV_PACKAGE_REFERENCES"
+GIT_INDEX_REUSE_ENV = "FULLMAG_DEV_GIT_INDEX_REUSE"
 _MAX_INCLUDE_UNTRACKED_FILES = 10000
 _MAX_INCLUDE_UNTRACKED_BYTES = 64 * 1024
 _CONTROL_NAMESPACE = re.compile(r"^namespaces/[0-9a-f]{32}$")
@@ -307,25 +308,51 @@ def _assert_post_build_removed_namespace_absent(metadata):
     for service in ("backend", "frontend"):
         item = absence.get(service)
         identifier = item.get("container_id") if isinstance(item, Mapping) else None
-        if not isinstance(identifier, str):
-            raise BuildControlError("Post-build continuation absence proof has no " + service + " ID")
-        inspected = docker_capture("inspect", identifier, allow_failure=True, timeout=60)
-        if inspected.returncode == 0:
-            raise BuildControlError("A removed post-build service ID is inspectable under the new lease")
-        detail = (inspected.stderr + inspected.stdout).decode("utf-8", "replace")
-        if re.search(
-            r"(?:no such object|no such container):\s*" + re.escape(identifier) + r"(?:\s|$)",
-            detail,
-            re.IGNORECASE,
-        ) is None:
-            raise BuildControlError("Docker did not confirm removed " + service + " absence under the new lease")
-        listed = docker_capture(
-            "ps", "--all", "--quiet", "--no-trunc", "--filter", "id=" + identifier,
-            timeout=60,
-        )
-        if listed.returncode or listed.stdout.decode("utf-8", "replace").split():
-            raise BuildControlError("Removed " + service + " ID is present under the new lease")
+        _removed_container_absence(identifier)
 
+
+def _removed_container_absence(identifier):
+    """Use identical engine proofs before and after the development lease changes."""
+    if not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{64}", identifier):
+        raise BuildControlError("Expected the full removed application container ID")
+    binding = current_engine()
+    podman = binding is not None and binding.engine == "podman"
+    if podman:
+        binding.recheck()
+        if bounded_capture(binding.native_argv("container", "exists", identifier), timeout=60).returncode != 1:
+            raise BuildControlError("Native Podman did not confirm the exact container absence")
+    command = ("container", "inspect") if podman else ("inspect",)
+    inspected = docker_capture(*command, identifier, allow_failure=True, timeout=60)
+    if inspected.returncode == 0:
+        raise BuildControlError("A retained app-container ID is still inspectable in Docker")
+    detail = (inspected.stderr + inspected.stdout).decode("utf-8", "replace")
+    not_found = re.search(
+        r"(?:no such object|no such container):\s*" + re.escape(identifier) + r"(?:\s|$)",
+        detail,
+        re.IGNORECASE,
+    )
+    if podman:
+        not_found = re.fullmatch(
+            r'Error response from daemon: no container with name or ID "' + identifier
+            + r'" found: no such container', inspected.stderr.decode("utf-8", "replace").strip())
+    if not_found is None:
+        raise BuildControlError("Docker inspect did not authoritatively confirm removed app-container absence")
+    absence_result = docker_capture(
+        "ps", "--all", "--quiet", "--no-trunc", "--filter", "id=" + identifier, timeout=60
+    )
+    if absence_result.returncode:
+        raise BuildControlError("Cannot verify removed app-container absence")
+    if absence_result.stdout.decode("utf-8", "replace").split():
+        raise BuildControlError("A retained app-container ID is still present in Docker")
+    return {
+        "container_id": identifier,
+        "inspect_returncode": inspected.returncode,
+        "inspect_output_sha256": hashlib.sha256(
+            inspected.stderr + inspected.stdout
+        ).hexdigest(),
+        "ps_returncode": absence_result.returncode,
+        "ps_output_sha256": hashlib.sha256(absence_result.stdout).hexdigest(),
+    }
 
 
 _PROCESS_RECEIPT_PROBE = """import json,pathlib,sys
@@ -630,7 +657,7 @@ def _validate_existing_operation_inputs(receipt, expected):
     required = (
         "source_root", "image_id", "source_project_id", "source_worktree_id",
         "source_checkout_kind", "gpu_access_requested", "device_access",
-        "gpu_preflight", "operator_probe_environment_schema", "shared_gc_preview", "package_references",
+        "gpu_preflight", "operator_probe_environment_schema", "shared_gc_preview", "package_references", "git_index_reuse",
         "operator_probe_environment", "operator_probe_environment_sha256",
     )
     for key in required:
@@ -2402,10 +2429,41 @@ def retained_shared_gc_preview(document):
     return flag == "1"
 
 
-def _cache_mode_inputs(preview, references):
+def git_index_reuse(retained=False):
+    mode = os.environ.get(GIT_INDEX_REUSE_ENV, "1" if retained else "0")
+    if mode not in ("0", "1"):
+        raise BuildControlError("DEV Git index reuse must be 0 or 1")
+    return mode == "1"
+
+
+def retained_git_index_reuse(document):
+    service = document.get("services", {}).get("backend", {})
+    flag = service.get("environment", {}).get(GIT_INDEX_REUSE_ENV)
+    command = service.get("command", [])
+    if (flag not in (None, "1") or not isinstance(command, list)
+            or command.count("--git-index-reuse") != int(flag == "1")):
+        raise BuildControlError("Retained Git index reuse differs from the start command")
+    return flag == "1"
+
+
+def _pin_git_index_reuse(backend, requested):
+    command = backend.get("command", [])
+    environment = backend.get("environment", {})
+    if GIT_INDEX_REUSE_ENV in environment or "--git-index-reuse" in command:
+        raise BuildControlError("Ambiguous DEV Git index reuse in rendered Compose")
+    if requested:
+        if (not isinstance(command, list) or not command or command[0] != "start"
+                or environment.get("FULLMAG_AUTO_CACHE_MAINTENANCE") != "1"):
+            raise BuildControlError("Git index reuse requires a managed DEV backend")
+        environment[GIT_INDEX_REUSE_ENV] = "1"
+        backend["command"] = command + ["--git-index-reuse"]
+
+
+def _cache_mode_inputs(preview, references, index_reuse=False):
     return {
         **({"shared_gc_preview": True} if preview else {}),
         **({"package_references": True} if references else {}),
+        **({"git_index_reuse": True} if index_reuse else {}),
     }
 
 
@@ -2413,9 +2471,11 @@ def _recovery_cache_inputs(args, document):
     """Pin retained or explicitly requested modes before removing any service."""
     args.retained_shared_preview = retained_shared_gc_preview(document)
     args.retained_package_references = retained_package_references(document)
+    args.retained_git_index_reuse = retained_git_index_reuse(document)
     return _cache_mode_inputs(
         shared_gc_preview(args.retained_shared_preview),
         package_references(args.retained_package_references),
+        git_index_reuse(args.retained_git_index_reuse),
     )
 
 
@@ -2491,6 +2551,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
     native_contracts = _native_contracts(getattr(args, "native_contract", None))
     preview = shared_gc_preview(getattr(args, "retained_shared_preview", False))
     references = package_references(getattr(args, "retained_package_references", False))
+    index_reuse = git_index_reuse(getattr(args, "retained_git_index_reuse", False))
     if retained_device_access is not None and retained_device_access not in ("cpu", "gpu"):
         raise BuildControlError("Retained device access must be cpu or gpu")
     retained_helper_source_binding = (
@@ -2725,7 +2786,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
     operation_inputs = {"source_root": str(selected), "image_id": image,
         **({'prepared_cancelled_fresh_admission': prepared_recovery_constraints} if prepared_recovery_constraints is not None else {}),
         **({"native_contracts": list(native_contracts)} if native_contracts else {}),
-        **_cache_mode_inputs(preview, references),
+        **_cache_mode_inputs(preview, references, index_reuse),
         "source_project_id": identity["project_id"],
         "source_worktree_id": identity["worktree_id"],
         "source_checkout_kind": identity["checkout_kind"],
@@ -3096,6 +3157,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
         _pin_native_contract_command(backend, native_contracts)
         _pin_shared_gc_preview(backend, preview)
         _pin_package_references(backend, references)
+        _pin_git_index_reuse(backend, index_reuse)
         service_source_groups = (
             (backend, _source_supplementary_groups(selected, git_common)),
             (frontend, _source_supplementary_groups(selected)),
@@ -3495,6 +3557,8 @@ def _wait_for_publication(control, operation, backend_id, *, timeout=None, publi
                 separate_make = False
             if handoff_seen:
                 operation["receipt"]["backend_package_cache_hit"] = "phase=start state=cache-hit" in logs
+                if "phase=start state=cache-hit reason=git-index" in logs:
+                    operation["receipt"]["backend_package_git_index_reuse"] = True
                 handoff_record = {"started_at": started_at, "log": logs}
                 if defer_handoff_log:
                     operation["_pending_handoff_log"] = handoff_record
@@ -7344,44 +7408,7 @@ def _validate_removed_recreation_proof(
     # start guard below still rejects every remaining group container.
     absence_proof = {}
     for service in ("backend", "frontend"):
-        binding = current_engine()
-        podman = binding is not None and binding.engine == "podman"
-        if podman:
-            binding.recheck()
-            if bounded_capture(binding.native_argv("container", "exists", ids[service]), timeout=60).returncode != 1:
-                raise BuildControlError("Native Podman did not confirm the exact container absence")
-        command = ("container", "inspect") if podman else ("inspect",)
-        inspected = docker_capture(*command, ids[service], allow_failure=True, timeout=60)
-        if inspected.returncode == 0:
-            raise BuildControlError("A retained app-container ID is still inspectable in Docker")
-        detail = (inspected.stderr + inspected.stdout).decode("utf-8", "replace")
-        not_found = re.search(
-            r"(?:no such object|no such container):\s*" + re.escape(ids[service]) + r"(?:\s|$)",
-            detail,
-            re.IGNORECASE,
-        )
-        if podman:
-            not_found = re.fullmatch(
-                r'Error response from daemon: no container with name or ID "' + ids[service]
-                + r'" found: no such container', inspected.stderr.decode("utf-8", "replace").strip())
-        if not_found is None:
-            raise BuildControlError("Docker inspect did not authoritatively confirm removed app-container absence")
-        absence_result = docker_capture(
-            "ps", "--all", "--quiet", "--no-trunc", "--filter", "id=" + ids[service], timeout=60
-        )
-        if absence_result.returncode:
-            raise BuildControlError("Cannot verify removed app-container absence")
-        if absence_result.stdout.decode("utf-8", "replace").split():
-            raise BuildControlError("A retained app-container ID is still present in Docker")
-        absence_proof[service] = {
-            "container_id": ids[service],
-            "inspect_returncode": inspected.returncode,
-            "inspect_output_sha256": hashlib.sha256(
-                inspected.stderr + inspected.stdout
-            ).hexdigest(),
-            "ps_returncode": absence_result.returncode,
-            "ps_output_sha256": hashlib.sha256(absence_result.stdout).hexdigest(),
-        }
+        absence_proof[service] = _removed_container_absence(ids[service])
 
     proof = {
         "schema": "fullmag.docker-removed-recreation-container.v1",
@@ -8102,11 +8129,14 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
     health_script = "import json,urllib.request\nwith urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5) as r:\n value=json.load(r)\n if r.status!=200 or value.get('status')!='ok' or value.get('active_session') is not False:raise RuntimeError('Frontend refresh requires an empty healthy API')\n print(json.dumps(value))"
     def source_matches(probe, backend_source, package):
         if frozen_context is None:
-            return codegen._source_matches(probe, backend_source)
+            return codegen._dev_source_matches(probe, backend_source, package_sha)
         from docker_volume_frontend_frozen_recovery import source_qualification
         source_qualification(control, frozen_context['request'], actual['backend'],
                              probe, backend_source, package['source'])
         return True
+    def probe_current_source():
+        return codegen._probe_source(ids['backend'], operation['receipt']['attempt'],
+                                     dev_index=frozen_context is None)
     def healthy_idle():
         if frozen_context is not None:
             value = backend_observation(ids['backend'])
@@ -8146,7 +8176,7 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
             backend_source, _, _ = codegen._validate_backend(package, provenance, package_sha, binary_provenance)
             source_probe = None
             if not recover_oom:
-                source_probe, _ = codegen._probe_source(ids['backend'], operation['receipt']['attempt'])
+                source_probe, _ = probe_current_source()
         except codegen.CodegenError as error:
             if error.reconciliation_required:
                 raise ControlOutcomeUnknown(str(error)) from error
@@ -8169,7 +8199,7 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
             raise BuildControlError('Owned frontend did not quiesce before refresh')
         healthy_idle()
         if not recover_oom:
-            source_probe, _ = codegen._probe_source(ids['backend'], operation['receipt']['attempt'])
+            source_probe, _ = probe_current_source()
             if not source_matches(source_probe, backend_source, package):
                 raise BuildControlError('Backend source changed after frontend quiescence')
         seeded, volume = _frontend(control, operation, selected, state, args.port, frontend_image)
@@ -8209,6 +8239,8 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
                 raise BuildControlError('New frontend exited; old cache and rollback configuration retained')
             if current['frontend']['State'].get('Health', {}).get('Status') == 'healthy':
                 break
+            if container_engine() == 'podman':
+                _run_podman_healthcheck(current['frontend'], frontend_id)
             time.sleep(3)
         else:
             raise BuildControlError('New frontend readiness timed out; exact resources retained')
@@ -8218,7 +8250,7 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
         again_package, again_provenance, again_sha, again_binary = codegen._backend_documents(ids['backend'])
         again_probe = None
         if not recover_oom:
-            again_probe, _ = codegen._probe_source(ids['backend'], operation['receipt']['attempt'])
+            again_probe, _ = probe_current_source()
         if (again_package != package or again_provenance != provenance or again_sha != package_sha
                 or again_binary != binary_provenance
                 or (not recover_oom and not source_matches(again_probe, backend_source, package))
@@ -9113,6 +9145,9 @@ def _retained_operation(
     else:
         retained_contracts = _retained_prepared_fresh_contracts(previous, document, prepared_fresh_archive)
     if not stop_after_drain and not retire_only:
+        args.retained_git_index_reuse = retained_git_index_reuse(document)
+        if not recreate_services and git_index_reuse(args.retained_git_index_reuse) != args.retained_git_index_reuse:
+            raise BuildControlError("Changing Git index reuse requires managed service recreation")
         args.retained_package_references = retained_package_references(document)
         if not recreate_services and package_references(args.retained_package_references) != args.retained_package_references:
             raise BuildControlError("Changing shared package references requires managed service recreation")

@@ -35,6 +35,33 @@ binaria i który checkout wybrał je do wykonania.
   Nie wolno zmieniać uprawnień wspólnego inode. Przed pierwszym zastąpieniem
   pliku musi powstać trwały zapis oryginalnego spisu.
 
+## Ograniczony wyjątek dla lokalnego indeksu DEV
+
+W profilu `linux-native-v1` grupa może jawnie włączyć
+`FULLMAG_DEV_GIT_INDEX_REUSE=1`. Zmiana trybu wymaga odpowiadającej jej
+konfiguracji usługi. Domyślna wartość dla nowej grupy to `0`.
+Wyjątek dotyczy tylko lokalnego producenta `direct-compose-build` z
+zachowanym `dev_git_index_origin`. Gdy rygor v1 odrzuci zmianę indeksu,
+druga kontrola dopuszcza wyłącznie rozpoznane przejście po pełnym dodaniu
+pliku do indeksu Git w ramach tego samego commita. Usunięcia, częściowe
+dodanie, zmiana treści, niepełny dowód lub obcy producent nie wystarczą.
+
+Przy zajętej blokadzie dwa odczyty źródeł muszą potwierdzić tę samą
+zmianę. Porównujemy także pełną wcześniejszą kapsułę, wejścia budowania,
+obrazy, cel CUDA i pochodzenie uruchomienia. Pamięć skrótów plików
+sprawdza urządzenie, inode, tryb, rozmiar, mtime i ctime z dokładnością
+dostępną na montowaniu. Zapis v1 bez tych danych jest pomijany.
+Brak lokalnego dowodu kieruje do zwykłej walidacji. Zmiana dowodu
+w trakcie potwierdzania zatrzymuje start.
+
+Przed wykonaniem powstaje `dev-git-index-launch-v1.json`. Sonda już
+działającej usługi zapisuje odrębny `dev-git-index-comparison-v1.json`.
+Oba wpisy wiążą oryginalnego producenta i nowy stan checkoutu. Skróty
+oraz wersja binariów pozostają przypisane producentowi. Zapis porównawczy
+`dev-inputs-shadow-v2.json` nadal nie daje prawa do startu. Wyjątek nie
+obejmuje odzyskiwania, wznowień, aktywacji przypiętych źródeł, profili
+natywnej kwalifikacji ani ponownego użycia pomiędzy grupami.
+
 ## Konsekwencje i wycofanie
 
 Część pełnych kompilacji pozostaje celowa. Przejście na nowy klucz

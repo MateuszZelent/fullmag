@@ -1130,6 +1130,22 @@ def _make_shadow_source_read_only(workspace: Path, expected: Mapping[str, Mappin
         os.chmod(directory, 0o555)
 
 
+def _sync_workspace_filesystem(workspace: Path) -> None:
+    """Flush just the build filesystem before publishing the ready marker."""
+    import ctypes
+
+    fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        syncfs = ctypes.CDLL(None, use_errno=True).syncfs
+        syncfs.argtypes = [ctypes.c_int]
+        syncfs.restype = ctypes.c_int
+        if syncfs(fd) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(workspace))
+    finally:
+        os.close(fd)
+
+
 def _sync_live_source_tree(
     source_root: Path,
     git_common_root: Path,
@@ -1187,8 +1203,8 @@ def _sync_live_source_tree(
 
     # Avoid thousands of sequential per-file fsync flushes on virtualized ext4
     # volumes: OWNER_MARKER is already persisted as "preparing" above, so one
-    # batched os.sync() before flipping it to "ready" preserves crash safety.
-    defer_file_sync = hasattr(os, "sync")
+    # batched syncfs() before flipping it to "ready" preserves crash safety.
+    defer_file_sync = sys.platform == "linux"
     ensured_target_dirs: set[Path] = set()
     mutated = 0
     copied_count = 0
@@ -1253,7 +1269,7 @@ def _sync_live_source_tree(
     _make_shadow_source_read_only(workspace, expected)
     if mutated > 0 and defer_file_sync:
         try:
-            os.sync()
+            _sync_workspace_filesystem(workspace)
         except OSError as error:
             _fail(f"cannot flush synchronized live source tree: {error}")
     _write_json(marker_path, {
@@ -1977,6 +1993,7 @@ def _write_json(path: Path, value: Mapping[str, Any], name: str) -> None:
         if not os.path.samestat(created, temporary.lstat()):
             _fail(f"temporary file changed while publishing {name}")
         os.replace(temporary, path)
+        _fsync_directory(parent, f"{name} parent")
     except OSError as error:
         try:
             if created is not None and os.path.samestat(created, temporary.lstat()):
@@ -6211,7 +6228,7 @@ def _shared_package_identity(manifest: Path, toolchain: Mapping[str, Any], archi
     # The commit and native snapshot are compiled into fullmag-build-info.
     # Never relabel a package from another commit as a newly compiled binary.
     helpers = {}
-    names = ("backend_dev.py", "backend_source.py", "backend_shared_store.py",
+    names = ("backend_dev.py", "backend_source.py", "backend_dev_inputs.py", "backend_shared_store.py",
              "backend_shared_recovery.py", "backend_group_cache_cleanup.py",
              "backend_package_profile.py", "backend_package_metrics.py", "backend_package_aliases.py")
     if required_native_contracts:
@@ -6312,6 +6329,8 @@ def _prepare_with_shared_package(
                 document, raw = _read_json(Path(args.manifest), "shared package consumer manifest", 64 * 1024 * 1024)
                 capsule, native, _, live_hash = _validate_live_manifest(document)
                 receipt = dict(producer)
+                # The local publisher proof never transfers with shared payloads.
+                receipt.pop("dev_git_index_origin", None)
                 receipt["operation"] = "direct-compose-cache-reuse"
                 receipt["source"] = {
                     "manifest_sha256": _sha256_bytes(raw), "source_mode": LIVE_SOURCE_MODE,
@@ -6360,6 +6379,9 @@ def _prepare_with_shared_package(
                     receipt, Path(args.manifest), toolchain, BACKEND_CARGO_PROFILE,
                     **({"required_native_contracts": required_contracts} if required_contracts else {})):
                     _fail("shared package producer receipt identity does not match its claimed source")
+                if _git_index_reuse() and not required_contracts:
+                    import backend_dev_inputs
+                    backend_dev_inputs.bind_index_origin(sys.modules[__name__], Path(args.manifest), receipt, identity)
                 _write_json(output / "backend-build-receipt.json", receipt, "shared package producer receipt")
                 package_aliases.transact(sys.modules[__name__], PACKAGE_ROOT, build_root, output, receipt)
                 entry.publish(alias, receipt)
@@ -6668,15 +6690,9 @@ def _capture_start_manifest(args: argparse.Namespace, build_root: Path) -> Path:
     return manifest
 
 
-def _publish_runtime_provenance(
-    output: Path, *, recovering: bool = False, previous: bytes | None = None
-) -> None:
-    """Publish the source identity consumed by runtime-service before exec."""
-
+def _runtime_provenance_record(output: Path, receipt: Mapping[str, Any], receipt_bytes: bytes) -> dict[str, Any]:
+    """Derive the exact runtime identity from the original publication."""
     receipt_path = output / "backend-build-receipt.json"
-    receipt, receipt_bytes = _read_json(
-        receipt_path, "backend build receipt", 8 * 1024 * 1024
-    )
     if receipt.get("schema") != RECEIPT_SCHEMA or receipt.get("state") != "succeeded":
         _fail("cannot publish runtime provenance from an unsuccessful build receipt")
     source = receipt.get("source")
@@ -6709,7 +6725,7 @@ def _publish_runtime_provenance(
         and record["path"].startswith("bin/")
         and isinstance(record.get("sha256"), str)
     }
-    provenance: dict[str, Any] = {
+    return {
         "schema": "fullmag.docker-all-image.v1",
         "state": "succeeded",
         "image_id": runtime_image_id,
@@ -6738,6 +6754,16 @@ def _publish_runtime_provenance(
         "backend_build_receipt_schema": receipt.get("schema"),
         "build_receipt_sha256": _sha256_bytes(receipt_bytes),
     }
+
+
+def _publish_runtime_provenance(
+    output: Path, *, recovering: bool = False, previous: bytes | None = None
+) -> None:
+    """Publish the source identity consumed by runtime-service before exec."""
+    receipt, receipt_bytes = _read_json(
+        output / "backend-build-receipt.json", "backend build receipt", 8 * 1024 * 1024
+    )
+    provenance = _runtime_provenance_record(output, receipt, receipt_bytes)
     if recovering and _snapshot_bound_provenance() != previous:
         _fail("runtime provenance changed since verifying the previous generation")
     if recovering and PROVENANCE_PATH in {
@@ -6942,21 +6968,30 @@ def _start(args: argparse.Namespace) -> int:
                 )
             elif _candidate_retirement_entries(control_root) != [promotion_spec.candidate]:
                 _fail("ready candidate staging changed before promotion")
-            if (
+            exact = (
                 promotion_spec is None
                 and previous_receipt is not None
                 and _package_matches_fresh_live_manifest(
                     previous_receipt[0], start_args.manifest, toolchain, cargo_profile,
                     **({"required_native_contracts": required_contracts} if required_contracts else {})
                 )
-            ):
-                _log_phase("start", "cache-hit", source="verified-package")
+            )
+            staged = False
+            if (not exact and promotion_spec is None and not ready_retirements and previous_receipt is not None
+                    and not required_contracts and group_storage and _git_index_reuse()):
+                import backend_dev_inputs
+                staged = backend_dev_inputs.confirm_index_reuse(
+                    sys.modules[__name__], start_args.manifest, toolchain, *previous_receipt[:2],
+                    lambda: _capture_start_manifest(args, build_root))
+            if exact or staged:
+                _log_phase("start", "cache-hit", **({"reason": "git-index"} if staged else {}))
                 provenance_before = _snapshot_bound_provenance()
                 provenance_publish_started = True
                 _publish_runtime_provenance(output, recovering=True, previous=provenance_before)
-                _record_dev_inputs_shadow(
-                    start_args.manifest, toolchain, previous_receipt, previous_receipt[:2],
-                    "cache-hit", required_contracts)
+                if exact:
+                    _record_dev_inputs_shadow(
+                        start_args.manifest, toolchain, previous_receipt, previous_receipt[:2],
+                        "cache-hit", required_contracts)
                 _log_phase("start", "handoff", cache="hit")
                 return _serve([])
             if promotion_spec is None:
@@ -7495,6 +7530,13 @@ def _serve(extra: list[str]) -> int:
     return 0
 
 
+def _git_index_reuse() -> bool:
+    value = os.environ.get("FULLMAG_DEV_GIT_INDEX_REUSE", "0")
+    if value not in ("0", "1"):
+        _fail("invalid DEV Git index reuse mode")
+    return value == "1"
+
+
 def _package_references() -> bool:
     value = os.environ.get("FULLMAG_DEV_PACKAGE_REFERENCES", "0")
     if value not in ("0", "1"):
@@ -7591,6 +7633,7 @@ def _parser() -> argparse.ArgumentParser:
     # truth.  Archive ``prepare``/``build`` keep their required manifest.
     start.add_argument("--preview-shared-gc", action="store_true")
     start.add_argument("--package-references", action="store_true")
+    start.add_argument("--git-index-reuse", action="store_true")
     start.add_argument("--manifest", type=Path)
     start.add_argument("--source-root", default=Path("/opt/fullmag/source"), type=Path)
     start.add_argument(
@@ -7632,6 +7675,8 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error(f"unexpected arguments for start: {' '.join(extra)}")
             if args.package_references != _package_references():
                 _fail("shared package references must match the pinned backend environment")
+            if args.git_index_reuse != _git_index_reuse():
+                _fail("DEV Git index reuse must match the pinned backend environment")
             if args.preview_shared_gc != _shared_gc_preview():
                 _fail("shared GC preview must match the pinned backend environment")
             return _start(args)

@@ -1,8 +1,8 @@
-"""Non-authoritative checkout comparison after a completed strict DEV v1 decision.
+"""DEV checkout observations and a separate, opt-in current-package staging check.
 
 A Git index edit and an edit to compiled inputs are different observations.
-Neither is permission to change what an existing executable reports. Keep one
-bounded group-local record, outside the package, store and runtime provenance.
+Neither is permission to change what an existing executable reports. The
+shadow report is diagnostic only and never consulted to authorize a hit.
 """
 from __future__ import annotations
 
@@ -14,10 +14,14 @@ import stat
 import tempfile
 
 import backend_shared_store as shared
+from backend_source import staged_paths
 
 
 SCHEMA = "fullmag.dev-inputs-shadow.v2"
 REPORT = "dev-inputs-shadow-v2.json"
+INDEX_SCHEMA = "fullmag.dev-git-index.v1"
+INDEX_LAUNCH = "dev-git-index-launch-v1.json"
+INDEX_COMPARISON = "dev-git-index-comparison-v1.json"
 LIMIT = 128 * 1024
 CODEC = {"raw": "exact-receipt-bytes-v1", "shared": "json-ascii-sorted-compact-no-lf-v1",
          "projection": "json-utf8-sorted-compact-lf-v2"}
@@ -138,6 +142,160 @@ def _project(b, capsule, native, identity, runtime_image, contracts):
         "presentation_sha256": _digest(presentation), "strict_key": shared.key_for(identity),
         "source_digest": capsule["source_digest"], "strict_reasons": sorted(blockers),
     }
+
+
+def _index_scope(b):
+    """Only an ordinary managed Linux DEV process may use this policy."""
+    unit = os.environ.get("FULLMAG_BACKEND_CACHE_UNIT_KEY", "")
+    runtime = os.environ.get("FULLMAG_RUNTIME_IMAGE_ID", "")
+    strict = ("FULLMAG_SOURCE_GIT_COMMIT", "FULLMAG_SOURCE_SNAPSHOT_SHA256", "FULLMAG_SOURCE_WORKTREE_STATE",
+              "FULLMAG_SOURCE_COMMIT", "FULLMAG_BUILD_VERSION", "FULLMAG_LLG_RK45_CONFIGURATION_SHA256",
+              "FULLMAG_DOCKER_PREVIOUS_CONFIG_SHA256", "FULLMAG_DEVELOPMENT_TERMINAL_OBSERVATION_STDIN",
+              *b.DEV_PREBUILT_DIRECTORIES)
+    if (not b._git_index_reuse() or not b.SHA256_RE.fullmatch(unit) or not b.IMAGE_RE.fullmatch(runtime)
+            or os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") != "group-volume-v1"
+            or os.environ.get("FULLMAG_SESSION_STORAGE_PROFILE") != "linux-native-v1"
+            or os.environ.get("FULLMAG_DOCKER_ROLE") != "backend"
+            or os.environ.get("FULLMAG_BACKEND_CARGO_PROFILE") != b.BACKEND_CARGO_PROFILE
+            or os.environ.get("FULLMAG_SHARED_BACKEND_STORE") != str(shared.ROOT)
+            or os.environ.get("FULLMAG_SHARED_BACKEND_GROUP") != "groups/" + unit
+            or any(key in os.environ for key in strict)
+            or any(key.startswith(("FULLMAG_CONTAINER_RECOVERY_", "FULLMAG_ACCEPTED_REATTACH_",
+                                   "FULLMAG_TERMINAL_OBSERVATION_", "FULLMAG_RUNTIME_UNCLAIMED_CANCELLATION_",
+                                   "FULLMAG_DOCKER_POST_BUILD_CONTINUATION", "FULLMAG_ISOLATED_SNAPSHOT_START",
+                                   "FULLMAG_RUNTIME_SERVICE_SOURCE_", "FULLMAG_QUALIFICATION_")) for key in os.environ)):
+        return None
+    return {"schema": INDEX_SCHEMA, "unit_key": unit, "runtime_image_id": runtime}
+
+
+def _index_projection(b, doc, identity, scope):
+    capsule, native, sparse, _ = b._validate_live_manifest(doc)
+    if (sparse or set(capsule) != CAPSULE_FIELDS or capsule["source_digest_sha256"] != doc["source_digest"]
+            or capsule["head_commit"] != doc["resolved_commit"] or capsule["manifest_filename"] != "manifest.json"
+            or capsule["repo_root"] != doc["source_root"] or capsule["git_common_dir"] != doc["git_common_dir"]
+            or capsule["dirty"] is not True or capsule["working_tree_dirty"] is not True
+            or native["source_snapshot_dirty"] is not True or native["ignored_non_runtime_dirty"] is not True
+            or native != identity["native_source_identity"] or "soname_aliases" in identity
+            or identity["build"]["package_profile"] != b.package_policy.baseline()
+            or identity["toolchain"]["image_id"] != os.environ.get("FULLMAG_TOOLCHAIN_IMAGE_ID")
+            or not b.DEV_CUDA_TARGET_RE.fullmatch(identity["build"]["cuda_architectures"] or "")
+            or any(isinstance(item, dict) and set(item) != {"type", "path", "pinned_commit"}
+                   for item in capsule["excluded"])):
+        return None
+    projection = _project(b, capsule, native, identity, scope["runtime_image_id"], ())
+    return None if projection["strict_reasons"] else projection
+
+
+def bind_index_origin(b, manifest, receipt, identity):
+    """Attach the producer's own projection only during direct publication."""
+    scope = _index_scope(b)
+    if not scope or "native_contracts" in receipt or not receipt["native_source_identity"]["source_snapshot_dirty"]:
+        return
+    doc, raw = b._read_json(manifest, "publisher source", 64 * 1024**2)
+    if (receipt["source"]["manifest_sha256"] != _sha(raw)
+            or receipt["source"]["live_manifest_sha256"] != doc["live_manifest_sha256"]
+            or receipt["source"]["source_digest"] != doc["source_digest"]
+            or receipt["native_source_identity"] != doc["native_source_identity"]):
+        b._fail("DEV Git index publisher capture changed")
+    projection = _index_projection(b, doc, identity, scope)
+    if projection is not None:
+        receipt["dev_git_index_origin"] = {**scope, "dev_inputs_v2": projection}
+
+
+def index_proof(b, manifest, toolchain, receipt, raw):
+    """Check a fully verified local publisher. Never a shared or recovery selector."""
+    scope = _index_scope(b)
+    if (not scope or receipt.get("operation") != "direct-compose-build"
+            or not isinstance(receipt.get("dev_git_index_origin"), dict)
+            or not isinstance(receipt["dev_git_index_origin"].get("dev_inputs_v2"), dict)
+            or not isinstance(receipt.get("source"), dict) or not isinstance(receipt.get("native_source_identity"), dict)
+            or receipt.get("qualification") != "NOT VERIFIED"
+            or set(receipt) != {"schema", "state", "operation", "qualification", "command", "source",
+                                "native_source_identity", "native_source_identity_sha256", "toolchain",
+                                "execution_lanes", "build", "artifacts", "shared_package", "dev_git_index_origin"}):
+        return None
+    doc, captured = b._read_json(manifest, "staged DEV source", 64 * 1024**2)
+    native = receipt["native_source_identity"]
+    fresh = doc["native_source_identity"]
+    if native == fresh:
+        return None
+    identity = b._shared_package_identity(manifest, toolchain, b._dev_cuda_architectures())
+    consumer = _index_projection(b, doc, identity, scope)
+    if not consumer:
+        return None
+    # Compare every actual v1 input, including future fields, against the
+    # publisher's unmodified v1 key. Only the two Git observations may differ.
+    inputs = {**identity, "native_source_identity": native}
+    binding = {"schema": shared.SCHEMA, "key": shared.key_for(inputs), "inputs": inputs, "reuse": "publisher"}
+    source = receipt["source"]
+    if (receipt["shared_package"] != binding or receipt["toolchain"] != toolchain
+            or receipt["command"] != ["/usr/bin/make", "install-cli-dev"]
+            or receipt["build"] != {**identity["build"], "make_log": "direct-backend-build.log"}
+            or set(source) != {"manifest_sha256", "source_mode", "source_snapshot_sha256", "source_digest",
+                               "runtime_source_digest", "resolved_commit", "live_manifest_sha256"}
+            or source["source_mode"] != b.LIVE_SOURCE_MODE or source["resolved_commit"] != doc["resolved_commit"]
+            or source["runtime_source_digest"] != identity["runtime_source_digest"]):
+        return None
+    origin = read_origin(b, receipt, raw)
+    staged = staged_paths(native, fresh)
+    if not staged:
+        return None
+    # A newly tracked file moves out of included_untracked. Verify the exact
+    # former capsule digest too, including UI bytes, deletions and gitlink pins.
+    previously_untracked = {row["paths"][0] for row in native["git_status_porcelain_v1"]
+                            if row["status"] == "??"}
+    capsule = doc["source_manifest"]
+    prior_files = sorted(set(capsule["included_untracked"]) | previously_untracked)
+    prior_capsule = {**capsule, "included_untracked": prior_files, "source_digest": source["source_digest"]}
+    if b._source_manifest_digest(prior_capsule) != source["source_digest"]:
+        return None
+    producer = receipt["dev_git_index_origin"].get("dev_inputs_v2")
+    if (receipt["dev_git_index_origin"] != {**scope, "dev_inputs_v2": producer}
+            or producer != _project(b, prior_capsule, native, inputs, scope["runtime_image_id"], ())
+            or producer["strict_reasons"] or producer["components"] != consumer["components"]
+            or producer["presentation_sha256"] != consumer["presentation_sha256"]):
+        return None
+    try:
+        _, provenance = b._read_json(b.PROVENANCE_PATH, "current DEV provenance", 8 * 1024**2)
+    except b.BackendBuildError:
+        # An absent or unreadable local proof cannot authorize this shortcut.
+        # Leave the strict path (including its checks for unsafe files) intact.
+        return None
+    if provenance != b._canonical(b._runtime_provenance_record(b.PACKAGE_ROOT, receipt, raw)):
+        return None
+    if (b._sha256_file(manifest, "staged DEV capture", 64 * 1024**2)[0] != _sha(captured)
+            or b._sha256_file(b.PACKAGE_ROOT / "backend-build-receipt.json",
+                              "staged DEV receipt", 8 * 1024**2)[0] != origin["raw_receipt_sha256"]):
+        b._fail("DEV Git index capture or receipt changed")
+    return {**scope, "build_origin": origin, "dev_inputs_v2": producer, "staged_files": len(staged),
+            "capture": {"capture_id": doc["capture_id"], "manifest_sha256": _sha(captured)},
+            "launch_binding": {"checkout_commit": doc["resolved_commit"], "checkout_snapshot": fresh["source_snapshot_sha256"],
+                               "consumer": consumer, "v1_decision": "cache-miss"}}
+
+
+def confirm_index_reuse(b, manifest, toolchain, receipt, raw, recapture, *, running=False):
+    """Recheck under the group lock and persist the decision before relying on it."""
+    proof = index_proof(b, manifest, toolchain, receipt, raw)
+    if proof is None:
+        return False
+    initial = proof.pop("capture")
+    confirmed = index_proof(b, recapture(), toolchain, receipt, raw)
+    capture = confirmed.pop("capture") if confirmed else None
+    if confirmed != proof or capture["capture_id"] == initial["capture_id"]:
+        b._fail("DEV Git index proof changed during recapture")
+    phase = "running-comparison" if running else "before-exec"
+    proof["launch_binding"].update(phase=phase, **capture)
+    proof["launch_binding"]["probe_pid" if running else "launcher_pid"] = os.getpid()
+    path = b.BACKEND_CONTROL_ROOT / (INDEX_COMPARISON if running else INDEX_LAUNCH)
+    if path.exists() or path.is_symlink():
+        if shared.safe_path(path).st_nlink != 1:
+            b._fail("linked DEV Git index record")
+        previous, _ = b._read_json(path, "previous DEV Git index record", LIMIT)
+        if (previous.get("schema") != INDEX_SCHEMA or previous.get("unit_key") != proof["unit_key"]
+                or previous.pop("report_sha256", None) != _digest(previous)):
+            b._fail("unrecognized DEV Git index record")
+    _save(b, path, proof)
+    return True
 
 
 def _previous(b, path, unit, origin):

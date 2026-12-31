@@ -91,6 +91,20 @@ try:
         raw = stream.read(64 * 1024 * 1024 + 1)
     if len(raw) > 64 * 1024 * 1024:
         raise RuntimeError("live source manifest exceeds its bound")
+    if sys.argv[2:] == ["--dev-index"] and os.environ.get("FULLMAG_DEV_GIT_INDEX_REUSE") == "1":
+        import json
+        import backend_dev as b
+        import backend_dev_inputs as inputs
+        receipt, receipt_raw = b._read_json(b.PACKAGE_ROOT / "backend-build-receipt.json",
+                                           "codegen current receipt", 8 * 1024**2)
+        _, toolchain = b._toolchain_identity()
+        proof = inputs.index_proof(b, manifest, toolchain, receipt, receipt_raw)
+        if proof is not None:
+            binding = {"schema": inputs.INDEX_SCHEMA, "receipt_sha256": proof["build_origin"]["raw_receipt_sha256"],
+                       "build_snapshot": proof["build_origin"]["snapshot"],
+                       "checkout_snapshot": proof["launch_binding"]["checkout_snapshot"],
+                       "manifest_sha256": proof["capture"]["manifest_sha256"]}
+            raw = b._canonical({"manifest": json.loads(raw), "git_index": binding})
     sys.stdout.buffer.write(raw)
     sys.stdout.buffer.write(b"\n")
 finally:
@@ -970,14 +984,25 @@ def _validate_backend(receipt: Mapping[str, Any], provenance: Mapping[str, Any],
     }, provenance_sha, binary_sha
 
 
-def _probe_source(container: str, token: str) -> tuple[dict[str, Any], str]:
-    stdout, _ = _exec(container, ("/usr/local/bin/python3", "-c", SOURCE_PROBE_SCRIPT, token),
+def _probe_source(container: str, token: str, *, dev_index=False) -> tuple[dict[str, Any], str]:
+    arguments = ("--dev-index",) if dev_index else ()
+    stdout, _ = _exec(container, ("/usr/local/bin/python3", "-c", SOURCE_PROBE_SCRIPT, token, *arguments),
                       timeout=600, stdout_limit=MAX_OPENAPI_BYTES, stderr_limit=MAX_TOOL_OUTPUT_BYTES)
     document = _read_json_bytes(stdout, "live source identity probe", MAX_OPENAPI_BYTES)
+    binding = None
+    if dev_index and set(document) == {"manifest", "git_index"}:
+        binding = document["git_index"]
+        document = document["manifest"]
+        if not isinstance(binding, dict) or not isinstance(document, dict):
+            raise CodegenError("invalid DEV Git index probe")
+    if "git_index" in document:
+        raise CodegenError("unexpected Git index evidence inside the live manifest")
     if document.get("schema") != "fullmag.docker-backend-live-source.v1":
         raise CodegenError("live source probe returned an unsupported schema")
     if not isinstance(document.get("native_source_identity"), dict):
         raise CodegenError("live source probe has no native source identity")
+    if binding is not None:
+        document["git_index"] = binding
     return document, _sha256(stdout)
 
 
@@ -996,6 +1021,19 @@ def _source_matches(probe: Mapping[str, Any], backend: Mapping[str, Any]) -> boo
         and probe.get("source_snapshot_sha256") == backend["snapshot"]
         and dict(native) == backend["native"]
     )
+
+
+def _dev_source_matches(probe, backend, receipt_sha):
+    """Reserve staged-source compatibility for ordinary DEV readers."""
+    if "git_index" not in probe:
+        return _source_matches(probe, backend)
+    manifest = dict(probe)
+    binding = manifest.pop("git_index")
+    return (backend["worktree_state"] == "dirty" and probe.get("resolved_commit") == backend["commit"]
+            and probe["native_source_identity"].get("source_snapshot_dirty") is True
+            and binding == {"schema": "fullmag.dev-git-index.v1", "receipt_sha256": receipt_sha,
+                            "build_snapshot": backend["snapshot"], "checkout_snapshot": probe["source_snapshot_sha256"],
+                            "manifest_sha256": _sha256(_canonical_json(manifest))})
 
 
 def _frontend_source_digest(source: Path) -> tuple[str, dict[str, str]]:
@@ -1186,6 +1224,7 @@ def _build_proof(project: str, backend_id: str, frontend_id: str,
         "stderr_sha256": _sha256(stderr),
         "stderr_bytes": len(stderr),
         "source_probe_live_manifest_sha256": source_probe.get("live_manifest_sha256"),
+        **({"git_index": source_probe["git_index"]} if "git_index" in source_probe else {}),
     }
 
 
@@ -1225,11 +1264,11 @@ def run(repo_root: Path, source_root: Path | None) -> int:
         # generation.  It must not enter the durable deterministic receipt key.
         cleanup_state = "pending"
         phase = "source-probe-before"
-        probe_before, _ = _probe_source(backend_id, stage[:32])
+        probe_before, _ = _probe_source(backend_id, stage[:32], dev_index=True)
         phase = "backend-provenance"
         receipt, provenance, receipt_sha, provenance_and_binary = _backend_documents(backend_id)
         backend, provenance_sha, binary_sha = _validate_backend(receipt, provenance, receipt_sha, provenance_and_binary)
-        if not _source_matches(probe_before, backend):
+        if not _dev_source_matches(probe_before, backend, receipt_sha):
             raise CodegenError("backend package is stale relative to the mounted source")
         phase = "openapi-export"
         raw, api_stderr = _exec(backend_id, _api_openapi_export_arguments(),
@@ -1284,9 +1323,12 @@ def run(repo_root: Path, source_root: Path | None) -> int:
         if not isinstance(normalized_identity, Mapping) or normalized_identity.get("git_commit") != "generated-artifact":
             raise CodegenError("normalized OpenAPI identity was not canonicalized")
         phase = "source-probe-after"
-        probe_after, _ = _probe_source(backend_id, hashlib.sha256((stage + "-after").encode()).hexdigest()[:32])
+        probe_after, _ = _probe_source(backend_id, hashlib.sha256((stage + "-after").encode()).hexdigest()[:32],
+                                       dev_index=True)
         frontend_after_digest, frontend_after = _frontend_source_digest(selected)
-        if not _source_matches(probe_after, backend) or frontend_after_digest != frontend_input_digest or frontend_after != frontend_inputs:
+        if (not _dev_source_matches(probe_after, backend, receipt_sha)
+                or probe_after["native_source_identity"] != probe_before["native_source_identity"]
+                or frontend_after_digest != frontend_input_digest or frontend_after != frontend_inputs):
             raise CodegenError("source identity changed during OpenAPI codegen")
         outputs = {
             "openapi-v2.json": normalized_bytes,

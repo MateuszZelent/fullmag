@@ -96,6 +96,32 @@ class NativeContractIntegrationTests(unittest.TestCase):
             with self.assertRaises(volume.BuildControlError):
                 volume.retained_package_references(document)
 
+    def test_git_index_reuse_requires_an_explicit_matching_group_pin(self):
+        service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
+        document = {"services": {"backend": service}}
+        name = "FULLMAG_DEV_GIT_INDEX_REUSE"
+        with patch.dict(os.environ, {}, clear=True), patch.object(backend, "_start", return_value=0) as start:
+            self.assertFalse(volume.git_index_reuse())
+            self.assertFalse(volume.retained_git_index_reuse(document))
+            os.environ[name] = "typo"
+            with self.assertRaises(volume.BuildControlError):
+                volume.git_index_reuse()
+            os.environ[name] = "1"
+            self.assertEqual(backend.main(["start"]), 2)
+            start.assert_not_called()
+            volume._pin_git_index_reuse(service, volume.git_index_reuse())
+            self.assertTrue(volume.retained_git_index_reuse(document))
+            self.assertEqual(service["environment"][name], "1")
+            self.assertEqual(backend.main(service["command"]), 0)
+            start.assert_called_once()
+            os.environ.clear()
+            self.assertEqual(backend.main(service["command"]), 2)
+            self.assertTrue(volume.git_index_reuse(volume.retained_git_index_reuse(document)))
+            self.assertEqual(volume._recovery_cache_inputs(SimpleNamespace(), document), {"git_index_reuse": True})
+            service["environment"].pop(name)
+            with self.assertRaises(volume.BuildControlError):
+                volume.retained_git_index_reuse(document)
+
     def test_current_ungated_package_cannot_bypass_requested_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

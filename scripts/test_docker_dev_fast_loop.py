@@ -173,12 +173,20 @@ class LiveHashCacheTests(unittest.TestCase):
             (build_root / source.LIVE_MANIFEST_DIRNAME).mkdir()
             sources = build_root / "src"
             cache = source._LiveHashCache()
-            cache.observed = {"a.rs": [3, 7, "100644", "f" * 64], "gone.rs": [1, 1, "100644", "e" * 64]}
+            sources.mkdir()
+            for name in ("a.rs", "gone.rs"):
+                (sources / name).write_bytes(b"abc")
+                cache.hash(sources, name)
             source._save_live_hash_cache(build_root, sources, cache, {"a.rs"})
             self.assertEqual(
                 source._load_live_hash_cache(build_root, sources).known,
-                {"a.rs": [3, 7, "100644", "f" * 64]},
+                {"a.rs": cache.observed["a.rs"]},
             )
+            cache.observed["a.rs"] = [3, 7, "100644", "f" * 64]
+            source._save_live_hash_cache(build_root, sources, cache, {"a.rs"})
+            self.assertEqual(source._load_live_hash_cache(build_root, sources).known, {})
+            source._live_hash_cache_path(build_root).write_bytes(b"[]")
+            self.assertEqual(source._load_live_hash_cache(build_root, sources).known, {})
             self.assertEqual(source._load_live_hash_cache(build_root, build_root / "other").known, {})
             source._live_hash_cache_path(build_root).write_bytes(b"{not json")
             self.assertEqual(source._load_live_hash_cache(build_root, sources).known, {})
