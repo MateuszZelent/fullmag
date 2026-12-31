@@ -3,7 +3,7 @@
 
 - Status: implemented; FDM CPU and FDM CUDA lanes executable, not production-qualified
 - Owners: Fullmag core
-- Last updated: 2026-11-01
+- Last updated: 2026-12-22
 - Related ADRs:
   - `docs/adr/0001-physics-first-python-api.md`
 - Related specs:
@@ -487,6 +487,16 @@ the loop starts (`frozen_spins_cuda_direct_minimizer_unqualified`), because the
 native trial retraction does not consume the frozen reference. Heterogeneous
 cellwise material fields are rejected on CUDA as in the capability matrix.
 
+When no further step is possible (a zero metric gradient, an unrepresentable
+trial, or an exhausted Armijo search) and the accepted state satisfies an
+enabled torque criterion, PG-BB and NCG evaluate up to two fresh fields of that
+unchanged state and complete the three-sample torque confirmation. An energy
+criterion configured next to the torque criterion does not block this: the two
+criteria are independent (`0580`, section 3.4). The fresh evaluations are not
+accepted states, so they do not enter the 50-state plateau window, and the
+energy difference to a rejected trial is not a plateau. Torque above its
+tolerance keeps `numerical_stagnation` or the line-search error.
+
 ### 5.5 Multilayer FDM
 
 `FdmMultilayerPlanIR` carries the same relaxation control, but the multilayer
@@ -862,6 +872,13 @@ their status is taken from the existing CI `rust-contracts` job.
 | `single_precision_armijo_uses_bounded_energy_roundoff_budget` | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | FDM GPU FP32 | bounded $\varepsilon_E$ only in single precision |
 | `cpu_fdm_realization_follows_problem_soa_rejection` | `crates/fullmag-runner/src/relaxation/provenance.rs` | FDM CPU | SoA/AoS realization mapping from the recorded layout |
 | `total_energy_helpers_include_local_conservative_terms` | `crates/fullmag-engine/src/lib.rs` | FDM CPU | direct-minimizer energy matches full observables for anisotropy and magnetoelastic terms |
+
+`examples/validation/fdm_gpu_relax_stop_independence.py` is an executed device
+check, not a unit test. It runs single-grid PG-BB and NCG (FP64, FP32) and
+multilayer PG-BB (FP64) on the CUDA lane. A start with satisfied torque must
+converge with reason `torque` for no energy tolerance, $10^{-20}\ \mathrm{J}$,
+and $10^{-28}\ \mathrm{J}$; an FP64 start with torque above its tolerance must
+not converge.
 
 Not verified for this page: execution of the section 6 example, CPU/GPU parity
 of accepted states, FP32 qualification, and runtime final provenance of the

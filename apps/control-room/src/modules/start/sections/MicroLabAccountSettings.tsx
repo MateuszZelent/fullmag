@@ -101,12 +101,16 @@ function MicroLabProfileSettings({ client }: { readonly client: MicroLabClient }
         <span className="fm-start-account__toggle-copy">
           <span className="fm-start-account__label">Remember encrypted token on this host</span>
           <span className="fm-start-account__toggle-hint">
-            Available to trusted Fullmag builds for this Windows user.
+            {device?.host_token_saved
+              ? preferences.module_enabled
+                ? "To remove saved access, choose Forget saved host token."
+                : "Enable MicroLab to manage saved access."
+              : "Available to trusted Fullmag builds for this Windows user."}
           </span>
         </span>
         <Switch
           checked={preferences.remember_on_host}
-          disabled={pending}
+          disabled={pending || device?.host_token_saved}
           onCheckedChange={(remember_on_host) => void update({ remember_on_host })}
         />
       </label>
