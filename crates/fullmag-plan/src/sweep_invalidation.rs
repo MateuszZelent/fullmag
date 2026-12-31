@@ -407,6 +407,18 @@ pub fn expand_sweep_execution_dag_with_frequency_band_limit(
     loop_node: &SweepLoopNode,
     frequency_band_limit: Option<usize>,
 ) -> Result<ExpandedSweepDag, SweepPlanError> {
+    expand_sweep_execution_dag_for_pool(loop_node, frequency_band_limit, usize::MAX, false)
+}
+
+/// Bound the fan-out of a banded response before constructing all its shards.
+/// A pilot retains every coordinate for validation and sizing, but materializes
+/// tasks for the first visit only. The pool still validates its final selection.
+pub fn expand_sweep_execution_dag_for_pool(
+    loop_node: &SweepLoopNode,
+    frequency_band_limit: Option<usize>,
+    max_banded_tasks: usize,
+    pilot_only: bool,
+) -> Result<ExpandedSweepDag, SweepPlanError> {
     if frequency_band_limit == Some(0) {
         return Err(SweepPlanError::InvalidPolicy {
             sweep_id: loop_node.id.clone(),
@@ -440,7 +452,11 @@ pub fn expand_sweep_execution_dag_with_frequency_band_limit(
         &empty_prefix_coords,
         &empty_entry_preds,
         loop_node.compute_routing.as_ref(),
-        frequency_band_limit,
+        SweepExpansion {
+            frequency_band_limit,
+            max_banded_tasks,
+            pilot_only,
+        },
         false,
         &mut next_case_index,
         &mut cases,
@@ -1175,9 +1191,16 @@ pub fn slice_sweep_frequency_band(
     Ok(sliced)
 }
 
+#[derive(Clone, Copy)]
+struct SweepExpansion {
+    frequency_band_limit: Option<usize>,
+    max_banded_tasks: usize,
+    pilot_only: bool,
+}
+
 fn frequency_bands(
     stage: &PrimitiveStageNode,
-    resource_limit: Option<usize>,
+    expansion: SweepExpansion,
 ) -> Result<Option<Vec<SweepFrequencyBand>>, String> {
     // Axis substitutions are applied during materialization. A grid containing
     // an expression cannot be partitioned safely before that substitution.
@@ -1202,10 +1225,16 @@ fn frequency_bands(
     {
         1
     } else {
-        MAX_SWEEP_FREQUENCY_BAND_SIZE.min(resource_limit.unwrap_or(usize::MAX))
+        MAX_SWEEP_FREQUENCY_BAND_SIZE.min(expansion.frequency_band_limit.unwrap_or(usize::MAX))
     };
     let total_count = frequencies.len();
     let band_count = (total_count - 1) / limit + 1;
+    if band_count > expansion.max_banded_tasks {
+        return Err(format!(
+            "{band_count} frequency bands exceed the pool limit of {} tasks",
+            expansion.max_banded_tasks
+        ));
+    }
     let base_size = total_count / band_count;
     let extra = total_count % band_count;
     let mut start_index = 0;
@@ -1249,7 +1278,7 @@ fn expand_level(
     prefix_coords: &BTreeMap<String, f64>,
     entry_predecessors: &[String],
     inherited_routing: Option<&SweepComputeRoutingSpec>,
-    frequency_band_limit: Option<usize>,
+    expansion: SweepExpansion,
     inherited_frequency_axis: bool,
     next_case_index: &mut u32,
     cases: &mut Vec<ExpandedSweepCase>,
@@ -1313,7 +1342,7 @@ fn expand_level(
                 &combined_coords,
                 cur_entry,
                 active_routing,
-                frequency_band_limit,
+                expansion,
                 frequency_axis,
                 next_case_index,
                 cases,
@@ -1368,7 +1397,7 @@ fn expand_level(
             for stage in &stages[prefix_idx + 1..] {
                 if stage.stage_kind == StudyPrimitiveStageKind::FrequencyResponse {
                     if let Some(bands) =
-                        frequency_bands(stage, frequency_band_limit).map_err(|reason| {
+                        frequency_bands(stage, expansion).map_err(|reason| {
                             SweepPlanError::InvalidPolicy {
                                 sweep_id: loop_node.id.clone(),
                                 reason: format!(
@@ -1382,6 +1411,28 @@ fn expand_level(
                     }
                 }
             }
+        }
+    }
+
+    // The limit on the number of visits alone does not bound visits × bands.
+    if !stage_bands.is_empty() {
+        let tasks_per_visit = stages.iter().fold(0usize, |total, stage| {
+            total.saturating_add(stage_bands.get(&stage.id).map_or(1, Vec::len))
+        });
+        let visits = if expansion.pilot_only {
+            usize::from(cases.is_empty())
+        } else {
+            local_tuples.len()
+        };
+        let tasks = dag_nodes.len().saturating_add(tasks_per_visit.saturating_mul(visits));
+        if tasks > expansion.max_banded_tasks {
+            return Err(SweepPlanError::InvalidPolicy {
+                sweep_id: loop_node.id.clone(),
+                reason: format!(
+                    "Banded sweep needs {tasks} tasks, exceeding the pool limit of {}",
+                    expansion.max_banded_tasks
+                ),
+            });
         }
     }
 
@@ -1408,6 +1459,9 @@ fn expand_level(
             tuple_indices: combined_indices,
         });
 
+        if expansion.pilot_only && case_index != 0 {
+            continue;
+        }
         let mut case_terminals = Vec::new();
         match &loop_node.state_policy {
             SweepStatePolicy::Independent { .. } => {

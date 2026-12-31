@@ -900,6 +900,28 @@ fn pipelined_frequency_bands_preserve_grid_and_continuation() {
 }
 
 #[test]
+fn pooled_frequency_fanout_is_bounded_before_materializing_visits() {
+    use fullmag_plan::sweep_invalidation::expand_sweep_execution_dag_for_pool;
+
+    // One relaxation and three bands per visit. A pilot still knows how
+    // many field visits were requested, but needs only the first four nodes.
+    let mut node = pipelined_frequency_scan(json!([1.0, 2.0, 3.0]), None);
+    let expand = |n: &SweepLoopNode, limit, pilot| {
+        expand_sweep_execution_dag_for_pool(n, Some(1), limit, pilot)
+    };
+    assert_eq!(expand(&node, 8, false).unwrap().dag_nodes.len(), 8);
+    assert!(expand(&node, 7, false).is_err());
+    assert!(expand(&node, 3, true).is_err());
+    node.axes = vec![linspace_axis("B", "b_ext[0]", 0.01, 0.02, 10_000)];
+    let pilot = expand(&node, 4, true).unwrap();
+    assert_eq!(pilot.cases.len(), 10_000);
+    assert_eq!(pilot.dag_nodes.len(), 4);
+    assert!(pilot.dag_nodes.iter().all(|n| n.case_index == 0));
+    assert!(expand(&node, 1_000, false).is_err());
+    assert!(expand(&node, 2, true).is_err());
+}
+
+#[test]
 fn frequency_bands_respect_index_capacity_and_preserve_every_sample() {
     use fullmag_plan::sweep_invalidation::{
         expand_sweep_execution_dag_with_frequency_band_limit, slice_sweep_frequency_band,

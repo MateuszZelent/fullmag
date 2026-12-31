@@ -27,7 +27,7 @@ use fullmag_authoring::{
     SweepLoopNode, SweepStatePolicy,
 };
 use fullmag_plan::sweep_invalidation::{
-    expand_sweep_execution_dag, expand_sweep_execution_dag_with_frequency_band_limit,
+    expand_sweep_execution_dag_for_pool,
     slice_sweep_frequency_band, ExpandedSweepCase, ExpandedSweepDag, MAX_SWEEP_FREQUENCY_BAND_SIZE,
     SweepDagStageNode,
     PURE_CONTINUATION_CLAMPING_REASON,
@@ -682,7 +682,8 @@ pub fn compile_adaptive_refinement_tasks(
     }
 
     // 2. Validate sweep_node and enforce single-axis (1D) adaptive bisection contract.
-    let dag = expand_sweep_execution_dag(sweep_node).map_err(|err| sweep_invalid(err.to_string()))?;
+    let dag = expand_sweep_execution_dag_for_pool(sweep_node, None, MAX_POOL_TASKS, false)
+        .map_err(|err| sweep_invalid(err.to_string()))?;
     if leaf_sweep_node(sweep_node).id != sweep_node.id {
         return Err(sweep_invalid(format!(
             "Adaptive bisection refinement requires a single 1D SweepLoopNode; nested sweep '{}' is not supported.",
@@ -2467,8 +2468,9 @@ fn build_plan_and_dag<'a>(
     let sweep_node = find_active_sweep_node(scene, req.sweep_node_id.as_deref())?;
 
     // 3. Expand the deterministic execution DAG (also classifies invalidation scope).
-    let dag = expand_sweep_execution_dag_with_frequency_band_limit(sweep_node, fmr_band_limit(req)?)
-        .map_err(|err| sweep_invalid(err.to_string()))?;
+    let dag = expand_sweep_execution_dag_for_pool(
+        sweep_node, fmr_band_limit(req)?, MAX_POOL_TASKS, req.pilot_only,
+    ).map_err(|err| sweep_invalid(err.to_string()))?;
     let invalidation_scope = dag.invalidation_scope;
     let state_policy = SweepStatePolicyKind::from(&dag.state_policy);
 
@@ -4544,6 +4546,21 @@ mod tests {
         field.payload.insert("h_ext_a_per_m_expr".into(), serde_json::json!(["$sw.B_ext_x", 1.0, 0.0]));
         sweep.children.insert(1, StudyPipelineNode::Primitive(field));
         assert!(plan_study_sweep_dag(&scene, &req).is_err());
+    }
+
+    #[test]
+    fn fmr_pilot_expands_only_the_first_field_but_retains_full_axis_size() {
+        let (scene, mut req) = field_map_fixture();
+        req.pilot_only = true;
+        req.fmr_max_band_size = Some(1);
+        let (preview, _, dag, selected) = build_plan_and_dag(&scene, &req).unwrap();
+        assert_eq!(preview.total_cases, 2);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(dag.cases.len(), 2);
+        assert_eq!(dag.dag_nodes.len(), 302);
+        assert_eq!(preview.fmr_frequency_bands.len(), 301);
+        assert_eq!(preview.total_dag_shards, 302);
+        assert!(dag.dag_nodes.iter().all(|node| node.case_index == 0));
     }
 
     #[test]
