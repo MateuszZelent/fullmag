@@ -464,6 +464,39 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
     }
   });
 
+  it("shows task IDs instead of offering cancellation for a recovered FMR snapshot", async () => {
+    vi.useFakeTimers();
+    try {
+      activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 19 });
+      setupEngine();
+      const key = 'fullmag:study-sweep-pool:["session-sweep-1",19,"sweep_bias_field"]';
+      sessionStorage.setItem(key, JSON.stringify({ id: "stored-fmr", local: false }));
+      mockGetStudySweepRun.mockResolvedValue({
+        pool_id: "stored-fmr",
+        plan: { sweep_node_id: "sweep_bias_field", fmr_frequency_bands: [{ start_index: 0 }] },
+        pool: makePoolDetail({
+          status: "cancelled", total_tasks: 1, completed_tasks: 0, failed_tasks: 0,
+          workers: [
+            { slot: 0, task_id: 225, status: "release_reconciliation_required" },
+            { slot: 1, task_id: 683, status: "released" },
+          ],
+        }),
+      });
+      await mountDialog();
+      expect(document.body.textContent).toContain("Check MicroLab task 225");
+      expect(document.body.textContent).not.toContain("Check MicroLab task 683");
+      expect(document.body.textContent).not.toContain("Retry cancellation");
+      expect(document.body.textContent).not.toContain("Waiting for shards");
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(14000); });
+      expect(mockGetStudySweepRun).toHaveBeenCalledTimes(1);
+      expect(mockCancelStudySweepRun).not.toHaveBeenCalled();
+      expect(mockRetryStudySweepCases).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("requires manual reconciliation for unconfirmed FMR submission", async () => {
     vi.useFakeTimers();
     try {

@@ -3113,7 +3113,7 @@ impl StudyDagOrchestrator {
     fn pool_detail(&self, pool_id: &str, owner_id: i64) -> Result<MicroLabPoolDetail, ApiError> {
         let recovered = self.runs.lock().map_err(|_| sweep_registry_unavailable())?
             .get(pool_id).filter(|r| r.owner_id == owner_id).and_then(|r| r.recovered.clone());
-        if let Some(detail) = recovered { return Ok(detail); }
+        if let Some(detail) = recovered { return Ok(recovered_pool_view(detail)); }
         self.pool_manager.get_pool_direct(pool_id, owner_id)
     }
 
@@ -3642,6 +3642,29 @@ impl StudyDagOrchestrator {
     }
 }
 
+const RELEASE_RECONCILIATION_REQUIRED: &str = "release_reconciliation_required";
+
+// A restored terminal snapshot has no live PoolManager entry. Only project
+// this distinction onto the response copy. The journal keeps the exact receipt.
+fn recovered_pool_view(mut detail: MicroLabPoolDetail) -> MicroLabPoolDetail {
+    for worker in &mut detail.workers {
+        if matches!(worker.status.as_str(), "release_unconfirmed" | "cancelling") {
+            worker.status = RELEASE_RECONCILIATION_REQUIRED.into();
+        }
+    }
+    detail
+}
+
+fn ensure_pool_can_cancel(detail: &MicroLabPoolDetail) -> Result<(), ApiError> {
+    if detail.workers.iter().any(|w| w.status == RELEASE_RECONCILIATION_REQUIRED) {
+        return Err(ApiError::conflict_with_code(
+            "microlab_fmr_reconciliation_required",
+            "The saved pool has no live workers under this API. Check the original task IDs before retrying.",
+        ));
+    }
+    Ok(())
+}
+
 fn fmr_retry_releases_confirmed(detail: &MicroLabPoolDetail) -> bool {
     super::pools::pool_releases_confirmed(detail)
 }
@@ -3815,7 +3838,8 @@ async fn post_study_sweep_cancel(
         &orchestrator, &headers, orchestrator.run_is_local(&pool_id),
     ).await?;
     // Restrict this endpoint to registered Study Sweeps before accessing the pool.
-    orchestrator.get_run_direct(&pool_id, owner)?;
+    let run = orchestrator.get_run_direct(&pool_id, owner)?;
+    ensure_pool_can_cancel(&run.pool)?;
     orchestrator.pool_manager.control_pool_direct(
         owner, access_token, &pool_id, PoolControlAction::Cancel,
     ).await?;
@@ -4379,6 +4403,13 @@ mod tests {
             "created_at_ms":1,"updated_at_ms":2
         })).unwrap();
         assert!(!fmr_retry_releases_confirmed(&detail));
+        let saved = recovered_pool_view(detail.clone());
+        assert_eq!(detail.workers[0].status, "release_unconfirmed");
+        assert_eq!(saved.workers[0].task_id, Some(17));
+        assert_eq!(saved.workers[0].status, "release_reconciliation_required");
+        assert!(!fmr_retry_releases_confirmed(&saved));
+        assert!(ensure_pool_can_cancel(&saved).is_err());
+        assert!(ensure_pool_can_cancel(&detail).is_ok());
         detail.workers[0].status = "cancelling".into();
         assert!(!fmr_retry_releases_confirmed(&detail));
         detail.workers[0].status = "submission_unconfirmed".into();
@@ -4395,6 +4426,7 @@ mod tests {
         assert!(fmr_retry_releases_confirmed(&detail));
         detail.workers[0].status = "released".into();
         assert!(fmr_retry_releases_confirmed(&detail));
+        assert!(fmr_retry_releases_confirmed(&recovered_pool_view(detail)));
     }
 
     #[test]

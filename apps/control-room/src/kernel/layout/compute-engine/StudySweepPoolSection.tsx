@@ -336,8 +336,10 @@ export function StudySweepPoolSection({
   const workers = activeRun?.pool.workers ?? [];
   const releaseUnconfirmed = workers.some(worker => worker.status === "release_unconfirmed");
   const submissionUnconfirmed = workers.some(worker => worker.status === "submission_unconfirmed");
-  const intervention = releaseUnconfirmed || submissionUnconfirmed;
-  const canRetryCancel = releaseUnconfirmed &&
+  const unresolvedReleases = workers.filter(worker => worker.status === "release_reconciliation_required");
+  const needsReconciliation = unresolvedReleases.length > 0;
+  const intervention = releaseUnconfirmed || submissionUnconfirmed || needsReconciliation;
+  const canRetryCancel = !needsReconciliation && releaseUnconfirmed &&
     workers.some(worker => worker.status === "release_unconfirmed" && worker.task_id != null);
   const fmrWorkersClosed = workers.every(worker =>
     worker.status === "released" || worker.status === "cancelled" ||
@@ -928,7 +930,21 @@ export function StudySweepPoolSection({
                 <p>FMR map directory (relative to output) · <code>{activeRun.fmr_map_directory}</code></p>
               )}
               {pollError && <p role="alert">{pollError}</p>}
-              {releaseUnconfirmed && <p role="alert">Worker release is unconfirmed. Retry cancellation to confirm release before retrying shards.</p>}
+              {releaseUnconfirmed && <p role="alert">Worker release is unconfirmed. {canRetryCancel
+                ? "Retry cancellation to confirm release before retrying shards."
+                : "Check the original pool before retrying shards."}</p>}
+              {needsReconciliation && (
+                <div role="alert">
+                  <p>This saved pool cannot confirm worker release after a restart.</p>
+                  {unresolvedReleases.map(worker => (
+                    <p key={worker.slot}>
+                      {activeRunLocal || worker.task_id == null
+                        ? `Check worker slot ${worker.slot} for pool ${activeRun.pool_id}.`
+                        : `Check MicroLab task ${worker.task_id} before retrying.`}
+                    </p>
+                  ))}
+                </div>
+              )}
               {submissionUnconfirmed && <p role="alert">Worker submission is unconfirmed. Reconcile the task with the queue before retrying.</p>}
               {activeRunFmr && !intervention && activeRunTerminal && fmrDraining && (
                 <p role="status">Waiting for shards and workers to finish stopping.</p>
@@ -964,7 +980,7 @@ export function StudySweepPoolSection({
                     {actionBusy === "cancel" ? "Cancelling…" : canRetryCancel ? "Retry cancellation" : "Cancel pool"}
                   </Button>
                 )}
-                {intervention && (
+                {intervention && !needsReconciliation && (
                   <Button disabled={busy || typeof getSweepRun !== "function"} onClick={() => void handleRefreshStatus()}
                     size="sm" type="button" variant="secondary">
                     Refresh status
