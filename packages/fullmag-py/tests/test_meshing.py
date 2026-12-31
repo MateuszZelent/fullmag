@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import Mock, patch
 import struct
@@ -12829,6 +12830,64 @@ class FieldStackAcceptanceTests(unittest.TestCase):
         self.assertGreater(np.count_nonzero(far), 0)
         far_median = float(np.median(sizes[far]))
         self.assertLess(abs(far_median - 80e-9), abs(far_median - 8e-9))
+
+    def test_growth_rate_warns_only_when_no_air_cell_can_grow(self) -> None:
+        try:
+            import gmsh
+        except ImportError:
+            self.skipTest("gmsh not available")
+
+        box = fm.Box((64e-9, 32e-9, 16e-9), name="body")
+        cylinder = fm.Cylinder(radius=16e-9, height=16e-9, name="body")
+
+        def build(rate=None, *, body=box, interface=None, airbox_hmax=64e-9, **air):
+            universe = {
+                "mode": "manual", "size": [256e-9, 192e-9, 128e-9],
+                "center": [0.0, 0.0, 0.0], "airbox_hmax": airbox_hmax,
+                "airbox_growth_rate": rate, **air,
+            }
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                mesh, _ = realize_fem_domain_mesh_asset(
+                    [body],
+                    fm.FEM(order=1, hmax=16e-9),
+                    study_universe={k: v for k, v in universe.items() if v is not None},
+                    mesh_workflow={"per_geometry": [interface]} if interface else None,
+                )
+            return mesh, sum("has no effect" in str(w.message) for w in caught)
+
+        # The warning is true in each case: the rate changes no node and no cell.
+        for flat in (
+            {},
+            {"airbox_hmin": 64e-9},
+            {"airbox_hmax": None},
+            {"airbox_hmax": None, "airbox_hmin": 40e-9},
+            {"airbox_narrow_region_resolution": 2.0},
+            {"airbox_curvature_factor": 0.3},
+            {"airbox_curvature_factor": 5.0, "body": cylinder},
+        ):
+            with self.subTest(flat=flat):
+                slow, slow_warned = build(1.2, **flat)
+                fast, fast_warned = build(1.7, **flat)
+                self.assertEqual((slow_warned, fast_warned), (1, 1))
+                np.testing.assert_array_equal(slow.nodes, fast.nodes)
+                np.testing.assert_array_equal(slow.cell_nodes, fast.cell_nodes)
+        # A script that sets no rate has no setting to warn about.
+        self.assertEqual(build()[1], 0)
+
+        # Without a warning, a slower growth rate gives more nodes.
+        shell = {"geometry": "body", "mode": "custom", "hmax": 16e-9, "interface_hmax": 8e-9}
+        for graded in (
+            {"airbox_hmin": 16e-9},
+            {"airbox_hmax": None, "airbox_hmin": 8e-9},
+            {"interface": shell},
+            {"airbox_curvature_factor": 0.3, "body": cylinder},
+        ):
+            with self.subTest(graded=graded):
+                slow, slow_warned = build(1.2, **graded)
+                fast, fast_warned = build(1.7, **graded)
+                self.assertEqual((slow_warned, fast_warned), (0, 0))
+                self.assertGreater(slow.n_nodes, fast.n_nodes)
 
     def test_airbox_edge_corner_plumes_refine_near_film_perimeter(self) -> None:
         try:
