@@ -1,4 +1,5 @@
-//! Read-only v1 CPU MPI sizing. A plan confers no right to submit a job.
+//! CPU MPI sizing and explicit resource reservations are separate from solver dispatch.
+pub(super) mod reservations;
 use super::Partition;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,7 +29,7 @@ struct Allocation {
     threads_per_rank: u32,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
     mode: Mode,

@@ -21,12 +21,22 @@ public:
     const std::vector<double> &stiffness() const { return stiffness_; }
     const std::vector<double> &saturation() const { return saturation_; }
     bool ready() const { return static_cast<bool>(magnetic_space_); }
+    // Material arrays and all assembled operators belong to this mesh revision.
+    bool current() const {
+        return ready() && mesh_ && potential_space_ &&
+            mesh_->GetSequence() == mesh_sequence_ &&
+            mesh_->GetNodesSequence() == nodes_sequence_ &&
+            magnetic_space_->GetSequence() == magnetic_sequence_ &&
+            potential_space_->GetSequence() == potential_sequence_;
+    }
 
 private:
     friend bool build_parallel_spaces(MPI_Comm, const mfem::Mesh &,
         const std::vector<int> &, const std::vector<double> &, const std::vector<double> &,
         ParallelSpaces &, std::string &);
     MPI_Comm comm_ = MPI_COMM_NULL; // borrowed, must outlive the spaces
+    long mesh_sequence_ = -1, nodes_sequence_ = -1;
+    long magnetic_sequence_ = -1, potential_sequence_ = -1;
     std::unique_ptr<mfem::ParMesh> mesh_;
     std::unique_ptr<mfem::H1_FECollection> fec_;
     std::unique_ptr<mfem::ParFiniteElementSpace> magnetic_space_, potential_space_;

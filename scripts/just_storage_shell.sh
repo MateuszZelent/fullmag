@@ -579,6 +579,20 @@ case "${recipe}" in
     fi
     exec "$python_cmd" -B "$script_dir/docker_volume_idle_restart_interrupted.py" "${idle_interrupted_args[@]}"
     ;;
+  *"scripts/docker_volume_verification_interrupted.py"*" --timed-out-microlab "*)
+    verification_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_verification_interrupted.py\" --timed-out-microlab --source-root '([^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --helper-id '([0-9a-f]{64})' --backend-id '([0-9a-f]{64})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
+    if [[ ! "${recipe}" =~ ${verification_interrupted_pattern} ]]; then
+      echo "[fullmag just] invalid timed-out MicroLab verification recipe" >&2
+      exit 2
+    fi
+    verification_interrupted_args=(--timed-out-microlab --source-root "${BASH_REMATCH[1]}"
+      --attempt "${BASH_REMATCH[2]}" --receipt-sha256 "${BASH_REMATCH[3]}"
+      --helper-id "${BASH_REMATCH[4]}" --backend-id "${BASH_REMATCH[5]}")
+    if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
+      verification_interrupted_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[7]}")
+    fi
+    exec "${python_cmd}" -B "${script_dir}/docker_volume_verification_interrupted.py" "${verification_interrupted_args[@]}"
+    ;;
   *"scripts/docker_volume_verification_interrupted.py"*)
     verification_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_verification_interrupted.py\" --source-root '([^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --active-sha256 '([0-9a-f]{64})' --development-attempt '([0-9a-f]{32})' --development-terminal-sha256 '([0-9a-f]{64})' --compose-sha256 '([0-9a-f]{64})' --engine-id '([0-9a-f-]{36})' --boot-id '([0-9a-f-]{36})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${verification_interrupted_pattern} ]]; then
@@ -673,7 +687,7 @@ case "${recipe}" in
     exec "${python_cmd}" -B "${script_dir}/docker_activation_history.py" "${history_args[@]}"
     ;;
   *"scripts/docker_volume_checks.py"*)
-    volume_checks_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_checks.py\" --source-root '([^']+)'( --scope '(all|woodpile-meshing-contracts|woodpile-quadratic-geometry|woodpile-quadratic-geometry-rust|woodpile-ledger-contracts|woodpile-rust-contracts|woodpile-relaxation-contracts|frontend-woodpile|woodpile-qualify-[A-Za-z0-9.-]+|woodpile-convergence-cpu|woodpile-convergence-gpu|woodpile-r3-R1-static|woodpile-r3-R1-rf|woodpile-r3-R2-rf|woodpile-r3-R2-200mT-0deg|woodpile-r3-R2-200mT-45deg|woodpile-r3-R2-800mT-0deg|woodpile-r3-R2-800mT-45deg|fdm-cuda-single-layer|fdm-cuda-relax-stop|static-field-probes|authoring-contracts|microlab-runner-contracts|bdmm-contracts|frontend-bdmm|magnetoelastic-contracts|magnetoelastic-native-contracts|time-expression-contracts|live-observation-contracts|accepted-runtime-ownership-contracts|gpu-temperature-contracts|material-library-contracts|material-library-python-contracts|frontend-materials|frontend-materials-full|frontend-microlab-profile|gsg-preparation|source-capture|activation-history|frontend-import|frontend-antenna|frontend-field-map|frontend-field-map-source|frontend-airbox|frontend-camera|frontend-visualization|frontend-tools|field-only|frontend-telemetry-source|frontend-performance-source|frontend-performance)')?( --oracle-wheel '([^']+)')?[[:space:]]*$"
+    volume_checks_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_checks.py\" --source-root '([^']+)'( --scope '(all|woodpile-meshing-contracts|woodpile-quadratic-geometry|woodpile-quadratic-geometry-rust|woodpile-ledger-contracts|woodpile-rust-contracts|woodpile-relaxation-contracts|frontend-woodpile|woodpile-qualify-[A-Za-z0-9.-]+|woodpile-convergence-cpu|woodpile-convergence-gpu|woodpile-r3-R1-static|woodpile-r3-R1-rf|woodpile-r3-R2-rf|woodpile-r3-R2-200mT-0deg|woodpile-r3-R2-200mT-45deg|woodpile-r3-R2-800mT-0deg|woodpile-r3-R2-800mT-45deg|fdm-cuda-prescribed-mel|fdm-cuda-single-layer|fdm-cuda-relax-stop|static-field-probes|authoring-contracts|microlab-runner-contracts|bdmm-contracts|frontend-bdmm|magnetoelastic-contracts|magnetoelastic-native-contracts|time-expression-contracts|live-observation-contracts|accepted-runtime-ownership-contracts|gpu-temperature-contracts|material-library-contracts|material-library-python-contracts|frontend-materials|frontend-materials-full|frontend-microlab-profile|gsg-preparation|source-capture|activation-history|frontend-import|frontend-antenna|frontend-field-map|frontend-field-map-source|frontend-airbox|frontend-camera|frontend-visualization|frontend-tools|field-only|frontend-telemetry-source|frontend-performance-source|frontend-performance)')?( --oracle-wheel '([^']+)')?[[:space:]]*$"
     volume_offline_checks_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_checks.py\" --source-root '([^']+)' --offline --modules '(test_[A-Za-z0-9_]+)'[[:space:]]*$"
     if [[ "${recipe}" =~ ${volume_offline_checks_pattern} ]]; then
       volume_checks_args=(--source-root "${BASH_REMATCH[1]}" --offline --modules "${BASH_REMATCH[2]}")
