@@ -83,6 +83,35 @@ enum Source<'a> {
     ImportedGeometry(Option<&'a str>),
 }
 
+// Some runner versions reject all keys containing the word "shell". Only the
+// default for a solid Woodpile may be omitted. Traverse the already validated
+// CAD tree on a new capture, never the original document or a saved request.
+fn omit_solid_woodpile_defaults(geometry: &mut Value) {
+    match geometry {
+        Value::Object(object) => {
+            if object.get("geometry_kind").and_then(Value::as_str) == Some("Woodpile") {
+                if let Some(params) = object
+                    .get_mut("geometry_params")
+                    .and_then(Value::as_object_mut)
+                {
+                    if params.get("shell_thickness").and_then(Value::as_f64) == Some(0.0) {
+                        params.remove("shell_thickness");
+                    }
+                }
+            }
+            for child in object.values_mut() {
+                omit_solid_woodpile_defaults(child);
+            }
+        }
+        Value::Array(children) => {
+            for child in children {
+                omit_solid_woodpile_defaults(child);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl MeshCapture {
     fn add(&mut self, root: &Path, relative: &str, name: String) -> Result<(), ApiError> {
         if self.descriptors.len() >= MAX_FILES {
@@ -247,6 +276,17 @@ impl MeshCapture {
             }
         }
         let mut segment = Segment::new(scene, first)?;
+        if let Some(objects) = segment
+            .scene
+            .get_mut("objects")
+            .and_then(Value::as_array_mut)
+        {
+            for object in objects {
+                if let Some(geometry) = object.get_mut("geometry") {
+                    omit_solid_woodpile_defaults(geometry);
+                }
+            }
+        }
         if !self.descriptors.is_empty() && segment.execution["method"] != "fem" {
             return Err(invalid("File-backed meshes require a FEM study."));
         }
@@ -265,6 +305,41 @@ mod tests {
             "study":{"requested_backend":"fem","requested_device":"auto","requested_precision":"double",
                 "stages":[{"kind":"eigenmodes","stage_id":"modes"}]},
             "objects":[{"object_mesh":{"source":source}}]})
+    }
+
+    #[test]
+    fn new_runner_inputs_omit_only_solid_woodpile_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut input = scene("unused");
+        input["objects"] = json!([{"geometry":{
+            "geometry_kind":"Difference", "geometry_params":{
+                "base":{"geometry_kind":"Woodpile","geometry_params":{"shell_thickness":0.0}},
+                "tool":{"geometry_kind":"Woodpile","geometry_params":{"shell_thickness":3e-9}}
+            }
+        }}]);
+        let base = "/objects/0/geometry/geometry_params/base/geometry_params";
+        let mut expected = input.clone();
+        *expected.pointer_mut(base).unwrap() = json!({});
+        let (frozen, _) = MeshCapture::default()
+            .freeze(temp.path(), input.clone(), "modes")
+            .unwrap();
+        assert_eq!(frozen.scene["objects"], expected["objects"]);
+        assert_eq!(
+            frozen.digest(),
+            Segment::new(expected, "modes").unwrap().digest()
+        );
+        // Rehydrating an existing journal must keep its original bytes and identity.
+        let saved = Segment::new(input.clone(), "modes").unwrap();
+        assert_eq!(saved.scene["objects"], input["objects"]);
+        assert_ne!(saved.digest(), frozen.digest());
+        let spec = |scene: &Value| {
+            fullmag_ir::WoodpileSpecIR::from_parameters(scene.pointer(base).unwrap()).unwrap()
+        };
+        assert_eq!(spec(&saved.scene), spec(&frozen.scene));
+        input.pointer_mut(base).unwrap()["shell_thickness"] = json!(false);
+        assert!(MeshCapture::default()
+            .freeze(temp.path(), input, "modes")
+            .is_err());
     }
 
     #[test]
