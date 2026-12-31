@@ -215,9 +215,72 @@ def rotation(root):
     return operation, check
 
 
+@contextlib.contextmanager
+def retire_candidate(root):
+    from test_docker_candidate_retirement import CandidateRetirementTests, retirement
+
+    case = CandidateRetirementTests()
+    with patch.object(tempfile, "tempdir", str(root)), case._fixture("stale") as f:
+        spec = case._qualify(f)
+        archive = retirement._archive_target(bd, spec)
+        before = case._current_snapshot(f)
+        provenance = f["provenance_path"].read_bytes()
+
+        def operation():
+            retirement.retire_candidate(bd, spec, f["current_manifest"], f["toolchain"],
+                                        bd.BACKEND_CARGO_PROFILE, f["current"])
+
+        def check():
+            for _ in range(2):
+                retirement.recover_pending_retirements(
+                    bd, f["package"], f["control_root"], f["build_root"], f["current"])
+                record, _ = retirement._read_archive_manifest(bd, archive)
+                if record["state"] == "prepared":
+                    operation()
+                    record, _ = retirement._read_archive_manifest(bd, archive)
+                retirement._validate_archive_contents(bd, archive, record)
+                require(record["state"] == "succeeded" and not f["candidate"].exists(),
+                        "unfinished candidate retirement")
+                require(case._current_snapshot(f) == before and f["provenance_path"].read_bytes() == provenance,
+                        "candidate retirement changed current")
+                retirement._scan_staging(bd, retirement._retirement_staging_root(bd))
+        yield operation, check
+
+
+@contextlib.contextmanager
+def promote_candidate(root):
+    from test_docker_candidate_retirement import CandidateRetirementTests, retirement
+
+    case = CandidateRetirementTests()
+    with patch.object(tempfile, "tempdir", str(root)), case._fixture("fresh") as f:
+        spec = case._qualify(f)
+        archive = retirement._archive_target(bd, spec)
+        pkg, control, build = f["package"], f["control_root"], f["build_root"]
+        bd._rotate_package(pkg, f["candidate"], control, f["current"][2], f["current"][1], spec.receipt_bytes)
+
+        def operation():
+            bd._recover_package_start(pkg, build, recover_provenance=True)
+            current = bd._validated_package(pkg, "promotion replay", exclude_development_control=True)
+            retirement.recover_pending_retirements(bd, pkg, control, build, current)
+
+        def check():
+            for _ in range(2):
+                operation()
+                current = bd._validated_package(pkg, "promoted", exclude_development_control=True)
+                require(current[1] == spec.receipt_bytes, "promoted receipt differs")
+                retirement._current_provenance_hash(bd, pkg, current[0], bd._sha256_bytes(current[1]))
+                old, = (control / bd.PACKAGE_BACKUPS_DIRNAME).iterdir()
+                require((old / "backend-build-receipt.json").read_bytes() == f["current"][1], "rollback lost")
+                record, _ = retirement._read_archive_manifest(bd, archive)
+                retirement._validate_archive_contents(bd, archive, record)
+                require(record["state"] == "historical" and not f["candidate"].exists(), "unfinished promotion")
+        yield operation, check
+
+
 def probe(scratch, factory, point=None):
-    with tempfile.TemporaryDirectory(dir=scratch) as run:
-        action, check = factory(Path(run))
+    with tempfile.TemporaryDirectory(dir=scratch) as run, contextlib.ExitStack() as stack:
+        fixture = factory(Path(run))
+        action, check = fixture if isinstance(fixture, tuple) else stack.enter_context(fixture)
         if not point:
             calls = trace(action, None)
             check()
@@ -239,7 +302,8 @@ def probe(scratch, factory, point=None):
 def run_matrix(scratch):
     os.nice(19)
     report = {}
-    for factory in (close, publication, rotation, rollback, rollback_old, rollback_new, eviction, retention):
+    for factory in (close, publication, rotation, rollback, rollback_old, rollback_new, eviction, retention,
+                    retire_candidate, promote_candidate):
         steps = probe(scratch, factory)
         require(steps, "no instrumented calls")
         errors = []
