@@ -7,7 +7,7 @@ use fullmag_runtime_control::window_bridge::{
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -20,9 +20,13 @@ const EXE_SUFFIX: &str = "";
 const CANDIDATE_PORTS: &[u16] = &[8081, 8080, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089];
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 
+type SharedProcessTree = Arc<Mutex<crate::script_run_process::ProcessTree>>;
+
 /// Manages a `fullmag-api` child process started alongside the Tauri window.
 pub struct ApiSidecar {
     child: Child,
+    tree: SharedProcessTree,
+    exit_status: Option<ExitStatus>,
     port: u16,
     api_instance_id: String,
     local_compute_operator_capability: String,
@@ -35,7 +39,7 @@ pub struct ApiSidecar {
 #[derive(Default)]
 struct SidecarHostState {
     shutting_down: bool,
-    active_tree: Option<Arc<crate::script_run_process::ProcessTree>>,
+    active_tree: Option<SharedProcessTree>,
     live: Option<ApiSidecar>,
 }
 
@@ -62,23 +66,29 @@ impl SidecarHost {
                 .shutting_down
     }
 
-    pub(crate) fn register_pending_tree(
-        &self,
-        tree: crate::script_run_process::ProcessTree,
-    ) -> Result<(), String> {
+    /// Serialize spawn and registration against shutdown. Once shutdown can
+    /// return, every successfully spawned child has an owner.
+    fn spawn_pending(&self, command: &mut Command) -> Result<(Child, SharedProcessTree), String> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.shutting_down || self.cancel.load(Ordering::Acquire) {
-            drop(guard);
-            tree.kill();
-            drop(tree);
             return Err("application is shutting down".to_string());
         }
-        let previous = guard.active_tree.replace(Arc::new(tree));
-        drop(guard);
-        if let Some(old) = previous {
-            old.kill();
+        if guard.active_tree.is_some() || guard.live.is_some() {
+            return Err("a sidecar boot is already active".to_string());
         }
-        Ok(())
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("failed to spawn fullmag-api: {error}"))?;
+        let tree = match crate::script_run_process::ProcessTree::adopt(&child) {
+            Ok(tree) => Arc::new(Mutex::new(tree)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to track fullmag-api process tree: {error}"));
+            }
+        };
+        guard.active_tree = Some(tree.clone());
+        Ok((child, tree))
     }
 
     pub(crate) fn install_live(&self, sidecar: ApiSidecar) -> Result<(), String> {
@@ -87,7 +97,7 @@ impl SidecarHost {
             let tree = guard.active_tree.take();
             drop(guard);
             if let Some(tree) = tree {
-                tree.kill();
+                tree.lock().unwrap_or_else(PoisonError::into_inner).kill();
             }
             drop(sidecar);
             return Err("application is shutting down".to_string());
@@ -107,17 +117,13 @@ impl SidecarHost {
         };
         drop(live);
         if let Some(tree) = tree {
-            tree.kill();
+            tree.lock().unwrap_or_else(PoisonError::into_inner).kill();
         }
     }
 
     pub(crate) fn is_running(&self) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        !guard.shutting_down
-            && guard
-                .live
-                .as_mut()
-                .is_some_and(ApiSidecar::is_running)
+        !guard.shutting_down && guard.live.as_mut().is_some_and(ApiSidecar::is_running)
     }
 
     /// Permanently mark shutdown and terminate any in-flight or live sidecar.
@@ -130,12 +136,12 @@ impl SidecarHost {
         };
         drop(live);
         if let Some(tree) = tree {
-            tree.kill();
+            tree.lock().unwrap_or_else(PoisonError::into_inner).kill();
         }
     }
 }
 
-/// Boot milestones reported by `ApiSidecar::start_with_progress`.
+/// Boot milestones reported by `ApiSidecar::start_with_host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SidecarBootEvent {
     StartingApi,
@@ -211,12 +217,14 @@ impl ApiSidecar {
             .stderr(stderr_file);
         crate::script_run_process::configure(&mut cmd);
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn fullmag-api at {}: {e}", api_exe.display()))?;
+        let (child, tree) = host
+            .spawn_pending(&mut cmd)
+            .map_err(|error| format!("{error} ({})", api_exe.display()))?;
 
         let mut sidecar = Self {
             child,
+            tree,
+            exit_status: None,
             port,
             api_instance_id: String::new(),
             local_compute_operator_capability,
@@ -224,9 +232,6 @@ impl ApiSidecar {
             prepared_attach: None,
             runtime_attach: None,
         };
-        let tree = crate::script_run_process::ProcessTree::adopt(&sidecar.child)
-            .map_err(|e| format!("failed to track fullmag-api process tree: {e}"))?;
-        host.register_pending_tree(tree)?;
 
         on_event(SidecarBootEvent::HealthCheck);
         sidecar.wait_healthy(&expected_api_instance_id, &cancel)?;
@@ -287,8 +292,17 @@ impl ApiSidecar {
         Ok(sidecar)
     }
 
+    fn poll_exit(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.exit_status {
+            return Ok(Some(status));
+        }
+        let status = poll_owned_child(&mut self.child, &self.tree)?;
+        self.exit_status = status;
+        Ok(status)
+    }
+
     pub(crate) fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.poll_exit(), Ok(None))
     }
 
     /// Called only after the authoring window has been created.
@@ -337,8 +351,12 @@ impl ApiSidecar {
             if cancel.load(Ordering::Acquire) {
                 return Err("application is shutting down".to_string());
             }
-            if let Some(status) = self.child.try_wait().ok().flatten() {
-                return Err(format!("fullmag-api exited early with status {status}"));
+            match self.poll_exit() {
+                Ok(Some(status)) => {
+                    return Err(format!("fullmag-api exited early with status {status}"))
+                }
+                Ok(None) => {}
+                Err(error) => return Err(format!("cannot observe fullmag-api: {error}")),
             }
             if probe_loopback_health_matches_instance(
                 self.port,
@@ -362,9 +380,24 @@ impl Drop for ApiSidecar {
         drop(self.window_bridge.take());
         // The observer must finish before its pinned API is terminated.
         drop(self.runtime_attach.take());
-        let _ = self.child.kill();
+        // Signal the owned group before reaping the leader. A second signal
+        // after reaping could hit an unrelated process group with the same ID.
+        self.tree
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .kill();
         let _ = self.child.wait();
     }
+}
+
+fn poll_owned_child(
+    child: &mut Child,
+    tree: &SharedProcessTree,
+) -> std::io::Result<Option<ExitStatus>> {
+    // Shutdown cannot signal the same group while we check or reap its leader.
+    tree.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .poll_exit(child)
 }
 
 fn build_sidecar_api_command(
@@ -560,58 +593,108 @@ fn resolve_web_static_dir(repo_root: &std::path::Path) -> Option<PathBuf> {
 mod tests {
     use super::{packaged_install_root, sidecar_state_root, SidecarHost};
 
-    #[test]
-    fn sidecar_host_shutdown_cancels_in_flight_tree_and_blocks_late_install() {
-        let host = SidecarHost::default();
-        assert!(!host.is_shutting_down());
-        assert!(!host.is_running());
-
-        let mut cmd = if cfg!(windows) {
-            let mut c = std::process::Command::new("cmd");
-            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
-            c
+    fn owned_test_command() -> std::process::Command {
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            command
         } else {
-            let mut c = std::process::Command::new("sleep");
-            c.arg("30");
-            c
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30");
+            command
         };
-        crate::script_run_process::configure(&mut cmd);
-        let mut child = cmd.spawn().unwrap();
-        let tree = crate::script_run_process::ProcessTree::adopt(&child).unwrap();
-        host.register_pending_tree(tree).unwrap();
+        command.stdin(std::process::Stdio::null());
+        crate::script_run_process::configure(&mut command);
+        command
+    }
 
-        // Shutdown terminates the in-flight child immediately and flips the cancel flag.
+    #[test]
+    fn sidecar_host_shutdown_cancels_pending_and_rejects_late_spawn() {
+        let host = SidecarHost::default();
+        let (mut child, _) = host.spawn_pending(&mut owned_test_command()).unwrap();
+        assert!(host.spawn_pending(&mut owned_test_command()).is_err());
         host.shutdown();
         assert!(host.is_shutting_down());
-        assert!(host.cancel_flag().load(std::sync::atomic::Ordering::Acquire));
+        assert!(host
+            .cancel_flag()
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(child.wait().is_ok());
+        assert!(host.spawn_pending(&mut owned_test_command()).is_err());
+        host.shutdown();
+    }
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        assert!(
-            child.try_wait().unwrap().is_some(),
-            "in-flight sidecar child must be terminated immediately on shutdown"
-        );
+    #[test]
+    fn failed_spawn_and_failed_boot_allow_a_new_attempt() {
+        let host = SidecarHost::default();
+        let missing = tempfile::tempdir().unwrap();
+        let mut invalid = std::process::Command::new(missing.path().join("missing-api"));
+        assert!(host.spawn_pending(&mut invalid).is_err());
+        let (mut child, _) = host.spawn_pending(&mut owned_test_command()).unwrap();
+        host.clear_failed_boot();
+        assert!(child.wait().is_ok());
+        assert!(!host.is_shutting_down());
+        let (mut retry, _) = host.spawn_pending(&mut owned_test_command()).unwrap();
+        host.clear_failed_boot();
+        assert!(retry.wait().is_ok());
+    }
 
-        // Registering another pending tree or installing a live sidecar after shutdown is rejected.
-        let mut cmd2 = if cfg!(windows) {
-            let mut c = std::process::Command::new("cmd");
-            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
-            c
-        } else {
-            let mut c = std::process::Command::new("sleep");
-            c.arg("30");
-            c
+    #[test]
+    fn shutdown_owns_and_reaps_the_installed_sidecar() {
+        let host = SidecarHost::default();
+        let (child, tree) = host.spawn_pending(&mut owned_test_command()).unwrap();
+        let sidecar = super::ApiSidecar {
+            child,
+            tree,
+            exit_status: None,
+            port: 0,
+            api_instance_id: String::new(),
+            local_compute_operator_capability: String::new(),
+            window_bridge: None,
+            prepared_attach: None,
+            runtime_attach: None,
         };
-        crate::script_run_process::configure(&mut cmd2);
-        let mut child2 = cmd2.spawn().unwrap();
-        let tree2 = crate::script_run_process::ProcessTree::adopt(&child2).unwrap();
-        assert!(host.register_pending_tree(tree2).is_err());
-        let _ = child2.wait();
+        assert!(host.install_live(sidecar).is_ok());
+        assert!(host.is_running());
+        host.shutdown();
+        assert!(!host.is_running());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn exited_leader_is_observed_before_reaping_and_group_is_disarmed() {
+        let host = SidecarHost::default();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "exit 7"]);
+        crate::script_run_process::configure(&mut command);
+        let (mut child, tree) = host.spawn_pending(&mut command).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            let status = super::poll_owned_child(&mut child, &tree).unwrap();
+            if status.is_some() {
+                break status.unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(7));
+        assert!(!tree.lock().unwrap().is_armed());
+        // Repeated cleanup must not signal the now reusable numeric group ID.
+        host.clear_failed_boot();
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn disarmed_group_never_signals_on_kill_or_drop() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "exit 0"]);
+        crate::script_run_process::configure(&mut command);
+        let mut child = command.spawn().unwrap();
+        let tree = crate::script_run_process::ProcessTree::adopt(&child).unwrap();
+        child.wait().unwrap();
+        tree.disarm_after_reap();
+        assert!(!tree.is_armed());
+        tree.kill();
+        assert!(!tree.is_armed());
     }
 
     #[test]

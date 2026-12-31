@@ -539,11 +539,14 @@ impl Launch {
         apply_env(&mut command, &self.env_set, &self.env_remove);
         command.env("FULLMAG_API_INSTANCE_ID", &self.plan.expected_api_instance_id);
         script_run_process::configure(&mut command);
-        let child = command
+        let mut child = command
             .spawn()
             .map_err(|error| format!("cannot start {}: {error}", self.cli.display()))?;
-        let tree = ProcessTree::adopt(&child)
-            .map_err(|error| format!("cannot track the process tree: {error}"))?;
+        let tree = ProcessTree::adopt(&child).map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("cannot track the process tree: {error}")
+        })?;
         Ok((child, tree))
     }
 }
@@ -979,7 +982,7 @@ impl Supervisor {
                 killed = true;
                 tree.kill();
             }
-            match child.try_wait() {
+            match tree.poll_exit(&mut child) {
                 Ok(Some(status)) => {
                     let code = status.code();
                     let early = !window_open && started.elapsed() < PORT_RETRY_WINDOW;
