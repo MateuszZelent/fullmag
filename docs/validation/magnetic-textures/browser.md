@@ -50,3 +50,61 @@ Pomiar dotyczy wersji deweloperskiej. Wymaga dalszego sprawdzenia retencji
 po przejściach między sceną i studiem.
 
 Zrzuty i instrukcja są w [samouczku](../../../public_docs/site/tutorials/track-magnetic-textures.md).
+
+## Ponowne otwarcie i pomiary z 31 grudnia 2026
+
+W wersji `39752d1d609ed5ca1490484c938d6bfff08b326f` próba
+`9a9467053b00425092c32ae1b96710cd` przeszła w Chromium ze SwiftShader.
+Przeglądarka włączyła monitor przed Compute. Pierwszy odczyt stanu
+przypadł na krok 187, a po narysowaniu wykresu solver był na kroku 739.
+W dzienniku jest 17 z 17 chwil z czasu pracy solvera. Odczyt Zarr potwierdził
+34 położenia i lokalne ładunki Q bez różnic i zamian torów. Na ostatniej
+klatce pole `m` było gotowe, bez komunikatu o oczekiwaniu. Widok zawierał
+3200 komórek i dwa znaczniki. Próba nie sprawdzała osobnych strzałek pola.
+
+Sprawdzono trzy rozmiary okna w dwóch motywach. Osobno sprawdzono zmianę
+toru klawiaturą i myszą oraz odczyt czasu 0,020 ns po przesunięciu kursora. Wymiana paneli
+w widoku dzielonym zachowała ten sam canvas i kontekst. Po 30 zmianach
+dziedziny i 30 przejściach między sceną a analizą bufor WebGL2 miał
+673 × 649 px. Studio wróciło do podglądu obu rdzeni. Zmiany widoków nie
+zleciły nowego zadania analizy.
+
+### Opóźnienie i pamięć
+
+Sześć zaobserwowanych prezentacji odpowiadało krokom 800, 1000, 1400, 1600,
+2600 i 3200. Dla tej podpróby mediana i p95 od przekazania próbki do publikacji
+w API wynosiły 108 i 127 ms. Do drugiego wywołania `requestAnimationFrame`
+z tym samym identyfikatorem nakładki było to 26,643 i 49,111 s. Pomiar
+obejmował przechodzenie między kartami, oczekiwanie na rysowanie i zrzuty
+ekranu w programowym rendererze. Obejmuje tylko widoczne nakładki, które
+przetrwały do drugiego wywołania. Nie rozdziela kosztu komunikacji, kolejki
+przeglądarki i aktualizacji sceny. Nie dowodzi osiągnięcia celu 250 ms.
+
+Po 6 i 30 zmianach dziedziny liczba węzłów DOM wynosiła 12 074.
+Przy przejściach między studiem a sceną wzrosła z 14 235 do 15 903,
+a zajętość sterty JS z 107 851 928 do 115 480 244 bajtów. Wśród odłączonych
+elementów liczba kontenerów `fm-viewport-tabs__portal-inner` wzrosła z 6 do
+18, a elementów canvas z 5 do 17.
+
+Dwie osobne próby w świeżych profilach Chromium 151 wskazały ścieżkę od
+`helpersByRoot` mechanizmu React Refresh przez stan renderera React Three
+Fiber i `WebGLRenderer.domElement` do poprzednich elementów canvas. Po
+bezczynności i odśmiecaniu w drugiej próbie pozostały cztery stare elementy.
+Po wyłączeniu z przeszukiwania grafu referencji obiektu `__REACT_DEVTOOLS_GLOBAL_HOOK__`
+i `helpersByRoot` żadna z czterech referencji nie była osiągalna w tym
+przeszukaniu. Nie zmieniano kodu Reacta ani działania aplikacji. To ustalenie
+dotyczy trybu deweloperskiego. Stabilność pamięci w wydaniu wymaga osobnego
+pomiaru.
+
+### Projekt i ustawienia
+
+Próba `31332a29f35c405d9fa8dc748eba3972` dotyczyła osobnej sesji z projektu
+`two_cores_live.fms`. Wcześniej porównano w niej 17 klatek w trakcie Solve
+z ponowną analizą przez API. Oba tory były zgodne w każdej wspólnej chwili.
+W przeglądarce zapisano przepis analizy, wybór toru i ustawienia widoku.
+Weryfikator skopiował scenę z trzema definicjami do pustej sesji, wygenerował
+skrypt dla tej rewizji, potwierdził tożsamość jego bajtów w archiwum i ponownie
+otworzył plik kompaktowy. Zachowały się wszystkie trzy definicje. Kontrola
+z podmienionym skrótem źródła została odrzucona. Import kompaktowy nie
+odtwarza pól solvera i nie potwierdza automatycznego powiązania widoku
+ze źródłem. Pola i skrypt zachowano oddzielnie.

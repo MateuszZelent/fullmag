@@ -164,3 +164,18 @@ Dla `pbc_crossing_long` ustaw `OBJ=periodic_track`, użyj
 Określenie „podczas Solve” wymaga aktywnego solvera w chwili obserwacji.
 Zakończony bieg może nadal dostarczyć dane do odtworzenia. Ich późniejszy
 odczyt nie stanowi dowodu, że były widoczne na żywo.
+
+## Ponowne porównanie czterech wirów z 31 grudnia 2026
+
+W biegu `run-live-1fd5e5e71542affad24a661f873bb93259188c80857146d28f07ba0329284861`
+solver FDM CPU zapisał dwa etapy z polami, każdy w oddzielnym zbiorze.
+Do odczytu przekazano katalog całego biegu. Sprawdzono, że manifesty
+`settle_probe` oraz `ringdown` dotyczą tej samej próby i są kompletne.
+Każdy z nich zawierał dziewięć chwil pomiarowych.
+
+Monitor etapu `ringdown` przekazał 17 próbek. Przy 16 odczytach solver
+zgłaszał trwające obliczenia. W dziewięciu wspólnych chwilach zgadzało
+się 36 z 36 położeń i lokalnych wartości Q. Nie wystąpiły zamiany torów.
+Osiem dodatkowych chwil monitora nie miało odpowiadającego pola na dysku.
+W etapie `settle_probe` maksymalna zmiana kąta wyniosła 2,82 × 10⁻⁵ rad.
+Próg 10⁻³ rad dotyczy tylko tego krótkiego okna i nie rozstrzyga równowagi.
