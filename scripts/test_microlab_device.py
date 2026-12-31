@@ -88,21 +88,34 @@ class DeviceLoginTest(unittest.TestCase):
         group = SimpleNamespace(backend_healthy=True, frontend_running=True, terminal={"state": "succeeded",
                                 "backend_container": "a" * 64, "frontend_container": "b" * 64}, frontend_id="b" * 64,
                                 backend_id="a" * 64, port=3281, source_root=Path.cwd())
-        with mock.patch("microlab_profile_bridge.connect"), \
-             mock.patch.object(device, "_local_docker", return_value=True), \
-             mock.patch("docker_dev_up._discover_group", return_value=group), \
-             mock.patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
-            device._grant(SimpleNamespace(source_root=Path.cwd()), self.token)
-            command = run.call_args.args[0]
-            self.assertIn(group.backend_id, command)
-            self.assertIn("3281", command)
-            self.assertNotIn(self.token.decode(), str(command))
-            self.assertEqual(run.call_args.kwargs["input"], self.token)
-            self.assertIs(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
-            group.backend_healthy = False
-            with self.assertRaises(device.DeviceError):
-                device._grant(SimpleNamespace(source_root=Path.cwd()), self.token)
-            self.assertEqual(run.call_count, 1)
+        # Only intercept the grant process. The host resolver may also run Git.
+        routes = [("docker", ["docker", "--context", "desktop-linux"] if os.name == "nt" else ["docker"])]
+        if sys.platform.startswith("linux"):
+            routes.append(("podman", ["docker", "--host", f"unix:///run/user/{os.getuid()}/podman/podman.sock"]))
+        for engine, prefix in routes:
+            settings = {"FULLMAG_CONTAINER_ENGINE": engine}
+            group.backend_healthy = True
+            run = mock.Mock(return_value=SimpleNamespace(returncode=0))
+            with self.subTest(engine=engine), mock.patch.dict(os.environ):
+                os.environ.pop("DOCKER_CONTEXT", None)
+                os.environ.pop("DOCKER_HOST", None)
+                with mock.patch("microlab_profile_bridge.connect"), \
+                     mock.patch.object(device, "_local_docker", return_value=True), \
+                     mock.patch("docker_dev_up._discover_group", return_value=group), \
+                     mock.patch("docker_dev_host.container_settings", return_value=settings), \
+                     mock.patch.object(device, "subprocess", SimpleNamespace(run=run, DEVNULL=subprocess.DEVNULL)):
+                    device._grant(SimpleNamespace(source_root=Path.cwd()), self.token)
+                    command = run.call_args.args[0]
+                    self.assertEqual(command[:command.index("exec")], prefix)
+                    self.assertIn(group.backend_id, command)
+                    self.assertIn("3281", command)
+                    self.assertNotIn(self.token.decode(), str(command))
+                    self.assertEqual(run.call_args.kwargs["input"], self.token)
+                    self.assertIs(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+                    group.backend_healthy = False
+                    with self.assertRaises(device.DeviceError):
+                        device._grant(SimpleNamespace(source_root=Path.cwd()), self.token)
+                    self.assertEqual(run.call_count, 1)
 
     def test_automatic_profile_requires_a_verified_running_pair_after_a_failed_start(self):
         from docker_dev_up import DockerDevUpError

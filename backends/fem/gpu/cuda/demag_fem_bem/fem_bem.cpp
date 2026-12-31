@@ -1298,7 +1298,10 @@ bool compute_device_demag_fem_bem_for_device_stage(
     const bool force_independent_certification = is_direct
         ? (purpose == static_cast<uint32_t>(GpuDemagSolvePurpose::ValidationOracle))
         : (purpose == static_cast<uint32_t>(GpuDemagSolvePurpose::ValidationOracle) ||
-           purpose == static_cast<uint32_t>(GpuDemagSolvePurpose::ObservableRefresh));
+           purpose == static_cast<uint32_t>(GpuDemagSolvePurpose::ObservableRefresh) ||
+           // A state refresh keeps the predictor history of its RK purpose but
+           // is certified even when its stored guess has to be solved again.
+           accept_converged_initial_guess);
     const uint64_t current_invalidation_epoch =
         gpu.demag_predictor_invalidation_epoch;
     if (workspace->predictor_invalidation_epoch != current_invalidation_epoch) {

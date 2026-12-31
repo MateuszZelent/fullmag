@@ -87,6 +87,8 @@ export function mapProductKindToDatasetKind(
       return hint.includes("3d") || hint.includes("2d") ? "dsf_3d" : "dsf_1d";
     case "time_domain_spectrum":
       return "fmr_spectrum";
+    case "time_trajectory":
+      return "time_trajectory";
     case "hysteresis_loop":
       return "hysteresis_loop";
     default:
@@ -156,7 +158,12 @@ export function deriveSupportedModules(
     has("folder_sweep_map") ||
     has("folder_overlay_bundle")
   ) {
-    modules.add("analysis.postprocess");
+    modules.add("analysis.fft-spectrum");
+    modules.add("analysis.time-traces");
+    modules.add("analysis.space-time-fft");
+    modules.add("analysis.stft");
+    modules.add("analysis.sweep-map");
+    modules.add("analysis.comparison");
   }
 
   if (
@@ -171,6 +178,8 @@ export function deriveSupportedModules(
     has("stft_spectrogram") ||
     has("folder_sweep_map")
   ) {
+    modules.add("analysis.core-tracking");
+    modules.add("analysis.topological-charge");
     modules.add("analysis.magnetic-textures");
   }
 
@@ -210,11 +219,21 @@ function trajectoryBelongsToActiveStudy(
 ): boolean {
   const runId = source.runId.trim();
   const sessionId = source.sessionId.trim();
+  if (trajectory.session_id && sessionId && trajectory.session_id !== sessionId) {
+    return false;
+  }
   if (trajectory.run_id && runId) {
     return trajectory.run_id === runId;
   }
-  if (trajectory.session_id && sessionId && trajectory.session_id !== sessionId) {
-    return false;
+  if (source.artifactDirectory) {
+    const normalize = (value: string) => value.replaceAll("\\", "/").replace(/\/+$/, "");
+    const artifact = normalize(source.artifactDirectory);
+    const file = normalize(trajectory.path);
+    // A project Zarr may wrap run/step directories. Require path boundaries
+    // and exact run ownership, never a project-name or timestamp prefix.
+    if (!artifact || !file || artifact.split("/").includes("..") || file.split("/").includes("..")) return false;
+    return file === artifact || file.startsWith(artifact + "/") ||
+      (file.endsWith(".zarr") && artifact.startsWith(file + "/" + runId + "/"));
   }
   const segments = trajectory.path
     .replace(/\\/g, "/")
@@ -245,9 +264,7 @@ export function deriveCapabilitiesFromDatasets(
 ): AnalysisSourceCapabilities {
   const realDatasets = datasets.filter((d) => d.provenance?.isSynthetic !== true);
   const availableDatasets = uniqueKinds(
-    source.kind === "folder-batch" && realDatasets.length === 0
-      ? ["time_trajectory"]
-      : realDatasets.map((d) => d.kind),
+    realDatasets.map((d) => d.kind),
   );
   const supportedModules = deriveSupportedModules(
     availableDatasets,
@@ -312,10 +329,13 @@ function summaryToDescriptor(
   sourceId: string,
   item: AnalysisResultDatasetSummaryResource,
 ): AnalysisDatasetDescriptor {
+  const kind = mapProductKindToDatasetKind(item.product_kind, `${item.title} ${item.stage_id}`);
+  const modalPath = item.product_kind === "modal_eigen" &&
+    (kind === "dispersion_1d" || kind === "dispersion_2d_ifc");
   return {
     datasetId: item.dataset_id,
     sourceId,
-    kind: mapProductKindToDatasetKind(item.product_kind, `${item.title} ${item.stage_id}`),
+    kind: modalPath ? "eigen_spectrum" : kind,
     label: item.title,
     stageId: item.stage_id,
     revision: item.dataset_revision,
@@ -323,6 +343,7 @@ function summaryToDescriptor(
     provenance: {
       runId: item.run_id,
       productKind: item.product_kind,
+      ...(modalPath ? { multiK: true } : {}),
       itemCount: item.item_count,
       sampleCount: item.sample_count,
       execution: item.status?.execution ?? "ready",
@@ -639,7 +660,7 @@ export class FolderBatchSourceAdapter
   ): Promise<AnalysisSourceCapabilities> {
     const datasets = await this.listDatasets(source, signal);
     const availableDatasets = uniqueKinds(
-      datasets.length > 0 ? datasets.map((d) => d.kind) : ["time_trajectory"],
+      datasets.map((d) => d.kind),
     );
     const hasMaterialParamsForAnalytic = this.deps.hasMaterialParams
       ? this.deps.hasMaterialParams(source)
@@ -681,36 +702,27 @@ export class StandaloneTrajectorySourceAdapter
     const registry = this.deps.derivedRegistry ?? derivedDatasetRegistry;
     const descriptors: AnalysisDatasetDescriptor[] = [];
 
-    let inspected: TrajectoryInspectResponse | null = null;
-    try {
-      inspected = await resolveTrajectoryInspector(this.deps)(
-        { path: source.path, array_name: source.arrayName ?? null },
-        signal,
-      );
-    } catch {
-      // Metadata preview may be unavailable offline; expose canonical trajectory descriptor regardless.
-    }
+    const inspected = await resolveTrajectoryInspector(this.deps)(
+      { path: source.path, array_name: source.arrayName ?? null },
+      signal,
+    );
+    const selected = inspected.arrays.find((array) => array.name === inspected.selected_array);
+    if (!selected) throw new Error("No matching trajectory array was found in the selected file.");
 
     descriptors.push({
       datasetId: `trajectory:${source.path}`,
       sourceId: source.id,
       kind: "time_trajectory",
       label: source.label,
-      revision: inspected
-        ? `${inspected.selected_array}:${inspected.arrays[0]?.size_bytes ?? 0}`
-        : "0",
+      revision: `${inspected.selected_array}:${selected.size_bytes}`,
       isDerived: false,
       provenance: {
         path: source.path,
-        format: inspected?.format ?? source.format,
-        ...(inspected
-          ? {
-              selectedArray: inspected.selected_array,
-              dtS: inspected.dt_s,
-              nyquistHz: inspected.nyquist_hz,
-              uniformSampling: inspected.uniform_sampling,
-            }
-          : {}),
+        format: inspected.format,
+        selectedArray: inspected.selected_array,
+        dtS: inspected.dt_s,
+        nyquistHz: inspected.nyquist_hz,
+        uniformSampling: inspected.uniform_sampling,
       },
     });
 

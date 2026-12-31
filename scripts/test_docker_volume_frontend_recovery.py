@@ -78,6 +78,67 @@ class FrontendRecoveryTests(unittest.TestCase):
         self.assertEqual(receipt['frontend_started_at'], 'recovered-start')
         self.assertFalse(self.operation['daemon_pending'])
 
+    def test_stable_foreign_terminal_observation_cannot_resume_frontend(self):
+        import docker_volume_terminal_observation as obs
+
+        proof = 'c' * 64
+        self.document['services']['backend'] = {'image': 'pinned', 'environment': {
+            obs.REQUEST_ENV: f'terminal-observation/{proof}/request.json', obs.REQUEST_SHA_ENV: 'f' * 64}}
+        session = dict(api_instance_id='api', run_id='other', scene_revision=1,
+                       session=dict(session_id='s', session_epoch='s@42', request_scope_epoch='api:3'))
+        installed = dict(api_instance_id='api', run_id='installed', scene_revision=1,
+                         session_id='s', session_epoch=3, proof_sha256=proof, terminal_outcome='completed')
+        live = dict(schema='fullmag.docker-terminal-session-drain-preflight.v1',
+                    api_instance_id='api', scene_revision=1, **session['session'],
+                    run=dict(run_id='other', session_id='s', status='completed'))
+        self.control.read_bytes.return_value = obs.canonical(dict(state='ready', api_instance_id='api',
+            terminal_observation={}, service_owner={})) + b'\n'
+        with mock.patch.object(dev, '_frontend_recovery_backend_observation', return_value=session), \
+             mock.patch.object(dev, '_terminal_session_restart_probe', return_value=live), \
+             mock.patch.object(obs, '_validate_terminal_observation_annotation', return_value=installed):
+            with self.assertRaisesRegex(dev.BuildControlError, 'observation'):
+                self.run_recovery()
+            self.start.assert_not_called()
+            session['run_id'] = live['run']['run_id'] = 'installed'
+            for key, wrong in [('api_instance_id', 'other'), ('session_id', 'foreign'),
+                               ('session_epoch', 4), ('scene_revision', 2), ('proof_sha256', 'd' * 64),
+                               ('terminal_outcome', 'failed')]:
+                with self.subTest(key=key), mock.patch.dict(installed, {key: wrong}), \
+                     self.assertRaisesRegex(dev.BuildControlError, 'observation'):
+                    self.run_recovery()
+            self.start.assert_not_called()
+            self.run_recovery()
+            self.start.assert_called_once()
+
+    def test_podman_runs_its_pinned_health_check_while_waiting_for_frontend(self):
+        def starting(*args, **kwargs):
+            self.live['frontend']['State'].update(StartedAt='new', Running=True, OOMKilled=False,
+                                                  Health={'Status': 'starting'})
+
+        def ready(record, identifier):
+            self.assertEqual(identifier, 'frontend-id')
+            self.assertEqual(record['State']['StartedAt'], 'new')
+            self.live['frontend']['State']['Health']['Status'] = 'healthy'
+
+        self.start.side_effect = starting
+        with mock.patch.object(dev, 'container_engine', return_value='podman'), \
+             mock.patch.object(dev, '_run_podman_healthcheck', side_effect=ready) as check, \
+             mock.patch.object(dev.time, 'sleep', side_effect=[None, AssertionError('missing health probe')]):
+            self.run_recovery()
+        check.assert_called_once()
+        self.assertEqual(self.operation['receipt']['frontend_started_at'], 'new')
+
+    def test_terminal_observation_drift_refuses_oom_recovery_before_start(self):
+        self.document['services']['backend'] = {'environment': {
+            'FULLMAG_TERMINAL_OBSERVATION_REQUEST': 'request',
+            'FULLMAG_TERMINAL_OBSERVATION_REQUEST_SHA256': 'c' * 64}}
+        session = dict(api_instance_id='api', run_id='terminal', scene_revision=1)
+        with mock.patch.object(dev, '_frontend_recovery_backend_observation',
+                               side_effect=[session, dict(session, run_id='other')]):
+            with self.assertRaisesRegex(dev.BuildControlError, 'observation'):
+                self.run_recovery()
+        self.start.assert_not_called()
+
     def test_refuses_non_oom_or_active_or_unhealthy_services_before_start(self):
         for name, field, value in (
             ('frontend', 'Running', True), ('frontend', 'OOMKilled', False),
@@ -248,7 +309,8 @@ class LegacyFrontendRecoveryTests(unittest.TestCase):
             self.assertEqual(doc['services']['backend'], before['services']['backend'])
             self.assertEqual(doc['services']['frontend']['image'], frontend_image)
             self.assertEqual(doc['services']['frontend']['mem_limit'], str(8 * 1024**3))
-            self.assertIn(dev._FRONTEND_OWNER_TMPFS + ':rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700',
+            flags = ('mode=0700,U,notmpcopyup' if fault == 'podman-health' else 'uid=65532,gid=65532,mode=0700')
+            self.assertIn(dev._FRONTEND_OWNER_TMPFS + ':rw,nosuid,nodev,noexec,size=1m,' + flags,
                           doc['services']['frontend']['tmpfs'])
             recreated.append(copy.deepcopy(doc))
             if fault == 'unknown-recreate':
@@ -263,6 +325,20 @@ class LegacyFrontendRecoveryTests(unittest.TestCase):
             return {'files': []}
 
         with ExitStack() as stack:
+            if fault == 'podman-health':
+                new_frontend['State']['Health']['Status'] = 'starting'
+                def ready(observed, expected):
+                    self.assertEqual(expected, new_frontend['Id'])
+                    new_frontend['State']['Health']['Status'] = 'healthy'
+                    return True
+                stack.enter_context(mock.patch.object(dev, 'container_engine', return_value='podman'))
+                check = stack.enter_context(mock.patch.object(dev, '_run_podman_healthcheck', side_effect=ready))
+                def wait(seconds):
+                    check.assert_called_once()
+                stack.enter_context(mock.patch.object(dev.time, 'sleep', side_effect=wait))
+            # This retained Windows group uses the Docker-specific frontend tmpfs flags.
+            stack.enter_context(mock.patch('docker_dev_host.container_settings',
+                                           return_value={'FULLMAG_CONTAINER_ENGINE': 'docker'}))
             stack.enter_context(mock.patch.object(build_control.subprocess, 'Popen', return_value=logger))
             stack.enter_context(mock.patch.object(fullmag_storage, 'validate_path', return_value=Path('/state')))
             stack.enter_context(mock.patch.object(dev, '_session_host', return_value=windows_folder_host))
@@ -290,8 +366,13 @@ class LegacyFrontendRecoveryTests(unittest.TestCase):
                 if fault is None:
                     raise
             stopped.assert_not_called()
+            if fault == 'podman-health':
+                check.assert_called_once()
         self.assertEqual(document, before)
         return writes, recreated, logger
+
+    def test_refresh_explicitly_triggers_pinned_podman_healthcheck(self):
+        self.run_legacy('podman-health')
 
     def test_legacy_recreation_uses_new_frontend_image_and_preserves_old_backend_and_active_scene(self):
         writes, recreated, logger = self.run_legacy()
@@ -398,7 +479,7 @@ class FrontendRecoveryImageTests(unittest.TestCase):
 
 
 class FrontendRecoveryDispatchTests(unittest.TestCase):
-    def run_dispatch(self, *, legacy=True, wrong_frontend_image=False):
+    def run_dispatch(self, *, legacy=True, wrong_frontend_image=False, terminal=False, restart_backend=False, script=None, drift=False):
         import hashlib
         import docker_dev
         backend_image, frontend_image = 'sha256:' + '1'*64, 'sha256:' + ('1' if legacy else '2')*64
@@ -410,6 +491,14 @@ class FrontendRecoveryDispatchTests(unittest.TestCase):
         previous = {'state': 'succeeded', 'compose_project': 'own',
                     'backend_container': 'b'*64, 'frontend_container': 'f'*64,
                     'inputs': {'source_root': str(source), 'image_id': backend_image}}
+        if terminal:
+            proof = '8' * 64
+            document['services']['backend']['environment'] = {
+                'FULLMAG_TERMINAL_OBSERVATION_REQUEST': f'terminal-observation/{proof}/request.json',
+                'FULLMAG_TERMINAL_OBSERVATION_REQUEST_SHA256': 'c' * 64}
+            previous['inputs']['terminal_observation'] = dict(schema='fullmag.terminal-observation-context.v1',
+                proof_sha256=proof, request_sha256=('0' if drift else 'c') * 64, stop_attempt='1' * 32,
+                stop_sha256='2' * 64)
         control = mock.Mock(project='own')
         archive_path = ('recreate-services/attempts/' + 'd'*32
                         + '/runtime-control-archive-terminal.json')
@@ -447,7 +536,7 @@ class FrontendRecoveryDispatchTests(unittest.TestCase):
         control.read_bytes.side_effect = read_control_bytes
         args = SimpleNamespace(repo_root=str(Path(__file__).resolve().parent.parent), source_root=str(source),
                                attempt='a'*32, config_sha256=hashlib.sha256(build_control.canonical(document)).hexdigest(),
-                               port=3202)
+                               port=3202, restart_backend=restart_backend, script=script)
         def text(*argv):
             if argv[:2] == ('image', 'inspect'):
                 return json.dumps([{'Id': argv[2], 'Config': {'image_marker': argv[2]}}])
@@ -482,6 +571,15 @@ class FrontendRecoveryDispatchTests(unittest.TestCase):
                 mock.call(archive_path),
             ])
             return validate, refresh, resume, backend_image, frontend_image
+
+    def test_terminal_observation_only_permits_existing_frontend_recovery(self):
+        _, refresh, resume, _, _ = self.run_dispatch(legacy=False, terminal=True)
+        refresh.assert_not_called()
+        resume.assert_called_once()
+        for options in (dict(legacy=True), dict(legacy=False, restart_backend=True),
+                        dict(legacy=False, script="do-not-run.py"), dict(legacy=False, drift=True)):
+            with self.subTest(options=options), self.assertRaises(dev.BuildControlError):
+                self.run_dispatch(terminal=True, **options)
 
     def test_legacy_resume_is_only_dispatched_to_controlled_recreation(self):
         validate, refresh, resume, _, _ = self.run_dispatch()

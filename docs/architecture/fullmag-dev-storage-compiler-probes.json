@@ -1,0 +1,544 @@
+[
+  {
+    "store": "865c66c29985d1f4ad509a000f676809e1de64563db0ccd473277c3fa1d1518d",
+    "run": "eb84cd458a8e47fe",
+    "kind": "storage-fixture",
+    "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+    "T03": {
+      "ports": [
+        41959,
+        36073,
+        46087
+      ],
+      "overlap_ns": 342365847,
+      "rows": [
+        {
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "index": "0",
+          "inode": 2333102,
+          "key": "e009b0033585a706c9c839954c0a9b67834d922800828fbae1495caf1f28d312",
+          "last_alive": 131445676349648,
+          "sha256": "770e2fdab5fe6947c9c70de6a89475c57062bd4721ccae4c265ecfadeb2a1d32",
+          "start": 131445333672024,
+          "target": 2332932,
+          "writer": true
+        },
+        {
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "index": "1",
+          "inode": 2333091,
+          "key": "1d06a803adf5a0b938e3c373ee35d6ca4e25abe6bbe98d9301678a66a6b10563",
+          "last_alive": 131445676158720,
+          "sha256": "87c61c4ffd749466d007406a680cdd7b7ec9173eb1a6fc93855b7fba1016f13d",
+          "start": 131445333710229,
+          "target": 2332971,
+          "writer": true
+        },
+        {
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "index": "2",
+          "inode": 2333234,
+          "key": "6c4305a26b8ffe0b94edd9d281e58c53fb21ff91bee25ddf0d93b0b2dc32bda5",
+          "last_alive": 131445681334673,
+          "sha256": "37c954ed4ea0c05c47a83a16196f4537f5cc39822c54963e5b0a18d312bb2612",
+          "start": 131445333792873,
+          "target": 2332945,
+          "writer": true
+        }
+      ],
+      "survivors": [
+        {
+          "name": "fullmag-qualification-eb84cd458a8e47fe-1",
+          "id": "bed654d13f20081472fa7208a15cb537bc91787666b1ee02bc3b055b5119b503",
+          "start": "2026-12-31T02:48:26.5171712Z",
+          "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+          "port": 36073
+        },
+        {
+          "name": "fullmag-qualification-eb84cd458a8e47fe-2",
+          "id": "c524a4faa490d113f2514880f32f70418217fe73f16d1c66a3146c9846fea526",
+          "start": "2026-12-31T02:48:28.172269049Z",
+          "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+          "port": 46087
+        }
+      ]
+    },
+    "T04": {
+      "clean": {
+        "commit": "69597092b2842dbce0a4f8519b64e2696b55bba0",
+        "hit": false,
+        "key": "12ddb7ceb436afee3901d80d35c8d70b970185baa4f5ea6cf36b906207e5fe1a",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "f47f3e95d8fa84ad1e3ae1a9569761aef3fbcbbded533fc439d27046fc4c8e82",
+        "source": "6f3a122328d460a02045dec79975f6508ac562ed73c17d92c153d10190eafc04"
+      },
+      "commit": {
+        "commit": "5b72cd7dc5a167449fee70d2a2c5b5136e3ec5ac",
+        "hit": false,
+        "key": "d4995e7bf3ddffdf61ccf48efd49164062067950af4822e71db75b5e16d38a63",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "50cff259cc57de58c69ea767af8f81ad41b20d5e7f6efd04d2f6beece804a169",
+        "source": "1a024de04023a57faf21be4a19a1b72824bdd8a0aadb17b3969f40b6b25a2c5f"
+      },
+      "cuda": {
+        "commit": "5b72cd7dc5a167449fee70d2a2c5b5136e3ec5ac",
+        "hit": false,
+        "key": "cb7ab91976c720a364eb5c5943939639997adcf170fa00ae144473ab5a0d4a8f",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "96bf1c79b02b08cf9b476bdd2dc51306272d79e37b7e036672b75ae39ad226db",
+        "source": "1a024de04023a57faf21be4a19a1b72824bdd8a0aadb17b3969f40b6b25a2c5f"
+      },
+      "docs": {
+        "commit": "69597092b2842dbce0a4f8519b64e2696b55bba0",
+        "hit": true,
+        "key": "12ddb7ceb436afee3901d80d35c8d70b970185baa4f5ea6cf36b906207e5fe1a",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "f47f3e95d8fa84ad1e3ae1a9569761aef3fbcbbded533fc439d27046fc4c8e82",
+        "source": "4bc10abbf15ed016bff5b640a0a5f91e34fccc757053dbf5bb3980e05a1333fa"
+      },
+      "repeat": {
+        "commit": "5b72cd7dc5a167449fee70d2a2c5b5136e3ec5ac",
+        "hit": true,
+        "key": "d4995e7bf3ddffdf61ccf48efd49164062067950af4822e71db75b5e16d38a63",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "50cff259cc57de58c69ea767af8f81ad41b20d5e7f6efd04d2f6beece804a169",
+        "source": "1a024de04023a57faf21be4a19a1b72824bdd8a0aadb17b3969f40b6b25a2c5f"
+      },
+      "source": {
+        "commit": "69597092b2842dbce0a4f8519b64e2696b55bba0",
+        "hit": false,
+        "key": "1d23aa6b48aa3d2d953b8b3e2809eae32440f88bd61e7b64c0835163578715af",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "d24f434733b2cb8df0eb48a0c4ab5eb5e03d5d6474f098996ec01fbadf48e977",
+        "source": "50172c94003fe8a96628760150c4529f01939828543cdaa6e8b88206aea333c5"
+      },
+      "stage": {
+        "commit": "69597092b2842dbce0a4f8519b64e2696b55bba0",
+        "hit": false,
+        "key": "7574f730d0a8832ee84c30e04f495a961ffe56a6a89ebb54e346b3671df84ea0",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "4b4c2050b5329c05e76041401ed58071360bede75649002f839683379fd4d30f",
+        "source": "50172c94003fe8a96628760150c4529f01939828543cdaa6e8b88206aea333c5"
+      },
+      "toolchain": {
+        "commit": "5b72cd7dc5a167449fee70d2a2c5b5136e3ec5ac",
+        "hit": false,
+        "key": "f2b885d31a314452f417a5b70f8fd8b1ce5754185d8a5b2c73ec027b0939ca54",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "388c9fbc6ea8bf2df6ae9437e00314f821870c3b5a19babf49e7fbcf7d6ab83c",
+        "source": "1a024de04023a57faf21be4a19a1b72824bdd8a0aadb17b3969f40b6b25a2c5f"
+      },
+      "ui": {
+        "commit": "69597092b2842dbce0a4f8519b64e2696b55bba0",
+        "hit": true,
+        "key": "12ddb7ceb436afee3901d80d35c8d70b970185baa4f5ea6cf36b906207e5fe1a",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "f47f3e95d8fa84ad1e3ae1a9569761aef3fbcbbded533fc439d27046fc4c8e82",
+        "source": "45de1cc28ed16254c8bd91c2b0092bcbc08d5884b1fdb02a8a1feaf4a9c0437a"
+      },
+      "ui-index": {
+        "commit": "69597092b2842dbce0a4f8519b64e2696b55bba0",
+        "hit": true,
+        "key": "12ddb7ceb436afee3901d80d35c8d70b970185baa4f5ea6cf36b906207e5fe1a",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "f47f3e95d8fa84ad1e3ae1a9569761aef3fbcbbded533fc439d27046fc4c8e82",
+        "source": "4bc10abbf15ed016bff5b640a0a5f91e34fccc757053dbf5bb3980e05a1333fa"
+      }
+    }
+  },
+  {
+    "store": "865c66c29985d1f4ad509a000f676809e1de64563db0ccd473277c3fa1d1518d",
+    "run": "6bec29b4ceb8446e",
+    "kind": "storage-fixture",
+    "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+    "T03": {
+      "ports": [
+        41479,
+        41321,
+        46261
+      ],
+      "overlap_ns": 77071249,
+      "rows": [
+        {
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "index": "0",
+          "inode": 2333502,
+          "key": "e009b0033585a706c9c839954c0a9b67834d922800828fbae1495caf1f28d312",
+          "last_alive": 131511143914594,
+          "sha256": "770e2fdab5fe6947c9c70de6a89475c57062bd4721ccae4c265ecfadeb2a1d32",
+          "start": 131511056670221,
+          "target": 2333234,
+          "writer": true
+        },
+        {
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "index": "1",
+          "inode": 2333504,
+          "key": "1d06a803adf5a0b938e3c373ee35d6ca4e25abe6bbe98d9301678a66a6b10563",
+          "last_alive": 131511159963531,
+          "sha256": "87c61c4ffd749466d007406a680cdd7b7ec9173eb1a6fc93855b7fba1016f13d",
+          "start": 131511060215071,
+          "target": 2333091,
+          "writer": true
+        },
+        {
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "index": "2",
+          "inode": 2333495,
+          "key": "6c4305a26b8ffe0b94edd9d281e58c53fb21ff91bee25ddf0d93b0b2dc32bda5",
+          "last_alive": 131511155238513,
+          "sha256": "37c954ed4ea0c05c47a83a16196f4537f5cc39822c54963e5b0a18d312bb2612",
+          "start": 131511066843345,
+          "target": 2333015,
+          "writer": true
+        }
+      ],
+      "survivors": [
+        {
+          "name": "fullmag-qualification-6bec29b4ceb8446e-1",
+          "id": "db6c13ceb36d9b5a65bf0196581da455714f8cc50c9652407a72bc55824918b3",
+          "start": "2026-12-31T02:49:32.40576879Z",
+          "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+          "port": 41321
+        },
+        {
+          "name": "fullmag-qualification-6bec29b4ceb8446e-2",
+          "id": "a859040139d895315c0c71b1cce561c0c77f2a1f0f19bd918fbc0187dfe1d3ba",
+          "start": "2026-12-31T02:49:33.945632986Z",
+          "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+          "port": 46261
+        }
+      ]
+    },
+    "T04": {
+      "clean": {
+        "blockers": [],
+        "commit": "580a01561a77821fbfc16734a3819909657f779b",
+        "hit": false,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "41fc9eb3e7cafa372ec298224113ccec6b9ec5f800ff8ea5a4cdb62adbb21679",
+        "projection": "7e9fe588352a539ede6695c32a872f19800a19f3168df709740125d8f718f781",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "c1d1018310428a7bcd2a960d59b1298520b258be14c57df5dea727e4cd3b42ca",
+        "source": "41ea1b73bf2f56c5c7f6566c78f2e55889b6ff3a408fbbe7ff9b1b757f596630"
+      },
+      "commit": {
+        "blockers": [],
+        "commit": "735c873536375282c29fa8a4022ebd48ea81fddd",
+        "hit": false,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "eddba042f867f324167807e8917c4cc61f69f6ed82f412a11b209f0ceb8e3cac",
+        "projection": "8702afb6a2bd47ca5007919d83471c1c747500821249eeae84dc26232a264c79",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "fd55ddb397d9c6ee8141e3867e9b1caacde9511bc438ad4d3d6cd4762184b896",
+        "source": "82fdf4d27c1adae65803a4250feda6eccd9762bdfc13ec474d46f17f387096b5"
+      },
+      "cuda": {
+        "blockers": [],
+        "commit": "735c873536375282c29fa8a4022ebd48ea81fddd",
+        "hit": false,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "c22ff1860035798be19a80bd361bf4c84d559def85df689cc37a9d31701ac85d",
+        "projection": "7539f5bdf96cf43725ace575fa7a52a6d7a123618228158a39681f8c1f285781",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "88f3a8cee7f879c6ee759f959feda080494777dd7a65f242c80c50d71655b43a",
+        "source": "82fdf4d27c1adae65803a4250feda6eccd9762bdfc13ec474d46f17f387096b5"
+      },
+      "docs": {
+        "blockers": [],
+        "commit": "580a01561a77821fbfc16734a3819909657f779b",
+        "hit": true,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "41fc9eb3e7cafa372ec298224113ccec6b9ec5f800ff8ea5a4cdb62adbb21679",
+        "projection": "9f675d9a7a75a67063e4f1b4dc5d5d8381e5cb3b304f92d51c8d0f6461180082",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "c1d1018310428a7bcd2a960d59b1298520b258be14c57df5dea727e4cd3b42ca",
+        "source": "1414e495b56695e6d20fcc46bfd2e3c18c88224aecf0b917e6a6cab880bfe853"
+      },
+      "repeat": {
+        "blockers": [],
+        "commit": "735c873536375282c29fa8a4022ebd48ea81fddd",
+        "hit": true,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "eddba042f867f324167807e8917c4cc61f69f6ed82f412a11b209f0ceb8e3cac",
+        "projection": "8702afb6a2bd47ca5007919d83471c1c747500821249eeae84dc26232a264c79",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "fd55ddb397d9c6ee8141e3867e9b1caacde9511bc438ad4d3d6cd4762184b896",
+        "source": "82fdf4d27c1adae65803a4250feda6eccd9762bdfc13ec474d46f17f387096b5"
+      },
+      "source": {
+        "blockers": [],
+        "commit": "580a01561a77821fbfc16734a3819909657f779b",
+        "hit": false,
+        "index": "1d98eb6ff17671e9f189f8b13831034709b11f6ac5ce24d041ef0593414acd1a",
+        "key": "628939d5966304bffa12b9d02b10efd792c931fe3038bcc011aaf4bf862bb7a3",
+        "projection": "e76e320498633570f24e69b79cf3c600a9948cced5992b571c1f0a83687ce1d3",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "37c5c64d6e7e74a923408214a7d081fc84bdf738ed6ec4696d6af3c3be8fd799",
+        "source": "504d0993a6e8007ecb3aa357a8366551266d15c4770325795c6d8633c0dc0c5c"
+      },
+      "stage": {
+        "blockers": [],
+        "commit": "580a01561a77821fbfc16734a3819909657f779b",
+        "hit": false,
+        "index": "b6387ca5fd6e3b3e64066c80aef02f0ec4f8db5d4f81e7277d3531f152196fb8",
+        "key": "4e6aee4141979facb64159406ceea0cb972af1fc0d880c2b774ac33bb0c782c1",
+        "projection": "e76e320498633570f24e69b79cf3c600a9948cced5992b571c1f0a83687ce1d3",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "99668e27fd0c321670891266592b49be381755e61162486a3f12031d8dcf17a2",
+        "source": "504d0993a6e8007ecb3aa357a8366551266d15c4770325795c6d8633c0dc0c5c"
+      },
+      "toolchain": {
+        "blockers": [],
+        "commit": "735c873536375282c29fa8a4022ebd48ea81fddd",
+        "hit": false,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "5e950fd46611c1c48f8c71c4b88f011868e61c1e81f80276282ee449895cfecf",
+        "projection": "b797650cdc2d8b128f6c0c955e260104caf937e960e538fb2f9135543e690b51",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "c8703344cb61ee0f6e0ffac1b3d5605462e297489396e86a13c5bea2c5f7746e",
+        "source": "82fdf4d27c1adae65803a4250feda6eccd9762bdfc13ec474d46f17f387096b5"
+      },
+      "ui": {
+        "blockers": [],
+        "commit": "580a01561a77821fbfc16734a3819909657f779b",
+        "hit": true,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "41fc9eb3e7cafa372ec298224113ccec6b9ec5f800ff8ea5a4cdb62adbb21679",
+        "projection": "1b72d1b93c332bb12d139e82b3acea14552236f881c18ed614d2c45f831810bc",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "c1d1018310428a7bcd2a960d59b1298520b258be14c57df5dea727e4cd3b42ca",
+        "source": "fecba5df08de0ec5408a8d87f982224ce51f19d7d892230248a369358e1622a9"
+      },
+      "ui-index": {
+        "blockers": [],
+        "commit": "580a01561a77821fbfc16734a3819909657f779b",
+        "hit": true,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "41fc9eb3e7cafa372ec298224113ccec6b9ec5f800ff8ea5a4cdb62adbb21679",
+        "projection": "9f675d9a7a75a67063e4f1b4dc5d5d8381e5cb3b304f92d51c8d0f6461180082",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "c1d1018310428a7bcd2a960d59b1298520b258be14c57df5dea727e4cd3b42ca",
+        "source": "1414e495b56695e6d20fcc46bfd2e3c18c88224aecf0b917e6a6cab880bfe853"
+      }
+    }
+  },
+  {
+    "store": "865c66c29985d1f4ad509a000f676809e1de64563db0ccd473277c3fa1d1518d",
+    "run": "117ccda891fc4dd8",
+    "kind": "storage-fixture",
+    "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+    "T03": {
+      "ports": [
+        32771,
+        44441,
+        38581
+      ],
+      "overlap_ns": 158902335,
+      "rows": [
+        {
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "index": "0",
+          "inode": 2450767,
+          "key": "e009b0033585a706c9c839954c0a9b67834d922800828fbae1495caf1f28d312",
+          "last_alive": 134241446956875,
+          "sha256": "770e2fdab5fe6947c9c70de6a89475c57062bd4721ccae4c265ecfadeb2a1d32",
+          "start": 134241287915113,
+          "target": 2450729,
+          "writer": true
+        },
+        {
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "index": "1",
+          "inode": 2450768,
+          "key": "1d06a803adf5a0b938e3c373ee35d6ca4e25abe6bbe98d9301678a66a6b10563",
+          "last_alive": 134241446953616,
+          "sha256": "87c61c4ffd749466d007406a680cdd7b7ec9173eb1a6fc93855b7fba1016f13d",
+          "start": 134241288051281,
+          "target": 2450736,
+          "writer": true
+        },
+        {
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "index": "2",
+          "inode": 2450754,
+          "key": "6c4305a26b8ffe0b94edd9d281e58c53fb21ff91bee25ddf0d93b0b2dc32bda5",
+          "last_alive": 134241471297452,
+          "sha256": "37c954ed4ea0c05c47a83a16196f4537f5cc39822c54963e5b0a18d312bb2612",
+          "start": 134241278199949,
+          "target": 2450733,
+          "writer": true
+        }
+      ],
+      "survivors": [
+        {
+          "name": "fullmag-qualification-117ccda891fc4dd8-1",
+          "id": "57e7873b3bb69ac5e8b9bb47f04a19bfd1b3acc3f71abb9e9e48e7e38c28041f",
+          "start": "2026-12-31T03:35:02.522069358Z",
+          "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+          "port": 44441
+        },
+        {
+          "name": "fullmag-qualification-117ccda891fc4dd8-2",
+          "id": "e15aa2b62f0b6afc2886476d47588cb35fd4ac9a9623c2072a5698c4f601a5ae",
+          "start": "2026-12-31T03:35:04.141472503Z",
+          "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+          "port": 38581
+        }
+      ]
+    },
+    "T04": {
+      "clean": {
+        "blockers": [],
+        "commit": "9f16c4fc734f712e80f0e81bcf02d49d17e5f9e5",
+        "hit": false,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "f68b0a9d618ca3cb5a064c5323b2f0c08323fee8b551ffda8bd6b1f632a6495a",
+        "projection": "7e9fe588352a539ede6695c32a872f19800a19f3168df709740125d8f718f781",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "0f6b32557a9b4db76e893309ddebb61a690210454d0c523ef1847e417019cc0c",
+        "source": "9a147737fbf59d198dcfaed49a21f02fc955bcd3e427986c476ee2bc4c959088"
+      },
+      "commit": {
+        "blockers": [],
+        "commit": "14633623f943cd7d9a150d7ec7fd7fbc32282e86",
+        "hit": false,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "9c8211a2dde61ab033aac08094cd61f73a29c3459fd43aa7490838b564dfa4eb",
+        "projection": "8702afb6a2bd47ca5007919d83471c1c747500821249eeae84dc26232a264c79",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "8c4afb342994e8ccc106bd35ebb5ab1dd8cb31f40c9babd11e0354231dde4aba",
+        "source": "8542009cbbcb923e515224e3d97b820ed788949ef60f3019ba0f3945fd4e7bb8"
+      },
+      "cuda": {
+        "blockers": [],
+        "commit": "14633623f943cd7d9a150d7ec7fd7fbc32282e86",
+        "hit": false,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "797274fd0ec3f262c65c7b1b6faffb6a9e6a5061ca87491122a9be966b99d5d7",
+        "projection": "7539f5bdf96cf43725ace575fa7a52a6d7a123618228158a39681f8c1f285781",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "c5e5a26be2ec04b52a30c647496233efb1f6c97d125f88f78cb6ae66f42a3ca9",
+        "source": "8542009cbbcb923e515224e3d97b820ed788949ef60f3019ba0f3945fd4e7bb8"
+      },
+      "docs": {
+        "blockers": [],
+        "commit": "9f16c4fc734f712e80f0e81bcf02d49d17e5f9e5",
+        "hit": true,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "f68b0a9d618ca3cb5a064c5323b2f0c08323fee8b551ffda8bd6b1f632a6495a",
+        "projection": "9f675d9a7a75a67063e4f1b4dc5d5d8381e5cb3b304f92d51c8d0f6461180082",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "0f6b32557a9b4db76e893309ddebb61a690210454d0c523ef1847e417019cc0c",
+        "source": "486de726c25e7f29daea53757f7544ba948139e84a2350f561b8b2f1e416eedf"
+      },
+      "repeat": {
+        "blockers": [],
+        "commit": "14633623f943cd7d9a150d7ec7fd7fbc32282e86",
+        "hit": true,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "9c8211a2dde61ab033aac08094cd61f73a29c3459fd43aa7490838b564dfa4eb",
+        "projection": "8702afb6a2bd47ca5007919d83471c1c747500821249eeae84dc26232a264c79",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "8c4afb342994e8ccc106bd35ebb5ab1dd8cb31f40c9babd11e0354231dde4aba",
+        "source": "8542009cbbcb923e515224e3d97b820ed788949ef60f3019ba0f3945fd4e7bb8"
+      },
+      "source": {
+        "blockers": [],
+        "commit": "9f16c4fc734f712e80f0e81bcf02d49d17e5f9e5",
+        "hit": false,
+        "index": "1d98eb6ff17671e9f189f8b13831034709b11f6ac5ce24d041ef0593414acd1a",
+        "key": "fb3d87524e68338476beb21fd237c2d39ab7abd990bd30ba381e2e45ab771faf",
+        "projection": "e76e320498633570f24e69b79cf3c600a9948cced5992b571c1f0a83687ce1d3",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "9069b98ab766ab3d434670ae0118bca9bad53b6f5740480bb9994300d9ad581c",
+        "source": "2cac7db1cbd935d589a1ca3fab8f49aa5701dcdbd8bf9e1bea5679b163c6c3ff"
+      },
+      "stage": {
+        "blockers": [],
+        "commit": "9f16c4fc734f712e80f0e81bcf02d49d17e5f9e5",
+        "hit": false,
+        "index": "b6387ca5fd6e3b3e64066c80aef02f0ec4f8db5d4f81e7277d3531f152196fb8",
+        "key": "59b0e7b1fbba29c26613ae5a8c850e2117fefc28791a87834714bbe3bab46edf",
+        "projection": "e76e320498633570f24e69b79cf3c600a9948cced5992b571c1f0a83687ce1d3",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "0c706a35e236c0c52f2073b9716c72935e6e2c07cc0d7756b07fb2d5e44e367a",
+        "source": "2cac7db1cbd935d589a1ca3fab8f49aa5701dcdbd8bf9e1bea5679b163c6c3ff"
+      },
+      "toolchain": {
+        "blockers": [],
+        "commit": "14633623f943cd7d9a150d7ec7fd7fbc32282e86",
+        "hit": false,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "c85adb20c2161c365648dbdd94795d0db9387ef961b7d56bcee0882429c38de7",
+        "projection": "b797650cdc2d8b128f6c0c955e260104caf937e960e538fb2f9135543e690b51",
+        "runtime": "ada3f1bb0b08d233eb175965fade101ec9ff84494cadff3021320fdd0ee02352",
+        "sha256": "bbc4bba2f6aa346491310d1ce414ae5b0fd099873ebe8491124a5d9538bc2e40",
+        "source": "8542009cbbcb923e515224e3d97b820ed788949ef60f3019ba0f3945fd4e7bb8"
+      },
+      "ui": {
+        "blockers": [],
+        "commit": "9f16c4fc734f712e80f0e81bcf02d49d17e5f9e5",
+        "hit": true,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "f68b0a9d618ca3cb5a064c5323b2f0c08323fee8b551ffda8bd6b1f632a6495a",
+        "projection": "1b72d1b93c332bb12d139e82b3acea14552236f881c18ed614d2c45f831810bc",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "0f6b32557a9b4db76e893309ddebb61a690210454d0c523ef1847e417019cc0c",
+        "source": "eec4e00d508aa50d4b9b400634254f69996aec27647e88764e356bf54b623425"
+      },
+      "ui-index": {
+        "blockers": [],
+        "commit": "9f16c4fc734f712e80f0e81bcf02d49d17e5f9e5",
+        "hit": true,
+        "index": "3a12521c16f777d5caae2fb66b598255091fe7ab17ad12a01a0091f058e46adb",
+        "key": "f68b0a9d618ca3cb5a064c5323b2f0c08323fee8b551ffda8bd6b1f632a6495a",
+        "projection": "9f675d9a7a75a67063e4f1b4dc5d5d8381e5cb3b304f92d51c8d0f6461180082",
+        "runtime": "08aeb512ff3890e88fff5b8d9ae69741cab50fe9f52ceb1a5d25e7e534373e24",
+        "sha256": "0f6b32557a9b4db76e893309ddebb61a690210454d0c523ef1847e417019cc0c",
+        "source": "486de726c25e7f29daea53757f7544ba948139e84a2350f561b8b2f1e416eedf"
+      }
+    },
+    "T04_images": {
+      "legs": {
+        "current": {
+          "commit": "b618c8f1c04046cc832b5e904e4ef3ca5247ac96",
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "hit": false,
+          "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+          "key": "1e36d6c6123c507fe74022bdecb1efcf60fc9d1334b5b10822bc28a8ad10ed18",
+          "runtime": "370ead9be8c6f1779a0bf1fe2cafd1e1e1370d4c77a890ec0594fdfcc9a9030c",
+          "sha256": "1d12de8509d908cd44d8932f306013d18a3649369eb0e2a3c70eaa266a94a195"
+        },
+        "previous": {
+          "commit": "b618c8f1c04046cc832b5e904e4ef3ca5247ac96",
+          "compiler": "rustc 1.103.0-nightly (087137af9 2026-12-26)",
+          "hit": false,
+          "image": "sha256:e3a0eb28242dfd443ab0b0dfa2c7d7177f9c381c195f91668c7441774fbcec7e",
+          "key": "0bd51fc6fd3258d9b84544888f02c1d54c288f170ec43a6dcafe763f7575b585",
+          "runtime": "370ead9be8c6f1779a0bf1fe2cafd1e1e1370d4c77a890ec0594fdfcc9a9030c",
+          "sha256": "e74ae427eca90c61d38d9ed30a5b7b97e66ebc3f512a6de8f54570a02089e44f"
+        },
+        "repeat": {
+          "commit": "b618c8f1c04046cc832b5e904e4ef3ca5247ac96",
+          "compiler": null,
+          "hit": true,
+          "image": "sha256:10181449b1b13a7866d0ad7eabdf3f28adb08cb455c1ed9068cc3f9418048b83",
+          "key": "1e36d6c6123c507fe74022bdecb1efcf60fc9d1334b5b10822bc28a8ad10ed18",
+          "runtime": "370ead9be8c6f1779a0bf1fe2cafd1e1e1370d4c77a890ec0594fdfcc9a9030c",
+          "sha256": "1d12de8509d908cd44d8932f306013d18a3649369eb0e2a3c70eaa266a94a195"
+        }
+      },
+      "previous": {
+        "name": "fullmag-qualification-117ccda891fc4dd8-3",
+        "id": "bfae00d9572c128d64f6928644ca2e0dfeba84256adb76ebc59a511f1f07f3b4",
+        "start": "2026-12-31T03:35:11.505516696Z",
+        "image": "sha256:e3a0eb28242dfd443ab0b0dfa2c7d7177f9c381c195f91668c7441774fbcec7e",
+        "port": 46665
+      },
+      "rustc_version_changed": false,
+      "cuda_compile": false,
+      "fullmag_reuse": "NOT VERIFIED"
+    }
+  }
+]

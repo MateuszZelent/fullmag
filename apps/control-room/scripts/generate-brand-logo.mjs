@@ -5,7 +5,7 @@
  * and 20px compact AppBar marks) directly from `fullmagLogoGeometry.ts`.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,10 +20,15 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(scriptDir, "..");
 const repoRoot = path.resolve(appRoot, "../..");
 const publicBrandDir = path.join(appRoot, "public/brand");
+const desktopFrontendBrandDir = path.join(
+  repoRoot,
+  "apps/desktop/src-tauri/frontend/brand",
+);
 const docsDir = path.join(repoRoot, "docs");
 const publicDocsStaticDir = path.join(repoRoot, "public_docs/site/_static");
 
 mkdirSync(publicBrandDir, { recursive: true });
+mkdirSync(desktopFrontendBrandDir, { recursive: true });
 mkdirSync(docsDir, { recursive: true });
 mkdirSync(publicDocsStaticDir, { recursive: true });
 
@@ -51,12 +56,12 @@ const outputs = [
   // Primary transparent Dark Obsidian mark (replaces 1.0 MB bitmap auto-trace)
   [
     path.join(publicBrandDir, "fullmag-logo-vector.svg"),
-    buildStandaloneLogoSvg(darkScene, false, "mark-dark"),
+    buildStandaloneLogoSvg(darkScene, false, "mark-dark").replace(/[ \t]+$/gm, ""),
   ],
   // Dedicated Light Quartz transparent mark for Light Latte UI surfaces
   [
     path.join(publicBrandDir, "fullmag-logo-mark-light.svg"),
-    buildStandaloneLogoSvg(lightScene, false, "mark-light"),
+    buildStandaloneLogoSvg(lightScene, false, "mark-light").replace(/[ \t]+$/gm, ""),
   ],
   // Dedicated Dark Obsidian & Light Quartz Liquid-Glass App Icons
   [
@@ -104,6 +109,17 @@ for (const [targetPath, content] of outputs) {
   writeFileSync(targetPath, content, "utf8");
   const kb = (Buffer.byteLength(content, "utf8") / 1024).toFixed(1);
   console.log(`Generated ${path.relative(repoRoot, targetPath)} (${kb} KB)`);
+}
+
+// The desktop splash must work offline, including its animation renderer.
+for (const name of [
+  "fullmag-logo-vector.svg",
+  "fullmag-logo-mark-light.svg",
+  "fullmag-mark-compact-dark.svg",
+  "fullmag-mark-compact-light.svg",
+  "hybrid-assembly-renderer.mjs",
+]) {
+  copyFileSync(path.join(publicBrandDir, name), path.join(desktopFrontendBrandDir, name));
 }
 
 console.log(

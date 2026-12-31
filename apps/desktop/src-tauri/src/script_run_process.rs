@@ -69,6 +69,9 @@ mod imp {
             }
         }
 
+        /// A job handle retains its identity even after the leader is reaped.
+        pub fn disarm_after_reap(&self) {}
+
         /// End every process of the tree.
         pub fn kill(&self) {
             // SAFETY: the job handle is valid until drop.
@@ -107,6 +110,7 @@ mod imp {
 mod imp {
     use super::*;
     use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     pub fn configure(command: &mut Command) {
         command.process_group(0);
@@ -114,17 +118,36 @@ mod imp {
 
     pub struct ProcessTree {
         pgid: u32,
+        armed: AtomicBool,
     }
 
     impl ProcessTree {
         pub fn adopt(child: &Child) -> io::Result<Self> {
-            Ok(Self { pgid: child.id() })
+            Ok(Self {
+                pgid: child.id(),
+                armed: AtomicBool::new(true),
+            })
+        }
+
+        /// A numeric process-group ID is no longer safe after the leader is reaped.
+        pub fn disarm_after_reap(&self) {
+            self.armed.store(false, Ordering::Release);
         }
 
         pub fn kill(&self) {
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", self.pgid)])
-                .status();
+            if !self.armed.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            // SAFETY: kill accepts a negative process-group ID. The owner must
+            // keep the leader unreaped until this signal, or disarm the tree.
+            unsafe {
+                libc::kill(-(self.pgid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+
+        #[cfg(test)]
+        pub fn is_armed(&self) -> bool {
+            self.armed.load(Ordering::Acquire)
         }
     }
 
@@ -145,3 +168,58 @@ mod imp {
 }
 
 pub use imp::{configure, pid_alive, ProcessTree};
+
+impl ProcessTree {
+    /// Keep a numeric Unix process group pinned until it is signalled.
+    /// On Windows the job handle itself retains the identity of the tree.
+    pub fn poll_exit(&self, child: &mut Child) -> io::Result<Option<std::process::ExitStatus>> {
+        #[cfg(target_os = "linux")]
+        match linux_child_exited(child.id()) {
+            Ok(false) => return Ok(None),
+            Ok(true) => {
+                self.kill();
+                return child.wait().map(Some);
+            }
+            // Fall back to the portable path if waitid is unavailable.
+            Err(_) => {}
+        }
+        match child.try_wait() {
+            Ok(None) => Ok(None),
+            Ok(Some(status)) => {
+                self.disarm_after_reap();
+                #[cfg(windows)]
+                self.kill();
+                Ok(Some(status))
+            }
+            Err(error) => {
+                self.disarm_after_reap();
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_child_exited(pid: u32) -> io::Result<bool> {
+    loop {
+        // SAFETY: waitid writes a siginfo_t for this child. WNOWAIT preserves
+        // its PID and exit status until the owner terminates the group.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WNOHANG | libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            // SAFETY: WEXITED requests a child-status record, zeroed if pending.
+            return Ok(unsafe { info.si_pid() } == pid as libc::pid_t);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}

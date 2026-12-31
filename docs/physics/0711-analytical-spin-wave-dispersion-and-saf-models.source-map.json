@@ -1,0 +1,306 @@
+{
+  "document": {
+    "path": "docs/physics/0711-analytical-spin-wave-dispersion-and-saf-models.md"
+  },
+  "backend_matrix": [
+    { "solver": "FEM", "device": "CPU", "status": "documented" },
+    { "solver": "FEM", "device": "GPU", "status": "documented" },
+    { "solver": "FDM", "device": "CPU", "status": "documented" },
+    { "solver": "FDM", "device": "GPU", "status": "documented" }
+  ],
+  "equations": [
+    {
+      "id": "eq-ks-matrix-symplectic",
+      "symbols": ["omega", "u_vec", "Sigma_mat", "H_2N", "k_vec"],
+      "sources": ["src-symplectic-herm"]
+    },
+    {
+      "id": "eq-ks-matrix-dipolar",
+      "symbols": ["f_M", "P_nm", "Q_nm", "e_a", "k_hat", "z_hat"],
+      "sources": ["src-ks-matrix-eval"]
+    },
+    {
+      "id": "eq-ks-matrix-pq-integrals",
+      "symbols": ["P_nm", "Q_nm", "Phi_n", "k", "d"],
+      "sources": ["src-ks-matrix-pq"]
+    },
+    {
+      "id": "eq-de-walker-surface",
+      "symbols": ["mu_polder", "nu_polder", "varphi_k", "p_decay", "k", "d"],
+      "sources": ["src-de-surface"]
+    },
+    {
+      "id": "eq-de-walker-volume",
+      "symbols": ["q_vol", "k", "d", "mu_polder", "nu_polder", "varphi_k", "n"],
+      "sources": ["src-de-volume", "src-de-fvmsw"]
+    },
+    {
+      "id": "eq-herring-kittel-bulk",
+      "symbols": ["f_k", "Omega_k", "f_M", "theta_k", "df_dmi", "gamma_over_2pi", "B_int", "A_ex", "M_s", "k"],
+      "sources": ["src-hk-model"]
+    },
+    {
+      "id": "eq-exchange-only-quadratic",
+      "symbols": ["f_n_k", "f_0", "gamma_over_2pi", "A_ex", "M_s", "k", "kappa_n", "df_dmi"],
+      "sources": ["src-ex-model"]
+    },
+    {
+      "id": "eq-saf-energy",
+      "symbols": ["E_saf", "B_ext", "M_s1", "M_s2", "d_1", "d_2", "phi_1", "phi_2", "B_k1", "B_k2", "J_1", "J_2"],
+      "sources": ["src-saf-eq"]
+    },
+    {
+      "id": "eq-saf-symplectic",
+      "symbols": ["omega", "u_vec", "J_2_mat", "H_saf", "J_1", "J_2", "G_12", "k", "d_1", "d_2", "t_s"],
+      "sources": ["src-saf-eval"]
+    }
+  ],
+  "symbols": [
+    { "id": "M_s", "latex": "M_s", "meaning": "Saturation magnetization", "si_unit": "\\mathrm{A\\,m^{-1}}" },
+    { "id": "M_s1", "latex": "M_{s1}", "meaning": "Bottom layer saturation magnetization", "si_unit": "\\mathrm{A\\,m^{-1}}" },
+    { "id": "M_s2", "latex": "M_{s2}", "meaning": "Top layer saturation magnetization", "si_unit": "\\mathrm{A\\,m^{-1}}" },
+    { "id": "A_ex", "latex": "A_{\\mathrm{ex}}", "meaning": "Isotropic exchange stiffness constant", "si_unit": "\\mathrm{J\\,m^{-1}}" },
+    { "id": "gamma_over_2pi", "latex": "\\gamma/(2\\pi)", "meaning": "Reduced gyromagnetic ratio", "si_unit": "\\mathrm{Hz\\,T^{-1}}" },
+    { "id": "mu_0", "latex": "\\mu_0", "meaning": "Vacuum magnetic permeability", "si_unit": "\\mathrm{H\\,m^{-1}}" },
+    { "id": "B_ext", "latex": "B_{\\mathrm{ext}}", "meaning": "Static external magnetic induction", "si_unit": "\\mathrm{T}" },
+    { "id": "B_int", "latex": "B_{\\mathrm{int}}", "meaning": "Internal static magnetic induction", "si_unit": "\\mathrm{T}" },
+    { "id": "B_k1", "latex": "B_{k1}", "meaning": "Layer 1 in-plane uniaxial anisotropy field", "si_unit": "\\mathrm{T}" },
+    { "id": "B_k2", "latex": "B_{k2}", "meaning": "Layer 2 in-plane uniaxial anisotropy field", "si_unit": "\\mathrm{T}" },
+    { "id": "d", "latex": "d", "meaning": "Single-layer ferromagnetic film thickness", "si_unit": "\\mathrm{m}" },
+    { "id": "d_1", "latex": "d_1", "meaning": "Bottom SAF layer thickness", "si_unit": "\\mathrm{m}" },
+    { "id": "d_2", "latex": "d_2", "meaning": "Top SAF layer thickness", "si_unit": "\\mathrm{m}" },
+    { "id": "t_s", "latex": "t_s", "meaning": "Non-magnetic spacer thickness between layers", "si_unit": "\\mathrm{m}" },
+    { "id": "J_1", "latex": "J_1", "meaning": "Bilinear interlayer exchange coupling constant", "si_unit": "\\mathrm{J\\,m^{-2}}" },
+    { "id": "J_2", "latex": "J_2", "meaning": "Biquadratic interlayer exchange coupling constant", "si_unit": "\\mathrm{J\\,m^{-2}}" },
+    { "id": "k_vec", "latex": "\\mathbf{k}", "meaning": "In-plane spin-wave wavevector", "si_unit": "\\mathrm{rad\\,m^{-1}}" },
+    { "id": "k", "latex": "k", "meaning": "In-plane wavevector magnitude", "si_unit": "\\mathrm{rad\\,m^{-1}}" },
+    { "id": "k_hat", "latex": "\\hat{\\mathbf{k}}", "meaning": "Unit in-plane wavevector direction", "si_unit": "1" },
+    { "id": "varphi_k", "latex": "\\varphi_k", "meaning": "In-plane wavevector propagation angle from x", "si_unit": "\\mathrm{rad}" },
+    { "id": "theta_k", "latex": "\\theta_k", "meaning": "Angle between wavevector and equilibrium magnetization", "si_unit": "\\mathrm{rad}" },
+    { "id": "kappa_n", "latex": "\\kappa_n", "meaning": "Quantized perpendicular spin-wave wavenumber", "si_unit": "\\mathrm{rad\\,m^{-1}}" },
+    { "id": "n", "latex": "n", "meaning": "Standing spin-wave or volume mode index", "si_unit": "1" },
+    { "id": "N", "latex": "N", "meaning": "Coupled PSSW basis size in matrix solver", "si_unit": "1" },
+    { "id": "f_M", "latex": "f_M", "meaning": "Characteristic magnetization frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "f_H", "latex": "f_H", "meaning": "Internal Larmor frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "f_0", "latex": "f_0", "meaning": "Uniform k = 0 FMR frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "Omega_k", "latex": "\\Omega(k)", "meaning": "Bulk internal plus exchange frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "omega", "latex": "\\omega", "meaning": "Spin-wave eigenfrequency in Hz representation", "si_unit": "\\mathrm{Hz}" },
+    { "id": "u_vec", "latex": "\\mathbf{u}", "meaning": "Symplectic tangent-space mode eigenvector", "si_unit": "1" },
+    { "id": "Sigma_mat", "latex": "\\boldsymbol{\\Sigma}", "meaning": "Canonical Hermitian symplectic metric matrix", "si_unit": "1" },
+    { "id": "J_2_mat", "latex": "\\mathbf{J}_2", "meaning": "Real symplectic exchange metric matrix", "si_unit": "1" },
+    { "id": "H_2N", "latex": "\\mathbf{H}_{2N}", "meaning": "Coupled 2N by 2N dipole-exchange stiffness matrix", "si_unit": "\\mathrm{Hz}" },
+    { "id": "H_saf", "latex": "\\mathbf{H}_{\\mathrm{SAF}}", "meaning": "Coupled 4 by 4 bilayer dynamic stiffness matrix", "si_unit": "\\mathrm{Hz}" },
+    { "id": "P_nm", "latex": "P_{nm}", "meaning": "Symmetric dipole-exchange thickness coupling matrix element", "si_unit": "1" },
+    { "id": "Q_nm", "latex": "Q_{nm}", "meaning": "Skew-symmetric dipole-exchange cross coupling matrix element", "si_unit": "1" },
+    { "id": "Phi_n", "latex": "\\Phi_n(z)", "meaning": "Normalized perpendicular thickness basis function", "si_unit": "\\mathrm{m^{-1/2}}" },
+    { "id": "e_a", "latex": "\\mathbf{e}_a", "meaning": "Orthonormal tangent basis vector at equilibrium", "si_unit": "1" },
+    { "id": "z_hat", "latex": "\\hat{\\mathbf{z}}", "meaning": "Unit film normal vector", "si_unit": "1" },
+    { "id": "mu_polder", "latex": "\\mu", "meaning": "Diagonal Polder magnetostatic permeability component", "si_unit": "1" },
+    { "id": "nu_polder", "latex": "\\nu", "meaning": "Off-diagonal Polder gyrotropic permeability component", "si_unit": "1" },
+    { "id": "p_decay", "latex": "p", "meaning": "Surface magnetostatic decay ratio", "si_unit": "1" },
+    { "id": "q_vol", "latex": "q", "meaning": "Volume magnetostatic perpendicular wavenumber ratio", "si_unit": "1" },
+    { "id": "G_12", "latex": "G_{12}(k)", "meaning": "Interlayer magnetostatic dipolar coupling factor", "si_unit": "\\mathrm{m}" },
+    { "id": "phi_1", "latex": "\\phi_1", "meaning": "Layer 1 equilibrium in-plane magnetization angle", "si_unit": "\\mathrm{rad}" },
+    { "id": "phi_2", "latex": "\\phi_2", "meaning": "Layer 2 equilibrium in-plane magnetization angle", "si_unit": "\\mathrm{rad}" },
+    { "id": "E_saf", "latex": "E_{\\mathrm{SAF}}", "meaning": "Bilayer static areal free-energy density", "si_unit": "\\mathrm{J\\,m^{-2}}" },
+    { "id": "df_dmi", "latex": "\\Delta f_{\\mathrm{DMI}}", "meaning": "Linear DMI nonreciprocal frequency shift", "si_unit": "\\mathrm{Hz}" },
+    { "id": "f_k", "latex": "f(\\mathbf{k})", "meaning": "Spin-wave dispersion frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "f_n_k", "latex": "f_n(\\mathbf{k})", "meaning": "Subband spin-wave dispersion frequency", "si_unit": "\\mathrm{Hz}" }
+  ],
+  "sources": [
+    {
+      "id": "src-symplectic-herm",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/symplectic.rs",
+      "symbol": "solve_symplectic_hermitian",
+      "responsibility": "Solve Hermitian positive-definite symplectic eigenvalue problem via Cholesky and 4N real embedding."
+    },
+    {
+      "id": "src-ks-matrix-pq",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/kalinikos_slavin_matrix.rs",
+      "symbol": "kalinikos_slavin_pq_matrices",
+      "responsibility": "Compute exact Kalinikos-Slavin symmetric P_nm and skew-symmetric Q_nm thickness coupling matrices."
+    },
+    {
+      "id": "src-ks-matrix-eval",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/kalinikos_slavin_matrix.rs",
+      "symbol": "evaluate_ks_matrix_branches_hz",
+      "responsibility": "Assemble and diagonalize the full 2N x 2N hybridized dipole-exchange dynamic matrix."
+    },
+    {
+      "id": "src-de-surface",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/damon_eshbach.rs",
+      "symbol": "solve_in_plane_surface_mssw_hz",
+      "responsibility": "Solve exact Damon-Eshbach surface MSSW boundary-value frequency."
+    },
+    {
+      "id": "src-de-volume",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/damon_eshbach.rs",
+      "symbol": "solve_in_plane_volume_bvmsw_hz",
+      "responsibility": "Solve exact Walker backward-volume BVMSW eigenfrequencies."
+    },
+    {
+      "id": "src-de-fvmsw",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/damon_eshbach.rs",
+      "symbol": "solve_oop_fvmsw_hz",
+      "responsibility": "Solve exact Walker out-of-plane forward-volume FVMSW eigenfrequencies."
+    },
+    {
+      "id": "src-hk-model",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/herring_kittel.rs",
+      "symbol": "HerringKittelModel",
+      "responsibility": "Evaluate Herring-Kittel bulk 3D dipole-exchange manifold."
+    },
+    {
+      "id": "src-ex-model",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/exchange_only.rs",
+      "symbol": "ExchangeOnlyModel",
+      "responsibility": "Evaluate Kittel quadratic exchange-only dispersion."
+    },
+    {
+      "id": "src-saf-eq",
+      "path": "crates/fullmag-analytical-models/src/models/coupled/saf_bilayer.rs",
+      "symbol": "solve_saf_equilibrium",
+      "responsibility": "Solve global in-plane canting equilibrium (phi_1, phi_2) and saturation threshold."
+    },
+    {
+      "id": "src-saf-eval",
+      "path": "crates/fullmag-analytical-models/src/models/coupled/saf_bilayer.rs",
+      "symbol": "evaluate_saf_branches_hz",
+      "responsibility": "Diagonalize 4x4 symplectic SAF dynamic matrix for acoustic and optical branches."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "dispersion.kalinikos_slavin_matrix.Ms",
+        "type": "float",
+        "default": "800000.0",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "1 <= Ms <= 5e6",
+        "meaning": "Film saturation magnetization",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ms\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin_matrix.Aex",
+        "type": "float",
+        "default": "1.3e-11",
+        "si_unit": "\\mathrm{J\\,m^{-1}}",
+        "validation": "0 <= Aex <= 1e-9",
+        "meaning": "Exchange stiffness constant",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Aex\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin_matrix.thickness_m",
+        "type": "float",
+        "default": "1e-07",
+        "si_unit": "\\mathrm{m}",
+        "validation": "5e-10 <= thickness_m <= 1e-3",
+        "meaning": "Film thickness for matrix basis",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"thickness_m\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin_matrix.basis_modes",
+        "type": "float",
+        "default": "6.0",
+        "si_unit": "1",
+        "validation": "2 <= basis_modes <= 16",
+        "meaning": "Coupled PSSW basis dimension",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"basis_modes\"]"
+      },
+      {
+        "python": "dispersion.damon_eshbach.Ms",
+        "type": "float",
+        "default": "140000.0",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "1 <= Ms <= 5e6",
+        "meaning": "Slab saturation magnetization",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ms\"]"
+      },
+      {
+        "python": "dispersion.damon_eshbach.thickness_m",
+        "type": "float",
+        "default": "1e-06",
+        "si_unit": "\\mathrm{m}",
+        "validation": "1e-9 <= thickness_m <= 1e-2",
+        "meaning": "Magnetostatic slab thickness",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"thickness_m\"]"
+      },
+      {
+        "python": "dispersion.herring_kittel.Ms",
+        "type": "float",
+        "default": "140000.0",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "1 <= Ms <= 5e6",
+        "meaning": "Bulk saturation magnetization",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ms\"]"
+      },
+      {
+        "python": "dispersion.herring_kittel.Aex",
+        "type": "float",
+        "default": "3.7e-12",
+        "si_unit": "\\mathrm{J\\,m^{-1}}",
+        "validation": "0 <= Aex <= 1e-9",
+        "meaning": "Bulk exchange stiffness",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Aex\"]"
+      },
+      {
+        "python": "dispersion.exchange_only.Aex",
+        "type": "float",
+        "default": "1.3e-11",
+        "si_unit": "\\mathrm{J\\,m^{-1}}",
+        "validation": "0 <= Aex <= 1e-9",
+        "meaning": "Quadratic exchange stiffness",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Aex\"]"
+      },
+      {
+        "python": "coupled.saf_bilayer.Ms1",
+        "type": "float",
+        "default": "1200000.0",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "1 <= Ms1 <= 5e6",
+        "meaning": "Bottom SAF layer magnetization",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ms1\"]"
+      },
+      {
+        "python": "coupled.saf_bilayer.Ms2",
+        "type": "float",
+        "default": "1200000.0",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "1 <= Ms2 <= 5e6",
+        "meaning": "Top SAF layer magnetization",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ms2\"]"
+      },
+      {
+        "python": "coupled.saf_bilayer.J1_j_per_m2",
+        "type": "float",
+        "default": "-0.0015",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "-0.05 <= J1_j_per_m2 <= 0.05",
+        "meaning": "Bilinear interlayer exchange coupling",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"J1_j_per_m2\"]"
+      },
+      {
+        "python": "coupled.saf_bilayer.spacer_thickness_m",
+        "type": "float",
+        "default": "1e-09",
+        "si_unit": "\\mathrm{m}",
+        "validation": "5e-11 <= spacer_thickness_m <= 1e-5",
+        "meaning": "Non-magnetic spacer thickness",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"spacer_thickness_m\"]"
+      }
+    ]
+  }
+}

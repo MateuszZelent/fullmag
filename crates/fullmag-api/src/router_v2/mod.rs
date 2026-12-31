@@ -387,6 +387,22 @@ fn build_analysis_postprocessing_routes() -> Router<Arc<AppState>> {
         )
         // Sessionless Analysis Data-Plane routes (Decision 1B)
         .route(
+            "/v2/analysis/postprocessing/fdm-bloch/jobs",
+            post(handlers::analysis::fdm_bloch::submit_fdm_bloch_job),
+        )
+        .route(
+            "/v2/analysis/postprocessing/fdm-bloch/jobs/:job_id",
+            get(handlers::analysis::fdm_bloch::get_fdm_bloch_job),
+        )
+        .route(
+            "/v2/analysis/postprocessing/fdm-bloch/jobs/:job_id/cancel",
+            post(handlers::analysis::fdm_bloch::cancel_fdm_bloch_job),
+        )
+        .route(
+            "/v2/analysis/postprocessing/fdm-bloch/jobs/:job_id/modes/:sample_index/:mode_index",
+            get(handlers::analysis::fdm_bloch::get_fdm_bloch_mode),
+        )
+        .route(
             "/v2/analysis/postprocessing/trajectories/list",
             get(handlers::analysis::list_postprocessing_trajectories),
         )
@@ -535,9 +551,14 @@ fn build_sessionless_analysis_routes() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_sessionless_hysteresis_supervisor_log),
         )
         .route(
+            "/v2/analysis/runs/:run_id/mfm-lift-scans/:scan_id",
+            get(handlers::analysis::get_sessionless_mfm_lift_scan),
+        )
+        .route(
             "/v2/analysis/persistence/sidecar",
             get(handlers::analysis::get_analysis_sidecar)
-                .put(handlers::analysis::put_analysis_sidecar),
+                .put(handlers::analysis::put_analysis_sidecar)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
 }
 
@@ -1596,6 +1617,32 @@ fn build_visualization_and_workspace_routes() -> Router<Arc<AppState>> {
             patch(handlers::material_library::patch_version),
         )
         .route(
+            "/v2/workspace/analytical-models",
+            get(handlers::analytical_models::list_analytical_models)
+                .post(handlers::analytical_models::create_analytical_model),
+        )
+        .route(
+            "/v2/workspace/analytical-models/:id",
+            axum::routing::put(handlers::analytical_models::update_analytical_model)
+                .delete(handlers::analytical_models::delete_analytical_model),
+        )
+        .route(
+            "/v2/analysis/analytical-models/inspect-record",
+            post(handlers::analytical_models::inspect_saved_analytical_model_record),
+        )
+        .route(
+            "/v2/analysis/analytical-models/:model_id/evaluate",
+            post(handlers::analytical_models::evaluate_analytical_model),
+        )
+        .route(
+            "/v2/analysis/analytical-models/:model_id/fit",
+            post(handlers::analytical_models::fit_analytical_model),
+        )
+        .route(
+            "/v2/analysis/analytical-models/:model_id/validate",
+            post(handlers::analytical_models::validate_analytical_model),
+        )
+        .route(
             "/v2/workspace/archived-results",
             get(handlers::workspace_archived_results::list_archived_results),
         )
@@ -2417,6 +2464,7 @@ async fn list_sessions(
     Json(crate::schemas::sessions::SessionListResource {
         schema_version: "2.0.0".to_string(),
         sessions,
+        empty_texture_workspace_scope: crate::analysis::texture_jobs::empty_texture_workspace_scope(&state).await,
     })
 }
 

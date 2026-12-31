@@ -747,12 +747,13 @@ export function FooterDiagnosticsView({
                     aria-label="Search engine log"
                     placeholder="Filter logs…"
                     value={logFilters.query}
-                    onChange={(event) =>
+                    onChange={(event) => {
+                      const query = event.currentTarget.value;
                       setLogFilters((current) => ({
                         ...current,
-                        query: event.currentTarget.value,
-                      }))
-                    }
+                        query,
+                      }));
+                    }}
                   />
                   {logFilters.query.length > 0 ? (
                     <button

@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { TableColumnMeta, TableRowsResource } from "@/kernel/api/apiTypes";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { useResource } from "@/kernel/resources/useResource";
-import { fetchRunScopedTableRows, listRunScopedTables } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import { browseWorkspaceDirectory, fetchRunScopedTableRows, listRunScopedTables } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 import { apiItem } from "../model/__fixtures__/workspaceApi";
 
@@ -13,6 +13,7 @@ import { useAnalyzePreview } from "./AnalyzeSection.usePreview";
 vi.mock("@/kernel/KernelContext", () => ({ useKernel: () => ({ api: {} }) }));
 vi.mock("@/kernel/resources/useResource", () => ({ useResource: vi.fn() }));
 vi.mock("@/shared/domain/analysis/trajectoryPostprocessingApi", () => ({
+  browseWorkspaceDirectory: vi.fn(),
   listRunScopedTables: vi.fn(),
   fetchRunScopedTableRows: vi.fn(),
 }));
@@ -46,7 +47,10 @@ function read(item = result) {
 }
 
 describe("Saved table preview transport", () => {
-  beforeEach(() => { vi.clearAllMocks(); });
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(browseWorkspaceDirectory).mockResolvedValue({ current_path: result.path, entries: [] });
+  });
 
   it("only requests a bounded projection from the selected folder and forwards cancellation to both reads", async () => {
     vi.mocked(listRunScopedTables).mockResolvedValueOnce({
@@ -87,6 +91,9 @@ describe("Saved table preview transport", () => {
     const saved = { ...entry, table_id: "default", columns };
     const preview = { ...rows, table_id: "default", columns: columns.filter((col) => col.column_id !== "solver_dt"),
       rows: [[1e-9, 0.1, 0.2, 0.3, 5e-18]] };
+    vi.mocked(browseWorkspaceDirectory).mockResolvedValueOnce({
+      current_path: path, entries: [{ name: "artifacts", path: folder, kind: "dir", readable: true }],
+    });
     vi.mocked(listRunScopedTables)
       .mockResolvedValueOnce({ revision: 0, tables: [] })
       .mockResolvedValueOnce({ revision: 2, tables: [saved] });
@@ -102,10 +109,35 @@ describe("Saved table preview transport", () => {
     );
   });
 
-  it("keeps an empty preview when an optional artifacts directory is missing and propagates other failures", async () => {
+  it("does not probe a nonexistent legacy directory for a modern result", async () => {
+    vi.mocked(listRunScopedTables).mockResolvedValueOnce({ revision: 0, tables: [] });
+    vi.mocked(browseWorkspaceDirectory).mockResolvedValueOnce({
+      current_path: result.path,
+      entries: [
+        { name: "main.zarr", path: result.path + "/main.zarr", kind: "zarr", readable: true },
+        { name: "run.json", path: result.path + "/run.json", kind: "file", readable: true },
+        { name: "solver", path: result.path + "/solver", kind: "dir", readable: true },
+      ],
+    });
+    const { request, signal } = read();
+    await expect(request).resolves.toMatchObject({ table: null });
+    expect(listRunScopedTables).toHaveBeenCalledExactlyOnceWith(
+      "run-1", { folder_path: result.path }, expect.objectContaining({ sessionless: true }), { signal },
+    );
+    expect(browseWorkspaceDirectory).toHaveBeenCalledExactlyOnceWith(
+      result.path, expect.objectContaining({ sessionless: true }), { signal },
+    );
+    expect(fetchRunScopedTableRows).not.toHaveBeenCalled();
+  });
+
+  it("handles a removed legacy directory but propagates permission failures", async () => {
     const missing = new ControlRoomApiError("Missing path", 400, null, "path_not_found");
     const denied = new ControlRoomApiError("Denied", 403, null, "path_unreadable");
     const empty = { revision: 0, tables: [] };
+    const listing = { current_path: result.path, entries: [
+      { name: "artifacts", path: result.path + "/artifacts", kind: "dir" as const, readable: true },
+    ] };
+    vi.mocked(browseWorkspaceDirectory).mockResolvedValue(listing);
     vi.mocked(listRunScopedTables)
       .mockResolvedValueOnce(empty).mockRejectedValueOnce(missing)
       .mockResolvedValueOnce(empty).mockRejectedValueOnce(denied)

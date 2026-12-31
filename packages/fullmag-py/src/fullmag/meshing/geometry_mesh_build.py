@@ -19,7 +19,9 @@ Input (``--payload-json <path>`` or stdin JSON)::
       "geometry_order": "auto" | "linear" | "quadratic",  # optional
       "mesh_name": str,
       "mesh_options": {...},                     # shared-domain policy + per_geometry
-      "automatic_scene": {...}                   # optional, only when study.automatic_mesh is active
+      "automatic_scene": {...},                  # optional, only when study.automatic_mesh is active
+      "shared_domain_mesh_source": {...},       # explicit domain instead of a generated mesh
+      "source_root": str                         # script asset parent, supplied by the API
     }
 
 Output (stdout JSON): ``mesh`` in the canonical ``MeshIR`` layout plus the
@@ -77,30 +79,64 @@ def _universe_has_air(universe: Mapping[str, object]) -> bool:
     )
 
 
-def _validated_payload(payload: Mapping[str, Any]) -> tuple[list[Any], Mapping[str, object], float, int]:
+def _validated_payload(
+    payload: Mapping[str, Any],
+) -> tuple[list[Any], Mapping[str, object], float | None, int]:
+    has_automatic = isinstance(payload.get("automatic_scene"), Mapping)
     raw_geometries = payload.get("geometries")
     if not isinstance(raw_geometries, list) or not raw_geometries:
         raise GeometryMeshBuildError("Add at least one object before building the mesh.")
     universe = payload.get("declared_universe")
-    if not isinstance(universe, Mapping) or not _universe_has_air(universe):
+    if not has_automatic and (not isinstance(universe, Mapping) or not _universe_has_air(universe)):
         raise GeometryMeshBuildError(
             "The FEM mesh needs a surrounding air domain: set the Universe size "
             "(Manual) or a positive Auto padding before building."
         )
+    if not isinstance(universe, Mapping):
+        universe = {}
     hmax = payload.get("hmax")
-    if (
-        isinstance(hmax, bool)
-        or not isinstance(hmax, (int, float))
-        or not math.isfinite(float(hmax))
-        or not float(hmax) > 0.0
-    ):
+    valid_hmax = (not isinstance(hmax, bool) and isinstance(hmax, (int, float))
+                  and math.isfinite(float(hmax)) and float(hmax) > 0.0)
+    if not valid_hmax and not isinstance(payload.get("automatic_scene"), Mapping):
         raise GeometryMeshBuildError(
-            "Set the maximum element size (h_max) of the shared-domain mesh policy "
-            "before building."
+            "Set the maximum element size (h_max) of the shared-domain mesh policy before building."
         )
+    parsed_hmax = float(hmax) if valid_hmax else None
     order = int(payload.get("order") or 1)
+    for region in payload.get("object_regions") or ():
+        if isinstance(region, Mapping) and region.get("enabled", True):
+            policy = region.get("mesh_policy")
+            if isinstance(policy, Mapping) and policy.get("order") is not None:
+                from ._size_field_plan import _validate_region_mesh_policy_order
+                _validate_region_mesh_policy_order(str(region.get("region_id") or ""), policy)
+    if order not in (1, 2):
+        raise GeometryMeshBuildError("FEM polynomial order must be 1 (P1) or 2 (P2).")
     geometries = [_geometry_from_ir(entry) for entry in raw_geometries]
-    return geometries, universe, float(hmax), order
+    return geometries, universe, parsed_hmax, order
+
+
+def _normalized_object_regions(raw: object) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        result.append(dict(item))
+    return result
+
+
+def _canonical_object_region_key(region: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "region_id": region.get("region_id"),
+        "owner_object": region.get("owner_object"),
+        "shape": region.get("shape"),
+        "frame": region.get("frame", "object"),
+        "enabled": bool(region.get("enabled", True)),
+        "priority": int(region.get("priority") or 0),
+        "realization_policy": region.get("realization_policy") or "inherit",
+        "mesh_policy": region.get("mesh_policy"),
+    }
 
 
 def _validated_object_regions(
@@ -389,10 +425,97 @@ def _build_automatic_scene_mesh(payload: Mapping[str, Any], automatic_scene: Map
     )
 
 
+def _explicit_mesh_result(payload: Mapping[str, Any], geometry_order: str | None) -> dict[str, Any]:
+    """Publish a verified archive through the same topology and statistics path as Build."""
+    from ..runtime.domain_mesh_source import _resolve_owner, normalize_shared_domain_mesh_source
+    from ..runtime.script_builder.authoring_doc import validate_fem_domain_mesh_reference
+    from ..runtime.script_builder.direct_problem import resolve_pinned_fem_mesh_source
+    from .persistence import load_mesh_artifact
+
+    root = payload.get("source_root")
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise GeometryMeshBuildError("Explicit mesh requires the script asset root.")
+    try:
+        source = normalize_shared_domain_mesh_source(payload["shared_domain_mesh_source"])
+        if source["kind"] != "explicit":
+            raise GeometryMeshBuildError("Missing explicit mesh declaration.")
+        path = resolve_pinned_fem_mesh_source(source, source_root=root)
+        if path.suffix != ".fullmag-mesh":
+            raise GeometryMeshBuildError("For an explicit solver mesh, Build requires a .fullmag-mesh file.")
+        if not path.is_file():
+            raise GeometryMeshBuildError("The explicit mesh file is unavailable under the script root.")
+        digest = None
+        if payload.get("fem_domain_mesh") is not None:
+            pin = validate_fem_domain_mesh_reference(payload["fem_domain_mesh"])
+            if resolve_pinned_fem_mesh_source(pin, source_root=root) != path:
+                raise GeometryMeshBuildError("The explicit and pinned mesh sources disagree.")
+            digest = pin["sha256"]
+        artifact = load_mesh_artifact(path, expected_sha256=digest, _include_source_sha256=True)
+    except GeometryMeshBuildError:
+        raise
+    except OSError as exc:
+        raise GeometryMeshBuildError("The explicit mesh file is unavailable under the script root.") from exc
+    except ValueError as exc:
+        raise GeometryMeshBuildError(str(exc)) from exc
+
+    if (artifact.region_markers != source["region_markers"] or
+            ("object_region_markers" in source and
+             artifact.object_region_markers != source["object_region_markers"])):
+        raise GeometryMeshBuildError("Explicit mesh markers do not match the saved artifact.")
+    # Compute inherits a missing subregion table from the archive. Resolve
+    # its names using the same ID-first, unique enabled owner rule as Apply.
+    root_ids = set(payload["geometry_object_ids"].values())
+    if "object_region_markers" not in source and artifact.object_region_markers:
+        geometries = list(payload["geometry_object_ids"].items())
+        try:
+            source["object_region_markers"] = artifact.object_region_markers
+            for row in artifact.object_region_markers:
+                target = _resolve_owner("object_region_markers", row["geometry_name"],
+                                        geometries, payload.get("object_regions", []))
+                source["marker_owners"].append({
+                    **row, "table": "object_region_markers", "target": target,
+                })
+            source = normalize_shared_domain_mesh_source(source)
+        except ValueError as exc:
+            raise GeometryMeshBuildError(str(exc)) from exc
+
+    # Only the viewport projection addresses objects by their immutable IDs.
+    markers = {"region_markers": [], "object_region_markers": []}
+    for owner in source["marker_owners"]:
+        target = owner["target"]
+        if target["object_id"] not in root_ids:
+            raise GeometryMeshBuildError("Explicit mesh marker owner is missing from the scene.")
+        markers[owner["table"]].append({
+            "geometry_name": target.get("region_id", target["object_id"]), "marker": owner["marker"],
+        })
+    if {row["geometry_name"] for row in markers["region_markers"]} != root_ids:
+        raise GeometryMeshBuildError("Explicit mesh does not cover all solver object owners.")
+    mesh = artifact.mesh
+    mapped = mesh.quadratic_geometry is not None
+    if geometry_order in ("quadratic", "linear") and mapped != (geometry_order == "quadratic"):
+        raise GeometryMeshBuildError("Explicit mesh conflicts with requested geometry_order.")
+    return _mesh_result_payload(
+        mesh, mesh_name=artifact.mesh_name, generation_mode="explicit_shared_domain_mesh",
+        mesh_provenance={
+            "geometry_kind": "shared_domain",
+            "geometry_order": geometry_order,
+            "resolved_geometry_order": 2 if mapped else 1,
+            "shared_domain_build_mode": "explicit",
+            "source_sha256": artifact.source_sha256,
+            "source_topology_fingerprint": artifact.topology_fingerprint,
+        },
+        region_markers=markers["region_markers"],
+        object_region_markers=markers["object_region_markers"],
+        inline_topology_max_bytes=sys.maxsize,
+    )
+
+
 def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
     geometry_order = payload.get("geometry_order")
     if geometry_order is not None:
         geometry_order = validate_fem_geometry_order(geometry_order)
+    if payload.get("shared_domain_mesh_source") is not None:
+        return _geometry_mesh_output(_explicit_mesh_result(payload, geometry_order))
     mesh_name = str(payload.get("mesh_name") or "study_domain")
     raw_options = payload.get("mesh_options")
     mesh_options = dict(raw_options) if isinstance(raw_options, Mapping) else {}
@@ -408,7 +531,10 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
         object_region_markers = list(report_payload.get("object_region_markers") or [])
         provenance_mesh_options = _realized_automatic_mesh_options(report_payload)
     else:
+        from ._curved_workflow import geometry_build_workflow
+
         geometries, universe, hmax, order = _validated_payload(payload)
+        assert hmax is not None
         per_geometry = mesh_options.get("per_geometry")
         raw_object_ids = payload.get("geometry_object_ids")
         if payload.get("mesh_interfaces"):
@@ -424,8 +550,7 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
             **({"geometry_order": geometry_order} if geometry_order is not None else {}),
             study_universe=universe,
             mesh_workflow={
-                "mesh_options": mesh_options,
-                "per_geometry": per_geometry if isinstance(per_geometry, list) else [],
+                **geometry_build_workflow(mesh_options),
                 **({"geometry_material_ids": payload["geometry_material_ids"]}
                    if payload.get("geometry_material_ids") else {}),
             },
@@ -456,6 +581,7 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
             "effective_per_object_targets": report_payload["effective_per_object_targets"],
             "used_size_field_kinds": report_payload["used_size_field_kinds"],
             "operation_statuses": report_payload["operation_statuses"],
+            "size_fields_realized": report_payload.get("size_fields_realized", []),
             "shared_domain_build_report": report_payload,
         },
         region_markers=region_markers,
@@ -464,6 +590,10 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
         # need its own ownership and cleanup contract.
         inline_topology_max_bytes=sys.maxsize,
     )
+    return _geometry_mesh_output(result)
+
+
+def _geometry_mesh_output(result: dict[str, Any]) -> dict[str, Any]:
     mesh: dict[str, Any] = {
         "mesh_name": result.pop("mesh_name"),
         "nodes": result.pop("nodes"),
@@ -472,7 +602,7 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
         "facets": {target: result.pop(source) for source, target in _FACET_KEYS.items()},
         "boundary_markers": result.pop("boundary_markers"),
     }
-    if mapped:
+    if "quadratic_geometry" in result:
         mesh["quadratic_geometry"] = result.pop("quadratic_geometry")
     for key in ("periodic_boundary_pairs", "periodic_node_pairs"):
         pairs = result.pop(key)
@@ -526,6 +656,229 @@ def _geometry_shapes(entries, owner_ids):
     return [(owner_ids[entry["name"]], shape(entry)) for entry in entries]
 
 
+def _canonical_automatic_mesh(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize an automatic_mesh policy identically to world.py:11077-11083."""
+    out: dict[str, Any] = {}
+    airbox = raw.get("airbox")
+    if isinstance(airbox, Mapping):
+        clean_air: dict[str, Any] = {}
+        for key, value in airbox.items():
+            if value is None:
+                continue
+            if key == "force" and value is False:
+                continue
+            if key == "max_dofs" and isinstance(value, (int, float)) and not isinstance(value, bool):
+                clean_air[str(key)] = int(value)
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                clean_air[str(key)] = float(value)
+            else:
+                clean_air[str(key)] = value
+        out["airbox"] = clean_air
+    body_ids = sorted(
+        str(item).strip()
+        for item in (raw.get("body_object_ids") or ())
+        if isinstance(item, str) and item.strip()
+    )
+    if body_ids:
+        out["body_object_ids"] = body_ids
+    forced_ids = sorted(
+        str(item).strip()
+        for item in (raw.get("forced_body_object_ids") or ())
+        if isinstance(item, str) and item.strip()
+    )
+    if forced_ids:
+        out["forced_body_object_ids"] = forced_ids
+    return out
+
+
+def _canonical_study_universe(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return {"mode": "auto"}
+    mode = str(raw.get("mode") or "auto").strip().lower()
+    out: dict[str, Any] = {"mode": mode}
+    for key in (
+        "size",
+        "center",
+        "padding",
+        "airbox_hmax",
+        "airbox_hmin",
+        "airbox_growth_rate",
+        "airbox_grading",
+        "airbox_curvature_factor",
+        "airbox_shape",
+    ):
+        value = raw.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        if key in ("size", "center", "padding") and isinstance(value, (list, tuple)):
+            vec = [float(coord) for coord in value]
+            if (
+                key == "center"
+                and mode == "auto"
+                and raw.get("size") is None
+                and all(coord == 0.0 for coord in vec)
+            ):
+                continue
+            if key == "padding" and (mode == "manual" or all(coord == 0.0 for coord in vec)):
+                continue
+            out[key] = vec
+        elif key in ("airbox_hmax", "airbox_hmin", "airbox_growth_rate", "airbox_curvature_factor"):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                out[key] = float(value)
+            elif isinstance(value, str):
+                try:
+                    out[key] = float(value.strip())
+                except ValueError:
+                    out[key] = value.strip().lower()
+            else:
+                out[key] = value
+        elif isinstance(value, str):
+            norm_str = value.strip().lower()
+            if key == "airbox_shape" and norm_str == "bbox":
+                continue
+            if key == "airbox_grading" and norm_str in {"auto", "default"}:
+                continue
+            out[key] = norm_str
+        else:
+            out[key] = value
+    return out
+
+
+def _coerce_canonical_value(key: str, value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            numeric = float(stripped)
+            return numeric
+        except ValueError:
+            return stripped
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, list):
+        return [_coerce_canonical_value(key, item) for item in value]
+    if isinstance(value, Mapping):
+        return {
+            str(k): norm
+            for k, v in sorted(value.items())
+            if (norm := _coerce_canonical_value(str(k), v)) is not None
+        }
+    return value
+
+
+def _canonical_per_geometry_map(
+    entries: object,
+    *,
+    geometry_object_ids: Mapping[str, str],
+    object_name_aliases: Mapping[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Index custom per-geometry mesh overrides by canonical owner object_id."""
+    if not isinstance(entries, (list, tuple)):
+        return {}
+    alias_to_owner: dict[str, str] = {}
+    for geom_name, owner_id in geometry_object_ids.items():
+        g_str = str(geom_name).strip()
+        o_str = str(owner_id).strip()
+        if not o_str:
+            continue
+        alias_to_owner[o_str] = o_str
+        if g_str:
+            alias_to_owner[g_str] = o_str
+            if g_str.endswith("_geom") and len(g_str) > 5:
+                alias_to_owner[g_str[:-5]] = o_str
+    for alias, owner_id in (object_name_aliases or {}).items():
+        if isinstance(alias, str) and alias.strip() and isinstance(owner_id, str) and owner_id.strip():
+            alias_to_owner[alias.strip()] = owner_id.strip()
+
+    ignored_keys = {
+        "geometry",
+        "geometry_name",
+        "object_id",
+        "object_name",
+        "mode",
+        "build_requested",
+        "resolved_size_from_curvature",
+        "resolved_narrow_regions",
+        "resolved_growth_rate",
+    }
+    key_aliases = {
+        "maximum_element_size": "hmax",
+        "minimum_element_size": "hmin",
+        "optimize_iters": "optimize_iterations",
+        "maximum_element_growth_rate": "growth_rate",
+    }
+    normalized: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        mode = str(entry.get("mode") or "").strip().lower()
+        if mode == "inherit":
+            continue
+        raw_owner = (
+            entry.get("object_id")
+            or entry.get("geometry")
+            or entry.get("geometry_name")
+            or entry.get("object_name")
+        )
+        owner_key = alias_to_owner.get(str(raw_owner or "").strip(), str(raw_owner or "").strip())
+        if not owner_key:
+            continue
+        clean: dict[str, Any] = {}
+        for raw_key, raw_val in entry.items():
+            key = key_aliases.get(str(raw_key), str(raw_key))
+            if key in ignored_keys:
+                continue
+            val = _coerce_canonical_value(key, raw_val)
+            if val is None or val == [] or val == {}:
+                continue
+            if key == "size_factor" and val == 1.0:
+                continue
+            if key in ("size_from_curvature", "narrow_regions") and val == 0.0:
+                continue
+            clean[key] = val
+        if clean.get("optimize") is None:
+            clean.pop("optimize_iterations", None)
+        if clean:
+            normalized[owner_key] = clean
+    return normalized
+
+
+def _canonical_auto_mesh_options(
+    workflow: Mapping[str, Any],
+    *,
+    geometries: list[Any],
+    default_hmax: float,
+    options_loader: Any,
+) -> tuple[Any, list[Any]]:
+    from dataclasses import replace as _dc_replace
+
+    raw_opts = workflow.get("mesh_options")
+    global_only_workflow = {
+        "mesh_options": dict(raw_opts) if isinstance(raw_opts, Mapping) else {},
+        "per_geometry": [],
+    }
+    resolved = options_loader(
+        global_only_workflow,
+        geometries=geometries,
+        default_hmax=default_hmax,
+        include_size_fields=False,
+    )
+    if resolved.optimize is None:
+        resolved = _dc_replace(resolved, optimize_iters=1)
+    raw_sf = raw_opts.get("size_fields") if isinstance(raw_opts, Mapping) else None
+    clean_sf = (
+        [_coerce_canonical_value("size_fields", item) for item in raw_sf if isinstance(item, Mapping)]
+        if isinstance(raw_sf, list)
+        else []
+    )
+    return (resolved, clean_sf)
+
+
 def matches_solver_geometry_reuse(payload: Mapping[str, Any], recipes: list[dict]) -> bool:
     """Qualify a geometry-only publication against the actual solver recipes.
 
@@ -542,11 +895,16 @@ def matches_solver_geometry_reuse(payload: Mapping[str, Any], recipes: list[dict
     )
 
     try:
-        if (payload.get("automatic_scene") is not None or payload.get("object_regions")
+        if (payload.get("shared_domain_mesh_source") is not None
+                or payload.get("automatic_scene") is not None or payload.get("object_regions")
                 or payload.get("mesh_interfaces")):
             return False
         geometries, universe, hmax, order = _validated_payload(payload)
         build_shapes = _geometry_shapes(payload["geometries"], payload["geometry_object_ids"])
+        build_regions = [
+            _canonical_object_region_key(r)
+            for r in _normalized_object_regions(payload.get("object_regions"))
+        ]
         if order != 1 or not recipes or _disconnected_mixed_p1_pair(geometries) is not None:
             return False
         build_options = payload["mesh_options"]
@@ -554,7 +912,91 @@ def matches_solver_geometry_reuse(payload: Mapping[str, Any], recipes: list[dict
             "mesh_options": build_options,
             "per_geometry": build_options.get("per_geometry", ()),
         }
-        if build_options.get("adaptive_enabled") or not _ordinary_shared_workflow(build_workflow):
+        if build_options.get("adaptive_enabled"):
+            return False
+        if isinstance(payload.get("automatic_mesh"), Mapping):
+            if build_workflow.get("domain_mesh_mode") not in (None, "generated_shared_domain_mesh"):
+                return False
+            if build_workflow.get("operations") or build_workflow.get("domain_mesh_source"):
+                return False
+            raw_auto = payload.get("automatic_mesh")
+            if not isinstance(raw_auto, Mapping):
+                return False
+            payload_auto = _canonical_automatic_mesh(raw_auto)
+            build_universe = _canonical_study_universe(universe)
+            ref_hmax = float(hmax) if hmax is not None else 1.0
+            build_auto_opts = _canonical_auto_mesh_options(
+                build_workflow,
+                geometries=geometries,
+                default_hmax=ref_hmax,
+                options_loader=_mesh_options_from_runtime_metadata,
+            )
+            raw_aliases = build_options.get("object_name_aliases")
+            aliases = (
+                {str(k): str(v) for k, v in raw_aliases.items()}
+                if isinstance(raw_aliases, Mapping)
+                else None
+            )
+            build_per_geo = _canonical_per_geometry_map(
+                build_workflow.get("per_geometry"),
+                geometry_object_ids=payload["geometry_object_ids"],
+                object_name_aliases=aliases,
+            )
+            for recipe in recipes:
+                workflow = recipe.get("mesh_workflow")
+                if not isinstance(workflow, Mapping):
+                    return False
+                if workflow.get("domain_mesh_mode") not in (None, "generated_shared_domain_mesh"):
+                    return False
+                if workflow.get("operations") or workflow.get("domain_mesh_source"):
+                    return False
+                if _validate_domain_mesh_workflow(workflow) is not None:
+                    return False
+                recipe_auto = workflow.get("automatic")
+                if not isinstance(recipe_auto, Mapping):
+                    return False
+                if _canonical_automatic_mesh(recipe_auto) != payload_auto:
+                    return False
+                if recipe.get("order") != 1 or recipe.get("mesh") is not None:
+                    return False
+                if hmax is not None:
+                    recipe_hmax = recipe.get("hmax")
+                    if (
+                        not isinstance(recipe_hmax, (int, float))
+                        or isinstance(recipe_hmax, bool)
+                        or abs(float(recipe_hmax) - float(hmax)) > 1.0e-12 * max(1.0, abs(float(hmax)))
+                    ):
+                        return False
+                if _geometry_shapes(recipe["geometries"], recipe["geometry_object_ids"]) != build_shapes:
+                    return False
+                recipe_regions = [
+                    _canonical_object_region_key(r)
+                    for r in _normalized_object_regions(recipe.get("object_regions"))
+                ]
+                if recipe_regions != build_regions:
+                    return False
+                if _canonical_study_universe(recipe.get("study_universe")) != build_universe:
+                    return False
+                recipe_auto_opts = _canonical_auto_mesh_options(
+                    workflow,
+                    geometries=geometries,
+                    default_hmax=ref_hmax,
+                    options_loader=_mesh_options_from_runtime_metadata,
+                )
+                if recipe_auto_opts != build_auto_opts:
+                    return False
+                recipe_per_geo = _canonical_per_geometry_map(
+                    workflow.get("per_geometry"),
+                    geometry_object_ids=recipe["geometry_object_ids"],
+                    object_name_aliases=aliases,
+                )
+                if recipe_per_geo != build_per_geo:
+                    return False
+            return True
+
+        if hmax is None:
+            return False
+        if not _ordinary_shared_workflow(build_workflow):
             return False
         hints = FEM(order=order, maximum_element_size=hmax, geometry_order=payload.get("geometry_order"))
         build_airbox = _study_universe_airbox_options(geometries, universe)
@@ -594,6 +1036,12 @@ def matches_solver_geometry_reuse(payload: Mapping[str, Any], recipes: list[dict
             if recipe["order"] != order or recipe["hmax"] != hmax or recipe["mesh"] is not None:
                 return False
             if _geometry_shapes(recipe["geometries"], recipe["geometry_object_ids"]) != build_shapes:
+                return False
+            recipe_regions = [
+                _canonical_object_region_key(r)
+                for r in _normalized_object_regions(recipe.get("object_regions"))
+            ]
+            if recipe_regions != build_regions:
                 return False
             if _study_universe_airbox_options(geometries, recipe["study_universe"]) != build_airbox:
                 return False

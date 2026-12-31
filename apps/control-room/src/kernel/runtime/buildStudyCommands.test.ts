@@ -25,7 +25,7 @@ function fixture(lane: "fem" | "fdm") {
   const state = {
     revision: 7, meshRevision: 4, commandRevision: 43, runId: "old", meshOwner: "build-a",
     loseBuildRead: false, loseSolveAck: false, solveIntent: undefined as string | undefined,
-    revealSolve: false,
+    revealSolve: false, queueBehind: false,
   };
   const solver = { runtime_state: "awaiting_command", revision: 9 };
   const status = () => ({
@@ -89,6 +89,7 @@ function fixture(lane: "fem" | "fdm") {
     commands: {
       submit, detail,
       list: async () => ({
+        revision: state.commandRevision - (state.queueBehind ? 1 : 0),
         commands: [
           ...(postedBuild ? [await detail()] : []),
           ...(state.revealSolve ? [{ command_id: "solve-a", kind: "solve", client_intent_id: state.solveIntent, seq: 2, status: "accepted" }] : []),
@@ -112,7 +113,7 @@ function fixture(lane: "fem" | "fdm") {
     resourceData: {
       [SESSION_STATUS_RESOURCE_KEY]: status(), [MODEL_SCENE_PATH]: { revision: 7 },
       [MODEL_READINESS_PATH]: { scene_revision: 7, ready_to_run: true },
-      [SIMULATION_COMMANDS_PATH]: { commands: [], runtime_controls: [] },
+      [SIMULATION_COMMANDS_PATH]: { revision: state.commandRevision, commands: [], runtime_controls: [] },
       [SIMULATION_SOLVER_STATUS_PATH]: solver,
     },
   };
@@ -136,6 +137,41 @@ describe("Build + Study command", () => {
         mesh_revision: lane === "fem" ? 5 : 4,
       },
     });
+  });
+
+  it.each(["fem", "fdm"] as const)("waits for the %s queue before issuing Build + Study", async (lane) => {
+    const { registry, context, submit } = fixture(lane);
+    const stale = { ...context, resourceData: {
+      ...context.resourceData,
+      [SIMULATION_COMMANDS_PATH]: { revision: 42, commands: [], runtime_controls: [] },
+    } };
+    expect(registry.isEnabled("study.build-and-run", stale)).toBe(false);
+    expect(await registry.execute("study.build-and-run", stale)).toMatchObject({ status: "failed" });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it.each(["fem", "fdm"] as const)("rechecks a lagging %s queue without rebuilding the domain", async (lane) => {
+    const { registry, context, state, submit } = fixture(lane);
+    state.queueBehind = true;
+    expect(await registry.execute("study.build-and-run", context)).toMatchObject({
+      status: "pending", observation: "publication-unconfirmed",
+    });
+    expect(submit).toHaveBeenCalledOnce();
+    state.queueBehind = false;
+    expect(await registry.execute("study.build-and-run", context)).toMatchObject({ commandId: "solve-a" });
+    expect(submit.mock.calls.map(([command]) => command.kind)).toEqual([
+      lane === "fem" ? "mesh_build" : "fdm_grid_refresh", "solve",
+    ]);
+  });
+
+  it("rechecks the publication after the command queue catches up", async () => {
+    const { registry, context, state, submit } = fixture("fem");
+    state.queueBehind = true;
+    expect(await registry.execute("study.build-and-run", context)).toMatchObject({ status: "pending" });
+    state.queueBehind = false;
+    state.meshOwner = "another-build";
+    expect(await registry.execute("study.build-and-run", context)).toMatchObject({ status: "failed" });
+    expect(submit).toHaveBeenCalledOnce();
   });
 
   it("does not Compute on a different publication at the same scene and revision", async () => {

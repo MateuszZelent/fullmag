@@ -1,0 +1,25 @@
+{
+  "schema_version": "fullmag.llg_rk45_algebra_scope.v1",
+  "scope": "rk45_macrospin_tableau_and_observed_order.v1",
+  "qualification_ceiling": "algebra_validated",
+  "remaining_gates": {
+    "fixed": [
+      "exchange_eigenmode_convergence",
+      "nonuniform_field_and_energy_parity",
+      "interaction_tuple_qualification",
+      "production_release"
+    ],
+    "adaptive": [
+      "embedded_error_and_controller_failure_matrix",
+      "exchange_eigenmode_convergence",
+      "nonuniform_field_and_energy_parity",
+      "interaction_tuple_qualification",
+      "batch_rollback_and_work_to_accuracy_where_applicable",
+      "production_release"
+    ]
+  },
+  "runtime_activation_requires": [
+    "trusted_runtime_inputs_sha256",
+    "validated_artifact_sha256"
+  ]
+}

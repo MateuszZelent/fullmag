@@ -90,11 +90,11 @@ def test_pilot_estimate_reuses_the_extent_kernel_and_does_not_size_or_build_fina
     }
 
 
-@pytest.mark.parametrize(("wall_marker", "width", "curvature", "pilots"), [
-    (None, 0.6, None, 1), (1, 1.0, None, 1), (1, 0.6, None, 2), (1, 0.6, 0.3, 1),
+@pytest.mark.parametrize(("wall_marker", "width", "curvature"), [
+    (None, 0.6, None), (1, 1.0, None), (1, 0.6, None), (1, 0.6, 0.3),
 ])
-def test_mesh_proposal_rechecks_only_subcell_cavities_before_grading(
-    monkeypatch, wall_marker, width, curvature, pilots,
+def test_mesh_proposal_uses_one_coarsened_pilot_and_preserves_local_limits(
+    monkeypatch, wall_marker, width, curvature,
 ):
     geometry = fm.Box((2.0, 2.0, 2.0), name="cube_geom")
     pilot = _pilot_mesh()
@@ -115,7 +115,11 @@ def test_mesh_proposal_rechecks_only_subcell_cavities_before_grading(
     gap = Feature((-width / 2, 0, 0), (width / 2, 0, 0), 0, width / 4, "air_gap",
                   same_body_marker=wall_marker)
     layer = Feature((0, 0, 0), (0, 0, 0.3), 1, 0.1, "ferromagnet")
-    monkeypatch.setattr(automatic_mesh, "_discover", lambda *args: [gap, layer])
+    def discover(*args, max_probes):
+        assert max_probes == 256
+        return [gap, layer]
+
+    monkeypatch.setattr(automatic_mesh, "_discover", discover)
     monkeypatch.setattr(automatic_mesh, "retrace_same_body_clearances", lambda mesh, anchors: (list(anchors), []))
     monkeypatch.setattr(automatic_mesh, "prepare_initial_magnetization",
                         lambda spec, points, **kwargs: np.tile([0.0, 0.0, 1.0], (len(points), 1)))
@@ -137,10 +141,16 @@ def test_mesh_proposal_rechecks_only_subcell_cavities_before_grading(
         materials={"cube_geom": {"Ms": 800_000.0, "Aex": 13e-12, "Ku1": 0.0}},
         object_ids={"cube_geom": "cube-id"}, build=build, include_mesh_proposal=True,
     )
-    assert len(builds) == pilots
-    if pilots == 2:
-        assert boxes[1]["airbox_curvature_factor"] == 0.6
-    assert all(build["mesh_options"] == {"algorithm_3d": 10} for build in builds)
+    # An estimate uses a single coarse pilot even for a subcell cavity.
+    assert len(builds) == 1
+    assert boxes[0]["airbox_curvature_factor"] == 0.75
+    options = builds[0]["mesh_options"]
+    assert options["algorithm_3d"] == 10
+    assert options["hmax"] == options["maximum_element_size"] == 1.0
+    assert options["curvature_factor"] == 0.75
+    assert options["compute_quality"] is False
+    assert options["per_element_quality"] is False
+    assert "optimize" not in options
     assert "optimize" not in builds[0]["per_geometry"][0]
     assert settings["mesh_options"]["optimize"] == "Netgen"
     assert settings["per_geometry"][0]["optimize"] == "Gmsh"

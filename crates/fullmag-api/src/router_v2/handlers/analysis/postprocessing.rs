@@ -170,19 +170,61 @@ pub async fn delete_postprocessing_definition(
         crate::get_or_load_current_live_scene_document_for_context(&state, &request_context)
             .await?;
     check_scene_revision(scene.revision, request.expected_scene_revision)?;
-    if find_definition(&scene, &definition_id).is_none() {
-        return Err(missing_definition(&definition_id));
+    let target_def = find_definition(&scene, &definition_id)
+        .cloned()
+        .ok_or_else(|| missing_definition(&definition_id))?;
+
+    let mut blocking_consumers: Vec<String> = Vec::new();
+    for definition in &scene.analysis.postprocessing_definitions {
+        if definition.definition_id == definition_id {
+            continue;
+        }
+        if definition.parent_definition_id.as_deref() == Some(&definition_id) {
+            blocking_consumers.push(format!("{}(parent)", definition.definition_id));
+            continue;
+        }
+        let uses_as_input = definition.input_refs.iter().any(|input_ref| match input_ref {
+            fullmag_authoring::SceneAnalysisInputRef::InstanceOutput { instance_id, .. } => {
+                instance_id == &definition_id
+            }
+            fullmag_authoring::SceneAnalysisInputRef::AnalyticalModel {
+                model_instance_id, ..
+            } => model_instance_id == &definition_id,
+            fullmag_authoring::SceneAnalysisInputRef::SourceDataset { .. }
+            | fullmag_authoring::SceneAnalysisInputRef::ImportedReference { .. } => false,
+        });
+        if uses_as_input {
+            blocking_consumers.push(format!("{}(input_ref)", definition.definition_id));
+            continue;
+        }
+        let uses_as_link = definition.analytical_refs.iter().any(|binding| {
+            binding.binding_mode == "link"
+                && binding.target_model_instance_id.as_deref() == Some(&definition_id)
+        });
+        if uses_as_link {
+            blocking_consumers.push(format!("{}(analytical_link)", definition.definition_id));
+        }
     }
-    if scene
-        .analysis
-        .postprocessing_definitions
-        .iter()
-        .any(|definition| definition.parent_definition_id.as_deref() == Some(&definition_id))
-    {
-        return Err(ApiError::conflict(format!(
-            "postprocessing_definition_has_children: delete the children of {definition_id} first"
-        )));
+    if !blocking_consumers.is_empty() {
+        return Err(ApiError::conflict_with_code(
+            "postprocessing_definition_has_consumers",
+            format!(
+                "cannot delete '{definition_id}' while referenced by active consumers: {}",
+                blocking_consumers.join(", ")
+            ),
+        ));
     }
+
+    // Spec 36 §5: deleting a folder promotes its direct children up one level.
+    if target_def.record_role.as_deref() == Some("analysis_folder") {
+        let promoted_parent = target_def.folder_id.clone();
+        for definition in &mut scene.analysis.postprocessing_definitions {
+            if definition.folder_id.as_deref() == Some(&definition_id) {
+                definition.folder_id = promoted_parent.clone();
+            }
+        }
+    }
+
     scene
         .analysis
         .postprocessing_definitions

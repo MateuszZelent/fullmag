@@ -1342,7 +1342,7 @@ fn validate_scene_postprocessing_data_ref(value: &Value, context: &str) -> Resul
         .as_object()
         .ok_or_else(|| format!("{context}.data_ref is not an object"))?;
     const REQUIRED: &[&str] = &["run_id", "dataset_id", "dataset_revision"];
-    const OPTIONAL: &[&str] = &["sample_id", "item_id", "branch_id", "field_id"];
+    const OPTIONAL: &[&str] = &["sample_id", "item_id", "branch_id", "field_id", "mode_id"];
     if let Some(key) = reference
         .keys()
         .find(|key| !REQUIRED.contains(&key.as_str()) && !OPTIONAL.contains(&key.as_str()))
@@ -1368,23 +1368,12 @@ fn validate_scene_postprocessing_data_ref(value: &Value, context: &str) -> Resul
     Ok(())
 }
 
-fn exempt_scene_postprocessing_data_refs(
-    scene: &mut serde_json::Map<String, Value>,
+fn exempt_postprocessing_definition_array(
+    definitions: &mut Vec<Value>,
+    array_context: &str,
 ) -> Result<(), String> {
-    let Some(analysis) = scene.get_mut("analysis") else {
-        return Ok(());
-    };
-    let analysis = analysis
-        .as_object_mut()
-        .ok_or_else(|| "scene_document.analysis is not an object".to_string())?;
-    let Some(definitions) = analysis.get_mut("postprocessing_definitions") else {
-        return Ok(());
-    };
-    let definitions = definitions.as_array_mut().ok_or_else(|| {
-        "scene_document.analysis.postprocessing_definitions is not an array".to_string()
-    })?;
     for (index, definition) in definitions.iter_mut().enumerate() {
-        let context = format!("scene_document.analysis.postprocessing_definitions[{index}]");
+        let context = format!("{array_context}[{index}]");
         let definition = definition
             .as_object_mut()
             .ok_or_else(|| format!("{context} is not an object"))?;
@@ -1419,11 +1408,130 @@ fn exempt_scene_postprocessing_data_refs(
                 return Err(format!("{context}.settings is not an object or null"));
             }
         }
-        let data_ref = definition
-            .get("data_ref")
-            .ok_or_else(|| format!("{context}.data_ref is missing"))?;
-        validate_scene_postprocessing_data_ref(data_ref, &context)?;
-        definition.remove("data_ref");
+        let record_role = match definition.get("record_role") {
+            Some(role_val) if !role_val.is_null() => {
+                let role_str = role_val.as_str().ok_or_else(|| {
+                    format!(
+                        "{context}.record_role must be analysis_instance, analytical_model_instance, analysis_folder, or null"
+                    )
+                })?;
+                if !matches!(
+                    role_str,
+                    "analysis_instance" | "analytical_model_instance" | "analysis_folder"
+                ) {
+                    return Err(format!(
+                        "{context}.record_role must be analysis_instance, analytical_model_instance, analysis_folder, or null"
+                    ));
+                }
+                Some(role_str.to_string())
+            }
+            _ => None,
+        };
+        if let Some(folder_id) = definition.get("folder_id") {
+            if !folder_id.is_null()
+                && !folder_id.as_str().is_some_and(|v| !v.trim().is_empty())
+            {
+                return Err(format!("{context}.folder_id is not a non-empty string or null"));
+            }
+        }
+        if let Some(sort_order) = definition.get("sort_order") {
+            if !sort_order.is_null() && sort_order.as_i64().is_none() {
+                return Err(format!("{context}.sort_order is not an integer or null"));
+            }
+        }
+        let mut parsed_input_refs = Vec::new();
+        if let Some(input_refs) = definition.get("input_refs") {
+            let items = input_refs
+                .as_array()
+                .ok_or_else(|| format!("{context}.input_refs is not an array"))?;
+            for (input_idx, item) in items.iter().enumerate() {
+                let parsed = serde_json::from_value::<fullmag_authoring::SceneAnalysisInputRef>(
+                    item.clone(),
+                )
+                .map_err(|err| format!("{context}.input_refs[{input_idx}] invalid: {err}"))?;
+                parsed_input_refs.push(parsed);
+            }
+            definition.remove("input_refs");
+        }
+        if let Some(analytical_refs) = definition.get("analytical_refs") {
+            let items = analytical_refs
+                .as_array()
+                .ok_or_else(|| format!("{context}.analytical_refs is not an array"))?;
+            for (ref_idx, item) in items.iter().enumerate() {
+                let parsed = serde_json::from_value::<
+                    fullmag_authoring::SceneAnalyticalReferenceBinding,
+                >(item.clone())
+                .map_err(|err| format!("{context}.analytical_refs[{ref_idx}] invalid: {err}"))?;
+                fullmag_authoring::validate_analytical_reference_binding(
+                    &parsed,
+                    &format!("{context}.analytical_refs[{ref_idx}]"),
+                )
+                .map_err(|err| err.to_string())?;
+            }
+            definition.remove("analytical_refs");
+        }
+        let has_v2_role = record_role.is_some();
+        let parsed_data_ref = match definition.get("data_ref") {
+            Some(data_ref) if !data_ref.is_null() => {
+                validate_scene_postprocessing_data_ref(data_ref, &context)?;
+                let parsed = serde_json::from_value::<fullmag_authoring::ScenePostprocessingDataRef>(
+                    data_ref.clone(),
+                )
+                .map_err(|err| format!("{context}.data_ref invalid: {err}"))?;
+                definition.remove("data_ref");
+                Some(parsed)
+            }
+            Some(_) => {
+                if !has_v2_role && parsed_input_refs.is_empty() {
+                    return Err(format!("{context}.data_ref is null without record_role"));
+                }
+                definition.remove("data_ref");
+                None
+            }
+            None => {
+                if !has_v2_role && parsed_input_refs.is_empty() {
+                    return Err(format!("{context}.data_ref is missing"));
+                }
+                None
+            }
+        };
+        fullmag_authoring::validate_postprocessing_data_ref_and_inputs(
+            record_role.as_deref(),
+            parsed_data_ref.as_ref(),
+            &parsed_input_refs,
+            &context,
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+fn exempt_scene_postprocessing_data_refs(
+    scene: &mut serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let Some(analysis) = scene.get_mut("analysis") else {
+        return Ok(());
+    };
+    let analysis = analysis
+        .as_object_mut()
+        .ok_or_else(|| "scene_document.analysis is not an object".to_string())?;
+    if let Some(definitions) = analysis.get_mut("postprocessing_definitions") {
+        let definitions = definitions.as_array_mut().ok_or_else(|| {
+            "scene_document.analysis.postprocessing_definitions is not an array".to_string()
+        })?;
+        exempt_postprocessing_definition_array(
+            definitions,
+            "scene_document.analysis.postprocessing_definitions",
+        )?;
+    }
+    if let Some(recovery) = analysis.get_mut("legacy_v1_recovery_definitions") {
+        let recovery = recovery.as_array_mut().ok_or_else(|| {
+            "scene_document.analysis.legacy_v1_recovery_definitions is not an array".to_string()
+        })?;
+        exempt_postprocessing_definition_array(
+            recovery,
+            "scene_document.analysis.legacy_v1_recovery_definitions",
+        )?;
     }
     Ok(())
 }
@@ -1934,6 +2042,90 @@ mod tests {
             inspect_live_snapshot(&serde_json::to_vec(&value).unwrap()).object_refs,
             Ok(vec![])
         );
+    }
+
+    #[test]
+    fn scene_v2_postprocessing_definitions_validate_mode_id_recovery_and_reject_conflicts() {
+        let mut value = snapshot();
+        value["scene_document"] = json!({
+            "version": "scene.v2",
+            "materials": [],
+            "magnetization_assets": [],
+            "objects": [],
+            "analysis": {
+                "postprocessing_definitions": [{
+                    "definition_id": "cmp-1",
+                    "revision": 1,
+                    "module_id": "analysis.comparison",
+                    "module_version": "1.0.0",
+                    "definition_schema": "analysis.comparison.instance.v2",
+                    "node_kind": "analysis.comparison.instance",
+                    "label": "Run A vs Kittel",
+                    "record_role": "analysis_instance",
+                    "input_refs": [{
+                        "kind": "source_dataset",
+                        "run_id": "run-a",
+                        "dataset_id": "spectrum",
+                        "dataset_revision": "r1",
+                        "branch_id": "b-0",
+                        "mode_id": "mode-0001",
+                        "sample_id": "sample-0001"
+                    }],
+                    "analytical_refs": [{
+                        "reference_id": "pin-1",
+                        "binding_mode": "pin",
+                        "branch_id": "kittel-main",
+                        "mode_id": "kittel-m0",
+                        "sample_id": "kittel-s0",
+                        "pinned_snapshot": {
+                            "model_id": "fmr.kittel",
+                            "model_version": "1.0.0",
+                            "f0_hz": 8.88e9
+                        }
+                    }]
+                }],
+                "legacy_v1_recovery_definitions": [{
+                    "definition_id": "legacy-viz-1",
+                    "revision": 1,
+                    "module_id": "analysis.dispersion",
+                    "module_version": "0.1.0",
+                    "definition_schema": "analysis.dispersion.mode_visualization.v1",
+                    "node_kind": "analysis.dispersion.mode_visualization",
+                    "label": "Legacy mode",
+                    "data_ref": {
+                        "run_id": "run-a",
+                        "dataset_id": "modal",
+                        "dataset_revision": "r1",
+                        "mode_id": "mode-0001"
+                    }
+                }]
+            }
+        });
+        assert_eq!(
+            inspect_live_snapshot(&serde_json::to_vec(&value).unwrap()).object_refs,
+            Ok(vec![])
+        );
+
+        // Conflicting v1 data_ref vs v2 input_refs MUST fail closed.
+        value["scene_document"]["analysis"]["postprocessing_definitions"][0]["data_ref"] = json!({
+            "run_id": "run-different",
+            "dataset_id": "spectrum",
+            "dataset_revision": "r9"
+        });
+        assert!(inspect_live_snapshot(&serde_json::to_vec(&value).unwrap())
+            .object_refs
+            .is_err());
+
+        // Incomplete pin snapshot MUST fail closed.
+        value["scene_document"]["analysis"]["postprocessing_definitions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("data_ref");
+        value["scene_document"]["analysis"]["postprocessing_definitions"][0]["analytical_refs"][0]
+            ["pinned_snapshot"] = json!({ "model_id": "fmr.kittel" });
+        assert!(inspect_live_snapshot(&serde_json::to_vec(&value).unwrap())
+            .object_refs
+            .is_err());
     }
 
     #[test]

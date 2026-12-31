@@ -236,6 +236,27 @@ fn compilation_preserves_the_tree_without_fictitious_group_or_mutator_execution(
 }
 
 #[test]
+fn expanded_run_retains_identity_without_an_authored_texture_monitor() {
+    let compiled = materialize_script_pipeline_with_output_policy_bounded(
+        config(), fullmag_ir::configure_project_autosave_policy, 2,
+    ).unwrap();
+    let run = &compiled.executions[1];
+    let problem = &run.stage.ir;
+    assert!(matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. }));
+    assert!(!problem.study.sampling().outputs.iter()
+        .any(|out| matches!(out, fullmag_ir::OutputIR::TextureMonitor(_))));
+    assert_eq!(problem.problem_meta.runtime_metadata[
+        fullmag_plan::study_lowering::SCRIPT_EXECUTION_EXPANSION_INDEX_KEY
+    ], json!(1));
+    assert!(fullmag_plan::study_lowering::texture_monitor_targets_step(
+        problem, "macro", &run.execution_id,
+    ));
+    assert!(!fullmag_plan::study_lowering::texture_monitor_targets_step(
+        problem, "other", &run.execution_id,
+    ));
+}
+
+#[test]
 fn execution_ids_are_deterministic_and_not_changed_by_presentation_edits() {
     let first = materialize_script_pipeline_with_output_policy_bounded(
         config(),

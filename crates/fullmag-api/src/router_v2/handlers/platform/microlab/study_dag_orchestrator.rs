@@ -52,6 +52,38 @@ use crate::error::ApiError;
 const MAX_SWEEP_RUN_RECORDS: usize = 128;
 const MU_0_SI: f64 = 4.0e-7 * std::f64::consts::PI;
 
+// Parallel sweep workers execute independent shards, not ranks of one distributed study.
+fn validate_sweep_worker_layout(resources: Option<&fullmag_ir::ComputeResourcesIR>) -> Result<(), ApiError> {
+    use fullmag_ir::compute_resources::ComputeParallelismIR;
+    if resources.is_some_and(|r| matches!(r.parallelism, ComputeParallelismIR::Distributed { .. })) {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "microlab_study_sweep_mpi_unsupported",
+            "A sweep worker cannot execute a distributed study. Each shard needs its own MPI allocation.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_retry_worker_layout(task: &PoolTaskSpec) -> Result<(), ApiError> {
+    // Retries use the original pinned shard, even when the live study has since changed.
+    #[derive(Deserialize)]
+    struct Layout {
+        compute_resources: Option<fullmag_ir::ComputeResourcesIR>,
+    }
+    #[derive(Deserialize)]
+    struct PinnedScene {
+        study: Layout,
+    }
+    let source = task.input_files.iter()
+        .find(|f| f.remote_name == "fullmag_shard_scene.json")
+        .and_then(|f| f.content_utf8.as_deref())
+        .ok_or_else(|| sweep_invalid("Missing pinned sweep scene."))?;
+    let scene: PinnedScene = serde_json::from_str(source)
+        .map_err(|_| sweep_invalid("Invalid resource request in the pinned sweep scene."))?;
+    validate_sweep_worker_layout(scene.study.compute_resources.as_ref())
+}
+
 fn validate_sweep_pcss_resources(num_cpus: u32, memory_gb: u32) -> Result<(), ApiError> {
     if !meets_pcss_resource_minimum(num_cpus, memory_gb) || num_cpus > 256 || memory_gb > 2048 {
         return Err(sweep_invalid(
@@ -427,6 +459,7 @@ pub fn compile_adaptive_refinement_tasks(
     completed_output_dir: &Path,
     existing_pool_detail: &MicroLabPoolDetail,
 ) -> Result<Vec<PoolTaskSpec>, ApiError> {
+    validate_sweep_worker_layout(scene.study.compute_resources.as_ref())?;
     // 1. Fail-closed GPU execution-lane checks (strict parity with Task 5 / pools.rs).
     let scene_requests_gpu = scene
         .study
@@ -2175,6 +2208,7 @@ fn build_plan_and_dag<'a>(
     ),
     ApiError,
 > {
+    validate_sweep_worker_layout(scene.study.compute_resources.as_ref())?;
     // 1. Fail-closed GPU partition rule (zero silent CPU fallback).
     if req.requested_device == RequestedDevice::Gpu && req.partition != Partition::Proxima {
         return Err(ApiError::with_status_and_code(
@@ -3008,6 +3042,7 @@ impl StudyDagOrchestrator {
                 continue;
             }
             retry_cases_seen.insert(shard_case_id(&orig_task.shard_id).to_string());
+            validate_retry_worker_layout(orig_task)?;
             let mut task = orig_task.clone();
             task.depends_on_shards
                 .retain(|dep| selected_shards.contains(dep));
@@ -3747,6 +3782,39 @@ mod tests {
             nodes: vec![StudyPipelineNode::Sweep(sweep)],
         });
         scene
+    }
+
+    #[test]
+    fn sweep_workers_reject_distributed_studies_before_launch_and_retry() {
+        let mut scene = sample_scene(7);
+        scene.study.requested_device = "cpu".into();
+        let mut request: SubmitStudySweepDagRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-test-1", "scene_revision": 7, "request_id": Uuid::new_v4(),
+            "project_id": 44, "partition": "proxima-cpu", "requested_device": "cpu",
+            "max_workers": 2, "num_cpus": 10, "memory_gb": 24, "time_limit": "01:00:00"
+        })).unwrap();
+        let (_, pool) = compile_study_sweep_pool_request(&scene, &request).unwrap();
+        let mut task = pool.tasks[0].clone();
+        validate_retry_worker_layout(&task).unwrap();
+        let expected = Some("microlab_study_sweep_mpi_unsupported");
+        scene.study.compute_resources = Some(serde_json::from_value(serde_json::json!({
+            "schema_version": "compute_resources.v1",
+            "target": {"kind":"pool", "id":"example"},
+            "parallelism": {"kind":"distributed", "ranks":5, "ranks_per_node":1,
+                            "threads_per_rank":6, "gpus_per_rank":0}
+        })).unwrap());
+        for pilot in [false, true] {
+            request.pilot_only = pilot;
+            assert_eq!(plan_study_sweep_dag(&scene, &request).unwrap_err().code.as_deref(), expected);
+            let error = compile_study_sweep_pool_request(&scene, &request).err().unwrap();
+            assert_eq!(error.code.as_deref(), expected);
+        }
+        let input = task.input_files.iter_mut()
+            .find(|f| f.remote_name == "fullmag_shard_scene.json").unwrap();
+        input.content_utf8 = Some(serde_json::to_string(&scene).unwrap());
+        assert_eq!(validate_retry_worker_layout(&task).unwrap_err().code.as_deref(), expected);
+        task.input_files.clear();
+        assert!(validate_retry_worker_layout(&task).is_err());
     }
 
     #[test]

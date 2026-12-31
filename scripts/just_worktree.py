@@ -1,4 +1,4 @@
-"""Pass the three worktree administration recipes to their locked entrypoints."""
+"""Pass worktree administration recipes directly to their entrypoints."""
 
 from pathlib import Path
 import shlex
@@ -14,10 +14,21 @@ SCRIPTS = Path(__file__).resolve().parent
 def dispatch(recipe: str) -> int:
     # Parse just's quote() output as data. A purpose may contain quotes or shell syntax.
     args = shlex.split(recipe)
-    if len(args) < 11 or args[0] not in ("python", "python3"):
+    if len(args) < 5 or args[0] not in ("python", "python3"):
         raise ValueError("Invalid worktree command")
     script, action = Path(args[1]), args[2]
-    if args[3:11:2] != ["--repo-root", "--task-id", "--owner", "--purpose"]:
+    if action in ("gc", "trim-cache") and script == SCRIPTS / "worktree_lifecycle.py":
+        if args[3] != "--repo-root" or Path(args[4]).resolve() != SCRIPTS.parent:
+            raise ValueError("Invalid audit root")
+        tail = args[5:]
+        if action == "trim-cache":
+            if len(tail) < 4 or tail[0:4:2] != ["--keep-images", "--keep-buildkit"]:
+                raise ValueError("Invalid trim parameters")
+            tail = tail[4:]
+        if tail not in ([], ["--apply"]):
+            raise ValueError("Invalid audit flags")
+        return worktree_lifecycle.main(args[2:])
+    if len(args) < 11 or args[3:11:2] != ["--repo-root", "--task-id", "--owner", "--purpose"]:
         raise ValueError("Invalid worktree arguments")
     if Path(args[4]).resolve() != SCRIPTS.parent:
         raise ValueError("Worktree recipe must target its own checkout")

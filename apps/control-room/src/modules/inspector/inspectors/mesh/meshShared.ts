@@ -6,6 +6,8 @@ import {
   resolveSessionDiscretization,
 } from "@/kernel/resources/sessionDiscretization";
 import * as sessionStatusHooks from "@/kernel/resources/useSessionStatus";
+import { isUniverseOuterBoundaryCarrier } from "@/kernel/selection/semanticRenderTargetCatalog";
+import { isVisualizationAirboxIdentity } from "@/kernel/selection/selectionTypes";
 import { resolveMeshEditorCapabilities } from "@/shared/domain/mesh/meshEditorCapabilityModel";
 
 import type { UnitOption } from "@/modules/inspector/shared";
@@ -37,6 +39,12 @@ export const useSafeMeshSharedDomainQualityResource =
     geometryLifecycleResources,
     "useMeshSharedDomainQualityResource",
   ) ?? (() => emptyResource<{ quality?: unknown }>());
+
+export const useSafeMeshRegionMembershipsResource =
+  safeModField(
+    geometryLifecycleResources,
+    "useMeshRegionMembershipsResource",
+  ) ?? (() => emptyResource<{ regions?: unknown[] }>());
 
 export const LENGTH_UNITS: readonly [UnitOption, ...UnitOption[]] = [
   { unit: "nm", toSiFactor: 1e-9 },
@@ -74,6 +82,21 @@ export function asNumber(value: unknown): number | null {
 
 export function asString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+export function meshPartAssignment(part: JsonRecord) {
+  const ownerId = asString(part.object_id) ?? asString(part.owner_object_id);
+  const air = isVisualizationAirboxIdentity({
+    id: asString(part.id) ?? asString(part.part_id),
+    geometry_id: asString(part.geometry_id),
+    object_id: ownerId,
+    role: asString(part.role),
+  });
+  const role = asString(part.role);
+  const surface = isUniverseOuterBoundaryCarrier({ role })
+    ? "Outer boundary"
+    : role === "interface" ? "Interface" : null;
+  return { air, ownerId: air ? null : ownerId, surface };
 }
 
 export function formatLengthSmart(meters: number | null | undefined): string | null {

@@ -514,6 +514,36 @@
       "responsibility": "całkowanie energii i momentu na siatce solvera"
     },
     {
+      "id": "section-q2",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_section.py",
+      "symbol": "curved_section",
+      "responsibility": "przekrój ścian rodzica na mapie kwadratowej"
+    },
+    {
+      "id": "probe-q2",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_section.py",
+      "symbol": "_crossings",
+      "responsibility": "lokalizacja przecięć prostej ze ścianą"
+    },
+    {
+      "id": "probe-runs",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_section.py",
+      "symbol": "line_probe",
+      "responsibility": "odcinki materiałowe i liczba różnych komórek"
+    },
+    {
+      "id": "probe-scan",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_section.py",
+      "symbol": "minimum_chord",
+      "responsibility": "najkrótszy pełny odcinek w serii"
+    },
+    {
+      "id": "probe-check",
+      "path": "packages/fullmag-py/tests/test_quadratic_section.py",
+      "symbol": "class QuadraticSectionTests",
+      "responsibility": "kontrola na analitycznej granicy dwóch materiałów"
+    },
+    {
       "id": "stack",
       "path": "examples/fem_woodpile_ni_28.py",
       "symbol": "stack",

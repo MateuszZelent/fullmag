@@ -11,6 +11,7 @@ import math
 import os
 
 import fullmag as fm
+from fullmag.model.texture_monitor import TextureMonitorConfig, TextureSupportSpec
 
 
 LATTICE_CONSTANT_M = 80.0e-9
@@ -97,6 +98,18 @@ study.runtime_metadata(
         "period_vectors_m": [[SIZE_X_M, 0.0], [0.0, SIZE_Y_M]],
         "periodic_axes": [True, True],
     },
+)
+
+# The monitor writes live tracks; saved magnetization remains available for replay.
+study.monitors.add_textures(
+    monitor_id="skyrmion_lattice-textures",
+    name="skyrmion_lattice_textures",
+    stage_id="drift_and_phonons",
+    support=TextureSupportSpec(plane="xy", slice_mode="midplane", object_id="b20_plate"),
+    every_s=SAMPLE_PERIOD_S,
+    storage="tracks",
+    config=TextureMonitorConfig(texture_family="lattice", max_cores=64),
+    analysis_device="cpu",
 )
 
 study.stages.set_spin_torque_enabled(

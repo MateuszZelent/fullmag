@@ -27,6 +27,7 @@
 //! # Ok::<(), fullmag_workspace::WorkspaceError>(())
 //! ```
 
+pub mod analytical_model_catalog;
 mod error;
 mod legacy;
 pub mod material_catalog;

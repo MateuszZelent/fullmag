@@ -1,0 +1,17 @@
+[package]
+name = "fullmag-analytical-models"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Versioned, composable scientific analytical micromagnetic models shared by Fullmag API v2 and lightweight PyO3 bindings."
+
+[features]
+default = []
+openapi = ["dep:utoipa"]
+
+[dependencies]
+nalgebra = "0.33"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+utoipa = { version = "5", optional = true }

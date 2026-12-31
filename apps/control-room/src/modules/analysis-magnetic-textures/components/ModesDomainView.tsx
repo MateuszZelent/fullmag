@@ -1,5 +1,10 @@
 "use client";
 
+import { TextureMeasurementPanel } from "./TextureMeasurementPanel";
+import { bicoherenceSignalLabel, measurementRecord } from "../textureDomainMeasurements";
+import { RecordedTextureModesPanel } from "./RecordedTextureModesPanel";
+import { DrivenTextureEvidencePanel } from "./DrivenTextureEvidencePanel";
+
 import {
   useCallback,
   useContext,
@@ -39,6 +44,8 @@ import {
   triggerBrowserBlobDownload,
 } from "../magneticTexturesModel";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
+import { isGyrotropicCandidate } from "../textureBatchAnalysis";
+import { threeMagnonChannelLabel } from "../magneticTexturesData";
 import type { DrivenAntennaFilterId, ModesRegimeTabId } from "../magneticTexturesTypes";
 
 const POLAR_REPS: readonly { readonly id: ModeScalarRepresentation; readonly label: string }[] = [
@@ -49,7 +56,7 @@ const POLAR_REPS: readonly { readonly id: ModeScalarRepresentation; readonly lab
 ];
 
 const REGIME_TABS: readonly { readonly id: ModesRegimeTabId; readonly label: string }[] = [
-  { id: "eigensolve", label: "Eigensolve & RF Selection Rules" },
+  { id: "eigensolve", label: "Mode Profiles & RF Selection Rules" },
   { id: "driven", label: "Frequency-Driven & Circular Dichroism" },
   { id: "nonlinear", label: "Nonlinear, Thiele, 3MS Bicoherence & Floquet" },
 ];
@@ -82,10 +89,20 @@ const BICOHERENCE_TABLE_LABELS = {
   "--fm-magtex-label-6": '"Common-drive guard"',
 } as CSSProperties;
 
+function modeSourceLabel(mode: ClassifiedTopologicalMode): string {
+  switch (mode.sourceKind) {
+    case "modal_eigen": return "Eigenmode";
+    case "driven_response": return "Driven response";
+    case "spatial_fft": return "Spatial FFT";
+    case "phase_reconstruction": return "Phase reconstruction";
+    default: return "Source unspecified";
+  }
+}
+
 function formatModeFamilyLabel(mode: ClassifiedTopologicalMode): string {
   if (mode.classificationStatus !== "classified") return "Hybrid / Multi-harmonic";
   if (mode.m === 0) return mode.nR === 0 ? "Fundamental Breathing" : `Radial Breathing (n_r=${mode.nR})`;
-  if (Math.abs(mode.m) === 1) return `Gyrotropic (${mode.rotarySense.toUpperCase()})`;
+  if (isGyrotropicCandidate(mode)) return `Gyrotropic candidate (${mode.rotarySense.toUpperCase()})`;
   return `Azimuthal |m|=${Math.abs(mode.m)} (${mode.rotarySense.toUpperCase()})`;
 }
 
@@ -146,6 +163,10 @@ function sampleColormapBytes(
   ];
 }
 
+function formatMeasured(value: number | null | undefined, digits: number): string {
+  return typeof value === "number" && Number.isFinite(value) ? value.toExponential(digits) : "—";
+}
+
 export function ModesDomainView(): JSX.Element {
   const kernel = useContext(KernelContext);
   const analysisContext = useAnalysisContextStore();
@@ -153,6 +174,9 @@ export function ModesDomainView(): JSX.Element {
 
   const polarMap = useMagneticTexturesSelector((s) => s.polarMap);
   const polarRepresentation = useMagneticTexturesSelector((s) => s.polarRepresentation);
+  const chiralityAvailable = !!polarMap && polarMap.stokesS3.some(Number.isFinite);
+  const visiblePolarRepresentation = polarRepresentation === "chirality" && !chiralityAvailable
+    ? "phase" : polarRepresentation;
   const classifiedModes = useMagneticTexturesSelector((s) => s.classifiedModes);
   const selectedModeId = useMagneticTexturesSelector((s) => s.selectedModeId);
   const filterNr = useMagneticTexturesSelector((s) => s.filterNr);
@@ -162,6 +186,8 @@ export function ModesDomainView(): JSX.Element {
   const modesRegimeTab = useMagneticTexturesSelector((s) => s.modesRegimeTab);
   const antennaFilter = useMagneticTexturesSelector((s) => s.antennaFilter);
   const spectroscopy = useMagneticTexturesSelector((s) => s.spectroscopy);
+  const measuredSignal = useMagneticTexturesSelector((s) =>
+    measurementRecord(s.measurementResults.bicoherence?.summary.bicoherence_evidence).signal_kind);
   const invariants = useMagneticTexturesSelector((s) => s.invariants);
 
   const phaseClock = kernel?.analysisFieldOverlay?.phaseClock ?? null;
@@ -205,7 +231,7 @@ export function ModesDomainView(): JSX.Element {
     const palette = resolveScientificChartPalette(canvas);
     const evaluated = evaluatePolarCanvasScalarGrid(
       polarMap,
-      polarRepresentation,
+      visiblePolarRepresentation,
       effectivePhaseRad,
       classifierConfig.phasorConvention,
     );
@@ -285,7 +311,7 @@ export function ModesDomainView(): JSX.Element {
     effectivePhaseRad,
     invariants.coreRadiusM,
     polarMap,
-    polarRepresentation,
+    visiblePolarRepresentation,
     selectedMode,
     themeRevision,
   ]);
@@ -480,7 +506,7 @@ export function ModesDomainView(): JSX.Element {
           lineStyle: { color: palette.live, width: 2 },
           data: spectroscopy.hilbertTimeS.map((t, i) => [
             t * 1e9,
-            (spectroscopy.hilbertInstFreqHz[i] ?? 0) * 1e-9,
+            Number.isFinite(spectroscopy.hilbertInstFreqHz[i]) ? spectroscopy.hilbertInstFreqHz[i]! * 1e-9 : "-",
           ]),
         },
       ],
@@ -502,6 +528,10 @@ export function ModesDomainView(): JSX.Element {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-3)" }}>
+      {(modesRegimeTab === "eigensolve" || modesRegimeTab === "driven") && <RecordedTextureModesPanel />}
+      <DrivenTextureEvidencePanel />
+      {modesRegimeTab === "eigensolve" && <TextureMeasurementPanel kind="branches" />}
+      {modesRegimeTab === "nonlinear" && <TextureMeasurementPanel kind="bicoherence" />}
       <div className="fm-magtex-grid-2">
         <section
           className="fm-magtex-card fm-magtex-region"
@@ -511,7 +541,7 @@ export function ModesDomainView(): JSX.Element {
             <div>
               <h3 className="fm-magtex-card__title">
                 Polar (r, φ) Unwrapped Map ·{" "}
-                {selectedMode ? formatModeFamilyLabel(selectedMode) : "No mode"}
+                {selectedMode ? `${formatModeFamilyLabel(selectedMode)} · ${modeSourceLabel(selectedMode)}` : "No mode"}
               </h3>
               <p className="fm-magtex-card__subtitle">
                 Azimuthal order m appears as |m| vertical phase stripes; radial order n_r counts interior nodal lines.
@@ -534,7 +564,9 @@ export function ModesDomainView(): JSX.Element {
                 key={rep.id}
                 type="button"
                 className="fm-magtex-nav-btn"
-                aria-pressed={polarRepresentation === rep.id}
+                aria-pressed={visiblePolarRepresentation === rep.id}
+                disabled={rep.id === "chirality" && !chiralityAvailable}
+                title={rep.id === "chirality" && !chiralityAvailable ? "Local Stokes data are unavailable for this profile." : undefined}
                 onClick={() => magneticTexturesStore.setPolarRepresentation(rep.id)}
               >
                 {rep.label}
@@ -542,7 +574,7 @@ export function ModesDomainView(): JSX.Element {
             ))}
           </div>
 
-          {polarRepresentation === "phasor" ? (
+          {visiblePolarRepresentation === "phasor" ? (
             <div className="fm-magtex-field-row">
               <label htmlFor="magtex-polar-phase">
                 Phase <span className="fm-magtex-mono">τ = {effectivePhaseRad.toFixed(2)} rad</span>
@@ -581,7 +613,10 @@ export function ModesDomainView(): JSX.Element {
             <button
               type="button"
               className="fm-magtex-btn"
-              onClick={() => magneticTexturesStore.reclassifyLoadedModesSync(undefined, analysisContext)}
+              onClick={() => {
+                if (kernel?.api) void magneticTexturesStore.reclassifyModes(kernel.api, analysisContext)
+                  .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Classification failed."}));
+              }}
             >
               <RefreshCw size={11} />
               Reclassify
@@ -742,9 +777,9 @@ export function ModesDomainView(): JSX.Element {
               <p className="fm-magtex-card__subtitle">
                 Selected mode <span className="fm-magtex-mono">{selectedMode?.modeId ?? "—"}</span>:{" "}
                 <span className="fm-magtex-mono">
-                  η_x = {(selectedMode?.rfCoupling.etaX ?? 0).toExponential(2)}, η_y ={" "}
-                  {(selectedMode?.rfCoupling.etaY ?? 0).toExponential(2)}, η_z ={" "}
-                  {(selectedMode?.rfCoupling.etaZ ?? 0).toExponential(2)}
+                  η_x = {formatMeasured(selectedMode?.rfCoupling.etaX, 2)}, η_y ={" "}
+                  {formatMeasured(selectedMode?.rfCoupling.etaY, 2)}, η_z ={" "}
+                  {formatMeasured(selectedMode?.rfCoupling.etaZ, 2)}
                 </span>
                 .
               </p>
@@ -767,6 +802,8 @@ export function ModesDomainView(): JSX.Element {
                 </button>
               ))}
             </div>
+            {(antennaFilter === "h_x" || antennaFilter === "h_y" || antennaFilter === "h_z") &&
+              <p>Linear and longitudinal response channels are unavailable in this circular-response result.</p>}
             <div className="fm-magtex-grid-2">
               <ScientificEChart
                 ariaLabel="Helical imaginary susceptibility chi_plus and chi_minus"
@@ -809,7 +846,7 @@ export function ModesDomainView(): JSX.Element {
                   <span className="fm-magtex-invariant-item">
                     <span className="fm-magtex-sym">G_z</span>
                     <span className="fm-magtex-num">
-                      {spectroscopy.thieleFit.gyromagnetic_z !== null
+                      {spectroscopy.hasThieleFit && spectroscopy.thieleFit.gyromagnetic_z !== null
                         ? `${spectroscopy.thieleFit.gyromagnetic_z.toExponential(2)} N·s/m`
                         : "—"}
                     </span>
@@ -817,28 +854,31 @@ export function ModesDomainView(): JSX.Element {
                   <span className="fm-magtex-invariant-item">
                     <span className="fm-magtex-sym">M</span>
                     <span className="fm-magtex-num">
-                      {spectroscopy.thieleFit.mass_kg !== null
+                      {spectroscopy.hasThieleFit && spectroscopy.thieleFit.mass_kg !== null
                         ? `${spectroscopy.thieleFit.mass_kg.toExponential(2)} kg`
-                        : "Massless"}
+                        : spectroscopy.hasThieleFit && spectroscopy.thieleFit.fit_regime === "massless_steady_or_driven"
+                          ? "Massless model" : "—"}
                     </span>
                   </span>
                   <span className="fm-magtex-invariant-item">
                     <span className="fm-magtex-sym">D_xx</span>
                     <span className="fm-magtex-num">
-                      {spectroscopy.thieleFit.dissipation_tensor_2x2[0][0].toExponential(2)} N·s/m
+                      {spectroscopy.hasThieleFit && spectroscopy.thieleFit.dissipation_tensor_2x2 != null
+                        ? `${spectroscopy.thieleFit.dissipation_tensor_2x2[0][0].toExponential(2)} N·s/m` : "—"}
                     </span>
                   </span>
                   <span className="fm-magtex-invariant-item">
                     <span className="fm-magtex-sym">R²</span>
                     <span className="fm-magtex-num">
-                      {spectroscopy.thieleFit.r_squared.toFixed(4)}
+                      {spectroscopy.hasThieleFit && spectroscopy.thieleFit.r_squared != null
+                        ? spectroscopy.thieleFit.r_squared.toFixed(4) : "—"}
                     </span>
                   </span>
                 </div>
                 <p className="fm-magtex-card__subtitle">
-                  {spectroscopy.thieleFit.hall_angle_gate_reason} (cond ={" "}
-                  {(spectroscopy.thieleFit.condition_number ?? 0).toFixed(1)}, Floquet growth floor{" "}
-                  {(spectroscopy.floquetGrowthResolutionPerS * 1e-6).toFixed(1)} μs⁻¹).
+                  {spectroscopy.hasThieleFit ? spectroscopy.thieleFit.hall_angle_gate_reason ?? "Fit available." : "No trajectory fit loaded."}
+                  {Number.isFinite(spectroscopy.floquetGrowthResolutionPerS)
+                    ? ` Floquet growth floor ${(spectroscopy.floquetGrowthResolutionPerS * 1e-6).toFixed(1)} μs⁻¹.` : ""}
                 </p>
               </div>
 
@@ -858,18 +898,8 @@ export function ModesDomainView(): JSX.Element {
               <div className="fm-magtex-card">
                 <div className="fm-magtex-card__header">
                   <h4 className="fm-magtex-card__title">
-                    Welch 3-Magnon Bicoherence b²(f₁, f₂)
+                    Welch bicoherence b²(f₁, f₂)
                   </h4>
-                  <button
-                    type="button"
-                    className="fm-magtex-btn"
-                    data-testid="magtex-compute-bicoherence-btn"
-                    onClick={() => {
-                      void magneticTexturesStore.computeBicoherence(kernel?.api);
-                    }}
-                  >
-                    Compute 3MS Bicoherence
-                  </button>
                 </div>
                 <div className="fm-magtex-canvas-box">
                   <canvas
@@ -881,14 +911,14 @@ export function ModesDomainView(): JSX.Element {
                   />
                 </div>
                 <p className="fm-magtex-card__subtitle">
-                  K = {spectroscopy.bicoherence.segment_count} segments · 95% null threshold ={" "}
+                  {bicoherenceSignalLabel(measuredSignal)} · K = {spectroscopy.bicoherence.segment_count} segments · 95% null threshold ={" "}
                   {spectroscopy.bicoherence.significance_threshold_95.toFixed(3)}
                 </p>
               </div>
 
               <div className="fm-magtex-card">
                 <h4 className="fm-magtex-card__title">
-                  Whispering-Gallery 3MS Decay Channels (m₀ = m₁ + m₂)
+                  Phase-coupled frequency triplets
                 </h4>
                 <div
                   className="fm-magtex-table-wrap"
@@ -898,7 +928,7 @@ export function ModesDomainView(): JSX.Element {
                 >
                   <table className="fm-magtex-table" style={BICOHERENCE_TABLE_LABELS}>
                     <caption id="magtex-3ms-caption">
-                      Verified three-magnon confluence and splitting channels above 95% significance
+                      Phase-coupled candidates above the significance threshold. Further evidence is needed to establish three-magnon scattering.
                     </caption>
                     <thead>
                       <tr>
@@ -907,7 +937,7 @@ export function ModesDomainView(): JSX.Element {
                         <th scope="col">m_p → m₁ + m₂</th>
                         <th scope="col">b² peak</th>
                         <th scope="col">Δf residual</th>
-                        <th scope="col">Common-drive guard</th>
+                        <th scope="col">Interpretation</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -927,14 +957,8 @@ export function ModesDomainView(): JSX.Element {
                             {(ch.selection_rule_residual_hz * 1e-6).toFixed(1)} MHz
                           </td>
                           <td>
-                            <span
-                              className={
-                                ch.common_drive_rejected
-                                  ? "fm-magtex-pill fm-magtex-pill--diagnostic"
-                                  : "fm-magtex-pill fm-magtex-pill--qualified"
-                              }
-                            >
-                              {ch.common_drive_rejected ? "Drive harmonic rejected" : "Genuine 3MS"}
+                            <span className="fm-magtex-pill fm-magtex-pill--diagnostic">
+                              {threeMagnonChannelLabel(ch)}
                             </span>
                           </td>
                         </tr>
@@ -1005,12 +1029,12 @@ export function ModesDomainView(): JSX.Element {
                     <td className="fm-magtex-mono">
                       ({mode.nR}, {mode.m}, {mode.nZ ?? "2D"})
                     </td>
-                    <td>{formatModeFamilyLabel(mode)}</td>
+                    <td>{formatModeFamilyLabel(mode)} · {modeSourceLabel(mode)}</td>
                     <td className="fm-magtex-mono">{mode.purity.toFixed(3)}</td>
                     <td className="fm-magtex-mono">{mode.rotaryAsymmetry.toFixed(3)}</td>
                     <td className="fm-magtex-mono">{mode.rotarySense.toUpperCase()}</td>
                     <td className="fm-magtex-mono">
-                      {mode.rfCoupling.etaX.toExponential(1)} / {mode.rfCoupling.etaZ.toExponential(1)}
+                      {formatMeasured(mode.rfCoupling.etaX, 1)} / {formatMeasured(mode.rfCoupling.etaZ, 1)}
                     </td>
                     <td>
                       <span

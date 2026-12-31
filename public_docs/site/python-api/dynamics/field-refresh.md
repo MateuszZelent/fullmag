@@ -34,6 +34,11 @@ t - t_{\mathrm{last}} < \Delta t_{\mathrm{demag}}.
 
 The fast field uses the current magnetization. The demagnetizing contribution uses the magnetization at the last refresh time $t_{\mathrm{last}}$. The approximation saves field solves between refreshes and introduces an error that depends on how quickly the magnetization changes.
 
+On the FEM CPU, a run with demagnetization and a refresh interval can use
+a field from an earlier state. Fullmag saves the time-domain result and
+writes the reason in `equilibrium/certification_unavailable.v1.json`.
+For a modal analysis, repeat the relaxation with `demag_interval_s=None`.
+
 (python-api-dynamics-field-refresh-symbols-and-si-units)=
 ## 3. Symbols and SI units
 
@@ -169,5 +174,6 @@ study.stages.add_run(until=0.1e-9, stage_id="pulse").autosave(
 
 | Layer | File | Symbol / entrypoint | Responsibility |
 | --- | --- | --- | --- |
-| Python DSL | [`packages/fullmag-py/src/fullmag/model/dynamics.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/dynamics.py#L142) | [`class FieldRefreshPolicy`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/dynamics.py#L142) | Demagnetization refresh policy validation and IR lowering |
-| Python DSL | [`packages/fullmag-py/src/fullmag/model/dynamics.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/dynamics.py#L159) | [`class LLG`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/dynamics.py#L159) | Attaches `FieldRefreshPolicy` to the `LLG` dynamics contract |
+| Python DSL | [`packages/fullmag-py/src/fullmag/model/dynamics.py`](https://github.com/MateuszZelent/fullmag/blob/f200ee8f1936d4b41987f508a114db00f4ba798e/packages/fullmag-py/src/fullmag/model/dynamics.py#L142) | [`class FieldRefreshPolicy`](https://github.com/MateuszZelent/fullmag/blob/f200ee8f1936d4b41987f508a114db00f4ba798e/packages/fullmag-py/src/fullmag/model/dynamics.py#L142) | Demagnetization refresh policy validation and IR lowering |
+| Python DSL | [`packages/fullmag-py/src/fullmag/model/dynamics.py`](https://github.com/MateuszZelent/fullmag/blob/f200ee8f1936d4b41987f508a114db00f4ba798e/packages/fullmag-py/src/fullmag/model/dynamics.py#L159) | [`class LLG`](https://github.com/MateuszZelent/fullmag/blob/f200ee8f1936d4b41987f508a114db00f4ba798e/packages/fullmag-py/src/fullmag/model/dynamics.py#L159) | Attaches `FieldRefreshPolicy` to the `LLG` dynamics contract |
+| Runner | [`crates/fullmag-runner/src/fem_eigen.rs`](https://github.com/MateuszZelent/fullmag/blob/f200ee8f1936d4b41987f508a114db00f4ba798e/crates/fullmag-runner/src/fem_eigen.rs#L63) | [`validate_fem_relaxation_producer_source_scope`](https://github.com/MateuszZelent/fullmag/blob/f200ee8f1936d4b41987f508a114db00f4ba798e/crates/fullmag-runner/src/fem_eigen.rs#L63) | Check whether a FEM state can supply a modal equilibrium |

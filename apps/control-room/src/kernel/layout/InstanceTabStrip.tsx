@@ -26,12 +26,14 @@ import {
   useAnalyzeSessionTabs,
 } from "./analyzeSessionTabs";
 import { useSessionTabAddress } from "./useSessionTabAddress";
+import { pendingNavigationBlocked, sessionSwitchBlocked } from "./workspaceHistory";
 import { homeView, useHomeViewOpen } from "./homeView";
 import { workspaceViewGeneration } from "./localViewGeneration";
 import { instanceTabLabel, sessionTone } from "./instanceTabModel";
 import {
   instanceOrigin,
   instanceTabs,
+  isPeerInstancePort,
   useInstanceTabs,
   usePageLocation,
 } from "./instanceTabs";
@@ -60,7 +62,7 @@ function LocalWindowAction({
 }) {
   const workspaceFullscreen = useWorkspaceFullscreen();
   const location = usePageLocation();
-  if (activePort !== null && location !== null) {
+  if (activePort !== null && location !== null && isPeerInstancePort(activePort, location)) {
     // Older instances can refuse to be framed and still open in their own window.
     return (
       <a
@@ -107,16 +109,13 @@ function activeTabValue(tab: {
   return tab.awaitingSession ? "" : HOME_TAB;
 }
 
-function focusAdjacentTabAfterClose(element: HTMLElement): void {
-  const item = element.closest(".fm-instance-tabs__item");
-  const next =
-    item?.nextElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]') ??
-    item?.previousElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]') ??
-    element
-      .closest(".fm-instance-tabs")
-      ?.querySelector<HTMLButtonElement>('[data-tab-kind="home"]');
+function focusSelectedTabAfterClose(element: HTMLElement): void {
+  const strip = element.closest(".fm-instance-tabs");
   const frame = element.closest(".fm-workspace-frame");
   requestAnimationFrame(() => {
+    // Radix activates on focus. Follow the selection made by the tab store
+    // after React commits the close, including when a background tab closed.
+    const next = strip?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]');
     if (next?.getClientRects().length) {
       next.focus();
       return;
@@ -135,17 +134,17 @@ function focusAdjacentTabAfterClose(element: HTMLElement): void {
 }
 
 function closeInstanceTab(port: number, element: HTMLElement): void {
-  focusAdjacentTabAfterClose(element);
+  focusSelectedTabAfterClose(element);
   instanceTabs.close(port);
 }
 
 function closeAnalyzeTab(tabId: string, element: HTMLElement): void {
-  focusAdjacentTabAfterClose(element);
+  focusSelectedTabAfterClose(element);
   analyzeSessionTabs.close(tabId);
 }
 
 function closeRemoteTab(remoteId: string, element: HTMLElement): void {
-  focusAdjacentTabAfterClose(element);
+  focusSelectedTabAfterClose(element);
   remoteBackends.remove(remoteId);
 }
 
@@ -181,9 +180,9 @@ export function InstanceTabStrip() {
     live: homeOpen || liveSessions.length === 0 || tabs.openPorts.length > 0,
   });
   const instances = new Map(
-    (discovery.data?.instances ?? []).map((instance) => [instance.port, instance]),
+    (discovery.data?.instances ?? []).filter((instance) => !instance.is_self).map((instance) => [instance.port, instance]),
   );
-  const discoveryKnown = discovery.data !== null;
+  const discoveryKnown = discovery.data !== null || discovery.status === "error";
 
   const awaitingSession =
     !homeOpen &&
@@ -210,6 +209,14 @@ export function InstanceTabStrip() {
   }, [value]);
 
   const selectTab = (next: string) => {
+    if (next !== value) {
+      if (next.startsWith(SESSION_TAB_PREFIX)) {
+        const mountedSessionId = analyzeTabs.activeTabId ? null : activeSessionId ?? activeLocalSession?.session_id;
+        if (sessionSwitchBlocked(kernel, mountedSessionId, next.slice(SESSION_TAB_PREFIX.length))) return;
+      }
+      if ((next.startsWith(REMOTE_TAB_PREFIX) || next.startsWith(ANALYZE_TAB_PREFIX)) &&
+          pendingNavigationBlocked(kernel)) return;
+    }
     const remoteId = next.startsWith(REMOTE_TAB_PREFIX) ? next.slice(REMOTE_TAB_PREFIX.length) : null;
     if (
       remoteId !== null &&
@@ -465,7 +472,9 @@ export function InstanceTabStrip() {
               aria-label="New Analyze Studio tab"
               className="fm-instance-tabs__new-analyze"
               data-new-analyze-tab="true"
-              onClick={() => analyzeSessionTabs.openNew({ mode: "empty-session" })}
+              onClick={() => {
+                if (!pendingNavigationBlocked(kernel)) analyzeSessionTabs.openNew({ mode: "empty-session" });
+              }}
               size="icon"
               title="New Analyze Studio tab"
               type="button"
@@ -515,7 +524,7 @@ export function InstanceTabStrip() {
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          {remote.activeRemoteId === null ? (
+          {remote.activeRemoteId === null && (tabs.activePort === null || instances.has(tabs.activePort)) ? (
             <LocalWindowAction activePort={tabs.activePort} allowFullscreen={!homeOpen && previewId === null} />
           ) : null}
         </div>

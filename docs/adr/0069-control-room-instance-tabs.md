@@ -135,9 +135,10 @@ Rozważone warianty:
    Sesja, run i WebSocket realtime działają dalej. Po powrocie widok
    nadrabia zmiany z zapisanych żądań, bez pełnej resynchronizacji.
 
-   Lista otwartych zakładek jest wygodą przeglądającego:
-   trzymana w `localStorage` originu strony, odczyt i zapis w `try/catch`,
-   bez wpływu na poprawność przy braku magazynu. Zakładka instancji, której
+   Od 29.12.2026 każda karta przeglądarki zachowuje własną listę portów w
+   `sessionStorage`. Przeładowanie przywraca listę bez aktywowania portu ani
+   montowania ramek. Dawny wspólny wpis pozostaje nietknięty. Brak dostępu
+   do pamięci nie blokuje pracy. Zakładka instancji, której
    wykrywanie nie zwraca, pokazuje stan „niedostępna” i nie znika sama.
 
 6. **Home.** Home pokazuje sesje własnej instancji (ADR 0068) oraz sekcję
@@ -148,33 +149,38 @@ Rozważone warianty:
    zakładek instancji nie wysyła żadnych zapytań, zgodnie z kontraktem ciszy
    sieciowej audytów przeglądarkowych.
 
-7. **Adresy zakładek** (uzupełnienie 25.10.2026, decyzja użytkownika).
-   Zakładka na wierzchu jest odzwierciedlona w adresie strony, więc
-   przeładowanie, zakładka przeglądarki i Wstecz/Dalej prowadzą do tej
-   samej zakładki:
-   - `/home` — Home;
-   - `/session/<slug>` — sesja własnej instancji; slug to nazwa sesji
-     małymi literami, bez znaków diakrytycznych, z `-` między słowami;
-   - `/session/<slug>?port=<port>` — zakładka innej instancji z jej bieżącą
-     sesją; `/instance/<port>` — taka zakładka, gdy instancja nie ma sesji;
-   - `/` i `/workspace` są aliasami rozwiązywanymi do zakładki na wierzchu
-     (adres jest poprawiany przez `history.replaceState`).
+7. **Adresy zakładek i miejsc w sesji** (uzupełnienie 29.12.2026).
+   Przeładowanie, otwarcie linku i Wstecz/Dalej mają prowadzić do wskazanej
+   zakładki i tego samego dostępnego Inspectora w jednym workspace.
 
-   Wszystkie adresy serwują tę samą stronę workspace (rewrite w
-   `next.config.ts`; w eksporcie statycznym serwer odpowiada stroną główną,
-   która też renderuje workspace). Przełączenie zakładki zapisuje adres
-   przez `history.pushState` i nigdy nie przeładowuje strony ani nie
-   odmontowuje workspace. Nowy wpis historii powstaje tylko przy zmianie
-   zakładki; zmiana nazwy sesji w tej samej zakładce, rozwiązanie aliasu
-   i zamknięcie zakładki na wierzchu tylko poprawiają adres. Adres
-   `/session/<slug>` bez portu wskazuje sesję własnej instancji, a gdy ta ma
-   inną nazwę — instancję z wykrywania, której bieżąca sesja ma ten slug;
-   gdy sesji nie ma nigdzie na tym komputerze, otwiera się Home. Tożsamością
-   zakładki innej instancji pozostaje port (decyzja 1); slug jest etykietą
-   i jest poprawiany na nazwę bieżącej sesji z wykrywania. Tytuł karty
-   przeglądarki pokazuje nazwę zakładki na wierzchu. Osadzona instancja
-   (ramka) nie zmienia adresu; jej ramka i „Open in window” nadal używają
-   `/workspace`, które rozumie też instancja sprzed tej zmiany.
+   - Home używa `/home`, `/home/<sekcja>` i podstron Settings oraz About.
+   - Lokalna sesja używa `/session/<id>~<slug>/<widok>/…`. Tożsamość
+     wyznacza dokładne ID. Zmiana nazwy poprawia jedynie czytelną etykietę.
+     Stary adres `/session/<slug>` pozostaje obsługiwany dla istniejących
+     zakładek. Po lokalnym ID szukamy jednoznacznej lokalnej nazwy, potem
+     nazwy w wykrytych instancjach. Brak lub niejednoznaczność lokalnej
+     sesji o wskazanym ID lub niejednoznaczna nazwa prowadzą do Home.
+   - Dla innej instancji nadal obowiązuje port (decyzja 1). Adresy
+     `/session/<slug>?port=<port>` i `/instance/<port>` wskazują jej kartę.
+     Osadzona ramka otwiera `/workspace` i nie zapisuje historii rodzica.
+     Udostępnienie adresu nie przekazuje połączenia ani uprawnień.
+   - `/` i `/workspace` pozostają wejściami do aktywnego workspace.
+     Podgląd modelu i niezależna karta Analyze wymagają dostępnego celu.
+
+   `TabRouteSync` jest jedynym właścicielem historii przeglądarki. Moduły
+   zgłaszają przyjęte wybory. Explorer sprawdza sesję i drzewo, Inspector
+   sprawdza dostępność zakładki. Powrót do domyślnego widoku koryguje bieżący
+   wpis. Kamera i warstwy nadal należą do wspólnego stanu wizualizacji sesji.
+   Szczegóły opisuje [kontrakt adresów](../specs/frontend-v2/10-shell-menu-and-navigation.md#4-navigation-state).
+
+   Wszystkie ścieżki otwierają tę samą powłokę przez rewrite Next.js lub
+   stronę główną w eksporcie statycznym. Desktop sprawdza źródło, ścieżkę
+   oraz przypiętą instancję API również przy ponownym dostępie do Compute.
+   Wycofanie nowego zapisu wymaga zachowania parsera i obsługi zagnieżdżonych
+   adresów w serwerze i desktopie, dopóki obsługujemy udostępnione linki.
+   Próby odbiorowe obejmują `tabRoutes.test.ts`, `workspaceLocation.test.ts`,
+   testy modułów i przejście Airbox → obiekt → Airbox w Chromium z F5,
+   Wstecz/Dalej i kontrolą WebGL. Starsze dowody poniżej dotyczą poprzednich adresów.
 
 Odrzucony wariant 2 (wiele sesji w jednym API) wymaga zmiany decyzji D5
 z ADR 0068 („jedna sesja na grupę”) i przebudowy stanu API: około 25 pól
@@ -219,7 +225,7 @@ on tylko tę instancję; sekcja innych instancji jest tam ukryta.
   brakowało. Uruchamia je krok „Run instance discovery contracts
   (ADR 0069)” w `.github/workflows/bootstrap.yml`.
 - Testy vitest: magazyn zakładek (otwieranie, zamykanie, aktywacja, LRU
-  ramek, rozpoznanie ramki po nazwie, odporność na brak `localStorage`),
+  ramek, rozpoznanie ramki po nazwie, odporność na brak `sessionStorage`),
   etykiety paska, sekcja Home, lista originów CSP.
 - Testy vitest wstrzymania ramki (`instanceTabVisibility.test.tsx`,
   `hiddenInstanceTabResourcePolicy.test.ts`,

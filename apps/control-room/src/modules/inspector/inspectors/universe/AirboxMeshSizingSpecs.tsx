@@ -11,6 +11,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -47,6 +48,7 @@ import {
   formatLengthSmart,
   isConflictApiError,
   submitCanonicalUniversePolicy,
+  useUniversePolicyDraftBase,
   useSafeGeometryDiagnosticsResource,
 } from "../../panels/airbox/airboxSpecShared";
 import {
@@ -111,11 +113,8 @@ export function AirboxMeshParametersInspectorSpecPanel({
     };
   }, [automaticSizingActive, baseline, preparedAutomaticMesh]);
 
-  const baseConfigText = useMemo(
-    () => formatUniverseMeshPolicyConfig(policyRes.data?.config),
-    [policyRes.data?.config],
-  );
-  const baseRevision = policyRes.data?.revision;
+  const { baseConfigText, baseRevision, onDraftDirtyChange } =
+    useUniversePolicyDraftBase(policyRes.data, sessionScopeKey);
   const authoredPresent =
     policyRes.data?.config !== null && policyRes.data?.config !== undefined;
 
@@ -136,14 +135,19 @@ export function AirboxMeshParametersInspectorSpecPanel({
         restoredCfg,
         asRecord(policyRes.data?.effective_config),
       );
+      const restoredBoth =
+        Object.prototype.hasOwnProperty.call(event.snapshot, "shared_domain") &&
+        asRecord(event.snapshot.shared_domain) !== null;
       setSeedOverrides(nextDraft);
       setSeedGeneration((g) => g + 1);
       setRestoredBanner(
-        `Build ${event.buildId ?? event.entryId} restored into Airbox mesh draft. Click Apply to commit before rebuilding.`,
+        restoredBoth
+          ? `Build ${event.buildId ?? event.entryId} restored into the Airbox draft. Click ${effectiveLane === "fdm" ? "Apply & Refresh Grid" : "Apply Policy"} to commit. Open Shared Domain to restore and apply its pending draft.`
+          : `Build ${event.buildId ?? event.entryId} restored into Airbox mesh draft. Click ${effectiveLane === "fdm" ? "Apply & Refresh Grid" : "Apply Policy"} to commit before rebuilding.`,
       );
     });
     return () => unsubscribe();
-  }, [kernel.bus, policyRes.data?.effective_config]);
+  }, [effectiveLane, kernel.bus, policyRes.data?.effective_config]);
 
   useEffect(() => {
     if (policyRes.status === "ready") {
@@ -202,7 +206,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
         paddingM: nextPaddingM,
       });
       setRestoredBanner(
-        "Backend-effective defaults loaded into draft. Click Apply to save.",
+        `Backend-effective defaults loaded into draft. Click ${effectiveLane === "fdm" ? "Apply & Refresh Grid" : "Apply Policy"} to save.`,
       );
     },
     [domainMeta.data?.bounds, effectiveLane, policyRes.data, scene.data?.objects],
@@ -251,6 +255,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
     [domainMeta.data?.bounds, scene.data?.objects],
   );
 
+  const applyRef = useRef<(() => Promise<boolean>) | null>(null);
   const applyDraftPolicy = useCallback(
     async (draft: AirboxMeshParamsDraft): Promise<boolean> => {
       setConflictNotice(null);
@@ -298,7 +303,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
             `conflict:${Date.now()}`,
           );
           setConflictNotice(
-            "Universe policy changed in another view (HTTP 409). Latest revision fetched — review and click Apply again.",
+            "Universe policy changed in another view (HTTP 409). Revert to load the latest settings before reapplying your edits.",
           );
         }
         throw err;
@@ -410,9 +415,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
           onRun: async (ctx) => {
             const draftChanged =
               JSON.stringify(ctx.draft) !== JSON.stringify(ctx.baseline);
-            if (draftChanged) {
-              await applyDraftPolicy(ctx.draft);
-            }
+            if (draftChanged && !(await applyRef.current?.())) return;
             const cmd =
               effectiveLane === "fdm"
                 ? "grid.build-fdm"
@@ -569,18 +572,15 @@ export function AirboxMeshParametersInspectorSpecPanel({
           loadEffectiveDefaultsIntoDraft,
           onResetDraftToSaved: () => setRestoredBanner(null),
           outsideUniverseDiagnostics,
+          sceneData: scene.data,
         }),
       ],
       commitBar: {
         allowCleanApply: () =>
           !automaticSizingActive && (restoredBanner !== null ||
           (!authoredPresent && Boolean(policyRes.data?.effective_config))),
-        applyLabel: (_, dirty) =>
-          dirty
-            ? effectiveLane === "fdm"
-              ? "Apply & Refresh Grid"
-              : "Apply Policy"
-            : "Commit Policy",
+        applyLabel: () =>
+          effectiveLane === "fdm" ? "Apply & Refresh Grid" : "Apply Policy",
         cleanMessage: () =>
           effectiveLane === "fdm"
             ? "FDM universe policy matches committed scene"
@@ -617,6 +617,8 @@ export function AirboxMeshParametersInspectorSpecPanel({
 
   return (
     <SpecInspectorHost
+      onDraftDirtyChange={onDraftDirtyChange}
+      applyRef={applyRef}
       baseline={displayBaseline}
       seedStagedOverrides={seedOverrides}
       selection={selection}

@@ -628,19 +628,6 @@ export const testlabApi = {
     });
   },
 
-  async triggerBuildCacheCleanup(
-    nodeId?: string,
-    maxBuiltVersions?: number,
-  ): Promise<{ ok: boolean; job: ProvisionJobRecord }> {
-    return apiRequest("/api/provisioner/builds/cleanup", {
-      method: "POST",
-      body: JSON.stringify({
-        ...(nodeId ? { node_id: nodeId } : {}),
-        ...(typeof maxBuiltVersions === "number" ? { max_built_versions: maxBuiltVersions } : {}),
-      }),
-    });
-  },
-
   async runBatch(input: BatchRunRequest, idempotencyKey?: string): Promise<BatchRunResponse> {
     return apiRequest<BatchRunResponse>("/api/runs/batch", {
       method: "POST",

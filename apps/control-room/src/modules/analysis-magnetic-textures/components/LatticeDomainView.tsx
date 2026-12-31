@@ -1,6 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type JSX, type MouseEvent } from "react";
+import { TextureMeasurementPanel } from "./TextureMeasurementPanel";
+
+import { useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type JSX, type MouseEvent } from "react";
+import { KernelContext } from "@/kernel/KernelContext";
+import { parseTextureWavevectors } from "../textureDomainMeasurements";
 
 import type { EChartsOption } from "echarts";
 
@@ -13,7 +17,14 @@ import {
 import { useThemeRevision } from "@/shared/charts/useThemeRevision";
 
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
-import type { MagneticLatticeSnapshot } from "../magneticTexturesTypes";
+import { describeLatticePairNormalization } from "../magneticLatticeNormalization";
+import type { LatticeSiteRecord, MagneticLatticeSnapshot } from "../magneticTexturesTypes";
+
+function defectDirection(site: LatticeSiteRecord, symmetry?: string): "under" | "over" | null {
+  if (site.isBoundaryCell || symmetry === "chain") return null;
+  const reference = symmetry === "square" ? 4 : 6;
+  return site.coordinationNumber < reference ? "under" : site.coordinationNumber > reference ? "over" : null;
+}
 
 const BRAGG_TABLE_LABELS = {
   "--fm-magtex-label-2": '"k_x (rad/μm)"',
@@ -42,6 +53,34 @@ function computeLatticeBounds(lattice: MagneticLatticeSnapshot) {
     yMin: by.min - pad,
     yMax: by.max + pad,
   };
+}
+
+function StructureFactorControl(): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const objectId = useMagneticTexturesSelector(s => s.spatialSupport?.object_id ?? null);
+  const [vectors, setVectors] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setError(null);
+    try {
+      const k = parseTextureWavevectors(vectors);
+      if (!k.length) throw new Error("Enter explicit wave vectors in rad/m.");
+      if (!kernel?.api) throw new Error("Analysis API is unavailable.");
+      setBusy(true);
+      await magneticTexturesStore.runAnalysis(kernel.api, "lattice",
+        {k_vectors_rad_m:k, ...(objectId ? {object_id:objectId} : {})});
+    } catch (e) { setError(e instanceof Error ? e.message : "Structure factor analysis failed."); }
+    finally { setBusy(false); }
+  };
+  return <div>
+    <label>Wave vectors for S_R(k) (JSON, rad/m)
+      <textarea value={vectors} onChange={e => setVectors(e.target.value)} placeholder="[[1e7, 0], [0, 1e7]]" />
+    </label>
+    <button type="button" className="fm-magtex-btn" disabled={busy} onClick={() => void run()}>Compute structure factor</button>
+    <p>Uses the first recorded frame.</p>
+    {error && <p role="alert">{error}</p>}
+  </div>;
 }
 
 export function LatticeDomainView(): JSX.Element {
@@ -86,11 +125,12 @@ export function LatticeDomainView(): JSX.Element {
       });
       ctx.closePath();
 
-      if (site.defectRole === "defect_5") {
+      const direction = defectDirection(site, lattice.resolvedSymmetry);
+      if (direction === "under") {
         ctx.fillStyle = palette.danger;
         ctx.globalAlpha = 0.22;
         ctx.fill();
-      } else if (site.defectRole === "defect_7") {
+      } else if (direction === "over") {
         ctx.fillStyle = palette.info;
         ctx.globalAlpha = 0.22;
         ctx.fill();
@@ -147,25 +187,20 @@ export function LatticeDomainView(): JSX.Element {
       }
 
       ctx.save();
-      const rPx = site.defectRole === "defect_5" || site.defectRole === "defect_7" ? 7 : 4.5;
-      ctx.fillStyle =
-        site.defectRole === "defect_5"
-          ? palette.danger
-          : site.defectRole === "defect_7"
-            ? palette.info
-            : site.isBoundaryCell
-              ? palette.textMuted
-              : palette.accent;
+      const direction = defectDirection(site, lattice.resolvedSymmetry);
+      const rPx = direction ? 7 : 4.5;
+      ctx.fillStyle = direction === "under" ? palette.danger : direction === "over" ? palette.info
+        : site.isBoundaryCell ? palette.textMuted : palette.accent;
       ctx.beginPath();
       ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
       ctx.fill();
 
-      if (site.defectRole === "defect_5" || site.defectRole === "defect_7") {
+      if (direction) {
         ctx.fillStyle = palette.textPrimary;
         ctx.font = `600 10px ${palette.monoFontFamily}`;
         ctx.textAlign = "center";
         ctx.textBaseline = "bottom";
-        ctx.fillText(site.defectRole === "defect_5" ? "z=5" : "z=7", cx, cy - 8);
+        ctx.fillText(`z=${site.coordinationNumber}`, cx, cy - 8);
       }
       ctx.restore();
     }
@@ -245,7 +280,7 @@ export function LatticeDomainView(): JSX.Element {
           lineStyle: { color: palette.accent, width: 2 },
           data: lattice.pairCorrelationR_M.map((r, i) => [
             Number((r * 1e9).toFixed(2)),
-            Number((lattice.pairCorrelationG[i] ?? 0).toFixed(4)),
+            Number((lattice.pairCorrelationG[i] ?? NaN).toFixed(4)),
           ]),
         },
       ],
@@ -310,9 +345,13 @@ export function LatticeDomainView(): JSX.Element {
   );
 
   const selectedSite = selectedSiteIdx !== null ? lattice.sites[selectedSiteIdx] ?? null : null;
+  const pairNormalization = describeLatticePairNormalization(lattice.pairNormalization);
+  const underCount = lattice.sites.filter(site => defectDirection(site, lattice.resolvedSymmetry) === "under").length;
+  const overCount = lattice.sites.filter(site => defectDirection(site, lattice.resolvedSymmetry) === "over").length;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-3)" }}>
+      <TextureMeasurementPanel kind="collective" />
       <section className="fm-magtex-card" aria-label="Orientational order and defect metrics">
         <div className="fm-magtex-card__header">
           <h3 className="fm-magtex-card__title">
@@ -325,26 +364,28 @@ export function LatticeDomainView(): JSX.Element {
         <div className="fm-magtex-invariants">
           <span className="fm-magtex-invariant-item" title="Magnitude of complex population mean |⟨ψ₆⟩| (global orientational alignment)">
             <span className="fm-magtex-sym">|⟨ψ₆⟩|</span>
-            <span className="fm-magtex-num">{lattice.globalPsi6Abs.toFixed(3)}</span>
+            <span className="fm-magtex-num">{Number.isFinite(lattice.globalPsi6Abs) ? lattice.globalPsi6Abs.toFixed(3) : "—"}</span>
           </span>
           <span className="fm-magtex-invariant-item" title="Population mean of local magnitudes ⟨|ψ₆|⟩ (polycrystal-safe local hexatic order)">
             <span className="fm-magtex-sym">⟨|ψ₆|⟩</span>
-            <span className="fm-magtex-num">{lattice.meanLocalPsi6Abs.toFixed(3)}</span>
+            <span className="fm-magtex-num">{Number.isFinite(lattice.meanLocalPsi6Abs) ? lattice.meanLocalPsi6Abs.toFixed(3) : "—"}</span>
           </span>
-          <span className="fm-magtex-invariant-item" title="Global tetragonal orientational order |⟨ψ₄⟩|">
-            <span className="fm-magtex-sym">|⟨ψ₄⟩|</span>
-            <span className="fm-magtex-num">{lattice.globalPsi4Abs.toFixed(3)}</span>
+          <span className="fm-magtex-invariant-item" title="Population mean of local tetragonal magnitudes ⟨|ψ₄|⟩">
+            <span className="fm-magtex-sym">⟨|ψ₄|⟩</span>
+            <span className="fm-magtex-num">{Number.isFinite(lattice.meanLocalPsi4Abs) ? lattice.meanLocalPsi4Abs.toFixed(3) : "—"}</span>
           </span>
-          <span className="fm-magtex-invariant-item" title="Mean nearest-neighbor lattice constant a₀">
+          <span className="fm-magtex-invariant-item" title="Median first-shell distance a₀ when available">
             <span className="fm-magtex-sym">a₀</span>
             <span className="fm-magtex-num">
-              {(lattice.latticeConstantMeanM * 1e9).toFixed(1)} nm
+              {Number.isFinite(lattice.latticeConstantMedianM ?? lattice.latticeConstantMeanM)
+                ? ((lattice.latticeConstantMedianM ?? lattice.latticeConstantMeanM) * 1e9).toFixed(1) : "—"} nm
             </span>
           </span>
-          <span className="fm-magtex-invariant-item" title="Interior 5-fold and 7-fold disclinations">
-            <span>Bulk 5 / 7 defects</span>
+          <span className="fm-magtex-invariant-item" title="Interior sites below or above the reference coordination">
+            <span>Bulk under / over coordination</span>
             <span className="fm-magtex-num">
-              {lattice.bulkDefect5Count} / {lattice.bulkDefect7Count} ({lattice.disclination57Pairs} pair)
+              {lattice.resolvedSymmetry === "chain" ? "—" : `${underCount} / ${overCount}`}
+              {lattice.resolvedSymmetry === "hexagonal" ? ` (${lattice.disclination57Pairs} 5–7 pairs)` : ""}
             </span>
           </span>
         </div>
@@ -353,11 +394,11 @@ export function LatticeDomainView(): JSX.Element {
       <div className="fm-magtex-grid-2">
         <section
           className="fm-magtex-card fm-magtex-region"
-          aria-label="Voronoi Delaunay and 5-7 defect map"
+          aria-label="Voronoi Delaunay and coordination defect map"
         >
           <div className="fm-magtex-card__header">
             <div>
-              <h3 className="fm-magtex-card__title">Voronoi / Delaunay &amp; 5–7 Disclination Map</h3>
+              <h3 className="fm-magtex-card__title">Voronoi / Delaunay &amp; Coordination Defects</h3>
               <p className="fm-magtex-card__subtitle">
                 Dashed cells lie on the finite boundary and are excluded from bulk disclination statistics.
               </p>
@@ -388,7 +429,7 @@ export function LatticeDomainView(): JSX.Element {
               Selected site <span className="fm-magtex-mono">#{selectedSite.siteIndex}</span> (
               <span className="fm-magtex-mono">{selectedSite.trackId}</span>): coordination{" "}
               <span className="fm-magtex-mono">z = {selectedSite.coordinationNumber}</span>,{" "}
-              <span className="fm-magtex-mono">|ψ₆| = {selectedSite.psi6Abs.toFixed(3)}</span>, role{" "}
+              <span className="fm-magtex-mono">|ψ₆| = {Number.isFinite(selectedSite.psi6Abs) ? selectedSite.psi6Abs.toFixed(3) : "—"}</span>, role{" "}
               <span className="fm-magtex-mono">{selectedSite.defectRole}</span>.
             </p>
           ) : null}
@@ -396,6 +437,13 @@ export function LatticeDomainView(): JSX.Element {
 
         <section className="fm-magtex-card fm-magtex-region" aria-label="Pair correlation g(r)">
           <h3 className="fm-magtex-card__title">Radial Pair Correlation g(r)</h3>
+          {(lattice.pairNormalization || lattice.pairCorrelationR_M.length > 0) && (
+            <p className="fm-magtex-card__subtitle">Normalization: {pairNormalization.label}</p>
+          )}
+          {(lattice.pairNormalization || lattice.pairCorrelationR_M.length > 0) && pairNormalization.warning && (
+            <p role="status" className="fm-magtex-card__subtitle">{pairNormalization.warning}</p>
+          )}
+          {!lattice.pairCorrelationR_M.length && <p>{lattice.unavailableReasons?.find(r => r.includes("pair correlation")) ?? "No measured pair correlation is available."}</p>}
           <ScientificEChart
             ariaLabel="Lattice radial pair correlation g(r)"
             height={250}
@@ -421,9 +469,11 @@ export function LatticeDomainView(): JSX.Element {
 
         <section
           className="fm-magtex-card fm-magtex-region"
-          aria-label="Static structure factor Bragg peaks"
+          aria-label="Static structure factor"
         >
-          <h3 className="fm-magtex-card__title">Point-Pattern Bragg Peaks S_R(k)</h3>
+          <h3 className="fm-magtex-card__title">Point-Pattern Structure Factor S_R(k)</h3>
+          <StructureFactorControl />
+          {!lattice.structureFactorS.length && <p>{lattice.unavailableReasons?.find(r => r.includes("k_vectors_rad_m")) ?? "No measured structure factor is available."}</p>}
           <div
             className="fm-magtex-table-wrap"
             tabIndex={0}
@@ -432,11 +482,11 @@ export function LatticeDomainView(): JSX.Element {
           >
             <table className="fm-magtex-table" style={BRAGG_TABLE_LABELS}>
               <caption id="magtex-bragg-caption">
-                Reciprocal-space Bragg peaks extracted from core positions R_i
+                Structure factor at the requested wave vectors
               </caption>
               <thead>
                 <tr>
-                  <th scope="col">Peak</th>
+                  <th scope="col">Sample</th>
                   <th scope="col">k_x (rad/μm)</th>
                   <th scope="col">k_y (rad/μm)</th>
                   <th scope="col">|k| (rad/μm)</th>
@@ -450,7 +500,7 @@ export function LatticeDomainView(): JSX.Element {
                   const peakKey = `bragg-${kx.toFixed(4)}-${ky.toFixed(4)}-${sVal.toFixed(4)}`;
                   return (
                     <tr key={peakKey}>
-                      <th scope="row">G_{idx + 1}</th>
+                      <th scope="row">k_{idx + 1}</th>
                       <td className="fm-magtex-mono">{kx.toFixed(2)}</td>
                       <td className="fm-magtex-mono">{ky.toFixed(2)}</td>
                       <td className="fm-magtex-mono">{Math.hypot(kx, ky).toFixed(2)}</td>

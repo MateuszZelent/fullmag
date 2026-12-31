@@ -52,11 +52,13 @@ const mockPanelState = vi.hoisted(() => ({
 vi.mock("react-resizable-panels", () => ({
   Group: ({
     children,
+    defaultLayout,
     groupRef,
     onLayoutChanged,
     orientation,
   }: {
     children?: ReactNode;
+    defaultLayout?: MockLayout;
     groupRef?: {
       current: {
         getLayout: () => MockLayout;
@@ -98,7 +100,11 @@ vi.mock("react-resizable-panels", () => ({
       });
     }, [groupRef, onLayoutChanged, orientation]);
 
-    return <div data-orientation={orientation}>{children}</div>;
+    return (
+      <div data-orientation={orientation} data-initial-right={defaultLayout?.["panel-right"]}>
+        {children}
+      </div>
+    );
   },
   Panel: ({
     children,
@@ -281,6 +287,30 @@ describe("WorkspaceDockLayout bottom diagnostics dock folding", () => {
   afterEach(() => {
     setBottomDockExpanded(true, { persist: false });
     dom.restore();
+  });
+
+  it("uses the saved Inspector width for the first layout before restoring scroll", async () => {
+    const key = "fullmag-workspace-columns:retained-v1:panel-left|viewport-main|panel-right";
+    const saved = JSON.stringify({ "panel-left": 19.369, "viewport-main": 58.979, "panel-right": 21.652 });
+    window.localStorage.setItem(key, saved);
+    setBottomDockExpanded(false, { persist: false });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={makeKernel()}>
+            <WorkspaceDockLayout />
+          </KernelContext.Provider>,
+        );
+      });
+      const group = container.querySelector('[data-orientation="horizontal"]');
+      expect(group?.getAttribute("data-initial-right")).toBe("21.652");
+      expect(window.localStorage.getItem(key)).toBe(saved);
+    } finally {
+      await act(async () => root.unmount());
+    }
   });
 
   it("toggles data-folded without mutating or overwriting the saved expanded split ratio", async () => {

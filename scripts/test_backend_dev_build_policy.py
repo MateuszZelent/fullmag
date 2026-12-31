@@ -217,7 +217,8 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
             "FAKE_CMAKE_FAIL": "1" if fail else "0",
         })
         return subprocess.run(
-            ["bash", "-c", script],
+            # Avoid sourcing a user .bashrc ahead of the fixture's fake tools.
+            ["bash", "--norc", "-c", script],
             cwd=case_root,
             env=environment,
             capture_output=True,
@@ -723,3 +724,22 @@ def test_install_cli_selects_one_package_qualified_cli_api_feature_graph(tmp_pat
         )
     assert "--all-features" not in recipe
     assert recipe.count("-p fullmag-cli -p fullmag-api") == 2
+
+
+def test_dev_packing_profile_participates_in_the_shared_key(monkeypatch, tmp_path):
+    """Changing packaging alone invalidates reuse without changing the Cargo profile."""
+    monkeypatch.syspath_prepend(str(ROOT / "docker/all-in-one"))
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import backend_dev as backend
+    import backend_package_profile as policy
+    import backend_shared_store as shared
+    from test_docker_backend_dev import BackendPackageTests
+
+    manifest, _ = BackendPackageTests._live_manifest(tmp_path)
+    toolchain = BackendPackageTests._toolchain_fixture()
+    monkeypatch.setenv(policy.PROFILE_ENV, policy.BASELINE)
+    baseline = backend._shared_package_identity(manifest, toolchain, "86-real")
+    monkeypatch.setattr(policy, "resolve", lambda *args: {**policy.baseline(), "name": policy.COMPACT})
+    candidate = backend._shared_package_identity(manifest, toolchain, "86-real")
+    assert candidate["build"]["cargo_profile"] == baseline["build"]["cargo_profile"] == "backend-dev"
+    assert shared.key_for(candidate) != shared.key_for(baseline)

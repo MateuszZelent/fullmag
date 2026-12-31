@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 
 import type { AnalysisContextStore } from "../analysis/analysisContextStore";
 import type { DerivedDatasetRegistry } from "../analysis/derivedDatasetRegistry";
+import type { AnalyzeWorkspaceStore } from "../analysis/workspace/analyzeWorkspaceStore";
 import type { ControlRoomApi } from "../api/ControlRoomApi";
 import type { RuntimeCommandPrecondition } from "../api/apiTypes";
 import type { LayoutController } from "../layout/LayoutController";
@@ -46,6 +47,7 @@ export interface CommandContext {
     | "test";
   api?: ControlRoomApi;
   analysisContext?: AnalysisContextStore;
+  analyzeWorkspace?: AnalyzeWorkspaceStore;
   derivedDatasets?: DerivedDatasetRegistry;
   analysisFieldOverlay?: AnalysisFieldOverlayController;
   authoringHistory?: AuthoringHistoryController;

@@ -1991,6 +1991,76 @@ frontend explicitly depends on it.
 
 Primitive geometry displayed before a mesh build is not scoped mesh topology. Object topology routes may return no content or not found until a mesh exists for the requested object. The frontend must distinguish primitive authoring display, stale previous topology, and current solver topology.
 
+### Mody Blocha z zapisanej równowagi FDM
+
+Analyze uruchamia [analizę Blocha](../physics/0856-fdm-masked-bloch.md)
+w osobnym procesie CPU FP64. Zadanie działa bez aktywnej sesji, bieżącego
+runu i trajektorii czasowej. Nie zmienia wykonania źródłowej relaksacji.
+Zasoby HTTP mają wspólną podstawę `/v2/analysis/postprocessing/fdm-bloch/jobs`.
+
+| Metoda i ścieżka względem podstawy | Odpowiedź |
+|---|---|
+| `POST` na adres podstawowy | `202` i `FdmBlochJob` z nowym `job_id` |
+| `GET /{job_id}` | `200` i bieżący stan zadania. Tylko stan `succeeded` zawiera `result` |
+| `POST /{job_id}/cancel` | `200` i stan po żądaniu anulowania. Zakończone zadanie zachowuje swój wynik |
+| `GET /{job_id}/modes/{sample_index}/{mode_index}` | `200` i jeden wektor FMVP v2 lub `304` dla pasującego `If-None-Match` |
+
+Żądanie `FdmBlochRequest` zawiera cztery pola.
+
+- `path` wskazuje bezwzględną ścieżkę serwera do katalogu równowagi
+  `.zarr`. Obowiązują zasady `DataRootPolicy` i ten sam dostęp do zapisanych
+  uruchomień co w Analyze. Katalog może mieć do 65 536 wpisów łącznie
+  z podkatalogami. Dowiązania i pliki specjalne wewnątrz są niedozwolone.
+  Lokalny serwer z odblokowanym katalogiem danych przyjmuje również
+  `results.zarr` z pojedynczą zbieżną relaksacją, jeśli nadal ma dostęp do
+  odpowiedniej próby w swoim magazynie i potwierdzi zgodność końcowego pola.
+  Serwer zdalny lub z blokadą wymaga samowystarczalnego katalogu `artifacts/`.
+- `route` wybiera `G`, `GX`, `GY`, `GXMG` lub `GXMYG`. Litera `G` oznacza Γ.
+- `intervals` określa liczbę przedziałów na odcinek od 1 do 16. UI proponuje 2.
+- `count` określa liczbę modów na próbkę od 1 do 32. UI proponuje 4.
+
+Ścieżka ma jedną próbkę początkową i po `intervals` kolejnych próbek na
+odcinek. Każda wizyta w Γ ma osobny indeks. Limit wynosi 256 wektorów
+na zadanie i 65 536 komórek na siatkę. Jeden proces API dopuszcza jedno
+równoległe zadanie. Zwraca `429 fdm_bloch_busy` do chwili wyjścia procesu
+roboczego, również po anulowaniu. Maksymalny czas obliczeń wynosi 24 godziny.
+
+Klient odświeża `GET /{job_id}` tylko w stanie `running`. Stan i komunikat
+postępu należą do zadania. Nie są kopiowane do statusu symulacji ani do
+WebSocket. API przechowuje w pamięci 64 ostatnie zadania zakończone stanem
+`cancelled` lub `failed`. Nieznany identyfikator zwraca `404`.
+`job_id` składa się z 32 małych cyfr szesnastkowych. API publikuje ukończone
+zadanie przez zmianę nazwy katalogu w tym samym systemie plików. Katalog
+`fdm-bloch/{job_id}/` znajduje się pod `workspace_state_dir` w trybie lokalnym
+i pod `primary_data_root` w trybie zdalnym lub z blokadą katalogu danych.
+Zawiera `request.json`, `provenance.json`, `manifest.json` i binaria modów.
+Po restarcie API ten sam identyfikator otwiera opublikowany wynik.
+
+`FdmBlochResult` zawiera wymiary siatki, rozmiary komórek w metrach, kierunek
+średniej magnetyzacji, identyfikator źródła, maksymalne residuum oraz
+próbki z wektorami falowymi w rad/m, częstotliwościami w Hz, identyfikatorami
+gałęzi i miarą nakładania. Indeksy próbek i modów zaczynają się od zera.
+O ciągłości gałęzi decyduje `branch_id`. Odczyt pola wymaga trójki
+`(job_id, sample_index, mode_index)`. Klient porównuje `quantity_id`
+w nagłówku FMVP z `bloch-{sample_index}-{mode_index}` w manifeście.
+Pole ma układ `[nz,ny,nx,6]` w kolejności C. Każda komórka przechowuje
+`[ReX,ImX,ReY,ImY,ReZ,ImZ]` jako liczby f64 little-endian. Komórki
+poza maską mają wartości zerowe. Silny ETag jest skrótem SHA-256 całej
+odpowiedzi FMVP. Zmienione lub uszkodzone rozmiary pliku powodują `409`.
+
+W **Analyze Studio → Empty session → Dispersion → FDM Bloch modes** wybierz
+`Calculate`, podaj ścieżkę w `Equilibrium Zarr path` i wybierz drogę w
+`Wavevector path`. Dla Γ–X–M–Y–Γ wpisanie `3` w `Intervals per segment`
+oraz `10` w `Modes per point` daje 13 punktów i 130 pól. Uruchom
+`Compute bands`. Zachowaj `Job ID`. W innej karcie lub po zakończeniu
+obliczeń wybierz `Open job`, wklej identyfikator i użyj `Load job`.
+Kliknięcie punktu pasma lub wybór z listy `Spatial mode` otwiera mapę.
+
+Przekrój 2D i profil liniowy pomijają próbki, dla których wszystkie sześć
+wartości wektora wynosi dokładnie zero. Pozwala to zachować przerwę w otworze
+i pominąć nieokreśloną fazę w węźle całego wektora. Ta reguła dotyczy
+wyświetlania. Operator korzysta z maski materiału zapisanej w relaksacji.
+
 ## 5. Frontend client policy
 
 OpenAPI v2 and generated TypeScript types are the transport contract.

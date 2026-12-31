@@ -133,6 +133,34 @@ export function resolveStudyWorkflowStateBefore(
   };
 }
 
+export const DIRECT_P2_PREDECESSOR_ERROR =
+  "Direct P2 requires Tangent Newton immediately before RF in the enabled stages.";
+
+// The native Lagrange RF handoff uses the immediately preceding enabled
+// step. A disabled node or a node in a disabled group cannot supply m0.
+export function directP2PredecessorIssue(
+  drafts: readonly StudyStageDraft[],
+  rfIndex: number,
+): StudyWorkflowValidationIssue | null {
+  if (drafts[rfIndex]?.pipelineAncestorsEnabled === false) return null;
+  let index = rfIndex;
+  for (let i = rfIndex - 1; i >= 0; --i) {
+    const candidate = drafts[i];
+    if (!candidate || candidate.pipelineAncestorsEnabled === false) continue;
+    // A pipeline transaction validates only the edited node. Attribute a
+    // broken pair to the toggle that changed the active predecessor.
+    if (candidate.pipelineNodeEnabled !== undefined && candidate.stageEnabled !== undefined &&
+        candidate.stageEnabled !== candidate.pipelineNodeEnabled) index = i;
+    if ((candidate.stageEnabled ?? candidate.pipelineNodeEnabled) === false) continue;
+    if (candidate.kind === "relax" && candidate.algorithm === "tangent_newton") return null;
+    break;
+  }
+  return {
+    index, severity: "error",
+    message: DIRECT_P2_PREDECESSOR_ERROR,
+  };
+}
+
 export function validateStudyWorkflow(
   drafts: readonly StudyStageDraft[],
 ): StudyWorkflowValidationIssue[] {
@@ -140,6 +168,11 @@ export function validateStudyWorkflow(
   const issues: StudyWorkflowValidationIssue[] = [];
   for (let index = 0; index < drafts.length; index += 1) {
     const draft = drafts[index]!;
+    if (draft.kind === "frequency_response" && draft.solverMethod === "lagrange_direct_fp32" &&
+        draft.stageEnabled !== false && draft.pipelineAncestorsEnabled !== false) {
+      const issue = directP2PredecessorIssue(drafts, index);
+      if (issue) issues.push(issue);
+    }
     if (draft.kind !== "run" || draft.stageEnabled === false) continue;
     const state = resolveStudyWorkflowStateBefore(drafts, index);
     const activeSincDrives = activeSincDrivesBefore(drafts, index, draft.stageId);

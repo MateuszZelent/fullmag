@@ -77,6 +77,7 @@ function formatStatePolicyHeading(kind: ActiveStudySweepSummary["statePolicyKind
 
 export interface StudySweepPoolSectionProps {
   readonly sweep: ActiveStudySweepSummary;
+  readonly distributedStudy: boolean;
   readonly sessionId?: string;
   readonly signedIn: boolean;
   readonly defaults: PcssEngineDefaults;
@@ -88,6 +89,7 @@ export interface StudySweepPoolSectionProps {
 
 export function StudySweepPoolSection({
   sweep,
+  distributedStudy,
   sessionId,
   signedIn,
   defaults,
@@ -139,7 +141,10 @@ export function StudySweepPoolSection({
           : null;
 
   const gpuPartitionProblem = validateGpuPartitionChoice(requestedDevice, partition);
-  const validationProblem = !signedIn
+  const mpiProblem = distributedStudy || defaults.cpu_mpi
+    ? "Sweep workers cannot run MPI studies. Select a single-host study and allocation to use this pool."
+    : null;
+  const validationProblem = mpiProblem ?? (!signedIn
     ? "Sign in to MicroLab to plan and launch PCSS study sweep pools."
     : catalog.loading
       ? "Loading your PCSS projects…"
@@ -161,7 +166,7 @@ export function StudySweepPoolSection({
                       ? `Allocate ${PCSS_MINIMUM_NUM_CPUS} to 256 CPU cores per worker.`
                       : !Number.isInteger(memoryGb) || memoryGb < PCSS_MINIMUM_MEMORY_GB || memoryGb > 2048
                         ? `Choose ${PCSS_MINIMUM_MEMORY_GB} to 2048 GB RAM per worker.`
-                      : retryResourceProblem;
+                      : retryResourceProblem);
 
   const planSweep = engine.planStudySweep;
   const launchSweep = engine.launchStudySweep;
@@ -341,7 +346,7 @@ export function StudySweepPoolSection({
   }
 
   async function handleRetryFailed() {
-    if (!activeRun || retryResourceProblem || typeof retrySweepCases !== "function") return;
+    if (!activeRun || mpiProblem || retryResourceProblem || typeof retrySweepCases !== "function") return;
     setActionBusy("retry");
     try {
       const response = await retrySweepCases(activeRun.pool_id, {
@@ -620,7 +625,7 @@ export function StudySweepPoolSection({
                     disabled={
                       busy ||
                       !activeRunTerminal ||
-                      Boolean(retryResourceProblem) ||
+                      Boolean(mpiProblem || retryResourceProblem) ||
                       typeof retrySweepCases !== "function"
                     }
                     onClick={() => void handleRetryFailed()}

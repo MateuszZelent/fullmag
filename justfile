@@ -229,6 +229,14 @@ docker-dev-reconcile-interrupted-idle attempt receipt_sha256 apply="false" expec
 docker-dev-reconcile-interrupted-verification source_root attempt receipt_sha256 active_sha256 development_attempt development_terminal_sha256 compose_sha256 engine_id boot_id apply="false" expected_plan_sha256="":
     @{{storage_python}} "{{repo_root}}/scripts/docker_volume_verification_interrupted.py" --source-root {{quote(source_root)}} --attempt {{quote(attempt)}} --receipt-sha256 {{quote(receipt_sha256)}} --active-sha256 {{quote(active_sha256)}} --development-attempt {{quote(development_attempt)}} --development-terminal-sha256 {{quote(development_terminal_sha256)}} --compose-sha256 {{quote(compose_sha256)}} --engine-id {{quote(engine_id)}} --boot-id {{quote(boot_id)}}{{if apply == "true" { if expected_plan_sha256 == "" { error("apply requires the exact preview plan digest") } else { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } } else if apply == "false" { if expected_plan_sha256 == "" { "" } else { error("a plan digest requires apply=true") } } else { error("apply must be true or false") } }}
 
+# Preview or confirm a timed-out MicroLab verification with the original helper still running.
+docker-dev-reconcile-timed-out-verification source_root attempt receipt_sha256 helper_id backend_id apply="false" expected_plan_sha256="":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_volume_verification_interrupted.py" --timed-out-microlab --source-root {{quote(source_root)}} --attempt {{quote(attempt)}} --receipt-sha256 {{quote(receipt_sha256)}} --helper-id {{quote(helper_id)}} --backend-id {{quote(backend_id)}}{{if apply == "true" { if expected_plan_sha256 == "" { error("apply requires the exact preview plan digest") } else { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } } else if apply == "false" { if expected_plan_sha256 == "" { "" } else { error("a plan digest requires apply=true") } } else { error("apply must be true or false") } }}
+
+# Reconcile an interrupted MicroLab check with a pinned host observer and a live owner.
+docker-dev-reconcile-interrupted-observer source_root attempt receipt_sha256 helper_id backend_id apply="false" expected_plan_sha256="":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_volume_verification_interrupted.py" --interrupted-microlab --source-root {{quote(source_root)}} --attempt {{quote(attempt)}} --receipt-sha256 {{quote(receipt_sha256)}} --helper-id {{quote(helper_id)}} --backend-id {{quote(backend_id)}}{{if apply == "true" { if expected_plan_sha256 == "" { error("apply requires the exact preview plan digest") } else { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } } else if apply == "false" { if expected_plan_sha256 == "" { "" } else { error("a plan digest requires apply=true") } } else { error("apply must be true or false") } }}
+
 # Confirm one interrupted development only; preview never changes its native receipt.
 docker-dev-reconcile-development request request_sha256 source_root apply="false":
     @{{storage_python}} "{{repo_root}}/scripts/docker_volume_development_interrupted.py" --request {{quote(request)}} --request-sha256 {{quote(request_sha256)}} --source-root {{quote(source_root)}}{{if apply == "true" { " --apply" } else if apply == "false" { "" } else { error("apply must be true or false") } }}
@@ -353,6 +361,9 @@ docker-dev-recreate-native-terminal attempt config_sha256 source_root stop_attem
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" recreate-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --fresh-state --native-terminal-stop {{quote(stop_attempt)}} --native-terminal-stop-sha256 {{quote(stop_sha256)}}
 
 # Recreate the pinned group and restore the exact capture from the stop receipt.
+docker-dev-continue-terminal attempt config_sha256 source_root recreation_attempt recreation_sha256 failed_start_sha256 port="3197":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" recreate-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --completed-recreation-attempt {{quote(recreation_attempt)}} --completed-recreation-sha256 {{quote(recreation_sha256)}} --failed-terminal-start-sha256 {{quote(failed_start_sha256)}}
+
 docker-dev-restore-terminal attempt config_sha256 source_root stop_attempt port="3197":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" recreate-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --terminal-observation-stop {{quote(stop_attempt)}}
 
@@ -680,18 +691,23 @@ worktree-finish task_id owner purpose state="completed" retirement_resume="" cle
 worktree-cleanup-ephemera dry_run="false":
     @{{storage_python}} "{{repo_root}}/scripts/fullmag_storage.py" cleanup-ephemera --repo-root "{{repo_root}}"{{if dry_run == "true" { " --dry-run" } else { "" } }}
 
-# One-command worktree closeout: stop/rm this worktree's Compose containers,
-# retire private Docker volumes & worktree image tags, and clean host ephemera.
+# Close the integrated, drained worktree. Verify service IDs and preserve control and ledger.
 worktree-close task_id owner purpose remove_worktree="false":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" close --repo-root "{{repo_root}}" --task-id {{quote(task_id)}} --owner {{quote(owner)}} --purpose {{quote(purpose)}}{{if remove_worktree == "true" { " --remove-worktree" } else { "" } }}
 
-# Safe audit (default dry-run) or cleanup (apply="true") of merged clean
-# worktrees and orphaned fullmag-worktree-* containers/volumes/images/ephemera.
+# Inventory only. Unqualified targets block apply and require targeted close.
 worktree-gc apply="false":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" gc --repo-root "{{repo_root}}"{{if apply == "true" { " --apply" } else { "" } }}
 
-# Safe audit (default dry-run) or Fullmag-scoped trim (apply="true") of old
-# unused fullmag/development-*:inputs-* tags and BuildKit cache cap.
+# Read volume metadata via attested services or inspect image and service sizes with deep layers.
+docker-storage-inventory mode="fast" scope="packages":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_storage_inventory.py" --mode {{quote(mode)}} --scope {{quote(scope)}}
+
+# Explicitly re-read the payload of one selected group's current DEV package.
+docker-package-metrics project:
+    @{{storage_python}} "{{repo_root}}/scripts/docker_storage_inventory.py" --measure-project {{quote(project)}}
+
+# Inventory old image tags. Shared builders and unverified tags are retained.
 docker-cache-trim apply="false" keep_images="2" keep_buildkit="25GB":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" trim-cache --repo-root "{{repo_root}}" --keep-images {{quote(keep_images)}} --keep-buildkit {{quote(keep_buildkit)}}{{if apply == "true" { " --apply" } else { "" } }}
 
@@ -848,8 +864,24 @@ build-desktop:
 build-desktop-linux-docker:
     ./scripts/build_desktop_linux_container.sh
 
+[positional-arguments]
+build-desktop-linux-podman *args:
+    @./scripts/build_desktop_linux_podman.sh --source-root "{{repo_root}}" "$@"
+
+[positional-arguments]
+test-desktop-linux-podman *args:
+    @./scripts/test_desktop_linux_podman.sh --source-root "{{repo_root}}" "$@"
+
+[positional-arguments]
+diag-desktop-linux-podman *args:
+    @./scripts/test_desktop_linux_podman.sh --source-root "{{repo_root}}" --gui-diag "$@"
+
 package-installer-linux-docker:
     ./scripts/build_installer_linux_container.sh
+
+[positional-arguments]
+build-installer-linux-podman *args:
+    @./scripts/build_installer_linux_podman.sh --source-root "{{repo_root}}" "$@"
 
 check-desktop-linux-deps:
     ./scripts/check_linux_desktop_deps.sh
@@ -7974,6 +8006,10 @@ docker-dev-cancel-preclaim source_root backend_container_id image_id candidate_b
 # Explicit maintenance outside startup, bound to the successful DEV receipt.
 docker-dev-maintain-cache attempt config_sha256 source_root:
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" maintain-cache --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}}
+
+# Measure a private copy without publishing a package or changing the running API.
+docker-package-trial attempt config_sha256 source_root profile="baseline-v1":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" measure-package --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --profile {{quote(profile)}}
 
 # Prepare one frozen junction-refinement input through the public CLI; no Submit or Solve.
 docker-dev-gsg-mesh-prepare source_root attempt config_sha256 level:

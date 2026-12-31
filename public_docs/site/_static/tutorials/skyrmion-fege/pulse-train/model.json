@@ -1,0 +1,57 @@
+{
+  "run": "run-live-1b4cd8dade81a9c24d0cf432d6e8fefa4a02f5bf9777d480cf5a696774be75f5",
+  "data_sha256": {
+    "fege-reproduction-20261223/long2/long2.zarr/run-live-1b4cd8dade81a9c24d0cf432d6e8fefa4a02f5bf9777d480cf5a696774be75f5/script-execution-88e94c8ac6523604d81ffaf8b27708012b53d6543fa4ddf43882ff0b71341902-attempt-1/main.zarr/stages/stage_0000_pulse/fields/m/0.0": "7dedc22665b836bc4895e2d68b41d9784c15bcf28c33b5c42ca3abb0ec77e7d7",
+    "fege-reproduction-20261223/long2/long2.zarr/run-live-1b4cd8dade81a9c24d0cf432d6e8fefa4a02f5bf9777d480cf5a696774be75f5/script-execution-88e94c8ac6523604d81ffaf8b27708012b53d6543fa4ddf43882ff0b71341902-attempt-1/main.zarr/stages/stage_0000_pulse/fields/m/.zarray": "1e1988a43f6995281c24d5c1d04f4cc96fe43073543346ad53b2297ae2aec8d9",
+    "fege-reproduction-20261223/long2/long2.zarr/run-live-1b4cd8dade81a9c24d0cf432d6e8fefa4a02f5bf9777d480cf5a696774be75f5/script-execution-88e94c8ac6523604d81ffaf8b27708012b53d6543fa4ddf43882ff0b71341902-attempt-1/main.zarr/stages/stage_0000_pulse/fields/m/.zattrs": "73cf156b05714a447c8e0e32c9feb2a1aec634aa72b112512c850a84901a0073"
+  },
+  "script_sha256": "0f288a8369b57bb9753621a8dbbce0bba5567459c5611be7163727d5be8bc312",
+  "report_sha256": "ff2c18d437cf74b37004710e510b435e55722794b5a182b4fe928f428c486bd8",
+  "eta_pN_s_m": 0.07451913204924565,
+  "tau_ns": 202.99310075566453,
+  "mob57_m_s": 46.55151229332408,
+  "u057_m_s": 5.823046597906643,
+  "stencil": 0.9674866167579282,
+  "free_rmse_nm": 0.2638707772906601,
+  "max_abs_err_nm": 0.463197468201912,
+  "max_torque_T": 9.98608395092936e-06,
+  "diameter_negative_mz_nm": 12.766152972845846,
+  "profile_sha256": "31b838fac7390292194d6c1bb8213e4c164dd4372a1259ab014012f488d09e67",
+  "centres_ijk_le_i32_sha256": {
+    "3200": "d7c4af17a3e5afd41594c0c11317231ec664bc03af1d64430584c82edb51dabe",
+    "3201": "40240e4732f3cf4da4d09c274383f79429361ec07923d23efedb83be5eaa8594",
+    "3202": "b1a57374774d1433b16d40161508d733746f2055f21b477e6177bf1f85362373",
+    "3203": "4c1327367fa3b3cb7a2a8b6a3e1321e04303bfde01802ca36b1bfdba5ec37834",
+    "3204": "732e1274c0881c5c5860a4af161b11526c3ec8a5f6827a64231ed296034b6245",
+    "3205": "7e2fbc5dbcd7d3de47640d73d3751016f9f6cd01b6595587e14ed1137f236420",
+    "3206": "df8ca6dde1827eb826d2b988997c17b5bff52aedc12bef5503a1b0539dcb4025",
+    "3207": "9856204fd81e0fa29087710bfaeb9f1b7bb2061e5a87d7beb52d35a8236ad066",
+    "3208": "6170e5b87edd0c71431d1716da3501eb8c95b073415364b6731cf523fefd3b9a",
+    "3209": "fe19d245bd043d1382e8199517cd6024ad1de44883bf1ddf797035d7f025cb69"
+  },
+  "K_eff_J_m3": 10000,
+  "temperature_K": 0,
+  "cell_nm": 2,
+  "period_nm": 10000,
+  "centres": 10000,
+  "sites_per_centre": 19,
+  "original_trains_sha256": "f2c8275d5b2f3e8b5b0bc8dd10bf9aed8a26768c2baf3806fb180a531618bb37",
+  "series_sha256": "2dda8b21bb82b0b2d8d92594c52c3bcc032902c77d2ca9c916ae129f9ca06bff",
+  "landscapes_sha256": "682691cd1c21f0945e97d847838ccdba3f3beda6f815e67229b76fa4b7488afc",
+  "duration_sha256": "02629deacd28080289b9a20c50e6bbeb8b8eb9eb5ebe41379c12289e84d59b04",
+  "model": "Fixed 0 K collective coordinate model derived from long2, not a 3D pulse train",
+  "step_free_ns": [
+    0.5,
+    0.25
+  ],
+  "step_pulse_ns": [
+    0.1,
+    0.05
+  ],
+  "known_limitations": [
+    "K_eff calibrated using the low-current subset of Fig. 2b",
+    "Complete relaxation between pulses",
+    "Fixed core profile",
+    "Periodic energy landscape"
+  ]
+}

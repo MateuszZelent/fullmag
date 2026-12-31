@@ -17,7 +17,7 @@ import {
   resolveCanonicalQuantityId,
 } from "@/kernel/api/quantityIds";
 import {
-  liveTextureTracksStore,
+  selectLiveTextureOverlayTrack,
   useActiveLiveTextureOverlay,
 } from "@/kernel/resources/textureResources";
 import { useQuantityCatalogResource } from "@/kernel/resources/studyRuntimeResources";
@@ -138,6 +138,7 @@ import {
 import { PlanarSurface, type PlanarProfileSegment } from "./renderer/PlanarSurface";
 import { createCoalescedFramePublisher } from "./renderer/planarFrameScheduler";
 import { useRetainedPlanarFrame } from "./hooks/useRetainedPlanarFrame";
+import { usePlanarSamplingState } from "./hooks/usePlanarSamplingState";
 import { fieldMapSurfaceStore as fieldMapStore } from "@/kernel/visualization/fieldMapSurfaceStore";
 
 type SectionDefaultSlice = NonNullable<VisualizationStateResource["planar"]>["default_slice"];
@@ -292,9 +293,14 @@ function useFieldMapModuleController() {
   const projectionAllowed = !requiresTensorProjection || Boolean(
     selectedQuantity && quantityCatalogEntrySupportsSpatialVisualization(selectedQuantity, canonicalPlanar?.component),
   );
+  const samplingState = usePlanarSamplingState({
+    enabled: active, scene, source,
+    snapshotId: selectedFieldContext.snapshotId,
+    stageId: selectedFieldContext.stageId,
+  });
   const plan = useMemo(
     () => buildFieldMapDataPlan({
-      active: active && canonicalPlanar !== undefined && canonicalPlanar.visible !== false,
+      active: active && samplingState === "sample" && canonicalPlanar !== undefined && canonicalPlanar.visible !== false,
       component: clientComponents ? PLANAR_VECTOR_CARRIER_COMPONENT : canonicalPlanar?.component ?? "",
       discretization:
         domain.data?.discretization ?? runtime ?? null,
@@ -325,6 +331,7 @@ function useFieldMapModuleController() {
       canonicalPlanar,
       projectionAllowed,
       runtime,
+      samplingState,
       source,
       selectedFieldContext.snapshotId,
       selectedFieldContext.stageId,
@@ -442,7 +449,7 @@ function useFieldMapModuleController() {
       ? visualization.optimisticData?.planar?.default_slice ?? canonicalPlanar.default_slice
       : null;
   // Named layers: realized objects along the section normal (note 0970).
-  const realization = useGeometryRealizationResource(active && sectionDefaultSlice !== null);
+  const realization = useGeometryRealizationResource(active && sectionDefaultSlice !== null && samplingState !== "empty");
   const sectionPlane = sectionDefaultSlice?.plane ?? null;
   const objectLayers = useMemo(
     () => sectionPlane
@@ -899,8 +906,11 @@ function useFieldMapModuleController() {
   // Publish derived facts for keyboard commands and the Inspector (one owner).
   useEffect(() => {
     if (!active) return;
-    fieldMapStore.set({ evidenceStatus, objectLayers, planar: presentationPlanar ?? null, sectionGeometry });
-  }, [active, evidenceStatus, objectLayers, presentationPlanar, sectionGeometry]);
+    fieldMapStore.set({
+      evidenceStatus: samplingState === "empty" ? null : evidenceStatus,
+      objectLayers, planar: presentationPlanar ?? null, sectionGeometry,
+    });
+  }, [active, evidenceStatus, objectLayers, presentationPlanar, samplingState, sectionGeometry]);
   // Closing or switching away from the 2D view returns the tool to navigate.
   useEffect(() => () => {
     fieldMapStore.reset();
@@ -1251,6 +1261,7 @@ function useFieldMapModuleController() {
     sampleCursorValue,
     sessionScopeKey: sessionRequestScopeKey(sessionIdentity),
     sampleMeta: effectiveSample?.meta ?? null,
+    samplingState,
     canonicalPlanar,
     sampleError,
     sampleErrorSuperseded,
@@ -1323,6 +1334,7 @@ function LiveFieldMapModule() {
     sampleCursorValue,
     sessionScopeKey,
     sampleMeta,
+    samplingState,
     canonicalPlanar,
     evidence,
     mask,
@@ -1420,6 +1432,16 @@ function LiveFieldMapModule() {
   if (!canonicalPlanar || !presentationPlanar) {
     return <FieldMapStatus message="Loading planar visualization state…" planarStatus="loading" />;
   }
+  if (samplingState === "empty") {
+    return (
+      <FieldMapStatus
+        message="Add an object to the model to view a 2D section."
+        planarStatus="empty"
+        statusBar={statusBar}
+        toolbar={toolbar}
+      />
+    );
+  }
   if (plan.availability === "not-applicable") {
     return (
       <FieldMapStatus
@@ -1479,6 +1501,7 @@ function LiveFieldMapModule() {
     liveTextureOverlayModel && renderModel ? (
       <PlanarTextureOverlay
         model={liveTextureOverlayModel}
+        onSelectTrack={(trackId, additive) => selectLiveTextureOverlayTrack(liveTextureOverlayModel, trackId, additive)}
         viewportBoundsUvM={renderModel.viewport}
       />
     ) : null;
@@ -1503,7 +1526,7 @@ function LiveFieldMapModule() {
           { cropBoundsUvM: activeCropBounds },
         );
         if (hit) {
-          liveTextureTracksStore.selectTrack(hit.trackId);
+          selectLiveTextureOverlayTrack(liveTextureOverlayModel, hit.trackId);
           return;
         }
       }
@@ -1764,7 +1787,7 @@ function FieldMapStatus({
 }: {
   kind?: "error" | "status";
   message: string;
-  planarStatus?: PlanarEvidenceStatus;
+  planarStatus?: PlanarEvidenceStatus | "empty";
   statusBar?: ReactNode;
   technical?: string | null;
   toolbar?: ReactNode;

@@ -1,3 +1,8 @@
+import {
+  MODEL_GEOMETRY_DIAGNOSTICS_PATH,
+  MODEL_GEOMETRY_VALIDATION_PATH,
+  MODEL_READINESS_PATH,
+} from "@/kernel/api/apiPaths";
 import type {
   AuthoringTransactionRequest,
   DomainMetaResource,
@@ -97,6 +102,7 @@ export interface MeshRootDraft {
   elementsAcrossThickness: number;
   optimizeMethod: string;
   optimizeQuality: boolean;
+  order: "1" | "2";
 }
 
 export function buildMeshRootBaseline(input: {
@@ -237,6 +243,7 @@ export function buildMeshRootBaseline(input: {
     ),
     optimizeMethod,
     optimizeQuality,
+    order: asNumber(sharedCfg?.order) === 2 ? "2" : "1",
     sizingMode:
       authoredGridShape || (legacyCommonCells && !authoredCell[0])
         ? "cell_count"
@@ -435,6 +442,7 @@ export async function applyMeshRootFemPolicy(input: {
       : "",
     optimize: draft.optimizeQuality,
     optimizeMethod: draft.optimizeMethod || "Netgen",
+    order: draft.order,
   };
   const builtShared = buildSharedDomainPolicyConfig(nextSharedDraft);
   if (!builtShared.ok) {
@@ -554,8 +562,24 @@ export async function applyMeshRootFemPolicy(input: {
     nextRev,
   );
   kernel.resources.invalidate(
+    geometryLifecycleResources.MESH_UNIVERSE_POLICY_RESOURCE_KEY,
+    nextRev,
+  );
+  kernel.resources.invalidate(
     geometryLifecycleResources.MESH_SEMANTICS_RESOURCE_KEY,
     nextRev,
+  );
+  kernel.resources.invalidate(
+    MODEL_GEOMETRY_VALIDATION_PATH,
+    `mesh-policy:shared-domain:${String(nextRev)}`,
+  );
+  kernel.resources.invalidate(
+    MODEL_GEOMETRY_DIAGNOSTICS_PATH,
+    `mesh-policy:shared-domain:${String(nextRev)}`,
+  );
+  kernel.resources.invalidate(
+    MODEL_READINESS_PATH,
+    `mesh-policy:shared-domain:${String(nextRev)}`,
   );
   kernel.resources.invalidate(
     geometryLifecycleResources.SCENE_RESOURCE_KEY,
@@ -595,6 +619,7 @@ export function buildEffectiveFemDefaultsPatch(
   const patch: Partial<MeshRootDraft> = {
     optimizeMethod: effShared.optimizeMethod || "Netgen",
     optimizeQuality: effShared.optimize,
+    order: effShared.order === "2" ? "2" : "1",
   };
   const fallbackPositiveHmax =
     typeof fallbackHmaxM === "number" &&

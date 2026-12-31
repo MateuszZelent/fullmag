@@ -1,7 +1,9 @@
+import type { TextureMeasurementResults } from "./textureDomainMeasurements";
 import type {
   PptxReportSectionIdV2,
   PptxReportThemeV2,
   TextureEventWireV2,
+  TextureSupportWireV2,
   TextureExecutionProvenanceV2,
   ThieleTrajectoryFitResourceV2,
   ThreeMagnonBicoherenceResourceV2,
@@ -46,6 +48,7 @@ export type DrivenAntennaFilterId = "all" | "h_plus" | "h_minus" | "h_z" | "h_x"
 export type WaveguideControlProtocolId = "W0" | "W1" | "W2" | "W3" | "W4" | "W5";
 
 export interface MagneticTextureTrackPoint {
+  readonly sequence?: number | null;
   readonly sampleIndex: number;
   readonly frameId: string;
   readonly trackId: string;
@@ -76,6 +79,9 @@ export interface MagneticTextureTrackSeries {
   readonly label: string;
   readonly objectId: string;
   readonly textureClass: string;
+  /** Scope declared by the importer. An unlabelled scalar report has no local-energy definition. */
+  readonly energyScope?: "sample_total" | "unspecified";
+  readonly energySource?: string;
   readonly points: readonly MagneticTextureTrackPoint[];
 }
 
@@ -92,11 +98,15 @@ export interface LatticeSiteRecord {
   readonly psi6Abs: number;
   readonly psi6ArgRad: number;
   readonly psi4Abs: number;
-  readonly defectRole: "bulk_6" | "defect_5" | "defect_7" | "boundary_excluded" | "vacancy_neighbor";
+  readonly defectRole: "bulk_4" | "bulk_6" | "defect_5" | "defect_7" | "defect_other" | "boundary_excluded" | "vacancy_neighbor" | "unclassified";
   readonly voronoiPolygonM: readonly (readonly [number, number])[];
 }
 
 export interface MagneticLatticeSnapshot {
+  readonly resolvedSymmetry?: string;
+  readonly latticeConstantMedianM?: number;
+  readonly unavailableReasons?: readonly string[];
+  readonly pairNormalization?: string | null;
   readonly sites: readonly LatticeSiteRecord[];
   readonly delaunayEdges: readonly (readonly [number, number])[];
   /** Magnitude of complex population mean |<psi_6>| (global orientational order). */
@@ -104,6 +114,7 @@ export interface MagneticLatticeSnapshot {
   /** Population mean of local magnitudes <|psi_6|> (local hexatic quality). */
   readonly meanLocalPsi6Abs: number;
   readonly globalPsi4Abs: number;
+  readonly meanLocalPsi4Abs: number;
   readonly latticeConstantMeanM: number;
   readonly bulkDefect5Count: number;
   readonly bulkDefect7Count: number;
@@ -122,7 +133,18 @@ export interface MagneticLatticeSnapshot {
 }
 
 export interface WaveguideScatteringSnapshot {
-  readonly activeProtocol: WaveguideControlProtocolId;
+  readonly resultId: string | null;
+  readonly fieldFrameCount: number | null;
+  readonly activeProtocol: WaveguideControlProtocolId | null;
+  readonly measuredProtocol: WaveguideControlProtocolId | null;
+  readonly probeTimeS: readonly number[];
+  readonly netWaveDisplacementSM: readonly number[];
+  readonly netWaveDisplacementUM: readonly number[];
+  readonly netWaveVelocityMS: readonly number[];
+  readonly controlWarnings: readonly string[];
+  readonly movingScattering: {readonly stationary:boolean; readonly reason:string | null;
+    readonly elasticPower:number | null; readonly sidebandPower:number | null;
+    readonly sidebandRatio:number | null; readonly offsetsHz:readonly number[]} | null;
   readonly protocols: readonly {
     readonly id: WaveguideControlProtocolId;
     readonly title: string;
@@ -159,7 +181,7 @@ export interface DrivenAndNonlinearSpectroscopySnapshot {
   readonly circularDichroism: readonly number[];
   readonly frcFrequenciesHz: readonly number[];
   readonly frcAmplitude: readonly number[];
-  readonly frcStableMask: readonly boolean[];
+  readonly frcStableMask: readonly (boolean | null)[];
   readonly backboneFrequenciesHz: readonly number[];
   readonly backboneAmplitude: readonly number[];
   readonly slavinTiberkevichCoeffN_Hz: number;
@@ -170,17 +192,30 @@ export interface DrivenAndNonlinearSpectroscopySnapshot {
   readonly dynamicChargeQ: readonly number[];
   readonly floquetExponentsRealPerS: readonly number[];
   readonly floquetGrowthResolutionPerS: number;
+  readonly hasThieleFit: boolean;
   readonly thieleFit: ThieleTrajectoryFitResourceV2;
   readonly bicoherence: ThreeMagnonBicoherenceResourceV2;
+}
+
+export interface TexturePopulationWindow {
+  readonly startS: number;
+  readonly endS: number;
+  readonly sampleCount: number;
+  readonly timeGridHash: string;
+  readonly objectCounts: readonly {readonly objectId:string; readonly textureClass:string; readonly count:number}[];
+  readonly speedMS: number;
 }
 
 export interface MultiRunSweepComparisonRow {
   readonly runId: string;
   readonly label: string;
   readonly parameterName: string;
-  readonly parameterValue: number;
+  readonly parameterValue: number | null;
   readonly parameterUnit: string;
-  readonly coreCount: number;
+  readonly resultId?: string | null;
+  readonly comparisonEligible?: boolean;
+  readonly error?: string | null;
+  readonly coreCount: number | null;
   readonly meanSpeedMS: number | null;
   readonly hallAngleDeg: number | null;
   readonly gyrotropicFreqGHz: number | null;
@@ -227,6 +262,7 @@ export interface MagneticTexturesSpatialOverlayConfig {
 
 export interface MagneticTexturesReportConfig {
   readonly dialogOpen: boolean;
+  readonly resultId: string | null;
   readonly outputFilename: string;
   readonly theme: PptxReportThemeV2;
   readonly overwrite: boolean;
@@ -234,11 +270,18 @@ export interface MagneticTexturesReportConfig {
   readonly attachUiCapture: boolean;
   readonly exporting: boolean;
   readonly lastReceipt: TopologicalPptxExportReceiptV2 | null;
+  readonly lastReceiptScopeKey: string | null;
   readonly exportError: string | null;
 }
 
 export interface MagneticTexturesModuleState {
   readonly ownerSourceId: string | null;
+  readonly spatialSupport: TextureSupportWireV2 | null;
+  readonly spatialResultId: string | null;
+  readonly spatialResultRevision: string | null;
+  readonly reportResults: readonly {readonly id:string; readonly operation:string; readonly complete:boolean;
+    readonly resultCacheKey?:string | null; readonly datasetRevision?:string | null;
+    readonly modeIds:readonly string[]; readonly populationWindow?:TexturePopulationWindow | null}[];
   readonly activeDomain: MagneticTexturesDomainId;
   readonly coreSubView: CoreSubViewId;
   readonly coreSeriesView: CoreDynamicsSeriesId;
@@ -248,6 +291,7 @@ export interface MagneticTexturesModuleState {
   readonly followMode: "follow_live" | "inspect_frame";
   readonly inspectedFrameIndex: number;
   readonly waveguideCursorIndex: number;
+  readonly waveguideMapTimeS: number | null;
   readonly trackFilterQuery: string;
   readonly filterNr: number | null;
   readonly filterM: number | null;
@@ -262,12 +306,14 @@ export interface MagneticTexturesModuleState {
   readonly tracks: readonly MagneticTextureTrackSeries[];
   readonly events: readonly TextureEventWireV2[];
   readonly eventLinkOverrides: Readonly<Record<string, string>>;
+  readonly hasSavedTrackReview: boolean;
   readonly lattice: MagneticLatticeSnapshot;
   readonly waveguide: WaveguideScatteringSnapshot;
   readonly polarMap: PolarUnwrappedMap | null;
   readonly classifiedModes: readonly ClassifiedTopologicalMode[];
   readonly doublets: readonly TopologicalGyroscopicDoublet[];
   readonly spectroscopy: DrivenAndNonlinearSpectroscopySnapshot;
+  readonly measurementResults: TextureMeasurementResults;
   readonly sweepRows: readonly MultiRunSweepComparisonRow[];
   readonly provenance: TextureExecutionProvenanceV2;
   readonly classifierConfig: MagneticTexturesClassifierConfig;
