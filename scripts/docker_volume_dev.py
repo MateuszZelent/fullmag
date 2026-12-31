@@ -4202,6 +4202,17 @@ def require_empty_commands(commands):
         and commands.get("can_accept_commands") is False)
 def require_ready_runtime(runtime):
     return runtime.get("configured") is True and runtime.get("state")=="ready"
+def same_startup_error(summary,message):
+    # docker_startup.rs keeps the first 1024 Unicode characters. The activation
+    # marker keeps both ends (docker_startup_script._bounded_rejection_message).
+    # Compare every shared character, only at the canonical cut and full size.
+    if not isinstance(summary,str) or not summary.strip() or not isinstance(message,str):
+        return False
+    marker="\n...[message middle truncated]...\n"
+    head=(2048-len(marker)+1)//2
+    if len(message)==2048 and message.startswith(marker,head):
+        return len(summary)==1024 and summary[:head]==message[:head]
+    return len(message)<=2048 and summary==message[:1024]
 def startup_failed_preacceptance(status,run,identity):
     session=status.get("session") or {}
     run_not_found=last_current_run_not_found
@@ -4228,8 +4239,7 @@ def startup_failed_preacceptance(status,run,identity):
         or (failure.get("error_code")=="docker_startup_failed"
             and rejection.get("code")=="bad_request"
             and rejection.get("http_status")==400
-            and isinstance(failure.get("summary"),str) and bool(failure["summary"].strip())
-            and rejection["message"].startswith(failure["summary"])))
+            and same_startup_error(failure.get("summary"),rejection.get("message"))))
     if (preparation.get("status")!="failed"
             or preparation.get("active_stage_id") is not None
             or not isinstance(preparation.get("started_at_unix_ms"),int)
