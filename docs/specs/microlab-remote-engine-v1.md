@@ -170,6 +170,11 @@ Wymagane są LLG, `rk4`, stały krok, CPU i podwójna precyzja. Liczbę kroków 
 się jawnie. Brak dodatkowych etapów, wyjść pól, ograniczeń, anizotropii,
 prądów, sprzężeń i własnych siatek. `StudyBuilder` bez zadeklarowanych etapów
 może mieć ręczny obszar dokładnie pokrywający pudełko, bez marginesów.
+Eksport wyznacza wektor jednostkowy z kierunku `texture.uniform` tak samo
+jak lokalny model. Przykładowo kierunek `(3, 4, 0)` daje `m0 = (0.6, 0.8, 0)`.
+Zerowy kierunek jest niedozwolony. Liczba wątków i wykonawców wynika z
+rezerwacji. Eksport odrzuca jawne `cpu_threads` oraz niestandardowe
+`parallel_execution` w modelu.
 MicroLab sprawdza możliwość podziału przed wywołaniem bramy. Dla FDM musi
 istnieć podział liczby rang na iloczyn `px * py` z `px <= nx` i `py <= ny`.
 Oś Z pozostaje lokalna. Dla FEM liczba rang nie może przekraczać liczby

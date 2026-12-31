@@ -109,7 +109,8 @@ def _model_valid(m: dict[str, Any]) -> bool:
 
 def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
     # Only a canonical Problem is accepted; never execute or upload a script.
-    from fullmag.model.problem import Problem
+    from fullmag.init.preset_eval_v2 import evaluate_preset_texture_v2
+    from fullmag.model.problem import BackendTarget, ParallelExecutionPolicy, Problem
     from fullmag.world import StudyBuilder, _state
     if isinstance(problem, StudyBuilder):
         if _state._declared_stages:
@@ -124,6 +125,8 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
             or r.gpu_count or r.device_index is not None or r.execution_precision.value != "double"
             or r.execution_mode.value != "strict"):
         raise ValueError("CPU MPI requires a strict double precision CPU problem without custom runtime metadata")
+    if r.cpu_threads is not None or r.parallel_execution != ParallelExecutionPolicy():
+        raise ValueError("CPU MPI thread and worker settings must come from the reservation")
     metadata = problem.runtime_metadata
     if (set(metadata) - {"interactive_session_requested", "script_api_surface", "authored_demag_realization", "study_universe"}
             or metadata.get("interactive_session_requested", False) is not False
@@ -131,7 +134,6 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
         raise ValueError("Custom runtime metadata is not supported")
     # Avoid creating or reading a generated mesh. The restricted backend constructs
     # its own regular grid; explicit mesh files and meshing policies are rejected.
-    from fullmag.model.problem import BackendTarget
     ir = problem.to_ir(requested_backend=BackendTarget(engine), include_geometry_assets=False)
     allowed = {"ir_version", "problem_meta", "geometry", "regions", "materials", "magnets",
                "energy_terms", "study", "backend_policy", "validation_profile", "physics_graph"}
@@ -167,6 +169,8 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
                 or tex.get("texture_transform") != {"translation":[0.,0.,0.], "rotation_quat":[0.,0.,0.,1.],
                       "scale":[1.,1.,1.], "pivot":[0.,0.,0.], "rotate_vectors":True}):
             raise ValueError("Only untransformed uniform magnetization is supported")
+        # A uniform preset specifies a direction. Evaluate it exactly as in the local model.
+        m0 = evaluate_preset_texture_v2("uniform", tex["preset_params"], [(0., 0., 0.)]).values[0]
         terms = ir["energy_terms"]
         kinds = [t["kind"] for t in terms]
         if (len(set(kinds)) != len(kinds) or "exchange" not in kinds
@@ -210,7 +214,7 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
                       spacing_m=spacing, steps=steps, dt_s=dyn["fixed_timestep"],
                       ms_a_m=mat["saturation_magnetisation"], aex_j_m=mat["exchange_stiffness"],
                       alpha=mat["damping"], gamma0_m_a_s=dyn["gyromagnetic_ratio"],
-                      m0=tex["preset_params"]["direction"], field_a_m=[x/(4e-7*math.pi) for x in b],
+                      m0=list(m0), field_a_m=[x/(4e-7*math.pi) for x in b],
                       demag="demag" in by_kind)
         if not _model_valid(result):
             raise ValueError("Model exceeds CPU MPI v1 limits")
@@ -233,6 +237,7 @@ def _reply(reply: Any, body: dict[str, Any], nodes: int, ranks: int | None = Non
     try:
         s = reply["summary"]
         valid = (set(reply) == set(identity) | {"operation", "engine", "state", "nodes", "ranks", "summary"}
+                 and type(reply["task_id"]) is int
                  and all(reply[k] == v for k,v in identity.items()) and reply["operation"] == body["operation"]
                  and reply["engine"] in ("fdm", "fem") and reply["state"] in ("running", "succeeded", "failed")
                  and type(reply["nodes"]) is int and reply["nodes"] == nodes

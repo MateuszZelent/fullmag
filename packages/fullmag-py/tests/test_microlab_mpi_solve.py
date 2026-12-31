@@ -15,10 +15,10 @@ WORKER = {"task_id": 17, "attempt_id": "attempt_1", "slurm_job_id": "1234", "sta
 OPTIONS = dict(local_api_url="http://localhost:8081", session_handle="session")
 
 
-def problem(engine):
+def problem(engine, direction=(1, 0, 0)):
     return fm.Problem(
         name="box", magnets=[fm.Ferromagnet(name="body", geometry=fm.Box(size=(40e-9, 20e-9, 10e-9), name="body"),
-            material=fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=.5), m0=fm.texture.uniform(1, 0, 0))],
+            material=fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=.5), m0=fm.texture.uniform(*direction))],
         energy=[fm.Exchange(), fm.Zeeman(B=(0, 0, .001)),
                 fm.Demag() if engine == "fdm" else fm.Demag(model="airbox", variant="dirichlet")],
         study=fm.TimeEvolution(dynamics=fm.LLG(fixed_timestep=1e-13, integrator="rk4"), outputs=[]),
@@ -186,6 +186,32 @@ def test_export_is_canonical_model_only_without_network(monkeypatch, engine):
     assert model == _lower(p, engine, 10)
     assert exported == json.dumps(model, sort_keys=True, separators=(",", ":"), allow_nan=False)
     assert not ({"request_id", "task_id", "solve_id", "command", "path"} & set(model))
+
+
+@pytest.mark.parametrize("engine", ["fdm", "fem"])
+def test_export_uses_uniform_preset_direction(engine):
+    assert _lower(problem(engine, (3, 4, 0)), engine, 10)["m0"] == pytest.approx([0.6, 0.8, 0])
+    with pytest.raises(ValueError):
+        _lower(problem(engine, (0, 0, 0)), engine, 10)
+
+
+@pytest.mark.parametrize("runtime", [
+    fm.RuntimeSelection(cpu_threads=1),
+    fm.RuntimeSelection(parallel_execution=fm.ParallelExecutionPolicy(max_workers=2)),
+])
+def test_export_rejects_runtime_overrides_outside_the_allocation(runtime):
+    with pytest.raises(ValueError, match="reservation"):
+        _lower(replace(problem("fdm"), runtime=runtime), "fdm", 10)
+
+
+@pytest.mark.parametrize("invalid", [True, 1.0])
+def test_solve_receipt_requires_integer_task_id(monkeypatch, invalid):
+    def request(self, method, path, *, headers, json_body):
+        return SimpleNamespace(json=lambda: response(json_body) | {"task_id": invalid})
+
+    monkeypatch.setattr(HttpTransport, "request", request)
+    with pytest.raises(MicroLabPoolError):
+        fm.microlab_cpu_mpi_solve_status(REQUEST, reservation={**WORKER, "task_id": 1}, solve_id=SOLVE, **OPTIONS)
 
 
 def test_export_rejects_unsupported_inputs(monkeypatch):
