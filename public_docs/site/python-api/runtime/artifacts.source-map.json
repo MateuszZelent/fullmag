@@ -59,6 +59,12 @@
       "responsibility": "Decoding of MuMax3 and fullmag field-series Zarr grids into the x-fastest cell order."
     },
     {
+      "id": "py-stage-selection",
+      "path": "packages/fullmag-py/src/fullmag/init/zarr_layouts.py",
+      "symbol": "newest_stage_array",
+      "responsibility": "Select the last saved magnetization stage before loading a sample."
+    },
+    {
       "id": "source-6",
       "path": "packages/fullmag-py/src/fullmag/model/output_storage.py",
       "symbol": "class OutputStorage",

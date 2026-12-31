@@ -112,6 +112,12 @@
       "responsibility": "Python Zarr dataset discovery (tables skipped, ambiguity rejected)"
     },
     {
+      "id": "py-stage-selection",
+      "path": "packages/fullmag-py/src/fullmag/init/zarr_layouts.py",
+      "symbol": "newest_stage_array",
+      "responsibility": "Select the saved magnetization by target-local stage index or the final frame index."
+    },
+    {
       "id": "py-nearest",
       "path": "packages/fullmag-py/src/fullmag/init/state_io.py",
       "symbol": "_nearest_nonzero_cell",
