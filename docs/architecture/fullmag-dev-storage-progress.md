@@ -2,10 +2,15 @@
 
 31 grudnia 2026 r. · [Masterplan i kryteria odbioru](fullmag-masterplan-storage-p0-p4.md) · [PR 1031](https://github.com/MateuszZelent/fullmag/pull/1031)
 
-**Odbiór jest otwarty.** Wykonano wszystkie 16 prób dla Podmana. W opisanym
-zakresie 14 ma wynik `PASS`. Dla [T04 i T15](#macierz-t01t16) wynik
-pozostaje `NOT VERIFIED`. Rezerwacje chronią start operacji współpracujących
-klientów. Stare uruchomienia, ręczne zapisy i niezmienione wersje launchera
+**T01–T16 przeszły na Podmanie w zakresie macierzy.**
+[Ostatnie próby T04 i T15](fullmag-dev-storage-qualification.md)
+obejmują ponowne użycie po dodaniu do indeksu Git, poprawione przykłady
+GPU i pomiary wydajności. **Pełny odbiór wdrożenia jest otwarty.**
+Skanowanie co 100 ms spowalnia FEM CPU i pozostaje wyłączone.
+[Analiza wzrostu o 12,96 GB](fullmag-dev-storage-allocation.md)
+rozdziela unikalne bloki od nazw wskazujących te same dane.
+Rezerwacje chronią start operacji współpracujących klientów.
+Stare uruchomienia, ręczne zapisy i niezmienione wersje launchera
 mogą ominąć tę kontrolę. Nie rozszerzono domyślnej retencji starszych pakietów.
 Okres obserwacji trwa od 30 grudnia 2026 do 13 stycznia 2027 r.
 Wolumenu 534,18 GB z pierwotnego zestawienia nie odnaleziono w tym
@@ -57,8 +62,8 @@ Tego silnika nie uruchamiano na hoście użytkownika.
 | P1.2–P1.3 | Profil `link-zlib-v1`, wersje narzędzi i zasady aliasów SONAME mają bramki kwalifikacji. | Brak zatwierdzonych dowodów dla produkcji. Domyślna publikacja pozostaje bazowa. |
 | P2.1 | Opcjonalny katalog obrazów, pojedynczy producent na klucz. Stary obraz zachowuje status `legacy-private`. | Równoległe zimne wejścia i odtworzenie po awarii rzeczywistego producenta. |
 | P2.2 | Przy wycofaniu nowy czytnik może zatrzymać zapieczętowany katalog producenta przez rename, gdy wszystkie pliki mają inne dowiązania. Limit 16 wpisów i 64 GiB logicznych w `maintenance-v1/references`. | Utrata wszystkich dowodów producenta daje chybienie. Powrót do odrębnego czytnika przeszedł na danych testowych T12. Produkcyjne rozszerzenie trafień czeka na kwalifikację. |
-| P2.3 | Porównanie pochodzenia v2 w trybie obserwacji. `authorizes_reuse=false`. | Przy zmianie commita, profilu lub obrazu pozostaje rygorystyczna decyzja v1. |
-| P2.4 | Odczyt zapieczętowanych plików przez stały deskryptor i kontrola bibliotek FEM w Rust. | T10 potwierdził równoległość z Solve. Marginesy T15 pozostają otwarte. |
+| P2.3 | Porównanie v2 nadal ma `authorizes_reuse=false`. Grupa może jawnie włączyć [lokalną kontrolę indeksu](../adr/0097-dev-package-origin-and-reuse.md) w ramach jednego commita. | Przy zmianie commita, profilu lub obrazu pozostaje rygorystyczna decyzja v1. |
+| P2.4 | Odczyt zapieczętowanych plików przez stały deskryptor i kontrola bibliotek FEM w Rust. | T10 potwierdził równoległość z Solve. W T15 zaliczono progi dla pojedynczej kontroli. Wykluczono cykliczny skan co 100 ms. |
 | P3.1–P3.2 | Ponowienia przy zajętej blokadzie, kod 75, weryfikacja metadanych i trwały spis plików odpinanych do stagingu. Wznowienie po przerwaniu po pierwszym unlink. | Nieprzypisany staging blokuje GC. Potrzebny pomiar pod pełnym obciążeniem. |
 | P3.3–P3.4 | Globalne przydziały dla współpracujących launcherów rootless Podmana. Weryfikacja w dwóch magazynach i przy rzeczywistym zaniku procesu. | Starsze launchery pozostają poza protokołem. Brak twardych limitów dla procesów zewnętrznych. |
 | P3.5 | Usunięcie niezależnych ścieżek GC w TestLabie, spis tagów, bramka dla wtórnego aliasu obrazu. Sprawdzenie pojemności Podmana przed zajęciem slotu i dołączeniem frontendu. | Bez odrębnego dowodu buildera automatyczne przycinanie pozostaje wyłączone. |
@@ -473,8 +478,8 @@ wyniku pełnego po 14 dniach. Różnica między sumą po ścieżkach i unikalnym
 blokami nie jest rozmiarem do usunięcia. To inny magazyn niż wskazany
 historyczny wolumen 534,18 GB.
 
-Przypięty [czytnik](../../scripts/podman_storage_watch.py) w wersji
-`2541a290214cbefeeef23d3003f544ef63f407f7` działa poza worktree,
+Pierwszą próbkę zapisał [czytnik](../../scripts/podman_storage_watch.py)
+`2541a290214cbefeeef23d3003f544ef63f407f7`. Czytnik działa poza worktree,
 z wybranego wolumenu `fullmag-shared-disk-watch-v1-*`. Użytkownik ma włączony
 timer `fullmag-storage-watch-0f0f0660.timer` z 14 datami od 31 grudnia do
 13 stycznia 2027, codziennie o 19.11.46 UTC. Ostatni pomiar jest planowany na
@@ -1773,7 +1778,7 @@ wywołaniem i po nim. Obie grupy utworzyły identyczny commit testowego Git
 
 Pełne ID są w `T04_images` w JSON. Obrazy miały tę samą wersję rustc.
 Nie przeprowadzono zmiany wersji kompilatora ani kwalifikacji zgodności
-v2 przez wszystkie komponenty uruchomieniowe. T04 pozostaje otwarte.
+v2 przez wszystkie komponenty uruchomieniowe. Na tym etapie T04 było otwarte.
 
 #### Zmiana środowiska przy tych samych źródłach
 
@@ -1794,7 +1799,8 @@ takie nadpisanie. Profil wydania zachowuje dotychczasowe zasady.
 W `scripts/test_backend_dev_inputs.py` sprawdzono decyzje dla pakietu
 prywatnego i współdzielonego oraz powrót do poprzedniego środowiska.
 Testy Pythona nie obejmują wymiany narzędzia pod niezmienioną ścieżką
-ani uruchomienia konsumentów na Podmanie. T04 pozostaje otwarte.
+ani uruchomienia konsumentów na Podmanie. Późniejsze sprawdzenie na Podmanie
+opisano w [wynikach T04](fullmag-dev-storage-qualification.md).
 
 ### Odzyskanie przydziału po przekroczeniu czasu obserwacji QA
 
@@ -1907,14 +1913,17 @@ Status dotyczy kryterium i wskazanego ładunku z [rozdziału 10](fullmag-masterp
 Środowiskiem odbioru jest Podman. Niezależny przegląd kodu do
 `c584b22558621f9a34a2bce57f49e8c5df9a187d` wykazał problemy z odzyskiwaniem,
 wyścigiem zamknięcia i wiarygodnością pomiarów. Poprawki mają testy regresji.
-Po kolejnych zmianach wykonano dodatkowe przeglądy statyczne. Odbiór wyników runtime pozostaje otwarty.
+Po kolejnych zmianach przeprowadzono dodatkowe przeglądy i [próby na
+Podmanie](fullmag-dev-storage-qualification.md). Wcześniejsze negatywne
+próby pozostają w historii. Macierz uwzględnia późniejsze pomiary.
+Stan wielodniowej obserwacji oraz kwalifikacja wydania są odrębne.
 
 | Próba | Stan na Podmanie | Dowód i ograniczenie |
 |---|---|---|
 | T01 | PASS | [Próba C](#t01-na-podmanie-po-naprawie-inicjalizacji) przed wdrożeniem rezerwacji. Jedna publikacja, 10 trafień, bez zmiany ID i wzrostu bloków. |
 | T02 | PASS | W B jeden producent udostępnił kwalifikowany pakiet 6 426 558 412 B. Dwie inne grupy odtworzyły go po wspólnej barierze. Sprawdzono osobne porty, dowody i miejsca zapisu. Pakiet utworzono przed próbą. |
 | T03 | PASS | Trzy przebiegi z trzema niezależnymi kluczami i procesami rustc. Czas wspólny 342,37 ms, 77,07 ms i 158,90 ms. Odłączenie jednej grupy bez restartu pozostałych. Ograniczony ładunek testowy. |
-| T04 | NOT VERIFIED | Sprawdzono programy po 10 zmianach wejść, także osobne klucze CUDA i obrazu. W dwóch rzeczywistych obrazach z tą samą wersją rustc sprawdzono zimne publikacje i powrót do pierwszego pakietu. V1 może przebudowywać po git add kodu, v2 pozostaje obserwacją. Brak dowodu dla wszystkich konsumentów wersji Fullmaga. |
+| T04 | PASS | Dwa obrazy, dziesięć zmian wejść i rzeczywisty restart po pełnym `git add` bez ponownego make. ID, pochodzenie, wersja w API i bloki obu pakietów pozostały zgodne. Wyjątek tylko dla lokalnego DEV w obrębie tego samego commita. Obrazy miały tę samą wersję rustc. |
 | T05 | PASS | Na testowych generacjach A–E po przerwaniu procesu pozostały D i rollback C. A i B wycofano. |
 | T06 | PASS | Inna grupa odtworzyła pakiet z referencji po wycofaniu wpisu. Po ukryciu drugiego indeksu nastąpiło chybienie bez dowodu producenta. Po jego przywróceniu identyczny inode 1793271 i niezmienione SHA rollbacku. |
 | T07 | PASS | W kontrolowanych grupach B potwierdzono obcą i zatrzymaną usługę, inicjalizator, skaner TestLaba, zmianę mountu i gniazda. Bez zwolnienia blokady przed odłączeniem. Test skanera nie obejmował serwera TestLab. |
@@ -1925,8 +1934,28 @@ Po kolejnych zmianach wykonano dodatkowe przeglądy statyczne. Odbiór wyników 
 | T12 | PASS | Różne obrazy i czytniki otworzyły nawzajem swoje testowe generacje przed migracją i po powrocie. Oba GC wykonane w B. |
 | T13 | PASS | Projekt, Zarr i zapisane wartości FEM odczytane. Po wymianie usług ta sama sesja zakończonego FDM GPU i 10 kroków bez Solve. Próba dotyczy wznowienia obserwacji. Odrębne ograniczenia checkpointu i kwalifikacji naukowej opisano wyżej. |
 | T14 | PASS | W odizolowanym A wykonano 50 cykli z 282 testami równoległymi. Brak niewyjaśnionych bajtów w badanym magazynie. Osobno ujęto ślad blokad i archiwum. Użyto kontrolowanego ładunku. |
-| T15 | NOT VERIFIED | 90 par HMR, 1800 żądań API oraz 20 par Solve na czterech realizacjach. Przedziały nie potwierdzają progów 2% i 5%. Dwa dodatkowe przykłady GPU zakończyły się błędami w obu wariantach. |
+| T15 | PASS | 720 par na czterech realizacjach, 360 par HMR, 14 400 żądań API, 360 par pracy trzech agentów. Dodatkowe 240 par FEM CPU potwierdziło progi dla jednej kontroli na przebieg. Skan co 100 ms odrzucono. Oba wcześniejsze błędy GPU usunięto i sprawdzono z GC oraz bez. |
 | T16 | PASS | Dwukrotne dodanie i wycofanie wyłącznie własnego testowego tagu przy trzech użytkownikach obrazu. Zachowane oryginalne tagi, ID i odpowiedzi usług. |
+
+### Stan po ponownym badaniu T04 i T15
+
+[Metoda i wyniki](fullmag-dev-storage-qualification.md) obejmują
+próby odtworzenia błędów, kontrolę sugestii z przeglądu, wyniki GPU i CPU
+oraz granice testu GC w trybie podglądu. Nie usuwano historycznych
+danych, aby spełnić progi wydajności lub rozmiaru.
+
+Dnia 31 grudnia uaktualniono czytnik do lokalnego commita
+`b7f153e65dadb9287cd56defbe3745d67e4f798d`. Usługa działa z przypiętej
+kopii poza checkoutem. Sprawdzenie po przeładowaniu zwróciło 0.
+SHA-256 dnia 0 pozostał równy
+`b49161fb0dc115ab9edede57ed70d64737213623188669a3095307a9d9d6a228`.
+Nie przeliczamy wstecz nieznanych właścicieli. Bieżące obserwacje rozróżniają
+bezpośrednie podmontowanie katalogu grupy i dostęp do całego wolumenu.
+Niestabilny odczyt może zostać ponowiony po 5 s i 15 s w tej samej dobie.
+Pierwsze ponowienie dotyczy niestabilności skanu, nie nieznanego właściciela.
+Harmonogram pozostał aktywny. Koniec okna przypada 13 stycznia 2027
+o 19.09.46 UTC. Do decyzji o wdrożeniu potrzebny jest jeszcze przegląd
+jakości próbek i dwóch nieustalonych właścicieli.
 
 ## Jak powtórzyć odczyt
 
@@ -2126,3 +2155,14 @@ Status całego etapu wynika z powyższej macierzy.
 | `d9dfaf2e96f41c394b8f671eb298c26df1d6848a` | [`0b3ff5db4c7a`](https://github.com/MateuszZelent/fullmag/commit/0b3ff5db4c7a1ac309a16dcdf37980868ac8f6e7) | Zimna kompilacja w dwóch obrazach i ciepły powrót. 26 testów i próba 117ccda891fc4dd8. |
 | `57b280134a9a8dd3e6f07b65b6b7ae699ff1e76f` | [`4959a3ba412d`](https://github.com/MateuszZelent/fullmag/commit/4959a3ba412d40ca375ae942157f4c7baaa76226) | Integracja 47d79dea9dcf2113aa2add92a0ac0a82761612e6 wraz z poprawką testów grup hosta. W B zakresy all i storage-lifecycle. |
 | `57b03bea84c71209b9eefaf47f48bde12d9a5f9d` | [`8216bf82d63d`](https://github.com/MateuszZelent/fullmag/commit/8216bf82d63dcf33e0cca276288d4647ae088d95) | Wznowienie frontendu po wyczerpaniu pamięci. 209 testów, kontrola stanu w B i dowodów instalacji. |
+| `31cced35bd4e8f9c7df31aed9cdb1403bcd34270` | [`46acfd5ff1ea`](https://github.com/MateuszZelent/fullmag/commit/46acfd5ff1eaf07910e75c18596ae351109bbb1d) | Pierwsze wykonanie T02–T16, także przerwane operacje. Pierwotne ograniczenia T04 i T15 podano wyżej. |
+| `5115d43dae8ef3d957e3c7caf9101980da927bd2` | [`056e394a8f0f`](https://github.com/MateuszZelent/fullmag/commit/056e394a8f0f462f424acbc08cf237175eb36045) | Integracja zmian z master i zachowanie rozliczenia zakończonych prób CPU. |
+| `d84f476223b57e7679daa5b0f81ef1d143157ad0` | [`cebfe54a7ad9`](https://github.com/MateuszZelent/fullmag/commit/cebfe54a7ad91a3c04ba2651ddde90cb9b0b8cf9) | Połączenie prób Analyze z kontrolą wejść i rezerwacjami w izolowanym worktree. |
+| `774a131c341fbed28bfd1591c73b90246010b51b` | [`6e2ac837425e`](https://github.com/MateuszZelent/fullmag/commit/6e2ac837425e348ee0545929fec2d77de10362a8) | Rozdzielenie alokacji, aliasów i grup. Trzy regresje odtworzone, 81 testów po poprawce. |
+| `6d2a98a492de89bb22576a77210f312831cf4eba` | [`af138e69e4d7`](https://github.com/MateuszZelent/fullmag/commit/af138e69e4d743ea08c4c5098050245acad70a4b) | Osobne saldo dla nieprzypisanych bloków. Kontrola licznika w magazynie głównym i zachowania dnia 0. |
+| `200e4d48b423a1d537e3b0b21d1a5329595e572a` | [`6dbad482681f`](https://github.com/MateuszZelent/fullmag/commit/6dbad482681f4d68db46081a9e3f4132fcb09236) | T04 z tym samym commitem. Restart i odczyt wersji po dwóch Solve. |
+| `fd252bfced3e943792bc1e90007540deb10469c9` | [`87278bd29e57`](https://github.com/MateuszZelent/fullmag/commit/87278bd29e57acf62d831c745990f81ac28cc844) | Stacjonarny ładunek CUDA i odpowiedź cuDSS. Cztery Solve i ponowny odczyt. |
+| `26ef3bce0fd9fd34e8d18206b7a851061d85cc64` | [`94d54de5682a`](https://github.com/MateuszZelent/fullmag/commit/94d54de5682ae406ae8fc94c7dfd52fb54b147d9) | Odmowa przed przyjęciem Solve. 17 testów i kontrolowane zatrzymanie obu usług. |
+| `79282185cbd4e5f16b898725d137155cd064a4b7` | [`74e434c199a1`](https://github.com/MateuszZelent/fullmag/commit/74e434c199a12fe9f0e57ea8860502c7f248618d) | Periodyczny airbox. Test natywny, 209 przypadków walidatora, 24 testy recept i obie pełne ścieżki Solve. |
+| `b7f153e65dadb9287cd56defbe3745d67e4f798d` | [`61aef0766bc7`](https://github.com/MateuszZelent/fullmag/commit/61aef0766bc76b9d38d55a37db0c87710292a9c3) | Podział konsumentów i odporność próbkowania. 165 testów i ponowna kontrola dnia 0. |
+| `2a26ddf0d1da06b9dbf289347db38bd5a47f8fe1` | [`5660c0d693ca`](https://github.com/MateuszZelent/fullmag/commit/5660c0d693ca72989f6c4bc194bbd23f44edec71) | Odczyt wszystkich częstotliwości i statystyki T15. Odtworzenie czterech CSV i kontrola storage-lifecycle. |
