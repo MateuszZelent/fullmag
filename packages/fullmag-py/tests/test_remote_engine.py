@@ -144,7 +144,8 @@ def test_current_study_pins_the_accepted_policy_revision_and_request_identity() 
         def request(self, method, path, *, json_body, headers):
             requests.append((method, path, json_body, headers))
             if method == "PUT":
-                return _response({"policy": json_body})
+                return _response({"policy": {"pcss_defaults": {"project_id": 88}},
+                                  "session_policies": {"live-1": json_body}})
             if path.endswith("/reservations"):
                 return _response({"reservation_id": "warm"})
             return _response({"run_id": json_body["current_study"]["request_id"]})
@@ -158,7 +159,9 @@ def test_current_study_pins_the_accepted_policy_revision_and_request_identity() 
     engine._transport = Transport()
     engine._resolved_handle = "test-handle"
     state = engine.sync_policy()
-    state["policy"]["pcss_defaults"]["project_id"] = 99
+    state["session_policies"]["live-1"]["pcss_defaults"]["project_id"] = 99
+    with pytest.raises(ValueError, match="session"):
+        engine.run_current_study("Test", session_id="live-2", scene_revision=1)
     rid = "2ee28cf9-887c-4c00-b7c2-d1711af2d1f6"
     engine.reserve(request_id=rid)
     assert requests[-1][2]["request_id"] == rid

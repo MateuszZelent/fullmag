@@ -27,6 +27,9 @@ from uuid import UUID, uuid4
 from fullmag.client import resolve_url
 from fullmag.client._transport import HttpTransport, is_loopback_host, normalize_base_url
 from fullmag.client.errors import ApiError, FullmagConnectionError
+from fullmag.model.compute_resources import (
+    ComputeResources, ComputeTarget, CpuResources, DistributedResources, MemoryReservation,
+)
 
 from .microlab_cpu_mpi import _canonical, _valid_topology
 from .microlab_pool import (
@@ -492,6 +495,27 @@ class MicroLabRemoteEngine:
                     nodes=mpi["nodes"], ranks_per_node=r, threads_per_rank=self.num_cpus // r,
                     memory_mib_per_node=self.memory_gb * 1024)
 
+    def cpu_mpi_resources(self, *, pool_id: str) -> ComputeResources:
+        """Build the portable Study request for this allocation, without submitting work.
+
+        The pool ID is an explicit compute target, never a project or a reservation ID.
+        Study RAM is the total across all ranks. Service CPUs are outside the solver budget.
+        """
+        allocation = self.cpu_mpi_allocation()
+        if allocation is None:
+            raise ValueError("Configure cpu_mpi before creating distributed study resources.")
+        nodes = allocation["nodes"]
+        ranks = allocation["ranks_per_node"]
+        threads = allocation["threads_per_rank"]
+        return ComputeResources(
+            target=ComputeTarget(kind="pool", id=pool_id),
+            cpu=CpuResources(threads=threads),
+            parallelism=DistributedResources(
+                ranks=nodes * ranks, ranks_per_node=ranks, threads_per_rank=threads,
+            ),
+            ram=MemoryReservation(reservation_bytes=nodes * allocation["memory_mib_per_node"] * 1024**2),
+        )
+
     def _require_legacy_worker(self) -> None:
         if self.cpu_mpi_allocation() is not None:
             raise MicroLabPoolError(
@@ -623,7 +647,7 @@ class MicroLabRemoteEngine:
                 ),
             },
         }
-        if self.routing.stage_overrides and self.workspace_project_id:
+        if self.workspace_project_id:
             payload["stage_override_session_id"] = self.workspace_project_id
         response = self._request_json(
             "PUT",
@@ -632,16 +656,23 @@ class MicroLabRemoteEngine:
             headers=self._headers(),
         )
 
+        policy = response.get("policy")
+        if self.workspace_project_id:
+            scoped = response.get("session_policies")
+            policy = scoped.get(self.workspace_project_id) if isinstance(scoped, dict) else None
+            if not isinstance(policy, dict) or policy.get("stage_override_session_id") != self.workspace_project_id:
+                raise MicroLabPoolError("Missing or incompatible Compute Engine session policy.")
+        if not isinstance(policy, dict):
+            raise MicroLabPoolError("Missing Compute Engine policy.")
         if self.cpu_mpi_allocation() is not None:
-            policy = response.get("policy")
-            defaults = policy.get("pcss_defaults") if isinstance(policy, dict) else None
+            defaults = policy.get("pcss_defaults")
             expected = payload["pcss_defaults"]
             if not isinstance(defaults, dict) or any(
                 _canonical(defaults.get(k)) != _canonical(expected.get(k))
                 for k in ("project_id", "cpu_mpi", "partition", "requested_device", "num_cpus", "memory_gb")
             ):
                 raise MicroLabPoolError("MicroLab returned an incompatible CPU MPI policy.")
-        self._synced_policy = deepcopy(response["policy"])
+        self._synced_policy = deepcopy(policy)
         return response
 
     def reserve(
@@ -761,6 +792,8 @@ class MicroLabRemoteEngine:
         """
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("A session_id is required.")
+        if self.workspace_project_id and self.workspace_project_id != session_id:
+            raise ValueError("The study session must match the configured workspace_project_id.")
         if type(scene_revision) is not int or scene_revision < 0:
             raise ValueError("scene_revision must be a non-negative integer.")
         if self._synced_policy is None:
