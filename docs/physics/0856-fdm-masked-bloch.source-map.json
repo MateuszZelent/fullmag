@@ -1,0 +1,420 @@
+{
+  "document": {
+    "path": "docs/physics/0856-fdm-masked-bloch.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Stan równowagi może pochodzić z GPU. Analiza Blocha wykonuje się na CPU."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Dyskretyzacja wymaga regularnych komórek FDM z maską."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Dyskretyzacja wymaga regularnych komórek FDM z maską."
+    }
+  ],
+  "equations": [
+    {
+      "id": "masked-bloch-field",
+      "symbols": [
+        "indices",
+        "k",
+        "u",
+        "A",
+        "Ms",
+        "mu0",
+        "neighbors",
+        "h",
+        "N",
+        "D",
+        "m",
+        "Ba",
+        "B",
+        "tau",
+        "imaginary",
+        "d",
+        "R"
+      ],
+      "sources": [
+        "newell",
+        "oracle",
+        "kernel",
+        "ex",
+        "io",
+        "op",
+        "linked"
+      ]
+    },
+    {
+      "id": "masked-bloch-modes",
+      "symbols": [
+        "pos",
+        "k",
+        "E",
+        "K",
+        "q",
+        "dm",
+        "J",
+        "t",
+        "omega",
+        "imaginary",
+        "m",
+        "B",
+        "D",
+        "b",
+        "gamma0",
+        "mu0",
+        "f",
+        "r"
+      ],
+      "sources": [
+        "op",
+        "eig"
+      ]
+    },
+    {
+      "id": "masked-bloch-overlap",
+      "symbols": [
+        "score",
+        "idx",
+        "u",
+        "k",
+        "L"
+      ],
+      "sources": [
+        "bands",
+        "solve"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "indices",
+      "latex": "i,j",
+      "meaning": "Indeksy komórek magnetycznych",
+      "si_unit": "1"
+    },
+    {
+      "id": "u",
+      "latex": "u",
+      "meaning": "Pole próbne",
+      "si_unit": "1"
+    },
+    {
+      "id": "A",
+      "latex": "A",
+      "meaning": "Sztywność wymiany",
+      "si_unit": "\\mathrm{J/m}"
+    },
+    {
+      "id": "Ms",
+      "latex": "M_s",
+      "meaning": "Magnetyzacja nasycenia",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "mu0",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "neighbors",
+      "latex": "\\mathcal N_i",
+      "meaning": "Zbiór sąsiednich komórek",
+      "si_unit": "1"
+    },
+    {
+      "id": "h",
+      "latex": "h_{ij}",
+      "meaning": "Odległość środków sąsiadów przez wspólną ścianę",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "N",
+      "latex": "N_{ij}",
+      "meaning": "Uśredniony tensor demagnetyzacji z obrazami",
+      "si_unit": "1"
+    },
+    {
+      "id": "D",
+      "latex": "D",
+      "meaning": "Pochodna pola po magnetyzacji zredukowanej",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "m",
+      "latex": "m",
+      "meaning": "Jednostkowa magnetyzacja równowagowa",
+      "si_unit": "1"
+    },
+    {
+      "id": "Ba",
+      "latex": "B_a",
+      "meaning": "Jednorodne pole przyłożone",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "B",
+      "latex": "B_i",
+      "meaning": "Lokalne pole efektywne pomnożone przez przenikalność próżni",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "tau",
+      "latex": "\\tau",
+      "meaning": "Maksymalna norma momentu pola",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "E",
+      "latex": "E",
+      "meaning": "Baza styczna",
+      "si_unit": "1"
+    },
+    {
+      "id": "K",
+      "latex": "K",
+      "meaning": "Sztywność na płaszczyznach stycznych",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "J",
+      "latex": "J",
+      "meaning": "Obrót styczny o kąt prosty",
+      "si_unit": "1"
+    },
+    {
+      "id": "q",
+      "latex": "q",
+      "meaning": "Zespolony wektor styczny",
+      "si_unit": "1"
+    },
+    {
+      "id": "dm",
+      "latex": "\\delta m",
+      "meaning": "Zespolony profil kartezjański",
+      "si_unit": "1"
+    },
+    {
+      "id": "imaginary",
+      "latex": "\\mathrm i",
+      "meaning": "Jednostka urojona",
+      "si_unit": "1"
+    },
+    {
+      "id": "b",
+      "latex": "b",
+      "meaning": "Częstość przeliczona na pole",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "gamma0",
+      "latex": "\\gamma_0",
+      "meaning": "Dodatni współczynnik żyromagnetyczny dla pola H",
+      "si_unit": "\\mathrm{m/(A\\,s)}"
+    },
+    {
+      "id": "omega",
+      "latex": "\\omega",
+      "meaning": "Częstość kołowa",
+      "si_unit": "\\mathrm{rad/s}"
+    },
+    {
+      "id": "t",
+      "latex": "t",
+      "meaning": "Czas",
+      "si_unit": "\\mathrm s"
+    },
+    {
+      "id": "f",
+      "latex": "f",
+      "meaning": "Częstotliwość",
+      "si_unit": "\\mathrm{Hz}"
+    },
+    {
+      "id": "r",
+      "latex": "r",
+      "meaning": "Względne residuum",
+      "si_unit": "1"
+    },
+    {
+      "id": "k",
+      "latex": "k",
+      "meaning": "Wektor falowy w płaszczyźnie",
+      "si_unit": "\\mathrm{rad/m}"
+    },
+    {
+      "id": "pos",
+      "latex": "x_i",
+      "meaning": "Położenie środka komórki",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "d",
+      "latex": "d_{ij}",
+      "meaning": "Wektor od sąsiedniego źródła do celu",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "R",
+      "latex": "R",
+      "meaning": "Przesunięcie obrazu względem celu",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "L",
+      "latex": "L_x,L_y",
+      "meaning": "Długości okresów",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "idx",
+      "latex": "a,c",
+      "meaning": "Indeksy modów w sąsiednich próbkach",
+      "si_unit": "1"
+    },
+    {
+      "id": "score",
+      "latex": "P_{ac}",
+      "meaning": "Kwadrat modułu nakładania się unormowanych obwiedni",
+      "si_unit": "1"
+    }
+  ],
+  "sources": [
+    {
+      "id": "newell",
+      "path": "crates/fullmag-fdm-demag/src/newell.rs",
+      "symbol": "try_compute_periodic_xy_newell_kernels_with_pz",
+      "responsibility": "Obrazy w płaszczyźnie i otwarta oś z"
+    },
+    {
+      "id": "oracle",
+      "path": "scripts/verify_fdm_multilayer_independent_oracle.py",
+      "symbol": "independent_newell_tensor",
+      "responsibility": "Całka dla pary komórek"
+    },
+    {
+      "id": "kernel",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/kernel.py",
+      "symbol": "class BlochTensor",
+      "responsibility": "Sumowanie obrazów z fazą i uśrednianie par na granicy"
+    },
+    {
+      "id": "ex",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/operator.py",
+      "symbol": "exchange_matrix",
+      "responsibility": "Więzy wymiany z fazą"
+    },
+    {
+      "id": "op",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/operator.py",
+      "symbol": "class BlochOperator",
+      "responsibility": "Pole równowagi, baza styczna i sztywność"
+    },
+    {
+      "id": "eig",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/operator.py",
+      "symbol": "solve_modes",
+      "responsibility": "Wartości własne i błędy równań"
+    },
+    {
+      "id": "io",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/equilibrium.py",
+      "symbol": "read_equilibrium",
+      "responsibility": "Siatka, materiał i proweniencja z relaksacji"
+    },
+    {
+      "id": "bands",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/__init__.py",
+      "symbol": "track_branches",
+      "responsibility": "Śledzenie modów"
+    },
+    {
+      "id": "solve",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/__init__.py",
+      "symbol": "solve",
+      "responsibility": "Pętla po wektorach falowych i zapis wyników"
+    },
+    {
+      "id": "linked",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/equilibrium.py",
+      "symbol": "_project_equilibrium",
+      "responsibility": "Wybór zgodnej próby relaksacji z projektu"
+    },
+    {
+      "id": "wave_view",
+      "path": "apps/control-room/src/modules/analysis-plots/components/blochWaveSlice.ts",
+      "symbol": "repeatBlochSlice",
+      "responsibility": "Faza fizyczna w sąsiednich kopiach komórki"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "path",
+        "type": "str lub Path",
+        "default": "wymagany",
+        "si_unit": "1",
+        "validation": "Zakończona relaksacja FDM",
+        "meaning": "Katalog Zarr obliczenia",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "execution_plan.backend_plan"
+      },
+      {
+        "python": "destination",
+        "type": "str lub Path",
+        "default": "wymagany",
+        "si_unit": "1",
+        "validation": "Pusty lub nowy katalog",
+        "meaning": "Wynik analizy",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "poza ProblemIR, katalog analizy"
+      },
+      {
+        "python": "route",
+        "type": "str",
+        "default": "GXMYG",
+        "si_unit": "1",
+        "validation": "G, GX, GY, GXMG lub GXMYG",
+        "meaning": "Kolejność punktów symetrii",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "poza ProblemIR, route"
+      },
+      {
+        "python": "intervals",
+        "type": "int",
+        "default": "2",
+        "si_unit": "1",
+        "validation": "Od 1 do 16",
+        "meaning": "Podział jednego odcinka",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "poza ProblemIR, intervals"
+      },
+      {
+        "python": "count",
+        "type": "int",
+        "default": "4",
+        "si_unit": "1",
+        "validation": "Od 1 do 32, do 256 profili łącznie",
+        "meaning": "Liczba dodatnich częstości w próbce",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "poza ProblemIR, count"
+      }
+    ]
+  }
+}

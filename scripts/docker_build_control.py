@@ -34,6 +34,8 @@ MAX_ATTEMPTS = 64
 MAX_ITERATION_ATTEMPTS = 128
 MAX_TOOLCHAIN_ATTEMPTS = 128
 MAX_VERIFICATION_ATTEMPTS = 256
+# Retain a full multi-frequency control sweep and its refinement runs.
+MAX_ACTIVATION_ATTEMPTS = 128
 MIN_FREE_BUILD_BYTES = 32 * 1024**3
 # A cache-only operation can retain one bounded log and up to six bounded
 # control documents per attempt. Keep room for a conservative retry window,
@@ -54,6 +56,7 @@ def _attempt_limit(phase: str) -> int:
         "toolchain": MAX_TOOLCHAIN_ATTEMPTS,
         "iteration": MAX_ITERATION_ATTEMPTS,
         "verification": MAX_VERIFICATION_ATTEMPTS,
+        "activation": MAX_ACTIVATION_ATTEMPTS,
     }.get(phase, MAX_ATTEMPTS)
 
 
@@ -209,6 +212,14 @@ def mirror_console(data):
 
 class ControlOutcomeUnknown(BuildControlError):
     """The client observation ended without proving a daemon-side outcome."""
+
+
+class ActivationWindowFull(BuildControlError):
+    """The locked helper refused a new attempt before acquiring a lease."""
+
+
+def _window_message(phase: str) -> str:
+    return f"{phase.capitalize()} attempt limit ({_attempt_limit(phase)}) reached; prior records retained"
 
 
 class ControlHelperExited(BuildControlError):
@@ -672,11 +683,13 @@ class BuildControl:
             **self.labels,
         }
         from docker_compose_identity import source_labels
+        import docker_retirement_podman as podman
+        native_retirement = receipt.get("phase") == "cache-retirement" and podman.selected()
         expected_labels.update(source_labels(self.identity))
         if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{64}", identifier)
                 or (expected_id is not None and identifier != expected_id)
                 or row.get("Name") != "/" + name
-                or not isinstance(config, dict) or config.get("Image") != self.image
+                or not isinstance(config, dict) or (not native_retirement and config.get("Image") != self.image)
                 or config.get("Entrypoint") != ["/bin/bash"]
                 or config.get("User") != "65532:65532"
                 or not isinstance(labels, dict)
@@ -707,6 +720,24 @@ class BuildControl:
                 raise ControlOutcomeUnknown(
                     "Active operation control helper has a different namespace-registry mount; resources retained"
                 )
+        command = config.get("Cmd")
+        phase = receipt.get("phase")
+        expected_command = [
+            "-euo", "pipefail", "-c",
+            self._namespace_guard(self.operation_script(phase, attempt)),
+        ] if isinstance(phase, str) else None
+        if command != expected_command:
+            raise ControlOutcomeUnknown(
+                "Active operation control helper command no longer matches its lease; resources retained"
+            )
+        if native_retirement:
+            try:
+                podman.verify_helper(row, self.image, self.namespace)
+            except Exception as error:
+                raise ControlOutcomeUnknown(
+                    "Podman could not confirm the retirement helper identity; resources retained"
+                ) from error
+            return identifier
         host_mounts = host.get("Mounts")
         if not isinstance(host_mounts, list) or len(host_mounts) != expected_mount_count:
             raise ControlOutcomeUnknown(
@@ -737,16 +768,6 @@ class BuildControl:
                 raise ControlOutcomeUnknown(
                     "Active operation helper HostConfig mount differs from its pinned namespace; resources retained"
                 )
-        command = config.get("Cmd")
-        phase = receipt.get("phase")
-        expected_command = [
-            "-euo", "pipefail", "-c",
-            self._namespace_guard(self.operation_script(phase, attempt)),
-        ] if isinstance(phase, str) else None
-        if command != expected_command:
-            raise ControlOutcomeUnknown(
-                "Active operation control helper command no longer matches its lease; resources retained"
-            )
         return identifier
 
     def _pin_operation_helper(self, operation):
@@ -949,11 +970,11 @@ class BuildControl:
             admission += "test ! -e /control/cache-retirement/closing.json; test ! -L /control/cache-retirement/closing.json; "
         count = f"$(find /control/{phase}/attempts -mindepth 1 -maxdepth 1 -type d | wc -l)"
         capacity = f"test {count} -lt {attempt_limit}; "
-        if phase == "verification":
+        if phase in {"verification", "activation"}:
             capacity = (
                 f"attempts={count}; "
                 f'if test "$attempts" -ge {attempt_limit}; then '
-                f"echo 'Verification attempt limit ({attempt_limit}) reached; prior records retained'; exit 1; fi; "
+                f"echo '{_window_message(phase)}'; exit 1; fi; "
             )
         return (admission +
                 "test ! -e /control/active; "
@@ -1032,6 +1053,8 @@ class BuildControl:
                 if conflict is None:
                     raise
                 raise conflict from error
+            if phase == "activation" and first == _window_message(phase):
+                raise ActivationWindowFull(first)
             if first != "READY":
                 raise BuildControlError("Control helper admission failed: " + first)
             operation["lease_ready"] = True

@@ -579,7 +579,7 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
   const sheet = document.body.querySelector(".fm-ml-launch-sheet")!;
   expect(sheet).not.toBeNull();
   expect(sheet.textContent).toContain("Study Sweep DAG");
-  expect(sheet.textContent).toContain("Simulation → Compute Engine");
+  expect(sheet.textContent).toContain("Study → Compute Engine");
   const legacyDetails = sheet.querySelector<HTMLDetailsElement>("details.fm-ml-legacy-pool-details")!;
   expect(legacyDetails).not.toBeNull();
   expect(legacyDetails.open).toBe(false);
@@ -791,6 +791,6 @@ it("explains that Retry failed shards requires a Study Sweep DAG pool when backe
   await act(async () => retryBtn.click());
   expect(api.retryStudySweepCases).toHaveBeenCalledWith(handle, "pool-legacy-manual-1", {});
   expect(host.textContent).toContain(
-    "Selective shard retry is available for pools launched from a Study Sweep DAG (Simulation → Compute Engine)",
+    "Selective shard retry is available for pools launched from a Study Sweep DAG (Study → Compute Engine)",
   );
 });

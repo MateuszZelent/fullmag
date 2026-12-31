@@ -24,6 +24,56 @@ from fullmag.analysis.textures.sources import open_texture_frames_from_array
 from fullmag.analysis.textures.tracking import TextureTracker
 
 
+def test_tracker_reuses_only_equivalent_fdm_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fullmag.analysis.textures import detectors
+
+    frames = list(open_texture_frames_from_array(
+        np.stack([make_multi_skyrmion_plane(
+            [(x * 1e-9, 20e-9)], nu=48, nv=40, du=1e-9, dv=1e-9,
+            radius_m=7e-9, wall_width_m=2e-9,
+        ) for x in (20, 23)]), cell_size_m=(1e-9, 1e-9), times_s=[0.0, 1e-10],
+    ))
+    mask = np.ones((40, 48), dtype=bool)
+    support = replace(frames[0].support, active_mask=mask)
+    frames = [replace(f, support=support, space_fingerprint="unchanged") for f in frames]
+    original = detectors.build_fdm_support_triangulation
+    builds = []
+
+    def counted(sup):
+        builds.append(sup.space_fingerprint())
+        return original(sup)
+
+    tracker = TextureTracker()
+
+    def compare(frame, owner=tracker):
+        expected = detect_textures(frame)
+        with monkeypatch.context() as patch:
+            patch.setattr(detectors, "build_fdm_support_triangulation", counted)
+            actual = owner.step(frame).frame_result
+        assert actual.to_summary_dict() == expected.to_summary_dict()
+        assert [d.to_dict() for d in actual.detections] == [d.to_dict() for d in expected.detections]
+        return actual
+
+    a, b = map(compare, frames)
+    assert a.detections and b.detections
+    assert a.detections[0].to_dict() != b.detections[0].to_dict()
+    assert len(builds) == 1
+    compare(frames[1], TextureTracker())
+    assert len(builds) == 2
+
+    # Even a stale producer fingerprint cannot hide an in-place mask change.
+    mask[:, :4] = False
+    reduced = compare(frames[1])
+    assert reduced.total_area_m2 < b.total_area_m2
+    assert len(builds) == 3
+    for changes in (dict(origin_m=(2e-9, 0.0, 0.0)),
+                    dict(periodic_axes=(True, False), period_vectors_uv_m=((48e-9, 0.0), None)),
+                    dict(u_axis=(-1.0, 0.0, 0.0), v_axis=(0.0, -1.0, 0.0))):
+        support = replace(support, **changes)
+        compare(replace(frames[1], support=support))
+    assert len(builds) == 6
+
+
 def test_two_core_opposing_motion_regression_and_permutation_invariance() -> None:
     """Task 04 flagship regression: two skyrmions moving in opposite directions at +10 and -10 m/s."""
     times_s = [0.0, 1.0e-9, 2.0e-9]

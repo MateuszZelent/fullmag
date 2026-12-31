@@ -1,6 +1,17 @@
 {
   "components": {
     "parameters": {
+      "FullmagEmptyTextureScope": {
+        "description": "Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope.",
+        "in": "header",
+        "name": "x-fullmag-empty-texture-scope",
+        "required": false,
+        "schema": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
       "FullmagSessionScope": {
         "description": "Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409.",
         "in": "header",
@@ -943,6 +954,286 @@
           "opacity"
         ],
         "type": "object"
+      },
+      "AnalysisInputRef": {
+        "oneOf": [
+          {
+            "properties": {
+              "branch_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "dataset_id": {
+                "type": "string"
+              },
+              "dataset_revision": {
+                "type": "string"
+              },
+              "field_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "item_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "source_dataset"
+                ],
+                "type": "string"
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "role": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "sample_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stage_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "run_id",
+              "dataset_id",
+              "dataset_revision",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "branch_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "field_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "instance_id": {
+                "type": "string"
+              },
+              "item_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "instance_output"
+                ],
+                "type": "string"
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "output_id": {
+                "type": "string"
+              },
+              "output_revision": {
+                "type": "string"
+              },
+              "role": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sample_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "instance_id",
+              "output_id",
+              "output_revision",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "branch_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "item_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "analytical_model"
+                ],
+                "type": "string"
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model_instance_id": {
+                "type": "string"
+              },
+              "model_revision": {
+                "type": "string"
+              },
+              "quantity_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "role": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sample_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "model_instance_id",
+              "model_revision",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "branch_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "file_name": {
+                "type": "string"
+              },
+              "item_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "imported_reference"
+                ],
+                "type": "string"
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reference_id": {
+                "type": "string"
+              },
+              "role": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sample_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "reference_id",
+              "file_name",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "AnalysisResultAxisProjection": {
         "properties": {
@@ -2818,14 +3109,208 @@
       },
       "AnalysisSidecarDocument": {
         "properties": {
+          "document_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "description": "Optional optimistic concurrency guard on PUT; must match the current on-disk revision or return 409.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "persisted_results": {
+            "items": {
+              "$ref": "#/components/schemas/AnalysisSidecarPersistedResultRef"
+            },
+            "type": "array"
+          },
           "records": {
             "items": {
               "$ref": "#/components/schemas/SavedAnalysisRecordDto"
             },
             "type": "array"
           },
+          "revision": {
+            "description": "Monotonic document revision bumped atomically on every successful write.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "schema_version": {
             "type": "string"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/AnalysisSidecarSourceEntry"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "AnalysisSidecarPersistedResultRef": {
+        "description": "External persisted result artifact descriptor inside a v2 `.fullmag-analysis.json` sidecar.",
+        "properties": {
+          "artifact_path": {
+            "type": "string"
+          },
+          "byte_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output_id": {
+            "type": "string"
+          },
+          "output_revision": {
+            "type": "string"
+          },
+          "producer_instance_id": {
+            "type": "string"
+          },
+          "result_id": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "result_id",
+          "producer_instance_id",
+          "output_id",
+          "output_revision",
+          "artifact_path"
+        ],
+        "type": "object"
+      },
+      "AnalysisSidecarSourceEntry": {
+        "description": "Registered data source entry inside a v2 `.fullmag-analysis.json` sidecar document.",
+        "properties": {
+          "dataset_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topology_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source_id",
+          "kind",
+          "label"
+        ],
+        "type": "object"
+      },
+      "AnalysisTargetKind": {
+        "enum": [
+          "entire_magnetic_domain",
+          "all_recorded_samples",
+          "ferromagnet",
+          "region",
+          "custom_selection"
+        ],
+        "type": "string"
+      },
+      "AnalysisTargetScope": {
+        "properties": {
+          "coordinate_frame": {
+            "$ref": "#/components/schemas/TargetCoordinateFrame"
+          },
+          "custom_indices": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AnalysisTargetKind"
+          },
+          "layer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "object_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "physical_roi_m": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhysicalRoiBoxM"
+              }
+            ]
+          },
+          "region_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topology_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "weight_rule": {
+            "$ref": "#/components/schemas/TargetWeightRule"
           }
         },
         "type": "object"
@@ -2911,6 +3396,346 @@
           "wavevector_limit_source",
           "note"
         ],
+        "type": "object"
+      },
+      "AnalyticalModelCategory": {
+        "enum": [
+          "ferromagnetic_resonance",
+          "spin_wave_dispersion",
+          "coupled_magnetic_layers",
+          "damping_linewidth",
+          "magnetic_textures",
+          "nonlinear_dynamics"
+        ],
+        "type": "string"
+      },
+      "AnalyticalModelLibraryDeleteRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "base_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "base_revision"
+        ],
+        "type": "object"
+      },
+      "AnalyticalModelLibraryDeleteResource": {
+        "properties": {
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "type": "object"
+      },
+      "AnalyticalModelLibraryResource": {
+        "properties": {
+          "contract_version": {
+            "type": "string"
+          },
+          "implementation_version": {
+            "type": "string"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticalModelManifest"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user_models": {
+            "items": {
+              "$ref": "#/components/schemas/UserAnalyticalModelLibraryEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision",
+          "contract_version",
+          "implementation_version",
+          "models",
+          "user_models"
+        ],
+        "type": "object"
+      },
+      "AnalyticalModelLibraryUpdateRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/UserAnalyticalModelWriteRequest"
+          },
+          {
+            "properties": {
+              "base_revision": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "base_revision"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AnalyticalModelManifest": {
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/ModelCapabilities"
+          },
+          "category": {
+            "$ref": "#/components/schemas/AnalyticalModelCategory"
+          },
+          "contract_version": {
+            "type": "string"
+          },
+          "documentation": {
+            "$ref": "#/components/schemas/ModelDocumentation"
+          },
+          "extensions": {
+            "items": {
+              "$ref": "#/components/schemas/ModelExtensionDescriptor"
+            },
+            "type": "array"
+          },
+          "forbidden_combinations": {
+            "items": {
+              "$ref": "#/components/schemas/ForbiddenCompositionRule"
+            },
+            "type": "array"
+          },
+          "formulations": {
+            "items": {
+              "$ref": "#/components/schemas/ModelFormulationDescriptor"
+            },
+            "type": "array"
+          },
+          "implementation_validation_status": {
+            "$ref": "#/components/schemas/ImplementationValidationStatus"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "model_version": {
+            "type": "string"
+          },
+          "outputs": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticalQuantityDescriptor"
+            },
+            "type": "array"
+          },
+          "parameters": {
+            "items": {
+              "$ref": "#/components/schemas/ParameterDescriptor"
+            },
+            "type": "array"
+          },
+          "presets": {
+            "items": {
+              "$ref": "#/components/schemas/PublicationPreset"
+            },
+            "type": "array"
+          },
+          "publications": {
+            "items": {
+              "$ref": "#/components/schemas/PublicationCitation"
+            },
+            "type": "array"
+          },
+          "short_title": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "model_id",
+          "model_version",
+          "title",
+          "short_title",
+          "category",
+          "summary",
+          "formulations",
+          "extensions",
+          "forbidden_combinations",
+          "parameters",
+          "outputs",
+          "publications",
+          "presets",
+          "implementation_validation_status",
+          "capabilities",
+          "documentation"
+        ],
+        "type": "object"
+      },
+      "AnalyticalQuantityDescriptor": {
+        "properties": {
+          "dimensionality": {
+            "description": "0 = scalar, 1 = 1D curve(s), 2 = 2D surface.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AnalyticalQuantityKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "x_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "x_unit_si": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "y_label": {
+            "type": "string"
+          },
+          "y_unit_si": {
+            "type": "string"
+          },
+          "z_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "z_unit_si": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "label",
+          "y_label",
+          "y_unit_si",
+          "dimensionality"
+        ],
+        "type": "object"
+      },
+      "AnalyticalQuantityKind": {
+        "description": "Physical output quantities declared by analytical model manifests and consumed\nby compatible Analyze modules (`Outputs <-> Accepted Reference Quantities`).",
+        "enum": [
+          "f_of_H",
+          "f_of_k",
+          "f_of_kx_ky",
+          "delta_f_of_f",
+          "f0_scalar",
+          "core_orbit_xy_t",
+          "chi_of_f",
+          "v_g_of_k",
+          "ellipticity_of_H"
+        ],
+        "type": "string"
+      },
+      "AnalyticalReferenceBinding": {
+        "properties": {
+          "binding_mode": {
+            "description": "One of `\"link\"`, `\"copy\"`, `\"pin\"`.",
+            "type": "string"
+          },
+          "branch_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "copied_config": {},
+          "item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pinned_snapshot": {},
+          "presentation": {
+            "$ref": "#/components/schemas/AnalyticalReferencePresentation"
+          },
+          "quantity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reference_id": {
+            "type": "string"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sample_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_model_instance_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reference_id",
+          "binding_mode"
+        ],
+        "type": "object"
+      },
+      "AnalyticalReferencePresentation": {
+        "properties": {
+          "color_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line_style": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visible": {
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "AntennaClosedLoopInspectionDisplayResource": {
@@ -5210,6 +6035,17 @@
         ],
         "type": "object"
       },
+      "ApplicabilityStatus": {
+        "description": "Physical compatibility of an analytical model against a specific simulation's\ngeometry, material parameters, boundary conditions, and active interactions.",
+        "enum": [
+          "compatible",
+          "approximation",
+          "outside_validity_range",
+          "incompatible",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ArtifactCarrierGeometryQuery": {
         "properties": {
           "carrier_id": {
@@ -6721,6 +7557,38 @@
           "table_id",
           "quantities",
           "sample_period_policy"
+        ],
+        "type": "object"
+      },
+      "AxisSamplingSpec": {
+        "properties": {
+          "explicit_values": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "max": {
+            "format": "double",
+            "type": "number"
+          },
+          "min": {
+            "format": "double",
+            "type": "number"
+          },
+          "samples": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "min",
+          "max",
+          "samples"
         ],
         "type": "object"
       },
@@ -9877,6 +10745,22 @@
           "object_id": {
             "type": "string"
           },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "storage_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureStoragePolicyV2"
+              }
+            ]
+          },
           "support": {
             "$ref": "#/components/schemas/TextureSupportRequestV2"
           },
@@ -12019,6 +12903,25 @@
         },
         "type": "object"
       },
+      "EquationDoc": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "latex": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "latex",
+          "description"
+        ],
+        "type": "object"
+      },
       "EquilibriumRefResource": {
         "oneOf": [
           {
@@ -12075,6 +12978,310 @@
               "asset_id",
               "equilibrium_id",
               "content_digest",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "EvaluateRequest": {
+        "properties": {
+          "enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "formulation_id": {
+            "type": "string"
+          },
+          "parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "quantity": {
+            "$ref": "#/components/schemas/AnalyticalQuantityKind"
+          },
+          "sampling": {
+            "$ref": "#/components/schemas/SamplingSpec"
+          },
+          "simulation_context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SimulationContextMetadata"
+              }
+            ]
+          }
+        },
+        "required": [
+          "formulation_id",
+          "quantity"
+        ],
+        "type": "object"
+      },
+      "EvaluateResult": {
+        "properties": {
+          "payload": {
+            "$ref": "#/components/schemas/EvaluatedQuantityPayload"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/ScientificModelProvenance"
+          },
+          "quantity": {
+            "$ref": "#/components/schemas/AnalyticalQuantityKind"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "quantity",
+          "payload",
+          "provenance"
+        ],
+        "type": "object"
+      },
+      "EvaluatedBranch": {
+        "properties": {
+          "branch_id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "mode_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sample_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "x_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "y_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branch_id",
+          "label",
+          "mode_index",
+          "x_si",
+          "y_si"
+        ],
+        "type": "object"
+      },
+      "EvaluatedGrid2D": {
+        "properties": {
+          "branch_id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "mode_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "x_sample_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "x_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "y_sample_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "y_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "z_si": {
+            "description": "Row-major `z[iy * nx + ix]` in SI units.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branch_id",
+          "label",
+          "x_si",
+          "y_si",
+          "z_si"
+        ],
+        "type": "object"
+      },
+      "EvaluatedQuantityPayload": {
+        "oneOf": [
+          {
+            "properties": {
+              "branch_id": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "scalar"
+                ],
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "mode_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sample_id": {
+                "type": "string"
+              },
+              "unit_si": {
+                "type": "string"
+              },
+              "value_si": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "value_si",
+              "unit_si",
+              "label",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "branches": {
+                "items": {
+                  "$ref": "#/components/schemas/EvaluatedBranch"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "curve1_d"
+                ],
+                "type": "string"
+              },
+              "x_label": {
+                "type": "string"
+              },
+              "x_unit_si": {
+                "type": "string"
+              },
+              "y_label": {
+                "type": "string"
+              },
+              "y_unit_si": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "x_label",
+              "x_unit_si",
+              "y_label",
+              "y_unit_si",
+              "branches",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "grids": {
+                "items": {
+                  "$ref": "#/components/schemas/EvaluatedGrid2D"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "surface2_d"
+                ],
+                "type": "string"
+              },
+              "x_label": {
+                "type": "string"
+              },
+              "x_unit_si": {
+                "type": "string"
+              },
+              "y_label": {
+                "type": "string"
+              },
+              "y_unit_si": {
+                "type": "string"
+              },
+              "z_label": {
+                "type": "string"
+              },
+              "z_unit_si": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "x_label",
+              "x_unit_si",
+              "y_label",
+              "y_unit_si",
+              "z_label",
+              "z_unit_si",
+              "grids",
               "kind"
             ],
             "type": "object"
@@ -12519,6 +13726,209 @@
         "enum": [
           "continue_independent",
           "stop_on_first_error"
+        ],
+        "type": "string"
+      },
+      "FdmBlochJob": {
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FdmBlochResult"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/FdmBlochState"
+          }
+        },
+        "required": [
+          "job_id",
+          "state",
+          "message"
+        ],
+        "type": "object"
+      },
+      "FdmBlochMode": {
+        "properties": {
+          "branch_id": {
+            "type": "string"
+          },
+          "frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "mode_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "overlap": {
+            "format": "double",
+            "type": "number"
+          },
+          "quantity_id": {
+            "type": "string"
+          },
+          "residual": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "mode_index",
+          "branch_id",
+          "frequency_hz",
+          "residual",
+          "overlap",
+          "quantity_id"
+        ],
+        "type": "object"
+      },
+      "FdmBlochRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "default": 4,
+            "description": "Lowest positive frequencies per point, up to 256 modes across the path.",
+            "format": "int32",
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "intervals": {
+            "default": 2,
+            "description": "Number of intervals on each path segment.",
+            "format": "int32",
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Absolute server path of a completed Fullmag FDM equilibrium Zarr bundle.",
+            "type": "string"
+          },
+          "route": {
+            "$ref": "#/components/schemas/FdmBlochRoute"
+          }
+        },
+        "required": [
+          "path",
+          "route",
+          "intervals",
+          "count"
+        ],
+        "type": "object"
+      },
+      "FdmBlochResult": {
+        "properties": {
+          "cell_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "grid": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "m0_dir": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "max_residual": {
+            "format": "double",
+            "type": "number"
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/FdmBlochSample"
+            },
+            "type": "array"
+          },
+          "source_hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "grid",
+          "cell_m",
+          "m0_dir",
+          "source_hash",
+          "max_residual",
+          "samples"
+        ],
+        "type": "object"
+      },
+      "FdmBlochRoute": {
+        "enum": [
+          "GXMYG",
+          "GX",
+          "GY",
+          "GXMG",
+          "G"
+        ],
+        "type": "string"
+      },
+      "FdmBlochSample": {
+        "properties": {
+          "k_vector_rad_per_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          },
+          "modes": {
+            "items": {
+              "$ref": "#/components/schemas/FdmBlochMode"
+            },
+            "type": "array"
+          },
+          "sample_id": {
+            "type": "string"
+          },
+          "sample_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sample_index",
+          "sample_id",
+          "label",
+          "k_vector_rad_per_m",
+          "modes"
+        ],
+        "type": "object"
+      },
+      "FdmBlochState": {
+        "enum": [
+          "running",
+          "succeeded",
+          "failed",
+          "cancelled"
         ],
         "type": "string"
       },
@@ -15670,6 +17080,251 @@
         },
         "type": "object"
       },
+      "FitParameterSpec": {
+        "oneOf": [
+          {
+            "properties": {
+              "mode": {
+                "enum": [
+                  "fixed"
+                ],
+                "type": "string"
+              },
+              "value_si": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "value_si",
+              "mode"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "initial_si": {
+                "format": "double",
+                "type": "number"
+              },
+              "lower_bound_si": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "mode": {
+                "enum": [
+                  "fit"
+                ],
+                "type": "string"
+              },
+              "upper_bound_si": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "initial_si",
+              "mode"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "FitRequest": {
+        "properties": {
+          "branch_id": {
+            "description": "Optional explicit branch selector for multi-branch models (defaults to primary branch).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "formulation_id": {
+            "type": "string"
+          },
+          "max_iterations": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode_id": {
+            "description": "Optional explicit mode selector for multi-mode models.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parameters": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/FitParameterSpec"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "quantity": {
+            "$ref": "#/components/schemas/AnalyticalQuantityKind"
+          },
+          "sample_ids": {
+            "description": "Optional stable sample identifiers aligned 1:1 with `x_si`/`y_si`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sampling_hints": {
+            "$ref": "#/components/schemas/SamplingSpec"
+          },
+          "simulation_context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SimulationContextMetadata"
+              }
+            ]
+          },
+          "x_si": {
+            "description": "Observed independent axis values in SI units (e.g. B_ext [T] or k [rad/m]).",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "y_si": {
+            "description": "Observed dependent target values in SI units (e.g. f [Hz]).",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "formulation_id",
+          "quantity",
+          "parameters",
+          "x_si",
+          "y_si"
+        ],
+        "type": "object"
+      },
+      "FitResult": {
+        "properties": {
+          "branch_id": {
+            "type": "string"
+          },
+          "converged": {
+            "type": "boolean"
+          },
+          "fitted_parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "fitted_y_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "iterations": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_abs_error_si": {
+            "format": "double",
+            "type": "number"
+          },
+          "mode_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parameter_uncertainties_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "description": "1-sigma asymptotic standard errors for fitted parameters (`0.0` for fixed parameters).",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/ScientificModelProvenance"
+          },
+          "quantity": {
+            "$ref": "#/components/schemas/AnalyticalQuantityKind"
+          },
+          "r_squared": {
+            "format": "double",
+            "type": "number"
+          },
+          "residuals_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "rmse_si": {
+            "format": "double",
+            "type": "number"
+          },
+          "sample_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "x_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "quantity",
+          "branch_id",
+          "fitted_parameters_si",
+          "parameter_uncertainties_si",
+          "rmse_si",
+          "max_abs_error_si",
+          "r_squared",
+          "iterations",
+          "converged",
+          "x_si",
+          "fitted_y_si",
+          "residuals_si",
+          "provenance"
+        ],
+        "type": "object"
+      },
       "FixedSolverIntegratorRequest": {
         "enum": [
           "auto",
@@ -15749,6 +17404,33 @@
           "run_dir"
         ],
         "type": "string"
+      },
+      "ForbiddenCompositionRule": {
+        "description": "Fail-closed legality rule forbidding mathematically unverified combinations\nof formulation and physical effects.",
+        "properties": {
+          "conflicting_effects": {
+            "description": "Every effect ID listed here must be enabled simultaneously to trigger this rule.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "formulation_id": {
+            "description": "If `Some`, rule applies only when this formulation is selected; `None` applies to all formulations.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "conflicting_effects",
+          "reason"
+        ],
+        "type": "object"
       },
       "FrameEntry": {
         "description": "One saved frame of a results folder (an entry of `frames.json`).",
@@ -23611,6 +25293,15 @@
         ],
         "type": "object"
       },
+      "ImplementationValidationStatus": {
+        "description": "Independent verification status of the model's mathematical implementation.",
+        "enum": [
+          "verified_publication_reproduction",
+          "analytical_limit_tested",
+          "unverified"
+        ],
+        "type": "string"
+      },
       "ImportSessionAssetRequest": {
         "properties": {
           "content_base64": {
@@ -25564,6 +27255,15 @@
           "frame_id": {
             "type": "string"
           },
+          "handoff_unix_ms": {
+            "description": "Host wall clock at the accepted field handoff. Absent for legacy and unspooled samples.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "mesh_revision": {
             "format": "int64",
             "minimum": 0,
@@ -25583,6 +27283,15 @@
           },
           "provenance": {
             "$ref": "#/components/schemas/TextureExecutionProvenanceV2"
+          },
+          "published_at_unix_ms": {
+            "description": "Host wall clock when inserting the measured frame into the subscription.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "q_total": {
             "format": "double",
@@ -25817,6 +27526,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "every_s": {
+            "format": "double",
+            "type": "number"
+          },
           "monitor_id": {
             "type": "string"
           },
@@ -25842,6 +27555,12 @@
           "session_id": {
             "type": "string"
           },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "start_source_step": {
             "format": "int64",
             "minimum": 0,
@@ -25855,6 +27574,16 @@
             "type": [
               "number",
               "null"
+            ]
+          },
+          "storage_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureStoragePolicyV2"
+              }
             ]
           },
           "subscription_id": {
@@ -25877,6 +27606,7 @@
           "texture_family",
           "requested_analysis_device",
           "resolved_analysis_device",
+          "every_s",
           "created_at_unix_ms",
           "resource_revision"
         ],
@@ -31581,6 +33311,12 @@
               "null"
             ]
           },
+          "region_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "role": {
             "type": "string"
           },
@@ -33401,6 +35137,17 @@
               "null"
             ]
           },
+          "persist_to_results": {
+            "description": "When true, atomically persist the scan under `<artifact_dir>/analysis/mfm_lift_scans/<scan_id>.json`\nso it can be reopened sessionlessly by explicit `scan_id`.",
+            "type": "boolean"
+          },
+          "scan_id": {
+            "description": "Optional explicit safe identifier for the persisted MFM lift-scan artifact.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "snapshot_id": {
             "type": [
               "string",
@@ -33452,6 +35199,12 @@
               {
                 "$ref": "#/components/schemas/MfmAirboxCrossCheckResource"
               }
+            ]
+          },
+          "artifact_path": {
+            "type": [
+              "string",
+              "null"
             ]
           },
           "computed_at_unix_ms": {
@@ -33551,6 +35304,12 @@
               "type": "number"
             },
             "type": "array"
+          },
+          "scan_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "scan_points_m": {
             "items": {
@@ -34465,6 +36224,122 @@
         },
         "required": [
           "available"
+        ],
+        "type": "object"
+      },
+      "ModelCapabilities": {
+        "properties": {
+          "evaluate": {
+            "type": "boolean"
+          },
+          "fit": {
+            "type": "boolean"
+          },
+          "parameter_sweep": {
+            "type": "boolean"
+          },
+          "validate": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "evaluate",
+          "fit",
+          "validate",
+          "parameter_sweep"
+        ],
+        "type": "object"
+      },
+      "ModelDocumentation": {
+        "properties": {
+          "assumptions_md": {
+            "type": "string"
+          },
+          "equations": {
+            "items": {
+              "$ref": "#/components/schemas/EquationDoc"
+            },
+            "type": "array"
+          },
+          "overview_md": {
+            "type": "string"
+          },
+          "python_example": {
+            "type": "string"
+          },
+          "validation_summary_md": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "overview_md",
+          "equations",
+          "assumptions_md",
+          "validation_summary_md",
+          "python_example"
+        ],
+        "type": "object"
+      },
+      "ModelExtensionDescriptor": {
+        "properties": {
+          "allowed_formulations": {
+            "description": "Empty means allowed with any formulation unless blocked by `forbidden_combinations`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default_enabled": {
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "parameter_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "description",
+          "default_enabled"
+        ],
+        "type": "object"
+      },
+      "ModelFormulationDescriptor": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "equation_latex": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_default": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "description",
+          "equation_latex",
+          "is_default"
         ],
         "type": "object"
       },
@@ -36887,6 +38762,86 @@
         ],
         "type": "object"
       },
+      "ParameterDescriptor": {
+        "properties": {
+          "default_value_si": {
+            "format": "double",
+            "type": "number"
+          },
+          "description": {
+            "type": "string"
+          },
+          "display_scale": {
+            "description": "Multiply SI value by `display_scale` to obtain display unit value.",
+            "format": "double",
+            "type": "number"
+          },
+          "display_unit": {
+            "type": "string"
+          },
+          "fittable": {
+            "type": "boolean"
+          },
+          "group": {
+            "description": "Logical Inspector group (`material`, `geometry`, `field`, `anisotropy`, `dmi`, `numerics`).",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "latex": {
+            "type": "string"
+          },
+          "max_si": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "min_si": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "si_unit": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "visible_when_effects": {
+            "description": "Empty means always shown; otherwise shown when any listed effect is enabled.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "symbol",
+          "latex",
+          "label",
+          "si_unit",
+          "display_unit",
+          "display_scale",
+          "default_value_si",
+          "required",
+          "fittable",
+          "group",
+          "description"
+        ],
+        "type": "object"
+      },
       "ParametricCubeAxisSummary": {
         "properties": {
           "components_per_entry": {
@@ -37337,6 +39292,38 @@
           "exp_minus_i_omega_t"
         ],
         "type": "string"
+      },
+      "PhysicalRoiBoxM": {
+        "properties": {
+          "coordinate_frame": {
+            "$ref": "#/components/schemas/TargetCoordinateFrame"
+          },
+          "max_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "min_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "reference_object_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "min_m",
+          "max_m"
+        ],
+        "type": "object"
       },
       "PhysicsGraphActivationResource": {
         "enum": [
@@ -40347,8 +42334,20 @@
             "minimum": 0,
             "type": "integer"
           },
+          "precision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requested_device": {
             "type": "string"
+          },
+          "resolved_device": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "tile_count": {
             "format": "int32",
@@ -40463,6 +42462,12 @@
               "null"
             ]
           },
+          "mode_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "type": "string"
           },
@@ -40482,21 +42487,46 @@
       },
       "PostprocessingDefinition": {
         "properties": {
+          "analytical_refs": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticalReferenceBinding"
+            },
+            "type": "array"
+          },
           "data_ref": {
-            "$ref": "#/components/schemas/PostprocessingDataRef"
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PostprocessingDataRef"
+              }
+            ]
           },
           "definition_id": {
             "type": "string"
           },
           "definition_schema": {
-            "description": "Versioned settings schema, e.g. `analysis.dispersion.mode_visualization.v1`.",
+            "description": "Versioned settings schema, e.g. `analysis.fft-spectrum.instance.v1`.",
             "type": "string"
+          },
+          "folder_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_refs": {
+            "items": {
+              "$ref": "#/components/schemas/AnalysisInputRef"
+            },
+            "type": "array"
           },
           "label": {
             "type": "string"
           },
           "module_id": {
-            "description": "Owning analysis module, e.g. `analysis.dispersion`.",
+            "description": "Owning analysis module, e.g. `analysis.fft-spectrum` or `analysis.dispersion`.",
             "type": "string"
           },
           "module_version": {
@@ -40512,6 +42542,12 @@
               "null"
             ]
           },
+          "record_role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revision": {
             "description": "Bumped by the server on every change to this definition.",
             "format": "int64",
@@ -40522,6 +42558,13 @@
             "additionalProperties": true,
             "description": "Module-owned settings validated by `definition_schema` on the client.",
             "type": "object"
+          },
+          "sort_order": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -40530,8 +42573,7 @@
           "module_version",
           "definition_schema",
           "node_kind",
-          "label",
-          "data_ref"
+          "label"
         ],
         "type": "object"
       },
@@ -40998,6 +43040,50 @@
           "prescribed_sot.v1"
         ],
         "type": "string"
+      },
+      "PresetReferencePoint": {
+        "properties": {
+          "branch_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "mode_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rel_tolerance": {
+            "format": "double",
+            "type": "number"
+          },
+          "sample_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "x_si": {
+            "format": "double",
+            "type": "number"
+          },
+          "y_si": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "x_si",
+          "y_si",
+          "rel_tolerance",
+          "label"
+        ],
+        "type": "object"
       },
       "PreviewInfo": {
         "description": "How the stored preview image was coloured.",
@@ -43351,6 +45437,107 @@
         ],
         "type": "object"
       },
+      "PublicationCitation": {
+        "properties": {
+          "authors": {
+            "type": "string"
+          },
+          "doi": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "equations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "journal": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "year": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "authors",
+          "title",
+          "journal",
+          "year"
+        ],
+        "type": "object"
+      },
+      "PublicationPreset": {
+        "properties": {
+          "citation_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "default_quantity": {
+            "$ref": "#/components/schemas/AnalyticalQuantityKind"
+          },
+          "default_sampling": {
+            "$ref": "#/components/schemas/SamplingSpec"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "expected_reference_points": {
+            "items": {
+              "$ref": "#/components/schemas/PresetReferencePoint"
+            },
+            "type": "array"
+          },
+          "figure_ref": {
+            "type": "string"
+          },
+          "formulation_id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "preset_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "preset_id",
+          "label",
+          "description",
+          "citation_index",
+          "figure_ref",
+          "formulation_id",
+          "enabled_effects",
+          "parameters_si",
+          "default_quantity",
+          "default_sampling"
+        ],
+        "type": "object"
+      },
       "PublishExecutionProfileRequest": {
         "additionalProperties": false,
         "properties": {
@@ -45084,6 +47271,92 @@
           "lane",
           "precision",
           "carriers"
+        ],
+        "type": "object"
+      },
+      "ResolvedTargetScopeSummary": {
+        "properties": {
+          "active_sample_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "clipped_element_count": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "discretization": {
+            "$ref": "#/components/schemas/TargetDiscretizationKind"
+          },
+          "domain_source": {
+            "type": "string"
+          },
+          "effective_bounds_max_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "effective_bounds_min_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "effective_volume_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "intersected_element_count": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mask_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_scope": {
+            "$ref": "#/components/schemas/AnalysisTargetScope"
+          },
+          "topology_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_sample_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "weighting_rule": {
+            "$ref": "#/components/schemas/TargetWeightRule"
+          }
+        },
+        "required": [
+          "requested_scope",
+          "discretization",
+          "domain_source",
+          "total_sample_count",
+          "active_sample_count",
+          "weighting_rule"
         ],
         "type": "object"
       },
@@ -47202,6 +49475,65 @@
         ],
         "type": "string"
       },
+      "SamplingSpec": {
+        "properties": {
+          "axis_x": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AxisSamplingSpec"
+              }
+            ]
+          },
+          "axis_y": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AxisSamplingSpec"
+              }
+            ]
+          },
+          "max_modes": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mode_index": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "propagation_angle_rad": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "sweep_param_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sweep_values_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "SamplingVisualizationPatch": {
         "properties": {
           "max_bytes": {
@@ -47295,6 +49627,34 @@
       },
       "SavedAnalysisRecordDto": {
         "properties": {
+          "analytical_refs": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticalReferenceBinding"
+            },
+            "type": "array"
+          },
+          "data_ref": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PostprocessingDataRef"
+              }
+            ]
+          },
+          "folder_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_refs": {
+            "items": {
+              "$ref": "#/components/schemas/AnalysisInputRef"
+            },
+            "type": "array"
+          },
           "kind": {
             "type": "string"
           },
@@ -47310,11 +49670,29 @@
           "record_id": {
             "type": "string"
           },
+          "record_role": {
+            "description": "v2 role: `\"analysis_instance\"`, `\"analytical_model_instance\"`, or `\"analysis_folder\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "schema_version": {
             "type": "string"
           },
+          "sort_order": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "source_id": {
-            "type": "string"
+            "description": "Legacy v1 single-source identifier. Omitted on v2 sourceless models, folders, and multi-input instances.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "updated_at_iso": {
             "type": "string"
@@ -47323,7 +49701,6 @@
         "required": [
           "record_id",
           "kind",
-          "source_id",
           "module_id",
           "label",
           "payload",
@@ -47717,6 +50094,152 @@
           "topology_binary_schema",
           "support_binary_schema",
           "support_binary_byte_length"
+        ],
+        "type": "object"
+      },
+      "SavedModelCompatibilityReport": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "migrated_contract_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "migrated_enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "migrated_formulation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "migrated_model_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "migrated_model_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "migrated_parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "original_contract_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_model_id": {
+            "type": "string"
+          },
+          "original_model_version": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/SavedModelCompatibilityStatus"
+          }
+        },
+        "required": [
+          "status",
+          "code",
+          "original_model_id",
+          "original_model_version"
+        ],
+        "type": "object"
+      },
+      "SavedModelCompatibilityStatus": {
+        "enum": [
+          "compatible",
+          "proven_migration",
+          "blocked_read_only"
+        ],
+        "type": "string"
+      },
+      "SavedModelRecordInput": {
+        "properties": {
+          "contract_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "formulation_id": {
+            "type": "string"
+          },
+          "implementation_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "model_version": {
+            "type": "string"
+          },
+          "parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "quantity": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AnalyticalQuantityKind"
+              }
+            ]
+          }
+        },
+        "required": [
+          "model_id",
+          "model_version",
+          "formulation_id"
         ],
         "type": "object"
       },
@@ -51099,6 +53622,14 @@
             },
             "type": "array"
           },
+          "analysis": {
+            "additionalProperties": {},
+            "description": "Results definitions are part of the authored scene and must survive\nscene projection into project saves and authoring history.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
           "antenna_field_solve_stages": {
             "items": {
               "$ref": "#/components/schemas/AntennaFieldSolveStageResource"
@@ -52598,6 +55129,79 @@
           "unassessed"
         ],
         "type": "string"
+      },
+      "ScientificModelProvenance": {
+        "properties": {
+          "applicability_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "applicability_status": {
+            "$ref": "#/components/schemas/ApplicabilityStatus"
+          },
+          "contract_version": {
+            "type": "string"
+          },
+          "effective_parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "formulation_id": {
+            "type": "string"
+          },
+          "implementation_validation_status": {
+            "$ref": "#/components/schemas/ImplementationValidationStatus"
+          },
+          "implementation_version": {
+            "type": "string"
+          },
+          "input_sha256": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "model_version": {
+            "type": "string"
+          },
+          "publications": {
+            "items": {
+              "$ref": "#/components/schemas/PublicationCitation"
+            },
+            "type": "array"
+          },
+          "sampling": {
+            "$ref": "#/components/schemas/SamplingSpec"
+          }
+        },
+        "required": [
+          "model_id",
+          "model_version",
+          "implementation_version",
+          "formulation_id",
+          "enabled_effects",
+          "effective_parameters_si",
+          "sampling",
+          "publications",
+          "implementation_validation_status",
+          "applicability_status",
+          "input_sha256"
+        ],
+        "type": "object"
       },
       "ScratchSceneDocumentResource": {
         "properties": {
@@ -56473,6 +59077,13 @@
       },
       "SessionListResource": {
         "properties": {
+          "empty_texture_workspace_scope": {
+            "description": "Opaque incarnation of the empty workspace for portable texture analysis.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "schema_version": {
             "type": "string"
           },
@@ -56817,6 +59428,184 @@
           "cancelled"
         ],
         "type": "string"
+      },
+      "SimulationApplicabilityReport": {
+        "properties": {
+          "checked_assumptions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ApplicabilityStatus"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "SimulationContextMetadata": {
+        "description": "Optional metadata extracted from a simulation dataset / ProblemIR used to assess\nwhether an analytical model's physical assumptions match the simulation.",
+        "properties": {
+          "aex_j_per_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "alpha": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "demag_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "dmi_bulk_j_per_m2": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "dmi_ind_j_per_m2": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "exchange_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "external_field_t": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "field_polar_angle_deg": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "geometry_kind": {
+            "description": "e.g. `\"thin_film\"`, `\"nanodisk\"`, `\"nanowire\"`, `\"multilayer\"`, `\"bulk\"`, `\"arbitrary_3d\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ku_j_per_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lateral_size_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_k_rad_per_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "ms_a_per_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "periodic_in_plane": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "spatially_uniform_ground_state": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "thickness_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SimulationExecutionProvenance": {
+        "properties": {
+          "discretization": {
+            "type": "string"
+          },
+          "precision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_backend": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_backend": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "discretization"
+        ],
+        "type": "object"
       },
       "SimulationPreparationResource": {
         "properties": {
@@ -63154,6 +65943,174 @@
         ],
         "type": "object"
       },
+      "TargetCatalogMethodSupport": {
+        "properties": {
+          "allowed_target_kinds": {
+            "items": {
+              "$ref": "#/components/schemas/AnalysisTargetKind"
+            },
+            "type": "array"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/TrajectoryOperation"
+          },
+          "supports_index_roi": {
+            "type": "boolean"
+          },
+          "supports_physical_roi": {
+            "type": "boolean"
+          },
+          "supports_z_slice": {
+            "type": "boolean"
+          },
+          "unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "operation",
+          "allowed_target_kinds",
+          "supports_index_roi",
+          "supports_physical_roi",
+          "supports_z_slice"
+        ],
+        "type": "object"
+      },
+      "TargetCatalogObjectEntry": {
+        "properties": {
+          "active_sample_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bounds_max_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "bounds_min_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "layer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "native_cell_size_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "native_grid_shape": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "presentation_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "object_id",
+          "name",
+          "active_sample_count"
+        ],
+        "type": "object"
+      },
+      "TargetCatalogRegionEntry": {
+        "properties": {
+          "active_sample_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bounds_max_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "bounds_min_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "region_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "region_id",
+          "object_id",
+          "name",
+          "active_sample_count"
+        ],
+        "type": "object"
+      },
+      "TargetCoordinateFrame": {
+        "enum": [
+          "world_cartesian_m",
+          "object_local_m"
+        ],
+        "type": "string"
+      },
+      "TargetDiscretizationKind": {
+        "enum": [
+          "fdm",
+          "fdm_multilayer",
+          "fem_nodal",
+          "sample_only"
+        ],
+        "type": "string"
+      },
       "TargetFieldAvailabilityState": {
         "description": "Backend availability states intentionally stop at `ready`; `adopted` is a\nrenderer/frontend fact and must not be inferred from an HTTP resource.",
         "enum": [
@@ -63162,6 +66119,15 @@
           "ready",
           "stale",
           "unavailable"
+        ],
+        "type": "string"
+      },
+      "TargetWeightRule": {
+        "enum": [
+          "auto",
+          "fdm_uniform_active_mask",
+          "fem_p1_lumped_volume_clipped",
+          "uniform_all_recorded_samples"
         ],
         "type": "string"
       },
@@ -63802,18 +66768,22 @@
           },
           "t_begin_s": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "t_end_s": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           }
         },
         "required": [
           "first_missing_sequence",
           "last_missing_sequence",
-          "t_begin_s",
-          "t_end_s",
           "reason"
         ],
         "type": "object"
@@ -63833,6 +66803,24 @@
       },
       "TextureJobSourceSpecV2": {
         "oneOf": [
+          {
+            "properties": {
+              "identity": {
+                "$ref": "#/components/schemas/TextureStudyResultIdentityV2"
+              },
+              "kind": {
+                "enum": [
+                  "study_result"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "identity",
+              "kind"
+            ],
+            "type": "object"
+          },
           {
             "properties": {
               "expected_field_revision": {
@@ -63972,7 +66960,10 @@
           "planned_sample_count": {
             "format": "int64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "recorded_sample_count": {
             "format": "int64",
@@ -63982,7 +66973,6 @@
         },
         "required": [
           "is_complete",
-          "planned_sample_count",
           "recorded_sample_count",
           "gap_count"
         ],
@@ -64043,6 +67033,13 @@
               "null"
             ]
           },
+          "portable_content_sha256": {
+            "description": "Hash of the physical source excluding live session ownership and revision counters.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "type": [
               "string",
@@ -64090,6 +67087,52 @@
           "replayable"
         ],
         "type": "string"
+      },
+      "TextureStudyResultIdentityV2": {
+        "description": "Immutable identity of a published Study result, including its producing attempt.",
+        "properties": {
+          "artifact_id": {
+            "type": "string"
+          },
+          "artifact_sha256": {
+            "type": "string"
+          },
+          "attempt_id": {
+            "type": "string"
+          },
+          "case_id": {
+            "type": "string"
+          },
+          "ownership_epoch": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "run_id",
+          "task_id",
+          "step_id",
+          "case_id",
+          "attempt_id",
+          "ownership_epoch",
+          "artifact_id",
+          "artifact_sha256"
+        ],
+        "type": "object"
       },
       "TextureSupportPlaneV2": {
         "enum": [
@@ -64160,6 +67203,16 @@
       },
       "TextureSupportSummaryV2": {
         "properties": {
+          "cell_size_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "discretization": {
             "type": "string"
           },
@@ -64184,11 +67237,31 @@
           "object_id": {
             "type": "string"
           },
+          "origin_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "periodic_axes": {
             "items": {
               "type": "boolean"
             },
             "type": "array"
+          },
+          "periodic_bounds_uv_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "plane": {
             "$ref": "#/components/schemas/TextureSupportPlaneV2"
@@ -64543,6 +67616,9 @@
               "null"
             ]
           },
+          "hall_angle_qualified": {
+            "type": "boolean"
+          },
           "identifiable_ratios": {
             "additionalProperties": {
               "format": "double",
@@ -64697,9 +67773,21 @@
       },
       "ThreeMagnonChannelCandidateV2": {
         "properties": {
+          "angular_momentum_conserved": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "b2_peak": {
             "format": "double",
             "type": "number"
+          },
+          "channel_kind": {
+            "type": "string"
+          },
+          "confirmed_3ms": {
+            "type": "boolean"
           },
           "f_1_hz": {
             "format": "double",
@@ -64744,7 +67832,9 @@
           "f_1_hz",
           "f_2_hz",
           "b2_peak",
-          "selection_rule_residual_hz"
+          "selection_rule_residual_hz",
+          "channel_kind",
+          "confirmed_3ms"
         ],
         "type": "object"
       },
@@ -65774,6 +68864,13 @@
           "rotary_sense": {
             "type": "string"
           },
+          "source_kind": {
+            "description": "Unavailable in older results. A response map does not imply an eigenmode.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "top_harmonics": {
             "items": {
               "$ref": "#/components/schemas/AzimuthalHarmonicWeightV2"
@@ -65824,6 +68921,16 @@
           },
           "plot_provenance_summary": {
             "$ref": "#/components/schemas/PlotProvenanceSummaryV2"
+          },
+          "provenance_binding": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TopologicalPptxProvenanceBindingV2"
+              }
+            ]
           },
           "report_id": {
             "type": "string"
@@ -65876,6 +68983,24 @@
       },
       "TopologicalPptxExportRequestV2": {
         "properties": {
+          "comparison_result_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "expected_dataset_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_result_cache_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "include_sections": {
             "items": {
               "type": "string"
@@ -65899,6 +69024,12 @@
               "string",
               "null"
             ]
+          },
+          "selected_mode_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "source": {
             "oneOf": [
@@ -65928,6 +69059,63 @@
         },
         "required": [
           "output_filename"
+        ],
+        "type": "object"
+      },
+      "TopologicalPptxProvenanceBindingV2": {
+        "properties": {
+          "dataset_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "requested_execution": {
+            "$ref": "#/components/schemas/TextureExecutionLaneProvenanceV2"
+          },
+          "resolved_analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "resolved_execution": {
+            "$ref": "#/components/schemas/TextureExecutionLaneProvenanceV2"
+          },
+          "result_cache_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source_id",
+          "requested_execution",
+          "resolved_execution",
+          "requested_analysis_device",
+          "resolved_analysis_device"
         ],
         "type": "object"
       },
@@ -66401,6 +69589,28 @@
           "selected_array": {
             "type": "string"
           },
+          "simulation_provenance": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SimulationExecutionProvenance",
+                "description": "Simulation backend/device provenance recorded in the trajectory store (separate from analysis compute)."
+              }
+            ]
+          },
+          "target_catalog": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TrajectoryTargetCatalog",
+                "description": "Verified target domain catalog (objects, regions, topology, allowed target kinds & ROI modes)."
+              }
+            ]
+          },
           "time_s_preview": {
             "items": {
               "format": "double",
@@ -66502,6 +69712,17 @@
               "null"
             ]
           },
+          "mode_wavevector_rad_per_m": {
+            "description": "Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "nx": {
             "minimum": 0,
             "type": "integer"
@@ -66558,6 +69779,17 @@
           },
           "m0_dir": {
             "description": "Equilibrium magnetization unit vector `m0` estimated from the ROI initial frame.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "mode_wavevector_rad_per_m": {
+            "description": "Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field.",
             "items": {
               "format": "double",
               "type": "number"
@@ -66750,6 +69982,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "mode_wavevector_rad_per_m": {
+            "description": "Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "operation": {
             "$ref": "#/components/schemas/TrajectoryOperation"
           },
@@ -66836,6 +70079,17 @@
             "type": [
               "number",
               "null"
+            ]
+          },
+          "target_scope": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AnalysisTargetScope",
+                "description": "Explicit domain/object/region/physical-ROI target scope applied BEFORE computation."
+              }
             ]
           },
           "vram_budget_mb": {
@@ -67101,6 +70355,28 @@
           "python_script": {
             "type": "string"
           },
+          "resolved_target": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ResolvedTargetScopeSummary",
+                "description": "Resolved target domain scope, active DOF count, FEM volume/clipping counts, and weighting rule."
+              }
+            ]
+          },
+          "simulation_provenance": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SimulationExecutionProvenance",
+                "description": "Simulation execution provenance recorded in the trajectory store (separate from analysis compute)."
+              }
+            ]
+          },
           "spectrum_quantity": {
             "type": [
               "string",
@@ -67213,6 +70489,128 @@
           "values",
           "shape",
           "focus_frequency_hz"
+        ],
+        "type": "object"
+      },
+      "TrajectoryTargetCatalog": {
+        "properties": {
+          "allowed_target_kinds": {
+            "items": {
+              "$ref": "#/components/schemas/AnalysisTargetKind"
+            },
+            "type": "array"
+          },
+          "bounds_max_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "bounds_min_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "coordinate_frame": {
+            "$ref": "#/components/schemas/TargetCoordinateFrame"
+          },
+          "default_target_kind": {
+            "$ref": "#/components/schemas/AnalysisTargetKind"
+          },
+          "discretization": {
+            "$ref": "#/components/schemas/TargetDiscretizationKind"
+          },
+          "domain_source": {
+            "type": "string"
+          },
+          "has_verified_magnetic_domain": {
+            "type": "boolean"
+          },
+          "magnetic_sample_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method_support": {
+            "items": {
+              "$ref": "#/components/schemas/TargetCatalogMethodSupport"
+            },
+            "type": "array"
+          },
+          "objects": {
+            "items": {
+              "$ref": "#/components/schemas/TargetCatalogObjectEntry"
+            },
+            "type": "array"
+          },
+          "origin_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "region_legend_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "regions": {
+            "items": {
+              "$ref": "#/components/schemas/TargetCatalogRegionEntry"
+            },
+            "type": "array"
+          },
+          "supports_index_roi": {
+            "type": "boolean"
+          },
+          "supports_physical_roi": {
+            "type": "boolean"
+          },
+          "supports_z_slice": {
+            "type": "boolean"
+          },
+          "topology_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_sample_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "discretization",
+          "domain_source",
+          "has_verified_magnetic_domain",
+          "coordinate_frame",
+          "total_sample_count",
+          "magnetic_sample_count",
+          "default_target_kind",
+          "allowed_target_kinds",
+          "supports_index_roi",
+          "supports_physical_roi",
+          "supports_z_slice"
         ],
         "type": "object"
       },
@@ -67952,6 +71350,381 @@
           "auto_rename"
         ],
         "type": "string"
+      },
+      "UserAnalyticalModelEntry": {
+        "properties": {
+          "contract_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "formulation_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "model_version": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "notes": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "name",
+          "model_id",
+          "model_version",
+          "formulation_id",
+          "updated_at_ms"
+        ],
+        "type": "object"
+      },
+      "UserAnalyticalModelLibraryEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/UserAnalyticalModelEntry"
+          },
+          {
+            "properties": {
+              "record_compatibility": {
+                "$ref": "#/components/schemas/SavedModelCompatibilityReport"
+              }
+            },
+            "required": [
+              "record_compatibility"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "UserAnalyticalModelMutationResource": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/UserAnalyticalModelEntry"
+          },
+          {
+            "properties": {
+              "catalog_revision": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "catalog_revision"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "UserAnalyticalModelWriteRequest": {
+        "properties": {
+          "contract_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "formulation_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "model_version": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "notes": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "model_id",
+          "model_version",
+          "formulation_id"
+        ],
+        "type": "object"
+      },
+      "ValidateRequest": {
+        "properties": {
+          "branch_id": {
+            "description": "Optional explicit branch selector for multi-branch models (defaults to primary branch).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain_max_si": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "domain_min_si": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "formulation_id": {
+            "type": "string"
+          },
+          "mode_id": {
+            "description": "Optional explicit mode selector for multi-mode models.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "quantity": {
+            "$ref": "#/components/schemas/AnalyticalQuantityKind"
+          },
+          "sample_ids": {
+            "description": "Optional stable sample identifiers aligned 1:1 with `x_si`/`y_si`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sampling_hints": {
+            "$ref": "#/components/schemas/SamplingSpec"
+          },
+          "simulation_context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SimulationContextMetadata"
+              }
+            ]
+          },
+          "tolerance_rel": {
+            "format": "double",
+            "type": "number"
+          },
+          "x_si": {
+            "description": "Simulation independent axis values in SI units.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "y_si": {
+            "description": "Simulation dependent values in SI units.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "formulation_id",
+          "quantity",
+          "x_si",
+          "y_si"
+        ],
+        "type": "object"
+      },
+      "ValidateResult": {
+        "properties": {
+          "applicability": {
+            "$ref": "#/components/schemas/SimulationApplicabilityReport"
+          },
+          "branch_id": {
+            "type": "string"
+          },
+          "max_abs_error_si": {
+            "format": "double",
+            "type": "number"
+          },
+          "max_relative_error": {
+            "format": "double",
+            "type": "number"
+          },
+          "mean_relative_error": {
+            "format": "double",
+            "type": "number"
+          },
+          "mode_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_y_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/ScientificModelProvenance"
+          },
+          "quantity": {
+            "$ref": "#/components/schemas/AnalyticalQuantityKind"
+          },
+          "residuals_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "rmse_si": {
+            "format": "double",
+            "type": "number"
+          },
+          "sample_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sample_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "simulation_y_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "tolerance_rel": {
+            "format": "double",
+            "type": "number"
+          },
+          "within_tolerance": {
+            "type": "boolean"
+          },
+          "x_si": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "quantity",
+          "branch_id",
+          "sample_count",
+          "rmse_si",
+          "max_abs_error_si",
+          "mean_relative_error",
+          "max_relative_error",
+          "tolerance_rel",
+          "within_tolerance",
+          "x_si",
+          "simulation_y_si",
+          "model_y_si",
+          "residuals_si",
+          "applicability",
+          "provenance"
+        ],
+        "type": "object"
       },
       "VectorColorMode": {
         "enum": [
@@ -70349,6 +74122,9 @@
       },
       "WorkspaceRoots": {
         "properties": {
+          "revision": {
+            "type": "string"
+          },
           "roots": {
             "items": {
               "$ref": "#/components/schemas/WorkspaceRoot"
@@ -70360,6 +74136,7 @@
           }
         },
         "required": [
+          "revision",
           "roots",
           "source"
         ],
@@ -70367,6 +74144,9 @@
       },
       "WorkspaceRootsRequest": {
         "properties": {
+          "expected_revision": {
+            "type": "string"
+          },
           "roots": {
             "items": {
               "$ref": "#/components/schemas/WorkspaceRoot"
@@ -70375,6 +74155,7 @@
           }
         },
         "required": [
+          "expected_revision",
           "roots"
         ],
         "type": "object"
@@ -70642,6 +74423,305 @@
         ]
       }
     },
+    "/v2/analysis/analytical-models/inspect-record": {
+      "post": {
+        "operationId": "analysis_post_analysis_analytical_models_inspect_record",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SavedModelRecordInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedModelCompatibilityReport"
+                }
+              }
+            },
+            "description": "Fail-closed saved model compatibility & proven migration assessment"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Malformed saved model record payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/analytical-models/{model_id}/evaluate": {
+      "post": {
+        "operationId": "analysis_post_analysis_analytical_models_model_id_evaluate",
+        "parameters": [
+          {
+            "description": "Stable analytical model ID, e.g. fmr.kittel",
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvaluateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluateResult"
+                }
+              }
+            },
+            "description": "Evaluated analytical model quantity with full scientific provenance"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid parameters, quantity, or forbidden effect composition"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unknown analytical model ID"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/analytical-models/{model_id}/fit": {
+      "post": {
+        "operationId": "analysis_post_analysis_analytical_models_model_id_fit",
+        "parameters": [
+          {
+            "description": "Stable analytical model ID, e.g. fmr.kittel",
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FitResult"
+                }
+              }
+            },
+            "description": "Bounded nonlinear least-squares parameter fit with uncertainties"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid fit request, bounds, or composition"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unknown analytical model ID"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/analytical-models/{model_id}/validate": {
+      "post": {
+        "operationId": "analysis_post_analysis_analytical_models_model_id_validate",
+        "parameters": [
+          {
+            "description": "Stable analytical model ID, e.g. fmr.kittel",
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidateResult"
+                }
+              }
+            },
+            "description": "Quantitative simulation validation and applicability report"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid validation request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unknown analytical model ID"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/analysis/persistence/sidecar": {
       "get": {
         "operationId": "analysis_get_analysis_persistence_sidecar",
@@ -70755,6 +74835,278 @@
           },
           "403": {
             "description": "Folder is read-only, outside data_root, or not writable"
+          },
+          "409": {
+            "description": "Sidecar revision conflict"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/fdm-bloch/jobs": {
+      "post": {
+        "operationId": "analysis_post_analysis_postprocessing_fdm_bloch_jobs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FdmBlochRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FdmBlochJob"
+                }
+              }
+            },
+            "description": "CPU FP64 Bloch eigensolve started"
+          },
+          "400": {
+            "description": "Invalid path, sample count or mode count"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Disallowed source or destination"
+          },
+          "422": {
+            "description": "Invalid request body"
+          },
+          "429": {
+            "description": "A Bloch worker is already running"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}": {
+      "get": {
+        "operationId": "analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FdmBlochJob"
+                }
+              }
+            },
+            "description": "Current job or completed manifest"
+          },
+          "400": {
+            "description": "Invalid job identifier"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown job"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/cancel": {
+      "post": {
+        "operationId": "analysis_post_analysis_postprocessing_fdm_bloch_jobs_job_id_cancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FdmBlochJob"
+                }
+              }
+            },
+            "description": "Cancelled or already terminal job"
+          },
+          "400": {
+            "description": "Invalid job identifier"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown job"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/modes/{sample_index}/{mode_index}": {
+      "get": {
+        "operationId": "analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id_modes_sample_index_mode_index",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Zero-based path sample",
+            "in": "path",
+            "name": "sample_index",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Zero-based mode within the sample",
+            "in": "path",
+            "name": "mode_index",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "FMVP v2, f64, ReX ImX ReY ImY ReZ ImZ per cell",
+            "headers": {
+              "ETag": {
+                "description": "SHA-256 of FMVP body",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Unchanged mode"
+          },
+          "400": {
+            "description": "Invalid identifier or indices"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No published mode at this index"
+          },
+          "409": {
+            "description": "Invalid stored mode or manifest"
           }
         },
         "tags": [
@@ -71084,6 +75436,11 @@
     "/v2/analysis/reports/pptx": {
       "post": {
         "operationId": "analysis_post_analysis_reports_pptx",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -71157,6 +75514,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -71553,6 +75913,96 @@
             }
           }
         },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/runs/{run_id}/mfm-lift-scans/{scan_id}": {
+      "get": {
+        "operationId": "analysis_get_analysis_runs_run_id_mfm_lift_scans_scan_id",
+        "parameters": [
+          {
+            "description": "Saved run identifier or 'current'",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Saved MFM lift-scan identifier",
+            "in": "path",
+            "name": "scan_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional explicit absolute host directory for standalone/external simulation folders.",
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional project identifier when resolving a durable project run.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MfmLiftScanResource"
+                }
+              }
+            },
+            "description": "Persisted MFM lift-scan artifact"
+          },
+          "400": {
+            "description": "Invalid scan_id"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "MFM lift-scan artifact escapes run directory"
+          },
+          "404": {
+            "description": "Saved run or MFM lift-scan artifact not found"
+          },
+          "409": {
+            "description": "Saved MFM lift-scan artifact failed schema validation"
+          }
+        },
+        "summary": "Sessionless read of a previously persisted MFM lift-scan artifact by explicit `scan_id`\nwithout requiring an active live session or triggering simulation execution.",
         "tags": [
           "analysis"
         ]
@@ -72061,6 +76511,11 @@
     "/v2/analysis/textures/jobs": {
       "post": {
         "operationId": "analysis_post_analysis_textures_jobs",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -72134,6 +76589,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -72187,6 +76645,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -72252,6 +76713,9 @@
                 "null"
               ]
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -72337,6 +76801,9 @@
                 "null"
               ]
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -72479,6 +76946,9 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -72576,6 +77046,9 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -79304,7 +83777,7 @@
                 }
               }
             },
-            "description": "The shared profile changed since it was read"
+            "description": "The shared profile changed or disabling remember requires explicitly forgetting the saved login"
           },
           "503": {
             "content": {
@@ -80151,6 +84624,481 @@
                   {
                     "additionalProperties": false,
                     "properties": {
+                      "expected_attempt_id": {
+                        "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                        "type": "string"
+                      },
+                      "expected_slurm_job_id": {
+                        "pattern": "^[1-9][0-9]{0,18}$",
+                        "type": "string"
+                      },
+                      "model": {
+                        "additionalProperties": false,
+                        "description": "Restricted regular box RK4; total cells <= 1048576 (FDM) or 131072 (FEM), unit m0 within 1e-10.",
+                        "properties": {
+                          "aex_j_m": {
+                            "maximum": 0.000001,
+                            "minimum": 0,
+                            "type": "number"
+                          },
+                          "alpha": {
+                            "maximum": 10,
+                            "minimum": 0,
+                            "type": "number"
+                          },
+                          "cells": {
+                            "items": {
+                              "maximum": 512,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "maxItems": 3,
+                            "minItems": 3,
+                            "type": "array"
+                          },
+                          "demag": {
+                            "type": "boolean"
+                          },
+                          "dt_s": {
+                            "maximum": 1e-9,
+                            "minimum": 1e-21,
+                            "type": "number"
+                          },
+                          "engine": {
+                            "enum": [
+                              "fdm",
+                              "fem"
+                            ],
+                            "type": "string"
+                          },
+                          "field_a_m": {
+                            "items": {
+                              "maximum": 1000000000,
+                              "minimum": -1000000000,
+                              "type": "number"
+                            },
+                            "maxItems": 3,
+                            "minItems": 3,
+                            "type": "array"
+                          },
+                          "gamma0_m_a_s": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 1000000000,
+                            "type": "number"
+                          },
+                          "m0": {
+                            "items": {
+                              "maximum": 1.0000000001,
+                              "minimum": -1.0000000001,
+                              "type": "number"
+                            },
+                            "maxItems": 3,
+                            "minItems": 3,
+                            "type": "array"
+                          },
+                          "ms_a_m": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 100000000,
+                            "type": "number"
+                          },
+                          "schema": {
+                            "enum": [
+                              "fullmag.cpu_mpi.box.v1"
+                            ],
+                            "type": "string"
+                          },
+                          "spacing_m": {
+                            "items": {
+                              "maximum": 0.001,
+                              "minimum": 1e-12,
+                              "type": "number"
+                            },
+                            "maxItems": 3,
+                            "minItems": 3,
+                            "type": "array"
+                          },
+                          "steps": {
+                            "maximum": 100000,
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "schema",
+                          "engine",
+                          "cells",
+                          "spacing_m",
+                          "steps",
+                          "dt_s",
+                          "ms_a_m",
+                          "aex_j_m",
+                          "alpha",
+                          "gamma0_m_a_s",
+                          "m0",
+                          "field_a_m",
+                          "demag"
+                        ],
+                        "type": "object"
+                      },
+                      "operation": {
+                        "enum": [
+                          "solve_cpu_mpi"
+                        ],
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "solve_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "task_id": {
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id",
+                      "task_id",
+                      "expected_attempt_id",
+                      "expected_slurm_job_id",
+                      "solve_id",
+                      "model"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "expected_attempt_id": {
+                        "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                        "type": "string"
+                      },
+                      "expected_slurm_job_id": {
+                        "pattern": "^[1-9][0-9]{0,18}$",
+                        "type": "string"
+                      },
+                      "operation": {
+                        "enum": [
+                          "status_cpu_mpi_solve"
+                        ],
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "solve_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "task_id": {
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id",
+                      "task_id",
+                      "expected_attempt_id",
+                      "expected_slurm_job_id",
+                      "solve_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "duration_minutes": {
+                        "maximum": 10080,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "operation": {
+                        "enum": [
+                          "reserve_cpu_mpi"
+                        ],
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "spec": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "allocation": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "fabric": {
+                                "enum": [
+                                  "infiniband_required"
+                                ],
+                                "type": "string"
+                              },
+                              "memory_mib_per_node": {
+                                "maximum": 1048576,
+                                "minimum": 24576,
+                                "multipleOf": 1024,
+                                "type": "integer"
+                              },
+                              "nodes": {
+                                "maximum": 3,
+                                "minimum": 2,
+                                "type": "integer"
+                              },
+                              "ranks_per_node": {
+                                "maximum": 2,
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "schema": {
+                                "enum": [
+                                  "fullmag.microlab.cpu_mpi.v1"
+                                ],
+                                "type": "string"
+                              },
+                              "threads_per_rank": {
+                                "maximum": 124,
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "schema",
+                              "nodes",
+                              "ranks_per_node",
+                              "threads_per_rank",
+                              "memory_mib_per_node",
+                              "fabric"
+                            ],
+                            "type": "object"
+                          },
+                          "max_workers": {
+                            "description": "One except for independent workers in pool mode.",
+                            "maximum": 32,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "mode": {
+                            "enum": [
+                              "pcss_runner",
+                              "pcss_per_compute",
+                              "pcss_reserved",
+                              "headless",
+                              "remote-controlled",
+                              "remote",
+                              "pool"
+                            ],
+                            "type": "string"
+                          },
+                          "num_gpus": {
+                            "enum": [
+                              0
+                            ],
+                            "type": "integer"
+                          },
+                          "partition": {
+                            "enum": [
+                              "standard",
+                              "proxima-cpu"
+                            ],
+                            "type": "string"
+                          },
+                          "project_id": {
+                            "description": "Only a personal Shared Runner can omit the project.",
+                            "minimum": 1,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "mode",
+                          "partition",
+                          "allocation"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id",
+                      "duration_minutes",
+                      "spec"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "operation": {
+                        "enum": [
+                          "status_cpu_mpi"
+                        ],
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "expected_attempt_id": {
+                        "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                        "type": "string"
+                      },
+                      "expected_slurm_job_id": {
+                        "pattern": "^[1-9][0-9]{0,18}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "operation": {
+                        "enum": [
+                          "release_cpu_mpi"
+                        ],
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "task_id": {
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id",
+                      "task_id",
+                      "expected_attempt_id",
+                      "expected_slurm_job_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "allocation": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "fabric": {
+                            "enum": [
+                              "infiniband_required"
+                            ],
+                            "type": "string"
+                          },
+                          "memory_mib_per_node": {
+                            "maximum": 1048576,
+                            "minimum": 24576,
+                            "multipleOf": 1024,
+                            "type": "integer"
+                          },
+                          "nodes": {
+                            "maximum": 3,
+                            "minimum": 2,
+                            "type": "integer"
+                          },
+                          "ranks_per_node": {
+                            "maximum": 2,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "schema": {
+                            "enum": [
+                              "fullmag.microlab.cpu_mpi.v1"
+                            ],
+                            "type": "string"
+                          },
+                          "threads_per_rank": {
+                            "maximum": 124,
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "schema",
+                          "nodes",
+                          "ranks_per_node",
+                          "threads_per_rank",
+                          "memory_mib_per_node",
+                          "fabric"
+                        ],
+                        "type": "object"
+                      },
+                      "max_workers": {
+                        "description": "One except for independent workers in pool mode.",
+                        "maximum": 32,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "mode": {
+                        "enum": [
+                          "pcss_runner",
+                          "pcss_per_compute",
+                          "pcss_reserved",
+                          "headless",
+                          "remote-controlled",
+                          "remote",
+                          "pool"
+                        ],
+                        "type": "string"
+                      },
+                      "num_gpus": {
+                        "enum": [
+                          0
+                        ],
+                        "type": "integer"
+                      },
+                      "operation": {
+                        "enum": [
+                          "plan_cpu_mpi"
+                        ],
+                        "type": "string"
+                      },
+                      "partition": {
+                        "enum": [
+                          "standard",
+                          "proxima-cpu"
+                        ],
+                        "type": "string"
+                      },
+                      "project_id": {
+                        "description": "Only a personal Shared Runner can omit the project.",
+                        "minimum": 1,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "mode",
+                      "partition",
+                      "allocation"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
                       "operation": {
                         "enum": [
                           "catalog"
@@ -80408,6 +85356,499 @@
                   "oneOf": [
                     {
                       "additionalProperties": false,
+                      "description": "Summary is present only for succeeded solves; it contains the total energy and maximum worker RSS.",
+                      "properties": {
+                        "engine": {
+                          "enum": [
+                            "fdm",
+                            "fem"
+                          ],
+                          "type": "string"
+                        },
+                        "expected_attempt_id": {
+                          "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                          "type": "string"
+                        },
+                        "expected_slurm_job_id": {
+                          "pattern": "^[1-9][0-9]{0,18}$",
+                          "type": "string"
+                        },
+                        "nodes": {
+                          "maximum": 3,
+                          "minimum": 2,
+                          "type": "integer"
+                        },
+                        "operation": {
+                          "enum": [
+                            "solve_cpu_mpi",
+                            "status_cpu_mpi_solve"
+                          ],
+                          "type": "string"
+                        },
+                        "ranks": {
+                          "maximum": 6,
+                          "minimum": 2,
+                          "type": "integer"
+                        },
+                        "request_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "solve_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "state": {
+                          "enum": [
+                            "running",
+                            "succeeded",
+                            "failed"
+                          ],
+                          "type": "string"
+                        },
+                        "summary": {
+                          "anyOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "energy_j": {
+                                  "type": "number"
+                                },
+                                "max_unit_error": {
+                                  "minimum": 0,
+                                  "type": "number"
+                                },
+                                "mean_m": {
+                                  "items": {
+                                    "maximum": 1.000001,
+                                    "minimum": -1.000001,
+                                    "type": "number"
+                                  },
+                                  "maxItems": 3,
+                                  "minItems": 3,
+                                  "type": "array"
+                                },
+                                "peak_rss_kib": {
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                "solve_seconds": {
+                                  "minimum": 0,
+                                  "type": "number"
+                                },
+                                "steps": {
+                                  "maximum": 100000,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                "time_s": {
+                                  "exclusiveMinimum": 0,
+                                  "type": "number"
+                                }
+                              },
+                              "required": [
+                                "steps",
+                                "time_s",
+                                "solve_seconds",
+                                "peak_rss_kib",
+                                "energy_j",
+                                "mean_m",
+                                "max_unit_error"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "task_id": {
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "request_id",
+                        "task_id",
+                        "expected_attempt_id",
+                        "expected_slurm_job_id",
+                        "solve_id",
+                        "engine",
+                        "state",
+                        "nodes",
+                        "ranks",
+                        "summary"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "allocation_sha256": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "can_submit": {
+                          "enum": [
+                            false
+                          ],
+                          "type": "boolean"
+                        },
+                        "duration_minutes": {
+                          "maximum": 10080,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "operation": {
+                          "enum": [
+                            "reserve_cpu_mpi",
+                            "status_cpu_mpi",
+                            "release_cpu_mpi"
+                          ],
+                          "type": "string"
+                        },
+                        "request_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "reservations": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "allocated_hosts": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "maxItems": 3,
+                                "type": "array"
+                              },
+                              "attempt_id": {
+                                "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                                "type": "string"
+                              },
+                              "control_host": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "slurm_job_id": {
+                                "pattern": "^[1-9][0-9]{0,18}$",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "status": {
+                                "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                                "type": "string"
+                              },
+                              "task_id": {
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "task_id",
+                              "attempt_id",
+                              "slurm_job_id",
+                              "status",
+                              "control_host",
+                              "allocated_hosts"
+                            ],
+                            "type": "object"
+                          },
+                          "maxItems": 32,
+                          "minItems": 1,
+                          "type": "array"
+                        },
+                        "spec": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "allocation": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "fabric": {
+                                  "enum": [
+                                    "infiniband_required"
+                                  ],
+                                  "type": "string"
+                                },
+                                "memory_mib_per_node": {
+                                  "maximum": 1048576,
+                                  "minimum": 24576,
+                                  "multipleOf": 1024,
+                                  "type": "integer"
+                                },
+                                "nodes": {
+                                  "maximum": 3,
+                                  "minimum": 2,
+                                  "type": "integer"
+                                },
+                                "ranks_per_node": {
+                                  "maximum": 2,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                "schema": {
+                                  "enum": [
+                                    "fullmag.microlab.cpu_mpi.v1"
+                                  ],
+                                  "type": "string"
+                                },
+                                "threads_per_rank": {
+                                  "maximum": 124,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "schema",
+                                "nodes",
+                                "ranks_per_node",
+                                "threads_per_rank",
+                                "memory_mib_per_node",
+                                "fabric"
+                              ],
+                              "type": "object"
+                            },
+                            "max_workers": {
+                              "description": "One except for independent workers in pool mode.",
+                              "maximum": 32,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "mode": {
+                              "enum": [
+                                "pcss_runner",
+                                "pcss_per_compute",
+                                "pcss_reserved",
+                                "headless",
+                                "remote-controlled",
+                                "remote",
+                                "pool"
+                              ],
+                              "type": "string"
+                            },
+                            "num_gpus": {
+                              "enum": [
+                                0
+                              ],
+                              "type": "integer"
+                            },
+                            "partition": {
+                              "enum": [
+                                "standard",
+                                "proxima-cpu"
+                              ],
+                              "type": "string"
+                            },
+                            "project_id": {
+                              "description": "Only a personal Shared Runner can omit the project.",
+                              "minimum": 1,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "mode",
+                            "partition",
+                            "allocation"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "request_id",
+                        "duration_minutes",
+                        "spec",
+                        "allocation_sha256",
+                        "can_submit",
+                        "reservations"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "allocation": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "fabric": {
+                              "enum": [
+                                "infiniband_required"
+                              ],
+                              "type": "string"
+                            },
+                            "memory_mib_per_node": {
+                              "maximum": 1048576,
+                              "minimum": 24576,
+                              "multipleOf": 1024,
+                              "type": "integer"
+                            },
+                            "nodes": {
+                              "maximum": 3,
+                              "minimum": 2,
+                              "type": "integer"
+                            },
+                            "ranks_per_node": {
+                              "maximum": 2,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "schema": {
+                              "enum": [
+                                "fullmag.microlab.cpu_mpi.v1"
+                              ],
+                              "type": "string"
+                            },
+                            "threads_per_rank": {
+                              "maximum": 124,
+                              "minimum": 1,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "schema",
+                            "nodes",
+                            "ranks_per_node",
+                            "threads_per_rank",
+                            "memory_mib_per_node",
+                            "fabric"
+                          ],
+                          "type": "object"
+                        },
+                        "allocation_sha256": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "budget": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "allocated_cpus": {
+                              "maximum": 384,
+                              "minimum": 20,
+                              "type": "integer"
+                            },
+                            "allocated_cpus_per_node": {
+                              "maximum": 128,
+                              "minimum": 10,
+                              "type": "integer"
+                            },
+                            "concurrent_nodes": {
+                              "maximum": 96,
+                              "minimum": 2,
+                              "type": "integer"
+                            },
+                            "memory_mib": {
+                              "maximum": 3145728,
+                              "minimum": 49152,
+                              "type": "integer"
+                            },
+                            "ranks": {
+                              "maximum": 6,
+                              "minimum": 2,
+                              "type": "integer"
+                            },
+                            "slurm_cpus_per_task": {
+                              "maximum": 128,
+                              "minimum": 5,
+                              "type": "integer"
+                            },
+                            "solver_cpus": {
+                              "maximum": 372,
+                              "minimum": 12,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "ranks",
+                            "solver_cpus",
+                            "allocated_cpus",
+                            "allocated_cpus_per_node",
+                            "memory_mib",
+                            "slurm_cpus_per_task",
+                            "concurrent_nodes"
+                          ],
+                          "type": "object"
+                        },
+                        "can_submit": {
+                          "enum": [
+                            false
+                          ],
+                          "type": "boolean"
+                        },
+                        "max_workers": {
+                          "description": "One except for independent workers in pool mode.",
+                          "maximum": 32,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "mode": {
+                          "enum": [
+                            "pcss_runner",
+                            "pcss_per_compute",
+                            "pcss_reserved",
+                            "headless",
+                            "remote-controlled",
+                            "remote",
+                            "pool"
+                          ],
+                          "type": "string"
+                        },
+                        "operation": {
+                          "enum": [
+                            "plan_cpu_mpi"
+                          ],
+                          "type": "string"
+                        },
+                        "partition": {
+                          "enum": [
+                            "standard",
+                            "proxima-cpu"
+                          ],
+                          "type": "string"
+                        },
+                        "project_id": {
+                          "description": "Only a personal Shared Runner can omit the project.",
+                          "minimum": 1,
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "reasons": {
+                          "items": {
+                            "enum": [
+                              "MPI_RUNTIME_UNQUALIFIED"
+                            ],
+                            "type": "string"
+                          },
+                          "maxItems": 1,
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "mode",
+                        "project_id",
+                        "partition",
+                        "allocation",
+                        "max_workers",
+                        "budget",
+                        "allocation_sha256",
+                        "can_submit",
+                        "reasons"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
                       "properties": {
                         "activity": {
                           "items": {
@@ -80525,6 +85966,25 @@
                             "type": "object"
                           },
                           "type": "array"
+                        },
+                        "cpu_mpi_box_solve_enabled": {
+                          "description": "Enables restricted Box RK4 submissions to an existing CPU MPI reservation.",
+                          "type": "boolean"
+                        },
+                        "cpu_mpi_max_nodes": {
+                          "description": "Per-owner node ceiling for explicit CPU reservations. Zero disables new requests.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "cpu_mpi_open_requests": {
+                          "description": "Open CPU MPI reservation requests owned by the current account, newest first.",
+                          "items": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "type": "array",
+                          "uniqueItems": true
                         },
                         "enabled": {
                           "type": "boolean"
@@ -83423,7 +88883,7 @@
                         "writeOnly": true
                       },
                       "remember_on_host": {
-                        "description": "Encrypt and store the CLI token in the shared Windows-user profile for 1-click and automatic local resumption. False clears any older saved token.",
+                        "description": "Save this login on the host. False or omitted requests a temporary session. In the trusted local UI this returns 409 if a login is already saved. Forget the saved login explicitly first.",
                         "type": "boolean"
                       }
                     },
@@ -83526,6 +88986,16 @@
           },
           "403": {
             "description": "Account inactive, two-factor setup required, or host vault unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "A saved login prevents a temporary session, or the shared profile changed"
           },
           "429": {
             "description": "Rate limit reached"
@@ -85268,6 +90738,9 @@
           },
           "404": {
             "description": "No active live workspace or requested object not found"
+          },
+          "409": {
+            "description": "Persistence requested without an active run/session artifact directory"
           }
         },
         "summary": "Evaluate a dual-pass terrain-following MFM lift scan from the current session's\nauthoritative FDM or FEM magnetization state (`eq-vdw-mfm-phase-signal`).",
@@ -104698,7 +110171,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells"
           }
         },
         "tags": [
@@ -104863,7 +110336,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section image"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image)"
           }
         },
         "tags": [
@@ -104947,7 +110420,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section quality"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality)"
           }
         },
         "tags": [
@@ -117719,6 +123192,9 @@
           },
           "404": {
             "description": "No active live workspace or requested object not found"
+          },
+          "409": {
+            "description": "Persistence requested without an active run/session artifact directory"
           }
         },
         "summary": "Evaluate a dual-pass terrain-following MFM lift scan from the current session's\nauthoritative FDM or FEM magnetization state (`eq-vdw-mfm-phase-signal`).",
@@ -138827,7 +144303,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells"
           }
         },
         "tags": [
@@ -139001,7 +144477,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section image"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image)"
           }
         },
         "tags": [
@@ -139094,7 +144570,7 @@
                 }
               }
             },
-            "description": "FEM topology unavailable or mixed topology is not supported for cross-section quality"
+            "description": "FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality)"
           }
         },
         "tags": [
@@ -152737,6 +158213,290 @@
         ]
       }
     },
+    "/v2/workspace/analytical-models": {
+      "get": {
+        "operationId": "workspace_get_workspace_analytical_models",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticalModelLibraryResource"
+                }
+              }
+            },
+            "description": "Built-in scientific analytical model manifests and user My Models entries"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Analytical model catalog storage is unavailable"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      },
+      "post": {
+        "operationId": "workspace_post_workspace_analytical_models",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserAnalyticalModelWriteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserAnalyticalModelMutationResource"
+                }
+              }
+            },
+            "description": "Custom My Models configuration saved"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid configuration or illegal model composition"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Entry ID already exists"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/v2/workspace/analytical-models/{id}": {
+      "delete": {
+        "operationId": "workspace_delete_workspace_analytical_models_id",
+        "parameters": [
+          {
+            "description": "Stable custom analytical model entry identity",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnalyticalModelLibraryDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticalModelLibraryDeleteResource"
+                }
+              }
+            },
+            "description": "Custom My Models entry deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Entry does not exist"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Stale base_revision"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      },
+      "put": {
+        "operationId": "workspace_put_workspace_analytical_models_id",
+        "parameters": [
+          {
+            "description": "Stable custom analytical model entry identity",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnalyticalModelLibraryUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserAnalyticalModelMutationResource"
+                }
+              }
+            },
+            "description": "Custom My Models configuration updated"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid configuration or illegal model composition"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Entry does not exist"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Stale base_revision"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
     "/v2/workspace/archived-results": {
       "get": {
         "operationId": "workspace_items_get_workspace_archived_results",
@@ -154721,7 +160481,7 @@
             "description": "A root lies outside server DataRootPolicy"
           },
           "409": {
-            "description": "The database is read-only (newer schema)"
+            "description": "Indexed locations changed or the database is read-only"
           }
         },
         "tags": [

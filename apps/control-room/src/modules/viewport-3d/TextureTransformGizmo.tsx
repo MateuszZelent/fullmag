@@ -2952,18 +2952,23 @@ export function isPersistentAuthoredTextureSurfaceEligible(
   options: {
     readonly activeBindingObjectId: string | null;
     readonly fdmSurfaceObjectIds?: ReadonlySet<string>;
+    readonly femSurfaceObjectIds?: ReadonlySet<string>;
     readonly getObjectSettings?: (object: Viewport3DPrimitiveObject) => VisualizationTargetSettings;
     readonly liveFieldCoveredObjectIds?: ReadonlySet<string>;
+    readonly meshQualityOverlayVisible?: boolean;
     readonly savedViewportActive?: boolean;
     readonly textureTransformModel: Viewport3DTextureTransformModel;
   },
 ): boolean {
-  if (options.savedViewportActive || !options.getObjectSettings) return false;
+  if (options.savedViewportActive || options.meshQualityOverlayVisible || !options.getObjectSettings) {
+    return false;
+  }
   if (object.objectId === options.activeBindingObjectId) return false;
   if (!options.textureTransformModel.hasAuthoredMagnetization(object.objectId)) return false;
   if (
     options.liveFieldCoveredObjectIds?.has(object.objectId) ||
-    options.fdmSurfaceObjectIds?.has(object.objectId)
+    options.fdmSurfaceObjectIds?.has(object.objectId) ||
+    options.femSurfaceObjectIds?.has(object.objectId)
   ) {
     return false;
   }
@@ -2988,8 +2993,10 @@ export function isPersistentAuthoredTextureSurfaceEligible(
 export function resolveActiveAuthoredTextureSurfaceObjectIds({
   activeLiveSurfaceKey,
   fdmSurfaceObjectIds,
+  femSurfaceObjectIds,
   getObjectSettings,
   liveFieldCoveredObjectIds,
+  meshQualityOverlayVisible = false,
   primitiveModel,
   savedViewportActive = false,
   selectedObjectId,
@@ -2997,15 +3004,17 @@ export function resolveActiveAuthoredTextureSurfaceObjectIds({
 }: {
   readonly activeLiveSurfaceKey: string | null;
   readonly fdmSurfaceObjectIds?: ReadonlySet<string>;
+  readonly femSurfaceObjectIds?: ReadonlySet<string>;
   readonly getObjectSettings?: (object: Viewport3DPrimitiveObject) => VisualizationTargetSettings;
   readonly liveFieldCoveredObjectIds?: ReadonlySet<string>;
+  readonly meshQualityOverlayVisible?: boolean;
   readonly primitiveModel: Viewport3DPrimitiveRenderModel | null;
   readonly savedViewportActive?: boolean;
   readonly selectedObjectId: string | null;
   readonly textureTransformModel: Viewport3DTextureTransformModel;
 }): ReadonlySet<string> {
   const covered = new Set<string>();
-  if (!primitiveModel?.objects.length) return covered;
+  if (!primitiveModel?.objects.length || meshQualityOverlayVisible) return covered;
 
   const activeBindingObjectId =
     activeLiveSurfaceKey && activeLiveSurfaceKey !== "__selected__"
@@ -3036,8 +3045,10 @@ export function resolveActiveAuthoredTextureSurfaceObjectIds({
       isPersistentAuthoredTextureSurfaceEligible(obj, {
         activeBindingObjectId,
         fdmSurfaceObjectIds,
+        femSurfaceObjectIds,
         getObjectSettings,
         liveFieldCoveredObjectIds,
+        meshQualityOverlayVisible,
         savedViewportActive,
         textureTransformModel,
       })
@@ -3078,6 +3089,8 @@ export function Viewport3DTextureTransformLayer({
   getObjectSettings,
   liveFieldCoveredObjectIds,
   fdmSurfaceObjectIds,
+  femSurfaceObjectIds,
+  meshQualityOverlayVisible = false,
 }: {
   onGestureActiveChange?: (active: boolean) => void;
   onSelectObject?: (
@@ -3103,6 +3116,8 @@ export function Viewport3DTextureTransformLayer({
    */
   liveFieldCoveredObjectIds?: ReadonlySet<string>;
   fdmSurfaceObjectIds?: ReadonlySet<string>;
+  femSurfaceObjectIds?: ReadonlySet<string>;
+  meshQualityOverlayVisible?: boolean;
 }) {
   const bridge = useSyncExternalStore(
     subscribeTextureDraftBridge,
@@ -3160,6 +3175,7 @@ export function Viewport3DTextureTransformLayer({
     selectedObject &&
       selectedSurfaceVisible &&
       !savedViewportActive &&
+      !meshQualityOverlayVisible &&
       !fdmSurfaceObjectIds?.has(selectedObject.objectId) &&
       (bindingMatchesObject || bridge.gizmoEnabled) &&
       effectiveDraftAndBounds?.draft.sourceMode !== "field-file",
@@ -3248,13 +3264,15 @@ export function Viewport3DTextureTransformLayer({
   // Computed before the gizmo early-return so they render even when no active binding.
   const activeBindingObjectId = bridge.activeBinding?.target.objectId ?? null;
   const persistentOverlayObjects =
-    !savedViewportActive && getObjectSettings && primitiveModel
+    !savedViewportActive && !meshQualityOverlayVisible && getObjectSettings && primitiveModel
       ? primitiveModel.objects.filter((obj) =>
           isPersistentAuthoredTextureSurfaceEligible(obj, {
             activeBindingObjectId,
             fdmSurfaceObjectIds,
+            femSurfaceObjectIds,
             getObjectSettings,
             liveFieldCoveredObjectIds,
+            meshQualityOverlayVisible,
             savedViewportActive,
             textureTransformModel,
           }),
@@ -3408,15 +3426,16 @@ export function Viewport3DTextureTransformLayer({
                   objectId: selectedObject.objectId,
                 }}
               >
-                <meshBasicMaterial
+                <meshStandardMaterial
                   ref={attachLiveSurfaceTrimMaterial}
                   depthWrite={false}
+                  metalness={0.08}
                   opacity={liveSurfaceOpacity}
                   polygonOffset
                   polygonOffsetFactor={1}
                   polygonOffsetUnits={1}
+                  roughness={0.62}
                   side={BackSide}
-                  toneMapped={false}
                   transparent
                   vertexColors
                 />
@@ -3432,15 +3451,16 @@ export function Viewport3DTextureTransformLayer({
                   objectId: selectedObject.objectId,
                 }}
               >
-                <meshBasicMaterial
+                <meshStandardMaterial
                   ref={attachLiveSurfaceTrimMaterial}
                   depthWrite={false}
+                  metalness={0.08}
                   opacity={liveSurfaceOpacity}
                   polygonOffset
                   polygonOffsetFactor={1}
                   polygonOffsetUnits={1}
+                  roughness={0.62}
                   side={FrontSide}
-                  toneMapped={false}
                   transparent
                   vertexColors
                 />
@@ -3458,15 +3478,16 @@ export function Viewport3DTextureTransformLayer({
                 objectId: selectedObject.objectId,
               }}
             >
-              <meshBasicMaterial
+              <meshStandardMaterial
                 ref={attachLiveSurfaceTrimMaterial}
                 depthWrite
+                metalness={0.08}
                 opacity={liveSurfaceOpacity}
                 polygonOffset
                 polygonOffsetFactor={1}
                 polygonOffsetUnits={1}
+                roughness={0.62}
                 side={liveTargetTrim.cutOpen ? DoubleSide : FrontSide}
-                toneMapped={false}
                 transparent={false}
                 vertexColors
               />
@@ -3626,15 +3647,16 @@ function AuthoredMagnetizationPersistentSurface({
             objectId: object.objectId,
           }}
         >
-          <meshBasicMaterial
+          <meshStandardMaterial
             ref={attachTrimMaterial}
             depthWrite={false}
+            metalness={0.08}
             opacity={opacity}
             polygonOffset
             polygonOffsetFactor={1}
             polygonOffsetUnits={1}
+            roughness={0.62}
             side={BackSide}
-            toneMapped={false}
             transparent
             vertexColors
           />
@@ -3650,15 +3672,16 @@ function AuthoredMagnetizationPersistentSurface({
             objectId: object.objectId,
           }}
         >
-          <meshBasicMaterial
+          <meshStandardMaterial
             ref={attachTrimMaterial}
             depthWrite={false}
+            metalness={0.08}
             opacity={opacity}
             polygonOffset
             polygonOffsetFactor={1}
             polygonOffsetUnits={1}
+            roughness={0.62}
             side={FrontSide}
-            toneMapped={false}
             transparent
             vertexColors
           />
@@ -3679,15 +3702,16 @@ function AuthoredMagnetizationPersistentSurface({
         objectId: object.objectId,
       }}
     >
-      <meshBasicMaterial
+      <meshStandardMaterial
         ref={attachTrimMaterial}
         depthWrite
+        metalness={0.08}
         opacity={opacity}
         polygonOffset
         polygonOffsetFactor={1}
         polygonOffsetUnits={1}
+        roughness={0.62}
         side={targetTrim.cutOpen ? DoubleSide : FrontSide}
-        toneMapped={false}
         transparent={false}
         vertexColors
       />

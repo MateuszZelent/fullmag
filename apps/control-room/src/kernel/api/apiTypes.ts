@@ -1,5 +1,9 @@
 import type { components, paths } from "./generated/openapi-v2-types";
 
+export type FdmBlochRequest = components["schemas"]["FdmBlochRequest"];
+export type FdmBlochJob = components["schemas"]["FdmBlochJob"];
+export type FdmBlochResult = components["schemas"]["FdmBlochResult"];
+
 export type AbsorbingBoundaryConfig = components["schemas"]["AbsorbingBoundaryIR"];
 export type SpatialAbsorbingLayer = components["schemas"]["SpatialAbsorbingLayerIR"];
 export type AbsorbingBoundaryGeometry = components["schemas"]["SpatialAbsorbingGeometryIR"];
@@ -268,10 +272,33 @@ export type PlanarFieldProbeResource =
 export type PlanarFieldProfileResource =
   components["schemas"]["PlanarFieldProfileResource"];
 export type PostprocessingDataRef = components["schemas"]["PostprocessingDataRef"];
+export type AnalysisInputRef = components["schemas"]["AnalysisInputRef"];
+export type AnalyticalReferencePresentationDto =
+  components["schemas"]["AnalyticalReferencePresentation"];
+export type AnalyticalReferenceBindingDto =
+  components["schemas"]["AnalyticalReferenceBinding"];
 export type PostprocessingDefinition = components["schemas"]["PostprocessingDefinition"];
 export type AnalyticReferenceModelCollectionResource =
   components["schemas"]["AnalyticReferenceModelCollectionResource"];
 export type AnalyticReferenceModelResource = components["schemas"]["AnalyticReferenceModelResource"];
+export type AnalyticalModelLibraryResource =
+  components["schemas"]["AnalyticalModelLibraryResource"];
+export type UserAnalyticalModelWriteRequest =
+  components["schemas"]["UserAnalyticalModelWriteRequest"];
+export type UserAnalyticalModelMutationResource =
+  components["schemas"]["UserAnalyticalModelMutationResource"];
+export type AnalyticalModelLibraryUpdateRequest =
+  components["schemas"]["AnalyticalModelLibraryUpdateRequest"];
+export type AnalyticalModelLibraryDeleteRequest =
+  components["schemas"]["AnalyticalModelLibraryDeleteRequest"];
+export type AnalyticalModelLibraryDeleteResource =
+  components["schemas"]["AnalyticalModelLibraryDeleteResource"];
+export type AnalyticalModelEvaluateRequest = components["schemas"]["EvaluateRequest"];
+export type AnalyticalModelEvaluateResult = components["schemas"]["EvaluateResult"];
+export type AnalyticalModelFitRequest = components["schemas"]["FitRequest"];
+export type AnalyticalModelFitResult = components["schemas"]["FitResult"];
+export type AnalyticalModelValidateRequest = components["schemas"]["ValidateRequest"];
+export type AnalyticalModelValidateResult = components["schemas"]["ValidateResult"];
 export type PostprocessingDefinitionCollectionResource =
   components["schemas"]["PostprocessingDefinitionCollectionResource"];
 export type PostprocessingDefinitionCreateRequest =
@@ -1711,6 +1738,11 @@ export interface RequestOptions {
    * `"high"` for user-initiated actions).
    */
   priority?: "high" | "low" | "auto";
+  /**
+   * Lets the request outlive the page (`fetch` keepalive). Only small JSON
+   * PATCH writes support it: browsers cap keepalive bodies at 64 KiB.
+   */
+  keepalive?: boolean;
 }
 
 export interface BinaryRequestOptions extends RequestOptions {
@@ -2554,14 +2586,20 @@ export type TextureStoragePolicyV2 = "tracks" | "replayable" | "transient_buffer
 export interface TextureExecutionProvenanceV2 {
   readonly requested_execution: string;
   readonly resolved_execution: string;
-  readonly discretization: "fdm" | "fem";
-  readonly analysis_device: "cpu" | "gpu";
+  readonly discretization: "fdm" | "fem" | "unknown";
+  readonly analysis_device: "cpu" | "gpu" | "unknown";
   readonly field_revision?: string | number | null;
   readonly mesh_revision?: string | number | null;
   readonly python_script?: string | null;
 }
 
 export interface TextureMonitorSummaryV2 {
+  readonly subscription_id?: string | null;
+  readonly status?: string;
+  readonly warnings?: readonly string[];
+  readonly support?: Readonly<Record<string, unknown>> | null;
+  readonly texture_family?: "auto" | "vortex" | "skyrmion" | "lattice";
+  readonly requested_analysis_device?: "cpu" | "gpu" | "auto";
   readonly monitor_id: string;
   readonly name: string;
   readonly stage_id?: string | null;
@@ -2592,7 +2630,20 @@ export interface TextureLiveStatusResourceV2 {
   };
 }
 
+export interface TextureStudyResultIdentityV2 {
+  readonly project_id: string;
+  readonly run_id: string;
+  readonly task_id: string;
+  readonly step_id: string;
+  readonly case_id: string;
+  readonly attempt_id: string;
+  readonly ownership_epoch: number;
+  readonly artifact_id: string;
+  readonly artifact_sha256: string;
+}
+
 export type TextureJobSourceSpecV2 =
+  | { readonly kind: "study_result"; readonly identity: TextureStudyResultIdentityV2 }
   | {
       readonly kind: "active_session";
       readonly stage_id?: string | null;
@@ -2615,6 +2666,9 @@ export type TextureJobSourceSpecV2 =
     };
 
 export interface TextureLiveSubscriptionRequestV2 {
+  readonly storage_policy?: "preview" | "tracks" | "replayable";
+  readonly stage_id?: string | null;
+  readonly config?: Readonly<Record<string, unknown>> | null;
   readonly monitor_id?: string | null;
   readonly object_id?: string | null;
   readonly plane?: "xy" | "xz" | "yz";
@@ -2720,6 +2774,7 @@ export interface TextureLiveFrameResourceV2 {
   readonly track_samples: readonly TextureTrackSampleWireV2[];
   readonly events: readonly TextureEventWireV2[];
   readonly overlay_block_id?: string | null;
+  readonly field_available: boolean;
 }
 
 export type TextureAnalysisJobOperationV2 =
@@ -2768,6 +2823,7 @@ export interface TextureAnalysisJobStatusResourceV2 {
 }
 
 export interface TopologicalModeRecordWireV2 {
+  readonly source_kind?: "modal_eigen" | "driven_response" | "spatial_fft" | "phase_reconstruction" | null;
   readonly mode_id: string;
   readonly frequency_hz: number;
   readonly n_r: number;
@@ -2881,15 +2937,15 @@ export interface ThieleTrajectoryFitResourceV2 {
   readonly schema_version: "thiele_fit.v1";
   readonly gyromagnetic_z: number | null;
   readonly mass_kg: number | null;
-  readonly dissipation_tensor_2x2: readonly [readonly [number, number], readonly [number, number]];
-  readonly spring_tensor_2x2: readonly [readonly [number, number], readonly [number, number]];
+  readonly dissipation_tensor_2x2: readonly [readonly [number, number], readonly [number, number]] | null;
+  readonly spring_tensor_2x2: readonly [readonly [number, number], readonly [number, number]] | null;
   readonly skyrmion_hall_angle_rad: number | null;
   readonly hall_angle_qualified: boolean;
   readonly hall_angle_gate_reason?: string | null;
   readonly std_errors: Readonly<Record<string, number | null>>;
-  readonly r_squared: number;
+  readonly r_squared: number | null;
   readonly residual_rms_n: number | null;
-  readonly fit_regime: "massless_steady" | "massive_gyrotropic" | "ratio_only_uncalibrated";
+  readonly fit_regime: string;
   readonly condition_number?: number | null;
   readonly provenance: TextureExecutionProvenanceV2;
 }
@@ -2918,12 +2974,28 @@ export interface ThreeMagnonBicoherenceResourceV2 {
     readonly m_1: number | null;
     readonly m_2: number | null;
     readonly selection_rule_residual_hz: number;
-    readonly common_drive_rejected?: boolean;
+    readonly confirmed_3ms: boolean;
+    readonly channel_kind: string;
+    readonly angular_momentum_conserved: boolean | null;
   }[];
   readonly provenance: TextureExecutionProvenanceV2;
 }
 
+export interface TextureSourceIdentityV2 {
+  readonly kind: string;
+  readonly sourceId: string;
+  readonly stageId: string | null;
+  readonly datasetId: string | null;
+  readonly portableSha256: string | null;
+  readonly execution: string | null;
+}
+
 export interface TextureResultManifestResourceV2 {
+  readonly sourceIdentity?: TextureSourceIdentityV2;
+  readonly summary: Readonly<Record<string, unknown>>;
+  readonly completeness?: Readonly<Record<string, unknown>>;
+  readonly cache_key?: string | null;
+  readonly dataset_revision?: string | null;
   readonly schema_version: "fullmag.magnetic_textures.v1";
   readonly result_id: string;
   readonly revision: string;
@@ -2957,9 +3029,11 @@ export interface TextureTrackPageQueryV2 {
   readonly t_max_s?: number;
   readonly limit?: number;
   readonly cursor?: string;
+  readonly offset?: number;
 }
 
 export interface TextureTrackPageResourceV2 {
+  readonly tracks?: readonly { readonly track_id: string; readonly object_id: string; readonly dominant_class: string }[];
   readonly result_id: string;
   readonly revision: string;
   readonly items: readonly TextureTrackSampleWireV2[];
@@ -3003,6 +3077,8 @@ export interface PptxUiCaptureAttachmentV2 {
 }
 
 export interface TopologicalPptxExportRequestV2 {
+  readonly expected_result_cache_key?: string | null;
+  readonly expected_dataset_revision?: string | null;
   readonly result_id?: string | null;
   readonly source?: TextureJobSourceSpecV2 | null;
   readonly run_id?: string | null;
@@ -3014,11 +3090,13 @@ export interface TopologicalPptxExportRequestV2 {
   readonly include_sections: readonly PptxReportSectionIdV2[];
   readonly selected_mode_ids?: readonly string[];
   readonly compare_run_ids?: readonly string[];
+  readonly comparison_result_ids?: readonly string[];
   readonly ui_capture_attachments?: readonly PptxUiCaptureAttachmentV2[];
   readonly title?: string | null;
 }
 
 export interface TopologicalPptxExportReceiptV2 {
+  readonly provenance_binding?: components["schemas"]["TopologicalPptxProvenanceBindingV2"] | null;
   readonly schema_version: "fullmag.topological_report_pptx.v1";
   readonly report_id: string;
   readonly download_path?: string;

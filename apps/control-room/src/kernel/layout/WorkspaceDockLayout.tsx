@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
 } from "react";
 import type {
@@ -32,6 +33,7 @@ import { SortableList } from "@/shared/ui/Sortable";
 import { SortableItem } from "@/shared/ui/Sortable.presentation";
 
 import { useKernel } from "../KernelContext";
+import { workspaceNavigation } from "./workspaceNavigation";
 import { AnalyzeLeftPanelHost } from "./AnalyzeLeftPanelHost";
 import { useAnalyzeShellState } from "./analyzeShellState";
 import { useBottomDockExpanded } from "./bottomDockPreference";
@@ -158,6 +160,10 @@ function SortableWorkspaceColumn({
   onHide?: () => void;
   onMove: (direction: -1 | 1) => void;
 }) {
+  const nav = workspaceNavigation(useKernel());
+  const restoringTree = useSyncExternalStore(
+    nav.subscribe, () => nav.getSnapshot().restore !== null, () => false,
+  );
   const onModeChange = useCallback(
     (nextMode: PanelMode) => changeMode(column.slotId, nextMode),
     [column.slotId, changeMode],
@@ -185,7 +191,7 @@ function SortableWorkspaceColumn({
             visible={visible}
             mode={mode}
             floatable={column.slotId !== "viewport-main"}
-            suspendWhenHidden={column.slotId !== "panel-right"}
+            suspendWhenHidden={column.slotId !== "panel-right" && !(restoringTree && column.slotId === "panel-left")}
             onModeChange={onModeChange}
             onHide={onHide}
             onMove={onMove}
@@ -238,7 +244,7 @@ export function WorkspaceDockLayout() {
   );
   const isAnalyze = isAnalyzeViewportModule(activeViewportId);
   const isLiveCharts = isLiveChartsViewportModule(activeViewportId);
-  const showAnalyzeLeftPanel = isAnalyze && leftDrawerView === "analyze-module";
+  const showAnalyzeLeftPanel = isAnalyze && leftDrawerView !== "explorer";
   const showLiveChartsLeftPanel =
     isLiveCharts && liveChartsLeftDrawerMode === "live-charts";
   const surfaceTone = workspaceSurfaceForViewportModule(activeViewportId);

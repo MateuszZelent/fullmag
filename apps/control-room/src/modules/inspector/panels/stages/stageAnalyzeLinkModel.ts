@@ -1,14 +1,12 @@
 import {
   buildActiveStudySourceId,
-  buildSavedStudyStageResultFieldRef,
+  buildSavedStudyResultTarget,
   derivedDatasetRegistry,
   hasStudyResultProjectsApi,
   loadSavedStudyStageResultIntoCache,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
   resolveStageAnalyzeTarget,
-  SAVED_STUDY_MAGNETIZATION_QUANTITY,
-  savedStudyStageResultIdentityKey,
   type ActiveResultFieldRef,
   type AnalyzeModuleId,
   type DerivedDatasetRegistry,
@@ -26,7 +24,14 @@ const STAGE_ANALYZE_MODULE_LABELS: Readonly<Record<string, string>> = {
   "analysis.resonance": "FMR & Resonance",
   "analysis.eigensolve": "Eigensolve",
   "analysis.hysteresis": "Hysteresis",
-  "analysis.postprocess": "Postprocess",
+  "analysis.fft-spectrum": "FFT Spectrum",
+  "analysis.time-traces": "Time Traces",
+  "analysis.space-time-fft": "Space-Time FFT",
+  "analysis.stft": "STFT / Wavelet",
+  "analysis.core-tracking": "Core Tracking",
+  "analysis.comparison": "Comparison",
+  "analysis.analytical-study": "Analytical Study",
+  "analysis.postprocess": "FFT Spectrum",
 };
 
 const TIME_DOMAIN_LIVE_CHART_STAGES = new Set<string>([
@@ -48,30 +53,7 @@ export function buildSavedStageResultAnalyzeInput(
     readonly activeResultFieldRef?: ActiveResultFieldRef;
   } = {},
 ): OpenAnalyzeForSourceInput {
-  const stageLabel = result.authored_stage_id ?? result.source.step_id;
-  const stageResultKey = savedStudyStageResultIdentityKey(result);
-  const fieldRef =
-    options.activeResultFieldRef ?? buildSavedStudyStageResultFieldRef(result);
-  return {
-    source: {
-      kind: "saved-run",
-      id: `saved-run:${result.source.run_id}:${stageResultKey}`,
-      runId: result.source.run_id,
-      projectId: result.project_id,
-      stageResultId: stageResultKey,
-      studyStageResult: structuredClone(result),
-      discretization: fieldRef.discretization === "fem" ? "fem" : "fdm",
-      label: `${stageLabel} · ${result.source.case_id} · ${result.source.run_id}`,
-    },
-    // Previewing a saved stage magnetization state always targets Postprocess
-    // with the selected saved state's published field reference — never a
-    // destination stage's eigenmodes/resonance module.
-    moduleId: "analysis.postprocess",
-    focus: { stageId: stageLabel },
-    viewSurface: "analyze-3d",
-    activeResultFieldRef: fieldRef,
-    availableSpatialQuantities: [SAVED_STUDY_MAGNETIZATION_QUANTITY],
-  };
+  return buildSavedStudyResultTarget(result, "analyze-3d", options.activeResultFieldRef);
 }
 
 export interface OpenStageResultInAnalyzeOptions {
@@ -120,6 +102,7 @@ export async function openStageResultInAnalyze(
   }
   await openAnalyzeForSource(input, {
     analysisContext: kernel.analysisContext,
+    analyzeWorkspace: kernel.analyzeWorkspace,
     api: kernel.api,
     layout: kernel.layout,
   });
@@ -152,6 +135,14 @@ export function buildStageLiveTelemetryAnalyzeAction(
   const runId = options.runId?.trim() || "current";
   const sessionId = options.sessionId?.trim() || "current";
   const stageId = stageModel.stageId ?? undefined;
+  const isRawTimeTrajectoryStage =
+    normalizedKind === "run" ||
+    normalizedKind === "llg" ||
+    normalizedKind === "relax" ||
+    normalizedKind === "save_state" ||
+    normalizedKind === "autosave" ||
+    normalizedKind === "table_autosave" ||
+    normalizedKind === "time_domain";
   return {
     input: {
       source: {
@@ -168,6 +159,10 @@ export function buildStageLiveTelemetryAnalyzeAction(
         status: sourceStatus,
         label: stageModel.label || stageId || "Active Study",
       },
+      openIntent: isRawTimeTrajectoryStage ? "open-source" : "open-result",
+      ...(!isRawTimeTrajectoryStage
+        ? { resultId: `${target.moduleId}:${stageId ?? normalizedKind}` }
+        : {}),
       moduleId: target.moduleId,
       ...(stageId ? { focus: { stageId } } : {}),
       ...(target.rightToolId ? { rightToolId: target.rightToolId } : {}),

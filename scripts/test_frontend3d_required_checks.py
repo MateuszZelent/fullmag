@@ -203,6 +203,7 @@ CONTRACT_SCOPES = frozenset(
         "accepted-control-cpu",
         "floquet-source-moments",
         "native-modal",
+        "fdm-cpu-mpi",
         "native-receipt",
         "floquet-modal-slepc",
         "generic-modal-slepc",
@@ -215,6 +216,7 @@ CONTRACT_SCOPES = frozenset(
 ADDITIONAL_MANUAL_SCOPES = {
     "rust-contracts": "rust",
     "native-modal-cabi-contract": "native-modal",
+    "fdm-cpu-mpi-contract": "fdm-cpu-mpi",
     "control-room-contracts": "browser",
     "browser-fixture-smoke": "browser",
     "inspector-actions-browser-smoke": "browser",

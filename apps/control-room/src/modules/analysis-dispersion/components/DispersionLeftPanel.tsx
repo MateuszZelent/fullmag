@@ -20,9 +20,34 @@ import {
   resolveDispersionBundle,
 } from "../dispersionModel";
 import { useDispersionSelector } from "../dispersionStore";
+import { useBlochJobSummary } from "../useFdmBloch";
 import { useScopedDispersionSpectra } from "../useDispersionSessionSync";
 
 export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const bloch = useBlochJobSummary();
+  if (bloch.job) {
+    return (
+      <div className="fm-bloch fm-bloch__content">
+        <div className="fm-bloch__line">
+          <strong>Dispersion</strong>
+          <Badge variant="accent">FDM Bloch</Badge>
+        </div>
+        <span className="fm-bloch__note">{bloch.request?.path ?? bloch.job.job_id}</span>
+        {bloch.bands ? (
+          <>
+            <strong>{bloch.bands.samples.map((sample) => sample.label).filter(Boolean).join(" – ")}</strong>
+            <span>{bloch.bands.modes.length} modes · {bloch.bands.samples.length} k-points</span>
+            <span>{bloch.bands.fMinGHz.toFixed(5)} – {bloch.bands.fMaxGHz.toFixed(5)} GHz</span>
+          </>
+        ) : <span>{bloch.job.message}</span>}
+        <AnalyzeCalculationRunsShelf moduleId="analysis.dispersion" syncCatalog={false} title="Other dispersion runs" />
+      </div>
+    );
+  }
+  return <DispersionSourcePanel />;
+}
+
+function DispersionSourcePanel(): JSX.Element {
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
   const analysisContext = useAnalysisContextStore();

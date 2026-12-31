@@ -35,6 +35,20 @@ This is not a second Fullmag product and not an FDM/FEM fork. It is one browser 
 23. `26-viewport-3d-surface-field-projection.md` - diagnostic projection modes for 3D surface shader coloring, including raw nodal, flat surface-face, and thickness-average views.
 24. `33-ui-glossary.md` - user-facing vocabulary (Universe/Airbox, Compute Study/Compute Fields/Run stage/Solve, Relax/Minimize), label rules, disabled reasons, empty-state CTAs and command feedback states.
 25. `34-export-3d-models.md` - shared 3D model export contract (`.glb`, `.gltf`, `.vtu`, `.pvd` / `.vtu.zip`) across Control Room (`apps/control-room/src/shared/export-3d`) and Python (`fullmag.export3d`).
+26. `35-topological-excitation-analysis-and-pptx-export.md` - magnetic textures data, monitoring, spectroscopy, and ECMA-376 `.pptx` provenance contracts (split into 6 modular Stage 3 plugins per `36-analyze-studio.md`).
+27. `36-analyze-studio.md` - Modular Analyze Studio (instances, 2-icon left rail, unified Inspector, Target Scope, Analytical Model Library, v2 persistence, and legacy migration).
+
+## Analyze Studio
+
+Start with [36 — Analyze Studio](36-analyze-studio.md) for the implemented
+modular workflow, module catalog, shared analytical models, Target Scope, and v2
+document persistence. The [migration plan and acceptance evidence matrix](../../architecture/analyze-studio-masterplan.md)
+tracks Stage 1A–4 verification results, explicit `unsupported` / `NOT VERIFIED`
+boundaries, and legacy evaluator retention rules.
+
+- [16 — Chart ownership](16-charts-analysis-module.md) separates Analyze, Live Charts and Quick Chart.
+- [32 — Hybrid A+B](32-results-analysis-feature-modules.md) documents the historical plugin baseline (monolithic `analysis.postprocess` retired from active UI in Stage 4; legacy IDs and `/v2/analysis/postprocessing/...` routes remain supported for read/migration).
+- [35 — Magnetic textures](35-topological-excitation-analysis-and-pptx-export.md) defines the texture data, monitoring and report contracts preserved across the 6 modular texture plugins.
 
 ## Authority
 

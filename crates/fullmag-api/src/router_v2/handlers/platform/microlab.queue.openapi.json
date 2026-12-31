@@ -26,6 +26,274 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
+                  "operation",
+                  "request_id",
+                  "task_id",
+                  "expected_attempt_id",
+                  "expected_slurm_job_id",
+                  "solve_id",
+                  "model"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "solve_cpu_mpi"
+                    ]
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "task_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt_id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+                  },
+                  "expected_slurm_job_id": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]{0,18}$"
+                  },
+                  "solve_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "model": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "schema",
+                      "engine",
+                      "cells",
+                      "spacing_m",
+                      "steps",
+                      "dt_s",
+                      "ms_a_m",
+                      "aex_j_m",
+                      "alpha",
+                      "gamma0_m_a_s",
+                      "m0",
+                      "field_a_m",
+                      "demag"
+                    ],
+                    "properties": {
+                      "schema": {
+                        "type": "string",
+                        "enum": [
+                          "fullmag.cpu_mpi.box.v1"
+                        ]
+                      },
+                      "engine": {
+                        "type": "string",
+                        "enum": [
+                          "fdm",
+                          "fem"
+                        ]
+                      },
+                      "cells": {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "items": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 512
+                        }
+                      },
+                      "spacing_m": {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "items": {
+                          "type": "number",
+                          "minimum": 1e-12,
+                          "maximum": 0.001
+                        }
+                      },
+                      "steps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100000
+                      },
+                      "dt_s": {
+                        "type": "number",
+                        "minimum": 1e-21,
+                        "maximum": 1e-09
+                      },
+                      "ms_a_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 100000000.0
+                      },
+                      "aex_j_m": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1e-06
+                      },
+                      "alpha": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 10
+                      },
+                      "gamma0_m_a_s": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 1000000000.0
+                      },
+                      "m0": {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "items": {
+                          "type": "number",
+                          "minimum": -1.0000000001,
+                          "maximum": 1.0000000001
+                        }
+                      },
+                      "field_a_m": {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "items": {
+                          "type": "number",
+                          "minimum": -1000000000.0,
+                          "maximum": 1000000000.0
+                        }
+                      },
+                      "demag": {
+                        "type": "boolean"
+                      }
+                    },
+                    "description": "Restricted regular box RK4; total cells <= 1048576 (FDM) or 131072 (FEM), unit m0 within 1e-10."
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "operation",
+                  "request_id",
+                  "task_id",
+                  "expected_attempt_id",
+                  "expected_slurm_job_id",
+                  "solve_id"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "status_cpu_mpi_solve"
+                    ]
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "task_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt_id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+                  },
+                  "expected_slurm_job_id": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]{0,18}$"
+                  },
+                  "solve_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["operation", "request_id", "duration_minutes", "spec"],
+                "properties": {
+                  "operation": {"type": "string", "enum": ["reserve_cpu_mpi"]},
+                  "request_id": {"type": "string", "format": "uuid"},
+                  "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
+                  "spec": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["mode", "partition", "allocation"],
+                    "properties": {
+                      "mode": {"type": "string", "enum": ["pcss_runner", "pcss_per_compute", "pcss_reserved", "headless", "remote-controlled", "remote", "pool"]},
+                      "project_id": {"type": ["integer", "null"], "minimum": 1, "description": "Only a personal Shared Runner can omit the project."},
+                      "partition": {"type": "string", "enum": ["standard", "proxima-cpu"]},
+                      "allocation": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["schema", "nodes", "ranks_per_node", "threads_per_rank", "memory_mib_per_node", "fabric"],
+                        "properties": {
+                          "schema": {"type": "string", "enum": ["fullmag.microlab.cpu_mpi.v1"]},
+                          "nodes": {"type": "integer", "minimum": 2, "maximum": 3},
+                          "ranks_per_node": {"type": "integer", "minimum": 1, "maximum": 2},
+                          "threads_per_rank": {"type": "integer", "minimum": 1, "maximum": 124},
+                          "memory_mib_per_node": {"type": "integer", "minimum": 24576, "maximum": 1048576, "multipleOf": 1024},
+                          "fabric": {"type": "string", "enum": ["infiniband_required"]}
+                        }
+                      },
+                      "max_workers": {"type": "integer", "minimum": 1, "maximum": 32, "description": "One except for independent workers in pool mode."},
+                      "num_gpus": {"type": "integer", "enum": [0]}
+                    }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["operation", "request_id"],
+                "properties": {"operation": {"type": "string", "enum": ["status_cpu_mpi"]}, "request_id": {"type": "string", "format": "uuid"}}
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["operation", "request_id", "task_id", "expected_attempt_id", "expected_slurm_job_id"],
+                "properties": {
+                  "operation": {"type": "string", "enum": ["release_cpu_mpi"]},
+                  "request_id": {"type": "string", "format": "uuid"},
+                  "task_id": {"type": "integer", "minimum": 1},
+                  "expected_attempt_id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                  "expected_slurm_job_id": {"type": ["string", "null"], "pattern": "^[1-9][0-9]{0,18}$"}
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["operation", "mode", "partition", "allocation"],
+                "properties": {
+                  "operation": { "type": "string", "enum": ["plan_cpu_mpi"] },
+                  "mode": { "type": "string", "enum": ["pcss_runner", "pcss_per_compute", "pcss_reserved", "headless", "remote-controlled", "remote", "pool"] },
+                  "project_id": { "type": ["integer", "null"], "minimum": 1, "description": "Only a personal Shared Runner can omit the project." },
+                  "partition": { "type": "string", "enum": ["standard", "proxima-cpu"] },
+                  "allocation": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["schema", "nodes", "ranks_per_node", "threads_per_rank", "memory_mib_per_node", "fabric"],
+                    "properties": {
+                      "schema": { "type": "string", "enum": ["fullmag.microlab.cpu_mpi.v1"] },
+                      "nodes": { "type": "integer", "minimum": 2, "maximum": 3 },
+                      "ranks_per_node": { "type": "integer", "minimum": 1, "maximum": 2 },
+                      "threads_per_rank": { "type": "integer", "minimum": 1, "maximum": 124 },
+                      "memory_mib_per_node": { "type": "integer", "minimum": 24576, "maximum": 1048576, "multipleOf": 1024 },
+                      "fabric": { "type": "string", "enum": ["infiniband_required"] }
+                    }
+                  },
+                  "max_workers": { "type": "integer", "minimum": 1, "maximum": 32, "description": "One except for independent workers in pool mode." },
+                  "num_gpus": { "type": "integer", "enum": [0] }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
                   "operation"
                 ],
                 "properties": {
@@ -252,6 +520,231 @@
                   "additionalProperties": false,
                   "required": [
                     "operation",
+                    "request_id",
+                    "task_id",
+                    "expected_attempt_id",
+                    "expected_slurm_job_id",
+                    "solve_id",
+                    "engine",
+                    "state",
+                    "nodes",
+                    "ranks",
+                    "summary"
+                  ],
+                  "properties": {
+                    "operation": {
+                      "type": "string",
+                      "enum": [
+                        "solve_cpu_mpi",
+                        "status_cpu_mpi_solve"
+                      ]
+                    },
+                    "request_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "task_id": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "expected_attempt_id": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+                    },
+                    "expected_slurm_job_id": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,18}$"
+                    },
+                    "solve_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "engine": {
+                      "type": "string",
+                      "enum": [
+                        "fdm",
+                        "fem"
+                      ]
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "running",
+                        "succeeded",
+                        "failed"
+                      ]
+                    },
+                    "nodes": {
+                      "type": "integer",
+                      "minimum": 2,
+                      "maximum": 3
+                    },
+                    "ranks": {
+                      "type": "integer",
+                      "minimum": 2,
+                      "maximum": 6
+                    },
+                    "summary": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "steps",
+                            "time_s",
+                            "solve_seconds",
+                            "peak_rss_kib",
+                            "energy_j",
+                            "mean_m",
+                            "max_unit_error"
+                          ],
+                          "properties": {
+                            "steps": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 100000
+                            },
+                            "time_s": {
+                              "type": "number",
+                              "exclusiveMinimum": 0
+                            },
+                            "solve_seconds": {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            "peak_rss_kib": {
+                              "type": "integer",
+                              "minimum": 1
+                            },
+                            "energy_j": {
+                              "type": "number"
+                            },
+                            "mean_m": {
+                              "type": "array",
+                              "minItems": 3,
+                              "maxItems": 3,
+                              "items": {
+                                "type": "number",
+                                "minimum": -1.000001,
+                                "maximum": 1.000001
+                              }
+                            },
+                            "max_unit_error": {
+                              "type": "number",
+                              "minimum": 0
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "description": "Summary is present only for succeeded solves; it contains the total energy and maximum worker RSS."
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["operation", "request_id", "duration_minutes", "spec", "allocation_sha256", "can_submit", "reservations"],
+                  "properties": {
+                    "operation": {"type": "string", "enum": ["reserve_cpu_mpi", "status_cpu_mpi", "release_cpu_mpi"]},
+                    "request_id": {"type": "string", "format": "uuid"},
+                    "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
+                    "spec": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["mode", "partition", "allocation"],
+                      "properties": {
+                        "mode": {"type": "string", "enum": ["pcss_runner", "pcss_per_compute", "pcss_reserved", "headless", "remote-controlled", "remote", "pool"]},
+                        "project_id": {"type": ["integer", "null"], "minimum": 1, "description": "Only a personal Shared Runner can omit the project."},
+                        "partition": {"type": "string", "enum": ["standard", "proxima-cpu"]},
+                        "allocation": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["schema", "nodes", "ranks_per_node", "threads_per_rank", "memory_mib_per_node", "fabric"],
+                          "properties": {
+                            "schema": {"type": "string", "enum": ["fullmag.microlab.cpu_mpi.v1"]},
+                            "nodes": {"type": "integer", "minimum": 2, "maximum": 3},
+                            "ranks_per_node": {"type": "integer", "minimum": 1, "maximum": 2},
+                            "threads_per_rank": {"type": "integer", "minimum": 1, "maximum": 124},
+                            "memory_mib_per_node": {"type": "integer", "minimum": 24576, "maximum": 1048576, "multipleOf": 1024},
+                            "fabric": {"type": "string", "enum": ["infiniband_required"]}
+                          }
+                        },
+                        "max_workers": {"type": "integer", "minimum": 1, "maximum": 32, "description": "One except for independent workers in pool mode."},
+                        "num_gpus": {"type": "integer", "enum": [0]}
+                      }
+                    },
+                    "allocation_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                    "can_submit": {"type": "boolean", "enum": [false]},
+                    "reservations": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 32,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["task_id", "attempt_id", "slurm_job_id", "status", "control_host", "allocated_hosts"],
+                        "properties": {
+                          "task_id": {"type": "integer", "minimum": 1},
+                          "attempt_id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                          "slurm_job_id": {"type": ["string", "null"], "pattern": "^[1-9][0-9]{0,18}$"},
+                          "status": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                          "control_host": {"type": ["string", "null"]},
+                          "allocated_hosts": {"type": "array", "maxItems": 3, "items": {"type": "string"}}
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["operation", "mode", "project_id", "partition", "allocation", "max_workers", "budget", "allocation_sha256", "can_submit", "reasons"],
+                  "properties": {
+                    "operation": { "type": "string", "enum": ["plan_cpu_mpi"] },
+                    "mode": { "type": "string", "enum": ["pcss_runner", "pcss_per_compute", "pcss_reserved", "headless", "remote-controlled", "remote", "pool"] },
+                    "project_id": { "type": ["integer", "null"], "minimum": 1, "description": "Only a personal Shared Runner can omit the project." },
+                    "partition": { "type": "string", "enum": ["standard", "proxima-cpu"] },
+                    "allocation": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["schema", "nodes", "ranks_per_node", "threads_per_rank", "memory_mib_per_node", "fabric"],
+                      "properties": {
+                        "schema": { "type": "string", "enum": ["fullmag.microlab.cpu_mpi.v1"] },
+                        "nodes": { "type": "integer", "minimum": 2, "maximum": 3 },
+                        "ranks_per_node": { "type": "integer", "minimum": 1, "maximum": 2 },
+                        "threads_per_rank": { "type": "integer", "minimum": 1, "maximum": 124 },
+                        "memory_mib_per_node": { "type": "integer", "minimum": 24576, "maximum": 1048576, "multipleOf": 1024 },
+                        "fabric": { "type": "string", "enum": ["infiniband_required"] }
+                      }
+                    },
+                    "max_workers": { "type": "integer", "minimum": 1, "maximum": 32, "description": "One except for independent workers in pool mode." },
+                    "budget": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["ranks", "solver_cpus", "allocated_cpus", "allocated_cpus_per_node", "memory_mib", "slurm_cpus_per_task", "concurrent_nodes"],
+                      "properties": {
+                        "ranks": { "type": "integer", "minimum": 2, "maximum": 6 },
+                        "solver_cpus": { "type": "integer", "minimum": 12, "maximum": 372 },
+                        "allocated_cpus": { "type": "integer", "minimum": 20, "maximum": 384 },
+                        "allocated_cpus_per_node": { "type": "integer", "minimum": 10, "maximum": 128 },
+                        "memory_mib": { "type": "integer", "minimum": 49152, "maximum": 3145728 },
+                        "slurm_cpus_per_task": { "type": "integer", "minimum": 5, "maximum": 128 },
+                        "concurrent_nodes": { "type": "integer", "minimum": 2, "maximum": 96 }
+                      }
+                    },
+                    "allocation_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+                    "can_submit": { "type": "boolean", "enum": [false] },
+                    "reasons": { "type": "array", "minItems": 1, "maxItems": 1, "items": { "type": "string", "enum": ["MPI_RUNTIME_UNQUALIFIED"] } }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "operation",
                     "projects",
                     "workers",
                     "enabled"
@@ -314,6 +807,13 @@
                     },
                     "enabled": {
                       "type": "boolean"
+                    },
+                    "cpu_mpi_max_nodes": { "type": "integer", "minimum": 0, "description": "Per-owner node ceiling for explicit CPU reservations. Zero disables new requests." },
+                    "cpu_mpi_box_solve_enabled": { "type": "boolean", "description": "Enables restricted Box RK4 submissions to an existing CPU MPI reservation." },
+                    "cpu_mpi_open_requests": {
+                      "type": "array", "maxItems": 100, "uniqueItems": true,
+                      "items": { "type": "string", "format": "uuid" },
+                      "description": "Open CPU MPI reservation requests owned by the current account, newest first."
                     },
                     "temporary_engine_protocol": {
                       "type": "integer",

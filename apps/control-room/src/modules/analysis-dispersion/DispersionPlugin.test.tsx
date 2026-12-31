@@ -213,6 +213,30 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     expect(store.get().focus?.kRadPerM).toEqual([1.2e6, 2.4e6]);
   });
 
+  it("reads square and folded S(k,f) arrays in the native frequency-major order", () => {
+    const registry = createDerivedDatasetRegistry();
+    const sourceId = "file:square";
+    const map = { shape: [3, 3], values: [0, 0, 0, 0, 0, 1, 0, 0, 0] };
+    const ds = registry.register({
+      cacheKey: "square", label: "Wave", parentSourceId: sourceId, parentSourceKind: "standalone-file",
+      datasetKind: "dsf_1d", recipe: makeBaseRecipe("dispersion_1d"),
+      payload: {
+        operation: "dispersion_1d", frequencies_hz: [0, 2e9, 4e9], k_axis_rad_per_m: [-1e6, 0, 1e6],
+        heatmap_2d: map, folded_k_axis_rad_per_m: [-1e6, 0, 1e6], folded_heatmap_2d: map,
+      },
+    });
+    const data = resolveDispersionBundle({
+      activeSource: { kind: "standalone-file", id: sourceId, path: "wave.zarr", format: "zarr_v2", label: "Wave" },
+      activeDerivedDatasetId: ds.id, registry, material: { ...DEFAULT_DISPERSION_MATERIAL },
+      uiRegime: "dipolar_de_bv", analyticOverlayEnabled: false, showPssw: false, f0GHz: null,
+      pathKind: "de", angleDeg: 0, surfaceGridSize: 20, ifcGridSize: 24,
+    });
+    for (const heatmap of [data.simulated1DHeatmap, data.simulated1DFoldedHeatmap]) {
+      expect(heatmap?.values[2 * 3 + 1]).toBe(1);
+      expect(heatmap?.values[1 * 3 + 2]).toBe(0);
+    }
+  });
+
   it("projects 1D simulated S(k,f) ridge points onto ANALYTIC MODEL and consumes dsf_3d simulated 2D grids immediately", () => {
     const registry = createDerivedDatasetRegistry();
     const sourceId = "standalone-file:py-film";

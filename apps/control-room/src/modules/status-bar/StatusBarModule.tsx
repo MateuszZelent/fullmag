@@ -39,8 +39,9 @@ import { useRealtimeConnection } from "@/kernel/realtime/useRealtimeConnection";
 import {
   formatRuntimeStateLabel,
   resolveEffectiveRuntimeState,
-  resolveRuntimeUserSolvePhase,
+  formatRuntimeUserSolvePhaseLabel,
 } from "@/kernel/runtime/runtimeStateDisplay";
+import { useRuntimeUserSolvePhase } from "@/kernel/runtime/useRuntimeUserSolvePhase";
 import { Button } from "@/shared/ui/Button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/shared/ui/Popover";
 import {
@@ -230,6 +231,16 @@ export default function StatusBarModule() {
     (status) => status.data?.gpu_reservation ?? null,
     { enabled: liveEnabled },
   );
+  const authoredLane = useSessionStatusSelector(
+    (status) => status.data?.capabilities?.active_lane?.authored ?? null,
+    {
+      enabled: liveEnabled,
+      isEqual: (prev, next) =>
+        prev?.backend === next?.backend &&
+        prev?.device === next?.device &&
+        prev?.precision === next?.precision,
+    },
+  );
   const method = useSessionStatusSelector(
     (status) => buildStatusBarMethodModel(status.data),
     {
@@ -253,19 +264,20 @@ export default function StatusBarModule() {
     detailedRuntimeState: mounted ? solverStatus.data?.runtime_state : null,
     sessionSolverState: mounted ? solverState : null,
   });
-  const userSolvePhase = mounted
-    ? resolveRuntimeUserSolvePhase({
-        detailedRuntimeState: solverStatus.data?.runtime_state,
-        runStatus: currentRun.data?.status,
-        runStatusReason: currentRun.data?.status_reason,
-        sessionSolverState: solverState,
-      })
-    : null;
+  const userSolvePhase = useRuntimeUserSolvePhase(
+    liveEnabled ? {
+      detailedRuntimeState: solverStatus.data?.runtime_state,
+      runStatus: currentRun.data?.status,
+      runStatusReason: currentRun.data?.status_reason,
+      sessionSolverState: solverState,
+    } : null,
+  );
   const engine = buildStatusBarEngineModel(
     mounted ? currentRun.data : null,
     mounted ? runtimeState : null,
     userSolvePhase,
     mounted ? gpuReservation : null,
+    mounted ? authoredLane : null,
   );
   const compactExecution = buildStatusBarCompactExecutionModel(engine, method);
   const apiErrorDetails = useMemo(() => {
@@ -363,9 +375,9 @@ export default function StatusBarModule() {
     );
   }
 
-  const sessionState = mounted
-    ? formatRuntimeStateLabel(runtimeState, sessionResourceStatus)
-    : "loading";
+  const sessionState = userSolvePhase && userSolvePhase !== "awaiting_user_solve"
+    ? formatRuntimeUserSolvePhaseLabel(userSolvePhase)
+    : mounted ? formatRuntimeStateLabel(runtimeState, sessionResourceStatus) : "loading";
   const sessionName = mounted
     ? readString(sessionStatusName, "session unavailable")
     : "—";
@@ -378,7 +390,9 @@ export default function StatusBarModule() {
     domainGenerationId: mounted ? domainGenerationId : null,
     manifestSourceSceneRevision: mounted
       ? (femMeshActive
-          ? (meshManifest.data?.source_scene_revision ?? domainSourceSceneRevision)
+          ? (meshManifest.data?.validated_for_scene_revision ??
+              meshManifest.data?.source_scene_revision ??
+              domainSourceSceneRevision)
           : domainSourceSceneRevision)
       : null,
     meshBuildRevision: mounted ? meshBuildRevision : null,

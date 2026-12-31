@@ -4,9 +4,11 @@ import { join, relative } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  BUILTIN_ANALYZE_MODULE_DEFINITIONS,
   CORE_ANALYZE_MODULE_MANIFESTS,
   createAnalyzeModuleRegistry,
 } from "./analyzeModuleRegistry";
+import { buildLeftRailZones } from "../layout/WorkspaceSideRail.model";
 import type {
   AnalyzeModuleManifest,
   AnalyzeModulePlugin,
@@ -32,10 +34,30 @@ const CORE_PLUGIN_DIRS = [
   "analysis-postprocess",
 ] as const;
 
+const MODULAR_PLUGIN_DIRS = [
+  "analysis-fft",
+  "analysis-analytical-study",
+  "analysis-comparison",
+  "analysis-time-traces",
+  "analysis-space-time-fft",
+  "analysis-stft",
+  "analysis-linewidth-damping",
+  "analysis-sweep-map",
+  "analysis-mode-overlap",
+  "analysis-mfm-lift-scan",
+  "analysis-core-tracking",
+  "analysis-topological-charge",
+  "analysis-texture-lattice",
+  "analysis-waveguide-transport",
+  "analysis-topological-modes",
+  "analysis-report-export",
+] as const;
+
 const ALL_ANALYSIS_MODULE_DIRS = [
   "analysis-plots",
   "analysis-time-domain",
   ...CORE_PLUGIN_DIRS,
+  ...MODULAR_PLUGIN_DIRS,
 ] as const;
 
 function collectProductionSourceFiles(dir: string): string[] {
@@ -84,7 +106,7 @@ describe("Analyze Studio modularity and shell architecture boundaries", () => {
     for (const filePath of files) {
       const source = readFileSync(filePath, "utf8");
       for (const spec of extractModuleSpecifiers(source)) {
-        for (const pluginDir of CORE_PLUGIN_DIRS) {
+        for (const pluginDir of [...CORE_PLUGIN_DIRS, ...MODULAR_PLUGIN_DIRS]) {
           if (
             spec === `@/modules/${pluginDir}` ||
             spec.startsWith(`@/modules/${pluginDir}/`) ||
@@ -100,10 +122,10 @@ describe("Analyze Studio modularity and shell architecture boundaries", () => {
     expect(violations).toEqual([]);
   });
 
-  it("forbids cross-plugin imports between the 6 core plugins and back-edges to modules/analysis-plots", () => {
+  it("forbids cross-plugin imports across ALL legacy and Stage 1D–3 modular analysis plugins and back-edges to modules/analysis-plots", () => {
     const violations: string[] = [];
 
-    for (const pluginDir of CORE_PLUGIN_DIRS) {
+    for (const pluginDir of [...CORE_PLUGIN_DIRS, ...MODULAR_PLUGIN_DIRS]) {
       const dirPath = join(modulesRoot, pluginDir);
       const files = collectProductionSourceFiles(dirPath);
       expect(files.length, `${pluginDir} should contain production files`).toBeGreaterThan(0);
@@ -157,8 +179,10 @@ describe("Analyze Studio modularity and shell architecture boundaries", () => {
       "analysis.hysteresis",
       "analysis.time-tables",
       "analysis.magnetic-textures",
-      "analysis.postprocess",
     ]);
+    expect(CORE_ANALYZE_MODULE_MANIFESTS.map((m) => m.id)).not.toContain(
+      "analysis.postprocess",
+    );
   });
 
   it("keeps ViewportTabHost CURATED_SPLIT_PRESETS strictly Live-only and enforces the 1-WebGL-context budget", () => {
@@ -272,5 +296,67 @@ describe("Analyze Studio modularity and shell architecture boundaries", () => {
 
     unregister();
     expect(registry.getManifest("analysis.mock-test")).toBeUndefined();
+  });
+
+  it("registers all Stage 1D–3 modular AnalyzeModuleDefinitions with unique orders and NEVER expands the fixed 2-icon Analyze left rail", () => {
+    const ids = BUILTIN_ANALYZE_MODULE_DEFINITIONS.map((d) => d.id);
+    const orders = BUILTIN_ANALYZE_MODULE_DEFINITIONS.map((d) => d.order);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(new Set(orders).size).toBe(orders.length);
+
+    // Stage 4 cutover: monolithic analysis.postprocess & transitional bridges are retired.
+    expect(ids).not.toContain("analysis.postprocess");
+    expect(BUILTIN_ANALYZE_MODULE_DEFINITIONS.some((d) => d.isLegacyBridge)).toBe(false);
+
+    for (const expectedId of [
+      "analysis.fft-spectrum",
+      "analysis.analytical-study",
+      "analysis.comparison",
+      "analysis.time-traces",
+      "analysis.space-time-fft",
+      "analysis.stft",
+      "analysis.linewidth-damping",
+      "analysis.sweep-map",
+      "analysis.mode-overlap",
+      "analysis.mfm-lift-scan",
+      "analysis.core-tracking",
+      "analysis.topological-charge",
+      "analysis.texture-lattice",
+      "analysis.waveguide-transport",
+      "analysis.topological-modes",
+      "analysis.report-export",
+    ] as const) {
+      expect(ids).toContain(expectedId);
+    }
+
+    // Left rail Zone 2 in Analyze has strictly 2 fixed Mauve icons regardless of catalog size
+    const zones = buildLeftRailZones({
+      isAnalyze: true,
+      sessionMode: "live-session",
+      explorerTabs: [
+        { id: "model", label: "Model" },
+        { id: "jobs", label: "Jobs" },
+        { id: "diagnostics", label: "Diagnostics" },
+        { id: "errors", label: "Errors" },
+      ],
+      activeExplorerTab: "model",
+      leftDrawerView: "analyze-tree",
+      sessionErrorCount: 0,
+    });
+    expect(zones.zone2.map((item) => item.id)).toEqual(["analyze-tree", "analyze-catalog"]);
+    expect(zones.zone2.every((item) => item.tone === "mauve")).toBe(true);
+    expect(zones.showAnalyzeAddPopover).toBe(false);
+
+    // Regression: getManifest(id) must return a referentially stable cached object for
+    // every built-in AnalyzeModuleDefinition so useSyncExternalStore never loops.
+    const defaultRegistry = createAnalyzeModuleRegistry();
+    for (const def of BUILTIN_ANALYZE_MODULE_DEFINITIONS) {
+      const first = defaultRegistry.getManifest(def.id);
+      const second = defaultRegistry.getManifest(def.id);
+      expect(first, `manifest missing for ${def.id}`).toBeDefined();
+      expect(Object.is(first, second), `getManifest(${def.id}) must be referentially stable`).toBe(
+        true,
+      );
+    }
   });
 });

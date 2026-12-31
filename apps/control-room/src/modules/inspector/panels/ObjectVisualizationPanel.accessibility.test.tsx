@@ -1,4 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
+import { femMeshReadinessLabel } from "./ObjectVisualizationPanelModel";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -27,6 +28,14 @@ import {
 } from "./ObjectVisualizationPanelAccessibility";
 
 describe("ObjectVisualizationPanel accessibility controls", () => {
+  it("distinguishes a settled empty FEM manifest from an in-flight request after CAD import", () => {
+    expect(femMeshReadinessLabel("ready", false, 1)).toBe("Not published");
+    expect(femMeshReadinessLabel("idle", false, 1)).toBe("Not published");
+    expect(femMeshReadinessLabel("loading", false, 1)).toBe("Loading");
+    expect(femMeshReadinessLabel("ready", true, 1)).toBe("Ready");
+    expect(femMeshReadinessLabel("error", false, 1)).toBe("Unavailable");
+  });
+
   it("renders one Airbox master control without duplicate geometry toggles", () => {
     const html = renderToStaticMarkup(
       <VisualizationDisplayPassesSection

@@ -627,6 +627,7 @@ fn validate_scene_document_with_mode(
     }
     validate_scene_field_drives(scene, &object_ids)?;
     validate_scene_planar_monitors(scene, &object_ids)?;
+    validate_scene_texture_monitors(scene, &object_ids)?;
     validate_scene_postprocessing_definitions(scene)?;
     validate_scene_magnetization_constraints(scene, &object_ids)?;
 
@@ -1176,9 +1177,9 @@ fn validate_requested_layered_mesh(
         )));
     }
     if let Some(topology) = mesh.topology.as_deref() {
-        if !matches!(topology, "tetrahedral" | "prismatic") {
+        if !matches!(topology, "tetrahedral" | "prismatic" | "hexahedral") {
             return Err(SceneDocumentValidationError::new(format!(
-                "{path}.topology must be 'tetrahedral' or 'prismatic'"
+                "{path}.topology must be 'tetrahedral', 'prismatic', or 'hexahedral'"
             )));
         }
     }
@@ -1197,9 +1198,12 @@ fn validate_requested_layered_mesh(
         }
     }
     if let Some(transition) = mesh.transition_policy.as_deref() {
-        if !matches!(transition, "pyramid_to_tetrahedra" | "pure_prism" | "reject") {
+        if !matches!(
+            transition,
+            "pyramid_to_tetrahedra" | "pure_prism" | "pure_hex" | "reject"
+        ) {
             return Err(SceneDocumentValidationError::new(format!(
-                "{path}.transition_policy must be 'pyramid_to_tetrahedra', 'pure_prism', or 'reject'"
+                "{path}.transition_policy must be 'pyramid_to_tetrahedra', 'pure_prism', 'pure_hex', or 'reject'"
             )));
         }
     }
@@ -1299,7 +1303,14 @@ fn validate_requested_layered_mesh(
         )));
     }
 
-    if mesh.element_family.as_deref() == Some("hex") {
+    if mesh.element_family.as_deref() == Some("hex")
+        || mesh.topology.as_deref() == Some("hexahedral")
+    {
+        if mesh.order.is_some_and(|order| order != 1) {
+            return Err(SceneDocumentValidationError::new(format!(
+                "{path} hexahedral mesh supports order=1 only"
+            )));
+        }
         if mesh.mesh_strategy.as_deref() != Some("swept_hex") {
             return Err(SceneDocumentValidationError::new(format!(
                 "{path} hex element family requires mesh_strategy='swept_hex'"
@@ -1310,11 +1321,19 @@ fn validate_requested_layered_mesh(
                 "{path} hex element family requires quadrilateral source faces"
             )));
         }
-        if let Some(transition @ ("pyramid_to_tetrahedra" | "pure_prism")) =
-            mesh.transition_policy.as_deref()
-        {
+        if let Some(transition @ "pure_prism") = mesh.transition_policy.as_deref() {
             return Err(SceneDocumentValidationError::new(format!(
                 "{path} hex element family contradicts {transition} transition"
+            )));
+        }
+        if mesh.topology.as_deref() == Some("hexahedral")
+            && !matches!(
+                mesh.transition_policy.as_deref(),
+                Some("pure_hex" | "pyramid_to_tetrahedra")
+            )
+        {
+            return Err(SceneDocumentValidationError::new(format!(
+                "{path} explicit hexahedral topology requires pure_hex or pyramid_to_tetrahedra transition"
             )));
         }
     }
@@ -1352,6 +1371,48 @@ fn validate_requested_layered_mesh(
                 missing.join(", ")
             )));
         }
+    }
+
+    if mesh
+        .boundary_layer_count
+        .is_some_and(|count| count < 1)
+    {
+        return Err(SceneDocumentValidationError::new(format!(
+            "{path}.boundary_layer_count must be >= 1"
+        )));
+    }
+    if mesh
+        .boundary_layer_stretching
+        .is_some_and(|stretching| !stretching.is_finite() || stretching <= 0.0)
+    {
+        return Err(SceneDocumentValidationError::new(format!(
+            "{path}.boundary_layer_stretching must be a positive finite number"
+        )));
+    }
+    let thickness = mesh
+        .boundary_layer_thickness
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let has_boundary_layer_spec = mesh.boundary_layer_count.is_some() || thickness.is_some();
+    if has_boundary_layer_spec
+        && (mesh.boundary_layer_count.is_none()
+            || !thickness
+                .and_then(|value| value.parse::<f64>().ok())
+                .is_some_and(|value| value.is_finite() && value > 0.0))
+    {
+        return Err(SceneDocumentValidationError::new(format!(
+            "{path}.boundary_layer requires both a count and a finite positive thickness"
+        )));
+    }
+    let has_boundary_layer_targets = !mesh.boundary_layer_target_surface_selectors.is_empty()
+        || !mesh.boundary_layer_target_surface_tags.is_empty()
+        || !mesh.boundary_layer_target_curve_selectors.is_empty()
+        || !mesh.boundary_layer_target_curve_tags.is_empty();
+    if has_boundary_layer_spec && !has_boundary_layer_targets {
+        return Err(SceneDocumentValidationError::new(format!(
+            "{path}.boundary_layer requires at least one target surface/curve tag or selector"
+        )));
     }
     Ok(())
 }
@@ -1408,16 +1469,480 @@ fn validate_scene_planar_monitors(
     Ok(())
 }
 
-/// User-created Results nodes (ADR 0054): stable ids, module ownership, a
-/// published data identity, and parents that exist and are not cyclic.
+fn validate_scene_texture_monitors(
+    scene: &SceneDocument,
+    object_ids: &BTreeSet<String>,
+) -> Result<(), SceneDocumentValidationError> {
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for (index, monitor) in scene.monitors.textures.iter().enumerate() {
+        let label = format!("monitors.textures[{index}]");
+        let mut errors = Vec::new();
+        monitor.validate_structural(&label, &mut errors);
+        if !ids.insert(monitor.monitor_id.as_str()) || !names.insert(monitor.name.as_str()) {
+            errors.push(format!("{label} id and name must be unique"));
+        }
+        if let Some(object_id) = &monitor.object_id {
+            if !object_ids.contains(object_id) {
+                errors.push(format!("{label} target object '{object_id}' does not exist"));
+            }
+            if let Some(region_id) = &monitor.support.region_id {
+                let found = scene.objects.iter().any(|object| {
+                    object.id == *object_id
+                        && object.regions.iter().any(|region| region.region_id == *region_id)
+                });
+                if !found {
+                    errors.push(format!("{label} target region '{object_id}/{region_id}' does not exist"));
+                }
+            }
+        } else if monitor.support.region_id.is_some() {
+            errors.push(format!("{label} support.region_id requires object_id"));
+        }
+        if !errors.is_empty() {
+            return Err(SceneDocumentValidationError::new(errors.join("; ")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_non_empty_id(
+    value: Option<&str>,
+    field_context: &str,
+) -> Result<(), SceneDocumentValidationError> {
+    if let Some(raw) = value {
+        if raw.trim().is_empty() {
+            return Err(SceneDocumentValidationError::new(format!(
+                "{field_context} must be non-empty when present"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn non_empty_str_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    for key in keys {
+        if let Some(val) = obj.get(*key).and_then(Value::as_str) {
+            if !val.trim().is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn has_valid_pin_provenance(obj: &serde_json::Map<String, Value>) -> bool {
+    if non_empty_str_field(obj, &["model_id", "modelId"]).is_some()
+        && non_empty_str_field(obj, &["model_version", "modelVersion"]).is_some()
+    {
+        return true;
+    }
+    if let Some(prov) = obj.get("provenance").and_then(Value::as_object) {
+        return non_empty_str_field(prov, &["model_id", "modelId"]).is_some()
+            && non_empty_str_field(prov, &["model_version", "modelVersion"]).is_some();
+    }
+    false
+}
+
+fn has_valid_pin_payload_or_artifact(obj: &serde_json::Map<String, Value>) -> bool {
+    // 1. Embedded non-empty evaluated values object (e.g. `evaluated_data` / `evaluatedData`).
+    for key in ["evaluated_data", "evaluatedData"] {
+        if let Some(map) = obj.get(key).and_then(Value::as_object) {
+            if !map.is_empty() {
+                return true;
+            }
+        }
+    }
+    // 2. Embedded non-empty array payload (`branches`, `grids`, `values`, `points`).
+    for key in ["branches", "grids", "values", "points"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            if !arr.is_empty() {
+                return true;
+            }
+        }
+    }
+    // 3. Embedded finite scalar measurement (`f0_hz`, `f0Hz`, `value_si`, `valueSi`).
+    for key in ["f0_hz", "f0Hz", "value_si", "valueSi"] {
+        if let Some(num) = obj.get(key).and_then(Value::as_f64) {
+            if num.is_finite() {
+                return true;
+            }
+        }
+    }
+    // 4. Durable external artifact reference with integrity hash (`artifact_path` + `sha256`).
+    let has_artifact_path =
+        non_empty_str_field(obj, &["artifact_path", "artifactPath"]).is_some();
+    let has_integrity_hash =
+        non_empty_str_field(obj, &["sha256", "artifact_sha256", "artifactSha256"]).is_some();
+    has_artifact_path && has_integrity_hash
+}
+
+/// Validates one analytical reference binding (`link`, `copy`, or `pin`) for
+/// strict payload mutual exclusion, stable identity fields, and `pin` integrity.
+pub fn validate_analytical_reference_binding(
+    binding: &crate::SceneAnalyticalReferenceBinding,
+    ref_ctx: &str,
+) -> Result<(), SceneDocumentValidationError> {
+    if binding.reference_id.trim().is_empty() {
+        return Err(SceneDocumentValidationError::new(format!(
+            "{ref_ctx}.reference_id must be non-empty"
+        )));
+    }
+    for (field, val) in [
+        ("role", binding.role.as_deref()),
+        ("quantity_id", binding.quantity_id.as_deref()),
+        ("branch_id", binding.branch_id.as_deref()),
+        ("mode_id", binding.mode_id.as_deref()),
+        ("sample_id", binding.sample_id.as_deref()),
+        ("item_id", binding.item_id.as_deref()),
+    ] {
+        validate_optional_non_empty_id(val, &format!("{ref_ctx}.{field}"))?;
+    }
+    match binding.binding_mode.as_str() {
+        "link" => {
+            if !binding
+                .target_model_instance_id
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx}.target_model_instance_id is required for link bindings"
+                )));
+            }
+            if !binding.copied_config.is_null() || !binding.pinned_snapshot.is_null() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx} link binding must not include copied_config or pinned_snapshot"
+                )));
+            }
+        }
+        "copy" => {
+            let Some(copied_obj) = binding.copied_config.as_object() else {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx}.copied_config must be an object for copy bindings"
+                )));
+            };
+            if non_empty_str_field(copied_obj, &["model_id", "modelId"]).is_none() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx}.copied_config must include a non-empty model_id"
+                )));
+            }
+            if binding.target_model_instance_id.is_some() || !binding.pinned_snapshot.is_null() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx} copy binding must not include target_model_instance_id or pinned_snapshot"
+                )));
+            }
+        }
+        "pin" => {
+            let Some(pin_obj) = binding.pinned_snapshot.as_object() else {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx}.pinned_snapshot must be an object for pin bindings"
+                )));
+            };
+            if binding.target_model_instance_id.is_some() || !binding.copied_config.is_null() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx} pin binding must not include target_model_instance_id or copied_config"
+                )));
+            }
+            if !has_valid_pin_provenance(pin_obj) {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx}.pinned_snapshot must declare model_id and model_version (top-level or under provenance)"
+                )));
+            }
+            if !has_valid_pin_payload_or_artifact(pin_obj) {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx}.pinned_snapshot must carry evaluated values or an integrity-checked artifact reference"
+                )));
+            }
+        }
+        other => {
+            return Err(SceneDocumentValidationError::new(format!(
+                "{ref_ctx}.binding_mode '{other}' must be one of link, copy, pin"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates v1 `data_ref` and v2 `input_refs` (and optional `record_role`) for
+/// structural validity and rejects conflicting v1/v2 representations (spec 36 §8).
+pub fn validate_postprocessing_data_ref_and_inputs(
+    record_role: Option<&str>,
+    data_ref: Option<&crate::ScenePostprocessingDataRef>,
+    input_refs: &[crate::SceneAnalysisInputRef],
+    context: &str,
+) -> Result<(), SceneDocumentValidationError> {
+    if let Some(role) = record_role {
+        if !matches!(
+            role,
+            "analysis_instance" | "analytical_model_instance" | "analysis_folder"
+        ) {
+            return Err(SceneDocumentValidationError::new(format!(
+                "{context}.record_role '{role}' must be one of analysis_instance, analytical_model_instance, analysis_folder"
+            )));
+        }
+        if matches!(role, "analysis_folder" | "analytical_model_instance") {
+            if data_ref.is_some() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{context} conflicting v1/v2 fields: {role} must not carry data_ref"
+                )));
+            }
+            if !input_refs.is_empty() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{context} {role} must not declare input_refs"
+                )));
+            }
+        }
+    }
+
+    if let Some(dr) = data_ref {
+        for (field, value) in [
+            ("data_ref.run_id", &dr.run_id),
+            ("data_ref.dataset_id", &dr.dataset_id),
+            ("data_ref.dataset_revision", &dr.dataset_revision),
+        ] {
+            if value.trim().is_empty() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{context} {field} must be non-empty"
+                )));
+            }
+        }
+        for (field, value) in [
+            ("data_ref.sample_id", dr.sample_id.as_deref()),
+            ("data_ref.item_id", dr.item_id.as_deref()),
+            ("data_ref.branch_id", dr.branch_id.as_deref()),
+            ("data_ref.field_id", dr.field_id.as_deref()),
+            ("data_ref.mode_id", dr.mode_id.as_deref()),
+        ] {
+            validate_optional_non_empty_id(value, &format!("{context}.{field}"))?;
+        }
+    } else if record_role.is_none() && input_refs.is_empty() {
+        return Err(SceneDocumentValidationError::new(format!(
+            "{context} data_ref is required when record_role and input_refs are absent"
+        )));
+    }
+
+    for (input_idx, input_ref) in input_refs.iter().enumerate() {
+        let input_ctx = format!("{context}.input_refs[{input_idx}]");
+        match input_ref {
+            crate::SceneAnalysisInputRef::SourceDataset {
+                run_id,
+                dataset_id,
+                dataset_revision,
+                role,
+                stage_id,
+                source_id,
+                source_path,
+                sample_id,
+                item_id,
+                branch_id,
+                field_id,
+                mode_id,
+                ..
+            } => {
+                for (field, value) in [
+                    ("run_id", run_id),
+                    ("dataset_id", dataset_id),
+                    ("dataset_revision", dataset_revision),
+                ] {
+                    if value.trim().is_empty() {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{input_ctx}.{field} must be non-empty"
+                        )));
+                    }
+                }
+                for (field, value) in [
+                    ("role", role.as_deref()),
+                    ("stage_id", stage_id.as_deref()),
+                    ("source_id", source_id.as_deref()),
+                    ("source_path", source_path.as_deref()),
+                    ("sample_id", sample_id.as_deref()),
+                    ("item_id", item_id.as_deref()),
+                    ("branch_id", branch_id.as_deref()),
+                    ("field_id", field_id.as_deref()),
+                    ("mode_id", mode_id.as_deref()),
+                ] {
+                    validate_optional_non_empty_id(value, &format!("{input_ctx}.{field}"))?;
+                }
+            }
+            crate::SceneAnalysisInputRef::InstanceOutput {
+                instance_id,
+                output_id,
+                output_revision,
+                role,
+                sample_id,
+                item_id,
+                branch_id,
+                field_id,
+                mode_id,
+                ..
+            } => {
+                for (field, value) in [
+                    ("instance_id", instance_id),
+                    ("output_id", output_id),
+                    ("output_revision", output_revision),
+                ] {
+                    if value.trim().is_empty() {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{input_ctx}.{field} must be non-empty"
+                        )));
+                    }
+                }
+                for (field, value) in [
+                    ("role", role.as_deref()),
+                    ("sample_id", sample_id.as_deref()),
+                    ("item_id", item_id.as_deref()),
+                    ("branch_id", branch_id.as_deref()),
+                    ("field_id", field_id.as_deref()),
+                    ("mode_id", mode_id.as_deref()),
+                ] {
+                    validate_optional_non_empty_id(value, &format!("{input_ctx}.{field}"))?;
+                }
+            }
+            crate::SceneAnalysisInputRef::AnalyticalModel {
+                model_instance_id,
+                model_revision,
+                role,
+                quantity_id,
+                branch_id,
+                mode_id,
+                sample_id,
+                item_id,
+                ..
+            } => {
+                for (field, value) in [
+                    ("model_instance_id", model_instance_id),
+                    ("model_revision", model_revision),
+                ] {
+                    if value.trim().is_empty() {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{input_ctx}.{field} must be non-empty"
+                        )));
+                    }
+                }
+                for (field, value) in [
+                    ("role", role.as_deref()),
+                    ("quantity_id", quantity_id.as_deref()),
+                    ("branch_id", branch_id.as_deref()),
+                    ("mode_id", mode_id.as_deref()),
+                    ("sample_id", sample_id.as_deref()),
+                    ("item_id", item_id.as_deref()),
+                ] {
+                    validate_optional_non_empty_id(value, &format!("{input_ctx}.{field}"))?;
+                }
+            }
+            crate::SceneAnalysisInputRef::ImportedReference {
+                reference_id,
+                file_name,
+                role,
+                sample_id,
+                item_id,
+                branch_id,
+                mode_id,
+                ..
+            } => {
+                for (field, value) in [("reference_id", reference_id), ("file_name", file_name)] {
+                    if value.trim().is_empty() {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{input_ctx}.{field} must be non-empty"
+                        )));
+                    }
+                }
+                for (field, value) in [
+                    ("role", role.as_deref()),
+                    ("sample_id", sample_id.as_deref()),
+                    ("item_id", item_id.as_deref()),
+                    ("branch_id", branch_id.as_deref()),
+                    ("mode_id", mode_id.as_deref()),
+                ] {
+                    validate_optional_non_empty_id(value, &format!("{input_ctx}.{field}"))?;
+                }
+            }
+        }
+    }
+
+    // Spec 36 §8: if both v1 `data_ref` and v2 `input_refs` are present, they must agree.
+    if let Some(dr) = data_ref {
+        if !input_refs.is_empty() {
+            let source_inputs: Vec<_> = input_refs
+                .iter()
+                .filter_map(|item| match item {
+                    crate::SceneAnalysisInputRef::SourceDataset {
+                        run_id,
+                        dataset_id,
+                        dataset_revision,
+                        sample_id,
+                        item_id,
+                        branch_id,
+                        field_id,
+                        mode_id,
+                        ..
+                    } => Some((
+                        run_id,
+                        dataset_id,
+                        dataset_revision,
+                        sample_id,
+                        item_id,
+                        branch_id,
+                        field_id,
+                        mode_id,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            if source_inputs.len() != 1 || source_inputs.len() != input_refs.len() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{context} conflicting v1/v2 fields: legacy data_ref cannot coexist with non-single-source input_refs"
+                )));
+            }
+            let (run_id, dataset_id, dataset_revision, sample_id, item_id, branch_id, field_id, mode_id) =
+                source_inputs[0];
+            if *run_id != dr.run_id
+                || *dataset_id != dr.dataset_id
+                || *dataset_revision != dr.dataset_revision
+            {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{context} conflicting v1/v2 fields: data_ref ({}/{}/{}) disagrees with input_refs[0] ({}/{}/{})",
+                    dr.run_id, dr.dataset_id, dr.dataset_revision, run_id, dataset_id, dataset_revision
+                )));
+            }
+            for (field, left, right) in [
+                ("sample_id", dr.sample_id.as_deref(), sample_id.as_deref()),
+                ("item_id", dr.item_id.as_deref(), item_id.as_deref()),
+                ("branch_id", dr.branch_id.as_deref(), branch_id.as_deref()),
+                ("field_id", dr.field_id.as_deref(), field_id.as_deref()),
+                ("mode_id", dr.mode_id.as_deref(), mode_id.as_deref()),
+            ] {
+                if let (Some(a), Some(b)) = (left, right) {
+                    if a != b {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{context} conflicting v1/v2 fields: data_ref.{field} '{a}' disagrees with input_refs[0].{field} '{b}'"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// User-created Results / Analyze nodes (ADR 0054, ADR 0096, spec 36 §8):
+/// stable ids, module ownership, v1/v2 consistency, validated data/input/analytical
+/// references, separate compute-DAG and folder-hierarchy acyclicity, and role checks.
 fn validate_scene_postprocessing_definitions(
     scene: &SceneDocument,
 ) -> Result<(), SceneDocumentValidationError> {
     let definitions = &scene.analysis.postprocessing_definitions;
-    let mut ids = BTreeSet::new();
+    let mut by_id = BTreeMap::new();
     for (index, definition) in definitions.iter().enumerate() {
         let context = format!("analysis.postprocessing_definitions[{index}]");
-        if definition.definition_id.trim().is_empty() || !ids.insert(definition.definition_id.as_str()) {
+        if definition.definition_id.trim().is_empty()
+            || by_id
+                .insert(definition.definition_id.as_str(), definition)
+                .is_some()
+        {
             return Err(SceneDocumentValidationError::new(format!(
                 "{context} definition_id must be non-empty and unique"
             )));
@@ -1428,9 +1953,6 @@ fn validate_scene_postprocessing_definitions(
             ("definition_schema", &definition.definition_schema),
             ("node_kind", &definition.node_kind),
             ("label", &definition.label),
-            ("data_ref.run_id", &definition.data_ref.run_id),
-            ("data_ref.dataset_id", &definition.data_ref.dataset_id),
-            ("data_ref.dataset_revision", &definition.data_ref.dataset_revision),
         ] {
             if value.trim().is_empty() {
                 return Err(SceneDocumentValidationError::new(format!(
@@ -1438,8 +1960,40 @@ fn validate_scene_postprocessing_definitions(
                 )));
             }
         }
+        validate_optional_non_empty_id(
+            definition.folder_id.as_deref(),
+            &format!("{context}.folder_id"),
+        )?;
+        validate_postprocessing_data_ref_and_inputs(
+            definition.record_role.as_deref(),
+            definition.data_ref.as_ref(),
+            &definition.input_refs,
+            &context,
+        )?;
+        if matches!(
+            definition.record_role.as_deref(),
+            Some("analysis_folder" | "analytical_model_instance")
+        ) && !definition.analytical_refs.is_empty()
+        {
+            return Err(SceneDocumentValidationError::new(format!(
+                "{context} {} must not declare analytical_refs",
+                definition.record_role.as_deref().unwrap_or("")
+            )));
+        }
+        let mut ref_ids = BTreeSet::new();
+        for (ref_idx, binding) in definition.analytical_refs.iter().enumerate() {
+            let ref_ctx = format!("{context}.analytical_refs[{ref_idx}]");
+            if !ref_ids.insert(binding.reference_id.as_str()) {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx}.reference_id must be unique within the definition"
+                )));
+            }
+            validate_analytical_reference_binding(binding, &ref_ctx)?;
+        }
         if !definition.module_id.starts_with("analysis.")
-            || !definition.node_kind.starts_with(&format!("{}.", definition.module_id))
+            || !definition
+                .node_kind
+                .starts_with(&format!("{}.", definition.module_id))
         {
             return Err(SceneDocumentValidationError::new(format!(
                 "{context} node_kind '{}' must belong to module '{}'",
@@ -1459,6 +2013,8 @@ fn validate_scene_postprocessing_definitions(
             )));
         }
     }
+
+    // 1. Legacy parent_definition_id existence and acyclicity.
     for (index, definition) in definitions.iter().enumerate() {
         let mut parent = definition.parent_definition_id.as_deref();
         let mut hops = 0usize;
@@ -1468,7 +2024,7 @@ fn validate_scene_postprocessing_definitions(
                     "analysis.postprocessing_definitions[{index}] parent chain is cyclic"
                 )));
             }
-            let Some(next) = definitions.iter().find(|candidate| candidate.definition_id == parent_id) else {
+            let Some(next) = by_id.get(parent_id) else {
                 return Err(SceneDocumentValidationError::new(format!(
                     "analysis.postprocessing_definitions[{index}] parent '{parent_id}' does not exist"
                 )));
@@ -1476,6 +2032,162 @@ fn validate_scene_postprocessing_definitions(
             parent = next.parent_definition_id.as_deref();
             hops += 1;
         }
+    }
+
+    // 2. Folder hierarchy existence, role, and acyclicity (separate from compute DAG).
+    for (index, definition) in definitions.iter().enumerate() {
+        let mut current_folder = definition.folder_id.as_deref();
+        let mut visited = BTreeSet::new();
+        visited.insert(definition.definition_id.as_str());
+        while let Some(folder_id) = current_folder {
+            if !visited.insert(folder_id) {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "analysis.postprocessing_definitions[{index}] folder hierarchy is cyclic at '{folder_id}'"
+                )));
+            }
+            let Some(folder_def) = by_id.get(folder_id) else {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "analysis.postprocessing_definitions[{index}] folder_id '{folder_id}' does not exist"
+                )));
+            };
+            if folder_def.record_role.as_deref() != Some("analysis_folder") {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "analysis.postprocessing_definitions[{index}] folder_id '{folder_id}' must reference a definition with record_role 'analysis_folder'"
+                )));
+            }
+            current_folder = folder_def.folder_id.as_deref();
+        }
+    }
+
+    // 3. Cross-definition reference existence, role matching, and compute DAG acyclicity.
+    let mut compute_edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (index, definition) in definitions.iter().enumerate() {
+        let context = format!("analysis.postprocessing_definitions[{index}]");
+        let edges = compute_edges
+            .entry(definition.definition_id.as_str())
+            .or_default();
+        for (input_idx, input_ref) in definition.input_refs.iter().enumerate() {
+            let input_ctx = format!("{context}.input_refs[{input_idx}]");
+            match input_ref {
+                crate::SceneAnalysisInputRef::InstanceOutput { instance_id, .. } => {
+                    if instance_id == &definition.definition_id {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{input_ctx} computational dependency cycle: definition '{}' cannot reference its own output",
+                            definition.definition_id
+                        )));
+                    }
+                    let Some(producer) = by_id.get(instance_id.as_str()) else {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{input_ctx} dangling reference: instance_id '{instance_id}' does not exist"
+                        )));
+                    };
+                    if matches!(
+                        producer.record_role.as_deref(),
+                        Some("analysis_folder" | "analytical_model_instance")
+                    ) {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{input_ctx} role mismatch: instance_id '{instance_id}' is not an analysis instance"
+                        )));
+                    }
+                    edges.push(producer.definition_id.as_str());
+                }
+                crate::SceneAnalysisInputRef::AnalyticalModel {
+                    model_instance_id, ..
+                } => {
+                    if model_instance_id == &definition.definition_id {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{input_ctx} computational dependency cycle: definition '{}' cannot reference itself",
+                            definition.definition_id
+                        )));
+                    }
+                    let Some(model_def) = by_id.get(model_instance_id.as_str()) else {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{input_ctx} dangling reference: model_instance_id '{model_instance_id}' does not exist"
+                        )));
+                    };
+                    if model_def.record_role.as_deref() != Some("analytical_model_instance") {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{input_ctx} role mismatch: model_instance_id '{model_instance_id}' must have record_role 'analytical_model_instance'"
+                        )));
+                    }
+                    edges.push(model_def.definition_id.as_str());
+                }
+                crate::SceneAnalysisInputRef::SourceDataset { .. }
+                | crate::SceneAnalysisInputRef::ImportedReference { .. } => {}
+            }
+        }
+        for (ref_idx, binding) in definition.analytical_refs.iter().enumerate() {
+            if binding.binding_mode == "link" {
+                let target_id = binding
+                    .target_model_instance_id
+                    .as_deref()
+                    .unwrap_or_default();
+                let Some(model_def) = by_id.get(target_id) else {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "{context}.analytical_refs[{ref_idx}] dangling reference: target_model_instance_id '{target_id}' does not exist"
+                    )));
+                };
+                if model_def.record_role.as_deref() != Some("analytical_model_instance") {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "{context}.analytical_refs[{ref_idx}] role mismatch: target_model_instance_id '{target_id}' must have record_role 'analytical_model_instance'"
+                    )));
+                }
+            }
+        }
+    }
+
+    // 3-color DFS over compute_edges (`0 = unvisited, 1 = visiting, 2 = done`).
+    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    fn visit_compute_dag<'a>(
+        node: &'a str,
+        edges: &BTreeMap<&'a str, Vec<&'a str>>,
+        color: &mut BTreeMap<&'a str, u8>,
+    ) -> Result<(), SceneDocumentValidationError> {
+        color.insert(node, 1);
+        if let Some(deps) = edges.get(node) {
+            for &dep in deps {
+                match color.get(dep).copied().unwrap_or(0) {
+                    1 => {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "analysis.postprocessing_definitions computational dependency cycle detected involving '{node}' -> '{dep}'"
+                        )));
+                    }
+                    0 => visit_compute_dag(dep, edges, color)?,
+                    _ => {}
+                }
+            }
+        }
+        color.insert(node, 2);
+        Ok(())
+    }
+    for &node in compute_edges.keys() {
+        if color.get(node).copied().unwrap_or(0) == 0 {
+            visit_compute_dag(node, &compute_edges, &mut color)?;
+        }
+    }
+
+    // 4. Validate preserved legacy v1 recovery definitions (if any) without coupling them to v2 graph.
+    let mut recovery_ids = BTreeSet::new();
+    for (index, definition) in scene
+        .analysis
+        .legacy_v1_recovery_definitions
+        .iter()
+        .enumerate()
+    {
+        let context = format!("analysis.legacy_v1_recovery_definitions[{index}]");
+        if definition.definition_id.trim().is_empty()
+            || !recovery_ids.insert(definition.definition_id.as_str())
+        {
+            return Err(SceneDocumentValidationError::new(format!(
+                "{context} definition_id must be non-empty and unique"
+            )));
+        }
+        validate_postprocessing_data_ref_and_inputs(
+            definition.record_role.as_deref(),
+            definition.data_ref.as_ref(),
+            &definition.input_refs,
+            &context,
+        )?;
     }
     Ok(())
 }

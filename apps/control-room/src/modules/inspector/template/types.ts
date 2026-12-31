@@ -279,6 +279,8 @@ export type InspectorRowSpec<TDraft> =
   | (InspectorRowBase<TDraft, keyof TDraft & string, number> & {
       /** 2. Dimensionless, integer, or fixed-suffix scalar number. */
       type: "number";
+      allowEmpty?: boolean;
+      placeholder?: string;
       unitSuffix?: string;
       integer?: boolean;
       min?: number;
@@ -495,6 +497,8 @@ export interface InspectorSpec<TDraft> {
   identity: InspectorIdentitySpec<TDraft>;
   facts: (draft: TDraft) => readonly InspectorFact[];
   modeTabs?: readonly InspectorModeTab[];
+  /** A resource placeholder cannot yet validate the requested mode tab. */
+  modeTabsPending?: boolean;
   notices?: (draft: TDraft) => readonly InspectorNotice<TDraft>[];
   sections: readonly InspectorSectionSpec<TDraft>[];
   details?: (draft: TDraft) => readonly {

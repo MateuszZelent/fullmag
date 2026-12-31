@@ -2,6 +2,8 @@
 
 import { useCallback, type JSX } from "react";
 import type { EChartsOption } from "echarts";
+import { useAnalysisContextStore } from "@/kernel/analysis";
+import { nearestTextureTimeIndex } from "../textureTimeCursor";
 
 import {
   ScientificEChart,
@@ -10,11 +12,17 @@ import {
 } from "@/shared/charts/ScientificEChart";
 
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
+import { WaveguideMapView } from "./WaveguideMapView";
 
 export function WaveguideDomainView(): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const waveguide = useMagneticTexturesSelector((s) => s.waveguide);
   const cursorIdx = useMagneticTexturesSelector((s) => s.waveguideCursorIndex);
-
+  const mapOnlyTime = useMagneticTexturesSelector(s => s.waveguideMapTimeS);
+  const showingMeasurement = waveguide.resultId !== null && waveguide.activeProtocol === waveguide.measuredProtocol;
+  const mapResultId = showingMeasurement ? waveguide.resultId : null;
+  const shortTrack = waveguide.fieldFrameCount !== null && waveguide.timeS.length > 0 &&
+    waveguide.timeS.length < waveguide.fieldFrameCount;
   const clampedIdx = Math.max(0, Math.min(waveguide.timeS.length - 1, cursorIdx));
   const activeTimeNs = (waveguide.timeS[clampedIdx] ?? 0) * 1e9;
   const activeS_Nm = (waveguide.sCurvilinearM[clampedIdx] ?? 0) * 1e9;
@@ -57,21 +65,21 @@ export function WaveguideDomainView(): JSX.Element {
           type: "line",
           showSymbol: false,
           lineStyle: { color: palette.accent, width: 2.2 },
-          data: waveguide.timeS.map((t, i) => [t * 1e9, (waveguide.sCurvilinearM[i] ?? 0) * 1e9]),
+          data: waveguide.timeS.map((t, i) => [t * 1e9, Number.isFinite(waveguide.sCurvilinearM[i]) ? waveguide.sCurvilinearM[i]! * 1e9 : "-"]),
         },
         {
           name: "Transverse u(t)",
           type: "line",
           showSymbol: false,
           lineStyle: { color: palette.series[4] ?? palette.live, width: 1.8 },
-          data: waveguide.timeS.map((t, i) => [t * 1e9, (waveguide.uTransverseM[i] ?? 0) * 1e9]),
+          data: waveguide.timeS.map((t, i) => [t * 1e9, Number.isFinite(waveguide.uTransverseM[i]) ? waveguide.uTransverseM[i]! * 1e9 : "-"]),
         },
         {
           name: "Edge clearance d_edge(t)",
           type: "line",
           showSymbol: false,
           lineStyle: { color: palette.warning, width: 1.5, type: "dashed" },
-          data: waveguide.timeS.map((t, i) => [t * 1e9, (waveguide.edgeClearanceM[i] ?? 0) * 1e9]),
+          data: waveguide.timeS.map((t, i) => [t * 1e9, Number.isFinite(waveguide.edgeClearanceM[i]) ? waveguide.edgeClearanceM[i]! * 1e9 : "-"]),
         },
       ],
     }),
@@ -110,18 +118,18 @@ export function WaveguideDomainView(): JSX.Element {
       },
       series: [
         {
-          name: "Upstream probe ψ_up(t)",
+          name: "Background-subtracted incident signal",
           type: "line",
           showSymbol: false,
           lineStyle: { color: palette.info, width: 1.8 },
-          data: waveguide.timeS.map((t, i) => [t * 1e9, waveguide.probeUpstreamSignal[i] ?? 0]),
+          data: waveguide.probeTimeS.map((t, i) => [t * 1e9, waveguide.probeUpstreamSignal[i] ?? "-"]),
         },
         {
-          name: "Downstream probe ψ_down(t)",
+          name: "Downstream probe",
           type: "line",
           showSymbol: false,
           lineStyle: { color: palette.success, width: 2 },
-          data: waveguide.timeS.map((t, i) => [t * 1e9, waveguide.probeDownstreamSignal[i] ?? 0]),
+          data: waveguide.probeDownstreamSignal.length ? waveguide.probeTimeS.map((t, i) => [t * 1e9, waveguide.probeDownstreamSignal[i] ?? "-"]) : [],
         },
       ],
     }),
@@ -173,7 +181,7 @@ export function WaveguideDomainView(): JSX.Element {
                 lineStyle: { color: palette.success, width: 2.2 },
                 data: waveguide.frequenciesHz.map((f, i) => [
                   f * 1e-9,
-                  waveguide.transmissionPowerT?.[i] ?? 0,
+                  waveguide.transmissionPowerT?.[i] ?? "-",
                 ]),
               },
               {
@@ -183,7 +191,7 @@ export function WaveguideDomainView(): JSX.Element {
                 lineStyle: { color: palette.danger, width: 2 },
                 data: waveguide.frequenciesHz.map((f, i) => [
                   f * 1e-9,
-                  waveguide.reflectionPowerR?.[i] ?? 0,
+                  waveguide.reflectionPowerR?.[i] ?? "-",
                 ]),
               },
               {
@@ -193,7 +201,7 @@ export function WaveguideDomainView(): JSX.Element {
                 lineStyle: { color: palette.warning, width: 1.5, type: "dashed" },
                 data: waveguide.frequenciesHz.map((f, i) => [
                   f * 1e-9,
-                  waveguide.balanceResidual?.[i] ?? 0,
+                  waveguide.balanceResidual?.[i] ?? "-",
                 ]),
               },
             ]
@@ -205,7 +213,7 @@ export function WaveguideDomainView(): JSX.Element {
                 lineStyle: { color: palette.accent, width: 2.2 },
                 data: waveguide.frequenciesHz.map((f, i) => [
                   f * 1e-9,
-                  waveguide.amplitudeRatioTransmitted[i] ?? 0,
+                  waveguide.amplitudeRatioTransmitted[i] ?? "-",
                 ]),
               },
             ],
@@ -214,8 +222,17 @@ export function WaveguideDomainView(): JSX.Element {
   );
 
   const handleTimeCursorSelect = useCallback((params: ScientificEChartPointSelectParams) => {
-    magneticTexturesStore.setWaveguideCursorIndex(params.dataIndex);
-  }, []);
+    magneticTexturesStore.setWaveguideCursorIndex(params.dataIndex, analysisContext);
+  }, [analysisContext]);
+  const handleProbeCursorSelect = useCallback((params: ScientificEChartPointSelectParams) => {
+    const time = waveguide.probeTimeS[params.dataIndex];
+    const index = time == null ? null : nearestTextureTimeIndex(waveguide.timeS, time);
+    if (index !== null) magneticTexturesStore.setWaveguideCursorIndex(index, analysisContext);
+  }, [analysisContext, waveguide.probeTimeS, waveguide.timeS]);
+
+  const handleMapTimeSelect = useCallback((timeS: number) => {
+    magneticTexturesStore.setWaveguideMapTime(timeS, analysisContext);
+  }, [analysisContext]);
 
   const activeProtocolMeta =
     waveguide.protocols.find((p) => p.id === waveguide.activeProtocol) ?? waveguide.protocols[0];
@@ -228,9 +245,9 @@ export function WaveguideDomainView(): JSX.Element {
             <h3 className="fm-magtex-card__title">
               Waveguide Curvilinear Transport, Spin-Wave Scattering &amp; W0–W5 Backaction
             </h3>
-            <p className="fm-magtex-card__subtitle">{waveguide.glsGateSummary}</p>
+            <p className="fm-magtex-card__subtitle">{showingMeasurement ? waveguide.glsGateSummary : "Protocol not loaded."}</p>
           </div>
-          <span
+          {showingMeasurement && <span
             className={
               waveguide.glsQualified
                 ? "fm-magtex-pill fm-magtex-pill--qualified"
@@ -239,9 +256,10 @@ export function WaveguideDomainView(): JSX.Element {
             data-testid="magtex-waveguide-gls-pill"
           >
             {waveguide.glsQualified && waveguide.glsHallAngleDeg !== null
-              ? `Qualified θ_SkH = ${waveguide.glsHallAngleDeg.toFixed(1)}° ± ${(waveguide.glsHallAngleStdDeg ?? 0).toFixed(1)}°`
-              : `Diagnostic θ_kin = ${(waveguide.kinematicAngleDeg ?? 0).toFixed(1)}°`}
-          </span>
+              ? "Qualified θ_SkH = " + waveguide.glsHallAngleDeg.toFixed(1) + "°"
+                + (waveguide.glsHallAngleStdDeg == null ? "" : " ± " + waveguide.glsHallAngleStdDeg.toFixed(1) + "°")
+              : waveguide.kinematicAngleDeg == null ? "Hall angle unavailable" : "Diagnostic θ_kin = " + waveguide.kinematicAngleDeg.toFixed(1) + "°"}
+          </span>}
         </div>
 
         <div className="fm-magtex-choice-grid" role="radiogroup" aria-label="W0 to W5 control protocols">
@@ -259,7 +277,15 @@ export function WaveguideDomainView(): JSX.Element {
           ))}
         </div>
 
-        <div className="fm-magtex-field-row">
+        {!showingMeasurement && <p>No measurement is loaded for this protocol. Run the corresponding analysis to view it.
+          {waveguide.resultId && <button className="fm-magtex-btn" type="button"
+            onClick={()=>magneticTexturesStore.setWaveguideProtocol(waveguide.measuredProtocol)}>Return to measured result</button>}
+        </p>}
+        {showingMeasurement && shortTrack && <p role="status">The selected track covers {waveguide.timeS.length} of {waveguide.fieldFrameCount} field frames.
+          Motion is available only at the observed times.</p>}
+        {showingMeasurement && mapOnlyTime !== null && <p role="status">No track sample at this map time.
+          The trajectory cursor stays at its last measured position.</p>}
+        {showingMeasurement && waveguide.timeS.length > 0 && <div className="fm-magtex-field-row">
           <label htmlFor="magtex-waveguide-cursor">
             Synchronized Cursor:{" "}
             <span className="fm-magtex-mono">
@@ -274,11 +300,23 @@ export function WaveguideDomainView(): JSX.Element {
             max={Math.max(0, waveguide.timeS.length - 1)}
             value={clampedIdx}
             aria-label="Synchronized waveguide time cursor"
-            onChange={(e) => magneticTexturesStore.setWaveguideCursorIndex(Number(e.target.value))}
+            onChange={(e) => magneticTexturesStore.setWaveguideCursorIndex(Number(e.target.value), analysisContext)}
           />
-        </div>
+        </div>}
       </section>
 
+      {mapResultId && <WaveguideMapView key={mapResultId} resultId={mapResultId}
+        cursorTimeS={mapOnlyTime ?? waveguide.timeS[clampedIdx] ?? null}
+        corePositionM={mapOnlyTime === null && Number.isFinite(waveguide.sCurvilinearM[clampedIdx]) ? waveguide.sCurvilinearM[clampedIdx]! : null}
+        onTimeSelect={handleMapTimeSelect} />}
+      {showingMeasurement && <>
+      {waveguide.netWaveDisplacementSM.length > 0 && <section className="fm-magtex-card">
+        <h3 className="fm-magtex-card__title">Displacement relative to the control</h3>
+        <p>Last measured difference along the guide {(waveguide.netWaveDisplacementSM.at(-1)! * 1e9).toPrecision(4)} nm
+          {waveguide.netWaveDisplacementUM.length ? " · transverse " + (waveguide.netWaveDisplacementUM.at(-1)! * 1e9).toPrecision(4) + " nm" : ""}
+        </p>
+        <p>{waveguide.controlWarnings.join(" · ") || "No control warnings reported."}</p>
+      </section>}
       <div className="fm-magtex-grid-2">
         <section
           className="fm-magtex-card fm-magtex-region"
@@ -302,7 +340,7 @@ export function WaveguideDomainView(): JSX.Element {
             ariaLabel="Waveguide upstream and downstream probe wavepackets"
             height={240}
             optionBuilder={probeTimeOptionBuilder}
-            onPointSelect={handleTimeCursorSelect}
+            onPointSelect={handleProbeCursorSelect}
           />
         </section>
       </div>
@@ -324,15 +362,20 @@ export function WaveguideDomainView(): JSX.Element {
           >
             {activeProtocolMeta?.stationaryValid
               ? "Stationary target (T + R ≤ 1 valid)"
-              : "Moving target (Doppler & recoil backaction active)"}
+              : "Power balance requires qualified flux normalization"}
           </span>
         </div>
+        {waveguide.movingScattering && <p>
+          {waveguide.movingScattering.stationary ? "Stationary window" : "Nonstationary scattering"} ·
+          {" " }{waveguide.movingScattering.reason ?? "No reason code"} · sideband ratio {waveguide.movingScattering.sidebandRatio ?? "unavailable"}
+        </p>}
         <ScientificEChart
           ariaLabel="Waveguide spin-wave transmission and reflection spectrum"
           height={250}
           optionBuilder={scatteringOptionBuilder}
         />
       </section>
+      </>}
     </div>
   );
 }

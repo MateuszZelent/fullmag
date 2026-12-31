@@ -8,7 +8,7 @@ Provides tools for:
 - Linewidth extraction (half-max estimator and Lorentzian fit) and oscillation diagnostics
 """
 
-from fullmag.analysis import textures
+from fullmag.analysis import models, textures
 from fullmag.analysis.fem_cartesian_restriction import (
     CartesianRestriction,
     build_prism6_cartesian_restriction,
@@ -532,6 +532,7 @@ __all__ = [
     "load_scalar_artifacts",
     "load_texture_result",
     "make_branch_from_dispersion",
+    "models",
     "open_multistage_zarr_frames",
     "open_texture_frames_from_array",
     "open_texture_frames_from_hdf5",

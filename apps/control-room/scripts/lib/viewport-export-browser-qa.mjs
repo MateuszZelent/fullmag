@@ -223,6 +223,20 @@ async function executeSettingsCommand(page, title, timeout) {
   await palette.waitFor({ state: "hidden", timeout });
 }
 
+// The quality probe explicitly opens View > Quality. Only its right rail
+// and visibility may change until we restore the original Inspector.
+export function matchesExportQualityRoute(routeBefore, routeAtQuality) {
+  const before = new URL(routeBefore);
+  if (!/^\/session\/[^/]+~[^/]+\//.test(before.pathname)) return routeBefore === routeAtQuality;
+  const quality = new URL(routeAtQuality);
+  const right = quality.searchParams.getAll("right");
+  if (right.length !== 1 || right[0] !== "view:quality") return false;
+  before.searchParams.delete("right");
+  before.searchParams.delete("hide", "right");
+  quality.searchParams.delete("right");
+  return before.href === quality.href;
+}
+
 export async function runViewportExportBrowserQa(page, {
   assertCanvas,
   pngDecoder,
@@ -388,10 +402,7 @@ export async function runViewportExportBrowserQa(page, {
         qualityAfter,
       );
     }
-    const routeAfter = page.url();
-    if (routeAfter !== routeBefore) {
-      throw new Error("Export changed the workspace route from " + routeBefore + " to " + routeAfter);
-    }
+    await page.waitForURL((url) => matchesExportQualityRoute(routeBefore, url.href), { timeout: timeoutMs });
 
     result = {
       downloads: {
@@ -439,11 +450,6 @@ export async function runViewportExportBrowserQa(page, {
         before: originalSettings.quality,
         after: qualityAfter,
         preserved: true,
-      },
-      route: {
-        before: routeBefore,
-        after: routeAfter,
-        unchanged: true,
       },
       session: {
         mutations_requested: false,
@@ -525,6 +531,7 @@ export async function runViewportExportBrowserQa(page, {
     if (originalInspectorState) {
       await restoreSetting(restorationErrors, "original Inspector context and section", async () => {
         await restoreViewportInspectorState(page, originalInspectorState, restoreTimeoutMs);
+        await page.waitForURL((url) => url.href === routeBefore, { timeout: restoreTimeoutMs });
       });
     }
 
@@ -555,6 +562,11 @@ export async function runViewportExportBrowserQa(page, {
     );
   }
 
+  const routeAfter = page.url();
+  if (routeAfter !== routeBefore) {
+    throw new Error("Export changed the workspace route from " + routeBefore + " to " + routeAfter);
+  }
+  result.route = { before: routeBefore, after: routeAfter, unchanged: true };
   result.original_settings_restored = true;
   result.original_inspector_state_restored = true;
   return result;

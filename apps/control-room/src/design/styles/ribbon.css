@@ -1,6 +1,6 @@
 /* ── Ribbon container ── */
 .fm-ribbon {
-  --fm-ribbon-action-width: 68px;
+  --fm-ribbon-action-width: 74px;
   --fm-ribbon-group-accent: var(--fm-border-default);
   display: flex;
   height: auto;
@@ -224,23 +224,26 @@
    The action button fills the shell height and arranges icon + label vertically. */
 .fm-ribbon-action-shell {
   display: inline-flex;
-  width: var(--fm-ribbon-action-width);
+  width: auto;
   min-width: var(--fm-ribbon-action-width);
+  max-width: 96px;
   flex-shrink: 0;
   align-items: stretch;
 }
 
 .fm-ribbon-action-shell--large {
-  width: 84px;
+  width: auto;
   min-width: 84px;
+  max-width: 108px;
 }
 
 .fm-ribbon-action {
   --fm-ribbon-icon-color: currentColor;
   position: relative;
   display: flex;
-  width: var(--fm-ribbon-action-width);
+  width: auto;
   min-width: var(--fm-ribbon-action-width);
+  max-width: 96px;
   flex-shrink: 0;
   flex-direction: column;
   align-items: center;
@@ -253,7 +256,7 @@
   color: var(--fm-text-secondary);
   cursor: pointer;
   min-height: 28px;
-  padding: 3px var(--fm-space-1) 2px;
+  padding: 3px 6px 2px;
   transition:
     background-color var(--fm-transition-fast),
     box-shadow var(--fm-transition-fast),
@@ -268,6 +271,7 @@
 
 .fm-ribbon-action[data-size="large"] {
   --fm-ribbon-action-width: 84px;
+  max-width: 108px;
 }
 
 .fm-ribbon-action[data-disabled="true"] {
@@ -513,7 +517,9 @@
   font-weight: 500;
   letter-spacing: 0;
   line-height: 1.15;
-  overflow-wrap: anywhere;
+  overflow-wrap: normal;
+  word-break: normal;
+  text-wrap: balance;
   text-align: center;
   text-overflow: ellipsis;
 }
@@ -572,6 +578,7 @@
 .fm-ribbon__groups[data-density="compact"] .fm-ribbon-action {
   width: auto;
   min-width: 0;
+  max-width: none;
 }
 
 .fm-ribbon__groups[data-density="compact"] .fm-ribbon-action {

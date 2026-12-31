@@ -80,6 +80,7 @@ import { RealtimeClient } from "./realtime/RealtimeClient";
 import { RealtimeConnectionController } from "./realtime/RealtimeConnectionController";
 import { RealtimeInvalidationBridge } from "./realtime/RealtimeInvalidationBridge";
 import { useSimulationStartupOverlayVisibility } from "./layout/SimulationStartupOverlay";
+import { connectWorkspaceSync } from "./resources/workspaceSync";
 import { ResourceInvalidationController } from "./resources/ResourceInvalidationController";
 import { sessionScopeKeyFromResourceKey, sharedResourceRuntimeStore } from "./resources/ResourceRuntimeStore";
 import { resourceRuntimeKeyForClientScope } from "./resources/resourceClientScope";
@@ -120,8 +121,11 @@ import { ModeCompositionController } from "./visualization/ModeCompositionContro
 import {
   buildDerivedDatasetOwnerKey,
   createAnalysisContextStore,
+  createAnalyzeOpenIntentCommands,
+  createAnalyzeWorkspaceStore,
   createDerivedDatasetRegistry,
   createOpenAnalyzeForSourceCommand,
+  createSaveAnalyzeWorkspaceCommand,
   isExplicitNonLiveSourceForBackend,
   isStaleActiveStudySource,
   isStaleSessionBoundSavedRunSource,
@@ -141,6 +145,7 @@ import { AuthoringHistoryController } from "./authoring/AuthoringHistoryControll
 import { ObjectEditSessionController } from "./authoring/object-edit/ObjectEditSessionController";
 import type { GeometryObjectDraft } from "./authoring/object-edit/objectEditTypes";
 import { PendingFormRegistry } from "./authoring/PendingFormRegistry";
+import { installPendingFormUnloadGuard } from "./authoring/pendingFormUnloadGuard";
 import { exportControlRoomUiState } from "./persistence/controlRoomUiState";
 import { exportReport } from "./persistence/skyrmionWorkspace";
 import { ProjectDocumentController } from "./persistence/ProjectDocumentController";
@@ -373,14 +378,20 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
     commands.register(cmd);
   }
   const analysisContext = createAnalysisContextStore();
+  const analyzeWorkspace = createAnalyzeWorkspaceStore();
   const derivedDatasets = createDerivedDatasetRegistry();
-  commands.register(
-    createOpenAnalyzeForSourceCommand({
-      analysisContext,
-      api,
-      layout,
-    }),
-  );
+  const analyzeIntentDeps = {
+    analysisContext,
+    analyzeWorkspace,
+    api,
+    derivedRegistry: derivedDatasets,
+    layout,
+  };
+  commands.register(createOpenAnalyzeForSourceCommand(analyzeIntentDeps));
+  for (const intentCmd of createAnalyzeOpenIntentCommands(analyzeIntentDeps)) {
+    commands.register(intentCmd);
+  }
+  commands.register(createSaveAnalyzeWorkspaceCommand(analyzeIntentDeps));
 
   commands.register({
     id: "workspace.open-results-folder", title: "Open Saved Results",
@@ -434,6 +445,7 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
     savedResultsPlayback,
     api,
     analysisContext,
+    analyzeWorkspace,
     derivedDatasets,
     analysisFieldOverlay,
     authoringHistory,
@@ -794,6 +806,16 @@ function AvailableSessionRuntimeConnectors({ kernel, collection }: {
       <SessionThumbnailConnector kernel={kernel} sessionIdentity={confirmedIdentity} />
     </>
   );
+}
+
+function PendingFormUnloadGuardConnector({ kernel }: { kernel: KernelApi }) {
+  const { pendingForms } = kernel;
+  useEffect(
+    () => (pendingForms ? installPendingFormUnloadGuard(pendingForms) : undefined),
+    [pendingForms],
+  );
+
+  return null;
 }
 
 function VisualizationRegistrySyncConnector({ kernel }: { kernel: KernelApi }) {
@@ -1537,6 +1559,7 @@ export function KernelProvider({
   sessionRuntimeEnabled = true,
 }: KernelProviderProps) {
   const [kernel] = useState(() => createKernel(connection));
+  useEffect(() => connectWorkspaceSync(kernel.api, kernel.resources), [kernel]);
   const [localActivitySuspended, setLocalActivitySuspended] = useState(false);
   const runtimeContextController = kernel.runtimeContext;
   const runtimeContextSnapshot = useSyncExternalStore(
@@ -1611,6 +1634,9 @@ export function KernelProvider({
         isRemote: isExplicitRemote,
       });
 
+      // An Analyze tab owns its drafts and selection even when the background
+      // simulation changes. Its live references were reconciled above.
+      if (kernel.analyzeWorkspace?.get().documentOwnerKey?.startsWith("analyze-tab:")) return;
       const activeSource = kernel.analysisContext?.get().activeSource ?? null;
       if (isExplicitNonLiveSourceForBackend(activeSource, apiBaseUrl)) {
         // Preserve explicit project saved-run (`project-readonly`) and disk sources
@@ -1637,6 +1663,14 @@ export function KernelProvider({
       });
       if (options.transition || staleActiveStudy || staleSessionSavedRun) {
         kernel.analysisContext?.reset();
+        const nextOwnerKey =
+          buildDerivedDatasetOwnerKey({
+            api: kernel.api,
+            ...(effectiveScopeKey !== undefined
+              ? { sessionScopeKey: effectiveScopeKey }
+              : {}),
+          }) ?? null;
+        kernel.analyzeWorkspace?.switchDocumentOwner(nextOwnerKey);
       }
     };
 
@@ -1781,6 +1815,7 @@ export function KernelProvider({
         <PerformanceDiagnosticsConnector kernel={kernel} />
         <Viewport3DResourceLifecycleConnector kernel={kernel} />
         <InstanceTabVisibilityConnector />
+        <PendingFormUnloadGuardConnector kernel={kernel} />
         {authGateBlocking && runtimeContextController ? (
           <RemoteAuthGate
             context={runtimeContextSnapshot}

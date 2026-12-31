@@ -10,6 +10,7 @@ import { studyResultCacheKey, type StudyResultDisplay } from "@/kernel/api/study
 import type {
   ActiveResultFieldRef,
   AnalyzeSpatialQuantityOption,
+  OpenAnalyzeForSourceInput,
 } from "./analysisContextTypes";
 import {
   derivedDatasetRegistry,
@@ -39,6 +40,39 @@ export const SAVED_STUDY_MAGNETIZATION_QUANTITY: AnalyzeSpatialQuantityOption = 
     { value: "magnitude", label: "|m|", outputKind: "scalar" },
   ],
 };
+
+/** The explorer and Study inspector open the same pinned product in different views. */
+export function buildSavedStudyResultTarget(
+  result: StudyStageResult,
+  viewSurface: "charts" | "analyze-3d",
+  field?: ActiveResultFieldRef,
+): OpenAnalyzeForSourceInput {
+  const stageId = result.authored_stage_id ?? result.source.step_id;
+  const stageResultId = studyResultCacheKey(result);
+  const sourceId = `saved-run:${result.source.run_id}:${encodeURIComponent(stageResultId)}`;
+  return {
+    source: {
+      kind: "saved-run",
+      id: sourceId,
+      runId: result.source.run_id,
+      projectId: result.project_id,
+      stageResultId,
+      studyStageResult: structuredClone(result),
+      ...(field ? { discretization: field.discretization === "fem" ? "fem" : "fdm" } : {}),
+      label: `${stageId} · ${result.source.case_id} · ${result.source.run_id}`,
+    },
+    openIntent: "open-result",
+    resultId: result.artifact_id,
+    datasetRevision: result.artifact_sha256,
+    viewId: "magnetization",
+    moduleId: "analysis.time-traces",
+    focus: { stageId },
+    viewSurface,
+    splitMode: "solo",
+    activeResultFieldRef: { ...(field ?? buildSavedStudyStageResultFieldRef(result)), sourceId },
+    availableSpatialQuantities: [SAVED_STUDY_MAGNETIZATION_QUANTITY],
+  };
+}
 
 export function savedStudyStageResultIdentityKey(
   result: StudyStageResult,

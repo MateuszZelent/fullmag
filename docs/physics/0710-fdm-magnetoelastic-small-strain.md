@@ -1179,7 +1179,7 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `native/include/fullmag_adaptive_step_decision.hpp` | `decide` | Validate the bounded RK45 interval against unchanged controller limits. | `source` |
 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_step_rk45_stage_end_v1` | Isolate a short physical RK45 endpoint from earlier accepted steps. | `source` |
 | `backends/fdm/gpu/cuda/runtime/adaptive_controller.cuh` | `evaluate_adaptive_error_policy_loop_device` | Keep the error test and proposal bounds for a single physical endpoint. | `source` |
-| `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `mechanical_batch_limit` | Bound the number of advances before an observation or a terminal transaction. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `adaptive_batch_limit` | Bound the number of advances before an observation or a terminal transaction. | `source` |
 | `crates/fullmag-runner/src/time_events.rs` | `next_coupled_interval` | Clip a coupled interval at the next physical drive boundary. | `source` |
 | `crates/fullmag-runner/src/schedules.rs` | `check_mechanical_interval` | Enforce the adaptive lower bound before an internal drive switch. | `source` |
 | `crates/fullmag-engine/src/fdm/shared/terms.rs` | `incoming` | Sample a pulse on the approaching side of an endpoint. | `source` |
@@ -1192,7 +1192,7 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs` | `coupled_fdm_prescribed_strain_tracks_the_current_window` | Check the integrated current when the strain is prescribed. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs` | `coupled_fdm_direct_torques_advance_the_lattice_coupled_spin` | Check signed continuous and gated currents in a coupled CPU step. | `source` |
 | `crates/fullmag-engine/src/fdm/shared/terms.rs` | `current_limits_do_not_move_a_stage_across_a_nearby_event` | Check time-expression samples on either side of a representable edge. | `source` |
-| `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `rk45_interior_time` | Select the value inside the RK45 interval when a fractional stage rounds to an edge. | `source` |
+| `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `interior_field_time` | Select the value inside the RK45 interval when a fractional stage rounds to an edge. | `source` |
 | `backends/fdm/include/context.hpp` | `context_slonczewski_time_factor` | Compare current events and stages in the same local CUDA time frame. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `prescribed_cuda_does_not_apply_current_one_ulp_early` | Compare a step ending at a current switch with the next step. | `source` |
 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_step_rk45_single_stage_end_v1` | Run one interruptible subminimum RK45 endpoint without changing the configured policy. | `source` |

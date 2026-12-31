@@ -113,6 +113,44 @@ class NativeContractIntegrationTests(unittest.TestCase):
     def test_nonlinear_gpu_contract_publishes_only_the_selected_suite(self):
         self._assert_native_contract_publication("fem-gpu-nonlinear")
 
+    def test_cpu_mpi_fem_inputs_bind_nested_snapshot_and_binaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cpu = root / "cpu-mpi"
+            (cpu / "backends/fem").mkdir(parents=True)
+            snapshot = "a" * 64
+            (cpu / "CMakeCache.txt").write_text(f"FULLMAG_FEM_SOURCE_SNAPSHOT_SHA256:STRING={snapshot}\n")
+            (cpu / "cpu_mpi_runtime_contract").write_bytes(b"runtime")
+            solve = cpu / "fullmag_cpu_mpi_solve"
+            solve.write_bytes(b"solve")
+            exchange = cpu / "backends/fem/fem_mpi_exchange_contract"
+            exchange.write_bytes(b"exchange")
+            first = native_contracts._cpu_mpi_fem_inputs(root, snapshot)
+            self.assertTrue(native_contracts._valid_cpu_mpi_fem_inputs(first))
+            incomplete = dict(first)
+            del incomplete["solve_binary_sha256"]
+            self.assertFalse(native_contracts._valid_cpu_mpi_fem_inputs(incomplete))
+            solve.write_bytes(b"changed")
+            self.assertNotEqual(first, native_contracts._cpu_mpi_fem_inputs(root, snapshot))
+            solve.unlink()
+            with self.assertRaises(native_contracts.NativeContractError):
+                native_contracts._cpu_mpi_fem_inputs(root, snapshot)
+            solve.write_bytes(b"solve")
+            exchange.write_bytes(b"changed")
+            self.assertNotEqual(first, native_contracts._cpu_mpi_fem_inputs(root, snapshot))
+            with self.assertRaises(native_contracts.NativeContractError):
+                native_contracts._cpu_mpi_fem_inputs(root, "b" * 64)
+
+    def test_cpu_mpi_contract_is_explicit_and_retained(self):
+        for parser, action in ((docker_dev._parser(), "up"), (backend._parser(), "start")):
+            args = parser.parse_args([action, "--native-contract", "cpu-mpi"])
+            self.assertEqual(volume._native_contracts(args.native_contract), ("cpu-mpi",))
+        service = {"command": ["start", "--source-root", "/opt/fullmag/source"]}
+        volume._pin_native_contract_command(service, ("cpu-mpi",))
+        self.assertEqual(volume._retained_native_contracts(
+            {"inputs": {"native_contracts": ["cpu-mpi"]}}, {"services": {"backend": service}}), ("cpu-mpi",))
+        self.assertEqual(native_contracts.CONTRACT_TARGETS["cpu-mpi"], "cpu_mpi_dev_contract")
+
     def test_llg_contract_is_explicit_and_survives_publication(self):
         for parser, action in ((docker_dev._parser(), "up"), (backend._parser(), "start")):
             args = parser.parse_args([action, "--native-contract", "llg-cpu-cuda"])

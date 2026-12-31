@@ -580,6 +580,12 @@
       "responsibility": "Multilayer method/adaptive legality."
     },
     {
+      "id": "cpu-fixed-endpoint",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "stage_endpoint_reached",
+      "responsibility": "Bound the fixed-step CPU clock remainder without relabelling an accepted solver state."
+    },
+    {
       "id": "runner-multi",
       "path": "crates/fullmag-runner/src/fdm/mod.rs",
       "symbol": "reject_adaptive_multilayer_plan",

@@ -287,8 +287,16 @@ pub(crate) fn coalesce_native_fem_events(
     times: &mut Vec<f64>, start: f64, end: f64, drive_edges: &[f64],
 ) {
     // Work back from the latest tick. An accepted time two ULPs before it is due for both.
+    let interior_edge = |t: f64| {
+        t > start && t < end && drive_edges.binary_search_by(|edge| edge.total_cmp(&t)).is_ok()
+    };
     times.reverse();
     times.dedup_by(|earlier, later| {
+        if *earlier < *later && interior_edge(*later)
+            && (*earlier == start || interior_edge(*earlier))
+        {
+            return false;
+        }
         if !same_physical_time(*earlier, *later)
             || (*earlier == start && *later > start && same_physical_time(*later, end))
         {
@@ -313,6 +321,17 @@ pub(crate) fn native_fem_event_end(start: f64, end: f64, physical: &[f64]) -> f6
         .unwrap_or(end)
 }
 
+/// Coalescing already removed coincident outputs. If the solver landed
+/// exactly on one event, the following distinct edge is still pending.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
+fn next_fem_event_index(events: &[f64], current: f64) -> usize {
+    let next = events.partition_point(|&t| t <= current);
+    if next > 0 && events[next - 1] == current {
+        return next;
+    }
+    next + events[next..].partition_point(|&t| same_physical_time(t, current))
+}
+
 /// Derive each fixed endpoint from the last event instead of adding dt repeatedly.
 /// A restored accepted time identifies the same grid without a saved step counter.
 #[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
@@ -321,7 +340,7 @@ pub(crate) fn native_fem_fixed_event_dt(
     fixed_dt_s: f64,
     events: &[f64],
 ) -> Result<f64, String> {
-    let next = events.partition_point(|&t| t <= current_s || same_physical_time(t, current_s));
+    let next = next_fem_event_index(events, current_s);
     let mut proposed = fixed_dt_s;
     if let Some(&origin) = events[..next].last() {
         let count = ((current_s - origin) / fixed_dt_s).round();
@@ -333,7 +352,7 @@ pub(crate) fn native_fem_fixed_event_dt(
             proposed = target - current_s;
         }
     }
-    native_fem_physical_event_dt(current_s, proposed, &events[next..], None)
+    native_fem_physical_event_dt(current_s, proposed, events, None)
 }
 
 #[cfg(feature = "fem-native")]
@@ -411,8 +430,7 @@ pub(crate) fn native_fem_physical_event_dt_with_terminal(
     adaptive_bounds: Option<(f64, f64)>,
     terminal_rk45_s: Option<f64>,
 ) -> Result<f64, String> {
-    let next_index =
-        events.partition_point(|&time| time <= current_s || same_physical_time(time, current_s));
+    let next_index = next_fem_event_index(events, current_s);
     let Some(&next_s) = events.get(next_index) else {
         return Ok(proposed_dt_s);
     };
@@ -786,6 +804,23 @@ mod tests {
         let times = schedule.times_s;
         assert_eq!(times.len(), 16);
         assert_eq!((times[5], times[10], times[15]), (on, off, end));
+    }
+
+    #[test]
+    fn native_fem_keeps_adjacent_pulse_edges() {
+        let first = 5.0 * 20e-12_f64;
+        let second = 100e-12;
+        assert_eq!(first.next_up(), second);
+        let edges = [first, second];
+        for start in [0.0, first] {
+            let mut events = vec![start, first, second, 2e-10];
+            coalesce_native_fem_events(&mut events, start, 2e-10, &edges);
+            assert!(events.ends_with(&[first, second, 2e-10]));
+            assert_eq!(native_fem_fixed_event_dt(first, 1e-12, &events).unwrap(), second - first);
+            assert!(native_fem_physical_event_dt_with_terminal(
+                first, 1e-12, &events, &edges, Some((1e-16, 1e-12)), Some(2e-10),
+            ).is_err());
+        }
     }
 
     #[test]

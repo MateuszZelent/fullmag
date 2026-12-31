@@ -12,6 +12,8 @@ import {
   computeVerbaKorberEllipticity,
   extractModeChordCut,
   extractModeNodalLines,
+  prepareModeChordCut,
+  prepareModePhasor,
   rotateComplexVectorsByPhasor,
   sliceComplexMode2D,
   type ComplexModeVector,
@@ -98,6 +100,85 @@ describe("modeDiagnostics", () => {
     expect(phase.recommendedColormap).toBe("twilight");
     expect(phase.amplitudeMask[2]).toBeCloseTo(1.0, 6);
     expect(phase.amplitudeMask[0]!).toBeLessThan(1.0);
+  });
+
+  it("matches the full diagnostic projection and its fixed envelope throughout playback", () => {
+    const vec = {
+      reX: [3, 0, -2], imX: [4, 2, 1],
+      reY: [0, -7, 0], imY: [1, 0, 0],
+      reZ: [1, 2, 0], imZ: [2, -1, 0],
+    };
+    const m0 = [1, -2, 3] as const;
+    for (const component of ["x", "y", "z", "dominant", "transverse_1", "transverse_2"] as const) {
+      for (const phasorConvention of ["exp_plus_i_omega_t", "exp_minus_i_omega_t"] as const) {
+        const options = { component, phasorConvention };
+        const prepared = prepareModePhasor(vec, m0, options);
+        for (const phase of [0, Math.PI / 2, 2.9, Math.PI * 2]) {
+          const field = computeModeScalarField(vec, "phasor", phase, m0, options);
+          expect(prepared.sample(phase)).toEqual(Float32Array.from(field.values));
+          expect(prepared.componentMaxAmplitude).toBe(field.componentMaxAmplitude);
+        }
+      }
+    }
+  });
+
+  it("advances a quarter-period phase ramp by one sample in the signed time direction", () => {
+    const slice = sliceComplexMode2D({
+      kind: "grid3d", nx: 1, ny: 4, nz: 1,
+      vector: {
+        ...makeUniformMode(4, 0, 0, 0, 0),
+        reY: [1, 0, -1, 0],
+        imY: [0, -1, 0, 1],
+      },
+    }, "xy", 0);
+    for (const phasorConvention of ["exp_plus_i_omega_t", "exp_minus_i_omega_t"] as const) {
+      const options = { component: "dominant", phasorConvention } as const;
+      const sign = phasorConvention === "exp_plus_i_omega_t" ? 1 : -1;
+      const map = prepareModePhasor(slice.vector, undefined, options);
+      const cut = prepareModeChordCut(slice, "v", 0, undefined, options);
+      const phase = Math.PI / 2;
+      const pixels = map.sample(phase);
+      const profile = cut(phase);
+      [0, sign, 0, -sign].forEach((value, i) => {
+        expect(pixels[i]).toBeCloseTo(value, 12);
+        expect(profile.re[i]).toBeCloseTo(value, 12);
+      });
+    }
+  });
+
+  it("samples only the prepared chord, keeping the dominant axis of the entire plane", () => {
+    const slice = sliceComplexMode2D({
+      kind: "grid3d", nx: 4, ny: 2, nz: 1,
+      supportMask: Uint8Array.of(1, 1, 1, 1, 1, 0, 1, 1),
+      vector: {
+        ...makeUniformMode(8, 3, 2, 0, 0),
+        reY: [50, 0, 0, 0, 1, 0, -1, 1],
+        imY: [0, 0, 0, 0, -1, 0, 2, -1],
+      },
+    }, "xy", 0);
+    const m0 = [1, 2, 3] as const;
+    for (const phasorConvention of ["exp_plus_i_omega_t", "exp_minus_i_omega_t"] as const) {
+      for (const component of ["dominant", "transverse_2"] as const) {
+        const options = { component, phasorConvention };
+        const guarded = Proxy.revocable(slice.vector, {});
+        const sample = prepareModeChordCut({ ...slice, vector: guarded.proxy }, "u", 1, m0, options);
+        guarded.revoke(); // Subsequent frames must not touch the original plane.
+        for (const phase of [0, Math.PI / 2, 1.7]) {
+          const chord = sample(phase);
+          const cut = (field: Float64Array) => [field[4], field[6], field[7]];
+          const reference = (phi: number) =>
+            computeModeScalarField(slice.vector, "phasor", phi, m0, options).values;
+          expect(chord.re).toEqual(cut(reference(phase)));
+          expect(chord.im).toEqual(cut(reference(phase + Math.PI / 2)));
+          expect(chord.amplitude).toEqual(cut(computeModeScalarField(slice.vector, "amplitude").values));
+          expect(chord.support).toEqual({ count: 4, indices: [0, 2, 3] });
+          if (component === "dominant" && phase === 0) {
+            expect(chord.re).toEqual([1, -1, 1]);
+            expect(chord.zeroCrossings).toBe(1);
+          }
+        }
+      }
+    }
   });
 
   it("unpacks interleaved FMVP v5 DecodedComplexFieldVector cleanly", () => {

@@ -39,6 +39,7 @@ import {
   DATA_QUANTITIES_PATH,
   DATA_FIELD_META_PATH,
   DATA_FIELD_VECTOR_PATH,
+  DATA_MESH_REGION_MEMBERSHIP_PATH,
   DATA_MESH_REGION_MEMBERSHIPS_PATH,
   DATA_PLANAR_FIELD_META_PATH,
   DATA_SCALARS_PATH,
@@ -67,8 +68,10 @@ import {
   MESHING_OBJECT_TOPOLOGY_PATH,
   MESHING_PERIODIC_PAIRS_PATH,
   MESHING_SHARED_DOMAIN_MANIFEST_PATH,
+  MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH,
   MESHING_SHARED_DOMAIN_QUALITY_PATH,
   MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
+  MESHING_SHARED_DOMAIN_REPORT_PATH,
   MESHING_UNIVERSE_QUALITY_PATH,
   MESHING_UNIVERSE_REPORT_PATH,
   MESHING_SUMMARY_PATH,
@@ -79,6 +82,7 @@ import {
   MODEL_REGIONS_PATH,
   MODEL_SCENE_PATH,
   SESSION_CURRENT_PATH,
+  SESSION_TEXTURES_STATUS_PATH,
   SIMULATION_COMMANDS_PATH,
   SIMULATION_OBJECT_METRICS_PATH,
   SIMULATION_PREPARATION_PATH,
@@ -155,6 +159,35 @@ describe("RealtimeInvalidationBridge", () => {
       expect(listener.mock.calls[0]?.[0]).toEqual(revisions[0]);
     });
     expect(resources.getRevision(SESSION_CURRENT_PATH)).toBeNull();
+  });
+
+  it("replays live texture notices only for the owning session without refreshing old frames", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const bridge = new RealtimeInvalidationBridge(resources);
+    const key = (session: string) => "session=" + session + "&epoch=e1&request_scope_epoch=i%3A1|" +
+      SESSION_TEXTURES_STATUS_PATH;
+    const owner = vi.fn();
+    const other = vi.fn();
+    const historical = vi.fn();
+    resources.subscribe(key("owner"), owner);
+    resources.subscribe(key("other"), other);
+    resources.subscribe(key("owner") + "/a/frames/a-f000003", historical);
+    const send = (revision: number) => bridge.handleEvent({
+      session_id: "owner", run_id: "finished", type: "resource.batch_changed",
+      payload: { changes: [{ resource: "live_textures", resource_id: "collection",
+        recommended_fetch: SESSION_TEXTURES_STATUS_PATH, revision, broad: false }] },
+    });
+    expect(send(7)).toBe(true);
+    send(6);
+    send(7);
+    expect(owner).toHaveBeenCalledExactlyOnceWith(7);
+    expect(other).not.toHaveBeenCalled();
+    expect(historical).not.toHaveBeenCalled();
+    expect(resources.getRevision(SESSION_TEXTURES_STATUS_PATH)).toBe(7);
+    expect(resources.getRevision(key("owner").replace("e1", "e2"))).toBe(7);
+    expect(resources.getRevision(key("other"))).toBeNull();
+    expect(resources.getRevision(SIMULATION_SOLVER_STATUS_PATH)).toBeNull();
   });
 
   it("invalidates CPU and GPU diagnostic resources exactly", () => {
@@ -654,6 +687,18 @@ describe("RealtimeInvalidationBridge", () => {
       dependentRevision(MODEL_SCENE_PATH, 12),
     );
     expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(
+      dependentRevision(MODEL_SCENE_PATH, 12),
+    );
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH)).toBe(
+      dependentRevision(MODEL_SCENE_PATH, 12),
+    );
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_PATH)).toBe(
+      dependentRevision(MODEL_SCENE_PATH, 12),
+    );
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_REPORT_PATH)).toBe(
+      dependentRevision(MODEL_SCENE_PATH, 12),
+    );
+    expect(resources.getRevision(MESHING_SUMMARY_PATH)).toBe(
       dependentRevision(MODEL_SCENE_PATH, 12),
     );
     expect(resources.getRevision("session:status")).toBe(
@@ -1811,7 +1856,8 @@ describe("RealtimeInvalidationBridge", () => {
       revisionScopedFdmMembershipKey,
       MESHING_UNIVERSE_QUALITY_PATH,
       MESHING_UNIVERSE_REPORT_PATH,
-      DATA_MESH_REGION_MEMBERSHIPS_PATH,
+      DATA_MESH_REGION_MEMBERSHIP_PATH,
+  DATA_MESH_REGION_MEMBERSHIPS_PATH,
     ]) {
       resources.subscribe(resourceKey, () => {});
     }
@@ -2167,5 +2213,92 @@ describe("RealtimeInvalidationBridge", () => {
       dependentRevision(pointsKey, 51),
     );
     expect(resources.getRevision(otherStagePointKey)).toBeNull();
+  });
+
+  it("invalidates scoped FEM region membership keys on mesh build completion and current run on stage execution updates (H7/H8)", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const bridge = new RealtimeInvalidationBridge(resources);
+    const scopedRegionKey = `${DATA_MESH_REGION_MEMBERSHIP_PATH}:batch:inner_core`;
+    const singleRegionKey = `${DATA_MESH_REGION_MEMBERSHIP_PATH}:inner_core`;
+
+    resources.subscribe(scopedRegionKey, () => {});
+    resources.subscribe(singleRegionKey, () => {});
+    resources.subscribe(SIMULATION_RUN_CURRENT_PATH, () => {});
+
+    bridge.handleEvent({
+      payload: {
+        changes: [
+          {
+            recommended_fetch: MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
+            resource: "mesh.builds.latest",
+            revision: 71,
+          },
+        ],
+      },
+      type: "resource.batch_changed",
+    });
+
+    expect(resources.getRevision(scopedRegionKey)).toBe(
+      dependentRevision(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, 71),
+    );
+    expect(resources.getRevision(singleRegionKey)).toBe(
+      dependentRevision(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, 71),
+    );
+
+    bridge.handleEvent({
+      payload: {
+        changes: [
+          {
+            recommended_fetch: SIMULATION_STAGES_EXECUTION_PATH,
+            resource: "stages",
+            revision: 88,
+          },
+        ],
+      },
+      type: "resource.batch_changed",
+    });
+
+    expect(resources.getRevision(SIMULATION_RUN_CURRENT_PATH)).toBe(
+      dependentRevision(SIMULATION_STAGES_EXECUTION_PATH, 88),
+    );
+  });
+
+  it("isolates mesh_build_revision from mesh_revision so quality-gates never gets dropped or collides with cached data.revision (MO-6b)", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const bridge = new RealtimeInvalidationBridge(resources);
+    const seenRevisions: Array<string | number> = [];
+
+    resources.subscribe(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, (rev) => {
+      seenRevisions.push(rev);
+    });
+
+    // Build #4 completion delivers high numeric mesh_build_revision (42) on latest-successful
+    bridge.handleEvent({
+      payload: {
+        changes: [
+          {
+            recommended_fetch: MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
+            resource: "mesh-builds",
+            revision: 42,
+          },
+        ],
+      },
+      type: "resource.batch_changed",
+    });
+
+    const firstRev = resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH);
+    expect(firstRev).toBe(dependentRevision(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, 42));
+    // Must NOT be raw numeric 42 (prevents colliding with cached snapshot.revision === 42
+    // or dropping subsequent mesh_revision = 22 invalidations).
+    expect(typeof firstRev).toBe("string");
+
+    // Subsequent lower numeric mesh_revision (22) AND opaque completionToken must both advance cleanly
+    resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, "mesh-completion:cmd-4:22");
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH)).toBe(
+      "mesh-completion:cmd-4:22",
+    );
+    expect(seenRevisions).toEqual([firstRev, "mesh-completion:cmd-4:22"]);
   });
 });

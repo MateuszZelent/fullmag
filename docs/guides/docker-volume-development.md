@@ -1471,12 +1471,26 @@ blokadą buildu i w prywatnym targetcie weryfikacji. Polecenie oraz hashe źród
 są zapisane w receipcie; test używa wyłączonych danych debug i incremental.
 Wynik potwierdza wykonanie testów źródeł kanału live. Publikacja nowego pakietu i sprawdzenie
 aktualizacji pól/statusu w przeglądarce wymagają osobnych dowodów runtime.
+Zakres `just docker-dev-control-checks <source> fem-lagrange-cpu-sweep-contracts`
+wykonuje dwa testy natywne FEM CPU z funkcją `fem-native`. Sprawdza zgodność
+przebiegu z osobnymi rozwiązaniami i zatrzymanie oraz ochronę niepełnej publikacji.
+Wymaga zdrowego backendu, czystego commita i zgodnego pakietu. Receipty zachowują
+tożsamość bibliotek i wyniki obu dokładnie wskazanych testów.
+
 Zakres `fdm-cuda-single-layer` uruchamia w stałym backendzie dwie regresje
 na GPU. Sprawdza kształt FFT, zgodność pola i energii z referencją CPU oraz
 pamięć podglądu i pełne snapshoty pola. Wymaga zdrowego backendu, czystego
 commita i zgodnego pakietu. Polecenie
 `just docker-dev-control-checks <source> fdm-cuda-single-layer`
 zapisuje tożsamość pakietu, urządzenia i wyniki w wolumenie grupy.
+
+Polecenie `just docker-dev-control-checks <source> analyze-model-contracts`
+sprawdza modele analityczne w Rust, buduje rozszerzenie PyO3 w prywatnym katalogu
+testów backendu i porównuje jego wyniki z odpowiedziami działającego API v2.
+Wymaga czystego commita i zgodnego pakietu przed testami i po nich.
+Pominięcie testu Pythona przerywa weryfikację. Wynik dotyczy modeli
+analitycznych. Wykonanie solverów FDM i FEM oraz kontrola widoków w przeglądarce
+mają oddzielne testy.
 
 Zakres `just docker-dev-control-checks <source> static-field-probes` sprawdza
 odczyty w zadanym stanie bez kroku integratora. Weryfikuje tożsamość bibliotek

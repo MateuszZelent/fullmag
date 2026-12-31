@@ -195,6 +195,7 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
         field_drives: Vec::new(),
         mask_field_drives: Vec::new(),
         planar_monitors: Vec::new(),
+        texture_monitors: Vec::new(),
         current_modules: Vec::new(),
         current_transports: Vec::new(),
         spin_transports: Vec::new(),
@@ -742,7 +743,7 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         request_scope_instance_id: "test-api-instance".to_string(),
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-        texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
+        fdm_bloch_jobs: Default::default(),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
@@ -3591,7 +3592,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         request_scope_instance_id: "test-api-instance".to_string(),
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-        texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
+        fdm_bloch_jobs: Default::default(),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
@@ -14574,11 +14575,18 @@ async fn mesh_shared_domain_cross_section_returns_binary_fmcs_payload() {
 }
 
 #[tokio::test]
-async fn mixed_mesh_cross_section_endpoints_return_stable_unsupported_code() {
+async fn mixed_mesh_cross_section_endpoints_support_linear_cells_and_reject_quadratic_non_tets() {
     let state = test_app_state_with_live_session().await;
     if let Some(snapshot) = state.current_live_state.write().await.as_mut() {
         let mut mesh = sample_fem_mesh_payload_with_manifest();
-        mesh.nodes.extend([[1.0, 1.0, 0.0], [1.0, 0.0, 1.0]]);
+        mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
         mesh.cells = fullmag_ir::FemConnectivityIR {
             types: vec![fullmag_ir::FemCellTypeIR::Prism6],
             offsets: vec![0, 6],
@@ -14588,29 +14596,41 @@ async fn mixed_mesh_cross_section_endpoints_return_stable_unsupported_code() {
         };
         snapshot.fem_mesh = Some(mesh.into());
     }
-    let app = build_v2_router().with_state(state);
-
-    for uri in [
+    let app = build_v2_router().with_state(state.clone());
+    let uris = [
         "/v2/sessions/current/meshing/meshes/shared-domain/cross-section?plane=xy&position_percent=50",
         "/v2/sessions/current/meshing/meshes/shared-domain/cross-section/image?plane=xy&position_percent=50&metric=volume&resolution=512",
-        "/v2/sessions/current/meshing/meshes/shared-domain/cross-section/quality?plane=xy&position_percent=50&metric=gamma",
-    ] {
+        "/v2/sessions/current/meshing/meshes/shared-domain/cross-section/quality?plane=xy&position_percent=50&metric=volume",
+    ];
+    for uri in uris {
         let response = app
             .clone()
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    }
 
+    // Quadratic geometry is defined for Tet4 carriers only.
+    if let Some(snapshot) = state.current_live_state.write().await.as_mut() {
+        let mesh = snapshot.fem_mesh.as_mut().unwrap();
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: Vec::new(),
+            points_m: Vec::new(),
+        });
+    }
+    for uri in uris {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT, "{uri}");
-        let body: serde_json::Value =
-            serde_json::from_slice(&body_bytes(response).await).expect("JSON error body");
+        let body = body_json(response).await;
         assert_eq!(body["code"], "mixed_topology_not_supported", "{uri}");
-        assert!(
-            body["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("tet4-only")),
-            "{uri}: {body}"
-        );
+        assert!(body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("tet4-only")));
     }
 }
 
@@ -17002,11 +17022,18 @@ async fn mesh_region_membership_projects_authored_region_shape_without_mesh_part
             });
         snapshot.fem_mesh = Some(mesh.into());
         snapshot.mesh_revision = 43;
+        snapshot.mesh_workspace = Some(
+            serde_json::json!({
+                "last_build_summary": { "source_scene_revision": scene.revision }
+            })
+            .into(),
+        );
         snapshot.scene_document = Some(scene);
     }
-    let app = build_v2_router().with_state(state);
+    let app = build_v2_router().with_state(state.clone());
 
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/v2/sessions/current/data/mesh-region-membership/body%3Aprojected-core")
@@ -17030,11 +17057,38 @@ async fn mesh_region_membership_projects_authored_region_shape_without_mesh_part
         json["realization_method"],
         "shape_centroid_geometry_projection_v1"
     );
+    assert_eq!(json["realization"], "projected");
+    assert_eq!(json["freshness"], "current");
+    assert!(json.get("realization_warnings").is_none());
+
+    // A projection against an older source scene remains an analytic preview.
+    if let Some(snapshot) = state.current_live_state.write().await.as_mut() {
+        let revision = snapshot.scene_document.as_ref().unwrap().revision;
+        snapshot.mesh_workspace = Some(
+            serde_json::json!({
+                "last_build_summary": { "source_scene_revision": revision.saturating_sub(1) }
+            })
+            .into(),
+        );
+    }
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions/current/data/mesh-region-membership/body%3Aprojected-core")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stale = body_json(response).await;
+    assert_eq!(stale["freshness"], "preview");
+    assert_eq!(stale["realization"], "analytic_preview");
     assert_eq!(
-        json["realization_warnings"],
+        stale["realization_warnings"],
         serde_json::json!([
-            "geometry_projection uses node and centroid membership; it is not a conformal mesh part"
-        ])
+        "geometry_projection uses node and centroid membership; it is not a conformal mesh part"
+    ])
     );
 }
 
@@ -38691,6 +38745,7 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         script_revision: 1,
         session_files_revision: 1,
         visualization_state_revision: 1,
+        live_textures_revision: 1,
     })
     .expect("revision map should serialize")
     .as_object()
@@ -38729,6 +38784,8 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         RealtimeResourceName::SceneDocument,
         RealtimeResourceName::PlanarMonitors,
         RealtimeResourceName::PlanarFields,
+        RealtimeResourceName::LiveTextures,
+        RealtimeResourceName::AnalysisTextureJobs,
         RealtimeResourceName::Events,
         RealtimeResourceName::Script,
         RealtimeResourceName::SessionFiles,
@@ -47185,28 +47242,59 @@ async fn v2_mesh_histogram_bin_elements_rejects_invalid_bin() {
 }
 
 #[tokio::test]
-async fn v2_mesh_histogram_bin_elements_rejects_mixed_topology_with_typed_code() {
+async fn v2_mesh_histogram_bin_elements_supports_linear_mixed_and_rejects_quadratic_non_tets() {
     let state = test_app_state_with_live_session().await;
     if let Some(snapshot) = state.current_live_state.write().await.as_mut() {
         let mut mesh = sample_scoped_fem_mesh_payload();
-        mesh.cells.types[0] = fullmag_ir::FemCellTypeIR::Prism6;
+        mesh.nodes.truncate(4);
+        mesh.nodes.extend([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ]);
+        mesh.cells = fullmag_ir::FemConnectivityIR {
+            types: vec![
+                fullmag_ir::FemCellTypeIR::Tet4,
+                fullmag_ir::FemCellTypeIR::Prism6,
+            ],
+            offsets: vec![0, 4, 10],
+            nodes: (0..10).collect(),
+            global_ordinals: vec![0, 1],
+            mesh_parts: Vec::new(),
+        };
         snapshot.fem_mesh = Some(mesh.into());
     }
-    let app = build_v2_router().with_state(state);
-
+    let app = build_v2_router().with_state(state.clone());
+    let uri = "/v2/sessions/current/meshing/meshes/shared-domain/parts/airbox/histogram-bins/volume/0/elements";
     let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/v2/sessions/current/meshing/meshes/shared-domain/parts/airbox/histogram-bins/volume/0/elements")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(response.status(), StatusCode::OK);
     let json = body_json(response).await;
-    assert_eq!(json["code"], "mixed_topology_not_supported");
+    assert_eq!(json["element_indices"], serde_json::json!([1]));
+    assert_eq!(json["node_indices"], serde_json::json!([4, 5, 6, 7, 8, 9]));
+
+    if let Some(snapshot) = state.current_live_state.write().await.as_mut() {
+        let mesh = snapshot.fem_mesh.as_mut().unwrap();
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: Vec::new(),
+            points_m: Vec::new(),
+        });
+    }
+    let response = app
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body_json(response).await["code"],
+        "mixed_topology_not_supported"
+    );
 }
 
 #[tokio::test]

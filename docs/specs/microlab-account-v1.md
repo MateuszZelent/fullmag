@@ -16,7 +16,7 @@
    **Refresh** ponawia odczyt aktywnych oraz zakończonych sesji i zadań. Gdy widzisz panel, lista odświeża się co 15 sekund
    oraz po powrocie do karty. Otwarcie formularza nie dubluje odświeżania.
 6. **Sign out** blokuje automatyczne wznowienie. Wspólny profil Windows zachowuje tę decyzję po restarcie i w innych lokalnych buildach.
-   Żeby wrócić, wybierz **Resume saved session** lub zaloguj się ponownie.
+   Żeby wrócić, wybierz **Resume with saved host token** lub zaloguj się ponownie.
    **Forget saved host token** (lub `DELETE /v2/platform/microlab/session?forget_host=true`) usuwa dodatkowo zaszyfrowany token z dysku hosta.
    Pozostałe obliczenia na PCSS i sam token CLI po stronie MicroLabu pozostają bez zmian. Token można unieważnić w ustawieniach MicroLabu.
    Jeżeli token trafił do rozmowy, logu lub zrzutu ekranu, unieważnij go i utwórz nowy.
@@ -25,7 +25,7 @@
 
 Token CLI można zapisać na lokalnym hoście bezpośrednio z interfejsu (**Remember encrypted token on this host** podczas logowania w zakładce **Home → MicroLab** lub w **Settings → Integrations**) albo z terminala poleceniem `just microlab-login`. Korzystaj z tej opcji wyłącznie na prywatnym komputerze i z zaufanymi źródłami.
 
-Backend zapisuje zaszyfrowany token wyłącznie w trybie `ServerDeploymentMode::Local` po potwierdzeniu lokalnego żądania z pętli zwrotnej (`Origin` na `localhost` / `127.0.0.1` / `[::1]` oraz `Sec-Fetch-Site: same-origin`):
+Backend zapisuje zaszyfrowany token wyłącznie w trybie `ServerDeploymentMode::Local` po potwierdzeniu lokalnego żądania z pętli zwrotnej (`Origin` na `localhost` / `127.0.0.1` / `[::1]` oraz `Sec-Fetch-Site: same-origin`).
 
 ### Windows i WSL z profilem Windows
 
@@ -33,11 +33,21 @@ Przy starcie `just docker-dev` Fullmag sprawdza lokalną grupę Docker i łączy
 
 Po włączeniu modułu, zapamiętania tokenu i automatycznego logowania można otworzyć `/home/microlab` w nowym profilu przeglądarki lub na innym lokalnym porcie. Klient pobiera ustawienia z lokalnego API. Backend weryfikuje zapisany dostęp przy użyciu profilu Windows. Token nie trafia w odpowiedzi do przeglądarki. Używaj zaufanych buildów, bo inne lokalne instancje podłączone do tego samego profilu mogą korzystać z konta.
 
-**Sign out** zachowuje zaszyfrowany token do jawnego wznowienia. **Forget saved host token** oraz `just microlab-forget` usuwają token z profilu. Sam plik może pozostać, bo zawiera również preferencje. Wyłączenie zapamiętywania usuwa zapisany token. Wyłączenie samego modułu wstrzymuje dostęp do czasu ponownego włączenia. Unieważnienie tokenu w MicroLabie jest osobną operacją.
+**Sign out** zachowuje zaszyfrowany token do jawnego wznowienia. Wyłączenie modułu wstrzymuje dostęp do czasu ponownego włączenia. Unieważnienie tokenu w MicroLabie jest osobną operacją.
+
+**Forget saved host token** oraz `just microlab-forget` usuwają token z profilu. Sam plik może pozostać, bo zawiera również preferencje. Usunięcie dotyczy wszystkich lokalnych instancji korzystających z tego profilu. Zaktualizuj wszystkie instancje, w których logujesz się do MicroLaba. Instancja ze starszym API i starszą obsługą profilu Windows może nadal skasować zapis przy logowaniu tymczasowym.
 
 ### Lokalny backend bez połączenia z profilem Windows
 
-W tej konfiguracji backend używa własnego sejfu `<storage_root>/user-data/microlab/` (w Docker DEV `/user-data/microlab/`). Katalog ma uprawnienia `0700`, a pliki `host.key` i `cli-token-v1.enc` są zapisywane z uprawnieniami `0600`. Dostępność tokenu zależy od tego, który katalog jest zamontowany w backendzie. Ustawienie widoczności modułu pozostaje w profilu przeglądarki.
+W tej konfiguracji backend używa własnego sejfu w katalogu stanu workspace. Docker DEV montuje `<storage_root>/user-data/<projekt-compose>/microlab/` pod `/user-data/microlab/` w kontenerze. Katalog ma uprawnienia `0700`, a pliki `host.key` i `cli-token-v1.enc` są zapisywane z uprawnieniami `0600`. Dostępność tokenu zależy od tego, który katalog jest zamontowany w backendzie. Ustawienie widoczności modułu pozostaje w profilu przeglądarki.
+
+Bez profilu Windows klient API spoza zaufanego lokalnego interfejsu może otworzyć wyłącznie sesję tymczasową. Taka sesja nie odczytuje ani nie zmienia lokalnego zapisu.
+
+### Logowanie tymczasowe i zmiana konta
+
+Jeśli na hoście jest już zapisane konto, wznów je przez **Resume with saved host token**. Aby zalogować się tymczasowo, najpierw wybierz **Forget saved host token** i potwierdź usunięcie. Możesz też zastąpić poprzednie konto, logując się nowym tokenem z włączonym zapamiętywaniem.
+
+W lokalnym interfejsie w obu trybach wartość `false` lub brak pola `remember_on_host` przy logowaniu z tokenem CLI oznacza żądanie sesji tymczasowej. Gdy istnieje zapis, API zwraca HTTP 409 (`microlab_saved_login_conflict`) przed uwierzytelnieniem. Ten sam konflikt dotyczy próby wyłączenia zapamiętywania w ustawieniach zapisanego profilu. Zmiana rewizji przez inną instancję podczas operacji wymaga odświeżenia ustawień.
 
 W obu trybach API może wykorzystać aktualny uchwyt z `/dev/shm/fullmag-microlab-v1.json`. Jeśli po restarcie API brakuje takiej sesji w pamięci, wznowienie z profilu wymaga ponownego uwierzytelnienia w MicroLabie.
 
@@ -170,12 +180,13 @@ istniejące uwierzytelnienie API Fullmaga. Token CLI nie zastępuje wartości
 
 | Metoda i ścieżka | Co przekazuje klient | Co robi Fullmag |
 | --- | --- | --- |
-| `POST /v2/platform/microlab/session` | `{ "cli_token", "remember_on_host"?: bool }` | Wysyła token do `POST /api/v1/auth/cli-login`, weryfikuje JWT przez `GET /api/v1/auth/me`, opcjonalnie szyfruje token w sejfie hosta (`Local` + `same-origin` pętli zwrotnej) i zwraca `user_id`, `username`, `expires_at_ms`, losowy `session_handle` oraz `host_token_saved`. |
+| `POST /v2/platform/microlab/session` | `{ "cli_token", "remember_on_host"?: bool }` | Przy konflikcie sesji tymczasowej z zapisanym kontem zwraca `409`. W przeciwnym razie wysyła token do `POST /api/v1/auth/cli-login`, weryfikuje JWT przez `GET /api/v1/auth/me`, opcjonalnie szyfruje token w sejfie hosta (`Local` + `same-origin` pętli zwrotnej) i zwraca `user_id`, `username`, `expires_at_ms`, losowy `session_handle` oraz `host_token_saved`. |
 | `POST /v2/platform/microlab/session` | `{ "device_login": true, "explicit"?: bool }` z lokalnego interfejsu pętli zwrotnej | Wznawia sesję z aktualnego uchwytu lub zaszyfrowanego tokenu zgodnie z preferencjami. Gdy wznowienie jest niedostępne, zwraca `204`. |
 | `GET /v2/platform/microlab/session` | Nagłówek `x-fullmag-microlab-session` z identyfikatorem logowania | Ponownie wywołuje `auth/me`, sprawdza tożsamość oraz stan konta i zwraca `user_id`, `username`, `expires_at_ms`, `host_token_saved` bez identyfikatora logowania. |
 | `DELETE /v2/platform/microlab/session` | Nagłówek `x-fullmag-microlab-session` oraz opcjonalnie `?forget_host=true` | Wylogowuje użytkownika i blokuje automatyczne wznowienie. Opcja `forget_host=true` usuwa też zapamiętany token. |
 | `GET /v2/platform/microlab/device` | Lokalne żądanie `same-origin` | Zwraca `available`, `host_token_saved`, `can_resume` i opcjonalnie `preferences` ze wspólnego profilu. |
-| `PUT /v2/platform/microlab/device` | `module_enabled`, `remember_on_host`, `auto_sign_in` oraz `profile_revision` z ostatniego odczytu | Zmienia preferencje wspólnego profilu. Przy konflikcie wersji zwraca `409`. |
+| `PUT /v2/platform/microlab/device` | `module_enabled`, `remember_on_host`, `auto_sign_in` oraz `profile_revision` z ostatniego odczytu | Zmienia preferencje wspólnego profilu. Przy konflikcie wersji lub próbie wyłączenia zapamiętywania z zapisanym tokenem zwraca `409`. |
+| `DELETE /v2/platform/microlab/device` | Lokalne żądanie `same-origin` | Usuwa zapisany token i uprawnienie do wznowienia sesji. |
 
 Backend łączy się bezpośrednio przez HTTPS z `amucontainers.orion.zfns.eu.org`,
 z wyłączonymi przekierowaniami i automatycznym proxy. Ten host musi być osiągalny

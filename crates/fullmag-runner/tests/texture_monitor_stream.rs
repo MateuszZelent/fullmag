@@ -144,6 +144,27 @@ fn schedule_records_exact_measurement_count_across_1000_accepted_steps_independe
 }
 
 #[test]
+fn preview_completion_counts_delivered_frames_after_queue_is_drained() {
+    let owner = sample_owner();
+    let monitor = sample_monitor(TextureStoragePolicyIR::Preview, 1.0e-24);
+    let mut observer = TextureMonitorObserver::new(
+        TextureMonitorStreamConfig::new(monitor, owner.clone()),
+    ).unwrap();
+    let support = tiny_extracted_support();
+    for (step, time) in [(0, 0.0), (1, 1.0e-12)] {
+        assert!(matches!(observer.observe_step_support(
+            &owner, TextureStepDisposition::Accepted, TextureStepKind::PhysicalTime,
+            step, time, step + 1, 1, &support,
+        ).unwrap(), TextureObserveOutcome::Enqueued { .. }));
+        observer.pop_next_queued_frame().unwrap();
+    }
+    let report = observer.finalize_stage();
+    assert_eq!(report.recorded_sample_count, 2);
+    assert_eq!(report.planned_sample_count, 2);
+    assert!(report.is_complete);
+}
+
+#[test]
 fn preview_policy_caps_queue_at_two_frames_keeps_newest_and_breaks_segment_on_drop() {
     let owner = sample_owner();
     let monitor = sample_monitor(TextureStoragePolicyIR::Preview, 1.0e-11);

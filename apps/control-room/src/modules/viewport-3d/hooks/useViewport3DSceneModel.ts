@@ -8245,7 +8245,10 @@ export function useViewport3DSceneModel({
           stride: fdmDomain.stride,
           total: fdmDomain.totalCells,
         })
-    : `${femDomain.magneticParts.length}+${femDomain.airboxParts.length}`;
+    : femLaneActive && !topologyRenderModelForGeometry &&
+        femDomain.partsById.size === 0 && primitiveModel.objects.length > 0
+      ? "CAD preview"
+      : `${femDomain.magneticParts.length}+${femDomain.airboxParts.length}`;
   const buildDiagnosticsSnapshotVersion = useSyncExternalStore(
     (onStoreChange) =>
       subscribeViewport3DBuildDiagnostics(() => {

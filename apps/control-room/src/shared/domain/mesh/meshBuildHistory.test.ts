@@ -7,6 +7,15 @@ import {
 } from "./meshBuildHistory";
 
 describe("mesh build history model", () => {
+  it("preserves a valid archive fingerprint without displaying arbitrary source data", () => {
+    const digest = "ae".repeat(32);
+    const entries = normalizeMeshBuildHistory([
+      { build_id: "first", mesh_provenance: { source_sha256: digest } },
+      { build_id: "second", mesh_provenance: { source_sha256: "user/sample.fullmag-mesh" } },
+    ]);
+    expect(entries.map((entry) => entry.sourceSha256)).toEqual([digest, null]);
+  });
+
   it("normalizes build entries with deltas against the previous build", () => {
     expect(
       normalizeMeshBuildHistory([

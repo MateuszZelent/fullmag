@@ -286,6 +286,16 @@ terminates without committing the candidate. RK23 must use legal intervals
 or fail before crossing the endpoint. Ordinary accepted steps retain the
 controller's usual bounds.
 
+For a fixed step on the FDM CPU solver clock, repeated additions may leave
+a positive remainder at the nominal end of a stage. The solver stops when the
+remaining interval in seconds is at most the smallest of a trillionth of the
+absolute endpoint, `1e-18` s and a billionth of the current step. The first
+step is bounded by the stage duration. The accepted time stamp remains the
+time evaluated by the integrator. A run with 3200 steps of `1e-13` s must
+produce exactly 17 magnetization samples at a stride of 200 steps, including
+the initial state. A resolvable final interval still requires a step. Coupled
+transport, mechanics and adaptive stepping keep their own endpoint contracts.
+
 The CUDA conditional graph clips every proposed interval to the remaining
 physical time, including differences of one floating-point ULP. A roundoff
 comparison must never permit an interval larger than the remainder. Ordinary
@@ -723,6 +733,7 @@ rejection/floor handling and CPU/GPU parity for the requested workload.
 | crates/fullmag-ir/src/study.rs | AdaptiveTimeStepIR | Typed adaptive time policy. |
 | crates/fullmag-plan/src/fdm.rs | plan_fdm | Single-grid FDM execution resolution. |
 | crates/fullmag-plan/src/fdm.rs | plan_fdm_multilayer | Multilayer method/adaptive legality. |
+| crates/fullmag-runner/src/fdm/cpu/reference.rs | stage_endpoint_reached | Bounded fixed-step remainder without timestamp relabelling. |
 | crates/fullmag-runner/src/fdm/mod.rs | reject_adaptive_multilayer_plan | Fail-closed runtime admission, separate BB policy. |
 | crates/fullmag-engine/src/fdm/cpu/fields.rs | llg_rhs_from_field | Cell LLG field right-hand side. |
 | crates/fullmag-engine/src/fdm/cpu/integrators.rs | rk23_step_buf | CPU projected Bogacki-Shampine stages. |

@@ -7,9 +7,11 @@ import {
   type AnalysisContextStore,
   type AnalysisSource,
   type AnalyzeModuleId,
+  type AnalyzeOpenIntentKind,
   type AnalyzeSplitMode,
   type AnalyzeViewSurface,
 } from "@/kernel/analysis";
+import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import type {
   FrozenSpinsDefinition,
   LiveStatusResource,
@@ -70,6 +72,7 @@ export const RIBBON_ANALYSIS_SHOW_CHART_COMMAND = "ribbon.analysis.show-chart";
 export const RIBBON_ANALYSIS_SHOW_FIELD_COMMAND = "ribbon.analysis.show-field";
 export const RIBBON_ANALYSIS_SHOW_CHART_AND_FIELD_COMMAND = "ribbon.analysis.show-chart-and-field";
 export const RIBBON_RESULTS_OPEN_ANALYZE_COMMAND = "ribbon.results.open-analyze";
+export const RIBBON_RESULTS_ADD_ANALYSIS_COMMAND = "ribbon.results.add-analysis";
 export const RIBBON_RESULTS_OPEN_POSTPROCESS_COMMAND = "ribbon.results.open-postprocess";
 export const RIBBON_RESULTS_OPEN_FOLDER_BATCH_COMMAND = "ribbon.results.open-folder-batch";
 export const RIBBON_RESULTS_COMPARE_RUNS_COMMAND = "ribbon.results.compare-runs";
@@ -315,6 +318,28 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     run: (context) => openRibbonAnalyzeTarget(context),
   },
   {
+    id: RIBBON_RESULTS_ADD_ANALYSIS_COMMAND,
+    title: "Add Analysis",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    isActive: (context) =>
+      context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+      analyzeShellState.getSnapshot().leftDrawerView === "analyze-catalog",
+    run: (context) => {
+      if (!context.layout) {
+        return { status: "failed", message: "Workspace layout is unavailable." };
+      }
+      analyzeShellState.setLeftDrawerView("analyze-catalog");
+      context.layout.setPanelVisible("left", true);
+      context.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
+      context.layout.setFocusedSlot("viewport-main");
+      return { status: "completed", message: "Opened Add Analysis catalog." };
+    },
+  },
+  {
     id: RIBBON_RESULTS_OPEN_POSTPROCESS_COMMAND,
     title: "Postprocess .zarr / .h5 trajectory",
     group: "ribbon-results",
@@ -324,8 +349,12 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      getRibbonAnalysisContext(context).get().activeModuleId === "analysis.postprocess",
-    run: (context) => openRibbonAnalyzeTarget(context, { moduleId: "analysis.postprocess" }),
+      getRibbonAnalysisContext(context).get().activeModuleId === "analysis.fft-spectrum",
+    run: (context) =>
+      openRibbonAnalyzeTarget(context, {
+        moduleId: "analysis.fft-spectrum",
+        openIntent: "create-draft",
+      }),
   },
   {
     id: RIBBON_RESULTS_OPEN_FOLDER_BATCH_COMMAND,
@@ -341,6 +370,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     run: (context) =>
       openRibbonAnalyzeTarget(context, {
         moduleId: "analysis.runs",
+        openIntent: "open-source",
         rightToolId: "runs-summary",
       }),
   },
@@ -356,8 +386,8 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
       const source = resolveRibbonAnalysisSource(context);
       getRibbonAnalysisContext(context).pinCompareSource(source);
       return openRibbonAnalyzeTarget(context, {
-        moduleId: "analysis.runs",
-        rightToolId: "compare",
+        moduleId: "analysis.comparison",
+        openIntent: "create-draft",
       });
     },
   },
@@ -944,6 +974,7 @@ async function openRibbonAnalyzeTarget(
   context: CommandContext,
   options: {
     readonly moduleId?: AnalyzeModuleId;
+    readonly openIntent?: AnalyzeOpenIntentKind;
     readonly rightToolId?: string;
     readonly splitMode?: AnalyzeSplitMode;
     readonly viewSurface?: AnalyzeViewSurface;
@@ -960,6 +991,7 @@ async function openRibbonAnalyzeTarget(
   const outcome = await openAnalyzeForSource(
     {
       source,
+      ...(options.openIntent ? { openIntent: options.openIntent } : {}),
       ...(focusStageId ? { focus: { stageId: focusStageId } } : {}),
       ...(options.moduleId ? { moduleId: options.moduleId } : {}),
       ...(options.rightToolId ? { rightToolId: options.rightToolId } : {}),
@@ -968,6 +1000,7 @@ async function openRibbonAnalyzeTarget(
     },
     {
       analysisContext,
+      ...(context.analyzeWorkspace ? { analyzeWorkspace: context.analyzeWorkspace } : {}),
       ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
       ...(context.api ? { api: context.api } : {}),
       layout: context.layout,

@@ -91,7 +91,14 @@ describe("app menu command model", () => {
     });
   });
 
-  it("exposes Live preparation as a distinct Simulation menu command", () => {
+  it("offers Compute Study in Study without a keyboard shortcut", () => {
+    const study = MAIN_MENUS.find((menu) => menu.label === "Study");
+    const compute = study?.children?.find((item) => item.id === "study.run");
+    expect(compute?.label).toBe("Compute Study");
+    expect(compute?.shortcut).toBeUndefined();
+  });
+
+  it("exposes Live preparation as a distinct Study menu command", () => {
     const simulationMenu = MAIN_MENUS.find((menu) => menu.id === "simulation");
     expect(simulationMenu?.children).toContainEqual(
       expect.objectContaining({
@@ -199,7 +206,7 @@ describe("app menu command model", () => {
     expect(themeSubmenu?.children?.every((item) => item.checkable)).toBe(true);
   });
 
-  it("exposes Readiness & Mesh Helper from the Simulation menu", () => {
+  it("exposes Readiness & Mesh Helper from the Study menu", () => {
     const simulationMenu = MAIN_MENUS.find((menu) => menu.id === "simulation");
     expect(simulationMenu?.children).toContainEqual(
       expect.objectContaining({
@@ -209,7 +216,7 @@ describe("app menu command model", () => {
     );
   });
 
-  it("exposes Compute Engine configuration from the Simulation menu", () => {
+  it("exposes Compute Engine configuration from the Study menu", () => {
     const simulationMenu = MAIN_MENUS.find((menu) => menu.id === "simulation");
     expect(simulationMenu?.children).toContainEqual(
       expect.objectContaining({
