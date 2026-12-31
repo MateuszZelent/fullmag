@@ -1,11 +1,20 @@
 #include "../cpu/distributed/exchange.hpp"
+#ifdef FULLMAG_FDM_HAS_FFTW_MPI
+#include "../cpu/distributed/llg.hpp"
+#include "../cpu/distributed/demag_fft.hpp"
+#include "../cpu/distributed/newell.hpp"
+#include "mpi_demag_oracle.hpp"
+#endif
 
 #include "fullmag_cpu_mpi.h"
+#include "fullmag_mpi_consensus.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -53,6 +62,11 @@ Result reference(const GridPlan& p, const std::vector<CellMaterial>& mat,
         }
     return r;
 }
+
+#ifdef FULLMAG_FDM_HAS_FFTW_MPI
+#include "mpi_llg_cases.hpp"
+#include "mpi_demag_cases.hpp"
+#endif
 
 bool run_case(MPI_Comm comm, const GridPlan& plan, int rank, int size, bool hole, bool constant) {
     const auto part = build_grid_partition(plan, rank, size);
@@ -157,7 +171,7 @@ bool material_contract(MPI_Comm comm, int rank, int size) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2 || argv[1][0] < '1' || argv[1][0] > '4' || argv[1][1]) return 2;
+    if ((argc != 2 && argc != 3) || argv[1][0] < '1' || argv[1][0] > '4' || argv[1][1]) return 2;
     const fullmag_cpu_mpi_desc_v1 desc{1, static_cast<uint32_t>(argv[1][0] - '0')};
     fullmag_cpu_mpi_handle handle = 0;
     fullmag_cpu_mpi_info_v1 info{};
@@ -165,13 +179,24 @@ int main(int argc, char** argv) {
     const auto comm = fullmag::mpi::communicator(handle);
     const int rank = info.rank, size = info.size;
     bool ok = true;
-    for (const GridPlan p : {GridPlan{{17, 13, 1}, {2e-9, 3e-9, 4e-9}},
+    if (argc == 3) {
+#ifdef FULLMAG_FDM_HAS_FFTW_MPI
+        if (std::strcmp(argv[2], "--newell-far") == 0)
+            ok = demag_test::far_field_contract();
+        else if (std::strncmp(argv[2], "--demag-", 8) == 0)
+            ok = demag_test::run(comm, rank, size, argv[2]);
+        else
+            ok = llg_test::run(comm, rank, size, argv[2]);
+#else
+        ok = false;
+#endif
+    } else for (const GridPlan p : {GridPlan{{17, 13, 1}, {2e-9, 3e-9, 4e-9}},
                              GridPlan{{11, 9, 5}, {2e-9, 3e-9, 4e-9}},
                              GridPlan{{4, 3, 2}, {2e-9, 3e-9, 4e-9}}}) {
         for (bool hole : {false, true}) for (bool constant : {false, true})
             ok = run_case(comm, p, rank, size, hole, constant) && ok;
     }
-    ok = material_contract(comm, rank, size) && ok;
+    if (argc == 2) ok = material_contract(comm, rank, size) && ok;
     int local = ok ? 1 : 0, global = 0;
     const int rc = MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MIN, comm);
     if (rank == 0) std::fprintf(stderr, "FDM MPI exchange (%d ranks): %s\n", size,
