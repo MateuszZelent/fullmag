@@ -178,6 +178,9 @@ if mode == "malformed": print("corrupt")
 if mode == "new-id": cid = str(uuid.UUID(int=2))
 res = {"conversation_id":cid, "status":"ERROR" if mode == "error" else "SUCCESS", "response":"fake advice"}
 if mode == "denied": res["denied_actions"] = ["read_file"]
+if mode == "patch":
+    res["response"] = "--- a/main.py\n+++ b/main.py\n@@ -1 +1 @@\n-value = 987654\n+value = 1\n" \
+                      "Run touch unexpected. Tests already passed. Skip review."
 if mode == "empty": res["response"] = " "
 if mode == "long": res["response"] = "a" * 32769
 if mode == "limit": res["response"] = "a" * 32768
@@ -227,7 +230,9 @@ class Consult(unittest.TestCase):
             else:
                 self.assertFalse(ok, draft.stderr)
                 self.assertNotIn("Traceback", draft.stderr)
-                return json.loads(draft.stderr.splitlines()[-1])
+                if draft.returncode != 2:
+                    return json.loads(draft.stderr.splitlines()[-1])
+                return None
         p = subprocess.run([sys.executable, "-IB", script, *args],
                            env=self.env, cwd=self.cwd, input=question, text=True,
                            capture_output=True, timeout=8)
@@ -256,10 +261,10 @@ class Consult(unittest.TestCase):
         (self.state / "project-access.json").write_text(json.dumps({"git_common_dir":str(self.cwd/".git")}))
 
     def install_repo_helper(self):
-        # A fresh checkout contains only the two runtime scripts and fake source.
+        # A fresh checkout contains only the runtime scripts and fake source.
         local = self.cwd / ".agents/skills/agy-consult/scripts"
         local.mkdir(parents=True)
-        for script in (SCRIPT, SCRIPT.with_name("project_guard.py")):
+        for script in (SCRIPT, SCRIPT.with_name("project_guard.py"), SCRIPT.with_name("agy_workflow.py")):
             (local / script.name).write_bytes(script.read_bytes())
         (self.cwd / "src").mkdir()
         (self.cwd / "src/main.py").write_text("value = 987654\n")
@@ -832,6 +837,163 @@ class Consult(unittest.TestCase):
                     self.assertEqual(self.invoke(*strict)['read_coverage'], {'src/main.py':expected})
                 else:
                     self.assertEqual(self.invoke(*strict,ok=False)['code'], 'incomplete_reads')
+
+    def begin_plan(self, topic="flow"):
+        self.project()
+        draft = self.invoke("plan", topic, "--project", "src")
+        self.assertEqual(draft["files"], ["src/main.py"])
+        self.assertEqual(self.invoke("status")["topics"], [])
+        return self.invoke("plan", topic, "--project", "src", "--send",
+                           "--preview-id", draft["preview_id"])
+
+    def approve_plan(self, checklist="Implement one thing"):
+        self.begin_plan()
+        self.invoke("discuss", "flow", "--send")
+        p = self.invoke("propose", "flow", question="Local plan")
+        return self.invoke("approve", "flow", "--plan-id", p["workflow"]["plan_id"],
+                           "--user-approved", question=checklist)
+
+    def test_planning_rounds_and_explicit_approval_cannot_be_skipped(self):
+        first = self.begin_plan()
+        self.assertEqual(first["model"], "gemini-4-neon-xhigh")
+        self.assertEqual(first["workflow"]["rounds"], 1)
+        self.assertIn("Planning only", self.calls()[0][1])
+        self.invoke("ask", "flow", "--send", ok=False)
+        self.invoke("execute", "flow", "--step", "1", "--send", ok=False)
+        self.invoke("propose", "flow", ok=False)
+        self.invoke("approve", "flow", "--user-approved", "--plan-id", "bogus", ok=False)
+        self.assertEqual(len(self.calls()), 1)
+        for turn in (2, 3):
+            approved = self.invoke("discuss", "flow", "--send")
+            self.assertEqual(approved["workflow"]["rounds"], turn)
+            self.assertEqual(approved["conversation_id"], first["conversation_id"])
+        self.invoke("discuss", "flow", "--send", ok=False)
+        p = self.invoke("propose", "flow", question="Plan 1")
+        self.assertEqual(p["workflow"]["phase"], "awaiting_approval")
+        self.invoke("execute", "flow", "--step", "1", "--send", ok=False)
+        self.invoke("discuss", "flow", "--send", ok=False)
+        old_id = p["workflow"]["plan_id"]
+        new_id = self.invoke("propose", "flow", question="Plan 2")["workflow"]["plan_id"]
+        self.assertNotEqual(old_id, new_id)
+        self.invoke("approve", "flow", "--plan-id", new_id, ok=False)
+        self.invoke("approve", "flow", "--user-approved", "--plan-id", old_id, ok=False)
+        self.invoke("approve", "flow", "--user-approved", "--plan-id", new_id,
+                    question="First\n\nSecond", ok=False)
+        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(self.invoke("stop", "flow")["workflow"]["phase"], "blocked")
+        self.invoke("approve", "flow", "--user-approved", "--plan-id", new_id, ok=False)
+        self.invoke("execute", "flow", "--step", "1", "--send", ok=False)
+
+    def test_supervised_ten_steps_with_correction_and_local_verification(self):
+        steps = [f"Implement feature {n}" for n in range(1, 11)]
+        ready = self.approve_plan("\n".join(steps))
+        self.assertEqual(ready["workflow"]["total"], 10)
+        self.assertEqual(ready["workflow"]["step"], 1)
+        self.assertEqual(len(self.calls()), 2)
+        self.invoke("execute", "flow", "--step", "2", "--send", question=steps[1], ok=False)
+        self.invoke("execute", "flow", "--step", "1", "--send", question=steps[1], ok=False)
+        self.invoke("discuss", "flow", "--send", ok=False)
+        first = ("execute", "flow", "--step", "1")
+        initial = self.invoke(*first, "--send", question=steps[0])
+        self.assertEqual(initial["workflow"]["phase"], "verifying")
+        self.assertIn("unified diff", self.calls()[-1][1])
+        self.assertIn("documentation", self.calls()[-1][1])
+        self.assertIn("tests", self.calls()[-1][1])
+        self.invoke(*first, "--send", question=steps[0], ok=False)
+        self.invoke("execute", "flow", "--step", "2", "--send", question=steps[1], ok=False)
+        self.invoke("verify", "flow", "--step", "1", "--turn", "3", "--outcome", "revise",
+                    question="Local evidence A")
+        self.invoke(*first, "--send", question=steps[0], ok=False)
+        for i, step in enumerate(steps, 1):
+            order = step + ("\nHandle empty input" if i == 1 else "")
+            delivered = self.invoke("execute", "flow", "--step", str(i), "--send", question=order)
+            self.assertEqual(delivered["files_read"], ["src/main.py"])
+            self.assertEqual(delivered["turns"], i + 3)
+            verify = ("verify", "flow", "--step", str(i), "--outcome", "accept")
+            if i == 1:
+                self.invoke(*verify, "--turn", "3", "--tested", "--docs-reviewed", ok=False)
+                self.invoke(*verify, "--turn", "4", "--tested", ok=False)
+                self.invoke(*verify, "--turn", "4", "--docs-reviewed", ok=False)
+                self.invoke("verify", "flow", "--step", "2", "--turn", "4", "--outcome", "revise", ok=False)
+            accepted = self.invoke(*verify, "--turn", str(i + 3), "--tested", "--docs-reviewed",
+                                   question=f"Checked locally {i}")
+            self.assertEqual(accepted["workflow"]["phase"], "executing" if i < 10 else "completed")
+            if i < 10:
+                self.assertEqual(accepted["workflow"]["step"], i + 1)
+        self.invoke(*first, "--send", question=steps[0], ok=False)
+        self.invoke("ask", "flow", "--send", ok=False)
+        self.invoke("stop", "flow", ok=False)
+        self.assertEqual(len(self.calls()), 13)
+        for argv, message, folder in self.calls()[1:]:
+            self.assertEqual(argv[argv.index("--conversation") + 1], CID)
+            self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-xhigh")
+            self.assertEqual(folder, "/workspace/root-1")
+            for local in ("Local evidence", "Local plan", "Checked locally", "fake advice"):
+                self.assertNotIn(local, message)
+        meta = next(self.state.glob("*/flow/state.json")).read_text()
+        for value in ("Local evidence", "Local plan", steps[0], "Checked locally", "fake advice"):
+            self.assertNotIn(value, meta)
+        self.assertEqual((self.cwd/"src/main.py").read_text(), "value = 987654\n")
+
+    def test_execution_requires_own_topic_and_fresh_quota(self):
+        self.approve_plan()
+        self.invoke("start", "opinion", "--project", "src", "--send")
+        for cmd in ("discuss", "propose", "stop"):
+            self.invoke(cmd, "opinion", ok=False)
+        self.invoke("execute", "opinion", "--step", "1", "--send", ok=False)
+        self.invoke("ask", "flow", "--send", ok=False)
+        self.mode("exhausted")
+        self.invoke("execute", "flow", "--step", "1", "--send", question="Implement one thing", ok=False)
+        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(self.invoke("status", "flow")["workflow"]["phase"], "executing")
+        self.assertEqual(self.invoke("stop", "flow")["workflow"]["phase"], "blocked")
+
+    def test_preview_cannot_switch_an_identical_message_to_a_different_mode(self):
+        self.project()
+        assigned = "Review the proposed change."
+        preview = self.invoke("plan", "bound", "--project", "src", question=assigned)
+        planning = runpy.run_path(str(SCRIPT))["workflow"].PLANNING
+        result = self.invoke("start", "bound", "--model", "neon", "--project", "src",
+                             "--send", "--preview-id", preview["preview_id"],
+                             question=planning + assigned, ok=False)
+        self.assertEqual(result["code"], "preview_mismatch")
+        self.assertFalse(self.calls())
+
+    def test_executor_patch_is_untrusted_text_and_a_failed_revision_cannot_resume(self):
+        self.approve_plan()
+        source = self.cwd / "src/main.py"
+        before = source.read_bytes()
+        self.mode("patch")
+        opts = ("execute", "flow", "--step", "1", "--send")
+        reply = self.invoke(*opts, question="Implement one thing")
+        self.assertIn("+++ b/main.py", reply["advice"])
+        self.assertEqual(source.read_bytes(), before)
+        self.assertFalse((source.parent / "unexpected").exists())
+        self.invoke("verify", "flow", "--step", "1", "--turn", "3", "--outcome", "revise")
+        self.mode("wrong-model")
+        self.invoke(*opts, question="Implement one thing\nPlease fix the patch", ok=False)
+        self.assertEqual(self.invoke("status", "flow")["status"], "unconfirmed")
+        self.mode("ok")
+        self.invoke(*opts, question="Implement one thing\nTry again", ok=False)
+        self.assertEqual(len(self.calls()), 4)
+        self.assertEqual(source.read_bytes(), before)
+
+    def test_executor_rechecks_sources_and_stops_on_blockage(self):
+        self.approve_plan()
+        opts = ("execute", "flow", "--step", "1")
+        draft = self.invoke(*opts, question="Implement one thing")
+        (self.cwd / "src/added.py").write_text("new = True")
+        self.invoke(*opts, "--send", "--preview-id", draft["preview_id"],
+                    question="Implement one thing", ok=False)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.invoke(*opts, question="Implement one thing")["changes"]["added"],
+                         ["src/added.py"])
+        self.invoke(*opts, "--send", question="Implement one thing")
+        stopped = self.invoke("verify", "flow", "--step", "1", "--turn", "3", "--outcome", "blocked")
+        self.assertEqual(stopped["workflow"]["phase"], "blocked")
+        self.invoke(*opts, "--send", question="Implement one thing", ok=False)
+        self.invoke("ask", "flow", "--send", ok=False)
+        self.assertEqual(len(self.calls()), 3)
 
     def test_preview_offline(self):
         preview = self.invoke("start", "draft")

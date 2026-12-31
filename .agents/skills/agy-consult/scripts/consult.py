@@ -1,8 +1,9 @@
-"""One bounded second opinion per invocation, through the official Linux agy CLI."""
+"""One supervised review or implementation proposal per invocation, through the official Linux agy CLI."""
 import argparse
 from contextlib import ExitStack
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,11 @@ import sys
 import tempfile
 import time
 import uuid
+
+# Python -I omits the script directory. Load only this sibling, never a module from cwd.
+spec = importlib.util.spec_from_file_location("agy_workflow", Path(__file__).with_name("agy_workflow.py"))
+workflow = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(workflow)
 
 HOME = Path.home()
 BASE = HOME / ".local/state/agy-consult"
@@ -54,7 +60,7 @@ EXIT_GRACE_SECONDS = 30
 MAX_MINUTES = (2_147_483_647 // 1000 - EXIT_GRACE_SECONDS) // 60
 MAX_ANSWER_CHARS = 32_768
 PROJECT_REVIEW = (
-    "Review one question in the user's language. Use only the built-in read_file tool. "
+    "Respond in the user's language. Use only the built-in read_file tool. "
     "Find relevant files yourself under the workspace roots below. Start with AGY_INDEX.txt "
     "at each root (directory names with inclusive line ranges). Read the relevant ranges "
     "of AGY_PATHS.txt there for relative paths. Use absolute paths to read the project files. "
@@ -321,7 +327,7 @@ def register_project():
     if Path(__file__).resolve(strict=True) != root / script:
         raise Stop("Run register-project with the helper in the current checkout.")
     git("-C", str(root), "ls-files", "--error-unmatch", "--", str(script),
-        str(script.with_name("project_guard.py")))
+        str(script.with_name("project_guard.py")), str(script.with_name("agy_workflow.py")))
     private_dir(BASE)
     # Exclusive creation preserves the user's existing choice, including on races.
     try:
@@ -444,6 +450,8 @@ def alias(index):
 def public_state(state):
     """Only private session metadata needs host paths and previous file hashes."""
     result = {k: v for k, v in state.items() if k not in ("root", "manifest", "identities")}
+    if "workflow" in state:
+        result["workflow"] = workflow.summary(state["workflow"])
     if "directories" in state:
         result["directories"] = [str(Path(d).relative_to(state["root"])) for d in state["directories"]]
     return result
@@ -480,9 +488,9 @@ def changes(previous, current):
             "modified": sorted(p for p in common if current[p] != previous[p])}
 
 
-def preview_id(scope, state, message, timeout, manifest):
+def preview_id(scope, command, state, message, timeout, manifest):
     # This is a consistency check, not an authorization credential.
-    binding = ["agy-preview-v1", scope.name, state, message, timeout, manifest]
+    binding = ["agy-preview-v2", scope.name, command, state, message, timeout, manifest]
     encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -692,9 +700,9 @@ def consult(args, scope, text):
     topic = scope / args.topic
     path = topic / "state.json"
     empty = topic / "workspace"
-    if args.command == "start":
+    if args.command in ("start", "plan"):
         if path.exists():
-            raise Stop("Topic exists. Use status and ask for the same topic.")
+            raise Stop("Topic exists. Check its status and resume the same topic.")
         state = dict(topic=args.topic, model=MODELS[args.model], conversation_id=None, turns=0,
                      workspace="project" if args.project else "isolated")
         if args.project:
@@ -710,6 +718,18 @@ def consult(args, scope, text):
         check_id(state["conversation_id"])
         if state["topic"] != args.topic or state["model"] not in MODELS.values():
             raise Stop("Inconsistent local session metadata.")
+        if args.command == "ask" and "workflow" in state:
+            raise Stop("Use the supervised workflow commands for an agy-execute topic.")
+        if args.command in workflow.LOCAL:
+            if "workflow" not in state:
+                raise Stop("Local decisions require an agy-execute topic.")
+            if args.command != "stop":
+                project_scope(state["directories"], state)
+            state["workflow"] = workflow.decide(args, state, text)
+            save(path, state)
+            return public_state(state)
+        if args.command in workflow.REMOTE and "workflow" not in state:
+            raise Stop("An ordinary consultation cannot become an agy-execute task.")
     project = state.get("workspace", "isolated") == "project"
     folders = []
     if project and args.command == "ask" and "directories" not in state:
@@ -722,7 +742,7 @@ def consult(args, scope, text):
         folders = project_scope(args.project or state["directories"], state)
     elif args.project:
         raise Stop("This consultation has no authorization for project files.")
-    if args.read:
+    if getattr(args, "read", None):
         if not folders or args.command != "start":
             raise Stop("Use --read with --project when starting a new review.")
         state["required_files"] = sorted(set(args.read))
@@ -735,6 +755,10 @@ def turn(args, state, path, empty, folders, text, stack):
     project = state.get("workspace") == "project"
     mounts = [alias(i) for i in range(len(folders))] or ([alias(0)] if project else [])
     folder = mounts[0] if mounts else empty
+    after = None
+    question_size = len(text.encode())
+    if args.command in workflow.REMOTE:
+        text, after = workflow.prepare(args, state, text)
     sources, manifest = collect_sources(folders, state)
     if "required_files" in state:
         message = FILE_REVIEW + "\n".join(map(str, sorted(sources))) + "\n\n" + text
@@ -742,12 +766,13 @@ def turn(args, state, path, empty, folders, text, stack):
         message = (PROJECT_REVIEW + "\n".join(map(str, mounts)) + "\n\n" if folders else REVIEW) + text
     model = state["model"]
     timeout = 60 * (args.timeout_minutes or TIMEOUT_MINUTES[model])
-    token = preview_id(path.parent.parent, state, message, timeout, manifest)
+    token = preview_id(path.parent.parent, args.command, state, message, timeout, manifest)
     if not args.send:
-        return {**public_state(state), "status": "preview", "destination": "Google Antigravity",
+        return {**public_state(state), "status": "preview", "command": args.command,
+                "destination": "Google Antigravity",
                 "billing": "subscription-only", "preview_id": token, "files": sorted(manifest),
                 "changes": changes(state.get("manifest"), manifest),
-                "bytes": len(message.encode()), "question_bytes": len(text.encode()),
+                "bytes": len(message.encode()), "question_bytes": question_size,
                 "timeout_seconds": timeout}
     if token != args.preview_id:
         raise Stop("Missing or stale preview. Review the current question and files before sending.",
@@ -798,6 +823,8 @@ def turn(args, state, path, empty, folders, text, stack):
     host_cwd = folders[0] if folders else (Path.cwd() if project else empty)
     run(argv, host_cwd, data, timeout + EXIT_GRACE_SECONDS, review, pass_fds=fds)
     answer = review.answer()
+    if after is not None:
+        state["workflow"] = after
     state.update(status="ready", turns=state["turns"] + 1, manifest=manifest)
     save(path, state)
     return {**public_state(state), "files_read": sorted(review.reads),
@@ -809,21 +836,26 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("register-project", allow_abbrev=False,
                         help="Register this trusted clone locally for file reviews, without network access")
-    for name in ("start", "ask", "status"):
+    for name in ("start", "ask", "status", *workflow.REMOTE, *workflow.LOCAL):
         sub = commands.add_parser(name, allow_abbrev=False)
         sub.add_argument("topic", nargs="?" if name == "status" else None,
                          help="Short non-sensitive topic label, e.g. review-1")
-        if name != "status":
-            sub.add_argument("--send", action="store_true", help="Send this approved question to Google")
-            sub.add_argument("--preview-id", help="Digest from the matching local preview (required with --send)")
-            sub.add_argument("--timeout-minutes", type=minutes,
-                             help="Override this turn only (default: Carbon 60, Neon 120)")
-            sub.add_argument("--project", action="append", default=[], metavar="DIR",
+        workflow.arguments(name, sub)
+        if name == "status" or name in workflow.LOCAL:
+            continue
+        sub.set_defaults(project=[])
+        sub.add_argument("--send", action="store_true", help="Send this reviewed assignment to Google")
+        sub.add_argument("--preview-id", help="Digest from the matching local preview (required with --send)")
+        sub.add_argument("--timeout-minutes", type=minutes,
+                         help="Override this turn only (default: Carbon 60, Neon 120)")
+        if name in ("start", "ask", "plan"):
+            sub.add_argument("--project", action="append", required=name == "plan", metavar="DIR",
                              help="Read project text files under this checkout folder (repeat for separate folders)")
+        if name in ("start", "ask"):
             sub.add_argument("--read", action="append", default=[], metavar="PATH",
                              help="With start --project, limit review to these checkout-relative text files and require each read")
-        if name == "start":
-            sub.add_argument("--model", choices=MODELS, default="carbon")
+        if name in ("start", "plan"):
+            sub.add_argument("--model", choices=MODELS, default="neon" if name == "plan" else "carbon")
     args = parser.parse_args()
     if args.command == "register-project":
         return register_project()
@@ -838,9 +870,10 @@ def main():
         return {"topics": sorted(p.parent.name for p in scope.glob("*/state.json")
                                  if TOPIC.fullmatch(p.parent.name) and not p.parent.is_symlink())}
     text = "" if args.command == "status" else question()
-    if args.command == "status" or not args.send:
+    local = args.command in workflow.LOCAL
+    if args.command == "status" or (not local and not args.send):
         return consult(args, scope, text)
-    if not args.preview_id:
+    if not local and not args.preview_id:
         raise Stop("Preview the question first and pass --preview-id with --send.", "preview_mismatch")
     private_dir(BASE)
     with (BASE / "lock").open("a") as lock:
@@ -857,7 +890,7 @@ if __name__ == "__main__":
         print(json.dumps(main(), ensure_ascii=False))
     except (Stop, ValueError, OSError, TypeError, KeyError, AttributeError,
             subprocess.TimeoutExpired, KeyboardInterrupt) as e:
-        msg = str(e) if isinstance(e, Stop) else type(e).__name__
+        msg = str(e) if isinstance(e, (Stop, workflow.PhaseError)) else type(e).__name__
         code = e.code if isinstance(e, Stop) else "stopped"
         error = {"status": "stopped", "code": code, "reason": msg}
         if isinstance(e, Stop) and e.coverage is not None:
