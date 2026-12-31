@@ -56,6 +56,17 @@ class OwnerlessTerminalReceiptTests(unittest.TestCase):
         with self.assertRaises(BuildControlError):
             callback(*args)
 
+    def test_api_instance_is_canonical_and_preserved_through_diagnostic_stop(self):
+        before = dict(valid_pre_receipt(), api_instance_id="12345678-1234-4234-8234-123456789abc")
+        after = valid_shutdown_receipt(before)
+        self.assertEqual(preowner._validate_ownerless_shutdown_receipt(before, after), after)
+        for value in (None, {}, "", "00000000-0000-0000-0000-000000000000",
+                      "12345678-1234-4234-8234-123456789ABC"):
+            self.assertRejected(preowner._validate_ownerless_process_receipt,
+                                dict(before, api_instance_id=value))
+        self.assertRejected(preowner._validate_ownerless_shutdown_receipt, before,
+                            dict(after, api_instance_id="22345678-1234-4234-8234-123456789abc"))
+
     def test_accepts_exact_diagnostic_only_pre_receipt(self) -> None:
         receipt = valid_pre_receipt()
         result = preowner._validate_ownerless_process_receipt(

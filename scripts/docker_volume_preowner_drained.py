@@ -191,7 +191,9 @@ probe=[p for p in rows if p['pid']==os.getpid()]
 health_processes=[p for p in rows if p['ppid']==0 and pathlib.Path(p['exe']).name.startswith('python3')
         and p['argv']==['/usr/local/bin/python3','/opt/fullmag/healthcheck.py']]
 if (len(init)!=1 or len(entry)!=1 or len(api)!=1 or len(probe)!=1
-    or pathlib.Path(init[0]['exe']).name not in {'tini','docker-init'}
+    or not (pathlib.Path(init[0]['exe']).name in {'tini','docker-init'}
+            or (init[0]['exe']=='/run/podman-init' and init[0]['argv'][:5]==[
+             '/run/podman-init','--','/usr/local/bin/python3','/opt/fullmag/backend_dev.py','start']))
     or entry[0]['ppid']!=1 or api[0]['ppid']!=entry[0]['pid']
     or entry[0]['argv']!=['/usr/local/bin/python3','/opt/fullmag/entrypoint.py']
     or api[0]['argv']!=[api[0]['exe']] or len(health_processes)>1
@@ -304,7 +306,7 @@ def obj(raw,label):
  if not isinstance(value,dict): fail(label+' is not an object')
  return value
 process_raw=read(PROCESS); process=obj(process_raw,'process receipt')
-if (set(process)!=PROCESS_KEYS or process.get('schema')!='fullmag.docker-process-tree.v1'
+if (set(process) not in (PROCESS_KEYS,PROCESS_KEYS|{'api_instance_id'}) or process.get('schema')!='fullmag.docker-process-tree.v1'
     or process.get('state')!='failed_outcome_retained' or process.get('error')!=STARTUP_ERROR
     or process.get('api_diagnostic_only') is not True or type(process.get('api_pid')) is not int
     or process['api_pid']<=1 or not isinstance(process.get('accepted_store'),str)
@@ -343,7 +345,9 @@ probe=[p for p in rows if p['pid']==os.getpid()]
 health_processes=[p for p in rows if p['ppid']==0 and pathlib.Path(p['exe']).name.startswith('python3')
         and p['argv']==['/usr/local/bin/python3','/opt/fullmag/healthcheck.py']]
 if (len(init)!=1 or len(entry)!=1 or len(api)!=1 or len(probe)!=1
-    or pathlib.Path(init[0]['exe']).name not in {'tini','docker-init'}
+    or not (pathlib.Path(init[0]['exe']).name in {'tini','docker-init'}
+            or (init[0]['exe']=='/run/podman-init' and init[0]['argv'][:5]==[
+             '/run/podman-init','--','/usr/local/bin/python3','/opt/fullmag/backend_dev.py','start']))
     or entry[0]['ppid']!=1 or api[0]['ppid']!=entry[0]['pid'] or api[0]['pid']!=process['api_pid']
     or entry[0]['argv']!=['/usr/local/bin/python3','/opt/fullmag/entrypoint.py']
     or api[0]['argv']!=[api[0]['exe']] or len(health_processes)>1
@@ -371,8 +375,11 @@ if (set(fence)!={'schema','api_pid','api_instance_id','stage','reason','next_act
     or fence.get('schema')!='fullmag.api-runtime-failure-fence.v1' or fence.get('stage')!='runtime_startup'
     or fence.get('api_pid')!=api[0]['pid'] or fence.get('reason')!=reason or fence.get('next_action')!=next_action):
  fail('API fence is not the exact ownerless startup diagnostic')
-try: uuid.UUID(fence['api_instance_id'])
-except (ValueError,TypeError,KeyError): fail('API fence instance identity is invalid')
+try: instance=uuid.UUID(fence['api_instance_id'])
+except (ValueError,TypeError,KeyError,AttributeError): fail('API fence instance identity is invalid')
+if (not instance.int or str(instance)!=fence['api_instance_id']
+    or process.get('api_instance_id',str(instance))!=str(instance)):
+ fail('API process identity differs from diagnostic fence')
 def get(path):
  request=urllib.request.Request('http://127.0.0.1:8081'+path,headers={'Host':'localhost','Accept':'application/json','Connection':'close'})
  try:
@@ -505,7 +512,13 @@ def _ownerless_parent(previous):
 
 
 def _validate_ownerless_process_receipt(receipt):
-    _require(isinstance(receipt, Mapping) and set(receipt) == OWNERLESS_PROCESS_KEYS
+    _require(isinstance(receipt, Mapping) and set(receipt) in (
+                 OWNERLESS_PROCESS_KEYS, OWNERLESS_PROCESS_KEYS | {"api_instance_id"})
+             and ("api_instance_id" not in receipt or (
+                 isinstance(receipt["api_instance_id"], str)
+                 and receipt["api_instance_id"] != "00000000-0000-0000-0000-000000000000"
+                 and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}",
+                                  receipt["api_instance_id"]) is not None))
              and receipt.get("schema") == "fullmag.docker-process-tree.v1"
              and receipt.get("state") == "failed_outcome_retained"
              and receipt.get("error") == OWNERLESS_STARTUP_ERROR
@@ -526,7 +539,7 @@ def _validate_ownerless_process_receipt(receipt):
 def _validate_ownerless_shutdown_receipt(before, after):
     before = _validate_ownerless_process_receipt(before)
     _require(isinstance(after, Mapping)
-             and set(after) == OWNERLESS_PROCESS_KEYS | {"api_exit_code", "shutdown_error"}
+             and set(after) == set(before) | {"api_exit_code", "shutdown_error"}
              and type(after.get("api_exit_code")) is int
              and after.get("shutdown_error") == OWNERLESS_SHUTDOWN_ERROR,
              "ownerless API stop lacks an exact completed API wait observation")
@@ -1203,6 +1216,9 @@ def _ownerless_api_probe(backend_id):
              and guest.get("failure_reason") == OWNERLESS_STARTUP_ERROR,
              "current backend is not the exact ownerless API-only failure")
     receipt = _validate_ownerless_process_receipt(guest.get("process_receipt"))
+    if "api_instance_id" in receipt:
+        _require(_sha(receipt["api_instance_id"].encode()) == guest["api_instance_sha256"],
+                 "ownerless probe process and API identities differ")
     _require(guest.get("process_tree_sha256") == _sha(canonical(receipt) + b"\n"),
              "ownerless probe process receipt digest differs")
     return guest
