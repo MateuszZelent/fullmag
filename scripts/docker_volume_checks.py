@@ -35,7 +35,7 @@ STORAGE_CHECKS = {
         'test_backend_package_aliases', 'test_backend_package_trial',
     ),
     'storage-p2': (
-        'test_docker_toolchain_catalog', 'test_backend_dev_inputs',
+        'test_docker_toolchain_catalog', 'test_docker_toolchain_extension', 'test_backend_dev_inputs',
         'test_backend_shared_store', 'test_backend_shared_integration',
         'test_backend_shared_recovery', 'test_docker_shared_build_storage',
     ),

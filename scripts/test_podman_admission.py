@@ -369,7 +369,7 @@ class AdmissionTests(AdmissionFixture):
             admission.finish(self.binding, op, op["receipt"])
         self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
 
-    def _failed_start(self, *, change=None, log_end=None, health=True):
+    def _failed_start(self, *, change=None, log_end=None, health=True, diagnostic=False, drift=False):
         import copy
         import json
         import docker_volume_dev as dev
@@ -399,6 +399,11 @@ class AdmissionTests(AdmissionFixture):
             labels = {"com.docker.compose.project": control.project, "com.docker.compose.service": name}
             rows.append(dict(Id=receipt[name + "_container"], State=state, Config=dict(Labels=labels), Image=image,
                              RestartCount=0, HostConfig=dict(RestartPolicy=dict(Name="no", MaximumRetryCount=0))))
+        if diagnostic:
+            receipt.update(inputs={"terminal_observation": {"proof_sha256": "e" * 64}},
+                           worker_cgroup={"state": "ready", "container_id": "b" * 64},
+                           ledger_profile="group-ledger-v1")
+            rows[0]["State"].update(Running=True, Status="running", Pid=21, ExitCode=0, OOMKilled=False)
         original = copy.deepcopy(rows[0])
         if change:
             change(rows)
@@ -412,9 +417,36 @@ class AdmissionTests(AdmissionFixture):
                 patch.object(dev, "inspect_consumers", return_value=Mock(documents=tuple(rows))), \
                 patch.object(dev, "_validate_retained_service"), patch.object(dev, "_run_podman_healthcheck", return_value=health), \
                 patch.object(dev, "docker_capture", return_value=Mock(stdout=b'[{"Config":{}}]')):
-            with self.assertRaisesRegex(dev.BuildControlError, "Backend exited during build"):
-                dev._wait_for_publication(control, op, original["Id"], timeout=10)
+            if diagnostic:
+                import docker_volume_preowner_drained as preowner
+                process = {"error": preowner.OWNERLESS_STARTUP_ERROR, "state": "failed_outcome_retained"}
+                logs = "Startup or runtime failed; admission closed:"
+                probe = {"process_receipt": process, "active_session": False, "process_tree_sha256": "1" * 64,
+                         "processes_sha256": "2" * 64, "api_instance_sha256": "3" * 64}
+                handoff = {"started_at": start, "log": "phase=start state=handoff"}
+                control.read.side_effect = lambda path: handoff if path.endswith("/handoff-log.json") else doc
+                second = dict(probe, processes_sha256="4" * 64) if drift else probe
+                with patch.object(preowner, "_ownerless_api_probe", side_effect=[probe, second]):
+                    dev._confirm_failed_producer(control, op, original, logs, diagnostic=process)
+            else:
+                with self.assertRaisesRegex(dev.BuildControlError, "Backend exited during build"):
+                    dev._wait_for_publication(control, op, original["Id"], timeout=10)
         return op
+
+    def test_terminal_restore_diagnostic_does_not_hold_a_completed_build_forever(self):
+        op = self._failed_start(diagnostic=True)
+        self.assertNotIn("disk_producer_pending", op)
+        self.assertEqual(op["receipt"]["diagnostic_handoff"]["process_tree_sha256"], "1" * 64)
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+        op["receipt"].update(state="failed-confirmed", disk_dispatch_confirmed=True)
+        admission.finish(self.binding, op, op["receipt"])
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 0)
+
+    def test_changed_diagnostic_process_holds_the_claim(self):
+        self.assertTrue(self._failed_start(diagnostic=True, drift=True)["disk_producer_pending"])
+
+    def test_unhealthy_frontend_during_diagnostic_holds_the_claim(self):
+        self.assertTrue(self._failed_start(diagnostic=True, health=False)["disk_producer_pending"])
 
     def test_pinned_make_oom_can_finish_only_after_control_publishes_failure(self):
         op = self._failed_start()
