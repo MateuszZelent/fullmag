@@ -20,6 +20,7 @@ from ._airbox_feature_fields import (
 from ._airbox_grading import (
     _add_airbox_grading_field,
     _airbox_boundary_distance_from_bbox,
+    _component_interface_size_targets,
 )
 from fullmag.model.geometry import (
     ArchWaveguide,
@@ -1045,32 +1046,6 @@ def _entity_bounds(
     )
 
 
-def _component_interface_size_targets(options: MeshOptions | None) -> dict[str, float]:
-    if options is None:
-        return {}
-    targets: dict[str, float] = {}
-    for field in options.size_fields:
-        if not isinstance(field, dict):
-            continue
-        kind = field.get("kind")
-        params = field.get("params", {})
-        if not isinstance(params, dict):
-            continue
-        geometry_name = params.get("GeometryName")
-        if not isinstance(geometry_name, str) or not geometry_name.strip():
-            continue
-        value = None
-        if kind in {"SurfaceDistanceThreshold", "InterfaceShellThreshold"}:
-            value = params.get("SizeMin")
-        if not isinstance(value, (int, float)) or value <= 0.0:
-            continue
-        previous = targets.get(geometry_name)
-        targets[geometry_name] = (
-            float(value) if previous is None else min(previous, float(value))
-        )
-    return targets
-
-
 def _add_airbox_geo(
     gmsh: Any,
     body_vol_tags: list[int],
@@ -1081,6 +1056,7 @@ def _add_airbox_geo(
     component_volume_groups: dict[str, list[int]] | None = None,
     component_surface_groups: dict[str, list[int]] | None = None,
     mesh_options: MeshOptions | None = None,
+    hscale: float = 1.0,
     shell_topology: ShellTopology | None = None,
 ) -> int | None:
     """Add an airbox around a GEO-kernel body using pure GEO primitives.
@@ -1244,6 +1220,7 @@ def _add_airbox_geo(
         component_volume_groups=component_volume_groups,
         component_surface_groups=component_surface_groups,
         mesh_options=mesh_options,
+        hscale=hscale,
     )
     return _min_of_fields(
         gmsh,
@@ -1273,6 +1250,7 @@ def _add_airbox_geo_grading_field(
     component_volume_groups: dict[str, list[int]] | None,
     component_surface_groups: dict[str, list[int]] | None,
     mesh_options: MeshOptions | None,
+    hscale: float = 1.0,
 ) -> int | None:
     (xmin, ymin, zmin), (xmax, ymax, zmax) = bounds
     (x0, y0, z0), (x1, y1, z1) = airbox_bounds
@@ -1281,7 +1259,7 @@ def _add_airbox_geo_grading_field(
         default_h_inner = (
             airbox.minimum_element_size
             if airbox.minimum_element_size is not None
-            else hmax
+            else min(hmax, h_outer)
         )
         global_d_outer = _airbox_boundary_distance_from_bbox(
             object_bounds_min=(xmin, ymin, zmin),
@@ -1301,7 +1279,7 @@ def _add_airbox_geo_grading_field(
                 h_inner = (
                     default_h_inner
                     if target is None
-                    else min(default_h_inner, float(target))
+                    else min(default_h_inner, target * hscale)
                 )
                 component_bounds = None
                 if component_volume_groups is not None:
@@ -1371,6 +1349,10 @@ def _add_airbox_and_fragment(
     magnetic_tags: list[tuple[int, int]],
     airbox: AirboxOptions,
     hmax: float,
+    *,
+    geometry_name: str | None,
+    mesh_options: MeshOptions,
+    hscale: float = 1.0,
 ) -> int | None:
     """Add an airbox around the magnetic body and fragment for a conforming mesh.
 
@@ -1379,8 +1361,8 @@ def _add_airbox_and_fragment(
       - surface tag ``airbox.boundary_marker`` = Γ_out,
       - surface tag 10 = magnetic–air interface.
 
-    A graded ``Threshold`` size field is set so that element size equals
-    ``hmax`` at the interface and grows by ``grading_ratio`` toward the outer
+    The grading profile starts at the air minimum or body target
+    and grows by ``grading_ratio`` toward the outer
     boundary.
 
     .. note::
@@ -1500,11 +1482,11 @@ def _add_airbox_and_fragment(
             if airbox.maximum_element_size is not None
             else hmax * airbox.grading_ratio ** 4
         )
-        h_inner = (
-            airbox.minimum_element_size
-            if airbox.minimum_element_size is not None
-            else hmax
-        )
+        h_inner = airbox.minimum_element_size
+        if h_inner is None:
+            targets = _component_interface_size_targets(mesh_options)
+            target = targets.get(geometry_name or "", math.inf)
+            h_inner = min(hmax, h_outer, target * hscale)
         d_outer = _airbox_boundary_distance_from_bbox(
             object_bounds_min=(xmin, ymin, zmin),
             object_bounds_max=(xmax, ymax, zmax),

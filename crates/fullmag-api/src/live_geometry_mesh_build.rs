@@ -717,6 +717,17 @@ fn mesh_input_sha256(scene: &SceneDocument, payload: &Value) -> String {
         "payload": payload,
         "authored_topology": crate::scene_mesh_signature(scene),
     });
+    // Match Python's _air_grading_cache_contract for generated air domains.
+    let universe = &payload["declared_universe"];
+    let has_padding = universe["padding"].as_array().is_some_and(|padding| {
+        padding.iter().any(|value| value.as_f64().is_some_and(|size| size > 0.0))
+    });
+    if (universe["size"].is_array() || has_padding)
+        && universe["airbox_hmin"].is_null()
+        && payload.get("automatic_scene").is_none()
+    {
+        input["air_grading_policy"] = json!("body_target.v1");
+    }
     // Match Python's _fem_shared_domain_cache_document for local CAD rules.
     if has_cad_selection(scene) {
         input["cad_selection_policy"] = json!("owner_sizing.v3");
@@ -2616,6 +2627,35 @@ mod tests {
     }
 
     #[test]
+    fn implicit_air_grading_invalidates_previous_mesh_bindings() {
+        let scene: SceneDocument = serde_json::from_value(json!({
+            "version": "scene.v2",
+            "objects": [{
+                "id": "a", "name": "First", "role": "magnet", "material_ref": "",
+                "geometry": {"geometry_kind": "Sphere", "geometry_params": {"radius": 5e-8}}
+            }],
+            "study": {"requested_backend": "fem"},
+            "universe": {"mode": "manual", "size": [3e-7, 3e-7, 3e-7], "airbox_hmax": 6e-8}
+        })).unwrap();
+        let changed = |payload: &Value| {
+            let previous = fullmag_session::canonical_json_sha256(&json!({
+                "schema_version": GEOMETRY_INPUT_BINDING_SCHEMA,
+                "payload": payload,
+                "authored_topology": crate::scene_mesh_signature(&scene),
+            }));
+            mesh_input_sha256(&scene, payload) != previous
+        };
+        let mut payload = geometry_only_mesh_payload(&scene).unwrap();
+        assert!(changed(&payload));
+        payload["declared_universe"]["airbox_hmin"] = json!(1e-8);
+        assert!(!changed(&payload));
+        payload["declared_universe"] = json!({"padding": [0., 0., 1e-7]});
+        assert!(changed(&payload));
+        payload["automatic_scene"] = json!({});
+        assert!(!changed(&payload));
+    }
+
+    #[test]
     fn geometry_order_reaches_both_build_paths_and_invalidates_reuse() {
         let mut scene: SceneDocument = serde_json::from_value(json!({
             "version": "scene.v2",
@@ -2680,7 +2720,8 @@ mod tests {
                     "material_transition": {"kind": "sharp"}
                 }]
             }],
-            "universe": {"mode": "manual", "size": [3e-7, 3e-7, 3e-7]}
+            "universe": {"mode": "manual", "size": [3e-7, 3e-7, 3e-7],
+                "airbox_hmax": 6e-8, "airbox_hmin": 1e-8}
         })).unwrap();
         let payload = geometry_only_mesh_payload(&scene).unwrap();
         let region = &payload["object_regions"][0];

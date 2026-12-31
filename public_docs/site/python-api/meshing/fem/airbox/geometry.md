@@ -66,7 +66,7 @@ film.Ms = 800.0e3
 film.Aex = 13.0e-12
 film.alpha = 0.02
 film.m = fm.texture.uniform(1.0, 0.0, 0.0)
-film.mesh(minimum_element_size=2.5 * nm, maximum_element_size=5 * nm)
+film.mesh(algorithm_2d=1, minimum_element_size=2.5 * nm, maximum_element_size=5 * nm)
 
 study.exchange()
 study.demag(model="airbox", variant="robin")
@@ -157,6 +157,6 @@ Enlarge the airbox while keeping the magnetic mesh and near-field resolution fix
 
 | Claim | Path | Symbol | Evidence |
 |---|---|---|---|
-| airbox option schema and validation | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L927) | [`class AirboxOptions`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L927) | option schema and API tests |
-| universe facade | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5693) | [`class StudyUniverseHandle`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5693) | method signature |
+| airbox option schema and validation | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L967) | [`class AirboxOptions`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L967) | option schema and API tests |
+| universe facade | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9010) | [`class StudyUniverseHandle`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9010) | method signature |
 | airbox configuration | `packages/fullmag-py/src/fullmag/world.py` | `_configure_study_universe` | implementation |

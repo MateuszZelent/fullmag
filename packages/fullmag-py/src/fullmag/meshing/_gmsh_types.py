@@ -645,6 +645,8 @@ class MeshOptions:
     sweep_source: str | None = None  # "auto" | face selector hint
     sweep_destination: str | None = None  # "auto" | face selector hint
     periodic_pair_ids: list[str] = field(default_factory=list)
+    # Resolved body targets in metres for implicit air grading only.
+    _airbox_body_sizes: tuple[tuple[str, float], ...] = field(default=(), kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         # ``MeshOptions`` is the typed boundary between authoring metadata and

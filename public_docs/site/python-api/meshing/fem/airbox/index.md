@@ -66,7 +66,7 @@ film.Ms = 800.0e3
 film.Aex = 13.0e-12
 film.alpha = 0.02
 film.m = fm.texture.uniform(1.0, 0.0, 0.0)
-film.mesh(minimum_element_size=2.5 * nm, maximum_element_size=5 * nm)
+film.mesh(algorithm_2d=1, minimum_element_size=2.5 * nm, maximum_element_size=5 * nm)
 
 study.exchange()
 study.demag(model="airbox", variant="robin")
@@ -80,10 +80,10 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="projected_gradient_bb"
 
 | Parameter | Type | Default | Unit | Validation | Meaning |
 |---|---|---|---|---|---|
-| `minimum_element_size` / `hmin` | `float \| None` | `None` | $\mathrm{m}$ | positive | minimum air element size |
+| `minimum_element_size` / `hmin` | `float \| None` | `None` | $\mathrm{m}$ | positive, at most the maximum | inner target, default from the adjacent body |
 | `maximum_element_size` / `hmax` | `float \| None` | `None` | $\mathrm{m}$ | positive | maximum air element size |
-| `maximum_element_growth_rate` / `growth_rate` | `float \| None` | `None` | $1$ | positive | maximum size growth rate |
-| `grading` | `str \| None` | `None` | $1$ | e.g. `"geometric"`, `"linear"` | grading type |
+| `maximum_element_growth_rate` / `growth_rate` | `float \| None` | `None` | $1$ | finite, above 1 and at most 2.5 | growth control |
+| `grading` | `str \| None` | `None` | $1$ | `"auto"`, `"geometric"`, `"linear"` | grading type |
 
 Advanced policy (universe resource advanced policy) additionally covers curvature
 and narrow-region resolution. For FEM GPU demagnetization solver strategies
@@ -94,9 +94,13 @@ Failure behavior: `cell_size` (FDM) cannot be combined with FEM controls and vic
 versa → `ValueError`; non-positive sizes → `ValueError`. Values are **targets**,
 not guaranteed realized extrema.
 
-`ProblemIR` mapping: universe policy lands in mesh workflow metadata (airbox
-`hmin`/`hmax`/`growth_rate`/`grading`); realization and any fallbacks are recorded in the build
-report.
+The example sets an inner air target of 8 nm. If you omit the air minimum,
+grading starts at the film target of 5 nm. See {doc}`grading` for interface
+limits, local refinement and automatic sizing.
+
+ProblemIR keeps the requested settings in `problem_meta.runtime_metadata.study_universe`.
+An omitted minimum leaves `airbox_hmin` null. Check the build report for the
+actual mesh.
 
 ## 5. How to set it in Control Room
 
@@ -143,9 +147,9 @@ Shared-Domain Mesh** to also start meshing. See
 
 | Claim | Path | Symbol | Evidence |
 |---|---|---|---|
-| air sizing | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5730) | `StudyUniverseHandle.mesh` | validation and `_configure_study_universe` |
-| universe geometry | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5693) | `StudyUniverseHandle.__call__` | facade signature |
-| FDM/FEM mutual exclusion | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5751) | `StudyUniverseHandle.mesh` | `cell_size` vs FEM controls branch |
+| air sizing | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9047) | `StudyUniverseHandle.mesh` | validation and `_configure_study_universe` |
+| universe geometry | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9025) | `StudyUniverseHandle.__call__` | facade signature |
+| FDM/FEM mutual exclusion | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9068) | `StudyUniverseHandle.mesh` | `cell_size` vs FEM controls branch |
 
 ```{toctree}
 :maxdepth: 2

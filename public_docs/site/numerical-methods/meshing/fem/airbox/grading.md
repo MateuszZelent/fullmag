@@ -6,8 +6,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-11-26
-reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
+last_updated: 2026-12-29
+reviewed_revision: d35bd71a3e40e1f2f8415f96f6fbb2287740a06e
 source_of_truth: "StudyUniverseHandle.mesh and StudyUniverseConfig"
 ---
 
@@ -50,25 +50,42 @@ The growth control $g$ is restricted to
 
 Controls are input constraints, not a quality or convergence certificate. Both
 `_validate_mesh_control_values` and `StudyUniverseConfig.__post_init__` require a finite growth
-rate satisfying $1.0 < g \leq 2.5$ (omit `maximum_element_growth_rate` or pass `None` to disable
-geometric grading). Optional `curvature_factor` and `narrow_region_resolution` must be finite and
+rate satisfying $1.0 < g \leq 2.5$ when you specify it. The default growth rate is 1.3.
+Optional `curvature_factor` and `narrow_region_resolution` must be finite and
 strictly positive and require `maximum_element_size` (`airbox_hmax`) to be set so air feature
 refinement relaxes cleanly toward the far-field cap. `asset_pipeline` lowers authored
 `airbox_grading="auto"` to the realized `AirboxOptions.grading_mode="geometric"`. Gmsh
 narrow-region fields restrict body-surface/body-volume refinement so outer airbox faces are not
 treated as magnetic narrow-region walls.
 
-Set `minimum_element_size` together with the growth rate. Without an inner size the air mesh starts
-at the magnet with $h_{\max}$, and the growth rate has no effect. If you omit `maximum_element_size`,
-the element size of the magnet limits the air too, so the inner size must be smaller than that.
-`asset_pipeline` gives a warning when it generates such a mesh, and keeps the mesh. A mesh from the
-cache gives no warning.
+For OCC and component-aware STL meshes, omitting `minimum_element_size` starts air
+grading at the target size of each adjacent body. The study size applies to bodies
+without an override. A smaller interface target takes precedence. The starting size
+cannot exceed the outer air size. The derived value does not limit finer curvature
+or gap refinement. Automatic sizing and swept layers keep their own rules.
 
-An `interface_hmax` of the magnet also gives the air an inner size. `curvature_factor` does so only
-at curved surfaces where the factor times the radius is below `maximum_element_size`. It changes
-nothing at a flat face. `narrow_region_resolution` refines the air in gaps, but this refinement does
-not use the growth rate. Before meshing, the warning can rule out curvature refinement only for
-boxes and circular cylinders. Other shapes with a `curvature_factor` give no warning.
+If component-aware meshing fails, the builder can mesh all bodies as one surface.
+The air then starts at the smallest body target.
+
+If the starting and outer sizes agree at all interfaces, the profile is constant.
+If you omit `maximum_element_size`, the outer size is the study size $h_{\max}$.
+When you specify a growth rate, `asset_pipeline` warns about this case and keeps the
+mesh. A mesh from the cache gives no warning.
+
+`curvature_factor` can still start growth, but only at curved surfaces where the
+factor times the radius is below `maximum_element_size`. It changes nothing at a flat
+face. `narrow_region_resolution` refines the air in gaps, but this refinement does not
+use the growth rate. Before meshing, the warning can rule out curvature refinement
+only for boxes and circular cylinders. Other shapes with a `curvature_factor` give no
+warning.
+
+Meshes with an implicit minimum can grow in size after an upgrade. A conforming mesh
+can also change the number of magnetic elements. Check convergence again.
+
+For a uniform air target, you can set the minimum equal to the maximum if local
+refinements allow it. An explicit minimum also limits CAD refinement in the air.
+If a local target in the same volume is smaller, the mesher can reject the
+settings. Omit the minimum or reduce it to the local target or below.
 
 | Solver lane | Status | Limit |
 | --- | --- | --- |
@@ -114,15 +131,15 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="llg_overdamped", dt=5.
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `study.universe.mesh.cell_size` | `Sequence[float] \| None` | `None` | $\mathrm{m}$ | `None`, a positive scalar, or a positive length-3 vector; same-call FEM controls conflict, prior FDM state blocks later FEM controls, but a later `cell_size` does not inspect prior FEM controls | common FDM cell size | FDM authoring state only; runtime lane requires separate qualification; FEM not applicable | `_state._common_fdm_cell_size` |
-| `study.universe.mesh.hmax` | `float \| None` | `None` | $\mathrm{m}$ | positive; ignored when canonical maximum is supplied | compatibility alias for airbox maximum | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study.universe.airbox_hmax` |
-| `study.universe.mesh.hmin` | `float \| None` | `None` | $\mathrm{m}$ | positive; ignored when canonical minimum is supplied | compatibility alias for airbox minimum | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study.universe.airbox_hmin` |
-| `study.universe.mesh.maximum_element_size` | `float \| None` | `None` | $\mathrm{m}$ | positive; canonical value wins over `hmax` | far-airbox size | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study.universe.airbox_hmax` |
-| `study.universe.mesh.minimum_element_size` | `float \| None` | `None` | $\mathrm{m}$ | positive and not greater than resolved maximum; canonical value wins over `hmin` | near-airbox size | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study.universe.airbox_hmin` |
-| `study.universe.mesh.growth_rate` | `float \| None` | `None` | $1$ | Finite and `1.0 < value <= 2.5`; ignored when `maximum_element_growth_rate` is supplied | compatibility growth alias | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study.universe.airbox_growth_rate` |
-| `study.universe.mesh.maximum_element_growth_rate` | `float \| None` | `None` | $1$ | Finite and `1.0 < value <= 2.5`; canonical value wins over `growth_rate` | growth control | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study.universe.airbox_growth_rate` |
-| `study.universe.mesh.grading` | `str \| None` | `None` | $1$ | `auto`, `geometric`, or `linear`; `auto` resolves to `geometric`; `None` and `"auto"` both resolve to `"geometric"` | grading vocabulary | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `AirboxOptions.grading_mode` |
-| `study.universe.mesh.curvature_factor` | `float \| None` | `None` | $1$ | Finite and `> 0`; requires `maximum_element_size` (`airbox_hmax`) | air curvature refinement factor next to curved magnetic faces | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study.universe.airbox_curvature_factor` |
-| `study.universe.mesh.narrow_region_resolution` | `float \| None` | `None` | $1$ | Finite and `> 0`; requires `maximum_element_size` (`airbox_hmax`) | air-gap refinement between bodies or body and outer boundary | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study.universe.airbox_narrow_region_resolution` |
+| `study.universe.mesh.hmax` | `float \| None` | `None` | $\mathrm{m}$ | positive; ignored when canonical maximum is supplied | compatibility alias for airbox maximum | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study_universe.airbox_hmax` |
+| `study.universe.mesh.hmin` | `float \| None` | `None` | $\mathrm{m}$ | positive; ignored when canonical minimum is supplied | compatibility alias for airbox minimum | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study_universe.airbox_hmin` |
+| `study.universe.mesh.maximum_element_size` | `float \| None` | `None` | $\mathrm{m}$ | positive; canonical value wins over `hmax` | far-airbox size | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study_universe.airbox_hmax` |
+| `study.universe.mesh.minimum_element_size` | `float \| None` | `None` | $\mathrm{m}$ | positive and not greater than resolved maximum; canonical value wins over `hmin` | inner target, default from the adjacent body | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study_universe.airbox_hmin` |
+| `study.universe.mesh.growth_rate` | `float \| None` | `None` | $1$ | Finite and `1.0 < value <= 2.5`; ignored when `maximum_element_growth_rate` is supplied | compatibility growth alias | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study_universe.airbox_growth_rate` |
+| `study.universe.mesh.maximum_element_growth_rate` | `float \| None` | `None` | $1$ | Finite and `1.0 < value <= 2.5`; canonical value wins over `growth_rate` | growth control | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study_universe.airbox_growth_rate` |
+| `study.universe.mesh.grading` | `str \| None` | `None` | $1$ | `auto`, `geometric`, or `linear`; `auto` resolves to `geometric`; `None` and `"auto"` both resolve to `"geometric"` | grading vocabulary | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study_universe.airbox_grading` |
+| `study.universe.mesh.curvature_factor` | `float \| None` | `None` | $1$ | Finite and `> 0`; requires `maximum_element_size` (`airbox_hmax`) | air curvature refinement factor next to curved magnetic faces | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study_universe.airbox_curvature_factor` |
+| `study.universe.mesh.narrow_region_resolution` | `float \| None` | `None` | $1$ | Finite and `> 0`; requires `maximum_element_size` (`airbox_hmax`) | air-gap refinement between bodies or body and outer boundary | FEM authoring/lowering is source-backed; runtime lane requires separate qualification | `study_universe.airbox_narrow_region_resolution` |
 
 ### Realized defaults and asymmetric `cell_size` state
 
@@ -140,12 +157,13 @@ The third case can leave contradictory authored state. This is a source-backed l
 ## ProblemIR
 
 The facade resolves each canonical name over its alias, validates values, and
-`StudyUniverseConfig.to_ir` stores `airbox_hmax`, `airbox_hmin`,
+`problem_meta.runtime_metadata.study_universe` records `airbox_hmax`, `airbox_hmin`,
 `airbox_growth_rate`, and `airbox_grading`, plus optional `airbox_curvature_factor` and
 `airbox_narrow_region_resolution` when authored. `cell_size` takes the separate FDM branch and
 writes `_state._common_fdm_cell_size`. The asset pipeline maps `auto` grading to `geometric` and
 passes the resolved values to `AirboxOptions`; these remain requested/effective controls, not
-measured edge lengths.
+measured edge lengths. An omitted `airbox_hmin` stays null in the model and in the
+effective air target. The grading field resolves it separately at each body.
 
 (airbox-grading-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
@@ -170,17 +188,19 @@ Gmsh receives mesh options after shared-domain assembly. The narrow-region field
 
 | Responsibility | Repository path | Stable symbol |
 | --- | --- | --- |
-| public mesh controls | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5691) | [`class StudyUniverseHandle`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5691) |
-| normalized controls | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L2591) | [`class StudyUniverseConfig`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L2591) |
-| generic validation | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L295) | [`def _validate_mesh_control_values`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L295) |
-| auto grading realization | [`packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1726) | [`def _study_universe_airbox_options`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1726) |
-| Gmsh options | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L158) | [`def _apply_mesh_options`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L158) |
-| body-only field restriction | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L370) | [`def _add_narrow_region_field`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L370) |
+| public mesh controls | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9010) | [`class StudyUniverseHandle`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9010) |
+| normalized controls | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L4061) | [`class StudyUniverseConfig`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L4061) |
+| generic validation | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L438) | [`def _validate_mesh_control_values`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L438) |
+| auto grading realization | [`packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1875) | [`def _study_universe_airbox_options`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1875) |
+| Gmsh options | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L164) | [`def _apply_mesh_options`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L164) |
+| body-only field restriction | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L382) | [`def _add_narrow_region_field`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L382) |
 
 (airbox-grading-validation)=
 ## Validation
 
-Test rejection first, then record requested controls, realized field plan, size distribution, quality, and solver iterations. Refine one control at a time. No runtime receipt is provided.
+For a uniform body with no local refinement, compare the nodes and cells against
+an explicit minimum equal to the body target. Change only the growth rate between
+pairs. Check the mesh quality and convergence of the target observable separately.
 
 (airbox-grading-limitations)=
 ## Limitations
@@ -198,9 +218,14 @@ Current code bounds `g` and resolves the grading vocabulary, but has no universa
 
 | Claim | Repository path | Stable symbol | Evidence |
 | --- | --- | --- | --- |
-| API and aliases | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5691) | [`class StudyUniverseHandle`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5691) | source-backed |
-| constraints and IR | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L2591) | [`class StudyUniverseConfig`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L2591) | source-backed |
-| input validation | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L295) | [`def _validate_mesh_control_values`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L295) | source-backed |
-| `auto` to `geometric` realization | [`packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1726) | [`def _study_universe_airbox_options`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1726) | source-backed |
-| Gmsh application | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L158) | [`def _apply_mesh_options`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L158) | source-backed |
-| airbox-safe refinement | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L370) | [`def _add_narrow_region_field`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L370) | source-backed |
+| API and aliases | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9010) | [`class StudyUniverseHandle`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9010) | source-backed |
+| constraints and IR | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L4061) | [`class StudyUniverseConfig`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L4061) | source-backed |
+| input validation | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L438) | [`def _validate_mesh_control_values`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L438) | source-backed |
+| `auto` to `geometric` realization | [`packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1875) | [`def _study_universe_airbox_options`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1875) | source-backed |
+| Gmsh application | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L164) | [`def _apply_mesh_options`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L164) | source-backed |
+| airbox-safe refinement | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L382) | [`def _add_narrow_region_field`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py#L382) | source-backed |
+| Air grading start | [`packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py#L11) | [`def _component_interface_size_targets`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py#L11) | Source |
+| Per-body targets | [`packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L3405) | [`def _realize_fem_domain_mesh_asset_from_components_impl`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L3405) | Source |
+| Growth warning | [`packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1978) | [`def _warn_if_air_cannot_grow`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1978) | Source |
+| Cache identity | [`packages/fullmag-py/src/fullmag/model/problem.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/model/problem.py#L169) | [`def _air_grading_cache_contract`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/model/problem.py#L169) | Source |
+| Local CAD limits | [`packages/fullmag-py/src/fullmag/meshing/_cad_fields.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_cad_fields.py#L22) | [`def _plans`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_cad_fields.py#L22) | Source |

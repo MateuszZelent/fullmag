@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/numerical-methods/meshing/fem/airbox/grading.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "d35bd71a3e40e1f2f8415f96f6fbb2287740a06e"
   },
   "backend_matrix": [
     {
@@ -63,6 +63,36 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py",
       "symbol": "_add_narrow_region_field",
       "responsibility": "Restrict narrow-region refinement to magnetic bodies."
+    },
+    {
+      "id": "air-start",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py",
+      "symbol": "_component_interface_size_targets",
+      "responsibility": "Combine each body size with the interface target."
+    },
+    {
+      "id": "air-policy",
+      "path": "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py",
+      "symbol": "_realize_fem_domain_mesh_asset_from_components_impl",
+      "responsibility": "Resolve body targets before the outer air size changes the background."
+    },
+    {
+      "id": "air-warning",
+      "path": "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py",
+      "symbol": "_warn_if_air_cannot_grow",
+      "responsibility": "Warn when the air profile starts at its outer size."
+    },
+    {
+      "id": "air-cache",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "_air_grading_cache_contract",
+      "responsibility": "Keep the old implicit air mesh out of the cache lookup."
+    },
+    {
+      "id": "air-cad",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_cad_fields.py",
+      "symbol": "_plans",
+      "responsibility": "Reject an explicit air minimum that conflicts with a local CAD target."
     }
   ],
   "symbols": [
@@ -127,7 +157,7 @@
         "validation": "positive; ignored when canonical maximum is supplied",
         "meaning": "compatibility alias for airbox maximum",
         "backend_support": "FEM authoring/lowering is source-backed; runtime lane requires separate qualification",
-        "problem_ir": "study.universe.airbox_hmax"
+        "problem_ir": "study_universe.airbox_hmax"
       },
       {
         "python": "study.universe.mesh.hmin",
@@ -137,7 +167,7 @@
         "validation": "positive; ignored when canonical minimum is supplied",
         "meaning": "compatibility alias for airbox minimum",
         "backend_support": "FEM authoring/lowering is source-backed; runtime lane requires separate qualification",
-        "problem_ir": "study.universe.airbox_hmin"
+        "problem_ir": "study_universe.airbox_hmin"
       },
       {
         "python": "study.universe.mesh.maximum_element_size",
@@ -147,7 +177,7 @@
         "validation": "positive; canonical value wins over `hmax`",
         "meaning": "far-airbox size",
         "backend_support": "FEM authoring/lowering is source-backed; runtime lane requires separate qualification",
-        "problem_ir": "study.universe.airbox_hmax"
+        "problem_ir": "study_universe.airbox_hmax"
       },
       {
         "python": "study.universe.mesh.minimum_element_size",
@@ -155,9 +185,9 @@
         "default": "None",
         "si_unit": "\\mathrm{m}",
         "validation": "positive and not greater than resolved maximum; canonical value wins over `hmin`",
-        "meaning": "near-airbox size",
+        "meaning": "inner target, default from the adjacent body",
         "backend_support": "FEM authoring/lowering is source-backed; runtime lane requires separate qualification",
-        "problem_ir": "study.universe.airbox_hmin"
+        "problem_ir": "study_universe.airbox_hmin"
       },
       {
         "python": "study.universe.mesh.growth_rate",
@@ -167,7 +197,7 @@
         "validation": "Finite and `1.0 < value <= 2.5`; ignored when `maximum_element_growth_rate` is supplied",
         "meaning": "compatibility growth alias",
         "backend_support": "FEM authoring/lowering is source-backed; runtime lane requires separate qualification",
-        "problem_ir": "study.universe.airbox_growth_rate"
+        "problem_ir": "study_universe.airbox_growth_rate"
       },
       {
         "python": "study.universe.mesh.maximum_element_growth_rate",
@@ -177,7 +207,7 @@
         "validation": "Finite and `1.0 < value <= 2.5`; canonical value wins over `growth_rate`",
         "meaning": "growth control",
         "backend_support": "FEM authoring/lowering is source-backed; runtime lane requires separate qualification",
-        "problem_ir": "study.universe.airbox_growth_rate"
+        "problem_ir": "study_universe.airbox_growth_rate"
       },
       {
         "python": "study.universe.mesh.grading",
@@ -187,7 +217,7 @@
         "validation": "`auto`, `geometric`, or `linear`; `auto` resolves to `geometric`; `None` and `\"auto\"` both resolve to `\"geometric\"`",
         "meaning": "grading vocabulary",
         "backend_support": "FEM authoring/lowering is source-backed; runtime lane requires separate qualification",
-        "problem_ir": "AirboxOptions.grading_mode"
+        "problem_ir": "study_universe.airbox_grading"
       },
       {
         "python": "study.universe.mesh.curvature_factor",
@@ -197,7 +227,7 @@
         "validation": "Finite and `> 0`; requires `maximum_element_size` (`airbox_hmax`)",
         "meaning": "air curvature refinement factor next to curved magnetic faces",
         "backend_support": "FEM authoring/lowering is source-backed; runtime lane requires separate qualification",
-        "problem_ir": "study.universe.airbox_curvature_factor"
+        "problem_ir": "study_universe.airbox_curvature_factor"
       },
       {
         "python": "study.universe.mesh.narrow_region_resolution",
@@ -207,7 +237,7 @@
         "validation": "Finite and `> 0`; requires `maximum_element_size` (`airbox_hmax`)",
         "meaning": "air-gap refinement between bodies or body and outer boundary",
         "backend_support": "FEM authoring/lowering is source-backed; runtime lane requires separate qualification",
-        "problem_ir": "study.universe.airbox_narrow_region_resolution"
+        "problem_ir": "study_universe.airbox_narrow_region_resolution"
       }
     ]
   }
