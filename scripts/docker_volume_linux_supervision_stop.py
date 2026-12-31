@@ -759,7 +759,21 @@ def readonly_mount(actual, target):
                     and fresh['State'].get('StartedAt') == started, 'Podman incarnation changed')
             observed = [m for m in actual['Mounts'] if m.get('Destination') == target]
             verified = [m for m in fresh['Mounts'] if m.get('Destination') == target]
-            require(len(verified) == 1 and observed == verified, 'Podman mount changed: ' + target)
+            require(len(observed) == len(verified) == 1, 'Podman mount changed: ' + target)
+            if observed != verified and observed[0].get('Type') == 'volume':
+                # The compatibility inspect may omit SubPath while the native
+                # observation adds it and resolves Source to the subdirectory.
+                # Apply the same normalization before comparing identities.
+                from copy import deepcopy
+                from docker_engine_inventory import EngineError, _normalize
+                candidate = dict(actual, Mounts=deepcopy(observed))
+                native = {'Mounts': [dict(observed[0], SubPath=verified[0].get('SubPath'))]}
+                try:
+                    _normalize(candidate, native)
+                except EngineError as error:
+                    raise ValueError('Linux supervision stop: Podman mount changed: ' + target) from error
+                observed = candidate['Mounts']
+            require(observed == verified, 'Podman mount changed: ' + target)
             value = verified[0]
             if value['Type'] == 'bind':
                 return mount

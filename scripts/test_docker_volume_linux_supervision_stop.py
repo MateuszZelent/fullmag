@@ -391,6 +391,24 @@ class MountTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 subject.readonly_mount(actual, '/state')
 
+    def test_podman_probe_compares_compatibility_and_native_normalized_volume(self):
+        import docker_engine_inventory as engine
+        from types import SimpleNamespace
+
+        mount = dict(Type='volume', Name='own', Destination='/host-ledger', RW=True,
+                     Source='/volumes/own/_data')
+        actual = dict(Id='a' * 64, Mounts=[mount], HostConfig={}, State={'StartedAt': 'start'})
+        fresh = copy.deepcopy(actual)
+        native = copy.deepcopy(actual)
+        native['Mounts'][0]['SubPath'] = 'private/ledger'
+        engine._normalize(fresh, native)
+        with patch.object(engine, 'current_engine', return_value=SimpleNamespace(engine='podman')), \
+                patch.object(engine, 'inspect_consumers', return_value=SimpleNamespace(documents=(fresh,))):
+            self.assertIn('volume-subpath=private/ledger', subject.readonly_mount(actual, '/host-ledger'))
+            mount['Name'] = 'foreign'
+            with self.assertRaises(ValueError):
+                subject.readonly_mount(actual, '/host-ledger')
+
     def test_shared_package_subpath_is_preserved_and_traversal_is_rejected(self):
         actual = {'Mounts': [{'Type': 'volume', 'Name': 'shared-packages', 'Destination': '/package', 'RW': True}],
                   'HostConfig': {'Mounts': [{'Type': 'volume', 'Source': 'shared-packages', 'Target': '/package',
