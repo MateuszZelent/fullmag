@@ -172,6 +172,18 @@ class EngineInventoryTests(EngineFixture):
                 with self.assertRaises(RuntimeError):
                     probe.verify(0)
 
+    def test_compiler_overlap_requires_concurrent_distinct_published_binaries(self):
+        from qualify_podman_storage import compiler_overlap
+        rows = [dict(index=str(i), start=100 + i, last_alive=200 + i, writer=True, target=i+5,
+                     sha256=str(i)*64, key=str(i+4)*64, inode=20+i) for i in range(3)]
+        self.assertEqual(compiler_overlap(rows), 98)
+        for key, value in (("last_alive", 102), ("start", 203), ("key", rows[1]["key"]),
+                           ("writer", False), ("target", 6), ("inode", 21), ("sha256", rows[1]["sha256"])):
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                compiler_overlap([dict(rows[0], **{key: value}), *rows[1:]])
+        with self.assertRaises(RuntimeError):
+            compiler_overlap(rows[:-1])
+
     def test_interoperability_needs_distinct_images_and_reader_hashes(self):
         from qualify_podman_storage import verify_reader_pair
         old, new = "sha256:" + "1" * 64, "sha256:" + "2" * 64

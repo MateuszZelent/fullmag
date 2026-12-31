@@ -508,7 +508,99 @@ CASES = {
 }
 
 
-def input_keys():
+def _compile_fixture(work, stamp, *, index=None, native=None):
+    """Build only a tiny, dependency-free qualification program in scratch."""
+    import subprocess
+    work.mkdir()
+    program = work / "main.rs"
+    # Keep code generation in flight long enough to observe competing children.
+    count = 512 if index is not None else 1
+    prefix = native.read_text() if native else ""
+    assertion = 'assert_eq!(SOURCE.to_string(), env!("CODE_VALUE"));\n' if native else ""
+    program.write_text(prefix + "fn main() {\n" + assertion + "".join(
+        "std::hint::black_box(" + str(i) + ");\n" for i in range(count))
+        + 'println!("{}", env!("FIXTURE_ORIGIN"));\n}\n')
+    compiler = "/root/.cargo/bin/rustc"
+    env = dict(os.environ, RUSTUP_HOME="/root/.rustup", RUSTUP_TOOLCHAIN="nightly",
+               RUSTUP_AUTO_INSTALL="0", FIXTURE_ORIGIN=stamp,
+               CODE_VALUE=str(json.loads(stamp)["code"]) if native else "", CARGO_HOME=str(work / "cargo"))
+    version = subprocess.check_output([compiler, "--version"], env=env, text=True, timeout=20).strip()
+    if index is not None:
+        rendezvous(POOL / "compiler-ready", index)
+    worker = work / "worker"
+    with subprocess.Popen([compiler, "--edition=2021", "-C", "codegen-units=1", "-o", worker, program],
+                          cwd=work, env=env) as process:
+        start = alive = time.monotonic_ns()
+        try:
+            while True:
+                instant = time.monotonic_ns()
+                if process.poll() is not None:
+                    break
+                alive = instant
+                require(instant - start < 90_000_000_000, "compiler exceeded its time budget")
+                time.sleep(0.005)
+        finally:
+            if process.poll() is None:
+                process.kill()
+        require(process.wait() == 0, "compiler failed")
+    return worker.read_bytes(), dict(start=start, last_alive=alive, compiler=version)
+
+
+def _binary_origin(path):
+    import subprocess
+    return subprocess.check_output([path], timeout=10, text=True).strip()
+
+
+def compiler_publication():
+    import backend_shared_store as shared
+    from test_backend_shared_store import payload
+    index = os.environ["PROBE_INDEX"]
+    pool = POOL / "compiled"
+    pool.mkdir(exist_ok=True)
+    identity = {"source": index, "fixture": "compiler-v1"}
+    work = PRIVATE / "compile"
+    with shared.Store(pool).claim(identity, timeout=120) as entry:
+        require(entry.lookup_exact() is None, "compiler fixture must start cold")
+        data, times = _compile_fixture(work, entry.key, index=index)
+        candidate = pool / "groups" / hashlib.sha256(index.encode()).hexdigest()
+        receipt = payload(candidate, data)
+        receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                     "inputs": identity, "reuse": "publisher"}
+        entry.publish(candidate, receipt)
+        result = pool / ("readback-" + index)
+        result.mkdir()
+        entry.restore(result, entry.lookup_exact())
+        worker = result / "bin/worker"
+        require(_binary_origin(worker) == entry.key and worker.read_bytes() == data,
+                "restored executable differs")
+        return dict(index=index, writer=True, target=work.stat().st_ino, key=entry.key,
+                    inode=worker.stat().st_ino, sha256=hashlib.sha256(data).hexdigest(), **times)
+
+
+def _check_fixture_identity(work, inputs, label, expected, native):
+    import backend_shared_store as shared
+    from test_backend_shared_store import payload
+    pool = POOL / "compiled-inputs"
+    pool.mkdir(exist_ok=True)
+    stamp = json.dumps(expected, sort_keys=True, separators=(",", ":"))
+    with shared.Store(pool).claim(inputs, timeout=120) as entry:
+        cached = entry.lookup_exact()
+        if cached is None:
+            data, _ = _compile_fixture(work / ("build-" + label), stamp, native=native)
+            root = pool / "groups" / hashlib.sha256(label.encode()).hexdigest()
+            receipt = payload(root, data)
+            receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                         "inputs": inputs, "reuse": "publisher"}
+            entry.publish(root, receipt)
+        result = pool / ("readback-" + label)
+        result.mkdir()
+        entry.restore(result, entry.lookup_exact())
+        worker = result / "bin/worker"
+        require(_binary_origin(worker) == stamp, "restored version or build identity is stale")
+        return dict(hit=cached is not None, sha256=hashlib.sha256(worker.read_bytes()).hexdigest())
+
+
+def input_keys(*, images=None):
     """Capture a real Git index and worktree with the image's own reader."""
     import subprocess
     sys.path.insert(0, "/opt/fullmag")
@@ -531,6 +623,7 @@ def input_keys():
     for i, path in enumerate([native, front, doc]):
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_text(str(i) + "\n")
+    native.write_text("pub const SOURCE: u32 = 0;\n")
     git("add", ".")
     git("commit", "-qm", "fixture")
     rows = {}
@@ -538,7 +631,8 @@ def input_keys():
     def read(label, arch="89-real", tool="a"):
         path = bd.capture_live_source_manifest(root, root / ".git", build)
         document = json.loads(path.read_bytes())
-        inputs = bd._shared_package_identity(path, dict(image_id="sha256:" + tool * 64), arch)
+        image = images[1 if tool == "b" else 0] if images else "sha256:" + tool * 64
+        inputs = bd._shared_package_identity(path, dict(image_id=image), arch)
         require(inputs["resolved_commit"] == git("rev-parse", "HEAD"), "stale compiled identity")
         files = {f["path"]: f for f in document["source_manifest"]["files"]}
         for f in (native, front, doc):
@@ -546,6 +640,19 @@ def input_keys():
             require(record["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest(), "stale worktree bytes")
         rows[label] = dict(key=shared.key_for(inputs), runtime=inputs["runtime_source_digest"],
                            commit=inputs["resolved_commit"], source=document["source_digest"])
+        if images:
+            import backend_dev_inputs as shadow
+            require(Path(shadow.__file__) == Path("/opt/fullmag/backend_dev_inputs.py"), "checkout v2 reader")
+            capsule, native_id, _, _ = bd._validate_live_manifest(document)
+            v2 = shadow._project(bd, capsule, native_id, inputs, images[0], ())
+            require(v2["strict_key"] == rows[label]["key"], "strict and comparison keys disagree")
+            rows[label].update(projection=v2["effective_sha256"], index=v2["index_sha256"],
+                               blockers=v2["strict_reasons"])
+            expected = dict(commit=git("rev-parse", "HEAD"), runtime=inputs["runtime_source_digest"],
+                            cuda=arch, image=image, code=0 if label in ("clean", "ui", "docs", "ui-index") else 1)
+            rows[label].update(_check_fixture_identity(build, inputs, label, expected, native))
+            require(rows[label]["hit"] == any(row["key"] == rows[label]["key"] for name, row in rows.items()
+                                               if name != label), "unexpected fixture hit or repeat build")
 
     read("clean")
     front.write_text("changed\n")
@@ -554,7 +661,7 @@ def input_keys():
     read("docs")
     git("add", "apps", "docs")
     read("ui-index")
-    native.write_text("native change\n")
+    native.write_text("pub const SOURCE: u32 = 1;\n")
     read("source")
     git("add", "src")
     read("stage")
@@ -563,7 +670,14 @@ def input_keys():
     read("cuda", "90-real")
     read("toolchain", tool="b")
     read("repeat")
-    require(rows["commit"] == rows["repeat"], "unstable build key")
+    if images:
+        require(rows["repeat"]["hit"] and not rows["commit"]["hit"], "fresh commit and warm repeat required")
+        require(rows["stage"]["projection"] == rows["source"]["projection"]
+                and rows["stage"]["index"] != rows["source"]["index"]
+                and all(rows[x]["projection"] != rows["commit"]["projection"] for x in ("cuda", "toolchain")),
+                "staging or incompatible target was classified incorrectly")
+    require({k: v for k, v in rows["commit"].items() if k != "hit"} ==
+            {k: v for k, v in rows["repeat"].items() if k != "hit"}, "unstable build key")
     require(len({rows[x]["key"] for x in ("clean", "source", "commit", "cuda", "toolchain")}) == 5,
             "incompatible build keys matched")
     require(len({rows[x]["runtime"] for x in ("clean", "ui", "docs", "ui-index")}) == 1
@@ -728,6 +842,7 @@ def main():
                   "image-reader": image_reader, "history": history, "paired": paired,
                   "cycle": cycle, "rotate": rotate, "lookup": lookup, "restore": restore, "pulse": pulse,
                   "contracts": contracts, "timing": timing, "fault-matrix": fault_matrix,
+                  "compile": compiler_publication, "compile-keys": lambda: input_keys(images=sys.argv[2:4]),
                   "input-keys": input_keys, "pressure": lambda: budget_replay(sys.argv[2]),
                   "migration": lambda: cross_version(sys.argv[2])}
         result = (publication(os.environ["PROBE_INDEX"], mode == "same")

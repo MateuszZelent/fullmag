@@ -28,6 +28,17 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
+def compiler_overlap(rows):
+    """Use only the interval between spawn and the last observed live child."""
+    require(len(rows) == 3 and {row["index"] for row in rows} == {"0", "1", "2"}
+            and all(row["writer"] is True and row["last_alive"] > row["start"] for row in rows)
+            and all(len({row[k] for row in rows}) == 3 for k in ("key", "target", "inode", "sha256")),
+            "unverified concurrent compiler outputs")
+    duration = min(row["last_alive"] for row in rows) - max(row["start"] for row in rows)
+    require(duration > 0, "no verified overlap between compilers")
+    return duration
+
+
 def verify_reader_pair(old, new, previous, current):
     modules = [row.get("module") for row in (previous, current)]
     require(old != new and all(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
@@ -427,6 +438,28 @@ class Fixture:
             report[role]["unblocked_after_detach"] = True
         return report
 
+    def compilers(self):
+        """Compile small, unrelated test programs on three isolated scratch volumes."""
+        require(self.old is not None, "two different pinned image identities are required")
+        self.volume(self.base + "-pool")
+        for i in range(3):
+            self.start(i, self.image)
+        ports = [v["port"] for v in self.members.values()]
+        require(len(set(ports)) == 3, "ports collided")
+        with ThreadPoolExecutor(3) as executor:
+            rows = list(executor.map(lambda i: self.probe(i, "compile"), range(3)))
+        self.report["T03"] = dict(ports=ports, overlap_ns=compiler_overlap(rows), rows=rows)
+        self.stop(0)
+        for i in (1, 2):
+            self.verify(i)
+            self.ping(i)
+        self.report["T04"] = self.probe(1, "compile-keys", self.image, self.old)
+        for i in (1, 2):
+            self.verify(i)
+            self.ping(i)
+        self.report["T03"]["survivors"] = [dict(self.members[i]) for i in (1, 2)]
+        return True
+
     def exercise(self):
         self.volume(self.base + "-pool")
         for i in range(3):
@@ -504,6 +537,7 @@ def main():
     parser.add_argument("--image", required=True)
     parser.add_argument("--old-image")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--compilers", action="store_true")
     modes.add_argument("--cycles", action="store_true")
     modes.add_argument("--contracts-only", action="store_true")
     modes.add_argument("--helper-roles", action="store_true")
@@ -524,7 +558,9 @@ def main():
         admission.begin(binding, op)
         try:
             admission.recheck(op)
-            if args.cycles:
+            if args.compilers:
+                ok = fixture.compilers()
+            elif args.cycles:
                 ok = fixture.cycles()
             elif args.helper_roles:
                 fixture.report["T07"] = fixture.helper_roles()
