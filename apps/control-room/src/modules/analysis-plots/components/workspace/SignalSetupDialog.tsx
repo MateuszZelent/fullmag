@@ -113,6 +113,7 @@ function SignalSetupDialog({ request, workspace, close }: {
                 setParams(current => resetRecordingParams(current, change.arrayName, Boolean(change.inputBindings)));
                 setTarget({ kind: "all_recorded_samples" });
               }} />
+            <SignalSettingsFields {...fields} part="transform" />
             <h4 className="text-xs font-semibold">Spatial selection</h4>
             {meta ? <p className="text-xs tabular-nums text-fm-muted">
               {meta.grid_shape?.join(" × ")}{meta.total_frames ? ` · ${meta.total_frames} frames` : ""}
@@ -127,7 +128,6 @@ function SignalSetupDialog({ request, workspace, close }: {
             <p className="text-xs leading-relaxed text-fm-muted">
               Index ranges crop the recorded grid. Physical bounds mask samples in the original coordinates.
             </p>
-            <SignalSettingsFields {...fields} part="transform" />
           </div>
           <SignalSettingsFields {...fields} part="filters" />
         </div>
