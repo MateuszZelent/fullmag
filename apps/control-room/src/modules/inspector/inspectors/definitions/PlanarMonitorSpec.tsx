@@ -94,6 +94,7 @@ function PlanarMonitorResourceLoadingView({
   const spec = useMemo<InspectorSpec<PlanarMonitorGeometryDraft>>(
     () => ({
       id: `model.planar.monitor:loading:${monitorId}`,
+      modeTabsPending: true,
       header: {
         breadcrumbs: [
           { id: "model", label: "Model" },

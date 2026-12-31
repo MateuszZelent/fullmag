@@ -998,4 +998,27 @@ describe("airboxMeshInspectorModel", () => {
       status: "degraded",
     });
   });
+
+  it("treats airbox mesh evidence as current when validated_for_scene_revision matches currentSceneRevision (MO-11a)", () => {
+    const manifest: MeshSharedDomainManifestResource = {
+      mesh_id: "mesh-auto-25",
+      mesh_name: "study_domain",
+      mesh_parts: [part()],
+      revision: 12,
+      source_scene_revision: 25,
+      topology_fingerprint: "fp-auto-25",
+      validated_for_scene_revision: 28,
+    };
+
+    const model = buildAirboxMeshInspectorModel({
+      currentSceneRevision: 28,
+      manifest,
+      policy: { config: {}, effective_config: {}, revision: 12 },
+      quality: null,
+      report: null,
+      summary: null,
+    });
+
+    expect(model.lifecycle.status).toBe("current");
+  });
 });

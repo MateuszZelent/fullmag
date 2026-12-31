@@ -142,6 +142,7 @@ from .sources import (
     validate_physical_time_axis,
 )
 from .storage import (
+    export_texture_result_zip,
     IncrementalTextureStore,
     load_texture_result,
     resolve_textures_output_path,
@@ -333,6 +334,7 @@ __all__ = [
     "fit_vortex_core_subpixel",
     "import_skyrmion_v1_report",
     "link_depth_tubes",
+    "export_texture_result_zip",
     "load_texture_result",
     "make_branch_from_dispersion",
     "make_texture_event",

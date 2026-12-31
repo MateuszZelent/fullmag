@@ -46,6 +46,7 @@ use crate::schemas::tables::{
 use crate::types::AppState;
 
 const SIDECAR_FILENAME: &str = ".fullmag-analysis.json";
+const SIDECAR_V1_BACKUP_FILENAME: &str = ".fullmag-analysis.v1.backup.json";
 const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SESSIONLESS_TABLE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SESSIONLESS_TABLES_PER_DIR: usize = 32;
@@ -1907,6 +1908,7 @@ pub async fn get_analysis_sidecar(
         (status = 200, description = "Saved folder analysis sidecar document", body = AnalysisSidecarDocument),
         (status = 400, description = "Invalid folder path or sidecar payload"),
         (status = 403, description = "Folder is read-only, outside data_root, or not writable"),
+        (status = 409, description = "Sidecar revision conflict"),
     ),
     tag = "analysis"
 )]
@@ -1930,6 +1932,464 @@ pub async fn put_analysis_sidecar(
         .await
         .map_err(|error| ApiError::internal(format!("sidecar write task failed: {error}")))??;
     Ok(Json(saved))
+}
+
+fn validate_sidecar_document(document: &AnalysisSidecarDocument) -> Result<(), ApiError> {
+    use crate::schemas::postprocessing_definitions::AnalysisInputRef;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if !matches!(document.schema_version.as_str(), "1" | "2") {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "sidecar_invalid_schema_version",
+            format!(
+                "unsupported sidecar schema_version '{}' (expected \"1\" or \"2\")",
+                document.schema_version
+            ),
+        ));
+    }
+    if let Some(doc_id) = document.document_id.as_deref() {
+        if doc_id.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "sidecar document_id must be non-empty when present",
+            ));
+        }
+    }
+
+    let mut source_ids = BTreeSet::new();
+    for (idx, source) in document.sources.iter().enumerate() {
+        if source.source_id.trim().is_empty() || !source_ids.insert(source.source_id.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "sources[{idx}].source_id must be non-empty and unique"
+            )));
+        }
+        if source.kind.trim().is_empty() || source.label.trim().is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "sources[{idx}] kind and label must be non-empty"
+            )));
+        }
+    }
+
+    let mut by_id = BTreeMap::new();
+    for (idx, record) in document.records.iter().enumerate() {
+        let context = format!("records[{idx}]");
+        if record.record_id.trim().is_empty()
+            || by_id.insert(record.record_id.as_str(), record).is_some()
+        {
+            return Err(ApiError::bad_request(format!(
+                "{context}.record_id must be non-empty and unique"
+            )));
+        }
+        for (field, val) in [
+            ("kind", &record.kind),
+            ("module_id", &record.module_id),
+            ("label", &record.label),
+            ("updated_at_iso", &record.updated_at_iso),
+        ] {
+            if val.trim().is_empty() {
+                return Err(ApiError::bad_request(format!(
+                    "{context}.{field} must be non-empty"
+                )));
+            }
+        }
+        if let Some(folder_id) = record.folder_id.as_deref() {
+            if folder_id.trim().is_empty() {
+                return Err(ApiError::bad_request(format!(
+                    "{context}.folder_id must be non-empty when present"
+                )));
+            }
+        }
+        if let Some(sid) = record.source_id.as_deref() {
+            if sid.trim().is_empty() {
+                return Err(ApiError::bad_request(format!(
+                    "{context}.source_id must be non-empty when present"
+                )));
+            }
+            if matches!(
+                record.record_role.as_deref(),
+                Some("analysis_folder" | "analytical_model_instance")
+            ) {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "conflicting_v1_v2_fields",
+                    format!(
+                        "{context} conflicting v1/v2 fields: {} must not carry legacy source_id",
+                        record.record_role.as_deref().unwrap_or("")
+                    ),
+                ));
+            }
+        } else if record.record_role.is_none()
+            && record.input_refs.is_empty()
+            && record.data_ref.is_none()
+        {
+            return Err(ApiError::bad_request(format!(
+                "{context} legacy v1 sidecar record requires source_id"
+            )));
+        }
+
+        let scene_data_ref: Option<fullmag_authoring::ScenePostprocessingDataRef> =
+            record.data_ref.clone().map(Into::into);
+        let scene_input_refs: Vec<fullmag_authoring::SceneAnalysisInputRef> =
+            record.input_refs.iter().cloned().map(Into::into).collect();
+        // Legacy v1 sidecar records use `source_id` rather than `data_ref`; skip the
+        // scene-only `data_ref required` check when `source_id` is present on a v1 record.
+        let effective_role_for_check = if record.record_role.is_none()
+            && record.data_ref.is_none()
+            && record.input_refs.is_empty()
+            && record.source_id.is_some()
+        {
+            Some("analysis_instance")
+        } else {
+            record.record_role.as_deref()
+        };
+        fullmag_authoring::validate_postprocessing_data_ref_and_inputs(
+            effective_role_for_check,
+            scene_data_ref.as_ref(),
+            &scene_input_refs,
+            &context,
+        )
+        .map_err(|err| {
+            let msg = err.to_string();
+            let code = if msg.contains("conflicting v1/v2") {
+                "conflicting_v1_v2_fields"
+            } else {
+                "invalid_sidecar_record"
+            };
+            ApiError::with_status_and_code(StatusCode::BAD_REQUEST, code, msg)
+        })?;
+
+        // Sidecar v1/v2 coexistence guard: if both legacy `source_id` and `input_refs` are
+        // present, they must agree (never flatten multi-source/non-source v2 records into one source_id).
+        if let Some(sid) = record.source_id.as_deref() {
+            if !record.input_refs.is_empty() {
+                let source_inputs: Vec<_> = record
+                    .input_refs
+                    .iter()
+                    .filter_map(|item| match item {
+                        AnalysisInputRef::SourceDataset {
+                            run_id,
+                            source_id,
+                            source_path,
+                            ..
+                        } => Some((run_id.as_str(), source_id.as_deref(), source_path.as_deref())),
+                        _ => None,
+                    })
+                    .collect();
+                if source_inputs.len() != 1 || source_inputs.len() != record.input_refs.len() {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "conflicting_v1_v2_fields",
+                        format!(
+                            "{context} conflicting v1/v2 fields: legacy source_id '{sid}' cannot coexist with non-single-source input_refs"
+                        ),
+                    ));
+                }
+                let (run_id, input_source_id, source_path) = source_inputs[0];
+                let agrees = if let Some(explicit_sid) = input_source_id {
+                    explicit_sid == sid
+                } else {
+                    sid == run_id
+                        || sid.ends_with(&format!(":{run_id}"))
+                        || source_path.is_some_and(|p| sid == p || sid.ends_with(p))
+                };
+                if !agrees {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "conflicting_v1_v2_fields",
+                        format!(
+                            "{context} conflicting v1/v2 fields: source_id '{sid}' disagrees with input_refs[0] (run_id='{run_id}')"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if matches!(
+            record.record_role.as_deref(),
+            Some("analysis_folder" | "analytical_model_instance")
+        ) && !record.analytical_refs.is_empty()
+        {
+            return Err(ApiError::bad_request(format!(
+                "{context} {} must not declare analytical_refs",
+                record.record_role.as_deref().unwrap_or("")
+            )));
+        }
+        let mut ref_ids = BTreeSet::new();
+        for (ref_idx, binding) in record.analytical_refs.iter().enumerate() {
+            let ref_ctx = format!("{context}.analytical_refs[{ref_idx}]");
+            if !ref_ids.insert(binding.reference_id.as_str()) {
+                return Err(ApiError::bad_request(format!(
+                    "{ref_ctx}.reference_id must be unique within the record"
+                )));
+            }
+            let scene_binding: fullmag_authoring::SceneAnalyticalReferenceBinding =
+                binding.clone().into();
+            fullmag_authoring::validate_analytical_reference_binding(&scene_binding, &ref_ctx)
+                .map_err(|err| {
+                    ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_analytical_reference",
+                        err.to_string(),
+                    )
+                })?;
+        }
+        if !record.payload.is_null() && !record.payload.is_object() {
+            return Err(ApiError::bad_request(format!(
+                "{context}.payload must be a JSON object or null"
+            )));
+        }
+    }
+
+    // Folder hierarchy existence, role, and acyclicity (separate from compute DAG).
+    for (idx, record) in document.records.iter().enumerate() {
+        let mut current_folder = record.folder_id.as_deref();
+        let mut visited = BTreeSet::new();
+        visited.insert(record.record_id.as_str());
+        while let Some(folder_id) = current_folder {
+            if !visited.insert(folder_id) {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "sidecar_folder_cycle",
+                    format!("records[{idx}] folder hierarchy is cyclic at '{folder_id}'"),
+                ));
+            }
+            let Some(folder_rec) = by_id.get(folder_id) else {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "sidecar_dangling_reference",
+                    format!("records[{idx}].folder_id '{folder_id}' does not exist"),
+                ));
+            };
+            if folder_rec.record_role.as_deref() != Some("analysis_folder") {
+                return Err(ApiError::bad_request(format!(
+                    "records[{idx}].folder_id '{folder_id}' must reference an analysis_folder record"
+                )));
+            }
+            current_folder = folder_rec.folder_id.as_deref();
+        }
+    }
+
+    // Cross-record input_refs & analytical_refs target checks + compute DAG cycle detection.
+    let mut compute_edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (idx, record) in document.records.iter().enumerate() {
+        let context = format!("records[{idx}]");
+        let edges = compute_edges.entry(record.record_id.as_str()).or_default();
+        for (input_idx, input_ref) in record.input_refs.iter().enumerate() {
+            let input_ctx = format!("{context}.input_refs[{input_idx}]");
+            match input_ref {
+                AnalysisInputRef::InstanceOutput { instance_id, .. } => {
+                    if instance_id == &record.record_id {
+                        return Err(ApiError::with_status_and_code(
+                            StatusCode::BAD_REQUEST,
+                            "sidecar_compute_cycle",
+                            format!(
+                                "{input_ctx} computational cycle: '{}' cannot reference its own output",
+                                record.record_id
+                            ),
+                        ));
+                    }
+                    let Some(producer) = by_id.get(instance_id.as_str()) else {
+                        return Err(ApiError::with_status_and_code(
+                            StatusCode::BAD_REQUEST,
+                            "sidecar_dangling_reference",
+                            format!("{input_ctx} dangling reference: instance_id '{instance_id}' does not exist"),
+                        ));
+                    };
+                    if matches!(
+                        producer.record_role.as_deref(),
+                        Some("analysis_folder" | "analytical_model_instance")
+                    ) {
+                        return Err(ApiError::bad_request(format!(
+                            "{input_ctx} role mismatch: instance_id '{instance_id}' is not an analysis instance"
+                        )));
+                    }
+                    edges.push(producer.record_id.as_str());
+                }
+                AnalysisInputRef::AnalyticalModel {
+                    model_instance_id, ..
+                } => {
+                    if model_instance_id == &record.record_id {
+                        return Err(ApiError::with_status_and_code(
+                            StatusCode::BAD_REQUEST,
+                            "sidecar_compute_cycle",
+                            format!(
+                                "{input_ctx} computational cycle: '{}' cannot reference itself",
+                                record.record_id
+                            ),
+                        ));
+                    }
+                    let Some(model_rec) = by_id.get(model_instance_id.as_str()) else {
+                        return Err(ApiError::with_status_and_code(
+                            StatusCode::BAD_REQUEST,
+                            "sidecar_dangling_reference",
+                            format!(
+                                "{input_ctx} dangling reference: model_instance_id '{model_instance_id}' does not exist"
+                            ),
+                        ));
+                    };
+                    if model_rec.record_role.as_deref() != Some("analytical_model_instance") {
+                        return Err(ApiError::bad_request(format!(
+                            "{input_ctx} role mismatch: model_instance_id '{model_instance_id}' must have record_role 'analytical_model_instance'"
+                        )));
+                    }
+                    edges.push(model_rec.record_id.as_str());
+                }
+                AnalysisInputRef::SourceDataset { .. }
+                | AnalysisInputRef::ImportedReference { .. } => {}
+            }
+        }
+        for (ref_idx, binding) in record.analytical_refs.iter().enumerate() {
+            if binding.binding_mode == "link" {
+                let target_id = binding
+                    .target_model_instance_id
+                    .as_deref()
+                    .unwrap_or_default();
+                let Some(model_rec) = by_id.get(target_id) else {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "sidecar_dangling_reference",
+                        format!(
+                            "{context}.analytical_refs[{ref_idx}] dangling reference: target_model_instance_id '{target_id}' does not exist"
+                        ),
+                    ));
+                };
+                if model_rec.record_role.as_deref() != Some("analytical_model_instance") {
+                    return Err(ApiError::bad_request(format!(
+                        "{context}.analytical_refs[{ref_idx}] role mismatch: target_model_instance_id '{target_id}' must have record_role 'analytical_model_instance'"
+                    )));
+                }
+            }
+        }
+    }
+
+    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    fn visit_sidecar_dag<'a>(
+        node: &'a str,
+        edges: &BTreeMap<&'a str, Vec<&'a str>>,
+        color: &mut BTreeMap<&'a str, u8>,
+    ) -> Result<(), ApiError> {
+        color.insert(node, 1);
+        if let Some(deps) = edges.get(node) {
+            for &dep in deps {
+                match color.get(dep).copied().unwrap_or(0) {
+                    1 => {
+                        return Err(ApiError::with_status_and_code(
+                            StatusCode::BAD_REQUEST,
+                            "sidecar_compute_cycle",
+                            format!(
+                                "computational dependency cycle detected involving '{node}' -> '{dep}'"
+                            ),
+                        ));
+                    }
+                    0 => visit_sidecar_dag(dep, edges, color)?,
+                    _ => {}
+                }
+            }
+        }
+        color.insert(node, 2);
+        Ok(())
+    }
+    for &node in compute_edges.keys() {
+        if color.get(node).copied().unwrap_or(0) == 0 {
+            visit_sidecar_dag(node, &compute_edges, &mut color)?;
+        }
+    }
+
+    let mut result_ids = BTreeSet::new();
+    for (idx, persisted) in document.persisted_results.iter().enumerate() {
+        if persisted.result_id.trim().is_empty()
+            || !result_ids.insert(persisted.result_id.as_str())
+        {
+            return Err(ApiError::bad_request(format!(
+                "persisted_results[{idx}].result_id must be non-empty and unique"
+            )));
+        }
+        for (field, val) in [
+            ("producer_instance_id", &persisted.producer_instance_id),
+            ("output_id", &persisted.output_id),
+            ("output_revision", &persisted.output_revision),
+            ("artifact_path", &persisted.artifact_path),
+        ] {
+            if val.trim().is_empty() {
+                return Err(ApiError::bad_request(format!(
+                    "persisted_results[{idx}].{field} must be non-empty"
+                )));
+            }
+        }
+        let Some(producer) = by_id.get(persisted.producer_instance_id.as_str()) else {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "sidecar_dangling_reference",
+                format!(
+                    "persisted_results[{idx}].producer_instance_id '{}' does not exist",
+                    persisted.producer_instance_id
+                ),
+            ));
+        };
+        if producer.record_role.as_deref() == Some("analysis_folder") {
+            return Err(ApiError::bad_request(format!(
+                "persisted_results[{idx}].producer_instance_id '{}' cannot reference an analysis_folder",
+                persisted.producer_instance_id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn atomic_write_sidecar_bytes(
+    folder: &Path,
+    target_filename: &str,
+    bytes: &[u8],
+) -> Result<(), ApiError> {
+    use std::io::Write;
+
+    let target = folder.join(target_filename);
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "sidecar_symlink_rejected",
+                format!("refusing to write through a symlinked {target_filename}"),
+            ));
+        }
+    }
+
+    let tmp_name = format!("{target_filename}.tmp-{}", crate::uuid_v4_hex());
+    let tmp_path = folder.join(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(match error.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+                ApiError::with_status_and_code(
+                    StatusCode::FORBIDDEN,
+                    "sidecar_read_only",
+                    format!("folder is not writable for sidecar persistence: {error}"),
+                )
+            }
+            _ => ApiError::internal(format!("failed to write sidecar temp file: {error}")),
+        });
+    }
+    if let Err(error) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(match error.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+                ApiError::with_status_and_code(
+                    StatusCode::FORBIDDEN,
+                    "sidecar_read_only",
+                    format!("folder is not writable for sidecar persistence: {error}"),
+                )
+            }
+            _ => ApiError::internal(format!("failed to commit sidecar file: {error}")),
+        });
+    }
+    Ok(())
 }
 
 fn read_sidecar_document(folder: &Path) -> Result<AnalysisSidecarDocument, ApiError> {
@@ -1982,8 +2442,69 @@ fn read_sidecar_document(folder: &Path) -> Result<AnalysisSidecarDocument, ApiEr
 
 fn write_sidecar_document(
     folder: &Path,
-    document: AnalysisSidecarDocument,
+    mut document: AnalysisSidecarDocument,
 ) -> Result<AnalysisSidecarDocument, ApiError> {
+    validate_sidecar_document(&document)?;
+
+    let target = folder.join(SIDECAR_FILENAME);
+    let mut existing_raw: Option<Vec<u8>> = None;
+    let mut existing_doc: Option<AnalysisSidecarDocument> = None;
+
+    match fs::symlink_metadata(&target) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "sidecar_read_only",
+                format!("folder or sidecar is not accessible: '{err}'"),
+            ));
+        }
+        Err(err) => {
+            return Err(ApiError::internal(format!(
+                "failed to stat existing sidecar '{}': {err}",
+                target.display()
+            )));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "sidecar_symlink_rejected",
+                    "refusing to write through a symlinked .fullmag-analysis.json",
+                ));
+            }
+            if meta.len() as usize <= MAX_SIDECAR_BYTES {
+                if let Ok(raw) = fs::read(&target) {
+                    if let Ok(parsed) = serde_json::from_slice::<AnalysisSidecarDocument>(&raw) {
+                        existing_doc = Some(parsed);
+                    }
+                    existing_raw = Some(raw);
+                }
+            }
+        }
+    }
+
+    let current_revision = existing_doc.as_ref().map_or(0, |doc| doc.revision);
+    if let Some(expected) = document.expected_revision {
+        if expected != current_revision {
+            return Err(ApiError::conflict_with_code(
+                "sidecar_revision_conflict",
+                format!(
+                    "sidecar revision conflict: expected {expected}, current {current_revision}"
+                ),
+            ));
+        }
+    }
+
+    let next_revision = current_revision.checked_add(1).ok_or_else(|| {
+        ApiError::conflict_with_code(
+            "sidecar_revision_overflow",
+            "sidecar document revision cannot be incremented",
+        )
+    })?;
+    document.revision = next_revision;
+    document.expected_revision = None;
+
     let bytes = serde_json::to_vec_pretty(&document)
         .map_err(|error| ApiError::bad_request(format!("failed to serialize sidecar: {error}")))?;
     if bytes.len() > MAX_SIDECAR_BYTES {
@@ -1992,42 +2513,19 @@ fn write_sidecar_document(
         ));
     }
 
-    let target = folder.join(SIDECAR_FILENAME);
-    if let Ok(meta) = fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
-            return Err(ApiError::with_status_and_code(
-                StatusCode::BAD_REQUEST,
-                "sidecar_symlink_rejected",
-                "refusing to write through a symlinked .fullmag-analysis.json",
-            ));
+    // Spec 36 §8 & masterplan 1A: preserve original v1 sidecar untouched before the first v2 write.
+    if document.schema_version == "2" {
+        if let (Some(prev_doc), Some(prev_bytes)) = (existing_doc.as_ref(), existing_raw.as_deref()) {
+            if prev_doc.schema_version == "1" {
+                let backup_path = folder.join(SIDECAR_V1_BACKUP_FILENAME);
+                if fs::symlink_metadata(&backup_path).is_err() {
+                    atomic_write_sidecar_bytes(folder, SIDECAR_V1_BACKUP_FILENAME, prev_bytes)?;
+                }
+            }
         }
     }
 
-    let tmp_name = format!(".fullmag-analysis.json.tmp-{}", crate::uuid_v4_hex());
-    let tmp_path = folder.join(tmp_name);
-    fs::write(&tmp_path, &bytes).map_err(|error| match error.kind() {
-        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
-            ApiError::with_status_and_code(
-                StatusCode::FORBIDDEN,
-                "sidecar_read_only",
-                format!("folder is not writable for sidecar persistence: {error}"),
-            )
-        }
-        _ => ApiError::internal(format!("failed to write sidecar temp file: {error}")),
-    })?;
-    if let Err(error) = fs::rename(&tmp_path, &target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(match error.kind() {
-            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
-                ApiError::with_status_and_code(
-                    StatusCode::FORBIDDEN,
-                    "sidecar_read_only",
-                    format!("folder is not writable for sidecar persistence: {error}"),
-                )
-            }
-            _ => ApiError::internal(format!("failed to commit sidecar file: {error}")),
-        });
-    }
+    atomic_write_sidecar_bytes(folder, SIDECAR_FILENAME, &bytes)?;
 
     Ok(document)
 }
@@ -2593,13 +3091,20 @@ mod tests {
             records: vec![SavedAnalysisRecordDto {
                 record_id: "rec-1".to_string(),
                 kind: "postprocess-recipe".to_string(),
-                source_id: "saved-run:ext-fem-run".to_string(),
+                source_id: Some("saved-run:ext-fem-run".to_string()),
                 module_id: "analysis.postprocess".to_string(),
                 label: "FMR FFT Recipe".to_string(),
                 schema_version: "1".to_string(),
+                record_role: None,
+                folder_id: None,
+                sort_order: None,
+                data_ref: None,
+                input_refs: Vec::new(),
+                analytical_refs: Vec::new(),
                 payload: json!({ "operation": "temporal_fft", "window": "hann" }),
                 updated_at_iso: "2026-11-26T00:00:00Z".to_string(),
             }],
+            ..AnalysisSidecarDocument::default()
         };
         let put_resp = app
             .clone()
@@ -2616,6 +3121,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(put_resp.status(), StatusCode::OK);
+        let saved_doc: AnalysisSidecarDocument = serde_json::from_slice(
+            &axum::body::to_bytes(put_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_doc.revision, 1);
         assert!(run_dir.join(".fullmag-analysis.json").is_file());
 
         let get_saved = app
@@ -2638,7 +3150,8 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(roundtrip, doc_to_save);
+        assert_eq!(roundtrip, saved_doc);
+        assert_eq!(roundtrip.records, doc_to_save.records);
 
         // F. Mesh identity validation fails closed (409) when the run's mesh does NOT match mode metadata.
         let wrong_mesh = single_tet_fem_mesh("wrong-gen", 99.0e-9);
@@ -2984,6 +3497,422 @@ mod tests {
             }
         }
         assert_eq!(resolve_run_or_folder_artifact_dir(&state, run, None, None).await.unwrap(), other);
+    }
+
+    #[tokio::test]
+    async fn sidecar_v2_preserves_v1_backup_validates_dag_conflicts_pin_revisions_limits_and_403() {
+        let tmp = TempDir::new().unwrap();
+        let folder = tmp.path().join("study-folder");
+        fs::create_dir_all(&folder).unwrap();
+        let encoded = crate::router_v2::middleware::session_scope::encode_uri_component(
+            &folder.to_string_lossy(),
+        );
+
+        let base = crate::router_v2::tests::test_app_state();
+        let app = build_v2_router().with_state(base.clone());
+
+        // 1. Seed a legacy v1 sidecar on disk directly (with `source_id`, no `revision`).
+        let legacy_v1_json = serde_json::to_vec_pretty(&json!({
+            "schema_version": "1",
+            "records": [{
+                "record_id": "legacy-fft-1",
+                "kind": "postprocess-recipe",
+                "source_id": "saved-run:run-a",
+                "module_id": "analysis.postprocess",
+                "label": "Legacy v1 FFT",
+                "schema_version": "1",
+                "payload": { "operation": "temporal_fft", "window": "hann" },
+                "updated_at_iso": "2026-11-26T00:00:00Z"
+            }]
+        }))
+        .unwrap();
+        fs::write(folder.join(SIDECAR_FILENAME), &legacy_v1_json).unwrap();
+
+        // Read legacy v1 document via GET.
+        let get_v1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v2/analysis/persistence/sidecar?folder_path={encoded}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_v1.status(), StatusCode::OK);
+        let parsed_v1: AnalysisSidecarDocument = serde_json::from_slice(
+            &axum::body::to_bytes(get_v1.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed_v1.schema_version, "1");
+        assert_eq!(parsed_v1.revision, 0);
+        assert_eq!(parsed_v1.records[0].source_id.as_deref(), Some("saved-run:run-a"));
+
+        // 2. Write a rich v2 sidecar (coexisting v1 record + folder + sourceless draft + analytical model + 2-run comparison + Carbon #2 IDs).
+        let v2_payload = json!({
+            "schema_version": "2",
+            "document_id": "doc-fmr-01",
+            "expected_revision": 0,
+            "sources": [
+                { "source_id": "src:run-a", "kind": "saved-run", "label": "Run A", "run_id": "run-a", "stage_id": "ringdown", "dataset_revision": "r1" },
+                { "source_id": "src:run-b", "kind": "saved-run", "label": "Run B", "run_id": "run-b", "stage_id": "ringdown", "dataset_revision": "r2" }
+            ],
+            "records": [
+                {
+                    "record_id": "legacy-fft-1",
+                    "kind": "postprocess-recipe",
+                    "source_id": "saved-run:run-a",
+                    "module_id": "analysis.postprocess",
+                    "label": "Legacy v1 FFT",
+                    "schema_version": "1",
+                    "payload": { "operation": "temporal_fft" },
+                    "updated_at_iso": "2026-11-26T00:00:00Z"
+                },
+                {
+                    "record_id": "folder-fmr",
+                    "kind": "postprocess-recipe",
+                    "module_id": "analysis.workspace",
+                    "label": "FMR Study",
+                    "schema_version": "analysis.workspace.folder.v2",
+                    "record_role": "analysis_folder",
+                    "sort_order": 0,
+                    "payload": {},
+                    "updated_at_iso": "2026-12-30T00:00:00Z"
+                },
+                {
+                    "record_id": "amodel-kittel",
+                    "kind": "reference-overlay",
+                    "module_id": "analysis.analytical-model",
+                    "label": "Kittel · Free Layer",
+                    "schema_version": "analysis.workspace.analytical_model.v2",
+                    "record_role": "analytical_model_instance",
+                    "folder_id": "folder-fmr",
+                    "sort_order": 1,
+                    "payload": { "model_id": "fmr.kittel" },
+                    "updated_at_iso": "2026-12-30T00:00:00Z"
+                },
+                {
+                    "record_id": "draft-sourceless",
+                    "kind": "postprocess-recipe",
+                    "module_id": "analysis.analytical-study",
+                    "label": "Standalone Draft",
+                    "schema_version": "analysis.workspace.instance.v2",
+                    "record_role": "analysis_instance",
+                    "folder_id": "folder-fmr",
+                    "sort_order": 2,
+                    "payload": {},
+                    "updated_at_iso": "2026-12-30T00:00:00Z"
+                },
+                {
+                    "record_id": "cmp-two-runs",
+                    "kind": "postprocess-recipe",
+                    "module_id": "analysis.comparison",
+                    "label": "Run A vs Run B + Kittel",
+                    "schema_version": "analysis.workspace.instance.v2",
+                    "record_role": "analysis_instance",
+                    "folder_id": "folder-fmr",
+                    "sort_order": 3,
+                    "input_refs": [
+                        {
+                            "kind": "source_dataset",
+                            "run_id": "run-a",
+                            "stage_id": "ringdown",
+                            "source_id": "src:run-a",
+                            "dataset_id": "fft-spectrum",
+                            "dataset_revision": "r1",
+                            "role": "series_a",
+                            "sample_id": "sample-0001",
+                            "item_id": "item-0001",
+                            "branch_id": "branch-fmr-0",
+                            "field_id": "field-m",
+                            "mode_id": "mode-0001"
+                        },
+                        {
+                            "kind": "source_dataset",
+                            "run_id": "run-b",
+                            "stage_id": "ringdown",
+                            "source_id": "src:run-b",
+                            "dataset_id": "fft-spectrum",
+                            "dataset_revision": "r2",
+                            "role": "series_b",
+                            "branch_id": "branch-fmr-1",
+                            "mode_id": "mode-0002"
+                        },
+                        {
+                            "kind": "analytical_model",
+                            "model_instance_id": "amodel-kittel",
+                            "model_revision": "1",
+                            "role": "theory",
+                            "quantity_id": "f0_scalar",
+                            "branch_id": "kittel-main",
+                            "mode_id": "kittel-m0",
+                            "sample_id": "kittel-s0"
+                        }
+                    ],
+                    "analytical_refs": [
+                        {
+                            "reference_id": "ref-link-1",
+                            "binding_mode": "link",
+                            "quantity_id": "f0_scalar",
+                            "target_model_instance_id": "amodel-kittel",
+                            "branch_id": "kittel-main",
+                            "mode_id": "kittel-m0",
+                            "sample_id": "kittel-s0",
+                            "presentation": { "visible": true, "color_token": "--fm-chart-peach", "line_style": "dashed" }
+                        },
+                        {
+                            "reference_id": "ref-pin-1",
+                            "binding_mode": "pin",
+                            "quantity_id": "f0_scalar",
+                            "branch_id": "kittel-main",
+                            "mode_id": "kittel-m0",
+                            "sample_id": "kittel-s0",
+                            "pinned_snapshot": {
+                                "model_id": "fmr.kittel",
+                                "model_version": "1.0.0",
+                                "f0_hz": 8.88e9
+                            },
+                            "presentation": { "visible": true, "line_style": "dotted" }
+                        }
+                    ],
+                    "payload": {},
+                    "updated_at_iso": "2026-12-30T00:00:00Z"
+                }
+            ]
+        });
+
+        let put_v2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v2/analysis/persistence/sidecar?folder_path={encoded}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(v2_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_v2.status(), StatusCode::OK);
+        let saved_v2: AnalysisSidecarDocument = serde_json::from_slice(
+            &axum::body::to_bytes(put_v2.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_v2.schema_version, "2");
+        assert_eq!(saved_v2.revision, 1);
+        assert_eq!(saved_v2.records.len(), 5);
+
+        // Original v1 recovery backup MUST exist byte-for-byte intact.
+        let backup_bytes = fs::read(folder.join(SIDECAR_V1_BACKUP_FILENAME))
+            .expect("v1 recovery backup must be preserved on first v2 write");
+        assert_eq!(backup_bytes, legacy_v1_json);
+
+        // Re-read verifies IDs, roles, and Carbon #2 selection identities survive round-trip.
+        let get_v2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v2/analysis/persistence/sidecar?folder_path={encoded}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_v2.status(), StatusCode::OK);
+        let reread_v2: AnalysisSidecarDocument = serde_json::from_slice(
+            &axum::body::to_bytes(get_v2.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reread_v2, saved_v2);
+
+        // 3. Stale `expected_revision` must return 409 Conflict without touching disk.
+        let mut stale_payload = v2_payload.clone();
+        stale_payload["expected_revision"] = json!(0);
+        let conflict_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v2/analysis/persistence/sidecar?folder_path={encoded}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(stale_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        // 4. Reject compute cycle, folder cycle, dangling ref, conflicting v1/v2, and invalid pin.
+        let invalid_cases = vec![
+            (
+                "compute_cycle",
+                json!({
+                    "schema_version": "2",
+                    "expected_revision": 1,
+                    "records": [
+                        {
+                            "record_id": "a", "kind": "postprocess-recipe", "module_id": "analysis.fft-spectrum",
+                            "label": "A", "schema_version": "2", "record_role": "analysis_instance",
+                            "input_refs": [{ "kind": "instance_output", "instance_id": "b", "output_id": "s", "output_revision": "1" }],
+                            "payload": {}, "updated_at_iso": "2026-12-30T00:00:00Z"
+                        },
+                        {
+                            "record_id": "b", "kind": "postprocess-recipe", "module_id": "analysis.comparison",
+                            "label": "B", "schema_version": "2", "record_role": "analysis_instance",
+                            "input_refs": [{ "kind": "instance_output", "instance_id": "a", "output_id": "s", "output_revision": "1" }],
+                            "payload": {}, "updated_at_iso": "2026-12-30T00:00:00Z"
+                        }
+                    ]
+                }),
+            ),
+            (
+                "folder_cycle",
+                json!({
+                    "schema_version": "2",
+                    "expected_revision": 1,
+                    "records": [
+                        {
+                            "record_id": "f1", "kind": "postprocess-recipe", "module_id": "analysis.workspace",
+                            "label": "F1", "schema_version": "2", "record_role": "analysis_folder",
+                            "folder_id": "f2", "payload": {}, "updated_at_iso": "2026-12-30T00:00:00Z"
+                        },
+                        {
+                            "record_id": "f2", "kind": "postprocess-recipe", "module_id": "analysis.workspace",
+                            "label": "F2", "schema_version": "2", "record_role": "analysis_folder",
+                            "folder_id": "f1", "payload": {}, "updated_at_iso": "2026-12-30T00:00:00Z"
+                        }
+                    ]
+                }),
+            ),
+            (
+                "dangling_ref",
+                json!({
+                    "schema_version": "2",
+                    "expected_revision": 1,
+                    "records": [{
+                        "record_id": "cmp-dangling", "kind": "postprocess-recipe", "module_id": "analysis.comparison",
+                        "label": "Bad", "schema_version": "2", "record_role": "analysis_instance",
+                        "input_refs": [{ "kind": "instance_output", "instance_id": "missing-inst", "output_id": "s", "output_revision": "1" }],
+                        "payload": {}, "updated_at_iso": "2026-12-30T00:00:00Z"
+                    }]
+                }),
+            ),
+            (
+                "conflicting_v1_v2",
+                json!({
+                    "schema_version": "2",
+                    "expected_revision": 1,
+                    "records": [{
+                        "record_id": "bad-mix", "kind": "postprocess-recipe", "module_id": "analysis.fft-spectrum",
+                        "label": "Bad Mix", "schema_version": "2", "record_role": "analysis_instance",
+                        "source_id": "src:run-a",
+                        "input_refs": [{ "kind": "source_dataset", "run_id": "run-b", "source_id": "src:run-b", "dataset_id": "traj", "dataset_revision": "r2" }],
+                        "payload": {}, "updated_at_iso": "2026-12-30T00:00:00Z"
+                    }]
+                }),
+            ),
+            (
+                "invalid_pin_empty",
+                json!({
+                    "schema_version": "2",
+                    "expected_revision": 1,
+                    "records": [{
+                        "record_id": "bad-pin", "kind": "postprocess-recipe", "module_id": "analysis.fft-spectrum",
+                        "label": "Bad Pin", "schema_version": "2", "record_role": "analysis_instance",
+                        "analytical_refs": [{
+                            "reference_id": "pin-1",
+                            "binding_mode": "pin",
+                            "pinned_snapshot": { "model_id": "fmr.kittel" }
+                        }],
+                        "payload": {}, "updated_at_iso": "2026-12-30T00:00:00Z"
+                    }]
+                }),
+            ),
+        ];
+
+        for (label, bad_doc) in invalid_cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(format!("/v2/analysis/persistence/sidecar?folder_path={encoded}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad_doc.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {label}");
+        }
+
+        // 5. Over-8 MiB payload must fail cleanly (413 at HTTP layer or 400 in writer) with zero
+        // partial write; existing v2 file stays intact.
+        let oversized_blob = "x".repeat(MAX_SIDECAR_BYTES + 1024);
+        let oversized_doc = json!({
+            "schema_version": "2",
+            "expected_revision": 1,
+            "records": [{
+                "record_id": "big-draft",
+                "kind": "postprocess-recipe",
+                "module_id": "analysis.analytical-study",
+                "label": "Oversized",
+                "schema_version": "2",
+                "record_role": "analysis_instance",
+                "payload": { "blob": oversized_blob },
+                "updated_at_iso": "2026-12-30T00:00:00Z"
+            }]
+        });
+        let oversized_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v2/analysis/persistence/sidecar?folder_path={encoded}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(oversized_doc.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // Also verify write_sidecar_document itself rejects > 8 MiB serialized output with 400.
+        let oversized_parsed: AnalysisSidecarDocument =
+            serde_json::from_value(oversized_doc).unwrap();
+        let writer_err = write_sidecar_document(&folder, oversized_parsed)
+            .expect_err("writer must reject >8 MiB sidecar");
+        assert_eq!(writer_err.status, StatusCode::BAD_REQUEST);
+        // Verify no leftover temp files and on-disk document is completely intact.
+        let tmp_leftovers: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(tmp_leftovers.is_empty(), "no temp files should remain after failed write");
+        let after_failed: AnalysisSidecarDocument =
+            serde_json::from_slice(&fs::read(folder.join(SIDECAR_FILENAME)).unwrap()).unwrap();
+        assert_eq!(after_failed, saved_v2);
+
+        // 6. Locked data_root outside policy must return 403 Forbidden.
+        let allowed_root = tmp.path().join("allowed-only");
+        fs::create_dir_all(&allowed_root).unwrap();
+        let mut locked_state = (*base).clone();
+        locked_state.data_root_policy = Arc::new(DataRootPolicy::locked_for_test(&allowed_root));
+        let locked_app = build_v2_router().with_state(Arc::new(locked_state));
+        let forbidden_resp = locked_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v2/analysis/persistence/sidecar?folder_path={encoded}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(v2_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
     }
 
 }

@@ -55,6 +55,7 @@ from fullmag.runtime.static_field_probe import (
 from fullmag._material_versions import PublishedMaterialVersion
 from fullmag._progress import emit_progress
 from fullmag._schema_meta import ParamMeta, inherit_doc
+from fullmag.meshing._curved_operations import CURVED_OPERATIONS, normalize_operation as _normalize_curved_operation
 from fullmag.meshing._gmsh_types import _NEUTRAL_OBJECT_MESH_CONTROLS, _is_default_mesh_control
 from fullmag._validation import (
     SamplingPeriod,
@@ -3681,6 +3682,59 @@ class GeometryMeshHandle:
         )
         return self
 
+    def _curved_operation(self, kind: str, **params: object) -> "GeometryMeshHandle":
+        self._owner._assert_active_context()
+        if not isinstance(self._owner, MagnetHandle):
+            raise ValueError(f"body.mesh.{kind} requires a magnetic FEM object")
+        if _state._domain_mesh_source is not None:
+            raise ValueError(f"body.mesh.{kind} cannot be added to an imported domain mesh")
+        if _state._backend == "fdm" or self._owner._fdm_cell_size is not None:
+            raise ValueError(f"body.mesh.{kind} requires FEM and cannot use cell_size")
+        self._owner._mesh_spec.operations.append(
+            _MeshOperationSpec(kind=kind, params=_normalize_curved_operation(kind, params))
+        )
+        return self
+
+    def woodpile_shell(
+        self, *,
+        cap_start: Annotated[float, ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        cap_maximum_element_size: Annotated[float, ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        transition_distance: Annotated[float, ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        grading_half_size: Annotated[Sequence[float], ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        interface_tolerance: Annotated[float, ParamMeta(unit="m", min=0.0)],
+    ) -> "GeometryMeshHandle":
+        """Set the quadratic shared-mesh profile for a magnetic woodpile shell.
+
+        All lengths are in metres. The cap size applies from max(abs(x), abs(y))
+        equal to cap_start outwards, with a transition towards the body interior.
+        Grading into air starts outside the three world-centred half sizes.
+        Interface tolerance limits displacement of quadratic interface nodes.
+        """
+        return self._curved_operation(
+            "woodpile_shell", cap_start=cap_start, cap_maximum_element_size=cap_maximum_element_size,
+            transition_distance=transition_distance, grading_half_size=grading_half_size,
+            interface_tolerance=interface_tolerance,
+        )
+
+    def refine_region(
+        self, *,
+        splits: Annotated[int, ParamMeta(unit="1", min=1.0, control="integer")],
+        outside_xy: Annotated[float | None, ParamMeta(unit="m", min=0.0, exclusive_min=True)] = None,
+        bounds: Annotated[Sequence[Sequence[float]] | None, ParamMeta(unit="m")] = None,
+        priority_ramp: Annotated[Sequence[float] | None, ParamMeta(unit="m", min=0.0)] = None,
+    ) -> "GeometryMeshHandle":
+        """Bisect shared tetrahedral edges in a world-space region at mesh build.
+
+        Select edge midpoints outside a centred XY square of half-width outside_xy
+        or inside inclusive (lower_xyz, upper_xyz) bounds. All lengths are in
+        metres. A priority_ramp=(lo, hi) scales chord length by 1 to 1.25 as
+        max(abs(x), abs(y)) increases from lo to hi. Calls run in authored order.
+        """
+        return self._curved_operation(
+            "refine_region", splits=splits, outside_xy=outside_xy, bounds=bounds,
+            priority_ramp=priority_ramp,
+        )
+
     def smooth(self, iterations: int = 1) -> "GeometryMeshHandle":
         self._owner._assert_active_context()
         self._owner._mesh_spec.operations.append(
@@ -6809,8 +6863,33 @@ def _sync_stage_with_texture_monitors(
     return replace(stage, problem=updated_problem)
 
 
-def _register_study_texture_monitor(monitor: TextureMonitor) -> None:
+def _register_study_texture_monitor(monitor: TextureMonitor) -> TextureMonitor:
     _validate_texture_monitor_target(monitor)
+    if monitor.object_id is not None:
+        # The DSL accepts names as aliases. Persist immutable object and region
+        # identities so the scene and native runner resolve the same target.
+        handles = list(_state._magnets)
+        target = next((h for h in handles if h.object_id == monitor.object_id), None)
+        if target is None:
+            target = next((h for h in handles if h._name == monitor.object_id), None)
+        if target is not None:
+            region_id = monitor.support.region_id
+            if region_id is not None:
+                region = next(
+                    (r for r in target._object_regions if r.region_id == region_id), None
+                )
+                if region is None:
+                    region = next(
+                        (r for r in target._object_regions if r.name == region_id), None
+                    )
+                if region is not None:
+                    region_id = region.region_id or region.name
+            canonical_id = target.object_id or target._name
+            monitor = replace(
+                monitor,
+                object_id=canonical_id,
+                support=replace(monitor.support, object_id=canonical_id, region_id=region_id),
+            )
     for stage in _visible_authored_stages():
         if monitor.stage_id is not None and stage.stage_id == monitor.stage_id:
             if stage.action is not None or not isinstance(
@@ -6835,6 +6914,7 @@ def _register_study_texture_monitor(monitor: TextureMonitor) -> None:
                     _sync_stage_with_texture_monitors(entry[1], next_monitors),
                     entry[2],
                 )
+    return monitor
 
 
 def _validate_all_texture_monitors_bound() -> None:
@@ -9181,17 +9261,14 @@ class StudyMeshHandle:
             MeshArtifact,
             mesh_authoring_fingerprint,
             mesh_data_from_ir,
+            mesh_inputs_match,
         )
 
         active = _state._active_mesh_artifact
         current_authoring = _current_mesh_authoring_document()
-        if (
-            isinstance(active, MeshArtifact)
-            and active.authoring_fingerprint
-            == mesh_authoring_fingerprint(current_authoring)
-        ):
-            return active
         if isinstance(active, MeshArtifact):
+            if mesh_inputs_match(active.authoring_document, current_authoring):
+                return active
             _clear_bound_mesh_artifact()
         assets = _build_explicit_mesh_assets()
         domain = (assets or {}).get("fem_domain_mesh_asset")
@@ -9254,6 +9331,23 @@ class StudyMeshHandle:
         )
         return saved
 
+    @staticmethod
+    def _load_archive(path: str | Path, authoring: Mapping[str, object], expected_sha256: str | None = None):
+        from fullmag.meshing.persistence import load_mesh_artifact
+
+        # A shell may reuse only a generated native archive. Pin the exact
+        # audited bytes for subsequent lowering even on the first local load.
+        shell = bool(_curved_mesh_owners())
+        artifact = load_mesh_artifact(
+            path, expected_authoring_document=authoring, expected_sha256=expected_sha256,
+            _include_source_sha256=shell or expected_sha256 is not None,
+        )
+        if shell:
+            from fullmag.meshing._shell_archive import validate_shell_result
+
+            validate_shell_result(artifact)
+        return artifact
+
     def load(
         self,
         path: str | Path,
@@ -9261,8 +9355,6 @@ class StudyMeshHandle:
         expected_sha256: str | None = None,
         build_requested: bool | None = None,
     ) -> MeshPersistenceResult:
-        from fullmag.meshing.persistence import load_mesh_artifact
-
         if build_requested is not None:
             if not isinstance(build_requested, bool):
                 raise TypeError("build_requested must be a bool when provided")
@@ -9273,19 +9365,10 @@ class StudyMeshHandle:
             expected_authoring_document = _current_mesh_authoring_document()
         finally:
             _state._default_mesh_spec.build_requested = previous_build_requested
-        artifact = load_mesh_artifact(
-            path,
-            expected_authoring_document=expected_authoring_document,
-            expected_sha256=expected_sha256,
-            _include_source_sha256=expected_sha256 is not None,
-        )
+        artifact = self._load_archive(path, expected_authoring_document, expected_sha256)
         if build_requested is not None:
             _state._default_mesh_spec.build_requested = build_requested
-        _bind_mesh_artifact(
-            artifact,
-            Path(path),
-            canonical_scene_reference=expected_sha256 is not None,
-        )
+        _bind_mesh_artifact(artifact, Path(path))
         return MeshPersistenceResult(
             action="loaded",
             path=Path(path),
@@ -9297,19 +9380,13 @@ class StudyMeshHandle:
         self,
         path: str | Path,
     ) -> MeshPersistenceResult:
-        from fullmag.meshing.persistence import (
-            MeshConfigurationMismatch,
-            load_mesh_artifact,
-        )
+        from fullmag.meshing.persistence import MeshConfigurationMismatch
 
         target = Path(path)
         differences: tuple[str, ...] = ()
         if target.exists():
             try:
-                artifact = load_mesh_artifact(
-                    target,
-                    expected_authoring_document=_current_mesh_authoring_document(),
-                )
+                artifact = self._load_archive(target, _current_mesh_authoring_document())
             except MeshConfigurationMismatch as exc:
                 differences = exc.differences
                 _clear_bound_mesh_artifact()
@@ -9322,7 +9399,7 @@ class StudyMeshHandle:
                     authoring_fingerprint=artifact.authoring_fingerprint,
                 )
         self.save(target)
-        artifact = load_mesh_artifact(target)
+        artifact = self._load_archive(target, _current_mesh_authoring_document())
         _bind_mesh_artifact(artifact, target)
         return MeshPersistenceResult(
             action="saved",
@@ -9363,6 +9440,8 @@ class StudyMeshHandle:
             mesh_authoring_fingerprint,
         )
 
+        if _curved_mesh_owners():
+            raise ValueError("woodpile_shell cannot be combined with a mesh import")
         source = Path(path)
         importer = (
             import_comsol_mesh
@@ -9698,6 +9777,16 @@ def _validate_compute_resources_runtime_intent(
 
     gpu = compute_resources.get("gpu")
     if not isinstance(gpu, dict):
+        layout = compute_resources.get("parallelism")
+        if (
+            isinstance(layout, dict)
+            and layout.get("kind") == "distributed"
+            and layout.get("gpus_per_rank") == 0
+            and (device in {"gpu", "cuda"} or gpu_count > 0 or device_index is not None)
+        ):
+            raise ValueError(
+                "execution_intent_conflict: distributed CPU resources contradict a GPU request"
+            )
         return
     if device == "cpu":
         raise ValueError(
@@ -12153,6 +12242,8 @@ def domain_mesh(
         splits. These markers must already exist in the mesh element marker
         array; Fullmag does not synthesize conformal region markers from shapes.
     """
+    if _curved_mesh_owners():
+        raise ValueError("woodpile_shell cannot be combined with a domain mesh source")
     rendered_source = _canonical_mesh_source_path(source, label="domain_mesh")
     # Physical eligibility is checked on the complete Problem, after all
     # objects/stages are declared. A pure observation mesh has no magnetic map.
@@ -12622,10 +12713,12 @@ def _resolve_flat_fem_hint() -> FEM | None:
                     "Use one shared order/source for all geometries in this script."
                 )
 
-    generated_shared_domain = (
+    # Binding a verified artifact changes the source of the realized mesh,
+    # but must preserve the authored airbox and object sizing rules.
+    shared_domain_sizing = (
         study_surface
         and s._study_universe is not None
-        and not explicit_domain_mesh
+        and (not explicit_domain_mesh or s._active_mesh_artifact is not None)
         and shared_source is None
     )
 
@@ -12643,8 +12736,8 @@ def _resolve_flat_fem_hint() -> FEM | None:
 
     resolved_hmax = shared_hmax
     resolved_fem_hint_hmax: float | str | None = None
-    if generated_shared_domain:
-        strict_domain_requirements = build_requested
+    if shared_domain_sizing:
+        strict_domain_requirements = build_requested and not explicit_domain_mesh
         airbox_hmax = s._study_universe.airbox_hmax
         resolved_hmax = _resolve_object_base_hmax()
         if default_spec.hmax is not None and airbox_hmax is not None:
@@ -12868,7 +12961,7 @@ def _mesh_spec_to_metadata(
         payload["periodic_pair_ids"] = list(spec.periodic_pair_ids)
     if spec.operations:
         payload["operations"] = [
-            {"kind": operation.kind, "params": dict(operation.params)}
+            {"kind": operation.kind, "params": copy.deepcopy(operation.params)}
             for operation in spec.operations
         ]
     if preserve_neutral:
@@ -12881,20 +12974,35 @@ def _mesh_spec_to_metadata(
     return payload
 
 
+def _curved_mesh_owners() -> dict[MagnetHandle, dict[str, str]]:
+    """Keep the same ownership in the workflow and the mesh archive fingerprint."""
+    return {
+        handle: {
+            "geometry": handle._resolved_geometry().geometry_name,
+            "object_id": handle.object_id or handle._name,
+        }
+        for handle in _state._magnets
+        if any(op.kind in CURVED_OPERATIONS for op in handle._mesh_spec.operations)
+    }
+
+
 def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
     owners = [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
     configured_handles = [handle for handle in owners if _mesh_spec_declares_override(handle._mesh_spec)]
     study_surface = _state._api_surface == "study"
     explicit_domain_mesh = _state._domain_mesh_source is not None
     frozen_magnetic_submesh = _state._frozen_magnetic_submesh_source is not None
+    curved_owners = _curved_mesh_owners()
+    if curved_owners and _state._backend == "fdm":
+        raise ValueError("curved mesh operations require FEM")
     operations = []
-    for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()]:
+    for handle in owners:
         for operation in handle._mesh_spec.operations:
             operations.append(
                 {
-                    "geometry": handle._name,
+                    **curved_owners.get(handle, {"geometry": handle._name}),
                     "kind": operation.kind,
-                    "params": dict(operation.params),
+                    "params": copy.deepcopy(operation.params),
                 }
             )
     if _state._default_mesh_spec.operations:
@@ -13038,6 +13146,8 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
             "mode": "custom" if _mesh_spec_declares_override(handle._mesh_spec) else "inherit",
         }
         entry.update(_mesh_spec_to_metadata(handle._mesh_spec, preserve_neutral=study_surface))
+        if handle in curved_owners:
+            entry.update(curved_owners[handle])
         if has_local_rules:
             entry["object_id"] = (getattr(handle, "_object_id", None)
                                   or _state._auxiliary_geometry_object_ids.get(handle._name)
@@ -13144,6 +13254,7 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         fem_payload.pop("gpu_bb_preconditioner", None)
     owners = [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
     mesh_specs = [_state._default_mesh_spec, *(owner._mesh_spec for owner in owners)]
+    curved_owners = _curved_mesh_owners()
     competing_controls = {
         name for name, neutral in _NEUTRAL_OBJECT_MESH_CONTROLS.items()
         if any(
@@ -13160,7 +13271,7 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         "default_mesh": _mesh_spec_to_metadata(_state._default_mesh_spec),
         "per_geometry_mesh": [
             {
-                "geometry": handle._name,
+                **curved_owners.get(handle, {"geometry": handle._name}),
                 "mesh": _archive_object_mesh_metadata(handle._mesh_spec, competing_controls),
             }
             for handle in owners
@@ -13192,8 +13303,6 @@ def _boundary_semantic_map(mesh: object) -> dict[str, int]:
 def _bind_mesh_artifact(
     artifact: object,
     source: Path,
-    *,
-    canonical_scene_reference: bool = False,
 ) -> None:
     source_path = source.expanduser()
     _state._active_mesh_artifact = artifact
@@ -13211,8 +13320,7 @@ def _bind_mesh_artifact(
     }
     source_sha256 = getattr(artifact, "source_sha256", None)
     if (
-        canonical_scene_reference
-        and source_path.suffix == ".fullmag-mesh"
+        source_path.suffix == ".fullmag-mesh"
         and isinstance(source_sha256, str)
         and _is_sha256_hex(source_sha256)
     ):
@@ -13249,9 +13357,17 @@ def _build_explicit_mesh_assets(
     *,
     _include_mesh_ir: bool = True,
 ) -> dict[str, Any] | None:
-    from fullmag.meshing.persistence import MeshArtifact, mesh_authoring_fingerprint
+    from fullmag.meshing.persistence import MeshArtifact, mesh_authoring_fingerprint, mesh_inputs_match
 
     active = _state._active_mesh_artifact
+    if isinstance(active, MeshArtifact) and not mesh_inputs_match(
+        active.authoring_document, _current_mesh_authoring_document()
+    ):
+        # A second Build after an edit must not reuse a stale in-memory result.
+        # Keep imported sources pinned so a mismatch cannot regenerate them.
+        if _state._domain_mesh_source is not None:
+            raise ValueError("Mesh authoring changed after import. Load a matching mesh before Build.")
+        _state._active_mesh_artifact = active = None
     if isinstance(active, MeshArtifact):
         domain_asset: dict[str, object] = {
             "mesh_source": str(_state._domain_mesh_source) if _state._domain_mesh_source else None,

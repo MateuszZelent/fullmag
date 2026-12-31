@@ -653,6 +653,11 @@ pub struct StudyThermodynamicsResource {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SceneResource {
+    /// Results definitions are part of the authored scene and must survive
+    /// scene projection into project saves and authoring history.
+    #[serde(default)]
+    #[schema(value_type = BTreeMap<String, Value>)]
+    pub analysis: fullmag_authoring::SceneAnalysisState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1547,15 +1552,31 @@ pub struct SceneObjectRegionPatch {
     pub shape: Option<fullmag_authoring::SceneRegionShape>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<fullmag_authoring::SceneRegionFrame>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::common::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mesh_policy: Option<Option<fullmag_authoring::SceneRegionMeshPolicy>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_overrides: Option<Vec<fullmag_authoring::SceneRegionMaterialOverride>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::common::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub texture_override: Option<Option<fullmag_authoring::SceneTextureOverride>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::common::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub material_transition: Option<Option<fullmag_authoring::SceneMaterialTransition>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::common::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub realization_policy: Option<Option<fullmag_authoring::SceneRegionRealizationPolicy>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
@@ -2741,6 +2762,33 @@ mod stage_autosave_tests {
             .validate()
             .unwrap_err()
             .contains("scalar tables only"));
+    }
+
+    #[test]
+    fn scene_resource_preserves_texture_postprocessing_registry_and_explicit_clear() {
+        let scene: SceneDocument = serde_json::from_value(serde_json::json!({
+            "version": "scene.v2",
+            "analysis": {"postprocessing_definitions": [{
+                "definition_id": "magnetic-textures-workspace-settings-v1",
+                "revision": 3,
+                "module_id": "analysis.magnetic-textures",
+                "module_version": "1.0.0",
+                "definition_schema": "analysis.magnetic-textures.workspace-settings.v1",
+                "node_kind": "analysis.magnetic-textures.postprocess_recipe",
+                "label": "Magnetic Textures workspace settings",
+                "data_ref": {"run_id": "run-1", "dataset_id": "magnetic-textures-scene", "dataset_revision": "1"},
+                "settings": {"settings": {"activeDomain": "cores"}}
+            }]}
+        })).unwrap();
+        let expected = scene.analysis.clone();
+        let resource = SceneResource::from_scene_document(scene).unwrap();
+        let wire = serde_json::to_value(resource).unwrap();
+        let restored: SceneDocument = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored.analysis, expected);
+        let cleared: SceneDocument = serde_json::from_value(serde_json::json!({
+            "version": "scene.v2", "analysis": {"postprocessing_definitions": []}
+        })).unwrap();
+        assert!(cleared.analysis.is_empty());
     }
 
     #[test]

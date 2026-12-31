@@ -103,6 +103,7 @@ export class CameraRegistryController {
   private sessionScopeKey: string | null | undefined;
   private scopeGeneration = 0;
   private flushAbort: AbortController | null = null;
+  private flushKeepalive = false;
   private readonly handlePageHide = () => {
     void this.flushDue("pagehide");
   };
@@ -228,7 +229,10 @@ export class CameraRegistryController {
       camera = remoteCamera;
       error = null;
       lastSource = source;
-    } else if (cameraStatesEqual(camera, remoteCamera)) {
+    } else if (
+      cameraStatesEqual(camera, remoteCamera) &&
+      (!previous.inflightCamera || cameraStatesEqual(camera, previous.inflightCamera))
+    ) {
       dirty = false;
       error = null;
       lastSource = source;
@@ -294,7 +298,9 @@ export class CameraRegistryController {
   }
 
   flushDue(reason: CameraRegistryFlushReason = "manual"): Promise<void> {
-    if (this.interactionActive) {
+    // A leaving page has no later moment to flush, so it does not wait for the
+    // gesture to end.
+    if (this.interactionActive && reason !== "pagehide") {
       this.setPendingFlushReason(reason);
       return Promise.resolve();
     }
@@ -302,6 +308,7 @@ export class CameraRegistryController {
       return Promise.resolve();
     }
     if (
+      !this.flushPromise &&
       this.snapshot.remoteCamera &&
       cameraStatesEqual(this.snapshot.camera, this.snapshot.remoteCamera)
     ) {
@@ -321,12 +328,20 @@ export class CameraRegistryController {
   flushNow(reason: CameraRegistryFlushReason = "manual"): Promise<void> {
     if (this.sessionScopeKey === null) return Promise.resolve();
     if (this.getSessionScopeKey && this.getSessionScopeKey() !== this.sessionScopeKey) return Promise.resolve();
-    if (this.flushPromise) return this.flushPromise;
+    const keepalive = reason === "pagehide" || reason === "visibilitychange";
+    if (this.flushPromise) {
+      if (!keepalive || !this.snapshot.dirty) return this.flushPromise;
+      if (this.flushKeepalive && this.snapshot.inflightCamera &&
+        cameraStatesEqual(this.snapshot.camera, this.snapshot.inflightCamera)) return this.flushPromise;
+      // Supersede the old request and ignore its late callbacks, including A → B → A.
+      this.flushAbort?.abort();
+    }
     if (!this.snapshot.dirty) return Promise.resolve();
     const generation = this.scopeGeneration;
     const sessionScopeKey = this.sessionScopeKey;
     const abort = new AbortController();
     this.flushAbort = abort;
+    this.flushKeepalive = keepalive;
     const isCurrent = () => generation === this.scopeGeneration && !abort.signal.aborted &&
       (!this.getSessionScopeKey || this.getSessionScopeKey() === sessionScopeKey);
 
@@ -344,9 +359,10 @@ export class CameraRegistryController {
     this.notify();
 
     const patch = { camera: cameraStatePatch(camera) };
-    const request = sessionScopeKey === undefined
-      ? this.api.patch(patch)
-      : this.api.patch(patch, { sessionScopeKey, signal: abort.signal });
+    const request = this.api.patch(patch, {
+      ...(sessionScopeKey === undefined ? {} : { sessionScopeKey, signal: abort.signal }),
+      ...(keepalive ? { keepalive } : {}),
+    });
     this.flushPromise = request
       .then((state) => {
         if (!isCurrent()) return;
@@ -374,6 +390,7 @@ export class CameraRegistryController {
         if (!isCurrent()) return;
         this.flushAbort = null;
         this.flushPromise = null;
+        if (this.snapshot.dirty && !this.snapshot.error) this.scheduleIdleFlush();
         if (!this.snapshot.inflightCamera && !this.snapshot.syncInFlight) return;
         this.snapshot = {
           ...this.snapshot,

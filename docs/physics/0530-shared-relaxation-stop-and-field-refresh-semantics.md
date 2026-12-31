@@ -134,6 +134,13 @@ holds; a criterion that is not set counts as false:
   - metric name,
   - metric value,
   - threshold.
+- When a FEM plan enables demagnetization and sets a refresh interval,
+  the accepted field can belong to an earlier magnetization. At a refresh
+  deadline the final observation can use a fresh field. Between deadlines
+  two evaluations can reuse the same field. Neither comparison proves
+  equilibrium at the accepted state. Store the time-domain result and
+  `equilibrium/certification_unavailable.v1.json`. To produce a modal
+  source, run the relaxation with `demag_interval_s=None`.
 
 ### 3.3 CPU/GPU/backend interpretation
 
@@ -273,6 +280,19 @@ scalar fields spread across layers.
 - validate SI units and positivity of all stop / refresh controls,
 - validate that `dt` and `demag_interval_s` remain independent parameters.
 
+The FEM CPU Poisson cache compares the absolute solver time with the last
+refresh time plus `demag_interval_s`. At a later time, a gap of at most
+two representable double values counts as reaching the deadline. This
+allows for rounding of the absolute clock and the deadline. Repeated
+evaluations at the refresh time reuse the cached field. The contract test
+`demag_cache_refresh_policy_matches_bridge_contract` checks the boundary
+and a nonzero stage start.
+
+For a 0.5 ps RK4 step and a 5 ps refresh interval, check the last state
+at 19.5 ps and 20 ps. Keep all 39 or 40 accepted steps. In both cases
+the output must explain why a modal certificate is unavailable. A missing
+interval or disabled demagnetization must keep the original eligibility.
+
 ### 6.2 Cross-backend checks
 
 - FDM/FEM relax runs should agree on the reported stop reason for equivalent
@@ -329,6 +349,10 @@ only translates that summary.
 | Repository path | Stable symbol | Responsibility |
 |---|---|---|
 | `crates/fullmag-runner/src/relaxation/convergence.rs` | `relaxation_converged` | the same disjunction in the FDM and shared runner lanes |
+| `backends/fem/cpu/mfem/interactions/demag_poisson_cache.cpp` | `demag_poisson_should_refresh_field` | FEM CPU refresh deadline on the absolute solver clock |
+| `crates/fullmag-ir/src/plan.rs` | `has_demag_refresh_interval` | Identify FEM plans that can reuse a demagnetizing field |
+| `crates/fullmag-runner/src/fem_eigen.rs` | `validate_fem_relaxation_producer_source_scope` | Check whether a field can certify a modal equilibrium |
+| `crates/fullmag-cli/src/orchestrator.rs` | `needs_modal_relaxation_certificate` | Keep observation-only FEM runs out of the modal handoff |
 | `backends/fem/cpu/mfem/runtime/stage_completion.hpp` | `update_stage_completion_from_stats` | native torque confirmation and energy plateau, in that priority order |
 | `backends/fem/cpu/mfem/runtime/stage_completion.cpp` | `relaxation_torque_confirmation_pending` | requests fresh samples of an unchanged state that already satisfies the torque tolerance |
 | `backends/fem/cpu/mfem/runtime/stage_completion.cpp` | `relaxation_degenerate_gradient_requires_stagnation` | zero gradient with torque above its tolerance, or without a torque criterion, is stagnation |

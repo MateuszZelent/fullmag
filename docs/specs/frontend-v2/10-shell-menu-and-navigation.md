@@ -139,13 +139,73 @@ Geometry menu actions that create or edit objects open inspector drafts and comm
 
 ## 4. Navigation State
 
-URL state owns only durable navigation:
+Adres opisuje miejsce w interfejsie. Przykładowe adresy lokalnej instancji
 
 ```text
-/workspace?context=mesh&selection=object:free-layer&view=3d
+/home/settings/resources
+/session/S42~disk/3dview
+/session/S42~disk/3dview/objects/free-layer/material?context=materials&dock=logs
+/session/S42~disk/2dview/airbox/visualization
+/session/S42~disk/live-charts?right=live-chart-tool&drawer=entries&tool=measure
 ```
 
-Local layout details such as panel width and chart brush range persist in layout stores, not in the URL. Session identity remains explicit when multiple sessions are supported.
+| Część | Znaczenie |
+|---|---|
+| `<id>~<slug>` | Dokładne ID sesji i etykieta z nazwy. Zmiana nazwy zachowuje cel. |
+| Widok środkowy | `3dview`, `2dview`, `live-charts`, `script` lub `analyze`. Bez wskazania widoku obowiązuje domyślny widok sesji. |
+| Zaznaczenie | `objects/<id>/…`, `airbox/…` lub `nodes/<id>`. Segmenty są kodowane osobno. Kolejne `selected` przechowują uporządkowany wybór wielu obiektów. |
+| Nawigacja | `context` wybiera zwykłą kartę wstążki. `ribbonBaseFor` oznacza ręczny powrót z karty kontekstowej wskazanego modułu do zwykłej karty. `left` wybiera widoczną kartę Explorera, `tree` drzewo zaznaczenia, `run` przebieg, `rev` rewizję sceny dla identyfikatorów pozycyjnych. |
+| Inspector | `right` wybiera panel, `tab` zakładkę, a powtarzalne `section` i `closed` zmieniają domyślne rozwinięcie sekcji. `drawer`, `plugin` i `tool` dotyczą Analyze i Live Charts. |
+| Wykresy | `chart` i `pane` wybierają kartę i panel Live Charts. `chartTab`, `chartSection` oraz `chartClosed` opisują niezależny Inspector wykresu. W Analyze `surface` i `analysisSplit` działają w granicach możliwości wtyczki. |
+| Panele | `dock`, `collapsed` i `hide` ustawiają dolną kartę oraz widoczność paneli. `split`, `placement`, `focus` i `reversed` opisują podział środkowego widoku. |
+
+`TabRouteSync` zapisuje zatwierdzoną zmianę miejsca przez `pushState`.
+Zmiany rozwinięcia, kanonizacja, zmiana nazwy i korekty celu używają
+`replaceState`. Parametry instancji API i diagnostyki pozostają w adresie.
+Jeśli niezapisany formularz blokuje Wstecz/Dalej, powrót do przyjętego
+indeksu historii zachowuje następne wpisy. F5 odświeża stronę z ostrzeżeniem
+przeglądarki przy niezapisanej edycji. Polecenie `study.run` nie ma skrótu
+klawiszowego. Użytkownik uruchamia je przyciskiem **Compute** lub przez
+**Study → Compute Study**.
+
+Odtwarzanie czeka na potwierdzenie sesji i dostępność danych. Nowsze żądanie
+zastępuje wcześniejsze. Brak sesji prowadzi do Home. Po zniknięciu gałęzi
+obiektu pozostaje jego jednoznaczny korzeń, a po zniknięciu obiektu wybór jest
+czyszczony. Niedostępna zakładka otwiera domyślną zakładkę panelu.
+Zawartość formularzy, poświadczenia, ścieżki plików, rozmiary kolumn i zakresy
+wykresów pozostają poza adresem. Kamera i warstwy używają bieżącego stanu sesji.
+Zasady innych instancji i starszych linków określa [ADR 0069](../../adr/0069-control-room-instance-tabs.md).
+
+### Karta Analyze i przewijanie Explorera
+
+Adres `/analyze/analyze-<id>` wskazuje niezależną kartę Analyze Studio.
+Nowe identyfikatory mają 128 losowych bitów. F5 przywraca kartę z
+`sessionStorage`, także dla starszych numerowanych kart. Wklejenie nowego
+adresu w osobnej karcie tej samej przeglądarki pozwala skopiować widok od
+otwartego właściciela przez `BroadcastChannel`. Obie strony muszą mieć to
+samo źródło strony, partycję pamięci przeglądarki, bazę API i przypięcie
+instancji. Dla źródeł danych wymagane jest też potwierdzenie tożsamości
+procesu API. Pusty widok działa podczas przerwy w dostępie do sesji.
+
+Kopia otrzymuje własny adres przez `replaceState`. Zachowuje moduł i panele.
+Uchwyty do lokalnej pamięci wyników pochodnych pozostają u właściciela.
+Brak odpowiedzi w ciągu 1,5 s, sprzeczne odpowiedzi, wyłączony kanał,
+przekroczenie limitu 256 Ki znaków albo zapełnienie listy kart prowadzą do
+Home. Późniejszy wybór użytkownika ma pierwszeństwo. Adres nie służy do
+przenoszenia połączeń zdalnych ani udostępniania danych innym osobom.
+
+Explorer w obrębie karty przeglądarki pamięta filtr sesji, rozwinięte
+gałęzie i pionową pozycję każdego drzewa. Po F5 z tym samym wyborem
+odtwarza przewinięcie również wtedy, gdy użytkownik przewinął zaznaczony
+wiersz poza ekran lub zwinął jego gałąź. Uwzględnia wiersze doładowane
+podczas startu. Jeśli drzewo jest krótsze, przeglądarka ogranicza pozycję
+do jego końca. Ręczne przewinięcie przerywa przywracanie. Wejście do
+innego węzła nadal rozwija ścieżkę i odsłania wybór. Pozycja, rozwinięcia
+i filtr nie wchodzą do adresu udostępnianego innym osobom.
+
+Przy pustej scenie bez siatki domyślny widok
+2D wyświetla wskazówkę o dodaniu obiektu i pomija pobieranie przekroju.
+Monitory, zapisane wyniki i błędy zasobów zachowują własną obsługę.
 
 ## 5. Context Switching
 

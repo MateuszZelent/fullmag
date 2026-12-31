@@ -218,7 +218,8 @@ assert docker_build_control.mirror_console(b"progress\\n") is False
         control.project = "fullmag-test"
         operation = {"logger": SimpleNamespace(stdin=_FailingLoggerStdin()), "receipt": {}}
         process = _ComposeProcess()
-        with patch.object(build_control.subprocess, "Popen", return_value=process):
+        with patch("docker_dev_host.container_settings", return_value={"FULLMAG_CONTAINER_ENGINE": "docker"}), \
+                patch.object(build_control.subprocess, "Popen", return_value=process):
             with self.assertRaisesRegex(OSError, "control-volume logger failed"):
                 control.build(operation, {}, "backend")
         self.assertTrue(operation["daemon_pending"])

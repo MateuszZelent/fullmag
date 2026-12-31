@@ -185,7 +185,7 @@ export function buildStatusBarMeshModel(
   if (meshRevision === null) {
     return {
       label: "Mesh revision unavailable",
-      shortLabel: "Mesh unknown",
+      shortLabel: "Mesh unavailable",
       state: "unknown",
       title,
     };
@@ -193,7 +193,7 @@ export function buildStatusBarMeshModel(
 
   if (sceneRevision && sourceSceneRevision && sceneRevision === sourceSceneRevision) {
     return {
-      label: `Mesh rev ${meshRevision} | build rev ${meshBuildRevision ?? "unknown"} | current`,
+      label: `Mesh rev ${meshRevision} | build rev ${meshBuildRevision ?? "—"} | current`,
       shortLabel: "Mesh ready",
       state: "current",
       title,
@@ -210,7 +210,7 @@ export function buildStatusBarMeshModel(
   }
 
   return {
-    label: `Mesh rev ${meshRevision} | provenance unknown`,
+    label: `Mesh rev ${meshRevision} | provenance unavailable`,
     shortLabel: `Mesh rev ${meshRevision}`,
     state: "unknown",
     title,
@@ -346,29 +346,38 @@ function compactPrecisionTokens(label: string): string {
     .replace(/\bsingle\b/gi, "f32");
 }
 
+export interface StatusBarAuthoredLaneReadback {
+  backend?: string | null;
+  device?: string | null;
+  precision?: string | null;
+}
+
 export function buildStatusBarEngineModel(
   run: StatusBarRunReadback | null | undefined,
   solverState?: string | null,
   userSolvePhase?: RuntimeUserSolvePhase | null,
   gpuReservation?: StatusBarGpuReservationReadback | null,
+  authoredLane?: StatusBarAuthoredLaneReadback | null,
 ): StatusBarEngineModel {
   const phase = userSolvePhase ?? null;
   const awaitingCompute = phase === "awaiting_user_solve";
   const reservedGpuShort = formatShortGpuBadge(gpuReservation?.gpu_name);
   if (!run) {
     if (phase) {
-      const baseDetail = phase === "preparing_model"
-        ? "Compute held until preparation is published"
-        : "explicit Compute required";
+      const baseDetail = awaitingCompute
+        ? "explicit Compute required"
+        : phase === "checking_compute" ? "Refreshing command status" : "Waiting for solver startup";
       return {
         awaitingCompute,
         detail: reservedGpuShort ? `${baseDetail} · ${reservedGpuShort} reserved` : baseDetail,
         label: formatRuntimeUserSolvePhaseLabel(phase),
         state: "pending",
         title: [
-          phase === "preparing_model"
-            ? "The runtime reported accepted_preparation_pending. Compute stays held until the prepared model is published."
-            : "The model is materialized and the runtime waits for an explicit Compute. Nothing is solved automatically.",
+          awaitingCompute
+            ? "The model is materialized and the runtime waits for an explicit Compute. Nothing is solved automatically."
+            : phase === "checking_compute"
+              ? "Waiting for the current command queue."
+              : "The model is being prepared. Follow the request in Operations.",
           ...(gpuReservation?.gpu_uuid
             ? [`reserved_gpu=${gpuReservation.gpu_name ?? gpuReservation.gpu_uuid} (${gpuReservation.gpu_uuid})`]
             : []),
@@ -424,30 +433,60 @@ export function buildStatusBarEngineModel(
   const fallback = normalizeFallback(run.resolved_fallback);
   const hasResolvedRuntime =
     Boolean(engineId) || Boolean(family) || Boolean(resolvedBackend) || Boolean(resolvedDevice);
-  const tokens: ExecutionIntentTokens = {
-    requestedBackend,
-    requestedDevice,
-    requestedPrecision,
-    resolvedBackend,
-    resolvedDevice,
-    resolvedPrecision,
-  };
-  const mismatch = describeExecutionMismatch(tokens);
+  const isActivelyRunning = solverState?.trim().toLowerCase() === "running";
+  const authoredDevice = normalizeToken(authoredLane?.device);
+  const authoredBackend = normalizeToken(authoredLane?.backend);
+  const authoredPrecision = normalizeToken(authoredLane?.precision);
+  const authoredDeviceDiffers =
+    !isActivelyRunning &&
+    authoredDevice !== null &&
+    !isAutoToken(authoredDevice) &&
+    resolvedDevice !== null &&
+    !sameToken(authoredDevice, resolvedDevice);
+  const effectiveBackend = authoredDeviceDiffers
+    ? (authoredBackend && !isAutoToken(authoredBackend) ? authoredBackend : resolvedBackend)
+    : resolvedBackend;
+  const effectiveDevice = authoredDeviceDiffers ? authoredDevice : resolvedDevice;
+  const effectivePrecision = authoredDeviceDiffers
+    ? (authoredPrecision ?? resolvedPrecision)
+    : resolvedPrecision;
+  const tokens: ExecutionIntentTokens = authoredDeviceDiffers
+    ? {
+        requestedBackend: effectiveBackend,
+        requestedDevice: effectiveDevice,
+        requestedPrecision: effectivePrecision,
+        resolvedBackend: effectiveBackend,
+        resolvedDevice: effectiveDevice,
+        resolvedPrecision: effectivePrecision,
+      }
+    : {
+        requestedBackend,
+        requestedDevice,
+        requestedPrecision,
+        resolvedBackend,
+        resolvedDevice,
+        resolvedPrecision,
+      };
+  const mismatch = authoredDeviceDiffers ? null : describeExecutionMismatch(tokens);
   const label = formatRequestedResolvedLabel(tokens, hasResolvedRuntime);
-  const baseExecutionDetail =
-    fallback?.detail ??
-    mismatch?.detail ??
-    engine?.detail ??
-    (family
-      ? humanizeToken(family)
-      : hasResolvedRuntime
-        ? "runtime resolved"
-        : pendingRuntimeDetail(requestedBackend, requestedDevice));
-  const gpuTag = resolvedGpuName
-    ? `${resolvedGpuName}${run.resolved_gpu_ordinal != null ? ` (#${run.resolved_gpu_ordinal})` : ""}`
-    : reservedGpuShort
-      ? `${reservedGpuShort} reserved`
-      : null;
+  const baseExecutionDetail = authoredDeviceDiffers
+    ? `Next run target (${resolvedDevice ? `previous run used ${resolvedDevice.toUpperCase()}` : "authored lane updated"})`
+    : (fallback?.detail ??
+      mismatch?.detail ??
+      engine?.detail ??
+      (family
+        ? humanizeToken(family)
+        : hasResolvedRuntime
+          ? "runtime resolved"
+          : pendingRuntimeDetail(requestedBackend, requestedDevice)));
+  const gpuTag =
+    effectiveDevice && sameToken(effectiveDevice, "cpu")
+      ? null
+      : resolvedGpuName
+        ? `${resolvedGpuName}${run.resolved_gpu_ordinal != null ? ` (#${run.resolved_gpu_ordinal})` : ""}`
+        : reservedGpuShort
+          ? `${reservedGpuShort} reserved`
+          : null;
   const executionDetail = gpuTag ? `${baseExecutionDetail} · ${gpuTag}` : baseExecutionDetail;
   const detail = phase
     ? `${formatRuntimeUserSolvePhaseLabel(phase)} · ${executionDetail}`

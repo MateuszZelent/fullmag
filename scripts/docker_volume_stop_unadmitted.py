@@ -624,24 +624,42 @@ def _runtime_control_volume_mount(
         raise _fail("backend runtime-control mount is not the expected writable named volume")
     host_config = actual_backend.get("HostConfig")
     host_mounts = host_config.get("Mounts") if isinstance(host_config, Mapping) else None
-    if not isinstance(host_mounts, list):
-        raise _fail("backend runtime-control HostConfig mount metadata is missing")
-    matching_host_mounts = [
-        item for item in host_mounts
-        if isinstance(item, Mapping) and item.get("Target") == "/opt/fullmag/runtime-control"
-    ]
-    if len(matching_host_mounts) != 1:
-        raise _fail("backend runtime-control HostConfig mount is ambiguous")
-    host_mount = matching_host_mounts[0]
-    options = host_mount.get("VolumeOptions")
-    if (
-        host_mount.get("Type") != "volume"
-        or host_mount.get("Source") != name
-        or not isinstance(options, Mapping)
-        or options.get("Subpath") != expected_subpath
-        or host_mount.get("ReadOnly") is True
-    ):
-        raise _fail("backend runtime-control mount does not prove the canonical subpath")
+    from docker_engine_inventory import current_engine, inspect_consumers
+    binding = current_engine()
+    if host_mounts is None and binding is not None and binding.engine == "podman":
+        # The compatibility API omits HostConfig.Mounts. Recheck the same
+        # incarnation via the native API before accepting the effective subpath.
+        identifier = actual_backend.get("Id")
+        started = actual_backend.get("State", {}).get("StartedAt")
+        if not started or not CONTAINER_ID_RE.fullmatch(str(identifier)):
+            raise _fail("incomplete Podman runtime-control identity")
+        fresh, = inspect_consumers(binding, ids=[identifier]).documents
+        target = "/opt/fullmag/runtime-control"
+        effective = [item for item in fresh["Mounts"] if item.get("Destination") == target
+                     or item.get("Destination", "").startswith(target + "/")]
+        if (fresh.get("Id") != identifier or fresh.get("Image") != actual_backend.get("Image")
+                or fresh.get("State", {}).get("StartedAt") != started or effective != [mount]
+                or mount.get("SubPath") != expected_subpath):
+            raise _fail("Podman runtime-control mount does not prove the canonical subpath and incarnation")
+    else:
+        if not isinstance(host_mounts, list):
+            raise _fail("backend runtime-control HostConfig mount metadata is missing")
+        matching_host_mounts = [
+            item for item in host_mounts
+            if isinstance(item, Mapping) and item.get("Target") == "/opt/fullmag/runtime-control"
+        ]
+        if len(matching_host_mounts) != 1:
+            raise _fail("backend runtime-control HostConfig mount is ambiguous")
+        host_mount = matching_host_mounts[0]
+        options = host_mount.get("VolumeOptions")
+        if (
+            host_mount.get("Type") != "volume"
+            or host_mount.get("Source") != name
+            or not isinstance(options, Mapping)
+            or options.get("Subpath") != expected_subpath
+            or host_mount.get("ReadOnly") is True
+        ):
+            raise _fail("backend runtime-control mount does not prove the canonical subpath")
     documents = json.loads(docker_capture("volume", "inspect", name).stdout)
     if len(documents) != 1:
         raise _fail("runtime-control volume inspection is ambiguous")

@@ -69,18 +69,27 @@ class HistoryStorageTests(unittest.TestCase):
         self.assert_archive()
         self.assertFalse(self.source.exists())
 
-    def test_full_pool_frees_one_slot_without_changing_admission_limit(self):
-        for index in range(63):
+    def test_oversized_pool_cannot_be_archived(self):
+        from docker_build_control import MAX_ACTIVATION_ATTEMPTS
+        for index in range(MAX_ACTIVATION_ATTEMPTS):
             (self.attempts / f"{index:032x}").mkdir()
-        from docker_build_control import BuildControl
+        with self.assertRaisesRegex(policy.HistoryError, "pool identity"):
+            self.plan()
+        self.assertTrue(self.source.exists())
+
+    def test_full_pool_frees_one_slot_without_changing_admission_limit(self):
+        from docker_build_control import BuildControl, MAX_ACTIVATION_ATTEMPTS
+        for index in range(MAX_ACTIVATION_ATTEMPTS - 1):
+            (self.attempts / f"{index:032x}").mkdir()
         control = object.__new__(BuildControl)
         control.namespace = ""
         next_token = "d" * 32
         script = control.operation_script("activation", next_token).replace("/control", str(self.root))
-        before = subprocess.run(["bash", "-euo", "pipefail", "-c", script], input=b"", capture_output=True)
+        before = subprocess.run(["bash", "-euo", "pipefail", "-c", script], input=b"", capture_output=True, timeout=5)
         self.assertNotEqual(before.returncode, 0)
+        self.assertIn(f"Activation attempt limit ({MAX_ACTIVATION_ATTEMPTS}) reached".encode(), before.stdout)
         self.assertFalse((self.root / "active").exists())
-        self.assertEqual(len(list(self.attempts.iterdir())), 64)
+        self.assertEqual(len(list(self.attempts.iterdir())), MAX_ACTIVATION_ATTEMPTS)
         receipt = self.apply(self.plan())
         self.assertEqual(receipt["attempts"], [TOKEN])
         self.assert_archive()
@@ -92,6 +101,7 @@ class HistoryStorageTests(unittest.TestCase):
             self.assertEqual(process.stdout.readline(), b"LOGGED\n")
             (self.attempts / next_token / "terminal.json").write_bytes(b"{}\n")
             self.assertEqual(process.wait(timeout=5), 0)
+            self.assertEqual(len(list(self.attempts.iterdir())), MAX_ACTIVATION_ATTEMPTS)
             self.assertFalse((self.root / "active").exists())
         finally:
             if process.poll() is None:

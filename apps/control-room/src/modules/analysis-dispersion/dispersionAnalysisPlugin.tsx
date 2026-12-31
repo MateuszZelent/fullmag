@@ -7,6 +7,9 @@ import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
   findCatalogRunForSource,
+  selectActiveInstance,
+  spectrumViewInput,
+  useAnalyzeWorkspaceSelector,
   useAnalysisContextSelector,
   useAnalysisContextStore,
   useAnalysisRunCatalogSelector,
@@ -22,15 +25,18 @@ import {
   ParametricModeWorkbench,
   resolveActiveParametricCubeDatasetId,
 } from "@/modules/analysis-parametric/public";
+import { ParentSpectrumWorkspace } from "@/shared/analysis/ParentSpectrumWorkspace";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { BlochDispersionBandCard } from "./components/BlochDispersionBandCard";
+import { FdmBlochWorkbench } from "./components/FdmBlochWorkbench";
 import { Dispersion1DCutCard } from "./components/Dispersion1DCutCard";
 import { Dispersion3DCanvas } from "./components/Dispersion3DCanvas";
 import { DispersionLeftPanel } from "./components/DispersionLeftPanel";
 import { DISPERSION_RIGHT_TOOL_PANELS } from "./components/DispersionRightToolPanels";
 import { FourierDispersionSpectrumCard } from "./components/FourierDispersionSpectrumCard";
 import { Ifc2DCanvas } from "./components/Ifc2DCanvas";
+import { ParentDispersionView } from "./components/ParentDispersionView";
 import {
   getDefaultFourierDispersionHeatmap,
   formatScientificNumber,
@@ -45,20 +51,27 @@ const COMPACT_PLOT_OPTIONS = [
   { label: "2D IFC", value: "ifc" },
 ] as const;
 
-function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
+function SourceSyncController(): JSX.Element | null {
+  const hasParent = useAnalyzeWorkspaceSelector((state) => {
+    const active = selectActiveInstance(state);
+    return active?.moduleId === "analysis.dispersion" && (!active.sourceId || !!spectrumViewInput(active));
+  });
+  return hasParent ? null : <DispersionSyncController />;
+}
+
+function DispersionCenterWorkspace({ instanceId }: AnalyzeModuleWorkspaceProps): JSX.Element {
+  if (instanceId === undefined) return <DispersionSourceWorkspace />;
+  return (
+    <ParentSpectrumWorkspace moduleId="analysis.dispersion" instanceId={instanceId} view={ParentDispersionView}>
+      <DispersionSourceWorkspace />
+    </ParentSpectrumWorkspace>
+  );
+}
+
+function DispersionSourceWorkspace(): JSX.Element {
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
-  const analysisContext = useAnalysisContextStore();
-  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
-  const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
-  const parametricCubeDatasetId = useAnalysisContextSelector(
-    (s) => s.parametricCubeDatasetId ?? null,
-  );
-  const focus = useAnalysisContextSelector((s) => s.focus);
-  const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
-  const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice);
-  const analyticOnlyNoticeMessage = useAnalysisContextSelector((s) => s.analyticOnlyNoticeMessage);
   const activeSessionScopeKey = useSyncExternalStore(
     useCallback(
       (cb) =>
@@ -70,6 +83,38 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
     useCallback(() => null, []),
   );
+  return (
+    <div
+      className="fm-analysis-plots"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--fm-space-3)",
+        minInlineSize: 0,
+        scrollbarGutter: "stable",
+        overscrollBehavior: "contain",
+      }}
+    >
+      <FdmBlochWorkbench api={kernelApi} source={activeSource} scope={activeSessionScopeKey}>
+        <DispersionSourcePlots activeSessionScopeKey={activeSessionScopeKey} />
+      </FdmBlochWorkbench>
+    </div>
+  );
+}
+
+function DispersionSourcePlots({ activeSessionScopeKey }: { activeSessionScopeKey: string | null }) {
+  const kernelApi = useContext(KernelContext)?.api;
+  const analysisContext = useAnalysisContextStore();
+  const derivedRegistry = useDerivedDatasetRegistry();
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const parametricCubeDatasetId = useAnalysisContextSelector(
+    (s) => s.parametricCubeDatasetId ?? null,
+  );
+  const focus = useAnalysisContextSelector((s) => s.focus);
+  const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice);
+  const analyticOnlyNoticeMessage = useAnalysisContextSelector((s) => s.analyticOnlyNoticeMessage);
   const [registryRev, setRegistryRev] = useState(0);
   const {
     nativeFourierSpectrum, nativeBlochDispersion, windowCompleteness, sourceKey,
@@ -194,17 +239,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       : null;
 
   return (
-    <div
-      className="fm-analysis-plots"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: "var(--fm-space-3)",
-        minInlineSize: 0,
-        scrollbarGutter: "stable",
-        overscrollBehavior: "contain",
-      }}
-    >
+    <>
       <ModalPublicationStatusBanner
         moduleTitle="Dispersion"
         catalogRun={activeCatalogRun}
@@ -323,7 +358,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         analyticBadgeLabel={analyticBadgeOverride}
         plotSourceKey={sourceKey ?? activeSource?.id ?? null}
       />
-    </div>
+    </>
   );
 }
 
@@ -345,7 +380,7 @@ export const dispersionAnalysisPlugin: AnalyzeModulePlugin = {
   supportsBatchFolder: true,
   LeftPanel: DispersionLeftPanel,
   CenterWorkspace: DispersionCenterWorkspace,
-  SyncController: DispersionSyncController,
+  SyncController: SourceSyncController,
   RightToolPanels: DISPERSION_RIGHT_TOOL_PANELS,
   spatialCapabilities: {
     supports2D: true,

@@ -45,31 +45,38 @@ def test_capability_accepts_nearest_only_with_the_existing_floquet_guards() -> N
         "fn native_cpu_modal_floquet_target_supported",
         "explicit Floquet target predicate",
     )
-    require(
-        capability,
-        "EigenTargetIR::FrequencyWindow { .. } => true",
-        "frequency-window target alternative",
-    )
-    require(
-        capability,
+    targets = capability.split("fn native_cpu_modal_floquet_target_supported(", 1)[1].split("\n}", 1)[0]
+    for guard in (
+        "EigenTargetIR::FrequencyWindow",
+        "frequency_min_hz.is_finite()",
+        "frequency_max_hz.is_finite()",
+        "*frequency_min_hz >= 0.0",
+        "*frequency_max_hz > *frequency_min_hz",
+        "EigenTargetIR::Nearest { frequency_hz }",
         "frequency_hz.is_finite() && *frequency_hz > 0.0",
-        "finite positive nearest target guard",
-    )
+        "EigenTargetIR::Lowest => false",
+    ):
+        require(targets, guard, f"CPU Floquet target guard {guard}")
+    route = capability.split("fn native_cpu_modal_window_has_floquet_dynamic_demag_path(", 1)[1].split("\n}", 1)[0]
     for guard in (
         "plan.enable_demag",
         "plan.operator.include_demag",
-        "EigenOperatorIR::Full2x2",
-        "EigenDampingPolicyIR::Ignore",
+        "plan.operator.kind.is_fem_full_tangent()",
+        "native_cpu_modal_floquet_target_supported(&plan.target)",
         "SpinWaveBoundaryKindIR::Floquet",
         "FemDomainMeshModeIR::SharedDomainMeshWithAir",
         "demag_realization",
         "native_shared_domain_mesh_metadata_valid(plan)",
-        "periodic_domain_pair_stats",
-        "pair_stats.magnetic_pair_count > 0",
-        "pair_stats.airbox_pair_count > 0",
-        "GAMMA_K_TOLERANCE_RAD_PER_M",
+        "native_floquet_pair_sets_match(plan, true)",
+        "eigen_policy_floquet_phase_is_nontrivial(plan)",
     ):
-        require(capability, guard, f"Floquet capability guard {guard}")
+        require(route, guard, f"Floquet capability guard {guard}")
+    continuation = read("crates/fullmag-runner/src/fem/eigen_bdmm.rs").split(
+        "fn continuation_eligible(", 1
+    )[1].split("\n}", 1)[0]
+    for guard in ("EigenOperatorIR::Bdmm", "EigenTargetIR::FrequencyWindow", "EigenDampingPolicyIR::Ignore"):
+        require(continuation, guard, f"BDMM-only continuation guard {guard}")
+    assert "EigenTargetIR::Nearest" not in continuation
     require(
         capability,
         'production_cpu_modal_unsupported_floquet_target',
@@ -82,10 +89,7 @@ def test_planner_accepts_nearest_only_when_the_native_target_is_supported() -> N
     helper_start = planner.index(
         "fn floquet_airbox_dynamic_demag_target_supported("
     )
-    helper_end = planner.index(
-        "/// Return whether the narrow, production-owned nonzero-k Floquet demag lane",
-        helper_start,
-    )
+    helper_end = planner.index("\n}", helper_start)
     helper = planner[helper_start:helper_end]
     for needle in (
         "EigenTargetIR::FrequencyWindow",
@@ -98,10 +102,7 @@ def test_planner_accepts_nearest_only_when_the_native_target_is_supported() -> N
     path_start = planner.index(
         "fn floquet_airbox_dynamic_demag_cpu_plan_supported("
     )
-    path_end = planner.index(
-        "/// Keep the planner boundary aligned with the local terms",
-        path_start,
-    )
+    path_end = planner.index("\n}", path_start)
     capability = planner[path_start:path_end]
     require(
         capability,

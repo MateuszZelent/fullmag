@@ -8,7 +8,7 @@
 //! separate native consent of `script_run`. All behaviour lives in plain
 //! functions so it is testable without an `AppHandle`.
 
-use crate::commands::{AppConfig, LocalComputeOperatorCapability, LocalWindowBridgeRegistry};
+use crate::commands::{AppConfigState, LocalComputeOperatorCapability, LocalWindowBridgeRegistry};
 use crate::workspace_commands::{self, WorkspaceHost, WorkspaceItem};
 use fullmag_workspace::{
     now_rfc3339, Actor, EventKind, ItemKind, RecordEvent, Workspace, MAX_SCRIPT_BYTES,
@@ -699,7 +699,7 @@ pub async fn script_save_and_bind(
     app: AppHandle,
     window: WebviewWindow,
     workspace: State<'_, WorkspaceHost>,
-    config: State<'_, AppConfig>,
+    config: State<'_, AppConfigState>,
     operator_cap: State<'_, LocalComputeOperatorCapability>,
     bridge_registry: State<'_, LocalWindowBridgeRegistry>,
     request: ScriptSaveAndBindRequest,
@@ -720,8 +720,11 @@ pub async fn script_save_and_bind(
     let chosen = picked
         .into_path()
         .map_err(|_| "the chosen path is not available on this platform".to_string())?;
-    let api_base = config.api_base.clone();
-    let operator_pin = operator_cap.0.clone();
+    let api_base = config
+        .get()
+        .ok_or_else(|| "Application configuration is not ready yet".to_string())?
+        .api_base;
+    let operator_pin = operator_cap.get();
     let window_bootstrap = bridge_registry.get(window.label());
     let bridge_bearer = bridge_bearer_header_for_api_base(window_bootstrap.as_ref(), &api_base);
     let session_scope_key = prepared.session_scope_key.clone();

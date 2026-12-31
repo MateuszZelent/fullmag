@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
+import re
 import time
 
 from docker_build_control import BuildControlError, canonical, compose_capture, docker_capture
+from docker_dev_host import compose_service_logging, container_engine
 
 PROFILE = "docker-backend-v1"
 ROOT = "/opt/fullmag/worker-cgroup"
@@ -78,6 +81,28 @@ def stage_helper(control, operation, document, selected):
     staged = {"relative": helper_relative, "sha256": helper_sha}
     operation["_staged_worker_cgroup_helper"] = staged
     return staged
+
+
+def _podman_cgroup_binding(pid, container):
+    if type(pid) is not int or pid < 2 or not re.fullmatch(r"[a-f0-9]{64}", container):
+        raise BuildControlError("Podman cgroup binding requires the exact backend PID and ID")
+    membership = Path(f"/proc/{pid}/cgroup").read_text().strip()
+    if not membership.startswith("0::/") or "\n" in membership:
+        raise BuildControlError("Podman backend does not have unified cgroup membership")
+    relative = PurePosixPath(membership[3:])
+    if (str(relative) != membership[3:] or ".." in relative.parts
+            or relative.name not in {container, f"libpod-{container}.scope"}):
+        raise BuildControlError("Podman backend cgroup membership does not identify its container")
+    root = Path("/sys/fs/cgroup") / relative.relative_to("/")
+    info = root.stat()
+    if root.resolve(strict=True) != root or not root.is_dir() or info.st_uid != os.getuid():
+        raise BuildControlError("Podman backend cgroup is not owned by the rootless operator")
+    namespace = os.readlink("/proc/self/ns/cgroup")
+    return root, {
+        "FULLMAG_CGROUP_PODMAN_NAMESPACE": namespace,
+        "FULLMAG_CGROUP_PODMAN_PATH": str(relative),
+        "FULLMAG_CGROUP_PODMAN_ROOT_ID": f"{info.st_dev}:{info.st_ino}",
+    }
 
 
 def ensure_delegation(control, operation, document, backend_id, image, selected):
@@ -163,8 +188,15 @@ def ensure_delegation(control, operation, document, backend_id, image, selected)
             {"type": "volume", "source": "build-control", "target": "/control",
              "volume": {"nocopy": True, "subpath": control.subpath("runtime-control/worker-cgroup")}},
         ],
-        "logging": {"driver": "local", "options": {"max-size": "10m", "max-file": "3"}},
+        "logging": compose_service_logging(),
     }
+    if container_engine() == "podman":
+        root, pins = _podman_cgroup_binding(observed["State"]["Pid"], backend_id)
+        service["environment"].update(pins)
+        service["volumes"].append({
+            "type": "bind", "source": str(root), "target": "/fullmag-cgroup-root",
+            "bind": {"create_host_path": False},
+        })
     spec = {"name": control.project, "services": {"worker-cgroup-maintenance": service},
             "volumes": {"build-control": {"name": control.volume, "external": True}}}
     operation["receipt"]["worker_cgroup_helper"] = {"name": helper_name, "sha256": helper_sha, "state": "starting"}

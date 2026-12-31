@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { onDesktopReturn } from "./desktopReturn";
 import { canUseLocalDesktopFs } from "@/kernel/runtime/runtimeContext";
 import { useOptionalRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
 
@@ -40,37 +41,45 @@ export function useRecentIndex(): RecentIndexController {
   );
   const [rebuilding, setRebuilding] = useState(false);
   const [announcement, setAnnouncement] = useState("");
-  const alive = useRef(true);
-
-  useEffect(() => {
-    alive.current = true;
-    if (desktopBlocked) {
-      return () => {
-        alive.current = false;
-      };
-    }
-    void readRecentIndex().then((next) => {
-      if (alive.current) setState(next);
-    });
-    return () => {
-      alive.current = false;
-    };
-  }, [desktopBlocked]);
+  const generation = useRef(0);
+  const rebuildGeneration = useRef(0);
+  const lastRead = useRef(0);
 
   const refresh = useCallback(async () => {
     if (desktopBlocked) return;
+    const mine = ++generation.current;
+    lastRead.current = Date.now();
     const next = await readRecentIndex();
-    if (alive.current) setState(next);
+    if (generation.current === mine) setState(next);
   }, [desktopBlocked]);
+
+  useEffect(() => {
+    if (desktopBlocked) return;
+    void refresh();
+    const requests = generation;
+    const scans = rebuildGeneration;
+    const stop = onDesktopReturn(refresh, () => lastRead.current);
+    return () => {
+      requests.current++;
+      scans.current++;
+      setRebuilding(false);
+      setAnnouncement("");
+      setState({ kind: "unavailable" });
+      stop();
+    };
+  }, [desktopBlocked, refresh]);
 
   const rebuild = useCallback(async () => {
     if (desktopBlocked) return;
+    const mine = ++generation.current;
+    const scan = ++rebuildGeneration.current;
     setRebuilding(true);
-    setAnnouncement("Rebuilding the project index.");
+    setAnnouncement("");
     const next = await rebuildRecentIndex();
-    if (!alive.current) return;
-    setState(next);
+    if (scan !== rebuildGeneration.current) return;
     setRebuilding(false);
+    if (mine !== generation.current) return;
+    setState(next);
     setAnnouncement(
       next.kind === "ready"
         ? `Index rebuilt: ${next.index.entries.length} projects.`
@@ -82,8 +91,9 @@ export function useRecentIndex(): RecentIndexController {
 
   const mutate = useCallback(async (run: () => Promise<RecentIndexState>, failure: string) => {
     if (desktopBlocked) return;
+    const mine = ++generation.current;
     const next = await run();
-    if (!alive.current) return;
+    if (mine !== generation.current) return;
     if (next.kind === "ready" || next.kind === "empty") setState(next);
     else setAnnouncement(next.kind === "error" ? `${failure}: ${next.message}` : failure);
   }, [desktopBlocked]);
@@ -100,5 +110,10 @@ export function useRecentIndex(): RecentIndexController {
     [mutate],
   );
 
-  return { state, rebuilding, announcement, refresh, rebuild, pin, forget };
+  return {
+    state: desktopBlocked ? { kind: "unavailable" } : state,
+    rebuilding: !desktopBlocked && rebuilding,
+    announcement: desktopBlocked ? "" : rebuilding ? "Rebuilding the project index." : announcement,
+    refresh, rebuild, pin, forget,
+  };
 }

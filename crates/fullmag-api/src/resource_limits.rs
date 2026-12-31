@@ -9,6 +9,7 @@ use utoipa::ToSchema;
 pub(crate) const POLICY_KEY: &str = "workspace.resource_limits.v1";
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+pub(crate) const MAX_RESULT_ARTIFACT_BYTES: u64 = 64 * MIB;
 // JSON numbers must round-trip losslessly through the generated browser client.
 const MAX_SAFE_NUMBER: u64 = (1 << 53) - 1;
 pub(crate) const DISK_SCRIPT_IMPORT_MAX_BYTES: u64 = 8 * MIB;

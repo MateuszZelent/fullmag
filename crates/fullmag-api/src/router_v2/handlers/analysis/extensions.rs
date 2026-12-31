@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,12 +24,14 @@ use crate::fem_slice_overlay::{
     collect_fem_slice_overlay, FemSliceOverlayInput, SliceOverlayPoint,
 };
 use crate::field_slice::{resolve_slice_query, FemField, FieldSliceQuery, SlicePlane};
+use crate::router_v2::handlers::analysis::sessionless_data::resolve_run_or_folder_artifact_dir;
 use crate::router_v2::handlers::data::field_resolution::is_fdm_snapshot;
 use crate::router_v2::handlers::data::resolved_vector_field::{
     expand_compact_fem_node_values, resolve_topological_charge_magnetization,
     ResolvedFieldSourceKind, ResolvedObjectVectorField,
 };
 use crate::router_v2::handlers::sessions::status::{domain_generation_id, field_quantity_revision};
+use crate::schemas::analysis_sessionless::RunScopedFolderQuery;
 use crate::schemas::analysis_extensions::{
     MfmLiftScanRequest, MfmLiftScanResource, MfmLiftScanStatus, MfmTipSpecResource,
     TopologicalChargeExecutionProvenance as TopologicalChargeExecutionProvenanceV2,
@@ -2018,6 +2021,66 @@ fn resolve_scene_pbc_periods_and_images(
     ([px, py], images)
 }
 
+const MAX_SAVED_MFM_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+
+fn validate_mfm_scan_id(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_mfm_scan_id",
+            "scan_id must be a single safe identifier (ASCII alphanumeric, '-', '_', '.') without path separators or '..'",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn persist_mfm_lift_scan_atomic(
+    artifact_dir: &std::path::Path,
+    scan_id: &str,
+    resource: &MfmLiftScanResource,
+) -> Result<(), ApiError> {
+    let scans_dir = artifact_dir.join("analysis").join("mfm_lift_scans");
+    std::fs::create_dir_all(&scans_dir).map_err(|err| {
+        ApiError::internal(format!(
+            "failed to create MFM lift-scan directory '{}': {err}",
+            scans_dir.display()
+        ))
+    })?;
+    let payload = serde_json::to_vec_pretty(resource)
+        .map_err(|err| ApiError::internal(format!("failed to serialize MFM lift-scan: {err}")))?;
+    let final_path = scans_dir.join(format!("{scan_id}.json"));
+    let staging_path = scans_dir.join(format!(
+        ".{scan_id}.staging.{}.{}.json",
+        std::process::id(),
+        resource.computed_at_unix_ms
+    ));
+    if let Err(err) = std::fs::write(&staging_path, &payload) {
+        let _ = std::fs::remove_file(&staging_path);
+        return Err(ApiError::internal(format!(
+            "failed to stage MFM lift-scan '{}': {err}",
+            staging_path.display()
+        )));
+    }
+    if let Err(err) = std::fs::rename(&staging_path, &final_path) {
+        let _ = std::fs::remove_file(&staging_path);
+        return Err(ApiError::internal(format!(
+            "failed to atomically persist MFM lift-scan '{}': {err}",
+            final_path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Evaluate a dual-pass terrain-following MFM lift scan from the current session's
 /// authoritative FDM or FEM magnetization state (`eq-vdw-mfm-phase-signal`).
 #[utoipa::path(
@@ -2027,7 +2090,8 @@ fn resolve_scene_pbc_periods_and_images(
     responses(
         (status = 200, description = "Dual-pass terrain-following MFM lift-scan result", body = MfmLiftScanResource),
         (status = 400, description = "Invalid MFM tip/lift input or fail-closed collision"),
-        (status = 404, description = "No active live workspace or requested object not found")
+        (status = 404, description = "No active live workspace or requested object not found"),
+        (status = 409, description = "Persistence requested without an active run/session artifact directory")
     ),
     tag = "analysis"
 )]
@@ -2035,6 +2099,11 @@ pub async fn post_mfm_lift_scan(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MfmLiftScanRequest>,
 ) -> Result<Json<MfmLiftScanResource>, ApiError> {
+    let requested_scan_id = req
+        .scan_id
+        .as_deref()
+        .map(validate_mfm_scan_id)
+        .transpose()?;
     let tip_spec = MfmTipSpecResource {
         tip_moment_am2: req.tip_moment_am2,
         tip_moment_vector_am2: req.tip_moment_am2,
@@ -2139,6 +2208,8 @@ pub async fn post_mfm_lift_scan(
             field_revision: None,
             scene_revision,
             computed_at_unix_ms,
+            scan_id: None,
+            artifact_path: None,
             warnings: vec![
                 "No qualified live or materialized magnetization state is currently available for MFM evaluation.".to_string(),
             ],
@@ -2205,6 +2276,8 @@ pub async fn post_mfm_lift_scan(
                 field_revision: Some(field.field_revision),
                 scene_revision,
                 computed_at_unix_ms,
+                scan_id: None,
+                artifact_path: None,
                 warnings: vec![msg],
             }));
         }
@@ -2235,7 +2308,7 @@ pub async fn post_mfm_lift_scan(
         warnings.push("All extracted magnetic sources have zero dipole moment (paramagnetic or zero-Ms state).".to_string());
     }
 
-    Ok(Json(MfmLiftScanResource {
+    let mut resource = MfmLiftScanResource {
         schema_version: "mfm_lift_scan.v1".to_string(),
         status: MfmLiftScanStatus::Ready,
         object_id: resolved_object_id,
@@ -2263,8 +2336,160 @@ pub async fn post_mfm_lift_scan(
         field_revision: Some(field.field_revision),
         scene_revision,
         computed_at_unix_ms,
+        scan_id: None,
+        artifact_path: None,
         warnings,
-    }))
+    };
+
+    if req.persist_to_results {
+        let scan_id = requested_scan_id
+            .unwrap_or_else(|| format!("mfm-scan-{computed_at_unix_ms}"));
+        let artifact_dir = crate::session::current_artifact_dir(&snapshot)
+            .or_else(|| crate::router_v2::handlers::fs::snapshot_session_dir(&snapshot))
+            .ok_or_else(|| {
+                ApiError::conflict_with_code(
+                    "mfm_persistence_unavailable",
+                    "active session has no writable run or session artifact directory for MFM lift-scan persistence",
+                )
+            })?;
+        resource.scan_id = Some(scan_id.clone());
+        resource.artifact_path = Some(format!("analysis/mfm_lift_scans/{scan_id}.json"));
+        let resource_for_disk = resource.clone();
+        let scan_id_for_disk = scan_id.clone();
+        tokio::task::spawn_blocking(move || {
+            persist_mfm_lift_scan_atomic(&artifact_dir, &scan_id_for_disk, &resource_for_disk)
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("MFM persistence task failed: {err}")))??;
+    }
+
+    Ok(Json(resource))
+}
+
+/// Sessionless read of a previously persisted MFM lift-scan artifact by explicit `scan_id`
+/// without requiring an active live session or triggering simulation execution.
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/mfm-lift-scans/{scan_id}",
+    params(
+        ("run_id" = String, Path, description = "Saved run identifier or 'current'"),
+        ("scan_id" = String, Path, description = "Saved MFM lift-scan identifier"),
+        RunScopedFolderQuery
+    ),
+    responses(
+        (status = 200, description = "Persisted MFM lift-scan artifact", body = MfmLiftScanResource),
+        (status = 400, description = "Invalid scan_id"),
+        (status = 403, description = "MFM lift-scan artifact escapes run directory"),
+        (status = 404, description = "Saved run or MFM lift-scan artifact not found"),
+        (status = 409, description = "Saved MFM lift-scan artifact failed schema validation")
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_mfm_lift_scan(
+    State(state): State<Arc<AppState>>,
+    Path((run_id, scan_id)): Path<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<MfmLiftScanResource>, ApiError> {
+    let validated_scan_id = validate_mfm_scan_id(&scan_id)?;
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+
+    let run_id_for_err = run_id.clone();
+    let scan_id_for_read = validated_scan_id.clone();
+    let resource = tokio::task::spawn_blocking(move || -> Result<MfmLiftScanResource, ApiError> {
+        let canonical_root = std::fs::canonicalize(&artifact_dir).map_err(|err| {
+            ApiError::not_found_with_code(
+                "mfm_scan_not_found",
+                format!("saved run directory '{}' is unreadable: {err}", artifact_dir.display()),
+            )
+        })?;
+        let candidates = [
+            format!("analysis/mfm_lift_scans/{scan_id_for_read}.json"),
+            format!("mfm_lift_scans/{scan_id_for_read}.json"),
+        ];
+        for rel in candidates {
+            let candidate_path = artifact_dir.join(&rel);
+            if std::fs::symlink_metadata(&candidate_path).is_err() {
+                continue;
+            }
+            let canonical_file = std::fs::canonicalize(&candidate_path).map_err(|err| {
+                ApiError::not_found_with_code(
+                    "mfm_scan_not_found",
+                    format!("saved MFM lift-scan '{scan_id_for_read}' is unreadable: {err}"),
+                )
+            })?;
+            if !canonical_file.starts_with(&canonical_root) {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::FORBIDDEN,
+                    "path_outside_allowed_roots",
+                    format!(
+                        "MFM lift-scan artifact '{}' escapes saved run directory",
+                        candidate_path.display()
+                    ),
+                ));
+            }
+            let meta = std::fs::metadata(&canonical_file).map_err(|err| {
+                ApiError::not_found_with_code(
+                    "mfm_scan_not_found",
+                    format!("saved MFM lift-scan '{scan_id_for_read}' metadata failed: {err}"),
+                )
+            })?;
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() > MAX_SAVED_MFM_SCAN_BYTES {
+                return Err(ApiError::conflict_with_code(
+                    "invalid_mfm_scan_artifact",
+                    format!(
+                        "saved MFM lift-scan '{scan_id_for_read}' exceeds {MAX_SAVED_MFM_SCAN_BYTES} byte limit"
+                    ),
+                ));
+            }
+            let bytes = std::fs::read(&canonical_file).map_err(|err| {
+                ApiError::internal(format!(
+                    "failed to read saved MFM lift-scan '{scan_id_for_read}': {err}"
+                ))
+            })?;
+            let mut parsed: MfmLiftScanResource =
+                serde_json::from_slice(&bytes).map_err(|err| {
+                    ApiError::conflict_with_code(
+                        "invalid_mfm_scan_artifact",
+                        format!(
+                            "saved MFM lift-scan '{scan_id_for_read}' is not valid mfm_lift_scan.v1 JSON: {err}"
+                        ),
+                    )
+                })?;
+            if parsed.schema_version != "mfm_lift_scan.v1" {
+                return Err(ApiError::conflict_with_code(
+                    "invalid_mfm_scan_artifact",
+                    format!(
+                        "saved MFM lift-scan '{scan_id_for_read}' has unsupported schema_version '{}'",
+                        parsed.schema_version
+                    ),
+                ));
+            }
+            if parsed.scan_id.is_none() {
+                parsed.scan_id = Some(scan_id_for_read.clone());
+            }
+            if parsed.artifact_path.is_none() {
+                parsed.artifact_path = Some(rel);
+            }
+            return Ok(parsed);
+        }
+        Err(ApiError::not_found_with_code(
+            "mfm_scan_not_found",
+            format!("saved MFM lift-scan '{scan_id_for_read}' was not found in run '{run_id_for_err}'"),
+        ))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("MFM lift-scan read task failed: {err}")))??;
+
+    Ok(Json(resource))
 }
 
 #[cfg(test)]
@@ -2476,5 +2701,149 @@ use crate::analysis::topological_charge::{
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].code, "degenerate_support");
         assert_ne!(warnings[0].code, "insufficient_samples");
+    }
+
+    #[tokio::test]
+    async fn sessionless_mfm_lift_scan_reads_saved_artifact_by_id_without_live_session() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Request, StatusCode};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        assert!(super::validate_mfm_scan_id("scan-lift-30nm_v1.0").is_ok());
+        assert!(super::validate_mfm_scan_id("").is_err());
+        assert!(super::validate_mfm_scan_id("../evil").is_err());
+        assert!(super::validate_mfm_scan_id(".hidden").is_err());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run_dir = tmp.path().join("projects/proj-mfm/runs/run-mfm-01");
+        let scans_dir = run_dir.join("analysis/mfm_lift_scans");
+        std::fs::create_dir_all(&scans_dir).expect("create scans dir");
+
+        let saved_scan = super::MfmLiftScanResource {
+            schema_version: "mfm_lift_scan.v1".to_string(),
+            status: super::MfmLiftScanStatus::Ready,
+            object_id: Some("film".to_string()),
+            nx: 2,
+            ny: 1,
+            scan_points_m: vec![[0.0, 0.0, 40.0e-9], [10.0e-9, 0.0, 40.0e-9]],
+            hz_apm: vec![1200.0, -800.0],
+            dhz_dz: vec![-1.0e10, 0.5e10],
+            d2hz_dz2: vec![2.0e17, -1.2e17],
+            dfz_dz: vec![1.5e-5, -0.9e-5],
+            phase_rad: vec![0.0218166, -0.01309],
+            phase_deg: vec![1.25, -0.75],
+            lift_m: 30.0e-9,
+            top_surface_z_m: vec![10.0e-9, 10.0e-9],
+            tip_spec: super::MfmTipSpecResource {
+                tip_moment_am2: [0.0, 0.0, 1.0e-16],
+                tip_moment_vector_am2: [0.0, 0.0, 1.0e-16],
+                tip_monopole_am: 0.0,
+                cantilever_q_over_k: 1000.0,
+            },
+            pbc_periods_m: [None, None],
+            pbc_images: [0, 0],
+            source_kind: "fdm".to_string(),
+            source_count: 64,
+            active_source_count: 64,
+            phase_peak_to_peak_rad: 0.0349066,
+            phase_peak_to_peak_deg: 2.0,
+            min_clearance_m: 30.0e-9,
+            airbox_cross_check: None,
+            field_revision: Some(9),
+            scene_revision: Some(3),
+            computed_at_unix_ms: 1_700_000_000_000,
+            scan_id: Some("scan-lift-30nm".to_string()),
+            artifact_path: Some("analysis/mfm_lift_scans/scan-lift-30nm.json".to_string()),
+            warnings: Vec::new(),
+        };
+        super::persist_mfm_lift_scan_atomic(&run_dir, "scan-lift-30nm", &saved_scan)
+            .expect("atomic persist MFM scan");
+        std::fs::write(
+            scans_dir.join("corrupt-scan.json"),
+            br#"{"schema_version":"bad_schema.v99"}"#,
+        )
+        .expect("write corrupt scan");
+
+        let base = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut cloned = (*base).clone();
+        cloned.current_workspace_root = tmp.path().to_path_buf();
+        let state = Arc::new(cloned);
+        *state.current_live_state.write().await = None;
+        let app = crate::router_v2::build_v2_app(state);
+
+        // 1. Valid sessionless read by explicit scan_id returns 200 OK without live session
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-mfm-01/mfm-lift-scans/scan-lift-30nm?project_id=proj-mfm")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let parsed: super::MfmLiftScanResource = serde_json::from_slice(
+            &to_bytes(ok_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .expect("deserialize saved MFM scan");
+        assert_eq!(parsed.scan_id.as_deref(), Some("scan-lift-30nm"));
+        assert_eq!(parsed.lift_m, 30.0e-9);
+        assert_eq!(parsed.phase_deg, vec![1.25, -0.75]);
+        assert_eq!(parsed.status, super::MfmLiftScanStatus::Ready);
+
+        // 2. Missing scan_id fails closed with 404 mfm_scan_not_found
+        let missing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-mfm-01/mfm-lift-scans/does-not-exist?project_id=proj-mfm")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        let missing_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(missing_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(missing_json["code"], "mfm_scan_not_found");
+
+        // 3. Invalid scan_id fails closed with 400 invalid_mfm_scan_id
+        let bad_id_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-mfm-01/mfm-lift-scans/..bad?project_id=proj-mfm")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_id_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_id_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(bad_id_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_id_json["code"], "invalid_mfm_scan_id");
+
+        // 4. Corrupt / wrong-schema scan artifact fails closed with 409 invalid_mfm_scan_artifact
+        let corrupt_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-mfm-01/mfm-lift-scans/corrupt-scan?project_id=proj-mfm")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(corrupt_resp.status(), StatusCode::CONFLICT);
+        let corrupt_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(corrupt_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(corrupt_json["code"], "invalid_mfm_scan_artifact");
     }
 }

@@ -82,6 +82,8 @@ Kontur przecięty granicą próbki lub otworu otrzymuje flagę `edge_clipped` i 
 
 ### 2.4. Dokładne przecięcie czworościanów FEM `Tet4` P1 i geometria tub grubościowych 3D
 
+Dla przekroju FDM `midplane` bez jawnej współrzędnej ani indeksu wybierana jest istniejąca warstwa o indeksie `N // 2`, gdzie `N` jest liczbą warstw wzdłuż osi prostopadłej do przekroju. Przy parzystym `N` płaszczyzna środkowa leży na granicy dwóch komórek i wybierana jest warstwa po stronie większej współrzędnej kartezjańskiej. Środek warstwy o indeksie `k` leży w `origin + (k + 0.5) * cell_size`, w metrach. Jawna współrzędna wybiera komórkę przez `floor((coordinate - origin) / cell_size)` i musi leżeć w zakresie siatki w ścieżce live. Jawny indeks wybiera wskazaną warstwę. Do porównania live z archiwum należy przekazać ten sam indeks i te same parametry detekcji.
+
 Na regularnej siatce FDM płytka komórkowa $(I, J)$ należy do przekroju obiektu wyłącznie wtedy, gdy wszystkie jej cztery narożniki należą do maski danego `object_id`. Na niestrukturalnej siatce FEM `Tet4` P1 płaszczyzna przekroju $d(\mathbf{r}) = (\mathbf{r} - \mathbf{r}_0)\cdot\mathbf{n} = 0$ przecina czworościany właściciela `object_id` wzdłuż krawędzi $(\alpha, \beta)$ o przeciwnych znakach odległości podpisanej ($d_\alpha d_\beta \le 0$, $d_\alpha \neq d_\beta$). Punkt przecięcia i znormalizowana magnetyzacja na krawędzi są wyznaczane dokładną interpolacją barycentryczną P1 z deduplikacją współdzielonych krawędzi i zorientowaniem wielokąta (trójkąta lub podzielonego czworokąta) zgodnie z $\mathbf{n}$. Dla stosu przekrojów po współrzędnej grubościowej $z \in [z_{\min}, z_{\max}]$ ($L_z = z_{\max} - z_{\min} > 0$) powiązane rdzenie tworzą trójwymiarową tubę skyrmionową lub linię vorteksu charakteryzowaną wektorem pochylenia $\mathbf{t}_{\mathrm{tilt},i}$, maksymalnym ugięciem łukowym $B_{\mathrm{bow},i}$ względem cięciwy liniowej $\mathbf{R}_{\mathrm{lin},i}(z)$ oraz całkowitym skrętem śrubowości $\Delta\gamma_{\mathrm{twist},i}$:
 
 ```{math}
@@ -99,6 +101,9 @@ B_{\mathrm{bow},i} = \max_{z} \left\lVert \mathbf{R}_i(z) - \mathbf{R}_{\mathrm{
 
 Lokalny zanik detekcji pomiędzy dwiema płaszczyznami $z$ raportuje przerwę ciągłości przekroju, lecz nie jest automatycznie klasyfikowany jako fizyczny punkt Blocha bez pełnej trójwymiarowej weryfikacji objętościowej.
 
+Dla periodycznego przekroju FEM krawędzie na przeciwległych ścianach są łączone tylko wtedy, gdy ich końce pokrywają się po przesunięciu o zadany wektor okresu i zgadzają się wartości magnetyzacji. Niezgodny szew wymaga poprawienia siatki lub danych. Nie jest traktowany jako połączenie materiału. Cięcie i wykrywanie granic zachowują identyfikator obiektu.
+
+
 ### 2.5. Szycie szwów periodycznych (PBC), śledzenie 1-do-1, margines niejednoznaczności i prędkość przyczynowa
 
 Gdy metadane modelu deklarują periodyczność wzdłuż wektorów sieci $(\mathbf{L}_1, \mathbf{L}_2)$, graf sąsiedztwa segmentacji łączy komórki lub krawędzie przez szew periodyczny **przed** obliczeniem środka $\mathbf{R}_i$, eliminując sztuczne rozbicie jednego rdzenia na dwie połówki po przeciwnych stronach domeny. W kolejnych zaakceptowanych chwilach $t_{n-1} < t_n$ położenie rozwinięte $\mathbf{R}_i^{\mathrm{unw}}(t_n)$ akumuluje całkowite przesunięcia obrazu okresowego $(n_{1,i}, n_{2,i}) \in \mathbb{Z}^2$, a prędkość przyczynowa $\mathbf{v}_i(t_n)$ używa różnicy wstecznej (z wartością pustą `null` dla pierwszej próbki po luce `missing_frame`). Powiązanie aktywnych śladów $i$ z nowymi detekcjami $j$ minimalizuje macierz kosztu $C_{ij}$ metodą przypisania liniowego (algorytm węgierski) w obrębie bramki kinematycznej $\sigma_{\mathrm{gate}}$, z kontrolą marginesu niejednoznaczności $\Delta C_{\mathrm{amb},i}$ pomiędzy drugim najlepszym kosztem $C_{i,(2)}$ a kosztem wybranym $C_{i,(1)}$:
@@ -113,6 +118,8 @@ C_{ij} = \frac{\left\lVert \mathbf{R}_j^{\mathrm{cand}} - \hat{\mathbf{R}}_i\rig
 \qquad
 \Delta C_{\mathrm{amb},i} = C_{i,(2)} - C_{i,(1)}.
 ```
+
+Dla skośnej komórki okresowej wybierany jest obraz o najmniejszej odległości euklidesowej w bazie okresów. Zaokrąglenie każdej współrzędnej ułamkowej niezależnie może wskazać inny obraz. Remis najbliższych obrazów jest oznaczany jako niejednoznaczny. Gdy przemieszczenie pomiędzy zapisami przekracza zakres rozróżnialny przez PBC, sam wybór najbliższego obrazu nie pozwala odzyskać rzeczywistej liczby przejść przez domenę.
 
 Jeżeli $\Delta C_{\mathrm{amb},i} \le \tau_{\mathrm{amb}}$ (remis dwóch identycznych rdzeni po zbyt dużej przerwie czasowej), algorytm **nie wymusza** zachowania `track_id`, lecz zamyka bieżący segment z kodem `ambiguous`, rozpoczyna nowe segmenty i rejestruje zdarzenie w dzienniku (`birth`, `exit_roi`, `edge_escape`, `annihilation_candidate`, `polarity_switch`, `pair_creation`, `pair_annihilation`, `merged_detection`, `lost`). Potwierdzenie mechanizmu przełączenia rdzenia za pośrednictwem pary wir–antywir ($V\text{–}AV$, Van Waeyenberge et al. 2006; Gliga et al. 2010) wymaga czasowo rozdzielonej kreacji pary o zgodnych lokalnych wirowościach $W = +1, -1$ i sumarycznie zachowanym ładunku lokalnym przed anihilacją.
 
@@ -294,6 +301,39 @@ tracking_config_spec = {
 | `TextureDetectionConfig.iso_level` | `float` | `0.0` | $1$ | `-1.0 < iso_level < 1.0` | Poziom składowej normalnej $m_n$ definiujący zamknięty izokontur | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.textures.detection.iso_level` |
 | `TextureTrackingConfig.max_speed_m_per_s` | `float` | `500.0` | $\mathrm{m\,s^{-1}}$ | `max_speed_m_per_s > 0.0` | Maksymalna fizyczna prędkość rdzenia wyznaczająca promień bramki $\sigma_{\mathrm{gate}}$ | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.textures.tracking.max_speed_m_per_s` |
 | `TextureTrackingConfig.ambiguity_margin_min` | `float` | `0.20` | $1$ | `ambiguity_margin_min >= 0.0` | Minimalny margines kosztu $\Delta C_{\mathrm{amb}}$ dla zachowania `track_id` | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.textures.tracking.ambiguity_margin_min` |
+| `TextureMonitorConfig.min_abs_mz` | `float` | `0.5` | $1$ | Skończone, $0 \leq \text{min\_abs\_mz} \leq 1$ | Minimalna amplituda magnetyzacji normalnej w rdzeniu | FDM/FEM CPU/GPU (źródło), CPU (analiza) | `study.sampling.outputs[].texture_monitor.config.min_abs_mz` |
+| `TextureMonitorConfig.charge_threshold` | `float` | `0.25` | $1$ | Skończone, $0 < \text{charge\_threshold} \leq 2$ | Minimalny moduł ładunku basenu | FDM/FEM CPU/GPU (źródło), CPU (analiza) | `study.sampling.outputs[].texture_monitor.config.charge_threshold` |
+| `TextureMonitorConfig.max_cores` | `int albo None` | `None` | $1$ | Liczba całkowita co najmniej 1 lub `None` | Maksymalna liczba basenów przed parowaniem | FDM/FEM CPU/GPU (źródło), CPU (analiza) | `study.sampling.outputs[].texture_monitor.config.max_cores` |
+| `TextureMonitorConfig.power` | `float` | `4.0` | $1$ | Skończone i dodatnie | Wykładnik wagi dopasowania rdzenia wiru | FDM/FEM CPU/GPU (źródło), CPU (analiza) | `study.sampling.outputs[].texture_monitor.config.power` |
+
+Konfigurację monitora można przekazać do postprocessingu jako wynik `monitor.config.to_ir()` w argumencie `config`. `TextureConfigV1.from_dict` mapuje próg amplitudy na `min_core_abs_mn` i próg wiru `vortex_min_abs_mn`, próg ładunku na `min_local_charge`, a wykładnik na `vortex_weight_power`. Limit `max_cores` zachowuje baseny o największym module ładunku. Remisy rozstrzyga położenie rdzenia w porządku leksykograficznym. Wartość graniczna progu jest przyjmowana. Basen bez skończonego ładunku nie bierze udziału w wyborze. Jeżeli nie da się obliczyć ładunku całego przekroju, detektor zwraca wynik o nieidentyfikowalnej jakości bez detekcji. Ładunek odrzuconych basenów pozostaje w reszcie bilansu.
+
+Wykładnik `power` wpływa na wagi lokalnego dopasowania wiru i zastępczego centroidu. Dla skyrmionu środek nadal wynika z momentu ładunku. Podgląd FDM korzysta z pełnego detektora, gdy wybór progowy lub limit wymaga odrzucenia rdzeni. Konfiguracja live jest częścią checkpointu i jej zmiana przerywa kontynuację segmentu. Regresje wyboru i zgodności konfiguracji obejmuje `test_core_limit_rejects_missing_charge_and_breaks_ties_spatially` oraz `test_monitor_configuration_matches_replay_and_survives_checkpoint` w `packages/fullmag-py/tests/test_texture_live.py`.
+
+Poza warunkami periodycznymi można wykluczyć parę przed obliczeniem
+odległości, gdy leży poza oboma kwadratami opisanymi na bramkach
+wokół poprzedniego i przewidywanego położenia. Górna granica promienia
+uwzględnia największy wykryty rdzeń. Pary wewnątrz któregokolwiek
+kwadratu przechodzą zwykły test odległości. Dla PBC zawsze sprawdzamy
+obraz minimalny oraz niejednoznaczność przy połowie okresu. Sprawdza to
+`test_prediction_gate_preserves_distant_candidate_and_seams`.
+
+Na dużej nieperiodycznej siatce można przyspieszyć dział wodny, gdy
+trójkąt ma jednoznacznie najbliższy znacznik i istnieje ścieżka od jego
+rdzenia o ściśle rosnącej odległości od znacznika. Rdzenie mają niezmienne
+przypisanie. Każdy punkt takiej ścieżki trafia do kolejki z własnym
+minimalnym kluczem przed chwilą jego pobrania. Trójkąty nieobjęte dowodem
+są nadal rozpatrywane w kolejności priorytetowej. Zdarzenia na granicy
+obszarów potwierdzonych są wstawiane z pierwotnym kluczem odległości,
+indeksu basenu i trójkąta. Bliskie remisy pozostają w zwykłej kolejce.
+Przesunięcia obrazu oraz siatki periodyczne wymagają ogólnej procedury.
+Przypisane trójkąty są grupowane stabilnie według indeksu basenu,
+z zachowaniem rosnącego indeksu trójkąta. Pełne trójkąty wewnątrz
+konturu wchodzą bez przycinania do tych samych całek momentów. Dla
+większych zbiorów skończonych trójkątów przeciętych izokonturem
+interpolacja krawędzi jest wykonywana tablicowo. Zachowana jest kolejność
+podtrójkątów i skierowanych odcinków konturu. Małe zbiory oraz dane
+nieskończone korzystają z procedury skalarnej.
 
 ---
 
@@ -388,6 +428,9 @@ Włączenie analizy na istniejącym pliku `.zarr`/`.h5` lub włączenie nakładk
 (limitations)=
 ## 11. Ograniczenia
 
+- Wznowienie sprawdza konfigurację, geometrię i identyfikatory wszystkich zapisanych klatek. Zmiana zapisanej klatki wymaga nowej analizy. Publikacja wyniku zachowuje poprzedni poprawny zapis, jeśli zastąpienie się nie powiedzie.
+- Dane bez jawnego czasu fizycznego nie dostarczają prędkości w m/s. Wartości brakującego ładunku pozostają niedostępne. Korekta ręczna zachowuje detekcje i zapisuje historię; przy nakładających się śladach wymienia ich dalsze przypisania i przelicza prędkości. Zdarzenia objęte zmianą wymagają ponownej oceny.
+
 - W wersji v1 obliczenia detekcji, segmentacji i śledzenia wykonują się wyłącznie na CPU FP64 (`analysis_device = "cpu"`); żądanie `analysis_device = "gpu"` jest jawnie odrzucane bez cichego fallbacku.
 - Cięcie siatek niestrukturalnych jest zakwalifikowane na poziomie kontraktu dla elementów `Tet4` P1; elementy krzywoliniowe wyższego rzędu (`P2`) oraz automatyczna detekcja trójwymiarowych punktów Blocha wewnątrz objętości (poza przekrojami płaskimi) wymagają odrębnego kontraktu objętościowego.
 - Rekonstrukcja mechanizmu przełączenia $V\text{–}AV$ wymaga kroku zapisu $\Delta t_s \le 2\text{–}5\,\mathrm{ps}$; przy rzadszym próbkowaniu algorytm raportuje `polarity_switch` bez potwierdzenia pośredniej pary.
@@ -414,6 +457,13 @@ Włączenie analizy na istniejącym pliku `.zarr`/`.h5` lub włączenie nakładk
 
 | Plik | Symbol / Kotwica | Odpowiedzialność | Status |
 |---|---|---|---|
+| `crates/fullmag-api/src/analysis/live_texture_input.rs` | `resolve_fdm_layer` | Wybór istniejącej warstwy FDM w trybie środkowym i przy jawnej współrzędnej | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/sources.py` | `_build_fdm_support_metadata` | Archiwalny wybór warstwy i fizycznego środka komórki | Zaimplementowane |
+| `crates/fullmag-api/src/analysis/live_texture_input.rs` | `fdm_midplane_matches_archived_reader_for_even_and_odd_grids` | Regresja parzystych i nieparzystych siatek oraz jawnego wyboru | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/models.py` | `class TextureConfigV1` | Mapowanie i walidacja parametrów monitora oraz postprocessingu. | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/detectors.py` | `_qualify_core_candidates` | Progi i deterministyczny limit liczby basenów. | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/morphology.py` | `fit_vortex_core_subpixel` | Ważone dopasowanie i centroid zastępczy rdzenia wiru. | Zaimplementowane |
+| `packages/fullmag-py/tests/test_texture_live.py` | `test_core_limit_rejects_missing_charge_and_breaks_ties_spatially` | Regresja limitu, braku ładunku i remisów. | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/skyrmion.py` | `track_skyrmion` | Referencyjny moment ładunku ze znakiem na pojedynczej warstwie FDM (`fullmag.skyrmion.v1`) | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/vortex.py` | `extract_vortex_core_state` | Ekstrakcja stanu pojedynczego rdzenia vorteksu `(x_m, y_m, P, C, r_core)` | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/vortex_fit.py` | `track_vortex_core_subpixel` | Subpikselowe dopasowanie lokalnego profilu rdzenia vorteksu | Istnieje |
@@ -424,6 +474,11 @@ Włączenie analizy na istniejącym pliku `.zarr`/`.h5` lub włączenie nakładk
 | `crates/fullmag-ir/src/texture_monitor.rs` | `TextureMonitorIR` | Kanoniczna reprezentacja `OutputIR::TextureMonitor` w `ProblemIR` | Zaimplementowane |
 | `crates/fullmag-runner/src/texture_monitor.rs` | `TextureMonitorObserver` | Obserwator zaakceptowanych kroków z politykami `preview`, `tracks` i `replayable` | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/detectors.py` | `detect_textures` | Wielordzeniowa detekcja znaków topologicznych $(Q, W, P, C, \gamma_{\mathrm{hel}})$ i morfologii | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/segmentation.py` | `_expand_proven_nonperiodic_watershed` | Przypisanie jednoznacznych ścieżek przed uruchomieniem kolejki priorytetowej. | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/morphology.py` | `_clip_mixed_triangles` | Wspólne przycinanie trójkątów na granicy rdzenia z zachowaniem kierunku konturu. | Zaimplementowane |
+| `packages/fullmag-py/tests/test_texture_watershed_proof.py` | `test_certified_watershed_matches_priority_queue_on_ties_masks_and_disconnected_paths` | Porównanie z kolejką dla remisów, masek i rozłącznych składowych. | Zaimplementowane |
+| `packages/fullmag-py/tests/test_texture_morphology_batch.py` | `test_batched_mixed_triangles_match_scalar_clipping_and_direction` | Porównanie wierzchołków i kierunku konturu z pojedynczym przycięciem. | Zaimplementowane |
+| `packages/fullmag-py/tests/test_texture_tracking_gate_bounds.py` | `test_prediction_gate_preserves_distant_candidate_and_seams` | Kontrola przewidywanego położenia oraz niejednoznaczności na szwach. | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/segmentation.py` | `segment_texture_basins` | Segmentacja *watershed* ze śledzeniem obszaru nieprzypisanego i reszty $Q_{\mathrm{res}}$ | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/tracking.py` | `class TextureTracker` | Śledzenie wielordzeniowe 1-do-1 z bramkowaniem i marginesem niejednoznaczności $\Delta C_{\mathrm{amb}}$ | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/support.py` | `cut_fem_p1_plane` | Barycentryczne cięcie płaszczyznowe czworościanów FEM `Tet4` P1 po `object_id` | Zaimplementowane |

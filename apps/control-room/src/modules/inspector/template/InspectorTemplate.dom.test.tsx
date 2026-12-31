@@ -10,6 +10,12 @@ import {
   type TestElement,
   TestEvent,
 } from "@/kernel/layout/simulationPreparationTestDom.test-support";
+import {
+  DEFAULT_EXPLORER,
+  DEFAULT_INSPECTOR,
+  workspaceNavigation,
+  type InspectorLocation,
+} from "@/kernel/layout/workspaceNavigation";
 import { publishSelectionPath } from "@/kernel/selection/selectionPath";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import { PanelFrame } from "@/shared/ui/PanelFrame";
@@ -406,6 +412,116 @@ afterEach(() => {
 });
 
 describe("InspectorTemplate", () => {
+  it("restores selection tabs and only user section overrides without replacing the panel", () => {
+    const env = installSimulationPreparationTestDom();
+    Object.assign(env.document, { querySelector: () => null });
+    Object.assign(env.document.defaultView, {
+      getSelection: () => ({ anchorNode: null, anchorOffset: 0, focusNode: null, focusOffset: 0, rangeCount: 0 }),
+    });
+    restoreDom = env.restore;
+    const container = env.document.createElement("div");
+    env.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const navigation = workspaceNavigation({});
+    const initial = DEFAULT_INSPECTOR;
+    const saved = { ...initial, tab: "anisotropy", sections: ["dmi-sec"], closed: ["core-sec"] };
+    const restoreLocation = (inspector: InspectorLocation) => {
+      navigation.restore("session", { explorer: DEFAULT_EXPLORER, nodeId: BASE_SELECTION.nodeId, inspector });
+      return navigation.getSnapshot().restore!.id;
+    };
+    const location = () => navigation.getSnapshot().inspector;
+    navigation.finishExplorer(restoreLocation(saved), DEFAULT_EXPLORER);
+    let spec = createSampleSpec({ modeTabs: undefined, modeTabsPending: true });
+    function Panel({ selection }: { selection: Selection }) {
+      const controller = useInspectorSpecController(spec, selection, BASE_DRAFT);
+      return (
+        <InspectorTemplate
+          activeModeTabId={controller.activeModeTabId}
+          animationKey={controller.animationKey}
+          baseline={BASE_DRAFT}
+          dirtyFields={controller.dirtyFields}
+          draft={controller.draft}
+          invalidFields={controller.invalidFields}
+          selection={selection}
+          spec={spec}
+          touchedFields={controller.touchedFields}
+          onActiveModeTabChange={controller.setActiveModeTabId}
+          onFieldChange={controller.setField}
+          onFieldTouch={controller.touchField}
+          onRevertField={controller.revertField}
+        />
+      );
+    }
+    const renderPanel = (selection: Selection) => root.render(
+      <InspectorHostProvider value={{
+        descriptor: {
+          breadcrumbs: [], domain: "material", icon: "object", metadata: [],
+          ownerId: "material", status: null, tabs: [], title: "Material", typeLabel: "Material",
+        },
+        navigation,
+        focusDisabled: false,
+        onFocus: vi.fn(),
+        onSelectBreadcrumb: vi.fn(),
+        onToggleVisibility: vi.fn(),
+      }}>
+        <Panel selection={selection} />
+      </InspectorHostProvider>,
+    );
+    const panel = () => findElement(container, (el) => el.getAttribute("data-slot") === "inspector-root", "panel");
+    const section = (id: string) => findElement(container, (el) => el.getAttribute("data-section-id") === id, id);
+    const tab = (id: string) => findElement(container, (el) => el.getAttribute("data-value") === id, id);
+    const toggle = (id: string) => {
+      const trigger = findElement(section(id), (el) => el.getAttribute("data-slot") === "collapsible-trigger", id);
+      act(() => { trigger.click(); });
+    };
+
+    act(() => renderPanel(BASE_SELECTION));
+    expect(location()).toBe(saved);
+    spec = createSampleSpec();
+    act(() => renderPanel(BASE_SELECTION));
+    const original = panel();
+    expect(tab("anisotropy").getAttribute("data-state")).toBe("active");
+    expect(section("dmi-sec").getAttribute("data-state")).toBe("open");
+    expect(location()).toBe(saved);
+    act(() => { tab("core").click(); });
+    expect(location().tab).toBe("core");
+    expect(section("core-sec").getAttribute("data-state")).toBe("closed");
+    toggle("core-sec");
+    toggle("live-sec");
+    toggle("__details");
+    expect(location()).toEqual({ ...initial, tab: "core", sections: ["dmi-sec", "live-sec", "__details"] });
+    toggle("live-sec");
+    expect(location().sections).toEqual(["dmi-sec", "__details"]);
+    toggle("__details");
+    const menuAction = (name: string) => findElement(container,
+      (el) => el.getAttribute("role") === "menuitem" && el.textContent.includes(name), name);
+    act(() => { menuAction("Collapse all sections").click(); });
+    expect(location()).toMatchObject({ sections: [], closed: ["core-sec"] });
+    act(() => { menuAction("Expand all sections").click(); });
+    expect(location()).toMatchObject({ sections: ["dmi-sec", "live-sec"], closed: [] });
+
+    act(() => navigation.finishExplorer(restoreLocation(saved), DEFAULT_EXPLORER));
+    expect(tab("anisotropy").getAttribute("data-state")).toBe("active");
+    expect(section("dmi-sec").getAttribute("data-state")).toBe("open");
+    expect(section("__details").getAttribute("data-state")).toBe("closed");
+    expect(panel()).toBe(original);
+    act(() => {
+      navigation.selectionChanged();
+      renderPanel({ ...BASE_SELECTION, nodeId: "model:objects:disk:material", objectId: "disk" });
+    });
+    expect(tab("core").getAttribute("data-state")).toBe("active");
+    expect(section("core-sec").getAttribute("data-state")).toBe("open");
+    expect(section("live-sec").getAttribute("data-state")).toBe("closed");
+
+    const unknown = { ...initial, tab: "another-panel" };
+    act(() => { restoreLocation(unknown); });
+    expect(location().tab).toBe("another-panel");
+    act(() => navigation.finishExplorer(navigation.getSnapshot().restore!.id, DEFAULT_EXPLORER));
+    expect(location().tab).toBeNull();
+    expect(tab("core").getAttribute("data-state")).toBe("active");
+    act(() => root.unmount());
+  });
+
   it("sanitizes_forbidden_unknown_literals_and_caps_facts_at_four", () => {
     const rawFacts: InspectorFact[] = [
       { id: "f1", label: "Ms", value: "800 kA/m" },
@@ -1715,6 +1831,101 @@ describe("InspectorTemplate", () => {
       "python",
       "film.ms = 800000",
     );
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it("renders narrow-rail breadcrumb ellipsis dropdown with active crumb last and single check icon on appliedFlash (USER-RESPONSIVE-1)", () => {
+    const env = installSimulationPreparationTestDom();
+    restoreDom = env.restore;
+    const container = env.document.createElement("div");
+    env.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const onSelectNode = vi.fn();
+
+    act(() => {
+      root.render(
+        <InspectorTemplate
+          appliedFlash
+          appliedMessage="Applied"
+          baseline={BASE_DRAFT}
+          dirtyFields={new Set()}
+          draft={BASE_DRAFT}
+          invalidFields={new Map()}
+          selection={BASE_SELECTION}
+          spec={createSampleSpec({
+            header: {
+              breadcrumbs: [
+                {
+                  id: "study",
+                  label: "Study",
+                  selection: { kind: "model.root", label: "Study", nodeId: "model:session", objectId: null, ref: null },
+                },
+                {
+                  id: "objects",
+                  label: "Objects",
+                  selection: { kind: "objects.root", label: "Objects", nodeId: "model:objects", objectId: null, ref: null },
+                },
+                {
+                  id: "bucky",
+                  label: "mini_buckyball_csg",
+                  selection: { kind: "object.geometry", label: "mini_buckyball_csg", nodeId: "model:object:bucky", objectId: "bucky", ref: null },
+                },
+                { id: "mesh", label: "Mesh" },
+              ],
+            },
+          })}
+          touchedFields={new Set()}
+          onFieldChange={() => undefined}
+          onFieldTouch={() => undefined}
+          onRevertField={() => undefined}
+          onSelectNode={onSelectNode}
+        />,
+      );
+    });
+
+    // R-UI-1: middle crumbs marked for narrow collapse, ellipsis dropdown rendered before current :last-child crumb
+    const crumbItems = findElements(container, (el) =>
+      el.className.includes("fm-inspector__breadcrumb-item"),
+    );
+    expect(crumbItems.at(-1)?.getAttribute("data-breadcrumb-current")).toBe("true");
+    expect(crumbItems.at(-1)?.textContent.trim()).toBe("Mesh");
+    const middleCrumbs = crumbItems.filter(
+      (el) => el.getAttribute("data-breadcrumb-middle") === "true",
+    );
+    expect(middleCrumbs).toHaveLength(2);
+    const ellipsisBtn = findElement(
+      container,
+      (el) => el.getAttribute("aria-label") === "Show full breadcrumb path",
+      "breadcrumb ellipsis trigger",
+    );
+    expect(ellipsisBtn.className).toContain("fm-inspector__breadcrumb-ellipsis");
+
+    // Clicking an ancestor inside the collapsed ellipsis menu navigates cleanly
+    const objectsMenuItem = findElement(
+      container,
+      (el) => el.getAttribute("role") === "menuitem" && el.textContent.trim() === "Objects",
+      "collapsed Objects breadcrumb item",
+    );
+    act(() => {
+      objectsMenuItem.click();
+    });
+    expect(onSelectNode).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "objects.root", nodeId: "model:objects" }),
+    );
+
+    // R-UI-5: appliedFlash renders single check icon without duplicate commit dot
+    const appliedStatus = findElement(
+      container,
+      (el) => el.className.includes("fm-inspector__commit-status--applied"),
+      "applied commit status",
+    );
+    expect(
+      findElements(appliedStatus, (el) => el.className.includes("fm-inspector__commit-dot")),
+    ).toHaveLength(0);
+    expect(appliedStatus.textContent).toContain("Applied");
 
     act(() => {
       root.unmount();

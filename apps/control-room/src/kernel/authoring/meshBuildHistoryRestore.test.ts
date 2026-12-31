@@ -3,7 +3,7 @@ import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 import { SelectionController } from "../selection/SelectionController";
 import { normalizeMeshBuildHistory } from "@/shared/domain/mesh/meshBuildHistory";
-import { meshHistoryRestoreTarget, restoreMeshHistoryToDraft } from "./meshBuildHistoryRestore";
+import { meshHistoryRestoreTarget, restoreMeshHistoryToDraft, takePendingSharedDomainHistoryDraft } from "./meshBuildHistoryRestore";
 
 function setup(meshTarget = "object_mesh:film") {
   const bus = new EventBus<KernelEventMap>();
@@ -55,9 +55,55 @@ describe("mesh history restore navigation", () => {
     expect(receive).not.toHaveBeenCalled();
   });
 
-  it("does not reinterpret shared-domain solver settings as Airbox policy", () => {
-    const { entry } = setup("study_domain");
+  it("routes shared-domain-only snapshots to model:mesh:shared-domain instead of airbox", () => {
+    const { kernel, entry } = setup("study_domain");
     entry.canonicalPolicySnapshot = { shared_domain: { hmax: 1e-8 } };
-    expect(meshHistoryRestoreTarget(entry)).toBeNull();
+    expect(meshHistoryRestoreTarget(entry)).toBe("shared_domain");
+    restoreMeshHistoryToDraft(kernel, entry);
+    expect(kernel.selection.get().nodeId).toBe("model:mesh:shared-domain");
+    const receive = vi.fn();
+    kernel.bus.on("mesh:build-history-restore-requested", receive);
+    kernel.bus.emit("mesh:build-history-editor-ready", { target: "shared_domain" });
+    expect(receive).toHaveBeenCalledWith(
+      expect.objectContaining({
+        entryId: "build-a",
+        snapshot: { shared_domain: { hmax: 1e-8 } },
+      }),
+    );
+  });
+
+  it("stages both halves of a combined restore without writing policies", () => {
+    const { kernel, entry } = setup("study_domain");
+    const replacePolicy = vi.fn();
+    const scopedKernel = {
+      ...kernel,
+      api: { resourceCacheScope: "session-a", meshing: { sharedDomain: { replacePolicy } } },
+    };
+    entry.canonicalPolicySnapshot = {
+      shared_domain: { hmax: "1e-8", optimize: "Relocate3D" },
+      universe: { mode: "auto", padding: [8e-8, 8e-8, 8e-8] },
+    };
+    restoreMeshHistoryToDraft(scopedKernel as never, entry);
+    const receive = vi.fn();
+    kernel.bus.on("mesh:build-history-restore-requested", receive);
+    kernel.bus.emit("mesh:build-history-editor-ready", { target: "universe" });
+    expect(receive).toHaveBeenCalledOnce();
+    expect(replacePolicy).not.toHaveBeenCalled();
+    expect(takePendingSharedDomainHistoryDraft(scopedKernel as never)).toMatchObject({
+      entryId: "build-a", snapshot: entry.canonicalPolicySnapshot,
+    });
+    expect(takePendingSharedDomainHistoryDraft(scopedKernel as never)).toBeNull();
+  });
+
+  it("discards a pending draft after the API session changes", () => {
+    const { kernel, entry } = setup("study_domain");
+    entry.canonicalPolicySnapshot = { universe: {}, shared_domain: { hmax: 1e-8 } };
+    const scopedKernel = { ...kernel, api: { resourceCacheScope: "session-a" } };
+    restoreMeshHistoryToDraft(scopedKernel as never, entry);
+    kernel.bus.emit("mesh:build-history-editor-ready", { target: "universe" });
+    expect(takePendingSharedDomainHistoryDraft({
+      ...scopedKernel, api: { resourceCacheScope: "session-b" },
+    } as never)).toBeNull();
+    expect(takePendingSharedDomainHistoryDraft(scopedKernel as never)).toBeNull();
   });
 });

@@ -248,6 +248,86 @@ def bind_fdm_object_mask(
     return replace(support, support_id=new_id, active_mask=mask)
 
 
+def build_fem_support_triangulation(
+    support: TextureSupportV1, magnetization: NDArray[np.float64] | None = None,
+) -> SupportTriangulation:
+    """Build the cut-mesh graph, pairing translated boundary edges for explicit PBC."""
+    if support.discretization != "fem_p1" or support.vertices_uv_m is None or support.triangles is None:
+        raise UnsupportedGeometryError("FEM P1 support requires cut vertices and triangles")
+    uv = np.asarray(support.vertices_uv_m, dtype=np.float64)
+    tri = np.asarray(support.triangles, dtype=np.int64)
+    xyz = (np.asarray(support.vertices_xyz_m, dtype=np.float64)
+           if support.vertices_xyz_m is not None
+           else np.asarray([support.uv_to_xyz(float(u), float(v)) for u, v in uv]))
+    qual, edges, raw_adj = qualify_support_topology(len(uv), tri)
+    if not qual.is_manifold:
+        raise UnsupportedGeometryError("FEM P1 cut support is non-manifold")
+    corners = uv[tri]
+    areas = 0.5 * np.abs(
+        (corners[:, 1, 0] - corners[:, 0, 0]) * (corners[:, 2, 1] - corners[:, 0, 1])
+        - (corners[:, 1, 1] - corners[:, 0, 1]) * (corners[:, 2, 0] - corners[:, 0, 0])
+    )
+    neighbors = [[(nb, (0, 0)) for nb in row] for row in raw_adj]
+    edge_owner = {}
+    for ti, t in enumerate(tri):
+        for a, b in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+            edge_owner.setdefault(tuple(sorted((int(a), int(b)))), []).append(ti)
+    physical = {tuple(sorted(map(int, e))): tuple(map(int, e)) for e in edges}
+    if any(support.periodic_axes) and len(uv):
+        domain = PeriodicDomain2D.from_support(support)
+        scale = max(float(np.max(np.ptp(uv, axis=0))), 1e-30)
+        origin = np.min(uv, axis=0)
+        tol = scale * 1e-8
+        def point_key(point: NDArray[np.float64]) -> tuple[int, int]:
+            return tuple(np.rint((point - origin) / tol).astype(np.int64))  # type: ignore[return-value]
+        def edge_key(a: NDArray[np.float64], b: NDArray[np.float64]) -> tuple[Any, Any]:
+            return tuple(sorted((point_key(a), point_key(b))))  # type: ignore[return-value]
+        lookup = {edge_key(uv[a], uv[b]): (a, b) for a, b in physical.values()}
+        paired = set()
+        for key, (a, b) in list(physical.items()):
+            if key in paired:
+                continue
+            for axis, enabled in enumerate(support.periodic_axes):
+                if not enabled:
+                    continue
+                for sign in (-1, 1):
+                    shift = (sign, 0) if axis == 0 else (0, sign)
+                    delta = np.asarray(domain.shift_to_uv(shift))
+                    other = lookup.get(edge_key(uv[a] + delta, uv[b] + delta))
+                    if other is None:
+                        continue
+                    c, d = other
+                    okey = tuple(sorted((c, d)))
+                    if okey == key or okey in paired:
+                        continue
+                    if np.linalg.norm(uv[a] + delta - uv[c]) > tol:
+                        c, d = d, c
+                    if (np.linalg.norm(uv[a] + delta - uv[c]) > 2 * tol
+                            or np.linalg.norm(uv[b] + delta - uv[d]) > 2 * tol):
+                        continue
+                    if magnetization is not None and not np.allclose(
+                        magnetization[[a, b]], magnetization[[c, d]], atol=1e-6, rtol=1e-6
+                    ):
+                        raise UnsupportedGeometryError("Magnetization differs across a periodic FEM seam")
+                    i, j = edge_owner[key][0], edge_owner[okey][0]
+                    neighbors[i].append((j, (-shift[0], -shift[1])))
+                    neighbors[j].append((i, shift))
+                    paired.update((key, okey))
+        physical = {key: edge for key, edge in physical.items() if key not in paired}
+    b_edges = np.asarray(list(physical.values()), dtype=np.int64).reshape((-1, 2))
+    b_mask = np.zeros(len(tri), dtype=bool)
+    for key in physical:
+        b_mask[edge_owner[key]] = True
+    return SupportTriangulation(
+        support=support, vertices_uv_m=uv, vertices_xyz_m=xyz, triangles=tri,
+        triangle_corners_uv_m=corners, triangle_areas_m2=areas,
+        triangle_centroids_uv_m=np.mean(corners, axis=1),
+        triangle_neighbors=tuple(tuple(row) for row in neighbors),
+        boundary_triangle_mask=b_mask, boundary_edges=b_edges, qualification=qual,
+        periodic_domain=PeriodicDomain2D.from_support(support),
+    )
+
+
 def build_fdm_support_triangulation(support: TextureSupportV1) -> SupportTriangulation:
     """Build 4-corner-owned FDM plaquette triangulation matching ``0940`` §3.4 and ``skyrmion.py``."""
     if support.discretization != "fdm" or support.grid_shape_uv is None or support.cell_size_uv_m is None:

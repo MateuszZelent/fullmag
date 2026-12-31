@@ -8,6 +8,7 @@ import {
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import type { InspectorNavigation } from "@/kernel/layout/workspaceNavigation";
 import { liveChartsWorkspaceStore } from "@/kernel/workspace/liveChartsWorkspace";
 import { useLiveChartsWorkspaceSelector } from "@/kernel/workspace/useLiveChartsWorkspace";
 import {
@@ -531,14 +532,13 @@ function LiveChartsExportPanel({ published }: { published: LiveChartsPublishedSn
   );
 }
 
-export function LiveChartsStudioInspector() {
+export function LiveChartsStudioInspector({ navigation }: { navigation?: InspectorNavigation } = {}) {
   const uiState = useLiveChartsUiSelector((s) => s);
   const published = useLiveChartsPublishedSnapshot();
   const selectedPaneId = uiState.selectedPaneId;
   const paneUi = getPaneUiState(uiState, selectedPaneId);
   const paneTitle = paneUi.title?.trim() || defaultPaneTitle(selectedPaneId);
 
-  const [activeModeTabId, setActiveModeTabId] = useState("axes");
   const [explicitManualY1, setExplicitManualY1] = useState<Readonly<Record<string, boolean>>>({});
   const [boundDrafts, setBoundDrafts] = useState<Readonly<Record<string, Partial<Pick<LiveChartPaneInspectorDraft, "y1Min" | "y1Max" | "y2Min" | "y2Max">>>>>({});
   const [touchedFields, setTouchedFields] = useState<ReadonlySet<string>>(EMPTY_STRING_SET);
@@ -822,9 +822,9 @@ export function LiveChartsStudioInspector() {
 
   return (
     <InspectorTemplate
-      activeModeTabId={activeModeTabId} baseline={draft} className="fm-live-studio-inspector" dirtyFields={EMPTY_STRING_SET}
+      navigation={navigation} baseline={draft} className="fm-live-studio-inspector" dirtyFields={EMPTY_STRING_SET}
       draft={draft} invalidFields={parseErrors} selection={selection} spec={spec} touchedFields={touchedFields}
-      onActiveModeTabChange={setActiveModeTabId} onFieldChange={handleFieldChange}
+      onFieldChange={handleFieldChange}
       onFieldTouch={(fieldKey) => setTouchedFields((prev) => (prev.has(fieldKey) ? prev : new Set([...prev, fieldKey])))}
       onFitView={() => { published.onFit?.(); }}
       onParseErrorChange={(fieldKey, error) => setParseErrors((prev) => { const next = new Map(prev); if (error) next.set(fieldKey, error); else next.delete(fieldKey); return next; })}

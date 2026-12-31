@@ -21392,6 +21392,23 @@ fn lagrange_cpu_p2_is_explicit_for_both_mapped_and_affine_airboxes() {
         };
         assert!(rf.is_lagrange_consistent() && rf.supports_accepted_equilibrium());
         assert_eq!(rf.mesh, relax.mesh);
+        assert_eq!(rf.frequencies_hz.values_hz, [14.263e9]);
+
+        let sweep = vec![14.263e9, 14.163e9, 14.363e9, 14.263e9];
+        let StudyIR::FrequencyResponse { frequencies_hz, .. } = &mut ir.study else { unreachable!() };
+        frequencies_hz.values_hz = sweep.clone();
+        let BackendPlanIR::FemFrequencyResponse(rf) = plan(&ir).unwrap().backend_plan else {
+            panic!("expected driven P2 sweep")
+        };
+        assert_eq!(rf.frequencies_hz.values_hz, sweep);
+        assert!(rf.is_lagrange_consistent() && rf.supports_accepted_equilibrium());
+        assert_eq!(rf.mesh, relax.mesh);
+        for values in [vec![], vec![1e9, 0.0], vec![1e9, -1.0], vec![1e9, f64::NAN], vec![1e9, f64::INFINITY]] {
+            let mut bad = ir.clone();
+            let StudyIR::FrequencyResponse { frequencies_hz, .. } = &mut bad.study else { unreachable!() };
+            frequencies_hz.values_hz = values;
+            assert!(plan(&bad).unwrap_err().reasons.iter().any(|r| r.contains("frequencies_hz")));
+        }
 
         let mut bad = ir.clone();
         bad.problem_meta.runtime_metadata.insert(
@@ -21404,12 +21421,12 @@ fn lagrange_cpu_p2_is_explicit_for_both_mapped_and_affine_airboxes() {
         for case in 0..4 {
             let mut bad = ir.clone();
             let StudyIR::FrequencyResponse {
-                equilibrium, excitation, frequencies_hz, solver_policy, ..
+                equilibrium, excitation, solver_policy, ..
             } = &mut bad.study else { unreachable!() };
             match case {
                 0 => *equilibrium = fullmag_ir::EquilibriumSourceIR::Provided,
                 1 => excitation.phase_rad = 0.3,
-                2 => frequencies_hz.values_hz.push(15e9),
+                2 => excitation.field_au_per_m = [0.0; 3],
                 _ => *solver_policy = None,
             }
             assert!(plan(&bad).is_err(), "unexpected acceptance for case {case}");

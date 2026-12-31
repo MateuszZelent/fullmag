@@ -59,7 +59,7 @@ import {
 import { currentQualityGeneration, resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
 import { MESHING_SHARED_DOMAIN_MANIFEST_PATH } from "@/kernel/api/apiPaths";
 import {
-  type MeshQualityMetric,
+  type MeshQualityHeatmapMetricId,
   normalizeMeshQualityStatistics,
   type MeshWorstElement,
 } from "@/shared/domain/mesh/qualityStatistics";
@@ -154,7 +154,7 @@ export interface MeshDetailsModel {
   onOpenBuildDetails: () => void;
   onRefineWorstElement: () => void;
   onRestoreBuildToDraft: (entry: MeshBuildHistoryEntry) => void;
-  onSelectMetric: (metric: MeshQualityMetric["id"]) => void;
+  onSelectMetric: (metric: MeshQualityHeatmapMetricId) => void;
   onSelectWorstElement: (element: MeshWorstElement) => void;
 }
 
@@ -593,7 +593,7 @@ export function useMeshDetailsModel(
     [kernel, qualityStatistics?.generationId, manifest.data?.mesh_id, summary.data?.revision],
   );
   const selectQualityMetric = useCallback(
-    (metric: MeshQualityMetric["id"]) => {
+    (metric: MeshQualityHeatmapMetricId) => {
       const nodeId = `model:mesh:quality:${metric}`;
       kernel.selection.set(
         {

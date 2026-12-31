@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/dynamics/field-refresh.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "f200ee8f1936d4b41987f508a114db00f4ba798e"
   },
   "backend_matrix": [
     {"solver": "FEM", "device": "CPU", "status": "documented"},
@@ -36,6 +36,12 @@
       "path": "packages/fullmag-py/src/fullmag/model/dynamics.py",
       "symbol": "class LLG",
       "responsibility": "Attaches FieldRefreshPolicy to the LLG dynamics contract"
+    },
+    {
+      "id": "source-3",
+      "path": "crates/fullmag-runner/src/fem_eigen.rs",
+      "symbol": "validate_fem_relaxation_producer_source_scope",
+      "responsibility": "Check whether a FEM state can supply a modal equilibrium"
     }
   ],
   "public_api": {

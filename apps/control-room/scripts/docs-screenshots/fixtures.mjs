@@ -1532,7 +1532,8 @@ export function createDocsFixtureContext({
     await context.addInitScript(({ lsSeed, originBase, sessionId }) => {
       try {
         for (const [k, v] of Object.entries(lsSeed)) {
-          window.localStorage.setItem(k, v);
+          const storage = k === "fullmag.instance-tabs.v1" ? window.sessionStorage : window.localStorage;
+          storage.setItem(k, v);
         }
       } catch (_) {}
 

@@ -19,6 +19,38 @@ describe("MicroLab through the Fullmag API", () => {
     microLabModule.setEnabled(false);
   });
 
+  it("plans a single multi-node computation without reserving or enqueuing a worker", async () => {
+    const plan = {
+      operation: "plan_cpu_mpi", mode: "pcss_runner", project_id: null,
+      partition: "standard", num_gpus: 0, max_workers: 1,
+      allocation: {
+        schema: "fullmag.microlab.cpu_mpi.v1", nodes: 2, ranks_per_node: 2,
+        threads_per_rank: 8, memory_mib_per_node: 65536, fabric: "infiniband_required",
+      },
+    } as const;
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json({
+        operation: plan.operation, mode: plan.mode, project_id: null,
+        partition: plan.partition, allocation: plan.allocation, max_workers: 1,
+        allocation_sha256: "d153f4f41de9c0ab29397f7660fd39254d72869ee0c9bccef89ac2df5c6257c7",
+        budget: { ranks: 4, solver_cpus: 32, allocated_cpus: 40, allocated_cpus_per_node: 20,
+          slurm_cpus_per_task: 10, memory_mib: 131072, concurrent_nodes: 2 },
+        can_submit: false, reasons: ["MPI_RUNTIME_UNQUALIFIED"],
+      }, { headers: { "x-api-contract-version": "1.0.0" } }));
+    const api = new ControlRoomApi({ baseUrl: "http://localhost:3217", fetchImpl });
+    const reply = await api.microLab.queue(handle, plan);
+    if (reply.operation !== "plan_cpu_mpi") throw new Error("Unexpected queue operation");
+    expect(reply.can_submit).toBe(false);
+    expect(reply.budget.ranks).toBe(4);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0]!;
+    expect(String(url)).toBe("http://localhost:3217/v2/platform/microlab/queue");
+    expect(init?.method).toBe("POST");
+    expect(new Headers(init?.headers).get("x-fullmag-microlab-session")).toBe(handle);
+    expect(init?.cache).toBe("no-store");
+    expect(await new Response(init?.body).json()).toEqual(plan);
+  });
+
   it("uses only the local runner resources and preserves the reservation identity on retry", async () => {
     const headers = { "x-api-contract-version": "1.0.0" };
     const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>

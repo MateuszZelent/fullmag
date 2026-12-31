@@ -28,6 +28,8 @@ use crate::simulation_preparation::{
 use crate::step_utils::*;
 use crate::types::*;
 
+mod llg_pause;
+use llg_pause::PausedLlg;
 mod manual_remesh;
 use manual_remesh::execute_manual_interactive_remesh;
 mod antenna_external_lead_inspection;
@@ -3097,6 +3099,9 @@ fn qualify_scripted_frequency_response_input(
 }
 
 fn needs_modal_relaxation_certificate(fem: &fullmag_ir::FemPlanIR, next_is_driven_rf: bool) -> bool {
+    if fem.has_demag_refresh_interval() {
+        return false;
+    }
     // Mapped RF consumes the full coefficient layout and performs its own
     // fresh stationarity measurement. Do not waive any eigen handoff.
     if fem.is_p2_magnetization() || (fem.mesh.quadratic_geometry.is_some() && next_is_driven_rf) {
@@ -3475,7 +3480,11 @@ fn accepted_relax_handoff_for_eigen_stage(
         return Ok(None);
     }
     prepared_handoff.cloned().map(Some).ok_or_else(|| {
-        anyhow!("relax-to-eigen continuation is missing the accepted Relax handoff v3")
+        anyhow!(
+            "relax-to-eigen continuation is missing the accepted Relax handoff v3. \
+             Check the preceding relaxation for equilibrium/certification_unavailable.v1.json. \
+             If it used a held demagnetizing field, repeat it with demag_interval_s=None."
+        )
     })
 }
 
@@ -8371,6 +8380,7 @@ pub(crate) fn run_manifest_from_steps(
 #[derive(Debug, Clone)]
 struct PausedInteractiveStage {
     command: SessionCommand,
+    llg: Option<Box<PausedLlg>>,
     source_kind: String,
     checkpoint_ref: Option<String>,
     checkpoint_resume_error: Option<String>,
@@ -8504,7 +8514,12 @@ fn checkpoint_resume_error_for_backend_plan(backend_plan: &BackendPlanIR) -> Opt
             fullmag_runner::validate_fdm_transport_checkpoint_resume_support(fdm)
                 .err()
                 .map(|error| error.message)
+                .or_else(|| (!fdm.spin_transport_plans.is_empty()).then(||
+                    "Coupled spin transport requires the original transport state to resume".into()))
         }
+        BackendPlanIR::FdmMultilayer(plan) if plan.temperature.is_some_and(|t| t > 0.0) => Some(
+            "A thermal multilayer checkpoint does not contain the per-layer solver state".into(),
+        ),
         _ => None,
     }
 }
@@ -11419,6 +11434,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     // skipped at initial launch nor replayed later.
     let mut frozen_spins_applied_scene_revision: Option<u64> = None;
     let mut paused_stage: Option<PausedInteractiveStage> = None;
+    let mut paused_script_runtime = None;
     let mut scripted_cancelled = false;
     let mut solve_completed = false;
 
@@ -12724,23 +12740,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             && matches!(&stage.ir.study, StudyIR::TimeEvolution { .. })
             && stage.static_probe_full_reset != Some(true)
             && continuation_magnetization.is_some();
-        let thermal_config = match &mut execution_plan.backend_plan {
-            BackendPlanIR::Fdm(plan) if plan.temperature.is_some_and(|t| t > 0.0) => plan.thermal_seed_config.as_mut(),
-            BackendPlanIR::Fem(plan) if plan.temperature.is_some_and(|t| t > 0.0) => plan.thermal_seed_config.as_mut(),
-            _ => None,
-        };
-        let requested_thermal_config = thermal_config.map(|config| {
-            let requested = config.clone();
-            bind_thermal_stream(config, thermal_continues.then_some(continuation_thermal_stream.as_ref()).flatten());
-            // Resolve entropy before execution so state-only runs can carry the
-            // actual seed without relying on a written metadata artifact.
-            if config.policy == fullmag_ir::SeedPolicy::SystemEntropy && config.runtime_stream.is_none() {
-                let raw = uuid::Uuid::new_v4().as_u128();
-                let seed = ((raw as u64) ^ ((raw >> 64) as u64)).max(1);
-                config.runtime_stream = Some(fullmag_ir::ThermalStreamState { resolved_seed: seed, next_interval: 0 });
-            }
-            requested
-        });
+        let requested_thermal_config = llg_pause::prepare_thermal_stream(
+            &mut execution_plan,
+            continuation_thermal_stream.as_ref().filter(|_| thermal_continues),
+            false,
+        );
         if !thermal_continues
             && !synthetic_action.as_ref().is_some_and(retains_thermal_stream_after_synthetic_action)
         {
@@ -12765,7 +12769,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         if synthetic_action.is_none() {
             attach_solved_antenna_drive_bases(&stage.ir, &mut execution_plan, &artifact_dir)?;
         }
-        let stage_time_frame = if synthetic_action.is_some() {
+        // Persistent preview runtimes report local time on every device. The
+        // ordinary scripted runner has a separate, backend-specific convention.
+        let keep_live_llg = interactive_requested && synthetic_action.is_none()
+            && llg_pause::supports_retained_solver(&stage, &execution_plan)?;
+        let stage_time_frame = if synthetic_action.is_some() || keep_live_llg {
             fullmag_runner::StageStepTimeFrame::StageLocal
         } else if stage.ir.static_field_probe().map_err(anyhow::Error::msg)?.is_some() {
             // The sole measured row already carries the absolute origin on every lane.
@@ -13584,6 +13592,20 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 Some(interrupt_signal.as_ref()),
                 &mut on_step,
             )
+        } else if keep_live_llg {
+            fullmag_runner::create_planned_interactive_runtime_with_stage_fem_mesh_asset_and_preview_cadence(
+                &stage.ir, &execution_plan, stage_fem_mesh_asset.as_ref(), field_every_n, None,
+            ).and_then(|mut runtime| {
+                let result = runtime.execute_planned_streaming_with_autosave_root(
+                    &stage.ir, &execution_plan, stage.until_seconds,
+                    &current_stage_artifact_dir, &artifact_dir, field_every_n,
+                    &display_selection, Some(interrupt_signal.as_ref()), &mut on_step,
+                )?;
+                if result.status == fullmag_runner::RunStatus::Paused {
+                    paused_script_runtime = Some(runtime);
+                }
+                Ok(result)
+            })
         } else if use_live_callback {
             if supports_dynamic_live_preview(&execution_plan.backend_plan) {
                 fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root_and_frozen_stage_context(
@@ -13756,40 +13778,15 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 .completion
                 .as_ref()
                 .is_some_and(|completion| completion.status == "failed");
-        if stage_result.status == fullmag_runner::RunStatus::Completed && !stage_failed
+        if !stage_failed && (stage_result.status == fullmag_runner::RunStatus::Completed
+            || (keep_live_llg && matches!(stage_result.status,
+                fullmag_runner::RunStatus::Paused | fullmag_runner::RunStatus::Cancelled)))
             && matches!(&stage.ir.study, StudyIR::TimeEvolution { .. })
         {
-            continuation_thermal_stream = if let Some(requested) = requested_thermal_config {
-                let (resolved_seed, next_interval) = if args.checkpoint_only {
-                    let config = match &execution_plan.backend_plan {
-                        BackendPlanIR::Fdm(plan) => plan.thermal_seed_config.as_ref(),
-                        _ => None,
-                    }.context("state-only thermal plan has no seed configuration")?;
-                    let seed = config.resolved_seed().filter(|seed| *seed != 0)
-                        .context("state-only thermal stage has no resolved seed")?;
-                    let local_step = stage_result.steps.last().map(|step| step.step)
-                        .context("state-only thermal stage has no terminal accepted step")?;
-                    let interval = config.interval_offset().checked_add(local_step)
-                        .context("thermal interval counter overflow")?;
-                    (seed, interval)
-                } else {
-                    let metadata_path = current_stage_artifact_dir.join("metadata.json");
-                    let metadata: serde_json::Value = serde_json::from_slice(
-                        &std::fs::read(&metadata_path).with_context(|| format!(
-                            "reading thermal continuation metadata {}", metadata_path.display()
-                        ))?
-                    ).context("invalid thermal continuation metadata")?;
-                    let thermal = &metadata["execution_provenance"]["thermal"];
-                    let seed = thermal["resolved_seed"].as_u64().filter(|seed| *seed != 0)
-                        .context("completed thermal stage has no resolved seed")?;
-                    let interval = thermal["accepted_interval_index"].as_u64()
-                        .context("completed thermal stage has no accepted interval counter")?;
-                    (seed, interval)
-                };
-                Some((requested, fullmag_ir::ThermalStreamState { resolved_seed, next_interval }))
-            } else {
-                None
-            };
+            continuation_thermal_stream = llg_pause::accepted_thermal_stream(
+                requested_thermal_config, &execution_plan, &stage_result,
+                &current_stage_artifact_dir, args.checkpoint_only,
+            )?;
         }
         solve_completed = is_final_stage
             && !stage_failed
@@ -14211,6 +14208,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     stage_start_time_s,
                     stage_time_frame,
                 )?;
+                let (llg, checkpoint_resume_error) = PausedLlg::pause_state(
+                    &stage, &execution_plan, keep_live_llg && paused_script_runtime.is_some(),
+                );
                 paused_stage = build_resumable_interactive_command(
                     &stage_command,
                     &stage_result,
@@ -14218,11 +14218,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 )
                     .map(|command| PausedInteractiveStage {
                         command,
+                        llg,
                         source_kind: stage.entrypoint_kind.clone(),
                         checkpoint_ref: None,
-                        checkpoint_resume_error: checkpoint_resume_error_for_backend_plan(
-                            &execution_plan.backend_plan,
-                        ),
+                        checkpoint_resume_error,
                         waveform_origin_time_s: stage
                             .ir
                             .problem_meta
@@ -14481,6 +14480,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             interactive_template_ir.clone(),
             &initial_execution_plan.backend_plan,
         );
+        if let Some(runtime) = paused_script_runtime.take() {
+            interactive_runtime_host.adopt_paused_runtime(runtime);
+        }
         if paused_stage.is_some() {
             interactive_runtime_host
                 .enter_paused(continuation_magnetization.clone(), &live_workspace);
@@ -14604,6 +14606,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
             let mut frozen_replan_resume_label = None;
             let command = if command.kind == "apply_frozen_spins" {
+                if paused_stage.as_ref().is_some_and(|paused| paused.llg.is_some()) {
+                    live_workspace.push_command_log(
+                        &command.command_id, "error",
+                        "Changing Frozen Spins would discard the paused LLG history. Resume or stop the stage first.",
+                    );
+                    continue;
+                }
                 if let Some(error) = paused_stage
                     .as_ref()
                     .and_then(|paused| paused.checkpoint_resume_error.as_deref())
@@ -14814,7 +14823,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             if matches!(typed_cmd, Some(fullmag_runner::LiveControlCommand::Resume))
                 && paused_stage
                     .as_ref()
-                    .is_some_and(|paused| paused.requires_exact_waveform_clock)
+                    .is_some_and(|paused| paused.requires_exact_waveform_clock && paused.llg.is_none())
             {
                 live_workspace.push_log(
                     "error",
@@ -14823,8 +14832,17 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 continue;
             }
 
+            let mut resumed_llg = None;
             let (command, resume_label_hint, resumed_waveform_origin_time_s) =
                 if matches!(typed_cmd, Some(fullmag_runner::LiveControlCommand::Resume)) {
+                    if let Some(saved) = paused_stage.as_ref().and_then(|paused| paused.llg.as_ref()) {
+                        if let Err(error) = saved.require_runtime(interactive_runtime_host.runtime_mut()) {
+                            live_workspace.push_command_log(
+                                &command.command_id, "error", format!("Cannot resume LLG: {error}"),
+                            );
+                            continue;
+                        }
+                    }
                     let Some(paused) = paused_stage.take() else {
                         live_workspace.push_log(
                             "warning",
@@ -14840,6 +14858,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         if let Some(sequence) = active_sequence.as_mut() {
                             sequence.mark_current_resume_from_checkpoint(checkpoint_ref);
                         }
+                    }
+                    if let Some(saved) = paused.llg {
+                        resumed_llg = Some(saved.into_segment(
+                            paused.command.until_seconds.context("Missing paused LLG duration")?,
+                        )?);
                     }
                     (
                         paused.command,
@@ -14883,6 +14906,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             );
                             continue;
                         }
+                        continuation_thermal_stream = None;
                         replace_continuation_after_synthetic_stage(
                             &mut continuation_magnetization,
                             &mut continuation_source,
@@ -15117,8 +15141,15 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 }
             }
 
+            let mut resumed_plan = None;
+            let materialized_stage = if let Some((stage, plan)) = resumed_llg {
+                resumed_plan = Some(plan);
+                Ok(Some(stage))
+            } else {
+                build_interactive_command_stage(&interactive_template_ir, &command)
+            };
             let Some(mut stage) =
-                (match build_interactive_command_stage(&interactive_template_ir, &command) {
+                (match materialized_stage {
                     Ok(stage) => stage,
                     Err(error) => {
                         eprintln!(
@@ -15252,9 +15283,24 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 .ir
                 .plan_for(args.backend.map(BackendTarget::from))
                 .map_err(join_errors)?;
-            let mut execution_plan =
-                fullmag_plan::plan(&stage.ir).map_err(|error| anyhow!(error.to_string()))?;
-            bind_mapped_fem_continuation(&mut execution_plan, mapped_fem)?;
+            let resuming_llg = resumed_plan.is_some();
+            let mut execution_plan = if let Some(plan) = resumed_plan {
+                // Preserve both the original stage clock and resolved entropy.
+                // The live backend already owns the accepted magnetization.
+                plan
+            } else {
+                let mut plan = fullmag_plan::plan(&stage.ir).map_err(|error| anyhow!(error.to_string()))?;
+                bind_mapped_fem_continuation(&mut plan, mapped_fem)?;
+                plan
+            };
+            let thermal_continues = matches!(&stage.ir.study, StudyIR::TimeEvolution { .. })
+                && stage.static_probe_full_reset != Some(true)
+                && next_continuation.is_some();
+            let requested_thermal_config = llg_pause::prepare_thermal_stream(
+                &mut execution_plan,
+                continuation_thermal_stream.as_ref().filter(|_| thermal_continues),
+                resuming_llg,
+            );
             ctx.runtime_selection = session_runtime_selection_for_problem(
                 &stage.ir,
                 Some(&execution_plan),
@@ -15264,8 +15310,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 execution_precision_name(stage.ir.backend_policy.execution_precision),
             );
             attach_solved_antenna_drive_bases(&stage.ir, &mut execution_plan, &artifact_dir)?;
-            let stage_time_frame = fullmag_runner::stage_step_time_frame(&stage.ir, &execution_plan)
-                .map_err(|error| anyhow!(error.message))?;
+            let keep_live_llg = resuming_llg || llg_pause::supports_retained_solver(&stage, &execution_plan)?;
+            let stage_time_frame = if keep_live_llg {
+                fullmag_runner::StageStepTimeFrame::StageLocal
+            } else {
+                fullmag_runner::stage_step_time_frame(&stage.ir, &execution_plan)
+                    .map_err(|error| anyhow!(error.message))?
+            };
             let runner_time_offset = match stage_time_frame {
                 fullmag_runner::StageStepTimeFrame::StageLocal => stage_start_time_s,
                 fullmag_runner::StageStepTimeFrame::Absolute => 0.0,
@@ -15497,8 +15548,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         fullmag_runner::StepAction::Continue
                     };
 
-                    let hysteresis_study = matches!(&stage.ir.study, StudyIR::Hysteresis { .. });
-                    if !hysteresis_study
+                    let one_shot = matches!(&stage.ir.study, StudyIR::Hysteresis { .. })
+                        || llg_pause::needs_transport_workflow(&execution_plan)
+                        || (!keep_live_llg && llg_pause::requires_live_state(&stage, &execution_plan));
+                    let mut preparation_error = None;
+                    if !resuming_llg && !one_shot
                         && matches!(
                             &execution_plan.backend_plan,
                             BackendPlanIR::Fdm(_) | BackendPlanIR::Fem(_)
@@ -15513,18 +15567,36 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             frozen_spins_explicit_reactivation,
                             &live_workspace,
                         ) {
-                            eprintln!("interactive preview runtime warning: {}", error);
-                            live_workspace.push_log(
-                                "warn",
-                                format!(
-                                    "Falling back to one-shot interactive runner path: {}",
-                                    error
-                                ),
-                            );
+                            if keep_live_llg {
+                                preparation_error = Some(fullmag_runner::RunError {
+                                    message: format!("Cannot preserve the live LLG solver: {error}"),
+                                });
+                            } else {
+                                live_workspace.push_log(
+                                    "warn", format!("Falling back to one-shot interactive runner path: {error}"),
+                                );
+                            }
                         }
                     }
 
-                    if hysteresis_study {
+                    if let Some(error) = preparation_error {
+                        Err(error)
+                    } else if keep_live_llg && interactive_runtime_host.runtime_mut().is_none() {
+                        Err(fullmag_runner::RunError {
+                            message: "The active session cannot preserve the LLG solver".into(),
+                        })
+                    } else if resuming_llg {
+                        interactive_runtime_host.runtime_mut().ok_or_else(|| fullmag_runner::RunError {
+                            message: "Cannot replace a paused LLG solver with a new runtime".into(),
+                        }).and_then(|runtime| {
+                            runtime.resume_paused_stage()?;
+                            runtime.execute_planned_streaming_with_autosave_root(
+                                &stage.ir, &execution_plan, stage.until_seconds,
+                                &current_stage_artifact_dir, &artifact_dir, field_every_n,
+                                &display_selection, Some(interrupt_signal.as_ref()), &mut on_step,
+                            )
+                        })
+                    } else if one_shot {
                         fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity(
                             &stage.ir,
                             &execution_plan,
@@ -15712,6 +15784,17 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     .completion
                     .as_ref()
                     .is_some_and(|completion| completion.status == "failed");
+            if (solve_completed || matches!(stage_result.status,
+                fullmag_runner::RunStatus::Paused | fullmag_runner::RunStatus::Cancelled))
+                && matches!(&stage.ir.study, StudyIR::TimeEvolution { .. })
+            {
+                continuation_thermal_stream = llg_pause::accepted_thermal_stream(
+                    requested_thermal_config, &execution_plan, &stage_result,
+                    &current_stage_artifact_dir, false,
+                )?;
+            } else if solve_completed && !matches!(&execution_plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_)) {
+                continuation_thermal_stream = None;
+            }
             if solve_completed
                 && active_sequence
                     .as_ref()
@@ -15751,23 +15834,39 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     stage_start_time_s,
                     stage_time_frame,
                 )?;
+                // "solve" can denote a dynamic stage. Use its resolved duration,
+                // never the relaxation command's remaining step budget.
+                let mut paused_command = command.clone();
+                if keep_live_llg {
+                    paused_command.kind = "run".to_string();
+                    paused_command.until_seconds = Some(stage.until_seconds);
+                }
                 let resumable_command =
-                    build_resumable_interactive_command(&command, &stage_result, elapsed_seconds);
+                    build_resumable_interactive_command(&paused_command, &stage_result, elapsed_seconds);
                 if let Some(resumable_command) = resumable_command {
-                    let pause_checkpoint = match capture_pause_checkpoint(
-                        &run_id,
-                        last_offset_step.as_ref(),
-                        &stage_result.final_magnetization,
-                        &execution_plan.backend_plan,
-                        &current_stage_artifact_dir,
-                    ) {
-                        Ok(capture) => Some(capture),
-                        Err(error) => {
-                            live_workspace.push_log(
-                                "error",
-                                format!("Failed to capture pause checkpoint: {error}"),
-                            );
-                            None
+                    let (llg, checkpoint_resume_error) = PausedLlg::pause_state(
+                        &stage, &execution_plan, keep_live_llg && interactive_runtime_host.runtime_mut().is_some(),
+                    );
+                    // The disk provider stores the field, but cannot serialize
+                    // the controller, stochastic state or waveform clock.
+                    let pause_checkpoint = if llg.is_some() || checkpoint_resume_error.is_some() {
+                        None
+                    } else {
+                        match capture_pause_checkpoint(
+                            &run_id,
+                            last_offset_step.as_ref(),
+                            &stage_result.final_magnetization,
+                            &execution_plan.backend_plan,
+                            &current_stage_artifact_dir,
+                        ) {
+                            Ok(capture) => Some(capture),
+                            Err(error) => {
+                                live_workspace.push_log(
+                                    "error",
+                                    format!("Failed to capture pause checkpoint: {error}"),
+                                );
+                                None
+                            }
                         }
                     };
                     if let Some(sequence) = active_sequence.as_mut() {
@@ -15786,13 +15885,12 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     }
                     paused_stage = Some(PausedInteractiveStage {
                         command: resumable_command,
+                        llg,
                         source_kind: command.kind.clone(),
                         checkpoint_ref: pause_checkpoint
                             .as_ref()
                             .map(|capture| capture.checkpoint.checkpoint_id.clone()),
-                        checkpoint_resume_error: checkpoint_resume_error_for_backend_plan(
-                            &execution_plan.backend_plan,
-                        ),
+                        checkpoint_resume_error,
                         waveform_origin_time_s: stage
                             .ir
                             .problem_meta
@@ -15827,6 +15925,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                                 .is_some_and(|paused| paused.checkpoint_resume_error.is_some())
                             {
                                 "exact checkpoint resume is unsupported; stop this stage to start a new run"
+                            } else if paused_stage.as_ref().is_some_and(|paused| paused.llg.is_some()) {
+                                "resume in this session only. The solver history is held in memory"
                             } else {
                                 "use resume to continue"
                             },
@@ -21549,6 +21649,32 @@ mod tests {
     }
 
     #[test]
+    fn held_demag_keeps_the_result_without_a_modal_handoff() {
+        let (relax, _) = mapped_p1_relax_rf_fixture();
+        let BackendPlanIR::Fem(mut fem) = relax.backend_plan else {
+            unreachable!()
+        };
+        fem.mesh.quadratic_geometry = None;
+        fem.relaxation.as_mut().unwrap().algorithm =
+            fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped;
+        fem.enable_demag = true;
+        fem.field_refresh = Some(fullmag_ir::FieldRefreshPolicyIR {
+            demag_interval_s: None,
+        });
+        assert!(super::needs_modal_relaxation_certificate(&fem, false));
+
+        fem.field_refresh.as_mut().unwrap().demag_interval_s = Some(5e-12);
+        let reason =
+            fullmag_runner::validate_fem_relaxation_producer_source_scope(&fem).unwrap_err();
+        assert!(reason.message.contains("demag_interval_s"));
+        assert!(!super::needs_modal_relaxation_certificate(&fem, false));
+        assert!(!super::needs_modal_relaxation_certificate(&fem, true));
+
+        fem.enable_demag = false;
+        assert!(super::needs_modal_relaxation_certificate(&fem, false));
+    }
+
+    #[test]
     fn mapped_p1_dg0_with_unavailable_modal_certificate_cannot_feed_eigenmodes() {
         let (relax, _) = mapped_p1_relax_rf_fixture();
         let BackendPlanIR::Fem(mut fem) = relax.backend_plan else { unreachable!() };
@@ -22921,6 +23047,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("missing the accepted Relax handoff v3"));
+        assert!(error.to_string().contains("demag_interval_s=None"));
 
         let mut continuation_magnetization = Some(m0.clone());
         let mut continuation_source = Some(continuation_source_from_backend_plan(&source_backend));

@@ -279,7 +279,11 @@ before adding stages and pass `solver_preconditioner_workspace_bytes=budget` to
 `add_frequency_response`. Each stage defaults to 5 GiB. Leave room for the mesh,
 the saved fields and the rest of the process when choosing the two limits.
 
-Use a single positive frequency with a constant bias and damping, a real
+Pass one or more finite positive frequencies in Hz to `frequencies_hz`.
+The CPU solver processes them in order using the same relaxed state. It
+writes complex fields for each frequency index and checks the residual for
+each solve. A change to the bias field requires a new relaxation.
+Use a constant bias and damping, a real
 uniform RF field at zero phase and either Dirichlet or Robin conditions on the
 outer air boundary. The driven solver recomputes the projected equilibrium
 field and rejects a maximum above 0.003 A/m. Check the equilibrium residual

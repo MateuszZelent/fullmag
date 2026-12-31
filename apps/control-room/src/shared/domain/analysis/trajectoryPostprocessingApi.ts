@@ -38,9 +38,12 @@ import {
   sameControlRoomApiBaseUrl,
 } from "@/kernel/api/apiRuntimeTarget";
 import type {
+  AnalysisInputRef,
   AnalysisResultDatasetCatalogResource,
   AnalysisResultDatasetManifestResource,
   AnalysisResultItemPageResource,
+  AnalyticalReferenceBindingDto,
+  PostprocessingDataRef,
   TableListResource,
   TableRowsResource,
 } from "@/kernel/api/apiTypes";
@@ -216,6 +219,8 @@ export interface TrajectoryPipelineSpec {
   operation: TrajectoryOperation;
   axis_angle_deg?: number | null;
   focus_frequency_hz?: number | null;
+  /** Signed [k] or [kx, ky] for projection of one temporal FFT field. */
+  mode_wavevector_rad_per_m?: number[] | null;
   focus_frequencies_hz?: number[];
   extract_mode_3d?: boolean;
   space_window?: TrajectoryWindow;
@@ -260,6 +265,7 @@ export interface TrajectorySurface3D {
 }
 
 export interface TrajectoryModeSlice2D {
+  mode_wavevector_rad_per_m?: number[] | null;
   /** Row-major `ny * nx` (index `y * nx + x`) amplitude `|m_tilde(x, y, f0)|`. */
   amplitude: number[];
   /** Row-major `ny * nx` (index `y * nx + x`) phase `arg(m_tilde(x, y, f0))` in radians `[-pi, pi]`. */
@@ -273,6 +279,7 @@ export interface TrajectoryModeSlice2D {
 }
 
 export interface TrajectoryModeVolume3D {
+  mode_wavevector_rad_per_m?: number[] | null;
   focus_frequency_hz: number;
   nx: number;
   ny: number;
@@ -425,19 +432,51 @@ export interface TrajectoryFolderScanResponse {
   warnings: string[];
 }
 
+export interface AnalysisSidecarSourceEntry {
+  source_id: string;
+  kind: string;
+  label: string;
+  run_id?: string | null;
+  stage_id?: string | null;
+  path?: string | null;
+  dataset_revision?: string | null;
+  topology_fingerprint?: string | null;
+}
+
+export interface AnalysisSidecarPersistedResultRef {
+  result_id: string;
+  producer_instance_id: string;
+  output_id: string;
+  output_revision: string;
+  artifact_path: string;
+  sha256?: string | null;
+  byte_size?: number | null;
+}
+
 export interface SavedAnalysisRecordDto {
   record_id: string;
   kind: "postprocess-recipe" | "pinned-view" | "reference-overlay" | string;
-  source_id: string;
+  source_id?: string | null;
   module_id: string;
   label: string;
   schema_version: string;
+  record_role?: "analysis_instance" | "analytical_model_instance" | "analysis_folder" | string | null;
+  folder_id?: string | null;
+  sort_order?: number | null;
+  data_ref?: PostprocessingDataRef | null;
+  input_refs?: AnalysisInputRef[];
+  analytical_refs?: AnalyticalReferenceBindingDto[];
   payload: Record<string, unknown>;
   updated_at_iso: string;
 }
 
 export interface AnalysisSidecarDocument {
   schema_version: string;
+  document_id?: string | null;
+  revision?: number;
+  expected_revision?: number | null;
+  sources?: AnalysisSidecarSourceEntry[];
+  persisted_results?: AnalysisSidecarPersistedResultRef[];
   records: SavedAnalysisRecordDto[];
 }
 
@@ -2366,14 +2405,18 @@ export interface TransverseTangentBasis {
  */
 export function computeTransverseTangentBasis(
   rawM0: readonly [number, number, number],
+  recordedUnitDirection = false,
 ): TransverseTangentBasis {
   const norm = Math.hypot(rawM0[0], rawM0[1], rawM0[2]);
   const m0: readonly [number, number, number] =
     Number.isFinite(norm) && norm > 1e-12
       ? [rawM0[0] / norm, rawM0[1] / norm, rawM0[2] / norm]
       : [0, 0, 1];
+  // At the 0.9 branch boundary, normalizing a recorded unit vector a
+  // second time can select a different reference axis than the solver.
+  const referenceZ = recordedUnitDirection ? rawM0[2] : m0[2];
   const ref: readonly [number, number, number] =
-    Math.abs(m0[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+    Math.abs(referenceZ) < 0.9 ? [0, 0, 1] : [1, 0, 0];
   const c1x = ref[1] * m0[2] - ref[2] * m0[1];
   const c1y = ref[2] * m0[0] - ref[0] * m0[2];
   const c1z = ref[0] * m0[1] - ref[1] * m0[0];
@@ -2709,6 +2752,9 @@ export function runLocalTrajectoryTransform(
   spec: TrajectoryPipelineSpec,
   input?: LocalTrajectorySignalInput,
 ): TrajectoryPostprocessResult {
+  if (spec.mode_wavevector_rad_per_m) {
+    throw new Error("A signed dispersion mode requires the original trajectory and a backend FFT.");
+  }
   const cacheKey = deterministicHashHex(JSON.stringify(spec));
   const pythonScript = generateTrajectoryPythonScript(spec);
   const padFactor =

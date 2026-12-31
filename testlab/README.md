@@ -17,6 +17,22 @@ aktywne domyślnie przez 8 godzin bezczynności (konfigurowalne przez
 `FULLMAG_PROVISIONER_SLOT_IDLE_TTL_S`), a zimna kompilacja frontendu UI ma
 wydzielony budżet do 15 minut przed startem właściwego `timeout_s`.
 
+Przed zajęciem nowego slotu, wymuszeniem przebudowy i uruchomieniem
+frontendu na gotowym backendzie provisioner pyta launcher o pojemność.
+W rootless Podmanie uwzględnia równocześnie miejsce na checkout oraz na
+systemie plików `graphRoot`. Pokazuje mniejszą z wartości wolnych bajtów
+i większy procent niedostępnego miejsca. Przy mniej niż 32 GiB lub 256
+wolnych inode w magazynie Podmana albo braku zgodnego odczytu wstrzymuje
+przygotowanie. Sprawny backend można nadal wykorzystać bez zmian.
+Dla Docker Desktop sprawdzenie wnętrza VM należy do launchera.
+Kontrola wstępna nie rezerwuje miejsca na cały czas pracy kilku agentów.
+
+Okresowy spis pakietów stosuje lokalne gniazdo wskazane przez launcher
+Fullmaga. Przed wywołaniem polecenia w kontenerze, uruchomieniem albo
+usunięciem kontenera pomocniczego i przed wysłaniem spisu porównuje silnik,
+magazyn i sesję. Przy zmianie połączenia odrzuca spis oraz pamięć podręczną
+poprzedniego magazynu. Pomocnik spisu wymaga lokalnego obrazu.
+
 W trybach `solver_headless` oraz `ui` dla konkretnego commita Fullmaga wykonawca czeka
 do 8 godzin na podjęcie pierwszego zlecenia przygotowania środowiska przez
 provisioner. Po podjęciu zlecenia obowiązuje limit 20 godzin liczony od

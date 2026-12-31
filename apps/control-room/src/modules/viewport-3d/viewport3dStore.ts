@@ -80,6 +80,7 @@ export interface Viewport3DCommandState {
   captureRevision: number;
   export3DError: string | null;
   fitRevision: number;
+  fitTarget: "scene" | "selection";
   quickExport3DRequest: Viewport3DQuickExportRequest | null;
   renderedScalarRanges: Viewport3DRenderedScalarRange[];
   resetCameraRevision: number;
@@ -229,6 +230,7 @@ const DEFAULT_VIEWPORT_3D_STATE: Viewport3DCommandState = {
   captureRevision: 0,
   export3DError: null,
   fitRevision: 0,
+  fitTarget: "scene",
   quickExport3DRequest: null,
   renderedScalarRanges: [],
   resetCameraRevision: 0,
@@ -282,10 +284,11 @@ class Viewport3DStore {
     return this.snapshot;
   }
 
-  requestFit(): void {
+  requestFit(fitTarget: Viewport3DCommandState["fitTarget"] = "scene"): void {
     this.snapshot = {
       ...this.snapshot,
       fitRevision: this.snapshot.fitRevision + 1,
+      fitTarget,
     };
     this.notify();
   }

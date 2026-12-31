@@ -50,6 +50,30 @@
       "path": "backends/fem/gpu/cuda/integrators/rk/rk_step.cu",
       "symbol": "gpu_rk_device_resident_step",
       "responsibility": "Native FEM GPU device-resident explicit RK step execution"
+    },
+    {
+      "id": "final-table-row",
+      "path": "crates/fullmag-runner/src/table_autosave.rs",
+      "symbol": "append_final_if_needed",
+      "responsibility": "Include the last accepted state once."
+    },
+    {
+      "id": "trace-sampling",
+      "path": "packages/fullmag-py/src/fullmag/analysis/spectrum.py",
+      "symbol": "_prepare_uniform_trace",
+      "responsibility": "Check time intervals before FFT or PSD analysis."
+    }
+  ],
+  "tests": [
+    {
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "physical_table_includes_the_last_accepted_time_once",
+      "scope": "Check table completion on and off cadence."
+    },
+    {
+      "path": "packages/fullmag-py/tests/test_spectrum_trace_psd.py",
+      "symbol": "test_fft_rejects_jittered_sampling_instead_of_using_mean_interval",
+      "scope": "Reject a trace with irregular sampling."
     }
   ],
   "public_api": {

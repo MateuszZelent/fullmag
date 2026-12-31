@@ -490,10 +490,16 @@ class MeshStatisticsScope:
     degenerate_count: int
     sicn: dict[str, object] | None = None
     gamma: dict[str, object] | None = None
+    skewness: dict[str, object] | None = None
+    aspect_ratio: dict[str, object] | None = None
     quality_by_family: dict[str, dict[str, object]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     volume_histogram: list[dict[str, object]] = field(default_factory=list)
     edge_length_histogram: list[dict[str, object]] = field(default_factory=list)
+    worst_elements: list[dict[str, object]] = field(default_factory=list)
+    worst_elements_by_metric: dict[str, list[dict[str, object]]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,17 +556,19 @@ MESH_SIZE_PRESETS = (
 
 GAMMA_MIN_QUALITY_THRESHOLD = 0.08
 SICN_P05_QUALITY_THRESHOLD = 0.1
+SKEWNESS_MIN_QUALITY_THRESHOLD = 0.25
+ASPECT_RATIO_MAX_QUALITY_THRESHOLD = 10.0
 
 _MESH_SIZE_PRESET_DEFAULTS: dict[str, dict[str, float]] = {
-    "extremely_fine": {"growth_rate": 1.2, "curvature_factor": 0.20, "narrow_region_resolution": 1.0},
-    "extra_fine": {"growth_rate": 1.3, "curvature_factor": 0.25, "narrow_region_resolution": 0.85},
-    "finer": {"growth_rate": 1.4, "curvature_factor": 0.4, "narrow_region_resolution": 0.7},
-    "fine": {"growth_rate": 1.5, "curvature_factor": 0.5, "narrow_region_resolution": 0.6},
-    "normal": {"growth_rate": 1.6, "curvature_factor": 0.6, "narrow_region_resolution": 0.5},
-    "coarse": {"growth_rate": 1.8, "curvature_factor": 0.8, "narrow_region_resolution": 0.3},
-    "coarser": {"growth_rate": 2.0, "curvature_factor": 1.0, "narrow_region_resolution": 0.2},
-    "extra_coarse": {"growth_rate": 2.2, "curvature_factor": 1.2, "narrow_region_resolution": 0.15},
-    "extremely_coarse": {"growth_rate": 2.4, "curvature_factor": 1.5, "narrow_region_resolution": 0.1},
+    "extremely_fine": {"growth_rate": 1.2, "curvature_factor": 0.20, "narrow_region_resolution": 1.0, "size_scale": 0.35},
+    "extra_fine": {"growth_rate": 1.3, "curvature_factor": 0.25, "narrow_region_resolution": 0.85, "size_scale": 0.45},
+    "finer": {"growth_rate": 1.4, "curvature_factor": 0.4, "narrow_region_resolution": 0.7, "size_scale": 0.55},
+    "fine": {"growth_rate": 1.5, "curvature_factor": 0.5, "narrow_region_resolution": 0.6, "size_scale": 0.70},
+    "normal": {"growth_rate": 1.6, "curvature_factor": 0.6, "narrow_region_resolution": 0.5, "size_scale": 1.0},
+    "coarse": {"growth_rate": 1.8, "curvature_factor": 0.8, "narrow_region_resolution": 0.3, "size_scale": 1.50},
+    "coarser": {"growth_rate": 2.0, "curvature_factor": 1.0, "narrow_region_resolution": 0.2, "size_scale": 1.75},
+    "extra_coarse": {"growth_rate": 2.2, "curvature_factor": 1.2, "narrow_region_resolution": 0.15, "size_scale": 2.00},
+    "extremely_coarse": {"growth_rate": 2.4, "curvature_factor": 1.5, "narrow_region_resolution": 0.1, "size_scale": 2.50},
 }
 
 _NEUTRAL_OBJECT_MESH_CONTROLS = {
@@ -577,6 +585,15 @@ def _is_default_mesh_control(value: object, default: bool | int | float) -> bool
         return value is default
     return isinstance(value, Real) and not isinstance(value, bool) and bool(value == default)
 
+
+def mesh_size_preset_scale(size_preset: str | None) -> float:
+    preset = _normalize_mesh_size_preset(size_preset)
+    if not preset:
+        return 1.0
+    defaults = _MESH_SIZE_PRESET_DEFAULTS.get(preset)
+    if not defaults:
+        return 1.0
+    return float(defaults.get("size_scale", 1.0))
 
 @dataclass(frozen=True, slots=True)
 class MeshOptions:
@@ -6551,16 +6568,19 @@ _MIXED_CELL_LOCAL_FACETS: dict[str, tuple[tuple[int, ...], ...]] = {
 # all node pairs for prism/pyramid/hex quality: diagonals are not mesh edges
 # and would inflate ``cell.max_edge`` and aspect-ratio diagnostics.
 _MIXED_CELL_LOCAL_EDGES: dict[str, tuple[tuple[int, int], ...]] = {
-    family: tuple(
-        sorted(
-            {
-                tuple(sorted((face[index], face[(index + 1) % len(face)])))
-                for face in facets
-                for index in range(len(face))
-            }
+    **{
+        family: tuple(
+            sorted(
+                {
+                    tuple(sorted((face[index], face[(index + 1) % len(face)])))
+                    for face in facets
+                    for index in range(len(face))
+                }
+            )
         )
-    )
-    for family, facets in _MIXED_CELL_LOCAL_FACETS.items()
+        for family, facets in _MIXED_CELL_LOCAL_FACETS.items()
+        if True
+    },
 }
 
 
@@ -8590,7 +8610,15 @@ def _tetra_marker_face_statistics(mesh: MeshData) -> tuple[dict[int, int], int, 
 
 
 _MESH_FACE_KEY_DTYPE = np.dtype(
-    [("arity", np.int64), ("n0", np.int64), ("n1", np.int64), ("n2", np.int64), ("n3", np.int64)]
+    [
+        ("arity", np.int64),
+        ("n0", np.int64),
+        ("n1", np.int64),
+        ("n2", np.int64),
+        ("n3", np.int64),
+        ("n4", np.int64),
+        ("n5", np.int64),
+    ]
 )
 
 
@@ -8598,7 +8626,7 @@ def _canonical_face_keys(nodes: NDArray[np.int32]) -> NDArray[Any]:
     ordered = np.sort(np.asarray(nodes, dtype=np.int32), axis=1)
     keys = np.empty(len(ordered), dtype=_MESH_FACE_KEY_DTYPE)
     keys["arity"] = ordered.shape[1]
-    for index in range(4):
+    for index in range(6):
         keys[f"n{index}"] = ordered[:, index] if index < ordered.shape[1] else -1
     return keys
 
@@ -8766,11 +8794,19 @@ def _quality_metric_from_report(
             report.element_gamma,
             GAMMA_MIN_QUALITY_THRESHOLD,
         )
+        gamma_p05: float | None = None
+        gamma_max: float | None = None
+        if report.element_gamma is not None:
+            gamma_arr = np.asarray(report.element_gamma, dtype=np.float64)
+            finite_gamma = gamma_arr[np.isfinite(gamma_arr)]
+            if finite_gamma.size:
+                gamma_p05 = float(np.percentile(finite_gamma, 5.0))
+                gamma_max = float(np.max(finite_gamma))
         return {
             "min": report.gamma_min,
-            "p05": None,
+            "p05": gamma_p05,
             "mean": report.gamma_mean,
-            "max": None,
+            "max": gamma_max,
             "threshold": GAMMA_MIN_QUALITY_THRESHOLD,
             "below_threshold_count": below_threshold_count,
             "below_threshold_fraction": below_threshold_fraction,
@@ -9081,6 +9117,85 @@ def _mesh_edge_histogram_bins(
     ]
 
 
+def _mesh_per_element_edge_metrics(
+    mesh: MeshData,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Compute per-element edge skewness in [0, 1] and aspect ratio >= 1.0 for every cell family."""
+    n = mesh.n_elements
+    skewness = np.full(n, np.nan, dtype=np.float64)
+    aspect_ratio = np.full(n, np.nan, dtype=np.float64)
+    if n == 0:
+        return skewness, aspect_ratio
+    for family, local_edges in _MIXED_CELL_LOCAL_EDGES.items():
+        ordinals = np.flatnonzero(mesh.cell_types == family).astype(np.int64)
+        if not ordinals.size:
+            continue
+        edge_pairs = np.asarray(local_edges, dtype=np.int64)
+        for chunk_start in range(0, len(ordinals), 16_384):
+            chunk_ordinals = ordinals[chunk_start : chunk_start + 16_384]
+            connectivity = _mesh_cell_connectivity(mesh, chunk_ordinals, family)
+            coordinates = mesh.nodes[connectivity]
+            lengths = np.linalg.norm(
+                coordinates[:, edge_pairs[:, 0], :]
+                - coordinates[:, edge_pairs[:, 1], :],
+                axis=2,
+            )
+            min_e = np.min(lengths, axis=1)
+            max_e = np.max(lengths, axis=1)
+            mean_e = np.mean(lengths, axis=1)
+            std_e = np.std(lengths, axis=1)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                aspect_ratio[chunk_ordinals] = np.where(min_e > 0.0, max_e / min_e, np.nan)
+                skewness[chunk_ordinals] = np.where(
+                    mean_e > 0.0,
+                    1.0 / (1.0 + std_e / mean_e),
+                    np.nan,
+                )
+    return skewness, aspect_ratio
+
+
+def _quality_metric_from_array(
+    values: NDArray[np.float64],
+    *,
+    lo: float | None,
+    hi: float | None,
+    threshold: float,
+    bins: int = 10,
+    above_is_bad: bool = False,
+) -> dict[str, object] | None:
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return None
+    min_val = float(np.min(finite))
+    max_val = float(np.max(finite))
+    mean_val = float(np.mean(finite))
+    p05_val = float(np.percentile(finite, 5.0))
+    hist_lo = min_val if lo is None else float(lo)
+    hist_hi = max_val if hi is None else max(float(hi), max_val)
+    if hist_hi <= hist_lo:
+        hist_hi = hist_lo + max(abs(hist_lo) * 0.1, 1.0)
+    counts, edges = np.histogram(finite, bins=bins, range=(hist_lo, hist_hi))
+    histogram = [
+        {"lo": float(edges[i]), "hi": float(edges[i + 1]), "count": int(counts[i])}
+        for i in range(len(counts))
+    ]
+    bad_count = int(
+        np.count_nonzero(finite > threshold)
+        if above_is_bad
+        else np.count_nonzero(finite < threshold)
+    )
+    return {
+        "min": min_val,
+        "p05": p05_val,
+        "mean": mean_val,
+        "max": max_val,
+        "threshold": float(threshold),
+        "below_threshold_count": bad_count,
+        "below_threshold_fraction": bad_count / float(finite.size),
+        "histogram": histogram,
+    }
+
+
 def _mesh_scope_statistics(
     mesh: MeshData,
     *,
@@ -9096,6 +9211,12 @@ def _mesh_scope_statistics(
     quality: MeshQualityReport | None,
     boundary_face_count: int,
     mixed_topology: bool,
+    element_skewness: NDArray[np.float64] | None = None,
+    element_aspect_ratio: NDArray[np.float64] | None = None,
+    global_sicn: NDArray[np.float64] | None = None,
+    global_gamma: NDArray[np.float64] | None = None,
+    worst_elements: list[dict[str, object]] | None = None,
+    worst_elements_by_metric: dict[str, list[dict[str, object]]] | None = None,
 ) -> MeshStatisticsScope:
     selected = np.asarray(element_mask, dtype=np.bool_)
     abs_volumes = absolute_volumes[selected]
@@ -9167,19 +9288,59 @@ def _mesh_scope_statistics(
         and quality.sicn_p5 < 0.1
     ):
         warnings.append("worst 5% SICN below quality target")
+    scope_sicn = _quality_metric_from_report(quality, "sicn")
+    if scope_sicn is None and global_sicn is not None and element_count > 0:
+        scope_sicn = _quality_metric_from_array(
+            global_sicn[selected],
+            lo=-1.0,
+            hi=1.0,
+            threshold=SICN_P05_QUALITY_THRESHOLD,
+            bins=20,
+        )
     scope_gamma = (
         _quality_metric_from_report(quality, "gamma")
         if selected_families.issubset({"tet4", "prism6"})
         else None
     )
-    if quality is not None and scope_gamma is not None and quality.gamma_min < 0.08:
+    if scope_gamma is None and global_gamma is not None and element_count > 0:
+        scope_gamma = _quality_metric_from_array(
+            global_gamma[selected],
+            lo=0.0,
+            hi=1.0,
+            threshold=GAMMA_MIN_QUALITY_THRESHOLD,
+            bins=20,
+        )
+    scope_skewness = (
+        _quality_metric_from_array(
+            element_skewness[selected],
+            lo=0.0,
+            hi=1.0,
+            threshold=SKEWNESS_MIN_QUALITY_THRESHOLD,
+            bins=10,
+        )
+        if element_skewness is not None and element_count > 0
+        else None
+    )
+    scope_aspect_ratio = (
+        _quality_metric_from_array(
+            element_aspect_ratio[selected],
+            lo=1.0,
+            hi=ASPECT_RATIO_MAX_QUALITY_THRESHOLD,
+            threshold=ASPECT_RATIO_MAX_QUALITY_THRESHOLD,
+            bins=10,
+            above_is_bad=True,
+        )
+        if element_aspect_ratio is not None and element_count > 0
+        else None
+    )
+    if quality is not None and scope_gamma is not None and selected_families.issubset({"tet4", "prism6"}) and quality.gamma_min < 0.08:
         warnings.append("minimum gamma below quality target")
     unavailable_gamma_families = sorted(
         selected_families - {"tet4", "prism6"}
     )
     if unavailable_gamma_families:
         families = ", ".join(unavailable_gamma_families)
-        warnings.append(f"Gmsh gamma is undefined for {families}; omitted for this scope")
+        warnings.append(f"Gmsh gamma is undefined for {families}; using shape quality fallback")
     return MeshStatisticsScope(
         id=scope_id,
         kind=kind,
@@ -9207,12 +9368,18 @@ def _mesh_scope_statistics(
         edge_length_std=edge_length_std,
         inverted_count=inverted_count,
         degenerate_count=degenerate_count,
-        sicn=_quality_metric_from_report(quality, "sicn"),
+        sicn=scope_sicn,
         gamma=scope_gamma,
+        skewness=scope_skewness,
+        aspect_ratio=scope_aspect_ratio,
         quality_by_family=quality_by_family,
         warnings=warnings,
         volume_histogram=volume_histogram,
         edge_length_histogram=edge_length_histogram,
+        worst_elements=list(worst_elements or []),
+        worst_elements_by_metric={
+            k: list(v) for k, v in (worst_elements_by_metric or {}).items()
+        },
     )
 
 
@@ -9236,6 +9403,93 @@ def _build_mesh_statistics_report(mesh: MeshData, mesh_name: str) -> MeshStatist
         boundary_face_counts, interface_count, exterior_face_count = (
             _tetra_marker_face_statistics(mesh)
         )
+    element_skewness, element_aspect_ratio = _mesh_per_element_edge_metrics(mesh)
+
+    global_sicn: NDArray[np.float64] | None = None
+    if mesh.quality is not None and mesh.quality.element_sicn is not None:
+        sicn_arr = np.asarray(mesh.quality.element_sicn, dtype=np.float64)
+        if sicn_arr.size == mesh.n_elements:
+            global_sicn = sicn_arr
+
+    global_gamma: NDArray[np.float64] | None = None
+    if mesh.n_elements > 0:
+        gamma_arr = (
+            np.asarray(mesh.quality.element_gamma, dtype=np.float64).copy()
+            if mesh.quality is not None
+            and mesh.quality.element_gamma is not None
+            and len(mesh.quality.element_gamma) == mesh.n_elements
+            else np.full(mesh.n_elements, np.nan, dtype=np.float64)
+        )
+        if np.any(np.isfinite(gamma_arr)):
+            global_gamma = gamma_arr
+
+    marker_values = sorted(int(value) for value in np.unique(mesh.element_markers))
+    scope_label_by_marker = {
+        marker: ("Airbox" if marker == 0 else f"Domain {marker}")
+        for marker in marker_values
+    }
+
+    def _scope_worst(
+        element_mask: NDArray[np.bool_] | None,
+    ) -> tuple[list[dict[str, object]], dict[str, list[dict[str, object]]]]:
+        by_metric: dict[str, list[dict[str, object]]] = {}
+        if global_gamma is not None:
+            by_metric["gamma"] = _ranked_worst_elements(
+                mesh,
+                absolute_volumes=absolute_volumes,
+                scope_label_by_marker=scope_label_by_marker,
+                metric="gamma",
+                values=global_gamma.tolist(),
+                element_mask=element_mask,
+                element_skewness=element_skewness,
+                element_aspect_ratio=element_aspect_ratio,
+                global_gamma=global_gamma,
+                global_sicn=global_sicn,
+            )
+        if global_sicn is not None:
+            by_metric["sicn"] = _ranked_worst_elements(
+                mesh,
+                absolute_volumes=absolute_volumes,
+                scope_label_by_marker=scope_label_by_marker,
+                metric="sicn",
+                values=global_sicn.tolist(),
+                element_mask=element_mask,
+                element_skewness=element_skewness,
+                element_aspect_ratio=element_aspect_ratio,
+                global_gamma=global_gamma,
+                global_sicn=global_sicn,
+            )
+        if mesh.n_elements > 0:
+            by_metric["skewness"] = _ranked_worst_elements(
+                mesh,
+                absolute_volumes=absolute_volumes,
+                scope_label_by_marker=scope_label_by_marker,
+                metric="skewness",
+                values=element_skewness.tolist(),
+                element_mask=element_mask,
+                element_skewness=element_skewness,
+                element_aspect_ratio=element_aspect_ratio,
+                global_gamma=global_gamma,
+                global_sicn=global_sicn,
+            )
+            by_metric["aspect_ratio"] = _ranked_worst_elements(
+                mesh,
+                absolute_volumes=absolute_volumes,
+                scope_label_by_marker=scope_label_by_marker,
+                metric="aspect_ratio",
+                values=element_aspect_ratio.tolist(),
+                element_mask=element_mask,
+                descending=True,
+                element_skewness=element_skewness,
+                element_aspect_ratio=element_aspect_ratio,
+                global_gamma=global_gamma,
+                global_sicn=global_sicn,
+            )
+        primary = by_metric.get("gamma") or by_metric.get("sicn") or by_metric.get("skewness") or []
+        return primary, by_metric
+
+    worst_elements, worst_elements_by_metric = _scope_worst(None)
+
     all_mask = np.ones(mesh.n_elements, dtype=np.bool_)
     global_scope = _mesh_scope_statistics(
         mesh,
@@ -9251,13 +9505,20 @@ def _build_mesh_statistics_report(mesh: MeshData, mesh_name: str) -> MeshStatist
         quality=mesh.quality,
         boundary_face_count=exterior_face_count,
         mixed_topology=mixed_topology,
+        element_skewness=element_skewness,
+        element_aspect_ratio=element_aspect_ratio,
+        global_sicn=global_sicn,
+        global_gamma=global_gamma,
+        worst_elements=worst_elements,
+        worst_elements_by_metric=worst_elements_by_metric,
     )
     scopes: list[MeshStatisticsScope] = []
-    for marker in sorted(int(value) for value in np.unique(mesh.element_markers)):
+    for marker in marker_values:
         marker_mask = mesh.element_markers == marker
         quality = mesh.per_domain_quality.get(marker) if mesh.per_domain_quality else None
         role = "air" if marker == 0 else "domain"
-        label = "Airbox" if marker == 0 else f"Domain {marker}"
+        label = scope_label_by_marker[marker]
+        scope_worst, scope_worst_by_metric = _scope_worst(marker_mask)
         scopes.append(
             _mesh_scope_statistics(
                 mesh,
@@ -9273,6 +9534,12 @@ def _build_mesh_statistics_report(mesh: MeshData, mesh_name: str) -> MeshStatist
                 quality=quality,
                 boundary_face_count=boundary_face_counts.get(marker, 0),
                 mixed_topology=mixed_topology,
+                element_skewness=element_skewness,
+                element_aspect_ratio=element_aspect_ratio,
+                global_sicn=global_sicn,
+                global_gamma=global_gamma,
+                worst_elements=scope_worst,
+                worst_elements_by_metric=scope_worst_by_metric,
             )
         )
     empty_mask = np.zeros(mesh.n_elements, dtype=np.bool_)
@@ -9312,32 +9579,6 @@ def _build_mesh_statistics_report(mesh: MeshData, mesh_name: str) -> MeshStatist
                 mixed_topology=mixed_topology,
             )
         )
-    scope_label_by_marker = {
-        int(scope.marker): scope.label
-        for scope in scopes
-        if scope.marker is not None
-    }
-    worst_elements_by_metric: dict[str, list[dict[str, object]]] = {}
-    if mesh.quality is not None:
-        if mesh.quality.element_gamma is not None:
-            worst_elements_by_metric["gamma"] = _ranked_worst_elements(
-                mesh,
-                absolute_volumes=absolute_volumes,
-                scope_label_by_marker=scope_label_by_marker,
-                metric="gamma",
-                values=mesh.quality.element_gamma,
-            )
-        if mesh.quality.element_sicn is not None:
-            worst_elements_by_metric["sicn"] = _ranked_worst_elements(
-                mesh,
-                absolute_volumes=absolute_volumes,
-                scope_label_by_marker=scope_label_by_marker,
-                metric="sicn",
-                values=mesh.quality.element_sicn,
-            )
-    worst_elements = worst_elements_by_metric.get(
-        "gamma", worst_elements_by_metric.get("sicn", [])
-    )
     quality_source = (
         mesh.quality.quality_source
         if mesh.quality is not None
@@ -9369,29 +9610,44 @@ def _ranked_worst_elements(
     scope_label_by_marker: dict[int, str],
     metric: str,
     values: list[float],
+    element_mask: NDArray[np.bool_] | None = None,
+    descending: bool = False,
+    element_skewness: NDArray[np.float64] | None = None,
+    element_aspect_ratio: NDArray[np.float64] | None = None,
+    global_gamma: NDArray[np.float64] | None = None,
+    global_sicn: NDArray[np.float64] | None = None,
 ) -> list[dict[str, object]]:
     quality_values = np.asarray(values, dtype=np.float64)
     if quality_values.size != mesh.n_elements or quality_values.size == 0:
         return []
     valid = np.isfinite(quality_values)
-    if metric == "gamma":
-        valid &= np.isin(mesh.cell_types, ("tet4", "prism6"))
+    if element_mask is not None:
+        valid &= np.asarray(element_mask, dtype=np.bool_)
     candidate_indices = np.flatnonzero(valid)
     if candidate_indices.size == 0:
         return []
     gamma = (
-        np.asarray(mesh.quality.element_gamma, dtype=np.float64)
-        if mesh.quality is not None and mesh.quality.element_gamma is not None
-        else None
+        global_gamma
+        if global_gamma is not None
+        else (
+            np.asarray(mesh.quality.element_gamma, dtype=np.float64)
+            if mesh.quality is not None and mesh.quality.element_gamma is not None
+            else None
+        )
     )
     sicn = (
-        np.asarray(mesh.quality.element_sicn, dtype=np.float64)
-        if mesh.quality is not None and mesh.quality.element_sicn is not None
-        else None
+        global_sicn
+        if global_sicn is not None
+        else (
+            np.asarray(mesh.quality.element_sicn, dtype=np.float64)
+            if mesh.quality is not None and mesh.quality.element_sicn is not None
+            else None
+        )
     )
     count = min(10, candidate_indices.size)
+    order_key = -quality_values[candidate_indices] if descending else quality_values[candidate_indices]
     ranked: list[dict[str, object]] = []
-    for candidate_index in np.argsort(quality_values[candidate_indices])[:count]:
+    for candidate_index in np.argsort(order_key)[:count]:
         element_index = candidate_indices[candidate_index]
         elem = int(element_index)
         marker = int(mesh.element_markers[elem])
@@ -9399,6 +9655,7 @@ def _ranked_worst_elements(
         connectivity = _mesh_cell_connectivity(
             mesh, np.asarray([elem], dtype=np.int64), family
         )[0]
+        primary_conn = connectivity
         ranked.append(
             {
                 "element_index": elem,
@@ -9409,16 +9666,32 @@ def _ranked_worst_elements(
                     float(gamma[elem])
                     if gamma is not None
                     and elem < gamma.size
-                    and family in {"tet4", "prism6"}
+                    and np.isfinite(gamma[elem])
                     else None
                 ),
                 "sicn": (
                     float(sicn[elem])
-                    if sicn is not None and elem < sicn.size
+                    if sicn is not None
+                    and elem < sicn.size
+                    and np.isfinite(sicn[elem])
+                    else None
+                ),
+                "skewness": (
+                    float(element_skewness[elem])
+                    if element_skewness is not None
+                    and elem < element_skewness.size
+                    and np.isfinite(element_skewness[elem])
+                    else None
+                ),
+                "aspect_ratio": (
+                    float(element_aspect_ratio[elem])
+                    if element_aspect_ratio is not None
+                    and elem < element_aspect_ratio.size
+                    and np.isfinite(element_aspect_ratio[elem])
                     else None
                 ),
                 "volume": float(absolute_volumes[elem]),
-                "centroid": np.mean(mesh.nodes[connectivity], axis=0).tolist(),
+                "centroid": np.mean(mesh.nodes[primary_conn], axis=0).tolist(),
             }
         )
     return ranked
@@ -9496,10 +9769,16 @@ def _mesh_statistics_scope_to_ir(
         "degenerate_count": scope.degenerate_count,
         "sicn": scope.sicn,
         "gamma": scope.gamma,
+        "skewness": scope.skewness,
+        "aspect_ratio": scope.aspect_ratio,
         "warnings": scope.warnings,
     }
     if scope.quality_by_family:
         result["quality_by_family"] = scope.quality_by_family
+    if scope.worst_elements:
+        result["worst_elements"] = scope.worst_elements
+    if scope.worst_elements_by_metric:
+        result["worst_elements_by_metric"] = scope.worst_elements_by_metric
     return result
 
 

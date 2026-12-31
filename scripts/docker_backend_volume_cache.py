@@ -121,6 +121,12 @@ def _sha256(value: Any) -> str:
     return hashlib.sha256(_canonical_bytes(value)).hexdigest()
 
 
+def private_group_key(project_id: str, worktree_id: str, source_root: str) -> str:
+    """Derive the same group address during publication, measurement and recovery."""
+    return _sha256({"schema": "fullmag.private-group-cache-unit.v1", "project_id": project_id,
+                    "worktree_id": worktree_id, "source_root": source_root})
+
+
 def _read_json_output(value: Any) -> Any:
     if isinstance(value, (dict, list)):
         return value
@@ -517,8 +523,7 @@ def _plan(
             raise BackendVolumeCacheError("Single group storage requires canonical control and shared packages")
         if group_helper_id is not None and re.fullmatch(r"[0-9a-f]{64}", group_helper_id) is None:
             raise BackendVolumeCacheError("Group helper identity must be an exact container ID")
-        unit_key = _sha256({"schema": "fullmag.private-group-cache-unit.v1", "project_id": project_id,
-                           "worktree_id": worktree_id, "source_root": identity["inputs"]["source_root"]})
+        unit_key = private_group_key(project_id, worktree_id, identity["inputs"]["source_root"])
         volume_names[BUILD_VOLUME_ROLE] = control_volume_name
     owner_id = unit_key
     profile = {

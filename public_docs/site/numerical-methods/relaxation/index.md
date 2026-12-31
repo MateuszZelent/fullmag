@@ -100,8 +100,9 @@ $\mathbf m_i$ is the magnetization normalized by the local saturation magnetizat
 The accepted state is constrained by $\lVert\mathbf m_i\rVert_2=1$. The public default
 `tolT=1e-6` is a torque threshold in tesla; the runtime comparison is made against
 $\varepsilon_{\tau,\mathrm{A/m}}=10^{-6}/\mu_0=0.7957747154594767\ \mathrm{A\,m^{-1}}$.
-The energy criterion, when present, is conjunctive with torque. `max_steps` and the LLG-only
-time ceiling are budgets, never proofs of equilibrium.
+The energy criterion, when present, is independent of torque: either enabled criterion completes the
+stage. `max_steps` and the LLG-only time ceiling are budgets, never proofs of equilibrium. See
+{doc}`stopping-criteria`.
 
 ## Algorithm selection and exact internal policy
 

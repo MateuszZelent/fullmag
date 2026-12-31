@@ -1,5 +1,8 @@
 const MU0_T_PER_APM = 4 * Math.PI * 1e-7;
-export const DEFAULT_RELAX_TORQUE_APM = 1e-4;
+/** Same default as `DEFAULT_RELAXATION_TORQUE_TOLERANCE_T` in fullmag-py. */
+export const DEFAULT_RELAX_TORQUE_APM = apmFromTesla(1e-6);
+/** Hysteresis settle steps keep their own, stricter default. */
+export const DEFAULT_HYSTERESIS_TORQUE_APM = 1e-4;
 
 export function apmFromTesla(valueT: number): number {
   return valueT / MU0_T_PER_APM;

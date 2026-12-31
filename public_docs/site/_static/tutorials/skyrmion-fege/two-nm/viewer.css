@@ -1,0 +1,96 @@
+#fege-pair {
+  color: var(--fm-plot-text);
+  font-variant-numeric: tabular-nums;
+}
+#fege-pair[hidden] { display: none; }
+#fege-pair .fege-pair-maps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 1rem;
+  padding: 1rem;
+}
+#fege-pair .fege-pair-info {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: .5rem;
+  line-height: 1.5;
+}
+#fege-pair .fege-pair-info small {
+  color: var(--fm-plot-secondary);
+  font-size: .82rem;
+}
+#fege-pair canvas {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: .35rem;
+  margin-block: .35rem;
+}
+#fege-pair .fm-doc-fig__slider-group {
+  flex: 1 1 12rem;
+  min-width: 0;
+  white-space: nowrap;
+}
+#fege-pair input {
+  flex: 1;
+  min-width: 3rem;
+  height: 2rem;
+  margin: 0;
+}
+#fege-pair :is(input, button):focus-visible {
+  outline: 2px solid var(--fm-plot-blue);
+  outline-offset: 3px;
+}
+#fege-pair .fm-doc-fig__btn { min-height: 2.5rem; }
+#fege-pair .fm-doc-fig__footer {
+  color: var(--fm-plot-text);
+  font-size: .9rem;
+  font-weight: 600;
+}
+#fege-pair [data-time] {
+  display: inline-block;
+  min-width: 3.75rem;
+  text-align: right;
+}
+#fege-pair .fege-pair-legend {
+  display: inline-flex;
+  align-items: center;
+  font-size: .8rem;
+  gap: .45rem;
+  white-space: nowrap;
+}
+#fege-pair .fege-pair-ramp {
+  width: 5rem;
+  height: .55rem;
+  border-radius: .2rem;
+  background: linear-gradient(to right, #cf4b27, #fff4d8, #123952);
+}
+
+@media (max-width: 35rem) {
+  #fege-pair .fm-doc-fig__header {
+    padding: .55rem .75rem;
+    gap: .35rem;
+  }
+  #fege-pair .fm-doc-fig__controls {
+    padding: .25rem .75rem .45rem;
+    gap: .2rem;
+  }
+  #fege-pair .fege-pair-maps {
+    padding: .55rem .75rem;
+    gap: .55rem;
+  }
+  #fege-pair .fege-pair-info {
+    font-size: .92rem;
+    line-height: 1.4;
+  }
+  #fege-pair canvas {
+    margin: .25rem 0;
+  }
+  #fege-pair .fm-doc-fig__footer {
+    font-size: .84rem;
+    padding: .35rem .75rem;
+    gap: .2rem;
+  }
+}

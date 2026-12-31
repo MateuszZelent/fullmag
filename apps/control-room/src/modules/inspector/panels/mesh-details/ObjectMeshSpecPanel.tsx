@@ -19,20 +19,28 @@ import { ownerWoodpile, readLocalMeshRules, validateLocalMeshFields } from "@/sh
 import { minimumSizeConflict } from "@/shared/domain/mesh/localRulePreview";
 import { CadReferencePreview } from "./CadRuleEditor";
 import { LocalRuleEditor } from "./LocalRuleEditor";
+import { WoodpileShellEditor } from "./WoodpileShellEditor";
+import { hasShellOperations, readShellRecipe, shellExtent } from "@/shared/domain/mesh/woodpileShell";
 import { ImportedStlSummary } from "./ImportedStlSummary";
 import type { CommandQueueStatusResource, JsonObject, MeshObjectConfigResource } from "@/kernel/api/apiTypes";
 import { SIMULATION_COMMANDS_PATH } from "@/kernel/api/apiPaths";
+import {
+  MODEL_GEOMETRY_DIAGNOSTICS_PATH,
+  MODEL_GEOMETRY_VALIDATION_PATH,
+  MODEL_READINESS_PATH,
+} from "@/kernel/api/apiPaths";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import * as geometryLifecycleResources from "@/kernel/resources/geometryLifecycleResources";
 import * as meshPolicyResourceCache from "@/kernel/resources/meshPolicyResourceCache";
-import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
+import { sessionRequestScopeKey, sessionResourceIdentityKey } from "@/kernel/resources/sessionResourceIdentity";
 import * as studyRuntimeResources from "@/kernel/resources/studyRuntimeResources";
 import * as sessionStatusHooks from "@/kernel/resources/useSessionStatus";
 import {
   normalizeMeshBuildHistory,
   type MeshBuildHistoryEntry,
 } from "@/shared/domain/mesh/meshBuildHistory";
+import { resolveMeshBuildFreshness } from "@/shared/domain/mesh/meshBuildFreshness";
 import { normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
 import { Button } from "@/shared/ui/Button";
 
@@ -111,6 +119,9 @@ const useSafeMeshBuildHistoryResource =
   safeModField(geometryLifecycleResources, "useMeshBuildHistoryResource") ??
   ((_opts?: { enabled?: boolean }) =>
     emptyResource<{ entries?: unknown[]; history?: unknown }>());
+const useSafeMeshSharedDomainManifestResource =
+  safeModField(geometryLifecycleResources, "useMeshSharedDomainManifestResource") ??
+  ((_opts?: { enabled?: boolean }) => emptyResource<Record<string, unknown>>());
 const useSafeFdmRegionMembershipResource =
   safeModField(geometryLifecycleResources, "useFdmRegionMembershipResource") ??
   ((_opts?: { enabled?: boolean }) => emptyResource<never>());
@@ -271,12 +282,29 @@ function useActiveMeshLane(): "fdm" | "fem" | "unresolved" {
   return "unresolved";
 }
 
+function createMeshPolicyControllerSlot(): {
+  acknowledgeCommitted: () => void;
+  set: (ctrl: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> }) => void;
+} {
+  let current: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> } | null =
+    null;
+  return {
+    acknowledgeCommitted: () => {
+      current?.acknowledgeCommitted();
+    },
+    set: (ctrl) => {
+      current = ctrl;
+    },
+  };
+}
+
 export function ObjectMeshInspectorSpecPanel({
   selection,
 }: InspectorPanelProps): ReactNode {
   const kernel = useKernel();
-  const sessionScopeKey =
-    sessionRequestScopeKey(sessionStatusHooks.useSessionResourceIdentity()) ?? undefined;
+  const identity = sessionStatusHooks.useSessionResourceIdentity();
+  const sessionScopeKey = sessionRequestScopeKey(identity) ?? undefined;
+  const previewSession = identity ? sessionResourceIdentityKey(identity) : null;
   const activeLane = useActiveMeshLane();
   const fdmMode = activeLane === "fdm";
   const femMode = activeLane === "fem";
@@ -315,6 +343,8 @@ export function ObjectMeshInspectorSpecPanel({
   });
   const capabilitiesRes = useSafeMeshCapabilitiesResource({ enabled: femMode });
   const buildHistoryRes = useSafeMeshBuildHistoryResource({ enabled: femMode });
+  const sharedManifestRes = useSafeMeshSharedDomainManifestResource({ enabled: femMode });
+  const [controllerSlot] = useState(createMeshPolicyControllerSlot);
 
   const fdmDomain = geometryLifecycleResources.useDomainMetaResource({
     enabled: fdmMode,
@@ -482,6 +512,7 @@ export function ObjectMeshInspectorSpecPanel({
   const [statusFeedback, setStatusFeedback] = useState<{
     tone: "info" | "warn" | "err";
     text: string;
+    reviewScript?: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -543,6 +574,9 @@ export function ObjectMeshInspectorSpecPanel({
 
   const savedFieldsText = useMemo(() => {
     if (!latest || policyRes.status !== "ready") return "Saved size fields unavailable";
+    const shell = readShellRecipe(latest.config?.operations);
+    if (typeof shell === "string") return shell;
+    if (shell) return "Saved woodpile shell · " + shell.regions.length + " refinement regions";
     const saved = latest.config?.size_fields;
     const entries = Array.isArray(saved) ? saved : [];
     const disabled = entries.filter((entry) => {
@@ -585,13 +619,27 @@ export function ObjectMeshInspectorSpecPanel({
           sessionStatusData?.resources?.mesh_revision);
   const reportSummary = asRecord(asRecord(asRecord(sizeFieldRes.data)?.size_field)?.realization_summary);
   const currentGeneration = sessionStatusData?.resources?.domain_generation_id ?? sessionStatusData?.domain?.generation_id;
-  const reportGeneration = sizeFieldRes.status === "ready" && reportSummary?.status === "current" &&
-    reportSummary.mesh_generation_id === currentGeneration && asRecord(sizeFieldRes.data)?.object_id === objectId &&
+  const matchingReport = sizeFieldRes.status === "ready" && currentGeneration != null &&
+    reportSummary?.mesh_generation_id === currentGeneration && asRecord(sizeFieldRes.data)?.object_id === objectId &&
     asRecord(sizeFieldRes.data)?.revision === sessionStatusData?.resources?.mesh_revision &&
-    !("refreshError" in sizeFieldRes && sizeFieldRes.refreshError) ? currentGeneration : null;
-  const commandContext = useMemo(
-    () =>
+    !("refreshError" in sizeFieldRes && sizeFieldRes.refreshError);
+  const reportGeneration = matchingReport && reportSummary?.status === "current" ? currentGeneration : null;
+  const staleBinding = matchingReport && reportSummary?.status === "stale";
+  const sharedDomainFreshness = useMemo(() => {
+    if (!femMode) return null;
+    const manifestRec = asRecord(sharedManifestRes.data);
+    if (!manifestRec) return null;
+    return resolveMeshBuildFreshness({
+      manifest: manifestRec,
+      sceneRevision: scene.data?.revision ?? null,
+      statusMeshRevision: sessionStatusData?.resources?.mesh_revision ?? null,
+    });
+  }, [femMode, scene.data?.revision, sessionStatusData?.resources?.mesh_revision, sharedManifestRes.data]);
+
+  const buildCommandContext = useCallback(
+    (input?: unknown) =>
       createCommandContext("inspector", kernel, {
+        ...(input !== undefined ? { input } : {}),
         resourceData: {
           ...(sessionStatusData
             ? {
@@ -603,12 +651,20 @@ export function ObjectMeshInspectorSpecPanel({
             ? { [geometryLifecycleResources.SCENE_RESOURCE_KEY]: scene.data }
             : {}),
           [SIMULATION_COMMANDS_PATH]: commandQueue.data,
+          ...(capabilitiesRes.data
+            ? {
+                [geometryLifecycleResources.MESH_CAPABILITIES_RESOURCE_KEY]:
+                  capabilitiesRes.data,
+              }
+            : {}),
         },
         sessionScopeKey: sessionScopeKey ?? null,
         sourceDetail: "object.mesh",
       }),
-    [commandQueue.data, kernel, scene.data, sessionScopeKey, sessionStatusData],
+    [capabilitiesRes.data, commandQueue.data, kernel, scene.data, sessionScopeKey, sessionStatusData],
   );
+
+  const commandContext = useMemo(() => buildCommandContext(), [buildCommandContext]);
 
   const persistObjectPolicy = useCallback(
     async (draft: ObjectMeshSpecDraft): Promise<boolean> => {
@@ -645,6 +701,15 @@ export function ObjectMeshInspectorSpecPanel({
       const built = buildObjectMeshPolicyReplaceRequest(synced);
       if ("error" in built) {
         throw new Error(built.error);
+      }
+      const shell = readShellRecipe(built.request.config?.operations);
+      if (typeof shell === "string") throw Error(shell);
+      if (shell) {
+        if (sceneRevision == null || scene.status !== "ready") throw Error("Wait for the current CAD scene.");
+        if (automaticBodyActive) throw Error("Disable automatic sizing before applying a woodpile shell.");
+        const owner = scene.data?.objects?.find(obj => obj.id === objectId);
+        if (owner?.role !== "magnet") throw Error("A woodpile shell requires a magnetic body.");
+        if (!shellExtent(owner.geometry)) throw Error("A shell requires a Difference of two Woodpile stacks.");
       }
       const localError = validateLocalMeshFields(built.request.config?.size_fields, objectId, scene.data?.objects);
       if (localError) throw new Error(localError);
@@ -690,7 +755,7 @@ export function ObjectMeshInspectorSpecPanel({
           kernel.api.meshing,
           objectId,
           { ...wireRequest, expected_revision: expectedRevision,
-            ...(cad.length && sceneRevision != null ? { expected_scene_revision: sceneRevision } : {}) },
+            ...((cad.length || shell) && sceneRevision != null ? { expected_scene_revision: sceneRevision } : {}) },
           sessionScopeKey,
         );
       } catch (error) {
@@ -744,6 +809,16 @@ export function ObjectMeshInspectorSpecPanel({
         geometryLifecycleResources.MESH_SEMANTICS_RESOURCE_KEY,
         policyMutationToken,
       );
+      const universePolicyKey = safeModField(
+        geometryLifecycleResources,
+        "MESH_UNIVERSE_POLICY_RESOURCE_KEY",
+      );
+      if (universePolicyKey) {
+        kernel.resources.invalidate(universePolicyKey, nextRev);
+      }
+      kernel.resources.invalidate(MODEL_GEOMETRY_VALIDATION_PATH, nextRev);
+      kernel.resources.invalidate(MODEL_GEOMETRY_DIAGNOSTICS_PATH, nextRev);
+      kernel.resources.invalidate(MODEL_READINESS_PATH, nextRev);
       kernel.resources.invalidate(
         geometryLifecycleResources.SCENE_RESOURCE_KEY,
         policyMutationToken,
@@ -753,7 +828,10 @@ export function ObjectMeshInspectorSpecPanel({
         policyMutationToken,
       );
       setRestoredOverrides(undefined);
-      setStatusFeedback(null);
+      setStatusFeedback(shell || hasShellOperations(baseline.configText) ? {
+        tone: "info", reviewScript: true,
+        text: "Check Code before saving the workspace. If Python is out of sync, review your edits and use Sync Script from Scene.",
+      } : null);
       setPinned((previous) => previous?.key === policyKey
         ? { key: policyKey, resource: next, expectedRevision: next.revision }
         : previous);
@@ -787,16 +865,23 @@ export function ObjectMeshInspectorSpecPanel({
       currentDraft: ObjectMeshSpecDraft,
       baseDraft: ObjectMeshSpecDraft,
     ) => {
+      setStatusFeedback(null);
       try {
         if (JSON.stringify(currentDraft) !== JSON.stringify(baseDraft)) {
           if (!await applyRef.current?.()) return;
         }
-        const result = await kernel.commands.execute(commandId, commandContext);
-        if (result.status === "failed" || result.status === "pending") {
+        const ctx = commandId === "mesh.build-selected" && objectId
+          ? buildCommandContext({ object_id: objectId }) : buildCommandContext();
+        const result = await kernel.commands.execute(commandId, ctx);
+        if (result.status === "failed" || (result.status === "cancelled" && result.message)) {
           setStatusFeedback({
-            tone: result.status === "failed" ? "err" : "warn",
-            text: result.message ?? (result.status === "failed"
-              ? "Build failed. Review the build report." : "Build completion is unconfirmed."),
+            tone: "err",
+            text: result.message ?? "Build failed. Review the build report.",
+          });
+        } else if (result.status === "pending") {
+          setStatusFeedback({
+            tone: "warn",
+            text: result.message ?? "Build completion is unconfirmed.",
           });
         }
       } catch (error) {
@@ -806,7 +891,7 @@ export function ObjectMeshInspectorSpecPanel({
         });
       }
     },
-    [commandContext, kernel.commands],
+    [buildCommandContext, kernel.commands, objectId],
   );
 
   const hoverSizeDistributionBin = useCallback(
@@ -839,6 +924,23 @@ export function ObjectMeshInspectorSpecPanel({
         helpers.patchDraft(toSpecDraft(updated));
         return;
       }
+      if (key === "coreRelaxationEnabled") {
+        const enabled = Boolean(value);
+        const corePatch: Partial<ObjectMeshPolicyDraft> = enabled
+          ? {
+              coreRelaxationEnabled: true,
+              coreRelaxationGeometryName:
+                helpers.draft.coreRelaxationGeometryName.trim() || objectId || "",
+              coreRelaxationSamplingSurface:
+                helpers.draft.coreRelaxationSamplingSurface.trim() || "12",
+              coreRelaxationSamplingEdge:
+                helpers.draft.coreRelaxationSamplingEdge.trim() || "20",
+            }
+          : { coreRelaxationEnabled: false };
+        const updated = updateObjectMeshPolicyDraft(basePolicyDraft, corePatch);
+        helpers.patchDraft(toSpecDraft(updated));
+        return;
+      }
       if (key === "meshStrategy") {
         const nextStrategy = String(value ?? "");
         const strategyPatch: Partial<ObjectMeshPolicyDraft> =
@@ -847,28 +949,74 @@ export function ObjectMeshInspectorSpecPanel({
                 exactLayerCount: "true",
                 meshStrategy: "swept_prism",
                 order: "1",
+                sweepDirection: helpers.draft.sweepDirection || "auto",
                 sweepFaceMeshing: "triangular",
                 throughThicknessDistribution: "fixed",
-                throughThicknessElementRatio: "1",
-                throughThicknessElements: "1",
-                throughThicknessSymmetric: "false",
+                throughThicknessElementRatio:
+                  helpers.draft.throughThicknessElementRatio || "1",
+                throughThicknessElements:
+                  helpers.draft.throughThicknessElements || "2",
+                throughThicknessSymmetric:
+                  helpers.draft.throughThicknessSymmetric || "false",
                 topology: "prismatic",
-                transitionPolicy: "pyramid_to_tetrahedra",
+                transitionPolicy:
+                  helpers.draft.transitionPolicy === "pure_prism"
+                    ? "pure_prism"
+                    : "pyramid_to_tetrahedra",
               }
-            : {
-                configText: clearObjectMeshStrategyFromConfig(
-                  helpers.draft.configText,
-                ),
-                exactLayerCount: "",
-                meshStrategy: nextStrategy,
-                sweepFaceMeshing: "",
-                throughThicknessDistribution: "",
-                throughThicknessElementRatio: "",
-                throughThicknessElements: "",
-                throughThicknessSymmetric: "",
-                topology: "",
-                transitionPolicy: "",
-              };
+            : nextStrategy === "swept_hex"
+              ? {
+                  exactLayerCount: "true",
+                  meshStrategy: "swept_hex",
+                  order: "1",
+                  sweepDirection: helpers.draft.sweepDirection || "auto",
+                  sweepFaceMeshing: "quadrilateral",
+                  throughThicknessDistribution:
+                    helpers.draft.throughThicknessDistribution || "fixed",
+                  throughThicknessElementRatio:
+                    helpers.draft.throughThicknessElementRatio || "1",
+                  throughThicknessElements:
+                    helpers.draft.throughThicknessElements || "2",
+                  throughThicknessSymmetric:
+                    helpers.draft.throughThicknessSymmetric || "false",
+                  topology: "hexahedral",
+                  transitionPolicy:
+                    helpers.draft.transitionPolicy === "pyramid_to_tetrahedra"
+                      ? "pyramid_to_tetrahedra"
+                      : "pure_hex",
+                }
+              : nextStrategy === "thin_film_tetrahedral"
+                ? {
+                    configText: clearObjectMeshStrategyFromConfig(
+                      helpers.draft.configText,
+                    ),
+                    exactLayerCount: "",
+                    meshStrategy: "thin_film_tetrahedral",
+                    sweepDirection: "",
+                    sweepFaceMeshing: "",
+                    throughThicknessDistribution: "",
+                    throughThicknessElementRatio: "",
+                    throughThicknessElements:
+                      helpers.draft.throughThicknessElements || "2",
+                    throughThicknessSymmetric: "",
+                    topology: "",
+                    transitionPolicy: "",
+                  }
+                : {
+                    configText: clearObjectMeshStrategyFromConfig(
+                      helpers.draft.configText,
+                    ),
+                    exactLayerCount: "",
+                    meshStrategy: nextStrategy,
+                    sweepDirection: "",
+                    sweepFaceMeshing: "",
+                    throughThicknessDistribution: "",
+                    throughThicknessElementRatio: "",
+                    throughThicknessElements: "",
+                    throughThicknessSymmetric: "",
+                    topology: "",
+                    transitionPolicy: "",
+                  };
         const updated = updateObjectMeshPolicyDraft(basePolicyDraft, strategyPatch);
         helpers.patchDraft(toSpecDraft(updated));
         return;
@@ -907,7 +1055,7 @@ export function ObjectMeshInspectorSpecPanel({
         });
       }
     },
-    [],
+    [objectId],
   );
 
   const spec = useMemo<InspectorSpec<ObjectMeshSpecDraft>>(() => {
@@ -937,6 +1085,18 @@ export function ObjectMeshInspectorSpecPanel({
         ? "Switch Policy ownership to Custom object policy to edit per-object mesh parameters."
         : null;
     };
+    // Each policy row asks about the same immutable draft during render.
+    const shells = new WeakMap<ObjectMeshSpecDraft, boolean>();
+    const usesShell = (d: ObjectMeshSpecDraft) => {
+      const known = shells.get(d);
+      if (known !== undefined) return known;
+      const active = hasShellOperations(d.configText);
+      shells.set(d, active);
+      return active;
+    };
+    const conventionalOnly = (d: ObjectMeshSpecDraft) => usesShell(d)
+      ? "Woodpile shell uses its own sizing and meshing settings."
+      : customDisabled(d);
     const studyFdm = asRecord(asRecord(asRecord(scene.data)?.study)?.fdm);
     const authoredDefaultCell =
       Array.isArray(studyFdm?.default_cell) && studyFdm.default_cell.length >= 3
@@ -1020,11 +1180,13 @@ export function ObjectMeshInspectorSpecPanel({
         statePill: (d) =>
           fdmMode
             ? { label: "Structured mask", tone: "info" }
-            : automaticBodyActive
-              ? { label: "Automatic", tone: "info" }
-              : d.policyMode === "custom"
-                ? { label: "Custom policy", tone: "ok" }
-                : { label: "Inherited", tone: "neutral" },
+            : sharedDomainFreshness?.state === "stale"
+              ? { label: "Stale", tone: "warn" }
+              : automaticBodyActive
+                ? { label: "Automatic", tone: "info" }
+                : d.policyMode === "custom"
+                  ? { label: "Custom policy", tone: "ok" }
+                  : { label: "Inherited", tone: "neutral" },
         title: () => `${objectName} Mesh`,
       },
       facts: (d) => {
@@ -1090,6 +1252,20 @@ export function ObjectMeshInspectorSpecPanel({
             id: "restore-feedback",
             text: statusFeedback.text,
             tone: statusFeedback.tone,
+            ...(statusFeedback.reviewScript && {
+              quickFix: {
+                label: "Review Python",
+                onApply: () => { void kernel.commands.execute("workspace.script-view", commandContext); },
+              },
+            }),
+          });
+        }
+        if (femMode && sharedDomainFreshness?.state === "stale") {
+          notices.push({
+            id: "shared-domain-stale",
+            text: "Shared-domain mesh is stale relative to scene edits; rebuild required.",
+            title: "Mesh rebuild required",
+            tone: "warn",
           });
         }
         if (fdmMode && fdmGridMissing) {
@@ -1129,6 +1305,24 @@ export function ObjectMeshInspectorSpecPanel({
             notices.push({
               id: "single-prism-layer",
               text: "One exact prism layer requires layer-convergence evidence (1/2/3 layers) before scientific qualification.",
+              tone: "warn",
+            });
+          }
+          const hasBoundarySizing =
+            Boolean(d.boundaryLayerCount.trim()) ||
+            d.boundaryLayerThickness !== null;
+          const hasBoundaryTargets =
+            Boolean(d.boundaryLayerTargetSurfaceTags.trim()) ||
+            Boolean(d.boundaryLayerTargetCurveTags.trim()) ||
+            (Boolean(d.boundaryLayerTargetSurfaceSelectors.trim()) &&
+              d.boundaryLayerTargetSurfaceSelectors.trim() !== "[]") ||
+            (Boolean(d.boundaryLayerTargetCurveSelectors.trim()) &&
+              d.boundaryLayerTargetCurveSelectors.trim() !== "[]");
+          if (hasBoundarySizing && !hasBoundaryTargets) {
+            notices.push({
+              id: "boundary-layer-missing-targets",
+              text: 'Boundary layer sizing requires at least one target surface/curve tag or selector (e.g. [{"kind":"nearest_surface_to_point","point":[0,0,8e-8]}]), otherwise Gmsh ignores it.',
+              title: "Boundary-layer targets required",
               tone: "warn",
             });
           }
@@ -1312,7 +1506,8 @@ export function ObjectMeshInspectorSpecPanel({
                   render: (context: { baseline: ObjectMeshSpecDraft; draft: ObjectMeshSpecDraft }) => (
                     <AutomaticMeshPreparationControl
                       bodyId={objectId}
-                      disabled={JSON.stringify(context.draft) !== JSON.stringify(context.baseline)}
+                      disabled={(!automaticBodyActive && usesShell(context.draft)) ||
+                        JSON.stringify(context.draft) !== JSON.stringify(context.baseline)}
                       scene={scene.data}
                       sessionScopeKey={sessionScopeKey}
                     />
@@ -1355,21 +1550,21 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "readonly",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "calibrateFor",
                   label: "Calibrate for",
                   options: MESH_SIZE_CALIBRATIONS,
                   type: "select",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "sizePreset",
                   label: "Size preset",
                   options: MESH_SIZE_PRESETS,
                   type: "select",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "sizeFactor",
                   label: "Preset size factor",
                   mono: true,
@@ -1430,7 +1625,7 @@ export function ObjectMeshInspectorSpecPanel({
                   units: LENGTH_UNITS,
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "maximumElementGrowthRate",
                   label: automaticLabel(
                     "maximumElementGrowthRate",
@@ -1444,7 +1639,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "curvatureFactor",
                   label: automaticLabel(
                     "curvatureFactor",
@@ -1458,7 +1653,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "sizeFromCurvature",
                   label: "Size from curvature",
                   mono: true,
@@ -1466,7 +1661,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "narrowRegions",
                   label: "Narrow regions",
                   mono: true,
@@ -1474,7 +1669,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "narrowRegionResolution",
                   label: automaticLabel(
                     "narrowRegionResolution",
@@ -1488,10 +1683,11 @@ export function ObjectMeshInspectorSpecPanel({
                 },
                 {
                   disabledReason: (d) =>
+                    usesShell(d) ? "Set quadratic geometry in the study." :
                     automaticBodyActive ? "Automatic sizing fixes Tet4 connectivity at order 1." : d.policyMode !== "custom"
                       ? "Switch to Custom object policy to edit connectivity order."
-                      : d.meshStrategy === "swept_prism"
-                        ? "Exact layered prisms require connectivity order 1."
+                      : d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex"
+                        ? "Swept strategies require connectivity order 1."
                         : null,
                   key: "order",
                   label: "Connectivity order",
@@ -1512,7 +1708,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: true,
               icon: Layers,
               id: "sweep-strategy",
-              showWhen: () => !automaticBodyActive,
+              showWhen: d => !automaticBodyActive && !usesShell(d),
               modeTabId: "policy",
               rows: [
                 {
@@ -1522,6 +1718,7 @@ export function ObjectMeshInspectorSpecPanel({
                   options: [
                     { label: "Inherited", value: "" },
                     { label: "Free tetrahedral", value: "free_tetrahedral" },
+                    { label: "Thin-film tetrahedral", value: "thin_film_tetrahedral" },
                     {
                       disabledReason: topologyCapabilities.layeredPrism.enabled
                         ? undefined
@@ -1529,8 +1726,18 @@ export function ObjectMeshInspectorSpecPanel({
                             topologyCapabilities.layeredPrism.reason,
                             "Layered prism capability is not enabled",
                           ),
-                      label: "Layered prism (exact)",
+                      label: "Layered prism (swept / mixed)",
                       value: "swept_prism",
+                    },
+                    {
+                      disabledReason: topologyCapabilities.sweptHex.enabled
+                        ? undefined
+                        : sanitizeMeshDisplayText(
+                            topologyCapabilities.sweptHex.reason,
+                            "Swept hex capability is not enabled",
+                          ),
+                      label: "Swept hexahedral (hex8)",
+                      value: "swept_hex",
                     },
                   ],
                   structural: true,
@@ -1538,11 +1745,29 @@ export function ObjectMeshInspectorSpecPanel({
                 },
                 {
                   disabledReason: (d) => {
-                    if (d.policyMode !== "custom" || d.meshStrategy !== "swept_prism") {
-                      return "Select Custom object policy and Layered prism (exact) to choose layer count.";
+                    if (
+                      d.policyMode !== "custom" ||
+                      (d.meshStrategy !== "thin_film_tetrahedral" &&
+                        d.meshStrategy !== "swept_prism" &&
+                        d.meshStrategy !== "swept_hex")
+                    ) {
+                      return "Select Thin-film tetrahedral, Layered prism, or Swept hexahedral to choose layer count.";
                     }
-                    if (!topologyCapabilities.layeredPrism.enabled) {
-                      return sanitizeMeshDisplayText(topologyCapabilities.layeredPrism.reason);
+                    if (
+                      d.meshStrategy === "swept_prism" &&
+                      !topologyCapabilities.layeredPrism.enabled
+                    ) {
+                      return sanitizeMeshDisplayText(
+                        topologyCapabilities.layeredPrism.reason,
+                      );
+                    }
+                    if (
+                      d.meshStrategy === "swept_hex" &&
+                      !topologyCapabilities.sweptHex.enabled
+                    ) {
+                      return sanitizeMeshDisplayText(
+                        topologyCapabilities.sweptHex.reason,
+                      );
                     }
                     return null;
                   },
@@ -1553,19 +1778,141 @@ export function ObjectMeshInspectorSpecPanel({
                     { label: "2 layers (3 node planes)", value: "2" },
                     { label: "3 layers (4 node planes)", value: "3" },
                   ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "thin_film_tetrahedral" ||
+                    d.meshStrategy === "swept_prism" ||
+                    d.meshStrategy === "swept_hex",
+                  type: "select",
+                },
+                {
+                  disabledReason: customDisabled,
+                  key: "transitionPolicy",
+                  label: "Transition policy",
+                  options: [
+                    {
+                      label: "Mixed pyramid to tetrahedra (airbox)",
+                      value: "pyramid_to_tetrahedra",
+                    },
+                    { label: "Pure extruded prism", value: "pure_prism" },
+                  ],
+                  showWhen: (d) => d.meshStrategy === "swept_prism",
+                  type: "select",
+                },
+                {
+                  disabledReason: customDisabled,
+                  key: "transitionPolicy",
+                  label: "Transition policy",
+                  options: [
+                    { label: "Pure extruded hex", value: "pure_hex" },
+                    {
+                      label: "Mixed pyramid to tetrahedra (airbox)",
+                      value: "pyramid_to_tetrahedra",
+                    },
+                  ],
+                  showWhen: (d) => d.meshStrategy === "swept_hex",
+                  type: "select",
+                },
+                {
+                  disabledReason: customDisabled,
+                  key: "sweepDirection",
+                  label: "Sweep direction",
+                  options: [
+                    { label: "Auto (thin axis)", value: "auto" },
+                    { label: "X axis", value: "x" },
+                    { label: "Y axis", value: "y" },
+                    { label: "Z axis", value: "z" },
+                  ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex",
+                  type: "select",
+                },
+                {
+                  disabledReason: (d) =>
+                    customDisabled(d) ??
+                    (d.meshStrategy === "swept_prism"
+                      ? "Swept prism strategy requires triangular (prism6) face meshing."
+                      : d.meshStrategy === "swept_hex"
+                        ? "Swept hex strategy requires quadrilateral (hex8) face meshing."
+                        : null),
+                  key: "sweepFaceMeshing",
+                  label: "Sweep face meshing",
+                  options: [
+                    { label: "Triangular (prism6)", value: "triangular" },
+                    { label: "Quadrilateral (hex8)", value: "quadrilateral" },
+                  ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex",
+                  type: "select",
+                },
+                {
+                  disabledReason: (d) =>
+                    customDisabled(d) ??
+                    (d.meshStrategy === "swept_prism"
+                      ? "Strict prismatic sweeps require fixed (uniform) layer distribution."
+                      : null),
+                  key: "throughThicknessDistribution",
+                  label: "Through-thickness distribution",
+                  options: [
+                    { label: "Fixed (uniform)", value: "fixed" },
+                    { label: "Linear progression", value: "linear" },
+                    { label: "Exponential progression", value: "exponential" },
+                  ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex",
+                  structural: true,
+                  type: "select",
+                },
+                {
+                  disabledReason: customDisabled,
+                  key: "throughThicknessElementRatio",
+                  label: "Thickness element ratio",
+                  mono: true,
+                  placeholder: "1.0",
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_hex" &&
+                    (d.throughThicknessDistribution === "linear" ||
+                      d.throughThicknessDistribution === "exponential"),
+                  type: "text",
+                },
+                {
+                  disabledReason: customDisabled,
+                  key: "throughThicknessSymmetric",
+                  label: "Symmetric layer grading",
+                  options: [
+                    { label: "Off", value: "false" },
+                    { label: "On", value: "true" },
+                  ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex",
+                  type: "select",
+                },
+                {
+                  disabledReason: (d) =>
+                    customDisabled(d) ??
+                    (d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex"
+                      ? "Swept prism and swept hex strategies always enforce exact layer counts."
+                      : null),
+                  key: "exactLayerCount",
+                  label: "Exact layer count",
+                  options: [
+                    { label: "Enforced", value: "true" },
+                    { label: "Advisory", value: "false" },
+                  ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex",
                   type: "select",
                 },
                 {
                   format: (d) => {
                     const planes = nodePlaneCount(d.throughThicknessElements);
-                    return `${d.topology || "inherited"} · node planes: ${planes ?? "unset"} · transition: ${d.transitionPolicy || "none"}`;
+                    return `${d.topology || "inherited"} · dir: ${d.sweepDirection || "auto"} · node planes: ${planes ?? "unset"} · transition: ${d.transitionPolicy || "none"}`;
                   },
                   label: "Resolved sweep contract",
                   mono: true,
                   type: "readonly",
                 },
               ],
-              title: "Thin-film sweep strategy",
+              title: "Mesh strategy & sweep topology",
             },
             {
               defaultOpen: false,
@@ -1574,7 +1921,7 @@ export function ObjectMeshInspectorSpecPanel({
               modeTabId: "policy",
               rows: [
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "algorithm2d",
                   label: "Gmsh 2D algorithm",
                   mono: true,
@@ -1582,7 +1929,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "algorithm3d",
                   label: automaticLabel(
                     "algorithm3d",
@@ -1595,7 +1942,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "smoothingSteps",
                   label: "Smoothing steps",
                   mono: true,
@@ -1603,7 +1950,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "optimize",
                   label: automaticLabel(
                     "optimize",
@@ -1614,13 +1961,13 @@ export function ObjectMeshInspectorSpecPanel({
                   options: [
                     { label: "Inherited", value: "" },
                     { label: "Netgen", value: "Netgen" },
-                    { label: "High order", value: "HighOrder" },
+                    { disabledReason: "HighOrder requires quadratic connectivity.", label: "High order", value: "HighOrder" },
                     { label: "Relocate 3D", value: "Relocate3D" },
                   ],
                   type: "select",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "optimizeIterations",
                   label: automaticLabel(
                     "optimizeIterations",
@@ -1633,7 +1980,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "computeQuality",
                   label: "Compute quality",
                   options: [
@@ -1644,7 +1991,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "select",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "perElementQuality",
                   label: "Per-element quality",
                   options: [
@@ -1655,7 +2002,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "select",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerCount",
                   label: "Boundary-layer count",
                   mono: true,
@@ -1664,7 +2011,7 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   allowEmpty: true,
                   defaultDisplayUnit: "nm",
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerThickness",
                   label: "Boundary-layer thickness",
                   min: 0,
@@ -1674,14 +2021,14 @@ export function ObjectMeshInspectorSpecPanel({
                   units: LENGTH_UNITS,
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerStretching",
                   label: "Boundary-layer stretching",
                   mono: true,
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerTargetSurfaceTags",
                   label: "Boundary-layer surface tags",
                   mono: true,
@@ -1689,7 +2036,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerTargetCurveTags",
                   label: "Boundary-layer curve tags",
                   mono: true,
@@ -1697,16 +2044,17 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
+                  hint: 'Example: [{"kind":"nearest_surface_to_point","point":[0,0,8e-8]}]',
                   key: "boundaryLayerTargetSurfaceSelectors",
                   label: "Boundary-layer surface selectors (JSON)",
                   multiline: true,
-                  placeholder: "[]",
+                  placeholder: '[{"kind":"nearest_surface_to_point","point":[0,0,8e-8]}]',
                   type: "expression",
                   wide: true,
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerTargetCurveSelectors",
                   label: "Boundary-layer curve selectors (JSON)",
                   multiline: true,
@@ -1750,10 +2098,39 @@ export function ObjectMeshInspectorSpecPanel({
                     )}
                     <div className="mb-2 space-y-1 break-words text-xs tabular-nums">
                       <p>{savedFieldsText}</p>
-                      <p>Object build report · {fieldReportText}</p>
+                      {!usesShell(ctx.draft) && <p>Object build report · {fieldReportText}</p>}
                     </div>
+                    {sceneObject?.role === "magnet" && <WoodpileShellEditor
+                      key={"shell-" + policyKey}
+                      objectId={objectId}
+                      geometry={geometryRec}
+                      publication={{
+                        session: previewSession, binding: staleBinding ? "stale" : reportGeneration ? "current" : "unreported",
+                        sceneRevision, generation: currentGeneration, meshRevision: sessionStatusData?.resources?.mesh_revision,
+                        saved: ctx.draft.configText === ctx.baseline.configText && conflict === null &&
+                          ctx.draft.policyMode === "custom" && ctx.baseline.policyMode === "custom",
+                      }}
+                      configText={ctx.draft.configText}
+                      custom={ctx.draft.policyMode === "custom"}
+                      onIncompatibleRequest={pendingEdit ? () => {
+                        setRuleEdit(null);
+                        setStatusFeedback({ tone: "warn", text: "This shell uses ordered refinement regions. Remove the profile before adding conventional size fields." });
+                      } : undefined}
+                      disabled={automaticBodyActive || (policyRes.status !== "ready" && !draftBase)}
+                      onChange={configText => {
+                        if (usesShell(ctx.draft) && hasShellOperations(configText) && ctx.draft.policyMode === "custom") {
+                          // Only ordered operations changed. Project sizes on Apply
+                          // instead of staging auxiliary sync flags as user edits.
+                          ctx.patchDraft({ configText });
+                        } else {
+                          ctx.setField("configText", configText);
+                          ctx.patchDraft({ present: true, policyMode: "custom" });
+                        }
+                      }}
+                    />}
                     {cadReferenceOnly ? <CadReferencePreview objectId={objectId} sceneRevision={sceneRevision}
-                      onOpened={pendingEdit ? () => setRuleEdit(null) : undefined} /> : <LocalRuleEditor
+                      onOpened={pendingEdit ? () => setRuleEdit(null) : undefined} /> :
+                      usesShell(ctx.draft) ? null : <LocalRuleEditor
                       key={JSON.stringify([sessionScopeKey, objectId])}
                       configText={ctx.draft.configText}
                       custom={ctx.draft.policyMode === "custom"}
@@ -1788,6 +2165,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: true,
               icon: Ruler,
               id: "interface-transition",
+              showWhen: d => !usesShell(d),
               modeTabId: "refinement",
               rows: [
                 {
@@ -1837,6 +2215,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: true,
               icon: Activity,
               id: "core-relaxation",
+              showWhen: d => !usesShell(d),
               modeTabId: "refinement",
               rows: [
                 {
@@ -1849,8 +2228,13 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   key: "coreRelaxationGeometryName",
                   label: "Geometry name",
+                  placeholder: objectId || "object_id",
                   showWhen: (d) => d.coreRelaxationEnabled,
                   type: "text",
+                  validate: (val, d) =>
+                    d.coreRelaxationEnabled && !val.trim()
+                      ? "Geometry name is required (defaults to object ID)."
+                      : null,
                 },
                 {
                   allowEmpty: true,
@@ -1911,15 +2295,31 @@ export function ObjectMeshInspectorSpecPanel({
                   key: "coreRelaxationSamplingSurface",
                   label: "Surface sampling",
                   mono: true,
+                  placeholder: "12",
                   showWhen: (d) => d.coreRelaxationEnabled,
                   type: "text",
+                  validate: (val, d) => {
+                    if (!d.coreRelaxationEnabled) return null;
+                    const n = Number(val.trim());
+                    return !val.trim() || !Number.isInteger(n) || n < 2
+                      ? "Surface sampling must be an integer >= 2."
+                      : null;
+                  },
                 },
                 {
                   key: "coreRelaxationSamplingEdge",
                   label: "Edge sampling",
                   mono: true,
+                  placeholder: "20",
                   showWhen: (d) => d.coreRelaxationEnabled,
                   type: "text",
+                  validate: (val, d) => {
+                    if (!d.coreRelaxationEnabled) return null;
+                    const n = Number(val.trim());
+                    return !val.trim() || !Number.isInteger(n) || n < 2
+                      ? "Edge sampling must be an integer >= 2."
+                      : null;
+                  },
                 },
               ],
               title: "Object Core Relaxation",
@@ -1928,6 +2328,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: false,
               icon: Box,
               id: "manual-box-field",
+              showWhen: d => !usesShell(d),
               modeTabId: "refinement",
               rows: [
                 {
@@ -2020,6 +2421,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: false,
               icon: SlidersHorizontal,
               id: "edge-corner-refinement",
+              showWhen: d => !usesShell(d),
               modeTabId: "refinement",
               rows: [
                 {
@@ -2247,9 +2649,13 @@ export function ObjectMeshInspectorSpecPanel({
     persistObjectPolicy,
     draftBase,
     pendingEdit,
+    previewSession,
     cadReferenceOnly,
+    currentGeneration,
+    sessionStatusData?.resources?.mesh_revision,
     sceneRevision,
     reportGeneration,
+    staleBinding,
     latest,
     policyRes.status,
     qualityRes.data,
@@ -2261,10 +2667,18 @@ export function ObjectMeshInspectorSpecPanel({
     sessionScopeKey,
     setStatusFeedback,
     fieldReportText,
+    sharedDomainFreshness,
     statusFeedback,
     topologyCapabilities,
     topologyRes.data,
   ]);
+
+  const handleControllerReady = useCallback(
+    (ctrl: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> }) => {
+      controllerSlot.set(ctrl);
+    },
+    [controllerSlot],
+  );
 
   return (
     <SpecInspectorHost
@@ -2280,6 +2694,7 @@ export function ObjectMeshInspectorSpecPanel({
       selection={selection}
       spec={spec}
       onAfterFieldChange={handleAfterFieldChange}
+      onControllerReady={handleControllerReady}
     />
   );
 }

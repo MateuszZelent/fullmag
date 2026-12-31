@@ -49,6 +49,45 @@ class LiveSourceGitTests(unittest.TestCase):
             common.mkdir(parents=True)
             self.assertEqual(backend_source._live_git_dir(source, common), common)
 
+    def test_only_staging_unchanged_regular_files_is_an_index_transition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            repo.mkdir()
+            build = root / "build"
+            build.mkdir()
+            self._git(repo, "init", "-q")
+            self._git(repo, "config", "user.email", "dev@example.invalid")
+            self._git(repo, "config", "user.name", "DEV")
+            tracked = repo / "main.rs"
+            tracked.write_bytes(b"fn main() {}\n")
+            self._git(repo, "add", "main.rs")
+            self._git(repo, "commit", "-qm", "base")
+
+            def capture():
+                path = backend_source.capture_live_source_manifest(repo, repo / ".git", build)
+                return json.loads(path.read_bytes())["native_source_identity"]
+
+            clean = capture()
+            tracked.write_bytes(b"fn main() { run() }\n")
+            (repo / "run.rs").write_bytes(b"fn run() {}\n")
+            before = capture()
+            self._git(repo, "add", ".")
+            after = capture()
+            self.assertNotEqual(before["source_snapshot_sha256"], after["source_snapshot_sha256"])
+            self.assertEqual(backend_source.staged_paths(before, after), ["main.rs", "run.rs"])
+            for old, new in ((clean, after), (after, before), (before, before)):
+                self.assertIsNone(backend_source.staged_paths(old, new))
+            tracked.chmod(0o755)
+            self._git(repo, "add", "main.rs")
+            self.assertIsNone(backend_source.staged_paths(before, capture()))
+            tracked.chmod(0o644)
+            tracked.write_bytes(b"fn main() { changed() }\n")
+            self._git(repo, "add", "main.rs")
+            self.assertIsNone(backend_source.staged_paths(before, capture()))
+            self._git(repo, "commit", "-qm", "other head")
+            self.assertIsNone(backend_source.staged_paths(before, capture()))
+
     def test_windows_worktree_marker_accepts_case_insensitive_host_backref(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -307,6 +346,35 @@ class LiveSourceGitTests(unittest.TestCase):
                 {"status": "??", "paths": ["docs/new.md"]},
             ],
         )
+
+    def test_hash_cache_rejects_restored_mtime_and_in_place_rewrites(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "lib.rs"
+            path.write_bytes(b"first")
+            cache = backend_source._LiveHashCache()
+            cache.hash(root, path.name)
+            old = path.stat()
+            for replace, data in ((False, b"other"), (True, b"third")):
+                with self.subTest(replace=replace):
+                    if replace:
+                        new = root / "tmp"
+                        new.write_bytes(data)
+                        os.replace(new, path)
+                    else:
+                        # Wait through the filesystem timestamp tick.
+                        import time
+                        time.sleep(0.01)
+                        path.write_bytes(data)
+                    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+                    again = backend_source._LiveHashCache(cache.observed)
+                    self.assertEqual(again.hash(root, path.name)[2], hashlib.sha256(data).hexdigest())
+                    self.assertEqual(again.hits, 0)
+                    cache = again
+            other = root / "link"
+            os.link(path, other)
+            with self.assertRaises(backend_source.BackendSourceError):
+                cache.hash(root, path.name)
 
     def test_stream_hash_is_bounded_deterministic_and_preserves_metadata(self):
         with tempfile.TemporaryDirectory() as directory:

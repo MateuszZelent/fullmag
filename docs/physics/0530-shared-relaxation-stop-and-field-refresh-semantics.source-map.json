@@ -129,6 +129,30 @@
   ],
   "sources": [
     {
+      "id": "cpu-poisson-refresh",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_cache.cpp",
+      "symbol": "demag_poisson_should_refresh_field",
+      "responsibility": "Check the FEM CPU refresh deadline on the absolute solver clock"
+    },
+    {
+      "id": "demag-refresh-policy",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "has_demag_refresh_interval",
+      "responsibility": "Identify FEM plans that can reuse a demagnetizing field"
+    },
+    {
+      "id": "modal-source-scope",
+      "path": "crates/fullmag-runner/src/fem_eigen.rs",
+      "symbol": "validate_fem_relaxation_producer_source_scope",
+      "responsibility": "Check whether a field can certify a modal equilibrium"
+    },
+    {
+      "id": "modal-handoff",
+      "path": "crates/fullmag-cli/src/orchestrator.rs",
+      "symbol": "needs_modal_relaxation_certificate",
+      "responsibility": "Keep observation-only FEM runs out of the modal handoff"
+    },
+    {
       "id": "runner-stop",
       "path": "crates/fullmag-runner/src/relaxation/convergence.rs",
       "symbol": "relaxation_converged",
