@@ -581,7 +581,10 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         self.assertIn(worker, required['fullmag-api'])
         self.assertIn(fields, required['fullmag-api'])
         self.assertIn(cudss, required['fullmag-runner'])
-        for missing in (None, fem, fdm, worker, fields, cudss):
+        cpu = ('frequency_response::accepted_artifacts::output_publication_tests::'
+               'open_cpu_labels_are_resolved_from_the_drive_without_replacing_phase')
+        self.assertIn(cpu, required['fullmag-runner'])
+        for missing in (None, fem, fdm, worker, fields, cudss, cpu):
             with self.subTest(missing=missing):
                 results = [python] + [passed(*(n for n in required[crate] if n != missing))
                                       for crate in ('fullmag-session', 'fullmag-runner', 'fullmag-api')]

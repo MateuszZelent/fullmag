@@ -722,6 +722,8 @@ STORAGE_TESTS = {
         'frequency_response::accepted_artifacts::output_publication_tests::'
         'publishes_auto_gpu_cudss_with_native_solver_provenance',
         'frequency_response::accepted_artifacts::output_publication_tests::'
+        'open_cpu_labels_are_resolved_from_the_drive_without_replacing_phase',
+        'frequency_response::accepted_artifacts::output_publication_tests::'
         'rejects_cudss_point_and_sweep_provenance_drift',
         'frequency_response::accepted_artifacts::output_publication_tests::'
         'rejects_cudss_diagnostic_count_and_residual_drift',

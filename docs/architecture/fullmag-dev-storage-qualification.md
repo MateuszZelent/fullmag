@@ -240,6 +240,30 @@ katalogów wyników 49 zastanych przed kontynuacją zachowało identyczne
 skróty i inwentarze. Powtórzono kontrolę 42 wyników z wcześniejszymi
 przypiętymi skrótami, w tym 13 zestawów odpowiedzi.
 
+## Weryfikacja po restarcie WSL i granica ścieżki otwartej CPU
+
+W magazynie B przerwany start `f6cf8968ccb942f0a20f3627fd65b097`
+rozliczono wyłącznie jako `failed-confirmed`. Podgląd i zapis zwróciły
+ten sam SHA-256 `8945b5c0fb4e8050ee4c5359818aaaccc1e0bb5e87dd5edd95cde8655b379159`.
+Próba `373793ff94484832b97ff35a9fca030c` z nowym katalogiem sesji
+zbudowała pakiet dla drzewa `81abbdbde4325aa05dc309cf47a830385d9d489c`.
+Na tej samej instancji API powtórzono FDM charge GPU oraz FEM
+swobodny GPU, periodyczny GPU i periodyczny CPU. Residua wyniosły
+odpowiednio 1,38 × 10⁻¹⁶, 8,06 × 10⁻¹⁴, 3,99 × 10⁻¹⁵ i 7,11 × 10⁻⁴.
+Potwierdzono ponownie odczyt czterech Zarr po archiwizacji na WSL.
+
+[Osobny test DG0 w CI](https://github.com/MateuszZelent/fullmag/actions/runs/52977475222/job/164028954974)
+wykazał błąd przy publikacji po relaksacji PG-BB. Otwarte warianty ABI CPU
+przenoszą wymuszenie oraz fazę, ale pomijają nazwę rodzaju wymuszenia.
+Wynik natywny zawiera wtedy `field` w punktach oraz `uniform_field`
+w nagłówku serii v1. Podczas istniejącej aktualizacji diagnostyki runner
+ustala nazwę z tego samego wejścia, z którego zbudował wektory wymuszenia.
+Zachowuje fazę, sprawdza zgodność obu serii z punktem i odrzuca obce
+etykiety. Ścieżka v15 z jawną nazwą nie korzysta z tego tłumaczenia.
+Regresję sprawdzają `storage-integrity` oraz natywna próba
+`mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response`.
+Cztery powtórzenia z poprzedniego akapitu poprzedzały tę zmianę.
+
 ## Co zmienił przegląd
 
 Przegląd Antigravity objął 14 wybranych plików źródłowych w worktree

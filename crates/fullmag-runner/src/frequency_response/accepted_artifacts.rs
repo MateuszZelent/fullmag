@@ -1842,7 +1842,7 @@ fn parse_hashed_json<T: DeserializeOwned>(
 }
 
 // The C++ and Rust JSON readers may round the same decimal one ULP apart.
-fn same_reported_float(left: f64, right: f64) -> bool {
+pub(super) fn same_reported_float(left: f64, right: f64) -> bool {
     left.is_finite() && right.is_finite()
         && (left == right || left.to_bits().abs_diff(right.to_bits()) <= 1)
 }
@@ -3839,7 +3839,7 @@ mod output_publication_tests {
         }
         // The runner propagates residuals to both sweeps and solver fields to point files.
         super::super::patch_frequency_response_solver_diagnostics_with_native_provenance(
-            root, None, None, Some(requested), Some("gpu_sparse_direct_cudss"), diagnostics.as_object(),
+            root, None, None, Some(requested), Some("gpu_sparse_direct_cudss"), diagnostics.as_object(), None,
         ).unwrap();
     }
 
@@ -3940,6 +3940,51 @@ mod output_publication_tests {
         ).expect_err("matching native reports must not override the requested tolerance");
         assert!(error.message.contains("tolerance differs from the accepted plan"), "{error:?}");
         assert!(!published.exists());
+    }
+
+    #[test]
+    fn open_cpu_labels_are_resolved_from_the_drive_without_replacing_phase() {
+        for kind in ["uniform_field", "spatial_rf_profile"] {
+            let (_temp, native, _) = temp_roots();
+            let raw = json!({"kind": "field", "phase_rad": 0.37});
+            for file in POINT_PATHS {
+                rewrite_json(&native.join(file), |doc| doc["excitation_provenance"] = raw.clone());
+            }
+            for version in [1, 2] {
+                let file = format!("response/magnetic_response_sweep.v{version}.json");
+                rewrite_json(&native.join(file), |doc| {
+                    for point in doc["points"].as_array_mut().unwrap() {
+                        point["excitation_provenance"] = raw.clone();
+                    }
+                });
+            }
+            let patch = || super::super::patch_frequency_response_solver_diagnostics_with_native_provenance(
+                &native, None, None, None, None, None, Some(kind),
+            );
+            patch().unwrap();
+            let read = |file: &str| serde_json::from_slice::<Value>(&fs::read(native.join(file)).unwrap()).unwrap();
+            let expected = json!({"kind": kind, "phase_rad": 0.37});
+            for file in POINT_PATHS {
+                assert_eq!(read(file)["excitation_provenance"], expected);
+            }
+            for version in [1, 2] {
+                let sweep = read(&format!("response/magnetic_response_sweep.v{version}.json"));
+                if version == 1 {
+                    assert_eq!(sweep["excitation_kind"], kind);
+                }
+                for point in sweep["points"].as_array().unwrap() {
+                    assert_eq!(point["excitation_provenance"], expected);
+                }
+            }
+            let v2 = native.join("response/magnetic_response_sweep.v2.json");
+            rewrite_json(&v2, |doc| doc["points"][0]["excitation_provenance"]["phase_rad"] = json!(0.5));
+            assert_eq!(patch().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            rewrite_json(&v2, |doc| doc["points"][0]["excitation_provenance"]["phase_rad"] = json!(0.37));
+            rewrite_json(&native.join(POINT_PATHS[0]), |doc| {
+                doc["excitation_provenance"]["kind"] = json!("unexpected");
+            });
+            assert_eq!(patch().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
