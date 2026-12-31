@@ -41,16 +41,25 @@ export function parseCpuMpiBox(text: string): CpuMpiBox {
   return box;
 }
 
-export function checkedSolve(command: CpuMpiSolveCommand, reply: MicroLabQueueReply): CpuMpiSolveReply {
-  if (!("solve_id" in reply) || reply.operation !== command.operation
-      || reply.solve_id !== command.solve_id || reply.request_id !== command.request_id
-      || reply.expected_attempt_id !== command.expected_attempt_id || reply.task_id !== command.task_id
-      || reply.expected_slurm_job_id !== command.expected_slurm_job_id
+export type SolveExpectation = Pick<CpuMpiBox, "engine" | "steps" | "dt_s"> & {
+  nodes: number; ranks: number;
+};
+type Identity = Pick<CpuMpiSolveCommand,
+  "solve_id" | "request_id" | "task_id" | "expected_attempt_id" | "expected_slurm_job_id">;
+
+// Stored records and live responses must satisfy the same contract, including after a lost reply.
+export function matchesSolve(identity: Identity, value: unknown, expected?: SolveExpectation): value is CpuMpiSolveReply {
+  if (typeof value !== "object" || !value) return false;
+  const reply = value as CpuMpiSolveReply;
+  if ((reply.operation !== "solve_cpu_mpi" && reply.operation !== "status_cpu_mpi_solve")
+      || reply.solve_id !== identity.solve_id || reply.request_id !== identity.request_id
+      || reply.expected_attempt_id !== identity.expected_attempt_id || reply.task_id !== identity.task_id
+      || reply.expected_slurm_job_id !== identity.expected_slurm_job_id
       || (reply.engine !== "fdm" && reply.engine !== "fem")
       || (reply.nodes !== 2 && reply.nodes !== 3)
       || (reply.ranks !== reply.nodes && reply.ranks !== 2 * reply.nodes)
       || !["running", "failed", "succeeded"].includes(reply.state))
-    throw new Error("Unexpected CPU MPI solve receipt");
+    return false;
   const s = reply.summary;
   if (reply.state === "succeeded") {
     if (!s || !Number.isInteger(s.steps) || s.steps < 1 || s.steps > 100000
@@ -59,13 +68,21 @@ export function checkedSolve(command: CpuMpiSolveCommand, reply: MicroLabQueueRe
         || !Number.isSafeInteger(s.peak_rss_kib) || s.peak_rss_kib <= 0
         || !Number.isFinite(s.energy_j) || !triple(s.mean_m, -1.000001, 1.000001)
         || !bounded(s.max_unit_error, 0, Number.MAX_VALUE))
-      throw new Error("Invalid CPU MPI solve summary");
-  } else if (s !== null) throw new Error("Unexpected CPU MPI summary");
-  if (command.operation === "solve_cpu_mpi") {
-    const m = command.model;
-    if (reply.engine !== m.engine || (s && (s.steps !== m.steps
-        || Math.abs(s.time_s - m.steps * m.dt_s) > 1e-9 * s.time_s)))
-      throw new Error("CPU MPI result does not match the model");
-  }
+      return false;
+  } else if (s !== null) return false;
+  return !expected || (reply.nodes === expected.nodes && reply.ranks === expected.ranks
+    && matchesModel(reply, expected));
+}
+
+function matchesModel(reply: CpuMpiSolveReply, model: Pick<CpuMpiBox, "engine" | "steps" | "dt_s">) {
+  const s = reply.summary;
+  return reply.engine === model.engine && (!s || (s.steps === model.steps
+    && Math.abs(s.time_s - model.steps * model.dt_s) <= 1e-9 * s.time_s));
+}
+
+export function checkedSolve(command: CpuMpiSolveCommand, reply: MicroLabQueueReply, expected?: SolveExpectation): CpuMpiSolveReply {
+  if (!matchesSolve(command, reply, expected) || reply.operation !== command.operation
+      || (command.operation === "solve_cpu_mpi" && !matchesModel(reply, command.model)))
+    throw new Error("Unexpected CPU MPI solve receipt");
   return reply;
 }

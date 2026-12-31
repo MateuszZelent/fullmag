@@ -65,6 +65,7 @@ jobs:
 
       - name: Verify pinned CPU MPI solve and status contracts
         run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::tests::only_explicit_cpu_mpi_status_not_found_gets_reservation_code -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::solve::tests::validates_solve_and_status_identity_and_result -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::solve::tests::rejects_invalid_models_and_unknown_fields -- --exact
 

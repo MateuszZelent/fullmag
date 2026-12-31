@@ -146,6 +146,10 @@ stan aktywnego przydziału co 30 sekund i po powrocie na kartę.
 `placement_unconfirmed` oznacza brak pełnego potwierdzenia listy węzłów.
 Po `submission_unknown` sprawdź ten sam przydział, zanim zgłosisz kolejne
 żądanie. Niepewnego wyniku nie należy traktować jako zwolnienia zasobów.
+Po utracie odpowiedzi na **Release** następne zwolnienie wymaga udanego
+odczytu stanu. Jeżeli rezerwacja nie została potwierdzona, samo HTTP 404
+nie wystarczy do rozpoczęcia nowego żądania. Dla brakującego UUID odpowiedź
+na `status_cpu_mpi` zawiera kod `microlab_mpi_reservation_not_found`.
 
 W środowisku testowym z Playwright można sprawdzić formularz względem
 działającej grupy DEV. Podaj w `CONTROL_ROOM_URL` lokalny adres jej strony
@@ -240,8 +244,12 @@ Po utracie odpowiedzi najpierw sprawdź stan tego samego `solve_id`.
 Jeżeli ręczne sprawdzenie nie rozstrzyga stanu i nadal masz uprawnienia,
 `Retry same solve` ponawia wyłącznie potwierdzone wcześniej żądanie z tym samym
 identyfikatorem i modelem. Karta przeglądarki zachowuje identyfikatory
-w `sessionStorage`, a model do czasu potwierdzenia. Po rozpoznaniu istniejącej
-próby brama zwraca jej stan. Nie zwalniaj przydziału w trakcie obliczenia. Odpowiedź zawiera stan
+w `sessionStorage`, a pełny model do czasu potwierdzenia. Do weryfikacji
+kolejnych odpowiedzi zachowuje metodę, liczbę kroków, krok czasu oraz liczbę
+węzłów i rang. Weryfikacja działa także po zamknięciu i ponownym otwarciu okna.
+Panel blokuje zwolnienie węzłów dla danej próby, gdy wynik Solve pozostaje
+niepotwierdzony lub trwa obliczenie. Użyj **Check solve**, aby odczytać wynik.
+Odpowiedź zawiera stan
 `running`, `succeeded` lub `failed`. Tylko `succeeded` zawiera podsumowanie
 liczby kroków, czasu fizycznego i obliczeń, maksymalnego RSS wykonawcy,
 całkowitej energii, średniej magnetyzacji i maksymalnego błędu normy.

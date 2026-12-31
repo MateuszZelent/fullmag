@@ -55,11 +55,18 @@ it("checks sizing without reserving, ignores stale plans and binds release to th
   const request = cpuMpiReservation.mock.calls[0][0];
   expect(request).toMatchObject({ operation: "reserve_cpu_mpi",
     spec: { mode: "pcss_runner", project_id: null, allocation: { nodes: 3 } } });
+  cpuMpiReservation.mockRejectedValueOnce(new Error("Lost release response"));
   await click("Release #17");
   expect(cpuMpiReservation.mock.calls[1][0]).toEqual({
     operation: "release_cpu_mpi", request_id: request.request_id, task_id: 17,
     expected_attempt_id: "abc", expected_slurm_job_id: "1234",
   });
+  const release = () => Array.from(element.querySelectorAll("button")).find(b => b.textContent === "Release #17")!;
+  expect(release().disabled).toBe(true);
+  await click("Release #17");
+  expect(cpuMpiReservation).toHaveBeenCalledTimes(2);
+  await click("Check status");
+  expect(release().disabled).toBe(false);
 });
 
 it("recovers an uncertain request by ID without reserving again, even while draining", async () => {
@@ -104,10 +111,10 @@ it("recovers an uncertain request by ID without reserving again, even while drai
 });
 
 it("retains a failed submission until a status check confirms the ID is missing", async () => {
-  const absent = new ControlRoomApiError("Missing request", 404, null, "microlab_queue_error");
+  const absent = new ControlRoomApiError("Missing request", 404, null, "microlab_mpi_reservation_not_found");
   const cpuMpiReservation = vi.fn()
     .mockRejectedValueOnce(absent)
-    .mockRejectedValueOnce(new ControlRoomApiError("Unknown route", 404))
+    .mockRejectedValueOnce(new ControlRoomApiError("Unknown route", 404, null, "microlab_queue_error"))
     .mockRejectedValueOnce(absent);
   const planCpuMpi = vi.fn().mockResolvedValue({
     budget: { solver_cpus: 16, allocated_cpus: 20, concurrent_nodes: 2, ranks: 4 },
@@ -233,6 +240,9 @@ it("previews a bounded SDK export, preserves an uncertain solve and checks it af
     task_id: 1, expected_attempt_id: "attempt", expected_slurm_job_id: "123", model });
   expect(document.body.textContent).toContain("confirmation unavailable");
   await click("Close");
+  expect(button("Release #1")!.disabled).toBe(true);
+  await click("Release #1");
+  expect(cpuMpiReservation).toHaveBeenCalledTimes(1);
   await click("Solve CPU #1");
   expect(cpuMpiSolve).toHaveBeenCalledTimes(1);
   expect(document.body.textContent).toContain(first.solve_id);
@@ -314,6 +324,25 @@ it("explicitly retries the same model and ID only after an unsuccessful status c
   expect(first.model).toEqual(model);
   expect(document.body.textContent).toContain("running");
   expect(button("Retry same solve")).toBeUndefined();
+  await click("Close");
+  expect(button("Release #1")!.disabled).toBe(true);
+  await click("Solve CPU #1");
+  const summary = { steps: 10, time_s: 1e-14, solve_seconds: 2, peak_rss_kib: 1234,
+    energy_j: 0, mean_m: [1, 0, 0], max_unit_error: 0 };
+  const success = { ...cpuMpiSolve.mock.calls[1][0], engine: "fem", nodes: 2, ranks: 4, state: "succeeded", summary };
+  for (const mismatch of [{ engine: "fdm" }, { nodes: 3, ranks: 6 }, { ranks: 2 },
+    { summary: { ...summary, steps: 11 } }, { summary: { ...summary, time_s: 1e-12 } }]) {
+    cpuMpiSolve.mockResolvedValueOnce({ ...success, ...mismatch });
+    await click("Check solve");
+    expect(document.body.textContent).toContain("Solve status unavailable");
+    expect(document.body.textContent).not.toContain("succeeded");
+    expect(button("Release #1")!.disabled).toBe(true);
+  }
+  cpuMpiSolve.mockResolvedValueOnce(success);
+  await click("Check solve");
+  expect(document.body.textContent).toContain("succeeded");
+  await click("Close");
+  expect(button("Release #1")!.disabled).toBe(false);
 });
 
 it("does not offer retry after an authorization failure or in solve history", async () => {

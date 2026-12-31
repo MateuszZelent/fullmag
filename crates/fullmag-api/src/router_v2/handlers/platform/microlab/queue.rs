@@ -12,6 +12,7 @@ const JOBS_API_PREFIX: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/jo
 const WORKLOAD: &str = "https://workloads.amucontainers.orion.zfns.eu.org";
 const FULLMAG_TEMPLATE: &str = "fullmag.template";
 const MAX_CHUNK: usize = 4 * 1024 * 1024;
+const MAX_MPI_ERROR_BYTES: usize = 4096;
 const MAX_DETAIL_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_REASON_CHARS: usize = 256;
 const MAX_SUMMARY_CHARS: usize = 512;
@@ -35,6 +36,14 @@ trait QueueTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<UpstreamHttpReply, StatusCode>>;
 }
 
+fn is_cpu_mpi_status_request(url: &str, body: Option<&serde_json::Value>) -> bool {
+    url == QUEUE_URL
+        && body
+            .and_then(|value| value.get("operation"))
+            .and_then(serde_json::Value::as_str)
+            == Some("status_cpu_mpi")
+}
+
 struct ReqwestQueueTransport;
 
 impl QueueTransport for ReqwestQueueTransport {
@@ -51,6 +60,7 @@ impl QueueTransport for ReqwestQueueTransport {
                 .get_or_init(ReqwestMicroLabAuthenticator::new)
                 .client()
                 .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let inspect_mpi_error = is_cpu_mpi_status_request(&url, json_body.as_ref());
             let mut builder = client
                 .request(method, url)
                 .bearer_auth(access_token)
@@ -77,6 +87,22 @@ impl QueueTransport for ReqwestQueueTransport {
                         return Err(StatusCode::BAD_GATEWAY);
                     }
                     bytes.extend_from_slice(&data);
+                }
+            } else if status == StatusCode::NOT_FOUND && inspect_mpi_error {
+                // An unreadable or oversized error remains a generic 404.
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(data))
+                            if bytes.len().saturating_add(data.len()) <= MAX_MPI_ERROR_BYTES =>
+                        {
+                            bytes.extend_from_slice(&data);
+                        }
+                        Ok(None) => break,
+                        _ => {
+                            bytes.clear();
+                            break;
+                        }
+                    }
                 }
             }
             Ok(UpstreamHttpReply {
@@ -673,6 +699,7 @@ async fn send(
     let (session, user) = sessions.revalidate_session(&handle).await?;
     let unavailable = || failure(StatusCode::BAD_GATEWAY);
     let json_body = serde_json::to_value(body).map_err(|_| unavailable())?;
+    let inspect_mpi_error = is_cpu_mpi_status_request(url, Some(&json_body));
     let reply = transport
         .request(
             reqwest::Method::POST,
@@ -684,6 +711,19 @@ async fn send(
         .await
         .map_err(|_| unavailable())?;
     if reply.status != StatusCode::OK {
+        if inspect_mpi_error
+            && reply.status == StatusCode::NOT_FOUND
+            && reply.bytes.len() <= MAX_MPI_ERROR_BYTES
+            && serde_json::from_slice::<serde_json::Value>(&reply.bytes)
+                .ok()
+                .is_some_and(|value| value["detail"] == "MPI_RESERVATION_NOT_FOUND")
+        {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::NOT_FOUND,
+                "microlab_mpi_reservation_not_found",
+                "The requested MicroLab MPI reservation was not found.",
+            ));
+        }
         return Err(map_non_ok_status(reply.status));
     }
     if url == CHUNK_URL {
@@ -1298,6 +1338,84 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn only_explicit_cpu_mpi_status_not_found_gets_reservation_code() {
+        use tower::ServiceExt;
+        let sessions = Arc::new(MicroLabSessions::with_authenticator(Arc::new(MockAuth)));
+        let login = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        let status_request = serde_json::json!({
+            "operation": "status_cpu_mpi", "request_id": "9ed25cb0-eda3-45a1-88c9-eab60fa246b7"
+        });
+        let cases = [
+            (
+                status_request.clone(),
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": "MPI_RESERVATION_NOT_FOUND"}),
+                "microlab_mpi_reservation_not_found",
+            ),
+            (
+                status_request.clone(),
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": "another private error"}),
+                "microlab_queue_error",
+            ),
+            (
+                status_request.clone(),
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": {"code": "MPI_RESERVATION_NOT_FOUND"}}),
+                "microlab_queue_error",
+            ),
+            (
+                status_request,
+                StatusCode::CONFLICT,
+                serde_json::json!({"detail": "MPI_RESERVATION_NOT_FOUND"}),
+                "microlab_queue_error",
+            ),
+            (
+                serde_json::json!({"operation": "catalog"}),
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": "MPI_RESERVATION_NOT_FOUND"}),
+                "microlab_queue_error",
+            ),
+        ];
+        let transport = Arc::new(MockQueueTransport::new(
+            cases
+                .iter()
+                .map(|(_, status, body, _)| ExpectedCall {
+                    method: reqwest::Method::POST,
+                    url: QUEUE_URL.to_owned(),
+                    status: *status,
+                    body: body.clone(),
+                })
+                .collect(),
+        ));
+        let app = axum::Router::new().route(
+            "/queue",
+            routes_with_transport(sessions, transport.clone(), false),
+        );
+        for (request, status, _, code) in cases {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/queue")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(SESSION_HEADER, &login.session_handle)
+                        .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["code"], code);
+            assert!(!body.to_string().contains("private error"));
+            assert!(!body.to_string().contains("MPI_RESERVATION_NOT_FOUND"));
+        }
+        assert!(transport.expectations.lock().unwrap().is_empty());
     }
 
     #[test]

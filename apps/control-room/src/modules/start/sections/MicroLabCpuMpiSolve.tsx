@@ -5,6 +5,7 @@ import { useRef, useState } from "react";
 import {
   parseCpuMpiBox, type CpuMpiBox, type CpuMpiSolveCommand, type CpuMpiSolveReply, type MicroLabQueue,
 } from "@/kernel/resources/microLabQueue";
+import { checkedSolve, matchesSolve, type SolveExpectation } from "@/kernel/resources/microLabCpuMpiSolve";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { Button } from "@/shared/ui/Button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/shared/ui/Dialog";
@@ -15,7 +16,7 @@ type StatusCommand = Extract<CpuMpiSolveCommand, { operation: "status_cpu_mpi_so
 export type SolveTarget = Pick<StatusCommand,
   "request_id" | "task_id" | "expected_attempt_id" | "expected_slurm_job_id">;
 type SolveRecord = SolveTarget & {
-  solve_id: string; created_at: number; model?: CpuMpiBox; reply?: CpuMpiSolveReply;
+  solve_id: string; created_at: number; model?: CpuMpiBox; reply?: CpuMpiSolveReply; expected?: SolveExpectation;
 };
 type SendAction = "start" | "check" | "retry";
 export type SolveSelection = { target: SolveTarget; solveId?: string };
@@ -40,22 +41,6 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function isReply(value: unknown, record: SolveRecord): value is CpuMpiSolveReply {
-  if (!isObject(value) || value.request_id !== record.request_id || value.task_id !== record.task_id
-    || value.expected_attempt_id !== record.expected_attempt_id
-    || value.expected_slurm_job_id !== record.expected_slurm_job_id || value.solve_id !== record.solve_id
-    || (value.operation !== "solve_cpu_mpi" && value.operation !== "status_cpu_mpi_solve")
-    || (value.engine !== "fdm" && value.engine !== "fem")
-    || !Number.isInteger(value.nodes) || !Number.isInteger(value.ranks)) return false;
-  if (value.state === "running" || value.state === "failed") return value.summary === null;
-  if (value.state !== "succeeded" || !isObject(value.summary)) return false;
-  const summary = value.summary;
-  return ["steps", "time_s", "solve_seconds", "peak_rss_kib", "energy_j", "max_unit_error"]
-    .every(key => typeof summary[key] === "number" && Number.isFinite(summary[key]))
-    && Array.isArray(summary.mean_m) && summary.mean_m.length === 3
-    && summary.mean_m.every(n => typeof n === "number" && Number.isFinite(n));
-}
-
 function readRecords(user: number): SolveRecord[] {
   const records: SolveRecord[] = [];
   for (let i = 0; i < sessionStorage.length; i++) {
@@ -71,7 +56,7 @@ function readRecords(user: number): SolveRecord[] {
         || typeof value.created_at !== "number" || !Number.isFinite(value.created_at)) continue;
       const record = value as SolveRecord;
       if (key !== storageKey(user, record)) continue;
-      if (record.reply && !isReply(record.reply, record)) delete record.reply;
+      if (record.reply && !matchesSolve(record, record.reply, record.expected)) delete record.reply;
       if (record.model) {
         try {
           record.model = parseCpuMpiBox(JSON.stringify(record.model));
@@ -90,11 +75,17 @@ function saveRecord(user: number, record: SolveRecord) {
   if (sessionStorage.getItem(key) !== value) throw new Error("Cannot save solve identity");
 }
 
-export function MicroLabCpuMpiSolveHistory({ user, open }: {
-  user: number; open: (selection: SolveSelection) => void;
+export function solveHistory(user: number) {
+  try { return readRecords(user); } catch { return []; }
+}
+
+export function hasPendingSolve(records: SolveRecord[], target: SolveTarget) {
+  return records.some(r => sameTarget(r, target) && (!r.reply || r.reply.state === "running"));
+}
+
+export function MicroLabCpuMpiSolveHistory({ records, open }: {
+  records: SolveRecord[]; open: (selection: SolveSelection) => void;
 }) {
-  let records: SolveRecord[] = [];
-  try { records = readRecords(user); } catch { /* Storage is unavailable. */ }
   if (!records.length) return null;
   return <details className="fm-ml-history">
     <summary>Previous CPU solves ({records.length})</summary>
@@ -117,8 +108,8 @@ function fitsPartition(model: CpuMpiBox, ranks: number) {
   return false;
 }
 
-export function MicroLabCpuMpiSolve({ queue, user, selection, ranks, close, changed }: {
-  queue: MicroLabQueue; user: number; selection: SolveSelection; ranks?: number;
+export function MicroLabCpuMpiSolve({ queue, user, selection, allocation, close, changed }: {
+  queue: MicroLabQueue; user: number; selection: SolveSelection; allocation?: { nodes: number; ranks: number };
   close: () => void; changed: () => void;
 }) {
   const { target, solveId } = selection;
@@ -137,11 +128,13 @@ export function MicroLabCpuMpiSolve({ queue, user, selection, ranks, close, chan
   );
   const fileVersion = useRef(0);
   const terminal = record?.reply?.state === "succeeded" || record?.reply?.state === "failed";
+  const ranks = allocation?.ranks;
   const canSubmit = ranks !== undefined && [2, 3, 4, 6].includes(ranks);
   const fits = model && canSubmit && fitsPartition(model, ranks);
   const mayStart = canSubmit && !solveId && (!record || terminal);
   const mayRetry = canSubmit && !solveId && checkedWithoutConfirmation && !record?.reply && !!record?.model
-    && fitsPartition(record.model, ranks);
+    && fitsPartition(record.model, ranks)
+    && (!record.expected || (record.expected.nodes === allocation?.nodes && record.expected.ranks === ranks));
 
   async function loadFile(file?: File) {
     const version = ++fileVersion.current;
@@ -178,8 +171,9 @@ export function MicroLabCpuMpiSolve({ queue, user, selection, ranks, close, chan
           setError("Check the previous solve before starting another.");
           return;
         }
-        if (!model) return;
-        current = { ...target, solve_id: safeRandomUuid(), model,
+        if (!model || !allocation) return;
+        const { engine, steps, dt_s } = model;
+        current = { ...target, solve_id: safeRandomUuid(), model, expected: { ...allocation, engine, steps, dt_s },
           created_at: Math.max(Date.now(), (latest?.created_at ?? 0) + 1) };
         saveRecord(user, current);
         setRecord(current);
@@ -211,14 +205,14 @@ export function MicroLabCpuMpiSolve({ queue, user, selection, ranks, close, chan
         : { operation: "status_cpu_mpi_solve", ...identity };
       if (action !== "check" && command.operation !== "solve_cpu_mpi") throw new Error("Solve model unavailable");
       checking = action === "check";
-      const reply = await queue.cpuMpiSolve(command);
+      const response = await queue.cpuMpiSolve(command);
       checking = false;
-      if (!isReply(reply, current) || reply.operation !== command.operation) throw new Error("Solve identity changed");
+      const reply = checkedSolve(command, response, current.expected);
       // A late response must never replace a terminal status checked in another dialog.
       const currentId = current.solve_id;
       const persisted = readRecords(user).find(r => r.solve_id === currentId && sameTarget(r, target));
       const updated: SolveRecord = persisted?.reply && persisted.reply.state !== "running"
-        ? persisted : { ...identity, created_at: current.created_at, reply };
+        ? persisted : { ...identity, created_at: current.created_at, expected: current.expected, reply };
       setRecord(updated);
       saveRecord(user, updated);
       changed();
