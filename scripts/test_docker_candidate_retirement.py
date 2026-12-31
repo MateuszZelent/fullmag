@@ -1534,6 +1534,46 @@ class CandidateRetirementTests(unittest.TestCase):
             self.assertEqual(record["classification"], "promoted")
 
 
+    def test_record_growth_reserves_completion_before_deletion(self):
+        for headroom in ("none", "pending-only"):
+            with self.subTest(headroom=headroom), self._fixture("stale") as fixture:
+                spec = self._qualify(fixture)
+                archive = retirement._archive_target(backend, spec)
+                record = archive / retirement.RETIREMENT_RECORD_NAME
+                before = record.read_bytes()
+                limit = retirement._tree_size(backend, archive)
+                if headroom == "pending-only":
+                    _, pending = self._action_prepared_archive(fixture, spec)
+                    pending["action_at_ns"] = 10**18
+                    limit += len(backend._canonical(pending)) - len(before)
+                    record.write_bytes(before)
+                with patch.object(retirement, "RETIREMENT_MAX_BYTES", limit):
+                    with self.assertRaisesRegex(backend.BackendBuildError, "archive byte budget"):
+                        retirement.retire_candidate(
+                            backend, spec, fixture["current_manifest"], fixture["toolchain"],
+                            backend.BACKEND_CARGO_PROFILE, fixture["current"],
+                        )
+                self.assertEqual(record.read_bytes(), before)
+                self.assertTrue(fixture["candidate"].is_dir())
+                retirement._candidate_matches_spec(backend, spec)
+
+    def test_resuming_pending_deletion_requires_room_for_the_final_receipt(self):
+        with self._fixture("stale") as fixture:
+            spec = self._qualify(fixture)
+            archive, _ = self._action_prepared_archive(fixture, spec)
+            limit = retirement._tree_size(backend, archive)
+            record = archive / retirement.RETIREMENT_RECORD_NAME
+            before = record.read_bytes()
+            args = (backend, fixture["package"], fixture["control_root"],
+                    fixture["build_root"], fixture["current"])
+            with patch.object(retirement, "RETIREMENT_MAX_BYTES", limit):
+                with self.assertRaisesRegex(backend.BackendBuildError, "archive byte budget"):
+                    retirement.recover_pending_retirements(*args)
+            self.assertEqual(record.read_bytes(), before)
+            retirement._candidate_matches_spec(backend, spec)
+            retirement.recover_pending_retirements(*args)
+            self.assertEqual(retirement._read_archive_manifest(backend, archive)[0]["state"], "succeeded")
+
     def test_archive_byte_budget_rejects_before_payload_copy(self):
         for limit in ("RETIREMENT_MAX_BYTES", "RETIREMENT_MAX_STAGING_BYTES"):
             with self.subTest(limit=limit), self._fixture("stale") as fixture:

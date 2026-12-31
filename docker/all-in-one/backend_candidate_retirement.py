@@ -848,20 +848,25 @@ def _validate_archive_contents(
     return normalized
 
 
-def _scan_archives(b: Any, archive_root: Path) -> list[tuple[Path, dict[str, Any]]]:
+def _archive_paths(b: Any, archive_root: Path) -> tuple[Path, ...]:
     try:
         entries = tuple(sorted(islice(archive_root.iterdir(), RETIREMENT_MAX_ARCHIVES + 1), key=lambda path: path.name))
     except FileNotFoundError:
-        return []
+        return ()
     except OSError as error:
         _fail(b, f"cannot inspect candidate retirement namespace: {error}")
     if len(entries) > RETIREMENT_MAX_ARCHIVES:
         _fail(b, "candidate retirement archive count exceeds its bound")
-    result: list[tuple[Path, dict[str, Any]]] = []
-    total_bytes = 0
     for archive in entries:
         if not RETIREMENT_ARCHIVE_NAME_RE.fullmatch(archive.name):
             _fail(b, f"candidate retirement namespace has an unknown entry: {archive.name}")
+    return entries
+
+
+def _scan_archives(b: Any, archive_root: Path) -> list[tuple[Path, dict[str, Any]]]:
+    result: list[tuple[Path, dict[str, Any]]] = []
+    total_bytes = 0
+    for archive in _archive_paths(b, archive_root):
         manifest, _raw = _read_archive_manifest(b, archive)
         normalized = _validate_archive_contents(b, archive, manifest)
         total_bytes += _tree_size(b, archive)
@@ -1174,6 +1179,27 @@ def _archive_bytes(
         temporary.unlink(missing_ok=True)
 
 
+def _check_record_space(
+    b: Any, archive: Path, document: Mapping[str, Any], old_size: int, size: int, name: str
+) -> None:
+    # The sealed record grows when the full deletion list becomes durable.
+    # Check the final timestamp too, before committing to any payload deletion.
+    if document["state"] == "deletion-pending":
+        terminal = dict(document, state="succeeded", completed_at_ns=2**64 - 1,
+                        payload_deleted=True, marker_deleted=True)
+        size = max(size, len(b._canonical(terminal)))
+    if size > 4 * 1024 * 1024:
+        _fail(b, "candidate retirement record would exceed the reader limit")
+    entries, staging_bytes = _scan_staging(b, _retirement_staging_root(b))
+    if len(entries) >= RETIREMENT_MAX_STAGING_ENTRIES:
+        _fail(b, "candidate retirement staging entry limit is exhausted")
+    archives = _archive_paths(b, _retirement_root(b))
+    if archive not in archives:
+        _fail(b, "candidate retirement target is missing from its namespace")
+    existing = sum(_tree_size(b, path) for path in archives)
+    _reserve_archive_bytes(b, existing - old_size, staging_bytes, 0, size, name)
+
+
 def _write_retirement_record(
     b: Any, archive: Path, document: Mapping[str, Any], name: str
 ) -> None:
@@ -1186,11 +1212,8 @@ def _write_retirement_record(
         _fail(b, "candidate retirement record is multiply linked")
     staging_root = _retirement_staging_root(b)
     b._ensure_directory(staging_root, "candidate retirement staging namespace")
-    entries, staging_bytes = _scan_staging(b, staging_root)
     data = b._canonical(document)
-    if len(entries) >= RETIREMENT_MAX_STAGING_ENTRIES:
-        _fail(b, "candidate retirement staging entry limit is exhausted")
-    _reserve_archive_bytes(b, 0, staging_bytes, 0, len(data), name)
+    _check_record_space(b, archive, document, before.st_size, len(data), name)
     stage = Path(tempfile.mkdtemp(prefix=".backend-package-candidate-staging-record-", dir=staging_root))
     b._fsync_directory(staging_root, "candidate retirement staging namespace")
     staged = stage / RETIREMENT_RECORD_NAME
@@ -1803,6 +1826,9 @@ def recover_pending_retirements(
             _fail(b, "pending candidate retirement package binding differs")
         if current is None:
             _fail(b, "pending candidate retirement has no current package")
+        # A previous process may have exhausted the staging or archive budget.
+        pending, raw = _read_archive_manifest(b, archive)
+        _check_record_space(b, archive, pending, len(raw), len(raw), "retirement recovery")
         log_retired = _finish_pending_archive(
             b, archive, normalized, current, output, build_root
         )
