@@ -1333,6 +1333,24 @@ pub fn probe(
     )
 }
 
+/// Verify that the running service owns this exact configuration without
+/// starting or replacing any process.
+pub fn probe_configured(
+    config: &RuntimeServiceConfig,
+    timeout_seconds: u64,
+) -> Result<RuntimeServiceOwnerDescriptor> {
+    if !(1..=30).contains(&timeout_seconds) {
+        bail!("native service discovery timeout must be 1..30 seconds");
+    }
+    config.validate()?;
+    probe_with_config(
+        &config.store_root,
+        &config.target_id,
+        Duration::from_secs(timeout_seconds),
+        Some(config),
+    )
+}
+
 pub(crate) fn probe_with_config(
     store_root: &Path,
     target: &str,
@@ -1735,6 +1753,8 @@ pub(crate) fn ensure_config_cancellable(
         .open(launcher_paths.stderr)?;
     let mut command = Command::new(executable);
     remove_local_compute_operator_token(&mut command);
+    // This executable is the verified native runtime service, not an authored script.
+    crate::process_environment::forward_fem_relax_handoff_key_to_trusted_child(&mut command);
     command
         .arg("--config")
         .arg(&pinned_path)

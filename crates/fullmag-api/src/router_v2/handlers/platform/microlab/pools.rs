@@ -32,6 +32,9 @@ use super::{
     assert_session_current, no_store, queue::Partition, registry_unavailable, session_handle,
     unix_time_ms, workspace, BoxFuture, MicroLabSessions,
 };
+pub(super) use crate::router_v2::handlers::sessions::fmr_study::{FmrBand, FmrPoint};
+#[path = "pools_fmr_transport.rs"]
+mod fmr_transport;
 use crate::{error::ApiError, server_mode::ServerDeploymentMode};
 
 const QUEUE_URL: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks/fullmag";
@@ -317,6 +320,7 @@ struct ResolvedShardSpec {
     input_files: Vec<ResolvedStagedFile>,
     depends_on_indices: Vec<usize>,
     carry_artifacts_from: Vec<ResolvedCarrySpec>,
+    fmr_parameters: Option<serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -344,6 +348,7 @@ struct ActiveWorkerSession {
     requested_device: RequestedDevice,
     session_scope: Option<String>,
     effective_execution: serde_json::Value,
+    portable_fem_relax_handoff_ready: bool,
     uploaded_shared_files: HashSet<(String, String)>,
 }
 
@@ -567,6 +572,10 @@ fn admission_receipt(
 }
 
 pub trait PoolControlDriver: Send + Sync + 'static {
+    fn is_local(&self) -> bool { false }
+    fn finish_pool<'a>(&'a self, _pool_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
     fn resolve_worker<'a>(
         &'a self,
         _access_token: &'a str,
@@ -1120,6 +1129,8 @@ impl PoolInner {
 }
 
 struct PoolEntry {
+    driver: Arc<dyn PoolControlDriver>,
+    fmr_map: Option<Arc<super::study_dag_orchestrator::fmr_map::FmrMap>>,
     inner: Mutex<PoolInner>,
     shared_files: Arc<Vec<ResolvedStagedFile>>,
     shard_specs: Arc<Vec<ResolvedShardSpec>>,
@@ -1285,6 +1296,16 @@ impl PoolManager {
         action: PoolControlAction,
     ) -> Result<MicroLabPoolDetail, ApiError> {
         let (_, user_id, _, access_token) = self.authenticate(headers).await?;
+        self.control_pool_direct(user_id, access_token, pool_id, action).await
+    }
+
+    pub(super) async fn control_pool_direct(
+        &self,
+        user_id: i64,
+        access_token: String,
+        pool_id: &str,
+        action: PoolControlAction,
+    ) -> Result<MicroLabPoolDetail, ApiError> {
         let entry = self.lookup_owned_pool(pool_id, user_id)?;
         let mut tasks_to_cancel = Vec::new();
         let mut cancelled_shards = Vec::new();
@@ -1323,7 +1344,9 @@ impl PoolManager {
                             }
                         }
                         for worker in &mut guard.workers {
-                            if let Some(tid) = worker.task_id {
+                            // Local workers must submit stop and finish their
+                            // shard cleanup before their session is released.
+                            if let Some(tid) = worker.task_id.filter(|_| !entry.driver.is_local()) {
                                 tasks_to_cancel.push(tid);
                             }
                             if !matches!(worker.status.as_str(), "released" | "cancelled") {
@@ -1342,7 +1365,7 @@ impl PoolManager {
         entry.notify.notify_waiters();
 
         if !tasks_to_cancel.is_empty() {
-            let driver = self.driver.clone();
+            let driver = entry.driver.clone();
             let sessions = self.sessions.clone();
             let entry_clone = entry.clone();
             tokio::spawn(async move {
@@ -1389,8 +1412,33 @@ impl PoolManager {
         req: CreatePoolRequest,
         on_shard_completed: Option<ShardCompletionHook>,
     ) -> Result<MicroLabPoolDetail, ApiError> {
+        self.create_sweep_pool_direct(user_id, username, access_token, req, on_shard_completed, None).await
+    }
+
+    pub async fn create_sweep_pool_direct(
+        self: &Arc<Self>,
+        user_id: i64,
+        username: String,
+        access_token: String,
+        req: CreatePoolRequest,
+        on_shard_completed: Option<ShardCompletionHook>,
+        fmr_map: Option<Arc<super::study_dag_orchestrator::fmr_map::FmrMap>>,
+    ) -> Result<MicroLabPoolDetail, ApiError> {
+        self.create_pool_with_driver(user_id, username, access_token, req, on_shard_completed, self.driver.clone(), fmr_map).await
+    }
+
+    pub async fn create_pool_with_driver(
+        self: &Arc<Self>,
+        user_id: i64,
+        username: String,
+        access_token: String,
+        req: CreatePoolRequest,
+        on_shard_completed: Option<ShardCompletionHook>,
+        driver: Arc<dyn PoolControlDriver>,
+        fmr_map: Option<Arc<super::study_dag_orchestrator::fmr_map::FmrMap>>,
+    ) -> Result<MicroLabPoolDetail, ApiError> {
         // 1. Validate GPU partition rule (never silently fall back to CPU!).
-        if req.requested_device == RequestedDevice::Gpu && req.partition != Partition::Proxima {
+        if !driver.is_local() && req.requested_device == RequestedDevice::Gpu && req.partition != Partition::Proxima {
             return Err(ApiError::with_status_and_code(
                 StatusCode::BAD_REQUEST,
                 "microlab_gpu_partition_required",
@@ -1404,7 +1452,7 @@ impl PoolManager {
                 "Pool name must contain 1 to 128 characters.",
             ));
         }
-        if req.project_id == 0 {
+        if !driver.is_local() && req.project_id == 0 {
             return Err(invalid_pool_request("project_id must be positive."));
         }
         if !(1..=MAX_POOL_WORKERS).contains(&req.max_workers) {
@@ -1412,15 +1460,15 @@ impl PoolManager {
                 "max_workers must be between 1 and 32.",
             ));
         }
-        if !meets_pcss_resource_minimum(req.num_cpus, req.memory_gb)
+        if !driver.is_local() && (!meets_pcss_resource_minimum(req.num_cpus, req.memory_gb)
             || req.num_cpus > 256
-            || req.memory_gb > 2048
+            || req.memory_gb > 2048)
         {
             return Err(invalid_pool_request(
                 "New PCSS pools require 10..=256 CPUs and 24..=2048 GB of memory.",
             ));
         }
-        if !is_valid_slurm_time_limit(&req.time_limit) {
+        if !driver.is_local() && !is_valid_slurm_time_limit(&req.time_limit) {
             return Err(invalid_pool_request(
                 "time_limit must match HH:MM:SS or D-HH:MM:SS.",
             ));
@@ -1461,6 +1509,9 @@ impl PoolManager {
                     "Each task script_source must be non-empty and at most 1 MiB.",
                 ));
             }
+            let fmr_parameters = task.parameters.as_ref()
+                .filter(|p| p.get("fmr_map").and_then(serde_json::Value::as_bool) == Some(true))
+                .cloned();
             let mut input_files = resolve_staged_files(&task.input_files, &self.fs_policy)?;
             if let Some(params) = task.parameters {
                 let bytes = serde_json::to_vec_pretty(&params).map_err(|_| {
@@ -1499,6 +1550,7 @@ impl PoolManager {
                 script_sha256,
                 backend_hint,
                 input_files,
+                fmr_parameters,
                 depends_on_indices: Vec::new(),
                 carry_artifacts_from: Vec::new(),
             });
@@ -1588,9 +1640,19 @@ impl PoolManager {
         validate_pool_dag_acyclic(&shard_specs)?;
 
         let pool_id = Uuid::new_v4().to_string();
+        // Take the journal write reservation before creating any result directories.
+        // On any subsequent error, dropping it rolls the insert back.
+        let admission = fmr_map
+            .as_ref()
+            .map(|map| map.begin_admission(user_id, &pool_id))
+            .transpose()?
+            .flatten();
         let output_directory = self
             .fs_policy
             .resolve_confined_output_dir(req.output_directory.as_deref(), &pool_id)?;
+        if let Some(map) = &fmr_map {
+            map.prepare(&output_directory).map_err(ApiError::bad_request)?;
+        }
 
         let worker_count = req.max_workers.min(shard_specs.len());
         let workers: Vec<PoolWorkerStatus> = (0..worker_count)
@@ -1605,6 +1667,8 @@ impl PoolManager {
 
         let now_ms = unix_time_ms();
         let entry = Arc::new(PoolEntry {
+            driver,
+            fmr_map,
             inner: Mutex::new(PoolInner {
                 pool_id: pool_id.clone(),
                 owner_id: user_id,
@@ -1647,6 +1711,9 @@ impl PoolManager {
                     "microlab_pool_capacity_reached",
                     "Too many MicroLab pools are currently retained in memory.",
                 ));
+            }
+            if let Some(admission) = admission {
+                admission.commit()?;
             }
             map.insert(pool_id.clone(), entry.clone());
         }
@@ -1747,6 +1814,15 @@ impl PoolManager {
         if let Some(uid) = owner_to_invalidate {
             self.invalidate_owner_history(uid);
         }
+        if let Some(fmr) = &entry.fmr_map {
+            let detail = entry.inner.lock().ok().map(|guard| guard.detail());
+            if let Some(detail) = detail {
+                if fmr.finish(&detail).is_err() {
+                    tracing::error!(pool_id = %pool_id_for_hook, "FMR checkpoint failed. Reconcile this pool before resubmission.");
+                }
+            }
+        }
+        entry.driver.finish_pool(&pool_id_for_hook).await;
     }
 
     async fn run_worker_slot(&self, entry: Arc<PoolEntry>, slot: usize) {
@@ -1791,7 +1867,7 @@ impl PoolManager {
         };
 
         let request_id = Uuid::new_v4();
-        let task_id = match self
+        let task_id = match entry
             .driver
             .enqueue_worker(
                 &access_token,
@@ -1845,7 +1921,7 @@ impl PoolManager {
                 self.finish_allocation(&entry, slot, &access_token, owner_id, task_id, "released", None).await;
                 return;
             }
-            match self
+            match entry
                 .driver
                 .connect_worker(&access_token, &username, task_id)
                 .await
@@ -2011,6 +2087,21 @@ impl PoolManager {
                 }
                 Err(err) => Err(err),
             };
+            let outcome = if let (Ok(done), Some(map)) = (&outcome, &entry.fmr_map) {
+                let map = map.clone();
+                let output_dir = output_dir.clone();
+                let shard_id = spec.shard_id.clone();
+                let outputs = done.output_files.clone();
+                match tokio::task::spawn_blocking(move || map.commit(&output_dir, &shard_id, &outputs)).await {
+                    Ok(Ok(())) => outcome,
+                    result => Err(ShardExecError::Deterministic {
+                        summary: "FMR map publication failed.".into(),
+                        details: format!("{result:?}"),
+                    }),
+                }
+            } else {
+                outcome
+            };
 
             let mut worker_unusable = false;
             let mut completed_notifications: Vec<PoolShardStatus> = Vec::new();
@@ -2170,7 +2261,7 @@ impl PoolManager {
     async fn finish_allocation(
         &self, entry:&PoolEntry, slot:usize, token:&str, owner:i64, task:u64, status:&str, error:Option<String>,
     ) {
-        let released = self.driver.cancel_worker(token,owner,task).await;
+        let released = entry.driver.cancel_worker(token,owner,task).await;
         self.invalidate_owner_history(owner);
         match released {
             Ok(()) => self.mark_worker_finished(entry,slot,status,error),
@@ -2226,7 +2317,8 @@ impl PoolManager {
         spec: &ResolvedShardSpec,
         shard_out_dir: &Path,
     ) -> Result<ShardExecutionOutcome, ShardExecError> {
-        let res = self
+        let mut local_session = None;
+        let mut res = self
             .execute_shard_once(
                 entry,
                 pool_id,
@@ -2237,15 +2329,31 @@ impl PoolManager {
                 carried_files,
                 spec,
                 shard_out_dir,
+                &mut local_session,
             )
             .await;
+        if let Some((session_id, scope)) = local_session {
+            *active_session = None;
+            if let Some(client) = entry.driver.worker_http_client().ok() {
+                let mut req = client.delete(format!("{}/v2/sessions/{session_id}", grant.base_url.trim_end_matches('/')))
+                    .bearer_auth(&grant.token);
+                if let Some(scope) = scope { req = req.header(SESSION_SCOPE_HEADER, scope); }
+                let cleanup = super::local_pool::dispatch_worker_request(req).await;
+                if !matches!(cleanup, Ok(ref response) if response.status().is_success()) {
+                    res = Err(ShardExecError::Deterministic {
+                        summary: "Local worker session cleanup failed.".into(),
+                        details: format!("Session {session_id} could not be released."),
+                    });
+                }
+            }
+        }
         if res.is_err() {
             // Drop cached warm session on any failure so the next shard recreates a clean session.
             *active_session = None;
         }
         if let Err(ShardExecError::Transient(_)) = &res {
             // Refresh tunnel token via `connect` before returning so next retry has a fresh grant.
-            match self
+            match entry
                 .driver
                 .connect_worker(access_token, username, task_id)
                 .await
@@ -2273,11 +2381,12 @@ impl PoolManager {
         carried_files: &[ResolvedStagedFile],
         spec: &ResolvedShardSpec,
         shard_out_dir: &Path,
+        local_session: &mut Option<(String, Option<String>)>,
     ) -> Result<ShardExecutionOutcome, ShardExecError> {
         if self.is_cancelled(entry) {
             return Err(ShardExecError::Cancelled);
         }
-        let client = self
+        let client = entry
             .driver
             .worker_http_client()
             .map_err(ShardExecError::Transient)?;
@@ -2289,7 +2398,10 @@ impl PoolManager {
         //    fresh worker scratch session (`POST /v2/sessions` with `replace_current: true`).
         let mut reused_session = active_session
             .take()
-            .filter(|s| s.backend_hint == spec.backend_hint && s.requested_device == requested_device);
+            .filter(|s| s.backend_hint == spec.backend_hint
+                && s.requested_device == requested_device
+                && (entry.driver.is_local() || spec.fmr_parameters.is_none()
+                    || s.portable_fem_relax_handoff_ready));
 
         if let Some(ref mut sess) = reused_session {
             if cleanup_worker_session_files(
@@ -2321,12 +2433,38 @@ impl PoolManager {
                         "backend": spec.backend_hint,
                         "device": requested_device.as_str(),
                         "precision": "double",
-                        "replace_current": true,
+                        "replace_current": !entry.driver.is_local(),
+                        "create_new_slot": entry.driver.is_local(),
                     })),
                 &mut session_scope,
             )
             .await?;
-            ensure_worker_success(create_resp, "session create").await?;
+            let create_doc: serde_json::Value = parse_worker_json(create_resp, "session create").await?;
+            let session_id = create_doc["session_id"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| ShardExecError::Deterministic {
+                    summary: "Worker did not publish its session identity.".into(),
+                    details: "Session creation response lacks session_id.".into(),
+                })?;
+            if entry.driver.is_local() {
+                *local_session = Some((session_id.to_owned(), session_scope.clone()));
+            }
+            // Current Fullmag returns execution resolution in the create response.
+            // Its status endpoint supplies the canonical session scope and readiness.
+            // Older workers may instead return effective_execution in /status.
+            let create_status = &create_doc["status"];
+            validate_remote_fmr_handoff_readiness(
+                entry.driver.is_local(),
+                spec.fmr_parameters.is_some(),
+                create_status,
+            )?;
+            if !create_status["effective_execution"].is_null() && session_scope.is_none() {
+                let id = crate::router_v2::middleware::session_scope::encode_uri_component(session_id);
+                let req = client.get(format!("{base_url}/v2/sessions/{id}/status"))
+                    .bearer_auth(token).header(header::ACCEPT, "application/json");
+                let response = send_worker_request(req, &mut session_scope).await?;
+                let status: serde_json::Value = parse_worker_json(response, "created session status").await?;
+                session_scope = Some(worker_scope_from_status(&status, session_id)?);
+            }
 
             // 2. Verify active session readiness & execution lane provenance (`GET /v2/sessions/current/status`).
             let mut effective_execution = serde_json::Value::Null;
@@ -2346,8 +2484,16 @@ impl PoolManager {
                 }
                 let status_doc: serde_json::Value =
                     parse_worker_json(resp, "session status").await?;
-                effective_execution = status_doc["effective_execution"].clone();
-                status_fallback = status_doc["fallback"].clone();
+                if let Some(id) = status_doc.pointer("/session/session_id").and_then(serde_json::Value::as_str) {
+                    if id != session_id {
+                        return Err(ShardExecError::Deterministic {
+                            summary: "Worker status belongs to a different session.".into(),
+                            details: "Session identity changed during worker negotiation.".into(),
+                        });
+                    }
+                }
+                (effective_execution, status_fallback) =
+                    worker_execution_resolution(&create_doc, &status_doc)?;
                 break;
             }
             if effective_execution.is_null() {
@@ -2371,6 +2517,8 @@ impl PoolManager {
                 requested_device,
                 session_scope,
                 effective_execution,
+                portable_fem_relax_handoff_ready: create_status["portable_fem_relax_handoff_ready"]
+                    .as_bool().unwrap_or(false),
                 uploaded_shared_files: HashSet::new(),
             }
         };
@@ -2409,6 +2557,13 @@ impl PoolManager {
             if self.is_cancelled(entry) {
                 return Err(ShardExecError::Cancelled);
             }
+            // The handoff is imported into CAS by bind_script. It must not be
+            // uploaded a second time as an ordinary session file.
+            if spec.script_source.contains("__FULLMAG_RELAX_HANDOFF_ARTIFACT_ID__")
+                && matches!(staged.remote_rel_path.as_str(), "m_seed.json" | "m_equilibrium.json")
+            {
+                continue;
+            }
             upload_verified_file(
                 client,
                 base_url,
@@ -2423,6 +2578,10 @@ impl PoolManager {
             staged_paths.insert(staged.remote_rel_path.clone());
         }
 
+        let (script_source, imported_pin) = fmr_transport::bind_script(
+            client, base_url, token, session_scope, spec, carried_files, entry.driver.is_local(),
+        ).await?;
+        let script_sha256 = sha256_hex(script_source.as_bytes());
         let uploaded_script = upload_verified_file(
             client,
             base_url,
@@ -2430,8 +2589,8 @@ impl PoolManager {
             session_scope,
             "",
             "shard.py",
-            spec.script_source.as_bytes(),
-            &spec.script_sha256,
+            script_source.as_bytes(),
+            &script_sha256,
         )
         .await?;
         staged_paths.insert("shard.py".to_string());
@@ -2451,10 +2610,10 @@ impl PoolManager {
             .bearer_auth(token)
             .header(header::ACCEPT, "application/json")
             .json(&serde_json::json!({
-                "source": spec.script_source,
+                "source": script_source,
                 "consent": {
                     "executed_by_user": true,
-                    "script_sha256": spec.script_sha256,
+                    "script_sha256": script_sha256,
                     "script_binding_id": binding_id,
                     "binding_revision": binding_rev,
                 }
@@ -2482,6 +2641,7 @@ impl PoolManager {
             solve_req = solve_req.header(SESSION_SCOPE_HEADER, scope);
         }
         let solve_resp = send_worker_request(solve_req, session_scope).await?;
+        let mut completed_command_id = None;
         if solve_resp.status().is_success() {
             let cmd_doc: serde_json::Value =
                 parse_worker_json(solve_resp, "submit solve").await?;
@@ -2500,6 +2660,7 @@ impl PoolManager {
                     )
                 })?
                 .to_owned();
+            completed_command_id = Some(command_id.clone());
 
             let mut delay = self.timings.command_initial_poll;
             let mut finished = false;
@@ -2514,7 +2675,7 @@ impl PoolManager {
                     if let Some(ref scope) = *session_scope {
                         stop_req = stop_req.header(SESSION_SCOPE_HEADER, scope);
                     }
-                    let _ = stop_req.send().await;
+                    let _ = super::local_pool::dispatch_worker_request(stop_req).await;
                     return Err(ShardExecError::Cancelled);
                 }
 
@@ -2530,9 +2691,24 @@ impl PoolManager {
                 let poll_resp = send_worker_request(poll_req, session_scope).await?;
                 let detail: serde_json::Value =
                     parse_worker_json(poll_resp, "poll command").await?;
+                if detail["command_id"].as_str().is_some_and(|id| id != command_id) {
+                    return Err(ShardExecError::Deterministic {
+                        summary: "Worker returned a different command.".into(),
+                        details: "Command identity changed during polling.".into(),
+                    });
+                }
                 let status_str = detail["status"].as_str().unwrap_or("");
                 match status_str.to_ascii_lowercase().as_str() {
                     "completed" | "succeeded" | "done" => {
+                        if detail["completion_status"].as_str().is_some_and(|status|
+                            !matches!(status.to_ascii_lowercase().as_str(), "succeeded" | "completed" | "done"))
+                            || detail["error"].as_str().is_some_and(|error| !error.is_empty())
+                        {
+                            return Err(ShardExecError::Deterministic {
+                                summary: "Remote solve did not complete successfully.".into(),
+                                details: detail.to_string(),
+                            });
+                        }
                         if requested_device == RequestedDevice::Gpu {
                             verify_gpu_execution_provenance(
                                 &detail["resolved_execution"],
@@ -2584,7 +2760,14 @@ impl PoolManager {
         }
 
         // 6. Download generated output files into `<pool_output_dir>/<shard_id>/`.
-        let output_files = collect_worker_outputs(
+        let output_files = if let Some(parameters) = &spec.fmr_parameters {
+            let command_id = completed_command_id.as_deref().ok_or_else(|| ShardExecError::Deterministic {
+                summary: "FMR command has no accepted identity.".into(),
+                details: "Cannot export an unbound result.".into(),
+            })?;
+            fmr_transport::export_output(client, base_url, token, session_scope, command_id,
+                parameters, entry.driver.is_local(), shard_out_dir, imported_pin.as_deref()).await?
+        } else { collect_worker_outputs(
             client,
             base_url,
             token,
@@ -2592,7 +2775,7 @@ impl PoolManager {
             &staged_paths,
             shard_out_dir,
         )
-        .await?;
+        .await? };
 
         // Retain the healthy warm worker session for the next shard on this worker slot.
         *active_session = Some(worker_sess);
@@ -2650,8 +2833,10 @@ pub(super) fn verify_gpu_execution_provenance(
                     .or_else(|| f.as_bool())
             })
             .unwrap_or(false)
-        || fallback_field.is_some_and(|f| {
-            f.is_object() && f.get("occurred").and_then(|v| v.as_bool()) != Some(false)
+        || fallback_field.is_some_and(|f| match f {
+            serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+            serde_json::Value::Object(_) => f.get("occurred").and_then(|v| v.as_bool()) != Some(false),
+            _ => true,
         });
     if !dev.eq_ignore_ascii_case("gpu") || fallback_used {
         return Err(ShardExecError::ExecutionLaneViolation {
@@ -2665,6 +2850,78 @@ pub(super) fn verify_gpu_execution_provenance(
         });
     }
     Ok(())
+}
+
+fn validate_remote_fmr_handoff_readiness(
+    is_local: bool,
+    is_fmr: bool,
+    create_status: &serde_json::Value,
+) -> Result<(), ShardExecError> {
+    if !is_local && is_fmr
+        && create_status["portable_fem_relax_handoff_ready"].as_bool() != Some(true)
+    {
+        return Err(ShardExecError::Deterministic {
+            summary: "Remote FMR worker cannot provide a portable Relax handoff.".into(),
+            details: "Use a worker supporting portable handoffs and configure its FULLMAG_FEM_RELAX_HANDOFF_KEY with at least 32 bytes. All remote servers exchanging handoffs must share the same trusted key.".into(),
+        });
+    }
+    Ok(())
+}
+
+fn worker_execution_resolution(
+    create: &serde_json::Value,
+    status: &serde_json::Value,
+) -> Result<(serde_json::Value, serde_json::Value), ShardExecError> {
+    let created = &create["status"]["effective_execution"];
+    let legacy = &status["effective_execution"];
+    if !created.is_null() && !legacy.is_null()
+        && ["backend", "device", "precision"].iter().any(|key|
+            created[*key].as_str().zip(legacy[*key].as_str()).is_some_and(|(a, b)| a != b))
+    {
+        return Err(ShardExecError::Deterministic {
+            summary: "Worker execution resolution changed during negotiation.".into(),
+            details: "Create and status responses disagree.".into(),
+        });
+    }
+    let execution = if created.is_null() { legacy } else { created };
+    // Preserve either source's fallback, including the current API's string form.
+    let fallback = if !create["status"]["fallback"].is_null() {
+        &create["status"]["fallback"]
+    } else {
+        &status["fallback"]
+    };
+    if !status["fallback"].is_null() && !create["status"]["fallback"].is_null()
+        && status["fallback"] != create["status"]["fallback"]
+    {
+        return Err(ShardExecError::Deterministic {
+            summary: "Worker fallback resolution changed during negotiation.".into(),
+            details: "Create and status responses disagree.".into(),
+        });
+    }
+    Ok((execution.clone(), fallback.clone()))
+}
+
+fn worker_scope_from_status(
+    status: &serde_json::Value,
+    session_id: &str,
+) -> Result<String, ShardExecError> {
+    let session = &status["session"];
+    let epoch = session["session_epoch"].as_str().filter(|s| !s.is_empty());
+    let request_epoch = session["request_scope_epoch"].as_str().filter(|s| !s.is_empty());
+    let (Some(epoch), Some(request_epoch)) = (epoch, request_epoch) else {
+        return Err(ShardExecError::Deterministic {
+            summary: "Worker status lacks the canonical session scope.".into(),
+            details: "The created session cannot be safely bound.".into(),
+        });
+    };
+    if session["session_id"].as_str() != Some(session_id) {
+        return Err(ShardExecError::Deterministic {
+            summary: "Worker status belongs to a different session.".into(),
+            details: "The created session cannot be safely bound.".into(),
+        });
+    }
+    let encode = crate::router_v2::middleware::session_scope::encode_uri_component;
+    Ok(format!("session={}&epoch={}&request_scope_epoch={}", encode(session_id), encode(epoch), encode(request_epoch)))
 }
 
 /// Cleans per-shard files/directories from a warm worker session while preserving verified
@@ -3034,10 +3291,7 @@ pub(super) async fn send_worker_request(
     builder: reqwest::RequestBuilder,
     session_scope: &mut Option<String>,
 ) -> Result<reqwest::Response, ShardExecError> {
-    let resp = builder
-        .send()
-        .await
-        .map_err(|err| ShardExecError::Transient(format!("Worker transport error: {err}")))?;
+    let resp = super::local_pool::dispatch_worker_request(builder).await?;
     if let Some(scope) = resp
         .headers()
         .get(SESSION_SCOPE_HEADER)
@@ -3913,6 +4167,47 @@ async fn control_pool_handler(
 mod tests {
     use super::super::{MicroLabAuthenticator, MicroLabUser, UpstreamError, UpstreamToken, SESSION_HEADER};
     use super::*;
+
+    #[test]
+    fn remote_fmr_requires_explicit_portable_handoff_readiness() {
+        let missing = serde_json::json!({});
+        let disabled = serde_json::json!({"portable_fem_relax_handoff_ready": false});
+        let ready = serde_json::json!({"portable_fem_relax_handoff_ready": true});
+        assert!(validate_remote_fmr_handoff_readiness(false, true, &missing).is_err());
+        assert!(validate_remote_fmr_handoff_readiness(false, true, &disabled).is_err());
+        assert!(validate_remote_fmr_handoff_readiness(false, true, &ready).is_ok());
+        assert!(validate_remote_fmr_handoff_readiness(true, true, &missing).is_ok());
+        assert!(validate_remote_fmr_handoff_readiness(false, false, &missing).is_ok());
+    }
+
+    #[test]
+    fn worker_negotiation_uses_create_resolution_and_binds_the_exact_session() {
+        let create = serde_json::json!({
+            "session_id":"session-1",
+            "status":{"effective_execution":{"backend":"fem","device":"gpu","precision":"double"},"fallback":null}
+        });
+        let status = serde_json::json!({
+            "session":{"session_id":"session-1","session_epoch":"7","request_scope_epoch":"instance:7"},
+            "solver":{"state":"idle"}
+        });
+        let (execution, fallback) = worker_execution_resolution(&create, &status).unwrap();
+        assert_eq!(execution["device"], "gpu");
+        verify_gpu_execution_provenance(&execution, Some(&fallback), "test").unwrap();
+        let scope = worker_scope_from_status(&status, "session-1").unwrap();
+        assert_eq!(scope, "session=session-1&epoch=7&request_scope_epoch=instance%3A7");
+        assert!(worker_scope_from_status(&status, "other-session").is_err());
+        assert!(worker_scope_from_status(&serde_json::json!({}), "session-1").is_err());
+
+        let legacy = serde_json::json!({"effective_execution":{"device":"gpu"},"fallback":null});
+        assert_eq!(worker_execution_resolution(&serde_json::json!({"session_id":"s1"}), &legacy).unwrap().0["device"], "gpu");
+        let fallback_create = serde_json::json!({
+            "status":{"effective_execution":{"device":"gpu"},"fallback":"CPU fallback occurred"}
+        });
+        let (execution, fallback) = worker_execution_resolution(&fallback_create, &status).unwrap();
+        assert!(verify_gpu_execution_provenance(&execution, Some(&fallback), "test").is_err());
+        let conflicting = serde_json::json!({"effective_execution":{"device":"cpu"}});
+        assert!(worker_execution_resolution(&create, &conflicting).is_err());
+    }
     use axum::{
         body::{to_bytes, Body},
         extract::{Multipart, Query, State as AxumState},
@@ -4992,6 +5287,7 @@ mod tests {
             script_sha256: sha256_hex(b"import fullmag as fm\n"),
             backend_hint: "fem",
             input_files: Vec::new(),
+            fmr_parameters: None,
             depends_on_indices: vec![0],
             carry_artifacts_from: vec![ResolvedCarrySpec {
                 source_shard_idx: 0,
@@ -5006,6 +5302,8 @@ mod tests {
 
         let now = unix_time_ms();
         let entry = PoolEntry {
+            driver: Arc::new(MockControlDriver::new(Vec::new())),
+            fmr_map: None,
             inner: Mutex::new(PoolInner {
                 pool_id: "p-symlink".to_string(),
                 owner_id: 1,

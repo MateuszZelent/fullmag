@@ -1,6 +1,7 @@
 pub mod clients;
 pub mod create;
 pub mod files;
+pub(crate) mod fmr_study;
 pub mod gpu_reservation;
 pub mod preview;
 pub mod status;

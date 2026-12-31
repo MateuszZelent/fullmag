@@ -27,7 +27,9 @@ use fullmag_authoring::{
     SweepLoopNode, SweepStatePolicy, STUDY_PIPELINE_VERSION_V3,
 };
 use fullmag_plan::sweep_invalidation::{
-    expand_sweep_execution_dag, ExpandedSweepCase, ExpandedSweepDag, SweepDagStageNode,
+    expand_sweep_execution_dag, expand_sweep_execution_dag_with_frequency_band_limit,
+    slice_sweep_frequency_band, ExpandedSweepCase, ExpandedSweepDag, MAX_SWEEP_FREQUENCY_BAND_SIZE,
+    SweepDagStageNode,
     PURE_CONTINUATION_CLAMPING_REASON,
 };
 use serde::{Deserialize, Serialize};
@@ -39,8 +41,8 @@ use super::{
     pools::{
         find_carried_output_file, is_symlink, is_valid_slurm_time_limit,
         meets_pcss_resource_minimum, read_nofollow_bounded, sha256_hex, shard_output_dir,
-        validate_shard_id, verify_gpu_execution_provenance, CreatePoolRequest, FailurePolicy,
-        MicroLabPoolDetail, PoolInputFile, PoolManager, PoolShardStatus, PoolStatus, PoolTaskSpec,
+        validate_shard_id, verify_gpu_execution_provenance, CreatePoolRequest, FailurePolicy, PoolControlAction,
+        MicroLabPoolDetail, PoolControlDriver, PoolInputFile, PoolManager, PoolShardStatus, PoolStatus, PoolTaskSpec,
         RequestedDevice, ShardArtifactCarrySpec, ShardCompletionHook, ShardExecError, ShardStatus,
         MAX_INPUT_FILE_BYTES, MAX_POOL_TASKS, MIN_PCSS_CPUS, MIN_PCSS_MEMORY_GB,
     },
@@ -48,6 +50,9 @@ use super::{
     unix_time_ms, BoxFuture,
 };
 use crate::error::ApiError;
+
+pub(super) mod fmr_map;
+mod fmr_journal;
 
 const MAX_SWEEP_RUN_RECORDS: usize = 128;
 const MU_0_SI: f64 = 4.0e-7 * std::f64::consts::PI;
@@ -83,6 +88,14 @@ pub trait StudySweepHost: Clone + Send + Sync + 'static {
         session_id: &'a str,
         scene_revision: u64,
     ) -> BoxFuture<'a, Result<SceneDocument, ApiError>>;
+
+    fn local_pool_driver(&self) -> Result<Option<Arc<dyn PoolControlDriver>>, ApiError> {
+        Ok(None)
+    }
+
+    fn local_runtime_capacity(&self, _device: RequestedDevice) -> BoxFuture<'_, (usize, String)> {
+        Box::pin(async { (1, "local_runtime_parallelism_unverified".into()) })
+    }
 }
 
 impl StudySweepHost for Arc<crate::AppState> {
@@ -94,6 +107,15 @@ impl StudySweepHost for Arc<crate::AppState> {
         Box::pin(async move {
             capture_live_scene_for_sweep(self, session_id, scene_revision).await
         })
+    }
+
+    fn local_pool_driver(&self) -> Result<Option<Arc<dyn PoolControlDriver>>, ApiError> {
+        let driver = super::local_pool::LocalPoolControlDriver::start(self.clone())?;
+        Ok(Some(driver))
+    }
+
+    fn local_runtime_capacity(&self, device: RequestedDevice) -> BoxFuture<'_, (usize, String)> {
+        Box::pin(super::local_pool::runtime_capacity(self.submit_store_root.clone(), device))
     }
 }
 
@@ -145,6 +167,12 @@ pub struct SubmitStudySweepDagRequest {
     pub memory_gb: u32,
     pub time_limit: String,
     #[serde(default)]
+    pub local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fmr_max_band_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fmr_mesh_nodes: Option<usize>,
+    #[serde(default)]
     pub pilot_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_case_ids: Option<Vec<String>>,
@@ -178,6 +206,8 @@ pub struct StudySweepDagPlanPreview {
     pub partition: Partition,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sequential_prefix_stage_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fmr_frequency_bands: Vec<FmrFrequencyBandPreview>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -195,6 +225,9 @@ pub struct StudySweepDagRunResponse {
     pub pool_id: String,
     pub plan: StudySweepDagPlanPreview,
     pub pool: MicroLabPoolDetail,
+    /// Relative to pool.output_directory. Each attempt owns its own map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fmr_map_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pilot_sizing: Option<PilotSizingEstimate>,
 }
@@ -231,6 +264,161 @@ pub fn compile_study_sweep_pool_request(
 ) -> Result<(StudySweepDagPlanPreview, CreatePoolRequest), ApiError> {
     let (preview, pool_req, _) = compile_study_sweep_with_scenes(scene, req)?;
     Ok((preview, pool_req))
+}
+
+/// Index ranges are half open. Frequencies are the original samples in SI.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FmrFrequencyBandPreview {
+    pub start_index: usize,
+    pub end_index_exclusive: usize,
+    pub total_count: usize,
+    pub first_hz: f64,
+    pub last_hz: f64,
+}
+
+fn fmr_plan(
+    scene: &SceneDocument,
+    sweep: &SweepLoopNode,
+    dag: &ExpandedSweepDag,
+) -> Result<Vec<FmrFrequencyBandPreview>, ApiError> {
+    let SweepStatePolicy::PipelinedContinuation { sequential_prefix_until_stage_id, carry_ports, .. } =
+        &sweep.state_policy else { return Ok(Vec::new()) };
+    let mut stages = Vec::new();
+    collect_direct_executable_stages(&sweep.children, &mut stages);
+    let [relax, rf] = stages.as_slice() else { return Ok(Vec::new()) };
+    if relax.stage_kind != StudyPrimitiveStageKind::Relax
+        || rf.stage_kind != StudyPrimitiveStageKind::FrequencyResponse
+        || rf.payload.get("frequency_equilibrium_source").and_then(Value::as_str) != Some("relax")
+    {
+        return Ok(Vec::new());
+    }
+    if sweep.axes.len() != 1 || sweep.axes[0].si_unit != "A/m"
+        || sequential_prefix_until_stage_id != &relax.id
+        || carry_ports.iter().any(|rule| rule.from_stage_id != relax.id
+            || rule.to_stage_id != relax.id || rule.from_port != "final_state"
+            || rule.to_port != "initial_state")
+    {
+        return Err(sweep_invalid("FMR continuation needs one field axis in A/m and the Relax final_state -> initial_state chain."));
+    }
+    if resolve_scene_backend(scene) != "fem" || scene.study.fem_magnetization_order.unwrap_or(1) != 1
+        || scene.study.requested_precision != "double" || scene.study.requested_mode != "strict"
+    {
+        return Err(sweep_invalid("Certified FMR continuation requires a strict double-precision FEM P1 model."));
+    }
+    let component = (0..3).find(|i| sweep.axes[0].target_path
+        == format!("interactions.zeeman.field_a_per_m[{i}]"))
+        .ok_or_else(|| sweep_invalid("FMR requires a Cartesian Zeeman field axis."))?;
+    if sweep.children.iter().any(|node| match node {
+        StudyPipelineNode::Primitive(p) => p.enabled
+            && p.stage_kind.is_pipeline_input_configuration()
+            && p.stage_kind != StudyPrimitiveStageKind::SetField,
+        _ => true,
+    }) {
+        return Err(sweep_invalid("FMR supports a direct SetField, Relax and RF sequence."));
+    }
+    let field_at = |stage_id: &str, case: &ExpandedSweepCase| -> Result<[f64; 3], ApiError> {
+        let field = case.axis_values_si.get(&sweep.axes[0].name)
+            .ok_or_else(|| sweep_invalid("FMR field coordinate missing."))?;
+        let mut applied = scene.study.external_field.unwrap_or([0.0; 3]);
+        applied[component] = field * MU_0_SI;
+        for child in &sweep.children {
+            let StudyPipelineNode::Primitive(stage) = child else { continue };
+            if !stage.enabled { continue; }
+            if stage.id == stage_id { break; }
+            if stage.stage_kind == StudyPrimitiveStageKind::SetField {
+                applied = evaluate_set_field_node_si(stage, &case.axis_values_si)?.map(|x| x * MU_0_SI);
+            }
+        }
+        if applied[component] != field * MU_0_SI || !applied.iter().all(|v| v.is_finite()) {
+            return Err(sweep_invalid("Applied field disagrees with the FMR coordinate."));
+        }
+        Ok(applied)
+    };
+    for case in &dag.cases {
+        if field_at(&relax.id, case)? != field_at(&rf.id, case)? {
+            return Err(sweep_invalid("FMR Relax and RF must use the same applied field."));
+        }
+    }
+    for key in ["frequency_k_vector", "k_vector"] {
+        if let Some(value) = rf.payload.get(key) {
+            let zero = match value {
+                Value::Null => true,
+                Value::String(s) if s.trim().is_empty() => true,
+                Value::String(s) => s.split(',').count() == 3
+                    && s.split(',').all(|v| v.trim().parse::<f64>() == Ok(0.0)),
+                Value::Array(a) => a.len() == 3 && a.iter().all(|v| v.as_f64() == Some(0.0)),
+                _ => false,
+            };
+            if !zero { return Err(sweep_invalid("FMR power maps require k = 0.")); }
+        }
+    }
+    if rf.payload.get("frequency_observable").and_then(Value::as_str)
+        .is_some_and(|observable| observable != "absorbed_power_density")
+    {
+        return Err(sweep_invalid("A field-resolved FMR power map requires absorbed_power_density."));
+    }
+    let bands = dag.dag_nodes.iter().filter(|n| n.case_index == 0 && n.stage_id == rf.id)
+        .filter_map(|n| n.frequency_band.as_ref());
+    let mut previews = Vec::new();
+    for band in bands {
+        let payload = slice_sweep_frequency_band(&rf.payload, band).map_err(sweep_invalid)?;
+        let values = payload["frequency_values_hz"].as_array()
+            .ok_or_else(|| sweep_invalid("FMR band is missing a numeric grid."))?;
+        let hz = |value: Option<&Value>| value.and_then(Value::as_f64)
+            .ok_or_else(|| sweep_invalid("Invalid FMR band boundary."));
+        previews.push(FmrFrequencyBandPreview {
+            start_index: band.start_index,
+            end_index_exclusive: band.end_index_exclusive,
+            total_count: band.total_count,
+            first_hz: hz(values.first())?,
+            last_hz: hz(values.last())?,
+        });
+    }
+    if previews.is_empty() {
+        return Err(sweep_invalid("A field-resolved FMR map needs an explicit frequency grid."));
+    }
+    Ok(previews)
+}
+
+fn bind_fmr_shard(
+    node: &SweepDagStageNode,
+    scene: &SceneDocument,
+    carries: &[ShardArtifactCarrySpec],
+    params: &mut Value,
+    script: &mut String,
+) -> Result<(), ApiError> {
+    let is_rf = node.stage_kind == StudyPrimitiveStageKind::FrequencyResponse;
+    let stage = if is_rf { "rf" } else { "relax" };
+    let needs_state = is_rf || node.case_index != 0;
+    let input = if is_rf { "m_equilibrium.json" } else { "m_seed.json" };
+    if carries.len() != usize::from(needs_state)
+        || carries.iter().any(|c| !c.required || c.target_remote_name != input)
+    {
+        return Err(sweep_invalid("FMR shard is missing its unique upstream Relax output."));
+    }
+    params["fmr_map"] = true.into();
+    params["fmr_stage"] = stage.into();
+    if let Some(band) = &node.frequency_band {
+        let Some(StudyPipelineNode::Primitive(rf)) =
+            scene.study.study_pipeline.as_ref().and_then(|p| p.nodes.first())
+            else { return Err(sweep_invalid("Missing materialized FMR response.")) };
+        params["frequency_band"] = serde_json::json!(band);
+        params["fmr_frequencies_hz"] = rf.payload["frequency_values_hz"].clone();
+        params["fmr_frequency_indices"] =
+            serde_json::json!((band.start_index..band.end_index_exclusive).collect::<Vec<_>>());
+    } else if is_rf {
+        return Err(sweep_invalid("Missing FMR frequency indices."));
+    }
+    // Only the worker that imported and verified the upstream handoff can fill
+    // these placeholders. The substituted script is bound by its own digest.
+    let pin = if needs_state {
+        r#"{"kind":"pinned_artifact","artifact_id":"__FULLMAG_RELAX_HANDOFF_ARTIFACT_ID__","content_sha256":"__FULLMAG_RELAX_HANDOFF_CONTENT_SHA256__"}"#
+    } else { "None" };
+    // Capture the pin before the DSL snapshots the stage and its ProblemIR.
+    script.insert_str(0, &format!(
+        "import fullmag as _fm\n_fm.runtime_metadata('fmr_map', {{'stage': '{stage}', 'relax_handoff': {pin}}})\n"
+    ));
+    Ok(())
 }
 
 fn compile_study_sweep_with_scenes(
@@ -294,8 +482,39 @@ fn compile_study_sweep_with_scenes(
             }
         }
 
-        let mut shard_scene =
-            materialize_shard_scene_document(scene, sweep_node, case, node, &carry_artifacts_from)?;
+        // Certified handoffs enter the accepted pipeline through a pinned
+        // artifact. Never load the envelope as a bare magnetization file.
+        let fmr_map = !preview.fmr_frequency_bands.is_empty();
+        let mut shard_scene = materialize_shard_scene_document(
+            scene, sweep_node, case, node, if fmr_map { &[] } else { &carry_artifacts_from },
+        )?;
+        if fmr_map && node.stage_kind == StudyPrimitiveStageKind::FrequencyResponse {
+            if let Some(StudyPipelineNode::Primitive(rf)) =
+                shard_scene.study.study_pipeline.as_mut().and_then(|p| p.nodes.first_mut())
+            {
+                rf.payload.remove("equilibrium_source");
+                rf.payload.remove("equilibrium_artifact");
+                rf.payload.remove("frequency_equilibrium_artifact");
+                rf.payload.insert("frequency_equilibrium_source".into(), "provided".into());
+            }
+        }
+        if fmr_map {
+            // Generated FEM meshes must be materialized before the stage snapshots
+            // the ProblemIR. Explicit/persisted mesh sources keep their own loader.
+            if shard_scene.study.fem_domain_mesh.is_none()
+                && shard_scene.study.shared_domain_mesh.domain_mesh_source.is_none()
+            {
+                shard_scene.study.shared_domain_mesh.build_requested = Some(true);
+            }
+            // Imported scripts can carry wait_for_solve on both the study and
+            // individual stages. A dispatched shard must execute immediately.
+            if let Some(StudyPipelineNode::Primitive(stage)) =
+                shard_scene.study.study_pipeline.as_mut().and_then(|p| p.nodes.first_mut())
+            {
+                stage.payload.remove("wait_for_solve");
+                stage.payload.remove("interactive_session_requested");
+            }
+        }
         apply_shard_requested_device(&mut shard_scene, req.requested_device)?;
 
         let shard_scene_json = serde_json::to_string_pretty(&shard_scene).map_err(|err| {
@@ -320,7 +539,7 @@ fn compile_study_sweep_with_scenes(
         let external_field_a_per_m =
             external_field_t.map(|b| [b[0] / MU_0_SI, b[1] / MU_0_SI, b[2] / MU_0_SI]);
 
-        let parameters = serde_json::json!({
+        let mut parameters = serde_json::json!({
             "sweep_id": dag.sweep_id,
             "shard_id": node.node_id,
             "case_index": case.case_index,
@@ -337,7 +556,7 @@ fn compile_study_sweep_with_scenes(
             "external_field_a_per_m": external_field_a_per_m,
         });
 
-        let script_source = render_shard_script(
+        let mut script_source = render_shard_script(
             backend_hint,
             req.requested_device,
             &dag.sweep_id,
@@ -348,6 +567,10 @@ fn compile_study_sweep_with_scenes(
             preview.shared_mesh_pinned,
             &req.shared_mesh_files,
         );
+
+        if fmr_map {
+            bind_fmr_shard(node, &shard_scene, &carry_artifacts_from, &mut parameters, &mut script_source)?;
+        }
 
         let label = format!("{} :: {} ({})", sweep_node.label, case.case_id, node.stage_id);
         let label_trimmed = if label.len() > 256 {
@@ -712,6 +935,7 @@ pub fn compile_adaptive_refinement_tasks(
                 stage_kind: stage.stage_kind,
                 predecessors,
                 route_target: None,
+                frequency_band: None,
             });
         }
 
@@ -1285,7 +1509,10 @@ pub fn materialize_shard_scene_document(
     for (k, v) in stage.payload {
         resolved_payload.insert(k, substitute_sweep_refs_in_value(&v, &case.axis_values_si)?);
     }
-    stage.payload = resolved_payload;
+    stage.payload = match &node.frequency_band {
+        Some(band) => slice_sweep_frequency_band(&resolved_payload, band).map_err(sweep_invalid)?,
+        None => resolved_payload,
+    };
 
     // 4. Bind carried upstream state artifacts:
     //    - `m_seed.json`: prepend a declarative `LoadState` stage before the target stage
@@ -2163,6 +2390,31 @@ fn collect_sequential_prefix_stage_ids(leaf_sweep: &SweepLoopNode) -> Vec<String
     prefix
 }
 
+/// Mirror the dense writer floor in accepted_artifacts. The full prepared
+/// native plan still performs authoritative memory, workspace and disk checks.
+fn fmr_band_limit(req: &SubmitStudySweepDagRequest) -> Result<Option<usize>, ApiError> {
+    let mut limit = req.fmr_max_band_size.unwrap_or(MAX_SWEEP_FREQUENCY_BAND_SIZE);
+    if limit == 0 || limit > MAX_SWEEP_FREQUENCY_BAND_SIZE {
+        return Err(sweep_invalid("fmr_max_band_size must be in 1..=252."));
+    }
+    if let Some(nodes) = req.fmr_mesh_nodes {
+        if nodes == 0 || req.memory_gb == 0 {
+            return Err(sweep_invalid("FMR memory sizing needs positive mesh nodes and memory."));
+        }
+        let bytes = u64::from(req.memory_gb) << 30;
+        let per_sample = (nodes as u64).checked_mul(204)
+            .and_then(|n| n.checked_add(16_384))
+            .and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| sweep_invalid("FMR mesh size overflows the memory bound."))?;
+        let capacity = (bytes / 2).saturating_sub(1 << 20) / per_sample;
+        if capacity == 0 {
+            return Err(sweep_invalid("One driven-response point exceeds this worker's memory budget."));
+        }
+        limit = limit.min(capacity as usize);
+    }
+    Ok(Some(limit))
+}
+
 fn build_plan_and_dag<'a>(
     scene: &'a SceneDocument,
     req: &SubmitStudySweepDagRequest,
@@ -2191,21 +2443,28 @@ fn build_plan_and_dag<'a>(
     if !(1..=32).contains(&req.max_workers) {
         return Err(sweep_invalid("max_workers must be between 1 and 32."));
     }
-    if req.project_id == 0 {
-        return Err(sweep_invalid("project_id must be positive."));
-    }
-    validate_sweep_pcss_resources(req.num_cpus, req.memory_gb)?;
-    if !is_valid_slurm_time_limit(&req.time_limit) {
-        return Err(sweep_invalid(
-            "time_limit must match HH:MM:SS or D-HH:MM:SS.",
-        ));
+    if req.local {
+        if req.project_id != 0 {
+            return Err(sweep_invalid("Local sweeps require project_id=0."));
+        }
+    } else {
+        if req.project_id == 0 {
+            return Err(sweep_invalid("project_id must be positive."));
+        }
+        validate_sweep_pcss_resources(req.num_cpus, req.memory_gb)?;
+        if !is_valid_slurm_time_limit(&req.time_limit) {
+            return Err(sweep_invalid(
+                "time_limit must match HH:MM:SS or D-HH:MM:SS.",
+            ));
+        }
     }
 
     // 2. Locate the active SweepLoopNode in the scene's StudyPipelineDocument.
     let sweep_node = find_active_sweep_node(scene, req.sweep_node_id.as_deref())?;
 
     // 3. Expand the deterministic execution DAG (also classifies invalidation scope).
-    let dag = expand_sweep_execution_dag(sweep_node).map_err(|err| sweep_invalid(err.to_string()))?;
+    let dag = expand_sweep_execution_dag_with_frequency_band_limit(sweep_node, fmr_band_limit(req)?)
+        .map_err(|err| sweep_invalid(err.to_string()))?;
     let invalidation_scope = dag.invalidation_scope;
     let state_policy = SweepStatePolicyKind::from(&dag.state_policy);
 
@@ -2301,6 +2560,7 @@ fn build_plan_and_dag<'a>(
         }
     }
 
+    let fmr_frequency_bands = fmr_plan(scene, sweep_node, &dag)?;
     let selected_cases_count = selected_case_ids.len();
     let dag_effective_max_parallelism = dag.effective_max_parallelism.max(1);
     let (effective_max_workers, clamping_reason) = if req.pilot_only {
@@ -2311,7 +2571,7 @@ fn build_plan_and_dag<'a>(
         (1, Some(PURE_CONTINUATION_CLAMPING_REASON.to_string()))
     } else {
         let legal_cap = dag_effective_max_parallelism
-            .min(selected_cases_count)
+            .min(selected_cases_count.saturating_mul(fmr_frequency_bands.len().max(1)))
             .max(1);
         let clamped = req.max_workers.min(legal_cap).max(1);
         let reason = if clamped < req.max_workers {
@@ -2343,6 +2603,7 @@ fn build_plan_and_dag<'a>(
         requested_device: req.requested_device,
         partition: req.partition,
         sequential_prefix_stage_ids,
+        fmr_frequency_bands,
     };
 
     Ok((preview, sweep_node, dag, selected_case_ids))
@@ -2745,8 +3006,9 @@ fn render_shard_script(
 
 struct StudySweepRunRecord {
     owner_id: i64,
-    scene: SceneDocument,
+    recovered: Option<MicroLabPoolDetail>,
     original_request: SubmitStudySweepDagRequest,
+    fmr_map: Option<Arc<fmr_map::FmrMap>>,
     plan: StudySweepDagPlanPreview,
     dag_effective_max_parallelism: usize,
     compiled_pool_request: CreatePoolRequest,
@@ -2755,16 +3017,81 @@ struct StudySweepRunRecord {
     last_shard_events: Arc<Mutex<Vec<(String, ShardStatus)>>>,
 }
 
+fn fmr_attempt_output_dir(base: &Path) -> PathBuf {
+    base.join(format!("fmr-attempt-{}", Uuid::new_v4()))
+}
+
 pub struct StudyDagOrchestrator {
     pool_manager: Arc<PoolManager>,
     runs: Mutex<HashMap<String, StudySweepRunRecord>>,
+    persistent: bool,
 }
 
 impl StudyDagOrchestrator {
+    pub(super) fn persistent(pool_manager: Arc<PoolManager>) -> Self {
+        let mut orchestrator = Self::new(pool_manager);
+        orchestrator.persistent = true;
+        orchestrator
+    }
+
+    fn journal_path(&self) -> Result<Option<PathBuf>, ApiError> {
+        if !self.persistent { return Ok(None); }
+        let mut path = fullmag_workspace::default_database_path().map_err(|_| sweep_registry_unavailable())?;
+        path.set_file_name("fmr-sweeps-v1.sqlite3");
+        Ok(Some(path))
+    }
+
+    fn restore_if_needed(&self, pool_id: &str, owner: i64) -> Result<(), ApiError> {
+        if self.runs.lock().map_err(|_| sweep_registry_unavailable())?.contains_key(pool_id) {
+            return Ok(());
+        }
+        let Some(path) = self.journal_path()? else { return Ok(()) };
+        let (request, plan, compiled_pool_request, detail, snapshot) =
+            fmr_journal::load(&path, owner, pool_id)?;
+        if detail.pool_id != pool_id || !detail.status.is_terminal() || request.local != (owner == -1) {
+            return Err(sweep_registry_unavailable());
+        }
+        let output_directory = PathBuf::from(&detail.output_directory);
+        let map = fmr_map::FmrMap::recover(&output_directory, &snapshot)?;
+        let record = StudySweepRunRecord {
+            owner_id: owner,
+            original_request: request,
+            fmr_map: Some(map),
+            compiled_pool_request, output_directory,
+            dag_effective_max_parallelism: plan.dag_effective_max_parallelism.max(1),
+            plan, created_at_ms: detail.created_at_ms,
+            recovered: Some(detail),
+            last_shard_events: Arc::new(Mutex::default()),
+        };
+        let mut runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
+        if runs.len() >= MAX_SWEEP_RUN_RECORDS { prune_old_sweep_records(&mut runs, &self.pool_manager); }
+        runs.entry(pool_id.into()).or_insert(record);
+        Ok(())
+    }
+
+    fn pool_detail(&self, pool_id: &str, owner_id: i64) -> Result<MicroLabPoolDetail, ApiError> {
+        let recovered = self.runs.lock().map_err(|_| sweep_registry_unavailable())?
+            .get(pool_id).filter(|r| r.owner_id == owner_id).and_then(|r| r.recovered.clone());
+        if let Some(detail) = recovered { return Ok(detail); }
+        self.pool_manager.get_pool_direct(pool_id, owner_id)
+    }
+
+    fn run_is_local(&self, pool_id: &str) -> bool {
+        self.runs.lock().ok()
+            .and_then(|runs| runs.get(pool_id).map(|record| record.original_request.local))
+            .unwrap_or_else(|| self.journal_path().ok().flatten().is_some_and(|path| fmr_journal::is_local(&path, pool_id)))
+    }
+
+    fn run_requested_device(&self, pool_id: &str) -> Option<RequestedDevice> {
+        self.runs.lock().ok()
+            .and_then(|runs| runs.get(pool_id).map(|record| record.original_request.requested_device))
+    }
+
     pub fn new(pool_manager: Arc<PoolManager>) -> Self {
         Self {
             pool_manager,
             runs: Mutex::default(),
+            persistent: false,
         }
     }
 
@@ -2791,6 +3118,7 @@ impl StudyDagOrchestrator {
             owner_id,
             username,
             access_token,
+            None,
         )
         .await
     }
@@ -2798,14 +3126,23 @@ impl StudyDagOrchestrator {
     #[allow(clippy::too_many_arguments)]
     async fn submit_compiled_sweep_direct(
         &self,
-        scene: &SceneDocument,
+        _scene: &SceneDocument,
         req: SubmitStudySweepDagRequest,
         plan: StudySweepDagPlanPreview,
-        pool_req: CreatePoolRequest,
+        mut pool_req: CreatePoolRequest,
         owner_id: i64,
         username: String,
         access_token: String,
+        local_driver: Option<Arc<dyn PoolControlDriver>>,
     ) -> Result<StudySweepDagRunResponse, ApiError> {
+        let fmr_map = fmr_map::FmrMap::from_tasks(&plan, &pool_req.tasks)?;
+        // Explicit output roots may be shared by independent submissions.
+        // Keep each FMR attempt's shard outputs immutable and isolated.
+        if fmr_map.is_some() {
+            if let Some(base) = pool_req.output_directory.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                pool_req.output_directory = Some(fmr_attempt_output_dir(Path::new(base)).to_string_lossy().into_owned());
+            }
+        }
         let shard_events: Arc<Mutex<Vec<(String, ShardStatus)>>> = Arc::new(Mutex::default());
         let events_for_hook = Arc::clone(&shard_events);
         let hook: ShardCompletionHook = Arc::new(move |_pool_id: &str, shard: &PoolShardStatus| {
@@ -2814,18 +3151,29 @@ impl StudyDagOrchestrator {
             }
         });
 
-        let pool = self
-            .pool_manager
-            .create_pool_direct(owner_id, username, access_token, pool_req.clone(), Some(hook))
-            .await?;
+        if let Some(map) = &fmr_map {
+            map.set_registration(self.journal_path()?.as_deref(), &req, &plan, &pool_req)?;
+        }
+        let pool = if req.local {
+            let driver = local_driver.ok_or_else(|| sweep_invalid("Local sweep host is unavailable."))?;
+            self.pool_manager.create_pool_with_driver(
+                owner_id, username, access_token, pool_req.clone(), Some(hook), driver, fmr_map.clone(),
+            ).await?
+        } else {
+            self.pool_manager.create_sweep_pool_direct(
+                owner_id, username, access_token, pool_req.clone(), Some(hook), fmr_map.clone(),
+            ).await?
+        };
         let pool_id = pool.pool_id.clone();
         let output_directory = PathBuf::from(&pool.output_directory);
         let pilot_sizing = estimate_pilot_sizing(&plan, &pool);
 
+        let fmr_map_directory = fmr_map.as_ref().map(|map| map.directory.clone());
         let record = StudySweepRunRecord {
             owner_id,
-            scene: scene.clone(),
+            recovered: None,
             original_request: req,
+            fmr_map,
             dag_effective_max_parallelism: plan.dag_effective_max_parallelism.max(1),
             plan: plan.clone(),
             compiled_pool_request: pool_req,
@@ -2842,11 +3190,19 @@ impl StudyDagOrchestrator {
         }
 
         Ok(StudySweepDagRunResponse {
+            fmr_map_directory,
             pool_id,
             plan,
             pool,
             pilot_sizing,
         })
+    }
+
+    fn run_map(&self, pool_id: &str, owner_id: i64) -> Result<Option<Arc<fmr_map::FmrMap>>, ApiError> {
+        self.restore_if_needed(pool_id, owner_id)?;
+        self.runs.lock().map_err(|_| sweep_registry_unavailable())?.get(pool_id)
+            .filter(|record| record.owner_id == owner_id)
+            .map(|record| record.fmr_map.clone()).ok_or_else(sweep_run_not_found)
     }
 
     /// Reads the latest thin status snapshot for a study sweep run, attaching
@@ -2856,17 +3212,19 @@ impl StudyDagOrchestrator {
         pool_id: &str,
         owner_id: i64,
     ) -> Result<StudySweepDagRunResponse, ApiError> {
-        let plan = {
+        self.restore_if_needed(pool_id, owner_id)?;
+        let (plan, fmr_map_directory) = {
             let runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
             let record = runs
                 .get(pool_id)
                 .filter(|r| r.owner_id == owner_id)
                 .ok_or_else(sweep_run_not_found)?;
-            record.plan.clone()
+            (record.plan.clone(), record.fmr_map.as_ref().map(|map| map.directory.clone()))
         };
-        let pool = self.pool_manager.get_pool_direct(pool_id, owner_id)?;
+        let pool = self.pool_detail(pool_id, owner_id)?;
         let pilot_sizing = estimate_pilot_sizing(&plan, &pool);
         Ok(StudySweepDagRunResponse {
+            fmr_map_directory,
             pool_id: pool_id.to_string(),
             plan,
             pool,
@@ -2886,14 +3244,28 @@ impl StudyDagOrchestrator {
         access_token: String,
         retry_req: RetryStudySweepCasesRequest,
     ) -> Result<StudySweepDagRunResponse, ApiError> {
-        let (scene, orig_req, orig_plan, orig_dag_max_parallelism, orig_pool_req, orig_output_dir) = {
+        self.retry_run_with_state(pool_id, owner_id, username, access_token, retry_req, None, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn retry_run_with_state(
+        &self,
+        pool_id: &str,
+        owner_id: i64,
+        username: String,
+        access_token: String,
+        retry_req: RetryStudySweepCasesRequest,
+        local_driver: Option<Arc<dyn PoolControlDriver>>,
+        local_capacity: Option<(usize, String)>,
+    ) -> Result<StudySweepDagRunResponse, ApiError> {
+        self.restore_if_needed(pool_id, owner_id)?;
+        let (orig_req, orig_plan, orig_dag_max_parallelism, orig_pool_req, orig_output_dir) = {
             let runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
             let record = runs
                 .get(pool_id)
                 .filter(|r| r.owner_id == owner_id)
                 .ok_or_else(sweep_run_not_found)?;
             (
-                record.scene.clone(),
                 record.original_request.clone(),
                 record.plan.clone(),
                 record.dag_effective_max_parallelism.max(1),
@@ -2902,7 +3274,7 @@ impl StudyDagOrchestrator {
             )
         };
 
-        let prev_detail = self.pool_manager.get_pool_direct(pool_id, owner_id)?;
+        let prev_detail = self.pool_detail(pool_id, owner_id)?;
         if !prev_detail.status.is_terminal() {
             return Err(ApiError::conflict_with_code(
                 "microlab_study_sweep_still_running",
@@ -2932,7 +3304,7 @@ impl StudyDagOrchestrator {
             let valid_cases: HashSet<&str> = orig_pool_req
                 .tasks
                 .iter()
-                .map(|t| shard_case_id(&t.shard_id))
+                .map(task_case_id)
                 .collect();
             for cid in explicit_cases {
                 if !valid_cases.contains(cid.as_str()) {
@@ -2943,7 +3315,7 @@ impl StudyDagOrchestrator {
             }
             let explicit_set: HashSet<&str> = explicit_cases.iter().map(String::as_str).collect();
             for task in &orig_pool_req.tasks {
-                if explicit_set.contains(shard_case_id(&task.shard_id)) {
+                if explicit_set.contains(task_case_id(task)) {
                     selected_shards.insert(task.shard_id.clone());
                 }
             }
@@ -2958,6 +3330,21 @@ impl StudyDagOrchestrator {
                     "microlab_study_sweep_no_retryable_cases",
                     "All shards in this study sweep already completed; there are no failed cases to retry.",
                 ));
+            }
+        }
+
+        if !orig_plan.fmr_frequency_bands.is_empty() {
+            // An explicit rerun of an equilibrium changes the seed for every
+            // subsequent visit. A failed RF band alone never expands this set.
+            let first_relax = orig_pool_req.tasks.iter()
+                .filter(|t| selected_shards.contains(&t.shard_id))
+                .filter_map(|t| t.parameters.as_ref())
+                .filter(|p| p["fmr_stage"] == "relax")
+                .filter_map(|p| p["case_index"].as_u64()).min();
+            if let Some(first) = first_relax {
+                selected_shards.extend(orig_pool_req.tasks.iter().filter(|t|
+                    t.parameters.as_ref().and_then(|p| p["case_index"].as_u64())
+                        .is_some_and(|row| row >= first)).map(|t| t.shard_id.clone()));
             }
         }
 
@@ -2978,16 +3365,18 @@ impl StudyDagOrchestrator {
 
         // A retry is a new allocation. Upgrade inherited legacy resources while rejecting an
         // explicit override below the current PCSS floor.
-        let (num_cpus, memory_gb) = resolve_retry_pcss_resources(
-            orig_pool_req.num_cpus,
-            orig_pool_req.memory_gb,
-            retry_req.memory_gb,
-        )?;
+        let (num_cpus, memory_gb) = if orig_req.local {
+            (orig_pool_req.num_cpus, retry_req.memory_gb.unwrap_or(orig_pool_req.memory_gb))
+        } else {
+            resolve_retry_pcss_resources(
+                orig_pool_req.num_cpus, orig_pool_req.memory_gb, retry_req.memory_gb,
+            )?
+        };
         let time_limit = retry_req
             .time_limit
             .clone()
             .unwrap_or_else(|| orig_pool_req.time_limit.clone());
-        if !is_valid_slurm_time_limit(&time_limit) {
+        if !orig_req.local && !is_valid_slurm_time_limit(&time_limit) {
             return Err(sweep_invalid(
                 "retry time_limit must match HH:MM:SS or D-HH:MM:SS.",
             ));
@@ -3007,7 +3396,7 @@ impl StudyDagOrchestrator {
             if !selected_shards.contains(&orig_task.shard_id) {
                 continue;
             }
-            retry_cases_seen.insert(shard_case_id(&orig_task.shard_id).to_string());
+            retry_cases_seen.insert(task_case_id(orig_task).to_string());
             let mut task = orig_task.clone();
             task.depends_on_shards
                 .retain(|dep| selected_shards.contains(dep));
@@ -3060,11 +3449,22 @@ impl StudyDagOrchestrator {
         // Preserve the DAG's legal parallelism cap (covers pure Continuation = 1,
         // nested Independent-over-Continuation = N_outer, and compute_routing.max_workers).
         let legal_cap = orig_dag_max_parallelism
-            .min(retry_cases_seen.len().max(1))
+            .min(retry_cases_seen.len().saturating_mul(orig_plan.fmr_frequency_bands.len().max(1)).max(1))
             .min(retry_tasks.len().max(1))
             .max(1);
-        let effective_max_workers = requested_workers.min(legal_cap).max(1);
+        let structural_workers = requested_workers.min(legal_cap).max(1);
+        let effective_max_workers = local_capacity.as_ref()
+            .map_or(structural_workers, |(cap, _)| structural_workers.min((*cap).max(1)));
 
+        // FMR outputs are immutable inputs to later visits and retries. Give
+        // each retry its own directory, including concurrent retries of the
+        // same pool. Carried input paths above still point to the verified
+        // source attempt and retain its expected SHA-256.
+        let retry_output_dir = if orig_plan.fmr_frequency_bands.is_empty() {
+            orig_output_dir.clone()
+        } else {
+            fmr_attempt_output_dir(&orig_output_dir)
+        };
         let retry_pool_req = CreatePoolRequest {
             name: format!("{}-retry", orig_pool_req.name)
                 .chars()
@@ -3078,12 +3478,14 @@ impl StudyDagOrchestrator {
             time_limit: time_limit.clone(),
             requested_device: orig_pool_req.requested_device,
             failure_policy: orig_pool_req.failure_policy,
-            output_directory: Some(orig_output_dir.to_string_lossy().into_owned()),
+            output_directory: Some(retry_output_dir.to_string_lossy().into_owned()),
             shared_files: orig_pool_req.shared_files.clone(),
             tasks: retry_tasks,
         };
 
-        let retry_clamping_reason = if orig_dag_max_parallelism == 1
+        let retry_clamping_reason = if effective_max_workers < structural_workers {
+            local_capacity.as_ref().map(|(_, reason)| reason.clone())
+        } else if orig_dag_max_parallelism == 1
             && orig_plan.clamping_reason.as_deref() == Some(PURE_CONTINUATION_CLAMPING_REASON)
         {
             Some(PURE_CONTINUATION_CLAMPING_REASON.to_string())
@@ -3112,8 +3514,11 @@ impl StudyDagOrchestrator {
             requested_device: orig_plan.requested_device,
             partition: orig_plan.partition,
             sequential_prefix_stage_ids: orig_plan.sequential_prefix_stage_ids.clone(),
+            fmr_frequency_bands: orig_plan.fmr_frequency_bands.clone(),
         };
 
+        let fmr_map = self.run_map(pool_id, owner_id)?
+            .map(|map| map.for_retry(&selected_shards)).transpose()?;
         let shard_events: Arc<Mutex<Vec<(String, ShardStatus)>>> = Arc::new(Mutex::default());
         let events_for_hook = Arc::clone(&shard_events);
         let hook: ShardCompletionHook = Arc::new(move |_pid: &str, shard: &PoolShardStatus| {
@@ -3122,34 +3527,40 @@ impl StudyDagOrchestrator {
             }
         });
 
-        let new_pool = self
-            .pool_manager
-            .create_pool_direct(
-                owner_id,
-                username,
-                access_token,
-                retry_pool_req.clone(),
-                Some(hook),
-            )
-            .await?;
-        let new_pool_id = new_pool.pool_id.clone();
-        let pilot_sizing = estimate_pilot_sizing(&retry_plan, &new_pool);
-
-        let mut updated_req = orig_req;
+        let mut updated_req = orig_req.clone();
+        updated_req.request_id = Uuid::new_v4();
         updated_req.num_cpus = num_cpus;
         updated_req.memory_gb = memory_gb;
         updated_req.time_limit = time_limit;
         updated_req.max_workers = requested_workers;
         updated_req.retry_case_ids = Some(retry_cases_seen.into_iter().collect());
+        if let Some(map) = &fmr_map {
+            map.set_registration(self.journal_path()?.as_deref(), &updated_req, &retry_plan, &retry_pool_req)?;
+        }
+        let new_pool = if orig_req.local {
+            let driver = local_driver.ok_or_else(|| sweep_invalid("Local sweep host is unavailable."))?;
+            self.pool_manager.create_pool_with_driver(
+                owner_id, username, access_token, retry_pool_req.clone(), Some(hook), driver, fmr_map.clone(),
+            ).await?
+        } else {
+            self.pool_manager.create_sweep_pool_direct(
+                owner_id, username, access_token, retry_pool_req.clone(), Some(hook), fmr_map.clone(),
+            ).await?
+        };
+        let new_pool_id = new_pool.pool_id.clone();
+        let pilot_sizing = estimate_pilot_sizing(&retry_plan, &new_pool);
 
+
+        let fmr_map_directory = fmr_map.as_ref().map(|map| map.directory.clone());
         let new_record = StudySweepRunRecord {
             owner_id,
-            scene,
+            recovered: None,
             original_request: updated_req,
+            fmr_map,
             plan: retry_plan.clone(),
             dag_effective_max_parallelism: orig_dag_max_parallelism,
             compiled_pool_request: retry_pool_req,
-            output_directory: orig_output_dir,
+            output_directory: retry_output_dir,
             created_at_ms: unix_time_ms(),
             last_shard_events: shard_events,
         };
@@ -3162,6 +3573,7 @@ impl StudyDagOrchestrator {
         }
 
         Ok(StudySweepDagRunResponse {
+            fmr_map_directory,
             pool_id: new_pool_id,
             plan: retry_plan,
             pool: new_pool,
@@ -3180,8 +3592,10 @@ impl StudyDagOrchestrator {
     }
 }
 
-fn shard_case_id(shard_id: &str) -> &str {
-    shard_id.split("::").next().unwrap_or(shard_id)
+fn task_case_id(task: &PoolTaskSpec) -> &str {
+    // Band IDs can be hashed to satisfy the pool's identifier limit.
+    task.parameters.as_ref().and_then(|p| p.get("case_id")).and_then(Value::as_str)
+        .unwrap_or_else(|| task.shard_id.split("::").next().unwrap_or(&task.shard_id))
 }
 
 fn prune_old_sweep_records(
@@ -3230,8 +3644,16 @@ pub fn router<S: StudySweepHost>(orchestrator: Arc<StudyDagOrchestrator>) -> axu
             wrap(get(get_study_sweep_run), 64 * 1024),
         )
         .route(
+            "/v2/platform/microlab/study-sweeps/runs/:pool_id/fmr-map",
+            wrap(get(get_study_sweep_fmr_map), 64 * 1024),
+        )
+        .route(
             "/v2/platform/microlab/study-sweeps/runs/:pool_id/retry",
-            wrap(post(post_study_sweep_retry), 64 * 1024),
+            wrap(post(post_study_sweep_retry::<S>), 64 * 1024),
+        )
+        .route(
+            "/v2/platform/microlab/study-sweeps/runs/:pool_id/cancel",
+            wrap(post(post_study_sweep_cancel), 64 * 1024),
         )
 }
 
@@ -3266,9 +3688,21 @@ async fn post_study_sweep_plan<S: StudySweepHost>(
     headers: HeaderMap,
     Json(req): Json<SubmitStudySweepDagRequest>,
 ) -> Result<Json<StudySweepDagPlanPreview>, ApiError> {
-    let _ = orchestrator.pool_manager.authenticate_request(&headers).await?;
+    let _ = authenticate_sweep_request(&orchestrator, &headers, req.local).await?;
     let scene = host.capture_scene(&req.session_id, req.scene_revision).await?;
-    plan_study_sweep_dag(&scene, &req).map(Json)
+    let mut plan = plan_study_sweep_dag(&scene, &req)?;
+    if req.local && plan.effective_max_workers > 1 {
+        apply_local_capacity(&mut plan, host.local_runtime_capacity(req.requested_device).await);
+    }
+    Ok(Json(plan))
+}
+
+fn apply_local_capacity(plan: &mut StudySweepDagPlanPreview, (capacity, reason): (usize, String)) {
+    let capacity = capacity.max(1);
+    if plan.effective_max_workers > capacity {
+        plan.effective_max_workers = capacity;
+        plan.clamping_reason = Some(reason);
+    }
 }
 
 async fn post_study_sweep_run<S: StudySweepHost>(
@@ -3277,14 +3711,33 @@ async fn post_study_sweep_run<S: StudySweepHost>(
     headers: HeaderMap,
     Json(req): Json<SubmitStudySweepDagRequest>,
 ) -> Result<(StatusCode, Json<StudySweepDagRunResponse>), ApiError> {
-    let (_, user_id, username, access_token) =
-        orchestrator.pool_manager.authenticate_request(&headers).await?;
+    let (user_id, username, access_token) =
+        authenticate_sweep_request(&orchestrator, &headers, req.local).await?;
     let scene = host.capture_scene(&req.session_id, req.scene_revision).await?;
-    let (plan, pool_req, _) = compile_study_sweep_with_scenes(&scene, &req)?;
+    let (mut plan, mut pool_req, _) = compile_study_sweep_with_scenes(&scene, &req)?;
+    if req.local && plan.effective_max_workers > 1 {
+        apply_local_capacity(&mut plan, host.local_runtime_capacity(req.requested_device).await);
+        pool_req.max_workers = plan.effective_max_workers;
+    }
+    let local_driver = if req.local { host.local_pool_driver()? } else { None };
     let response = orchestrator
-        .submit_compiled_sweep_direct(&scene, req, plan, pool_req, user_id, username, access_token)
+        .submit_compiled_sweep_direct(&scene, req, plan, pool_req, user_id, username, access_token, local_driver)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
+async fn get_study_sweep_fmr_map(
+    Extension(orchestrator): Extension<Arc<StudyDagOrchestrator>>,
+    headers: HeaderMap,
+    AxumPath(pool_id): AxumPath<String>,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    let (owner, _, _) = authenticate_sweep_request(
+        &orchestrator, &headers, orchestrator.run_is_local(&pool_id),
+    ).await?;
+    let map = orchestrator.run_map(&pool_id, owner)?.ok_or_else(sweep_run_not_found)?;
+    let blob = tokio::task::spawn_blocking(move || map.binary()).await
+        .map_err(|_| sweep_registry_unavailable())??;
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], blob))
 }
 
 async fn get_study_sweep_run(
@@ -3292,22 +3745,65 @@ async fn get_study_sweep_run(
     headers: HeaderMap,
     AxumPath(pool_id): AxumPath<String>,
 ) -> Result<Json<StudySweepDagRunResponse>, ApiError> {
-    let (_, user_id, _, _) = orchestrator.pool_manager.authenticate_request(&headers).await?;
+    let (user_id, _, _) =
+        authenticate_sweep_request(&orchestrator, &headers, orchestrator.run_is_local(&pool_id)).await?;
     orchestrator.get_run_direct(&pool_id, user_id).map(Json)
 }
 
-async fn post_study_sweep_retry(
+async fn post_study_sweep_cancel(
+    Extension(orchestrator): Extension<Arc<StudyDagOrchestrator>>,
+    headers: HeaderMap,
+    AxumPath(pool_id): AxumPath<String>,
+) -> Result<Json<StudySweepDagRunResponse>, ApiError> {
+    let (owner, _, access_token) = authenticate_sweep_request(
+        &orchestrator, &headers, orchestrator.run_is_local(&pool_id),
+    ).await?;
+    // Restrict this endpoint to registered Study Sweeps before accessing the pool.
+    orchestrator.get_run_direct(&pool_id, owner)?;
+    orchestrator.pool_manager.control_pool_direct(
+        owner, access_token, &pool_id, PoolControlAction::Cancel,
+    ).await?;
+    orchestrator.get_run_direct(&pool_id, owner).map(Json)
+}
+
+async fn post_study_sweep_retry<S: StudySweepHost>(
+    AxumState(host): AxumState<S>,
     Extension(orchestrator): Extension<Arc<StudyDagOrchestrator>>,
     headers: HeaderMap,
     AxumPath(pool_id): AxumPath<String>,
     Json(retry_req): Json<RetryStudySweepCasesRequest>,
 ) -> Result<(StatusCode, Json<StudySweepDagRunResponse>), ApiError> {
-    let (_, user_id, username, access_token) =
-        orchestrator.pool_manager.authenticate_request(&headers).await?;
+    let local = orchestrator.run_is_local(&pool_id);
+    let (user_id, username, access_token) =
+        authenticate_sweep_request(&orchestrator, &headers, local).await?;
+    orchestrator.restore_if_needed(&pool_id, user_id)?;
+    let local_driver = if local { host.local_pool_driver()? } else { None };
+    let local_capacity = if local {
+        match orchestrator.run_requested_device(&pool_id) {
+            Some(device) => Some(host.local_runtime_capacity(device).await),
+            None => None,
+        }
+    } else { None };
     let response = orchestrator
-        .retry_run_direct(&pool_id, user_id, username, access_token, retry_req)
+        .retry_run_with_state(&pool_id, user_id, username, access_token, retry_req, local_driver, local_capacity)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
+async fn authenticate_sweep_request(
+    orchestrator: &StudyDagOrchestrator,
+    headers: &HeaderMap,
+    local: bool,
+) -> Result<(i64, String, String), ApiError> {
+    if local {
+        super::local_pool::require_local_mode()?;
+        // Local API authentication is applied by the server before this router.
+        // Negative ownership cannot collide with a MicroLab user ID.
+        return Ok((-1, "local".to_string(), String::new()));
+    }
+    let (_, user_id, username, access_token) =
+        orchestrator.pool_manager.authenticate_request(headers).await?;
+    Ok((user_id, username, access_token))
 }
 
 fn sweep_invalid(message: impl Into<String>) -> ApiError {
@@ -3747,6 +4243,255 @@ mod tests {
             nodes: vec![StudyPipelineNode::Sweep(sweep)],
         });
         scene
+    }
+
+    fn field_map_fixture() -> (SceneDocument, SubmitStudySweepDagRequest) {
+        let mut scene = sample_scene(7);
+        let StudyPipelineNode::Sweep(sweep) =
+            &mut scene.study.study_pipeline.as_mut().unwrap().nodes[0] else { unreachable!() };
+        sweep.state_policy = SweepStatePolicy::PipelinedContinuation {
+            carry_ports: vec![fullmag_authoring::PortCarryRule {
+                from_stage_id: "relax".into(),
+                from_port: "final_state".into(),
+                to_stage_id: "relax".into(),
+                to_port: "initial_state".into(),
+            }],
+            rollback_supervisor: None,
+            sequential_prefix_until_stage_id: "relax".into(),
+        };
+        let frequencies: Vec<_> = (0..=300).map(|j| 1e9 + f64::from(j) * 1e7).collect();
+        sweep.children.push(StudyPipelineNode::Primitive(PrimitiveStageNode {
+            id: "rf".into(),
+            label: "Driven FMR".into(),
+            enabled: true,
+            notes: None,
+            source: None,
+            stage_kind: StudyPrimitiveStageKind::FrequencyResponse,
+            payload: BTreeMap::from([
+                ("frequency_values_hz".into(), serde_json::json!(frequencies)),
+                ("frequency_equilibrium_source".into(), "relax".into()),
+                ("frequency_observable".into(), "absorbed_power_density".into()),
+            ]),
+        }));
+        let req = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-test-1", "scene_revision": 7, "request_id": Uuid::new_v4(),
+            "project_id": 44, "partition": "proxima-cpu", "requested_device": "cpu",
+            "max_workers": 2, "num_cpus": 10, "memory_gb": 24, "time_limit": "01:00:00"
+        })).unwrap();
+        (scene, req)
+    }
+
+    #[test]
+    fn fmr_attempts_use_distinct_children_of_the_requested_output_root() {
+        let root = Path::new("/data/fullmag-results");
+        let first = fmr_attempt_output_dir(root);
+        let second = fmr_attempt_output_dir(root);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(root));
+        assert_eq!(second.parent(), Some(root));
+        for path in [first, second] {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(Uuid::parse_str(name.strip_prefix("fmr-attempt-").unwrap()).is_ok());
+        }
+    }
+
+    #[test]
+    fn local_sweep_plans_without_pcss_resources() {
+        let (scene, mut req) = field_map_fixture();
+        req.local = true;
+        req.project_id = 0;
+        req.num_cpus = 1;
+        req.memory_gb = 1;
+        req.time_limit.clear();
+        assert!(plan_study_sweep_dag(&scene, &req).is_ok());
+        req.local = false;
+        assert!(plan_study_sweep_dag(&scene, &req).is_err());
+        req.local = true;
+        req.project_id = 42;
+        assert!(plan_study_sweep_dag(&scene, &req).is_err());
+    }
+
+    #[test]
+    fn fmr_partial_map_retries_only_the_gap_and_rejects_mixed_equilibria() {
+        use super::super::pools::{FmrBand, FmrPoint, PoolOutputFile};
+        let (scene, req) = field_map_fixture();
+        let (plan, pool) = compile_study_sweep_pool_request(&scene, &req).unwrap();
+        let map = fmr_map::FmrMap::from_tasks(&plan, &pool.tasks).unwrap().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        map.prepare(dir).unwrap();
+        let store = |id: &str, file: &str, bytes: Vec<u8>| {
+            let path = shard_output_dir(dir, id);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join(file), &bytes).unwrap();
+            PoolOutputFile {
+                path: file.to_string(), size: bytes.len() as u64, sha256: Some(sha256_hex(&bytes)),
+            }
+        };
+        let write_band = |index: usize, equilibrium: &str| {
+            let task = &pool.tasks[index];
+            let p = task.parameters.as_ref().unwrap();
+            let row = index / 3;
+            let first = p["frequency_band"]["start_index"].as_u64().unwrap() as usize;
+            let points = p["fmr_frequencies_hz"].as_array().unwrap().iter().enumerate()
+                .map(|(i, hz)| FmrPoint {
+                    frequency_index: first + i, frequency_hz: hz.as_f64().unwrap(),
+                    absorbed_power_density: (row * 301 + first + i) as f64,
+                    physical_power_density: true, susceptibility_re: 0.1, susceptibility_im: 0.2,
+                    susceptibility_provenance: Value::Null, absorption_provenance: Value::Null,
+                    relative_residual_l2_norm: 1e-10, solver_relative_tolerance: 1e-8, converged: true,
+                }).collect();
+            let band = FmrBand {
+                schema_version:"fullmag.fmr.band.v1".into(), run_id:format!("run-{index}"),
+                command_id:format!("cmd-{index}"), stage_id:"rf".into(), case_index:row,
+                generation_id:"gen-1".into(), source_content_sha256:"d".repeat(64),
+                equilibrium_sha256:equilibrium.repeat(64), handoff_sha256:sha256_hex(&[row as u8]),
+                resolved_execution:serde_json::json!({"resolved_device":"cpu"}), points,
+            };
+            store(&task.shard_id, "fmr_band.json", serde_json::to_vec(&band).unwrap())
+        };
+        let publish = |target: &fmr_map::FmrMap, index: usize, output| {
+            target.commit(dir, &pool.tasks[index].shard_id, &[output])
+        };
+        for index in [0, 3] {
+            let pin = serde_json::json!({
+                "content_sha256":sha256_hex(&[(index / 3) as u8]),"artifact_id":format!("eq-{index}"),
+            });
+            let file = store(&pool.tasks[index].shard_id, "m_final.json", serde_json::to_vec(&pin).unwrap());
+            publish(&map, index, file).unwrap();
+        }
+        // Independent workers can finish in any order, even after the next field.
+        for (index, state) in [(5,"b"), (2,"a"), (4,"b")] {
+            publish(&map, index, write_band(index,state)).unwrap();
+        }
+        let partial = map.binary().unwrap();
+        let partial_mask = &partial[partial.len() - 602..];
+        assert_eq!(&partial_mask[..151], vec![0_u8;151]);
+        assert!(partial_mask[151..].iter().all(|&v| v == 1));
+        assert!(publish(&map, 1, write_band(1, "b")).is_err());
+        let mut tampered = write_band(1, "a");
+        tampered.sha256 = Some("0".repeat(64));
+        assert!(publish(&map, 1, tampered).is_err());
+        assert_eq!(map.binary().unwrap(), partial);
+        let checkpoint = map.snapshot().unwrap();
+        let recovered = fmr_map::FmrMap::recover(dir, &checkpoint).unwrap();
+        assert_eq!(recovered.binary().unwrap(), partial);
+        // A crash between chunk replacement and the manifest must fail closed.
+        let root = dir.join(&map.directory);
+        for file in ["mask/c/0/0", "absorbed_power_density/c/1/0", "manifest/0.json", "frequency/c/0"] {
+            let path = root.join(file);
+            let mut original = fs::read(&path).unwrap();
+            original[0] ^= 1;
+            fs::write(&path, &original).unwrap();
+            assert!(fmr_map::FmrMap::recover(dir, &checkpoint).is_err(), "{file}");
+            original[0] ^= 1;
+            fs::write(path, original).unwrap();
+        }
+        let retry = recovered.for_retry(&HashSet::from([pool.tasks[1].shard_id.clone()])).unwrap();
+        retry.prepare(dir).unwrap();
+        assert_eq!(partial, retry.binary().unwrap());
+        publish(&retry, 1, write_band(1, "a")).unwrap();
+        publish(&retry, 1, write_band(1, "a")).unwrap();
+        let bytes = retry.binary().unwrap();
+        assert_eq!(&bytes[..8], b"FMFMR001");
+        assert_eq!(bytes.len(), 16 + (2 + 301) * 8 + 602 * 9);
+        let offset = 16 + (2 + 301) * 8;
+        for i in 0..602 {
+            let pos = offset + 8*i;
+            assert_eq!(f64::from_le_bytes(bytes[pos..pos+8].try_into().unwrap()), i as f64);
+            assert_eq!(bytes[offset + 8*602 + i], 1);
+        }
+        assert_eq!(partial, map.binary().unwrap());
+        assert!(map.for_retry(&HashSet::from([pool.tasks[0].shard_id.clone()])).is_err());
+        let generations = fs::read_dir(dir).unwrap().flatten()
+            .filter(|e| e.path().extension().is_some_and(|s| s == "zarr")).count();
+        assert_eq!(generations, 2);
+        fs::write(dir.join(&map.directory).join("provenance/0-151.json"), b"tampered").unwrap();
+        assert!(fmr_map::FmrMap::recover(dir, &checkpoint).is_err());
+    }
+
+    #[test]
+    fn fmr_map_rejects_mismatched_drive_or_field_before_submission() {
+        let (mut scene, req) = field_map_fixture();
+        scene.study.requested_precision = "single".into();
+        assert!(plan_study_sweep_dag(&scene, &req).is_err());
+        scene.study.requested_precision = "double".into();
+        let StudyPipelineNode::Sweep(sweep) =
+            &mut scene.study.study_pipeline.as_mut().unwrap().nodes[0] else { unreachable!() };
+        let StudyPipelineNode::Primitive(rf) = &mut sweep.children[1] else { unreachable!() };
+        rf.payload.insert("frequency_k_vector".into(), serde_json::json!([0.0, 0.1, 0.0]));
+        assert!(plan_study_sweep_dag(&scene, &req).is_err());
+        let (mut scene, req) = field_map_fixture();
+        let StudyPipelineNode::Sweep(sweep) =
+            &mut scene.study.study_pipeline.as_mut().unwrap().nodes[0] else { unreachable!() };
+        let StudyPipelineNode::Primitive(mut field) = sweep.children[0].clone() else { unreachable!() };
+        field.stage_kind = StudyPrimitiveStageKind::SetField;
+        field.id = "override".into();
+        field.payload.insert("h_ext_a_per_m_expr".into(), serde_json::json!(["$sw.B_ext_x", 1.0, 0.0]));
+        sweep.children.insert(1, StudyPipelineNode::Primitive(field));
+        assert!(plan_study_sweep_dag(&scene, &req).is_err());
+    }
+
+    #[test]
+    fn fmr_sizing_applies_the_dense_writer_floor_before_scheduling() {
+        let (scene, mut req) = field_map_fixture();
+        req.fmr_mesh_nodes = Some(100_000);
+        let preview = plan_study_sweep_dag(&scene, &req).unwrap();
+        assert_eq!(preview.fmr_frequency_bands.len(), 4);
+        assert!(preview.fmr_frequency_bands.iter().all(|b| b.end_index_exclusive - b.start_index <= 78));
+        req.fmr_mesh_nodes = Some(100_000_000);
+        assert!(plan_study_sweep_dag(&scene, &req).is_err());
+        req.fmr_mesh_nodes = None;
+        req.fmr_max_band_size = Some(0);
+        assert!(plan_study_sweep_dag(&scene, &req).is_err());
+    }
+
+    #[test]
+    fn fmr_two_fields_materialize_exact_bands_from_one_relaxation_per_visit() {
+        let (scene, req) = field_map_fixture();
+        let original = scene.clone();
+        let (preview, pool, scenes) = compile_study_sweep_with_scenes(&scene, &req).unwrap();
+        assert_eq!(preview.total_dag_shards, 6);
+        assert_eq!(preview.stages_per_case, 3);
+        assert!(scenes.iter().all(|scene| scene.study.shared_domain_mesh.build_requested == Some(true)));
+        assert_eq!(preview.fmr_frequency_bands[0].last_hz, 2.5e9);
+        assert_eq!(preview.fmr_frequency_bands[1].first_hz, 2.51e9);
+        assert_eq!(preview.fmr_frequency_bands[1].last_hz, 4e9);
+        assert_eq!(preview.effective_max_workers, 2);
+        let mut prior = None;
+        for (i, field) in [1000.0, 2000.0].iter().enumerate() {
+            let eq = &pool.tasks[3 * i];
+            assert_eq!(eq.depends_on_shards, prior.iter().cloned().collect::<Vec<String>>());
+            if let Some(ref previous) = prior {
+                assert_eq!(&eq.carry_artifacts_from[0].source_shard_id, previous);
+                assert_eq!(eq.carry_artifacts_from[0].target_remote_name, "m_seed.json");
+            }
+            prior = Some(eq.shard_id.clone());
+            let mut merged = Vec::new();
+            for offset in 1..=2 {
+                let idx = 3 * i + offset;
+                let task = &pool.tasks[idx];
+                let params = task.parameters.as_ref().unwrap();
+                assert_eq!(params["fmr_map"], true);
+                assert_eq!(params["fmr_stage"], "rf");
+                assert!(task.script_source.contains("__FULLMAG_RELAX_HANDOFF_ARTIFACT_ID__"));
+                assert_eq!(params["frequency_band"]["start_index"], merged.len());
+                assert_eq!(task.depends_on_shards, [eq.shard_id.clone()]);
+                assert_eq!(task.carry_artifacts_from[0].source_shard_id, eq.shard_id);
+                let stage = &scenes[idx].study.study_pipeline.as_ref().unwrap().nodes[0];
+                let StudyPipelineNode::Primitive(rf) = stage else { unreachable!() };
+                let fs = rf.payload["frequency_values_hz"].as_array().unwrap();
+                assert_eq!(fs.len(), if offset == 1 { 151 } else { 150 });
+                merged.extend(fs.iter().map(|f| f.as_f64().unwrap()));
+                assert_eq!(params["frequency_band"]["end_index_exclusive"], merged.len());
+                let b = scenes[idx].study.external_field.unwrap();
+                assert!((b[0] / MU_0_SI - field).abs() < 1e-10);
+                assert_eq!(b, scenes[3 * i].study.external_field.unwrap());
+            }
+            let expected: Vec<_> = (0..=300).map(|j| 1e9 + f64::from(j) * 1e7).collect();
+            assert_eq!(merged, expected);
+        }
+        assert_eq!(scene, original);
     }
 
     #[test]

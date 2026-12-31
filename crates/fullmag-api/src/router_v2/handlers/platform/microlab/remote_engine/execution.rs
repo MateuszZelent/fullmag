@@ -285,6 +285,7 @@ pub(super) async fn local(
         LocalExecutionLane::Auto => "auto",
     };
     let mut cmd = Command::new(cli);
+    crate::compute_operator_env::remove_local_compute_operator_token(cmd.as_std_mut());
     cmd.current_dir(&attempt)
         .arg(attempt.join("stage.py"))
         .arg("--headless")

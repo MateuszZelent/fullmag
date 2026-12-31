@@ -2011,6 +2011,34 @@
       "backend": "FEM CPU"
     },
     {
+      "id": "rf-floquet-input",
+      "path": "backends/fem/gpu/cuda/frequency_domain/driven_response_gpu.cu",
+      "symbol": "launch_device_block_operator",
+      "responsibility": "Rozłączne bufory wejściowe projekcji Floqueta",
+      "backend": "FEM GPU"
+    },
+    {
+      "id": "rf-device-initial",
+      "path": "backends/fem/gpu/cuda/frequency_domain/driven_response_gpu.cu",
+      "symbol": "extern \"C\" int fullmag_fem_frequency_domain_solve_mfem_gpu_device_krylov",
+      "responsibility": "Kontrola reszty przy zmianie częstotliwości",
+      "backend": "FEM GPU"
+    },
+    {
+      "id": "rf-band-grid",
+      "path": "crates/fullmag-plan/src/sweep_invalidation.rs",
+      "symbol": "slice_sweep_frequency_band",
+      "responsibility": "Podział ustalonej listy próbek bez interpolacji",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-band-state",
+      "path": "crates/fullmag-api/src/accepted_relax_equilibrium.rs",
+      "symbol": "materialize_fmr_map_handoff",
+      "responsibility": "Kontrola stanu po relaksacji",
+      "backend": "FEM CPU"
+    },
+    {
       "id": "rf-lagrange-native",
       "path": "backends/fem/cpu/lagrange_p2/lagrange_p2.cpp",
       "symbol": "solve",

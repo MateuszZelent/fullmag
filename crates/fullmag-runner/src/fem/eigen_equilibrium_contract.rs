@@ -3114,3 +3114,123 @@ pub fn materialize_accepted_fem_eigen_relax_handoff(
     }
     Ok(bound)
 }
+
+/// Bind a P1 driven-response equilibrium using the same static identity,
+/// topology and certified-field checks as the modal handoff.
+pub fn materialize_accepted_fem_frequency_response_relax_handoff(
+    target: &fullmag_ir::ExecutionPlanIR,
+    handoff: &AcceptedFemRelaxStageHandoff,
+    source_m0: &[[f64; 3]],
+) -> Result<fullmag_ir::ExecutionPlanIR, RunError> {
+    if handoff.verified_replay().is_none() || source_m0 != handoff.equilibrium_magnetization.as_slice() {
+        return Err(RunError { message: "FEM RF requires the exact verified Relax equilibrium".into() });
+    }
+    let mut bound = target.clone();
+    let fullmag_ir::BackendPlanIR::FemFrequencyResponse(rf) = &mut bound.backend_plan else {
+        return Err(RunError { message: "FEM RF handoff requires a driven-response target".into() });
+    };
+    if rf.fe_order != 1 || rf.dg0_material.is_some() || rf.mechanical_plan.is_some()
+        || !matches!(rf.equilibrium, EquilibriumSourceIR::Provided | EquilibriumSourceIR::RelaxedInitialState)
+    {
+        return Err(RunError { message: "FEM RF handoff requires the supported nonmechanical P1 plan".into() });
+    }
+    rf.equilibrium_magnetization = source_m0.to_vec();
+    rf.equilibrium = EquilibriumSourceIR::RelaxedInitialState;
+    // The modal validator checks exactly the static physics, material, mesh
+    // indexing and support that must also be identical for P1 RF. Dynamic
+    // excitation and frequency settings do not enter that static identity.
+    let proxy = FemEigenPlanIR {
+        mesh_name: rf.mesh_name.clone(),
+        mesh_source: rf.mesh_source.clone(),
+        mesh: rf.mesh.clone(),
+        object_segments: rf.object_segments.clone(),
+        mesh_parts: rf.mesh_parts.clone(),
+        mesh_build_report: rf.mesh_build_report.clone(),
+        domain_mesh_mode: rf.domain_mesh_mode,
+        domain_frame: rf.domain_frame.clone(),
+        fe_order: rf.fe_order,
+        hmax: rf.hmax,
+        equilibrium_magnetization: rf.equilibrium_magnetization.clone(),
+        material: rf.material.clone(),
+        operator: rf.operator.clone(),
+        count: 1,
+        target: fullmag_ir::EigenTargetIR::Lowest,
+        equilibrium: EquilibriumSourceIR::RelaxedInitialState,
+        k_sampling: rf.k_sampling.clone(),
+        bias_field_samples: Vec::new(),
+        normalization: fullmag_ir::EigenNormalizationIR::UnitL2,
+        damping_policy: rf.damping_policy,
+        enable_exchange: rf.enable_exchange,
+        enable_demag: rf.enable_demag,
+        interfacial_dmi: rf.interfacial_dmi,
+        dmi_interface_normal: rf.dmi_interface_normal,
+        bulk_dmi: rf.bulk_dmi,
+        external_field: rf.external_field,
+        gyromagnetic_ratio: rf.gyromagnetic_ratio,
+        precision: rf.precision,
+        exchange_bc: rf.exchange_bc,
+        spin_wave_bc: rf.spin_wave_bc.clone(),
+        demag_realization: rf.demag_realization,
+        air_box_config: rf.air_box_config.clone(),
+        mode_tracking: None,
+        dispersion_validation: None,
+        k0_kittel_validation: None,
+        solver_policy: None,
+        magnetostatic_bc: rf.magnetostatic_bc,
+        mtj_interfaces: None,
+        include_mechanics: false,
+        mechanical_plan: None,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
+    };
+    handoff.validate_target_plan(&proxy)?;
+    // The state is now materialized. Native RF accepts Provided here, and
+    // retains the verified producer identity in its published provenance.
+    rf.equilibrium = EquilibriumSourceIR::Provided;
+    rf.equilibrium_provenance = Some(fullmag_ir::FemFrequencyDomainEquilibriumProvenanceIR {
+        schema_version: "fem_frequency_domain_equilibrium_provenance.v1".into(),
+        acceptance_gate: "relax_converged".into(),
+        accepted: true,
+        source_kind: "accepted_fem_relax_stage_handoff".into(),
+        source_artifact_root: handoff.source_run_id.clone(),
+        equilibrium_field_path: handoff.equilibrium_content_sha256.clone(),
+        seam_diagnostics_path: String::new(),
+        z_padding_report_path: String::new(),
+        supercell_report_path: String::new(),
+        magnetostatic_bc: format!("{:?}", rf.magnetostatic_bc),
+        pbc_axes: Vec::new(),
+    });
+    Ok(bound)
+}
+
+/// A field continuation may change the applied bias. All other static
+/// coefficients and boundary conditions must remain identical.
+pub fn validate_fem_relax_seed_compatibility(
+    source: &fullmag_ir::FemPlanIR,
+    target: &fullmag_ir::FemPlanIR,
+) -> Result<(), RunError> {
+    if source.fe_order != 1 || target.fe_order != 1 || target.relaxation.is_none() {
+        return Err(RunError { message: "FEM Relax seed requires P1 relaxation".into() });
+    }
+    let mut source_at_target_field = source.clone();
+    source_at_target_field.external_field = target.external_field;
+    let a = crate::fem::equilibrium_identity::EquilibriumIdentitySignaturesV1::from_relax_plan(
+        &source_at_target_field,
+    )?;
+    let b = crate::fem::equilibrium_identity::EquilibriumIdentitySignaturesV1::from_relax_plan(target)?;
+    let source_mesh = crate::types::FemMeshPayload::from(source);
+    let target_mesh = crate::types::FemMeshPayload::from(target);
+    let mesh_identity = |mesh: &crate::types::FemMeshPayload| serde_json::json!({
+        "topology": crate::types::fem_mesh_topology_fingerprint(mesh),
+        "cells": mesh.cells, "element_markers": mesh.element_markers,
+        "facets": mesh.facets, "boundary_markers": mesh.boundary_markers,
+        "periodic_boundary_pairs": mesh.periodic_boundary_pairs,
+        "periodic_node_pairs": mesh.periodic_node_pairs,
+        "object_segments": mesh.object_segments, "mesh_parts": mesh.mesh_parts,
+        "domain_mesh_mode": mesh.domain_mesh_mode, "domain_frame": mesh.domain_frame,
+    });
+    if a != b || mesh_identity(&source_mesh) != mesh_identity(&target_mesh) {
+        return Err(RunError { message: "FEM Relax seed static model or mesh differs beyond the applied field".into() });
+    }
+    Ok(())
+}

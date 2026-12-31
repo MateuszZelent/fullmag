@@ -1039,6 +1039,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '--jobs', '6', '--config', 'profile.backend-dev.package.fullmag-api.opt-level=0',
              '-p', 'fullmag-api', '--bin', 'fullmag-api', '--features', 'fem-native', '--',
              '--test-threads=1', '--exact', '--nocapture', FMR_NATIVE_CASE),
         ),
@@ -1116,14 +1117,18 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         "fmr-sweep-contracts": tuple(
             ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             'CARGO_BUILD_JOBS=6', 'RUST_MIN_STACK=16777216',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '--config', 'profile.backend-dev.package.fullmag-api.opt-level=0',
              *target, '--', '--test-threads=1')
             for target in (
                 ('-p', 'fullmag-plan', '--test', 'sweep_dag_lowering'),
                 ('-p', 'fullmag-plan', '--lib', 'frequency_response_provenance_tests::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'microlab::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'accepted_relax_equilibrium::'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'fmr_map_stage_identity_'),
                 ('-p', 'fullmag-application', '--lib', 'fmr_map_'),
+                ('-p', 'fullmag-runtime-control', '--lib', 'process_environment::'),
                 ('-p', 'fullmag-api', '--test', 'microlab_study_dag_orchestrator'),
             )
         ),

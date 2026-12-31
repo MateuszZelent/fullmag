@@ -135,6 +135,9 @@ pub struct ScratchSessionStatusResource {
     pub effective_execution: SessionExecutionResource,
     #[schema(required, nullable)]
     pub fallback: Option<String>,
+    /// Present on workers supporting portable FEM Relax handoffs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub portable_fem_relax_handoff_ready: Option<bool>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

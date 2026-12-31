@@ -758,6 +758,9 @@ fn base_submit_request(
 ) -> SubmitStudySweepDagRequest {
     SubmitStudySweepDagRequest {
         session_id: "sess-test-1".to_string(),
+        local: false,
+        fmr_mesh_nodes: None,
+        fmr_max_band_size: None,
         scene_revision: 7,
         request_id: Uuid::new_v4(),
         project_id: 44,
@@ -3258,6 +3261,7 @@ fn pilot_sizing_reads_nested_peak_memory_and_enforces_pipelined_prefix_floor() {
         requested_device: RequestedDevice::Gpu,
         partition: Partition::Proxima,
         sequential_prefix_stage_ids: vec!["relax".to_string()],
+        fmr_frequency_bands: Vec::new(),
     };
     let detail = MicroLabPoolDetail {
         pool_id: "p-pilot".to_string(),

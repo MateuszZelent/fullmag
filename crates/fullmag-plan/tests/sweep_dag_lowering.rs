@@ -812,3 +812,221 @@ fn carry_port_guards_and_nested_continuation_and_stage_id_hygiene_fail_closed() 
     }
 }
 
+
+fn pipelined_frequency_scan(values: serde_json::Value, method: Option<&str>) -> SweepLoopNode {
+    let mut payload = BTreeMap::from([("frequency_values_hz".into(), values)]);
+    if let Some(method) = method {
+        payload.insert("frequency_solver_method".into(), json!(method));
+    }
+    SweepLoopNode {
+        id: "field_scan".into(),
+        label: "Field scan".into(),
+        enabled: true,
+        notes: None,
+        source: None,
+        axes: vec![linspace_axis("B", "b_ext[0]", 0.01, 0.02, 2)],
+        combinator: SweepCombinator::Product,
+        state_policy: SweepStatePolicy::PipelinedContinuation {
+            carry_ports: vec![PortCarryRule {
+                from_stage_id: "eq".into(),
+                from_port: "final_state".into(),
+                to_stage_id: "eq".into(),
+                to_port: "initial_state".into(),
+            }],
+            rollback_supervisor: None,
+            sequential_prefix_until_stage_id: "eq".into(),
+        },
+        invalidation_scope: None,
+        field_retention: ModalFieldRetentionPolicy::default(),
+        adaptive_bisection: None,
+        compute_routing: None,
+        children: vec![
+            primitive_node("eq", StudyPrimitiveStageKind::Relax, BTreeMap::new()),
+            primitive_node("rf", StudyPrimitiveStageKind::FrequencyResponse, payload),
+        ],
+    }
+}
+
+#[test]
+fn pipelined_frequency_bands_preserve_grid_and_continuation() {
+    use fullmag_plan::sweep_invalidation::slice_sweep_frequency_band;
+
+    let frequencies: Vec<f64> = (0..=300).map(|i| 1e9 + f64::from(i) * 1e7).collect();
+    let node = pipelined_frequency_scan(json!(frequencies), None);
+    let dag = expand_sweep_execution_dag(&node).unwrap();
+    assert_eq!(dag.cases.len(), 2);
+    assert_eq!(dag.dag_nodes.len(), 6);
+    assert_eq!(dag.effective_max_parallelism, 4);
+    assert_eq!(dag.predecessors_of("case_0001::eq"), vec!["case_0000::eq"]);
+    let mut ids = std::collections::BTreeSet::new();
+    for case_index in 0..2 {
+        let case_nodes: Vec<_> = dag
+            .dag_nodes
+            .iter()
+            .filter(|n| n.case_index == case_index && n.stage_id == "rf")
+            .collect();
+        assert_eq!(case_nodes.len(), 2);
+        let mut reconstructed = Vec::new();
+        for (index, band_node) in case_nodes.iter().enumerate() {
+            assert!(ids.insert(band_node.node_id.clone()));
+            assert!(band_node.node_id.is_ascii() && band_node.node_id.len() <= 128);
+            assert_eq!(
+                band_node.predecessors,
+                vec![format!("case_{case_index:04}::eq")]
+            );
+            let band = band_node.frequency_band.as_ref().unwrap();
+            assert_eq!(
+                (band.start_index, band.end_index_exclusive, band.total_count),
+                if index == 0 {
+                    (0, 151, 301)
+                } else {
+                    (151, 301, 301)
+                }
+            );
+            let StudyPipelineNode::Primitive(stage) = &node.children[1] else {
+                panic!("expected primitive")
+            };
+            let sliced = slice_sweep_frequency_band(&stage.payload, band).unwrap();
+            reconstructed.extend(
+                sliced["frequency_values_hz"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_f64().unwrap()),
+            );
+        }
+        assert_eq!(reconstructed, frequencies);
+    }
+}
+
+#[test]
+fn frequency_bands_support_csv_scalar_direct_and_resource_limits() {
+    use fullmag_plan::sweep_invalidation::{
+        expand_sweep_execution_dag_with_frequency_band_limit, slice_sweep_frequency_band,
+    };
+
+    for values in [json!("1e9, 2e9, 3e9"), json!([1e9, 2e9, 3e9])] {
+        let node = pipelined_frequency_scan(values, Some("lagrange_direct_fp32"));
+        let dag = expand_sweep_execution_dag_with_frequency_band_limit(&node, Some(99)).unwrap();
+        let bands: Vec<_> = dag
+            .dag_nodes
+            .iter()
+            .filter(|n| n.stage_id == "rf")
+            .map(|n| n.frequency_band.as_ref().unwrap())
+            .collect();
+        assert_eq!(bands.len(), 6);
+        assert!(bands
+            .iter()
+            .all(|b| b.end_index_exclusive - b.start_index == 1));
+        let StudyPipelineNode::Primitive(stage) = &node.children[1] else {
+            panic!("expected primitive")
+        };
+        assert_eq!(
+            slice_sweep_frequency_band(&stage.payload, bands[1]).unwrap()["frequency_values_hz"],
+            json!([2e9])
+        );
+    }
+    let node = pipelined_frequency_scan(json!(2e9), None);
+    let dag = expand_sweep_execution_dag_with_frequency_band_limit(&node, Some(2)).unwrap();
+    let rf = dag.dag_nodes.iter().find(|n| n.stage_id == "rf").unwrap();
+    assert_eq!(rf.node_id, "case_0000::rf");
+    assert_eq!(rf.frequency_band.as_ref().unwrap().total_count, 1);
+    assert!(expand_sweep_execution_dag_with_frequency_band_limit(&node, Some(0)).is_err());
+
+    let node = pipelined_frequency_scan(json!("1,2,3,4,5"), None);
+    let dag = expand_sweep_execution_dag_with_frequency_band_limit(&node, Some(2)).unwrap();
+    let sizes: Vec<_> = dag
+        .dag_nodes
+        .iter()
+        .filter(|n| n.case_index == 0 && n.stage_id == "rf")
+        .map(|n| {
+            let b = n.frequency_band.as_ref().unwrap();
+            b.end_index_exclusive - b.start_index
+        })
+        .collect();
+    assert_eq!(sizes, vec![2, 2, 1]);
+}
+
+#[test]
+fn frequency_bands_do_not_split_non_pipelined_or_axis_mutated_stages() {
+    let mut node = pipelined_frequency_scan(json!("1,2,3"), None);
+    node.state_policy = SweepStatePolicy::Independent {
+        seed: SweepInitialStateSeed::AuthoredInitialState,
+    };
+    let dag =
+        fullmag_plan::sweep_invalidation::expand_sweep_execution_dag_with_frequency_band_limit(
+            &node,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(dag.dag_nodes.len(), 4);
+    assert!(dag.dag_nodes.iter().all(|n| n.frequency_band.is_none()));
+
+    let mut node = pipelined_frequency_scan(json!("1,2,3"), None);
+    node.axes = vec![linspace_axis("f", "frequency_hz", 1e9, 2e9, 2)];
+    let dag =
+        fullmag_plan::sweep_invalidation::expand_sweep_execution_dag_with_frequency_band_limit(
+            &node,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(dag.dag_nodes.len(), 4);
+    assert!(dag.dag_nodes.iter().all(|n| n.frequency_band.is_none()));
+}
+
+#[test]
+fn frequency_band_validation_and_shard_ids_are_safe() {
+    use fullmag_plan::sweep_invalidation::{
+        expand_sweep_execution_dag_with_frequency_band_limit, slice_sweep_frequency_band,
+        SweepFrequencyBand,
+    };
+
+    for values in [
+        json!([]),
+        json!([1.0, 0.0]),
+        json!("1e9,garbage"),
+        json!([true]),
+    ] {
+        let node = pipelined_frequency_scan(values, None);
+        assert!(expand_sweep_execution_dag_with_frequency_band_limit(&node, None).is_err());
+    }
+
+    let node = pipelined_frequency_scan(json!([1.0, 2.0]), None);
+    let StudyPipelineNode::Primitive(stage) = &node.children[1] else {
+        panic!("expected primitive")
+    };
+    for band in [
+        SweepFrequencyBand {
+            start_index: 0,
+            end_index_exclusive: 1,
+            total_count: 3,
+        },
+        SweepFrequencyBand {
+            start_index: 1,
+            end_index_exclusive: 1,
+            total_count: 2,
+        },
+        SweepFrequencyBand {
+            start_index: 0,
+            end_index_exclusive: 3,
+            total_count: 2,
+        },
+    ] {
+        assert!(slice_sweep_frequency_band(&stage.payload, &band).is_err());
+    }
+
+    let mut node = node;
+    let StudyPipelineNode::Primitive(stage) = &mut node.children[1] else {
+        panic!("expected primitive")
+    };
+    stage.id = "częstotliwość".into();
+    let dag = expand_sweep_execution_dag_with_frequency_band_limit(&node, None).unwrap();
+    let ids: std::collections::BTreeSet<_> = dag
+        .dag_nodes
+        .iter()
+        .filter(|n| n.stage_id == "częstotliwość")
+        .map(|n| n.node_id.as_str())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|id| id.is_ascii() && id.len() <= 128));
+}

@@ -32,6 +32,7 @@ use uuid::Uuid;
 use crate::error::ApiError;
 
 mod device;
+mod local_pool;
 mod profile;
 pub mod pools;
 pub mod queue;
@@ -1001,7 +1002,7 @@ pub(crate) fn routes<
     MicroLabSessions::start_expiry_sweeper(&sessions);
     let pool_manager = Arc::new(pools::PoolManager::new(sessions.clone()));
     let (pools, pool_detail, pool_control) = pools::routes(pool_manager.clone());
-    let study_orchestrator = Arc::new(study_dag_orchestrator::StudyDagOrchestrator::new(
+    let study_orchestrator = Arc::new(study_dag_orchestrator::StudyDagOrchestrator::persistent(
         pool_manager,
     ));
     let sub_routers = runners::routes(sessions.clone())

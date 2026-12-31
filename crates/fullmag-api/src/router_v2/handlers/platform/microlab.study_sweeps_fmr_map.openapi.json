@@ -1,0 +1,72 @@
+{
+  "get": {
+    "tags": [
+      "platform"
+    ],
+    "summary": "Read a field-resolved FMR power map with per-sample validity",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": false,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      {
+        "name": "pool_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    ],
+    "responses": {
+      "200": {
+        "description": "FMFMR001, little-endian u32 rows and columns, float64 field [A/m] and frequency [Hz] axes, float64 row-major power [W/m^3] and byte mask (0 missing, 1 verified, 2 unconverged).",
+        "content": {
+          "application/octet-stream": {
+            "schema": {
+              "type": "string",
+              "format": "binary"
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "Missing or rejected credentials",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ApiErrorResponse"
+            }
+          }
+        }
+      },
+      "403": {
+        "description": "Local deployment required or MicroLab module disabled",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ApiErrorResponse"
+            }
+          }
+        }
+      },
+      "404": {
+        "description": "Study sweep run not found",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ApiErrorResponse"
+            }
+          }
+        }
+      }
+    }
+  }
+}
