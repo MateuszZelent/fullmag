@@ -21,6 +21,39 @@ pub const STUDY_EXECUTION_PLAN_SCHEMA_V2: &str = "study_execution_plan.v2";
 pub const STUDY_EXECUTION_PLAN_SCHEMA: &str = "study_execution_plan.v3";
 pub const STUDY_EXECUTION_PLAN_SCHEMA_V4: &str = "study_execution_plan.v4";
 
+/// The execution identity and the authored stage identity have different purposes.
+pub fn script_execution_id(authored_step_id: &str, expansion_index: u64) -> Result<String, serde_json::Error> {
+    let digest = fullmag_ir::canonical_ir_json_sha256(&serde_json::json!({
+        "schema": "fullmag.script-execution-identity.v1",
+        "authored_step_id": authored_step_id,
+        "expansion_index": expansion_index,
+    }))?;
+    Ok(format!("script-execution-{digest}"))
+}
+
+/// Nonzero index of an expanded execution, including runs subscribed to after compilation.
+pub const SCRIPT_EXECUTION_EXPANSION_INDEX_KEY: &str = "script_execution_expansion_index";
+
+/// Verify an authored texture stage against its durable execution identity.
+pub fn texture_monitor_targets_step(problem: &ProblemIR, target: &str, step_id: &str) -> bool {
+    if target.trim() == step_id {
+        return true;
+    }
+    // Script compilation preserves the authored ID for activation and derives a
+    // separate durable execution ID. Verify that derivation before accepting it.
+    if crate::util::active_stage_id(problem) != Some(target.trim()) {
+        return false;
+    }
+    let index = match problem.problem_meta.runtime_metadata.get(SCRIPT_EXECUTION_EXPANSION_INDEX_KEY) {
+        None => 0,
+        Some(value) => match value.as_u64() {
+            Some(index) => index,
+            None => return false,
+        },
+    };
+    script_execution_id(target.trim(), index).is_ok_and(|id| id == step_id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StudyLoweringError {
     Contract(String),
@@ -475,7 +508,7 @@ where
                         ));
                     }
                     if let Some(target_stage) = monitor.stage_id.as_deref() {
-                        if target_stage.trim() != step.step_id {
+                        if !texture_monitor_targets_step(&problem, target_stage, &step.step_id) {
                             return Some(format!(
                                 "texture_monitor '{}' targets stage_id '{}', which is incompatible with lowered step '{}'",
                                 monitor.monitor_id, target_stage, step.step_id
@@ -763,6 +796,28 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn texture_stage_matches_only_its_verified_script_execution() {
+        let mut problem = ProblemIR::bootstrap_example();
+        problem.problem_meta.runtime_metadata.insert(
+            "active_stage_id".into(), serde_json::json!("dynamics"),
+        );
+        problem.problem_meta.runtime_metadata.insert(
+            SCRIPT_EXECUTION_EXPANSION_INDEX_KEY.into(), serde_json::json!(3),
+        );
+        let execution = script_execution_id("dynamics", 3).unwrap();
+        assert!(texture_monitor_targets_step(&problem, "dynamics", &execution));
+        assert!(texture_monitor_targets_step(&problem, &execution, &execution));
+        assert!(!texture_monitor_targets_step(&problem, "relax", &execution));
+        assert!(!texture_monitor_targets_step(
+            &problem, "dynamics", &script_execution_id("dynamics", 0).unwrap(),
+        ));
+        problem.problem_meta.runtime_metadata.insert(
+            SCRIPT_EXECUTION_EXPANSION_INDEX_KEY.into(), serde_json::json!("invalid"),
+        );
+        assert!(!texture_monitor_targets_step(&problem, "dynamics", &execution));
     }
 
     #[test]

@@ -56,6 +56,9 @@ class DevelopmentRecoveryShellTests(unittest.TestCase):
         base = ['a' * 32, 'b' * 64, source]
         recipes = [('docker-dev-capture-terminal', base + ['3242'],
                     [b'--stop-only', b'--allow-prepared-session', b'--capture-terminal-observation']),
+                   ('docker-dev-continue-terminal', base + ['c' * 32, 'd' * 64, 'e' * 64, '3242'],
+                    [b'--completed-recreation-attempt', b'c' * 32, b'--completed-recreation-sha256', b'd' * 64,
+                     b'--failed-terminal-start-sha256', b'e' * 64]),
                    ('docker-dev-restore-terminal', base + ['c' * 32, '3242'],
                     [b'--terminal-observation-stop', b'c' * 32]),
                    ('docker-dev-stop-prelaunch-failure', base + ['3242'],

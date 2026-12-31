@@ -69,6 +69,10 @@ def _identity_environment(identity: dict) -> dict[str, str]:
     }
 
 
+def _start_environment(identity: dict) -> dict[str, str]:
+    return {**_identity_environment(identity), "FULLMAG_BACKEND_CARGO_PROFILE": "backend-dev"}
+
+
 def _owned_workspace(root: Path, identity: dict) -> Path:
     build_root = Path(identity["targets"]["build"])
     build_root.mkdir(parents=True)
@@ -124,12 +128,12 @@ class BackendGroupCacheCleanupTests(unittest.TestCase):
         package, records = fixture._published_package(root)
         manifest_path, manifest = fixture._live_manifest(root)
         toolchain = fixture._toolchain_fixture()
-        backend._write_json(
-            package / "backend-build-receipt.json",
-            fixture._receipt_for_manifest(records, manifest, toolchain),
-            "group cleanup start fixture receipt",
-        )
         identity = _cache_identity(root, package)
+        with patch.dict(os.environ, _start_environment(identity), clear=True):
+            receipt = fixture._receipt_for_manifest(records, manifest, toolchain)
+        backend._write_json(
+            package / "backend-build-receipt.json", receipt, "group cleanup start fixture receipt"
+        )
         workspace = _owned_workspace(root, identity)
         return fixture, package, manifest_path, manifest, toolchain, identity, workspace
 
@@ -251,14 +255,7 @@ class BackendGroupCacheCleanupTests(unittest.TestCase):
                 with (
                     patch.object(backend, "PACKAGE_ROOT", package),
                     patch.object(backend, "PROVENANCE_PATH", provenance),
-                    patch.dict(
-                        os.environ,
-                        {
-                            **_identity_environment(identity),
-                            "FULLMAG_BACKEND_CARGO_PROFILE": "backend-dev",
-                        },
-                        clear=True,
-                    ),
+                    patch.dict(os.environ, _start_environment(identity), clear=True),
                     patch.object(backend, "_backend_cache_receipt", return_value=identity),
                     patch.object(backend, "_toolchain_identity", return_value=(toolchain["image_id"], toolchain)),
                     patch.object(backend, "_capture_start_manifest", return_value=manifest_path),
@@ -299,14 +296,7 @@ class BackendGroupCacheCleanupTests(unittest.TestCase):
                 with (
                     patch.object(backend, "PACKAGE_ROOT", package),
                     patch.object(backend, "PROVENANCE_PATH", provenance),
-                    patch.dict(
-                        os.environ,
-                        {
-                            **_identity_environment(identity),
-                            "FULLMAG_BACKEND_CARGO_PROFILE": "backend-dev",
-                        },
-                        clear=True,
-                    ),
+                    patch.dict(os.environ, _start_environment(identity), clear=True),
                     patch.object(backend, "_backend_cache_receipt", return_value=identity),
                     patch.object(backend, "_toolchain_identity", return_value=(toolchain["image_id"], toolchain)),
                     patch.object(backend, "_capture_start_manifest", return_value=manifest_path),
@@ -359,14 +349,7 @@ class BackendGroupCacheCleanupTests(unittest.TestCase):
                 with (
                     patch.object(backend, "PACKAGE_ROOT", package),
                     patch.object(backend, "PROVENANCE_PATH", provenance),
-                    patch.dict(
-                        os.environ,
-                        {
-                            **_identity_environment(identity),
-                            "FULLMAG_BACKEND_CARGO_PROFILE": "backend-dev",
-                        },
-                        clear=True,
-                    ),
+                    patch.dict(os.environ, _start_environment(identity), clear=True),
                     patch.object(backend, "_backend_cache_receipt", return_value=identity),
                     patch.object(backend, "_toolchain_identity", return_value=(toolchain["image_id"], toolchain)),
                     patch.object(backend, "_capture_start_manifest", return_value=manifest_path),

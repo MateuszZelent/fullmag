@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 import re
@@ -20,18 +22,21 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from capture_mtj_source_identity import MtjSourceIdentityError, capture as capture_source_identity
+from docker_dev_host import docker_argv
+from docker_qualification import qualified_binary
+from docker_qa_target import QA_TARGET
 from validate_mtj_v1_scope import load_scope
 from verify_mtj_qualification import (
     RECEIPT_SCHEMA,
-    aggregate,
-    append_evidence_ledger,
+    publish_attempt,
+    start_attempt,
     receipt_payload_sha256,
     sha256_bytes,
 )
 
 
 CONTAINER_REPO_ROOT = "/opt/fullmag/source"
-CONTAINER_CARGO_TARGET_DIR = "/workspace/.fullmag-build/cargo-targets/direct"
+CONTAINER_CARGO_TARGET_DIR = QA_TARGET
 CONTAINER_NATIVE_LIB_DIR = "/opt/fullmag/package/lib"
 CONTAINER_BUILD_RECEIPT = "/opt/fullmag/package/backend-build-receipt.json"
 CONTAINER_FRONTEND_APP_DIR = "/state/development/workspace/apps/control-room"
@@ -331,7 +336,7 @@ def _utc_now() -> str:
 
 def _run_checked(command: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
-        command,
+        docker_argv(*command[1:]) if command[0] == "docker" else command,
         cwd=cwd,
         text=True,
         stdout=subprocess.PIPE,
@@ -343,30 +348,6 @@ def _run_checked(command: list[str], *, cwd: Path | None = None) -> subprocess.C
             f"command failed ({proc.returncode}): {' '.join(command)}\nstdout:\n{proc.stdout[-2000:]}\nstderr:\n{proc.stderr[-2000:]}"
         )
     return proc
-
-
-def _docker_exec(
-    container: str,
-    command: list[str],
-    *,
-    workdir: str | None = None,
-    env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    docker_cmd = ["docker", "exec"]
-    if workdir:
-        docker_cmd.extend(["-w", workdir])
-    if env:
-        for key, value in sorted(env.items()):
-            docker_cmd.extend(["-e", f"{key}={value}"])
-    docker_cmd.append(container)
-    docker_cmd.extend(command)
-    return subprocess.run(
-        docker_cmd,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
 
 
 def _probe_runtime_and_hardware(
@@ -441,7 +422,7 @@ def _probe_runtime_and_hardware(
 
 
 def _container_sha256(container: str, path: str) -> str:
-    proc = _docker_exec(container, ["sha256sum", path])
+    proc = _run_checked(["docker", "exec", container, "sha256sum", "--", path])
     if proc.returncode != 0:
         raise RuntimeError(f"sha256sum failed for {path} in {container}: {proc.stderr}")
     return proc.stdout.strip().split()[0]
@@ -535,9 +516,10 @@ def _write_receipt(
 
 
 def _compile_test_binaries(
-    backend_container: str,
+    session,
     build_env: dict[str, str],
 ) -> tuple[dict[str, str], str]:
+    backend_container = session.backend
     runner_cmd = [
         "cargo",
         "test",
@@ -554,7 +536,7 @@ def _compile_test_binaries(
         runner_cmd.extend(["--test", suite.test_target])
 
     print(f"[mtj-qual] Compiling all {len(RUST_SUITES)} MTJ runner test binaries in {backend_container} (--release --features cuda,fem-gpu)...")
-    proc = _docker_exec(backend_container, runner_cmd, workdir=CONTAINER_REPO_ROOT, env=build_env)
+    proc = session.execute(backend_container, runner_cmd, workdir=CONTAINER_REPO_ROOT, env=build_env)
     if proc.returncode != 0:
         raise RuntimeError(
             f"failed to compile fullmag-runner MTJ tests:\nstdout:\n{proc.stdout[-3000:]}\nstderr:\n{proc.stderr[-3000:]}"
@@ -571,7 +553,7 @@ def _compile_test_binaries(
         exe = msg.get("executable")
         name = target.get("name")
         if exe and name in {suite.test_target for suite in RUST_SUITES}:
-            binaries[name] = exe
+            binaries[name] = qualified_binary(exe)
     missing = [suite.test_target for suite in RUST_SUITES if suite.test_target not in binaries]
     if missing:
         raise RuntimeError(f"missing compiled test executables for targets: {missing}")
@@ -588,7 +570,7 @@ def _compile_test_binaries(
         "--message-format=json",
     ]
     print(f"[mtj-qual] Compiling fullmag-api --release --lib test binary in {backend_container}...")
-    api_proc = _docker_exec(backend_container, api_cmd, workdir=CONTAINER_REPO_ROOT, env=build_env)
+    api_proc = session.execute(backend_container, api_cmd, workdir=CONTAINER_REPO_ROOT, env=build_env)
     if api_proc.returncode != 0:
         raise RuntimeError(
             f"failed to compile fullmag-api --lib tests:\n{api_proc.stderr[-3000:]}"
@@ -602,7 +584,7 @@ def _compile_test_binaries(
         if msg.get("reason") == "compiler-artifact" and msg.get("executable"):
             target = msg.get("target") or {}
             if target.get("name") in {"fullmag_api", "fullmag-api"} and msg.get("profile", {}).get("test"):
-                api_bin = msg["executable"]
+                api_bin = qualified_binary(msg["executable"])
     if not api_bin:
         raise RuntimeError("unable to locate compiled fullmag-api --lib test binary")
     return binaries, api_bin
@@ -630,23 +612,10 @@ def main() -> int:
 
     repo_root = args.repo_root.resolve()
     output_dir = (
-        args.output_dir.resolve()
+        args.output_dir.absolute()
         if args.output_dir is not None
         else (repo_root / "artifacts" / "qualification" / "mtj")
     )
-    receipt_dir = output_dir / "receipts"
-    logs_dir = receipt_dir / "logs"
-    source_identity_path = output_dir / "source-baseline.json"
-    evidence_ledger_path = output_dir / "evidence-ledger.jsonl"
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    receipt_dir.mkdir(parents=True, exist_ok=True)
-    logs_dir.mkdir(parents=True, exist_ok=True)
-
-    # Remove stale receipts from previous attempts so receipt_dir strictly represents this clean run.
-    for old_json in receipt_dir.glob("*.json"):
-        old_json.unlink()
-
     try:
         source_identity = capture_source_identity(repo_root)
     except MtjSourceIdentityError as error:
@@ -658,19 +627,45 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
-    source_identity_path.write_text(
-        json.dumps(source_identity, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
-        encoding="utf-8",
-    )
     print(
         f"[mtj-qual] Clean source captured: commit={source_identity['source']['git_sha']} snapshot={source_identity['source_snapshot_id']}",
         flush=True,
     )
 
-    runtime_info, hardware_gpu, hardware_cpu, toolchain = _probe_runtime_and_hardware(
-        args.backend_container,
-        args.frontend_container,
-        args.cuda_device,
+    from docker_qualification import qualification
+    generated_receipts: list[tuple[Path, dict[str, Any]]] = []
+    with qualification(repo_root, source_identity, "mtj", args.backend_container,
+                       args.frontend_container) as session:
+        args.backend_container, args.frontend_container = session.backend, session.frontend
+        runtime = _probe_runtime_and_hardware(session.backend, session.frontend, args.cuda_device)
+        attempt = start_attempt(output_dir, session.operation["receipt"]["attempt"])
+        result = session.finish(_collect(args, repo_root, source_identity, runtime, attempt, session, generated_receipts))
+    if result:
+        return result
+
+    # Verify fail-closed aggregator + immutable ledger
+    scope = load_scope(repo_root / "docs" / "validation" / "mtj-v1-scope.yaml")
+    try:
+        if capture_source_identity(repo_root) != source_identity:
+            raise ValueError("MTJ source changed before publication")
+        covered = publish_attempt(output_dir, attempt, source_identity, scope)
+    except (OSError, ValueError, MtjSourceIdentityError) as error:
+        print(f"FAIL: MTJ attempt retained at {attempt}: {error}", file=sys.stderr)
+        return 1
+
+    print(
+        f"PASS: generated and verified {len(generated_receipts)} MTJ receipts covering {len(covered)} required case IDs on clean commit {source_identity['source']['git_sha']}"
+    )
+    return 0
+
+
+def _collect(args, repo_root, source_identity, runtime, attempt, session, generated_receipts) -> int:
+    runtime_info, hardware_gpu, hardware_cpu, toolchain = runtime
+    receipt_dir = attempt / "receipts"
+    logs_dir = receipt_dir / "logs"
+    (attempt / "source-baseline.json").write_text(
+        json.dumps(source_identity, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
     )
 
     container_env = {
@@ -687,15 +682,14 @@ def main() -> int:
         "RUST_BACKTRACE": "1",
     }
 
-    binaries, api_bin = _compile_test_binaries(args.backend_container, container_env)
+    binaries, api_bin = _compile_test_binaries(session, container_env)
 
-    generated_receipts: list[tuple[Path, dict[str, Any]]] = []
     for idx, suite in enumerate(RUST_SUITES, start=1):
         exe = binaries[suite.test_target]
         bin_sha = _container_sha256(args.backend_container, exe)
         print(f"[mtj-qual] ({idx}/{len(RUST_SUITES)}) Running {suite.evidence_id} ({suite.test_target})...", flush=True)
         started = _utc_now()
-        proc = _docker_exec(
+        proc = session.execute(
             args.backend_container,
             [exe, "--nocapture"],
             workdir=CONTAINER_REPO_ROOT,
@@ -760,13 +754,13 @@ def main() -> int:
     print("[mtj-qual] Running MTJ-EV-M3-4-API-V2 (fullmag-api --release --lib)...", flush=True)
     api_bin_sha = _container_sha256(args.backend_container, api_bin)
     started = _utc_now()
-    p1 = _docker_exec(
+    p1 = session.execute(
         args.backend_container,
         [api_bin, "mtj_authoring", "--nocapture"],
         workdir=CONTAINER_REPO_ROOT,
         env=container_env,
     )
-    p2 = _docker_exec(
+    p2 = session.execute(
         args.backend_container,
         [
             api_bin,
@@ -824,31 +818,14 @@ def main() -> int:
     print("[mtj-qual] Running MTJ-EV-M3-4-AUTHORING-PARITY (4-layer gate)...", flush=True)
     parity_report_path = logs_dir / "mtj-authoring-parameter-parity-report.json"
     started = _utc_now()
-    parity_proc = subprocess.run(
-        [
-            sys.executable,
-            str(repo_root / "scripts" / "verify_mtj_authoring_parameter_parity.py"),
-            "--container-backend",
-            args.backend_container,
-            "--container-frontend",
-            args.frontend_container,
-            "--output",
-            str(parity_report_path),
-        ],
-        cwd=repo_root,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    from verify_mtj_authoring_parameter_parity import run_gate
+    parity_stdout, parity_stderr = io.StringIO(), io.StringIO()
+    with redirect_stdout(parity_stdout), redirect_stderr(parity_stderr):
+        parity_doc = run_gate(parity_report_path, container_backend=session.backend,
+                              container_frontend=session.frontend, session=session)
     finished = _utc_now()
-    if parity_proc.returncode != 0 or not parity_report_path.is_file():
-        print(
-            f"FAIL: MTJ-EV-M3-4-AUTHORING-PARITY failed:\n{parity_proc.stdout}\n{parity_proc.stderr}",
-            file=sys.stderr,
-        )
-        return 1
-    parity_doc = json.loads(parity_report_path.read_text(encoding="utf-8"))
+    if json.loads(parity_report_path.read_text(encoding="utf-8")) != parity_doc:
+        raise RuntimeError("Authoring parity report differs from the managed run")
     if parity_doc.get("status") != "pass":
         print(f"FAIL: authoring parity report status={parity_doc.get('status')}", file=sys.stderr)
         return 1
@@ -879,12 +856,12 @@ def main() -> int:
         require_cuda_enforced=False,
         tests_passed=parity_checks,
         test_case_ids=["MTJ-Q-M3-4-AUTHORING-PARITY-4LAYER"],
-        command_str=f"python3 scripts/verify_mtj_authoring_parameter_parity.py --container-backend {args.backend_container} --container-frontend {args.frontend_container}",
+        command_str="verify_mtj_authoring_parameter_parity.run_gate (managed qualification session)",
         cwd=str(repo_root),
         started_at=started,
         finished_at=finished,
-        stdout_text=parity_proc.stdout,
-        stderr_text=parity_proc.stderr,
+        stdout_text=parity_stdout.getvalue(),
+        stderr_text=parity_stderr.getvalue(),
         env_record={"CONTAINER_BACKEND": args.backend_container, "CONTAINER_FRONTEND": args.frontend_container},
         binary_sha256=parity_script_sha,
         toolchain=f"python {sys.version.split()[0]} + {toolchain}",
@@ -900,7 +877,7 @@ def main() -> int:
     ).stdout.strip()
     node_sha = _container_sha256(args.frontend_container, node_path)
     started = _utc_now()
-    ui_proc = _docker_exec(
+    ui_proc = session.execute(
         args.frontend_container,
         ["pnpm", "exec", "vitest", "run", *UI_VITEST_SUITES],
         workdir=CONTAINER_FRONTEND_APP_DIR,
@@ -955,22 +932,6 @@ def main() -> int:
     generated_receipts.append((receipt_path, receipt))
     print(f"  PASS MTJ-EV-M3-4-CONTROL-ROOM-UI: {ui_tests_passed} Vitest checks across {len(UI_VITEST_SUITES)} files", flush=True)
 
-    # Verify fail-closed aggregator + immutable ledger
-    scope = load_scope(repo_root / "docs" / "validation" / "mtj-v1-scope.yaml")
-    errors, covered = aggregate(scope, generated_receipts, source_identity)
-    if errors:
-        for err in errors:
-            print(f"FAIL: {err}", file=sys.stderr)
-        return 1
-    ledger_errors = append_evidence_ledger(evidence_ledger_path, generated_receipts)
-    if ledger_errors:
-        for err in ledger_errors:
-            print(f"FAIL: {err}", file=sys.stderr)
-        return 1
-
-    print(
-        f"PASS: generated and verified {len(generated_receipts)} MTJ receipts covering {len(covered)} required case IDs on clean commit {source_identity['source']['git_sha']}"
-    )
     return 0
 
 

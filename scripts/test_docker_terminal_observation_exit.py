@@ -24,14 +24,17 @@ def guard(*, recreate=False, restart=False, stop=False, fresh=False, proof=None,
     statements = []
     for n in RETAINED.body:
         if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in {
+                "oom_resume", "legacy_oom_recreation", "terminal_frontend_only",
                 "retained_terminal_observation", "terminal_observation_exit", "terminal_observation_failed_resume"} for t in n.targets):
             statements.append(n)
         if isinstance(n, ast.If) and any(isinstance(x, ast.Name) and x.id == "retained_terminal_observation"
                                          for x in ast.walk(n.test)):
             statements.append(n)
-    assert len(statements) == 4
+    assert len(statements) == 7
     env = {"document": {"services": {"backend": {"environment":
-            {"FULLMAG_TERMINAL_OBSERVATION_REQUEST": "fixture/request.json"} if declared else {}}}},
+            {"FULLMAG_TERMINAL_OBSERVATION_REQUEST": "fixture/request.json"} if declared else {}},
+            "frontend": {"tmpfs": []}}},
+           "retire_only": False, "headless": False, "_FRONTEND_OWNER_TMPFS": dev._FRONTEND_OWNER_TMPFS,
            "restart_idle_service": restart, "stop_after_drain": stop, "recreate_services": recreate,
             "args": SimpleNamespace(fresh_state=fresh, terminal_observation_proof=proof, restart_backend=restart_backend),
            "previous": {"state": "failed-confirmed" if failed else "succeeded"},

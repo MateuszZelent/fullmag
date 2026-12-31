@@ -4,8 +4,7 @@ import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import type { TableListResource, TableRowsResource } from "@/kernel/api/apiTypes";
 import { useKernel } from "@/kernel/KernelContext";
 import { useResource } from "@/kernel/resources/useResource";
-import { fetchRunScopedTableRows, listRunScopedTables } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
-import { joinServerPath } from "@/shared/files/ServerFileBrowserDialog.model";
+import { browseWorkspaceDirectory, fetchRunScopedTableRows, listRunScopedTables } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 import { workspaceItemDetailResourceKey } from "../model/useWorkspaceItems";
 import { metaString, type ApiWorkspaceItem } from "../model/workspaceApiTypes";
@@ -30,10 +29,9 @@ export function useAnalyzePreview(item: ApiWorkspaceItem | undefined) {
   const load = useCallback(async ({ signal }: { signal: AbortSignal }): Promise<PreviewTable> => {
     if (!id || !path.trim()) throw new Error("The result has no indexed folder.");
     const target = { api, sessionless: true };
-    // The workspace indexes the result root. The table API only scans the
-    // requested directory. Keep flat runs first, then inspect the final stage.
+    // Check the indexed root first. Only inspect the legacy final-stage
+    // directory if the server actually lists it.
     const folders = [path];
-    if (!/(?:^|[\\/])artifacts[\\/]*$/i.test(path)) folders.push(joinServerPath(path, "artifacts"));
     const revisions: number[] = [];
     for (const folder of folders) {
       signal.throwIfAborted();
@@ -67,6 +65,13 @@ export function useAnalyzePreview(item: ApiWorkspaceItem | undefined) {
         }
         if (table.rows.length > PREVIEW_POINTS * 2) throw new Error("The table exceeds the preview limit. Open the full result.");
         return { revision: [...revisions, entry.table_id, table.schema_revision, table.revision].join(":"), table };
+      }
+      if (folder === path && !/(?:^|[\\/])artifacts[\\/]*$/i.test(path)) {
+        const listing = await browseWorkspaceDirectory(path, target, { signal });
+        const stage = listing.entries.find((entry) =>
+          entry.name === "artifacts" && (entry.kind === "dir" || entry.kind === "run_dir" || entry.kind === "zarr")
+        );
+        if (stage) folders.push(stage.path);
       }
     }
     return { revision: revisions.join(":"), table: null };

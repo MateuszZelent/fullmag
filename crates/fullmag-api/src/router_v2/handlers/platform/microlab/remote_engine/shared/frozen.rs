@@ -28,13 +28,21 @@ fn linear() -> ApiError {
     invalid("Use a self-contained study with supported compute stages. Check stage identities, commands and external resources.")
 }
 
-fn inspect(value: &Value, depth: usize) -> Result<(), ApiError> {
+fn inspect(value: &Value, depth: usize, woodpile_params: bool) -> Result<(), ApiError> {
     if depth >= 48 {
         return Err(linear());
     }
     match value {
         Value::Object(object) => {
             for (key, value) in object {
+                // This CAD dimension is a length in metres, including zero for solid rods.
+                // Keep all other shell keys and all non-numeric payloads out of the runner.
+                if woodpile_params && key == "shell_thickness" {
+                    if !value.as_f64().is_some_and(|x| x.is_finite() && x >= 0.0) {
+                        return Err(linear());
+                    }
+                    continue;
+                }
                 // G:0,0,0 is a labelled reciprocal-space point, not a drive letter.
                 if key == "eigen_k_path" && !value.is_null() {
                     let path = value.as_str().ok_or_else(linear)?;
@@ -78,12 +86,14 @@ fn inspect(value: &Value, depth: usize) -> Result<(), ApiError> {
                 {
                     return Err(linear());
                 }
-                inspect(value, depth + 1)?;
+                let params = key == "geometry_params"
+                    && object.get("geometry_kind").and_then(Value::as_str) == Some("Woodpile");
+                inspect(value, depth + 1, params)?;
             }
         }
         Value::Array(values) => {
             for value in values {
-                inspect(value, depth + 1)?;
+                inspect(value, depth + 1, false)?;
             }
         }
         Value::String(s)
@@ -311,7 +321,7 @@ impl Segment {
         if stage_ids.first().map(String::as_str) != Some(first) || stage_ids.len() > 128 {
             return Err(linear());
         }
-        inspect(&scene, 0)?;
+        inspect(&scene, 0, false)?;
         if serde_json::to_vec(&scene).map_err(|_| linear())?.len() > 2 * 1024 * 1024 {
             return Err(invalid(
                 "The shared runner accepts inline scenes up to 2 MiB.",
@@ -382,6 +392,44 @@ mod tests {
             "study":{"requested_backend":"fdm","requested_device":"auto","requested_precision":"double",
                 "stages":[{"kind":"relax","stage_id":"s","wait_for_solve":true,"output_storage":{"path":"/private"}}]}})
     }
+    #[test]
+    fn woodpile_dimensions_are_not_shell_commands() {
+        let mut input = scene();
+        input["study"]["requested_backend"] = json!("fem");
+        input["study"]["stages"] = json!([
+            {"kind":"relax","stage_id":"relax","entrypoint_kind":"flat_relax"},
+            {"kind":"frequency_response","stage_id":"rf","entrypoint_kind":"flat_frequency_response"}
+        ]);
+        input["objects"] = json!([{"geometry":{
+            "geometry_kind":"Difference","geometry_params":{"base":{
+                "geometry_kind":"Woodpile","geometry_params":{"shell_thickness":0.0}
+            }}
+        }}]);
+        let base = "/objects/0/geometry/geometry_params/base";
+        for thickness in [0.0, 3e-9] {
+            input.pointer_mut(base).unwrap()["geometry_params"]["shell_thickness"] =
+                json!(thickness);
+            let frozen = Segment::new(input.clone(), "relax").unwrap();
+            assert_eq!(frozen.scene["objects"], input["objects"]);
+            assert_eq!(frozen.stage_ids, ["relax", "rf"]);
+        }
+        for bad in [
+            json!(-1),
+            json!("text"),
+            json!({"command":"text"}),
+            json!([0]),
+        ] {
+            let mut other = input.clone();
+            other.pointer_mut(base).unwrap()["geometry_params"]["shell_thickness"] = bad;
+            assert!(Segment::new(other, "relax").is_err());
+        }
+        let mut other = input.clone();
+        other.pointer_mut(base).unwrap()["geometry_kind"] = json!("Box");
+        assert!(Segment::new(other, "relax").is_err());
+        input.pointer_mut(base).unwrap()["geometry_params"]["shell_command"] = json!("text");
+        assert!(Segment::new(input, "relax").is_err());
+    }
+
     #[test]
     fn routes_the_compute_catalog_and_keeps_only_enabled_group_operations() {
         let mut flat = scene();

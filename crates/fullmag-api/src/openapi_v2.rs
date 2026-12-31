@@ -25,6 +25,7 @@ impl utoipa::OpenApi for ApiDoc {
         doc.merge(ApiDocParametricCube::openapi());
         doc.merge(ApiDocSessionlessAnalysis::openapi());
         doc.merge(ApiDocMagneticTextures::openapi());
+        doc.merge(ApiDocAnalyticalModels::openapi());
         doc.merge(crate::router_v2::handlers::platform::microlab::RunnerApi::openapi());
         doc
     }
@@ -591,6 +592,9 @@ struct ApiDocPart3;
         crate::schemas::planar_monitors::PlanarSurfaceVisibilityPolicySchema,
         crate::schemas::planar_monitors::PlanarMonitorCollectionResource,
         crate::schemas::postprocessing_definitions::PostprocessingDataRef,
+        crate::schemas::postprocessing_definitions::AnalysisInputRef,
+        crate::schemas::postprocessing_definitions::AnalyticalReferencePresentation,
+        crate::schemas::postprocessing_definitions::AnalyticalReferenceBinding,
         crate::schemas::postprocessing_definitions::PostprocessingDefinition,
         crate::router_v2::handlers::analysis::analytic_references::AnalyticReferenceModelCollectionResource,
         crate::router_v2::handlers::analysis::analytic_references::AnalyticReferenceModelResource,
@@ -1778,11 +1782,18 @@ struct ApiDocParametricCube;
         crate::router_v2::handlers::analysis::trajectory_postprocessing::list_postprocessing_trajectories,
         crate::router_v2::handlers::analysis::trajectory_postprocessing::scan_postprocessing_folder,
         crate::router_v2::handlers::analysis::trajectory_postprocessing::get_postprocessing_trajectory_frame,
+        crate::router_v2::handlers::analysis::fdm_bloch::submit_fdm_bloch_job,
+        crate::router_v2::handlers::analysis::fdm_bloch::get_fdm_bloch_job,
+        crate::router_v2::handlers::analysis::fdm_bloch::cancel_fdm_bloch_job,
+        crate::router_v2::handlers::analysis::fdm_bloch::get_fdm_bloch_mode,
+        crate::router_v2::handlers::analysis::extensions::get_sessionless_mfm_lift_scan,
     ),
     components(schemas(
         crate::schemas::analysis_sessionless::WorkspaceBrowseEntryKind,
         crate::schemas::analysis_sessionless::WorkspaceBrowseEntry,
         crate::schemas::analysis_sessionless::WorkspaceBrowseResponse,
+        crate::schemas::analysis_sessionless::AnalysisSidecarSourceEntry,
+        crate::schemas::analysis_sessionless::AnalysisSidecarPersistedResultRef,
         crate::schemas::analysis_sessionless::SavedAnalysisRecordDto,
         crate::schemas::analysis_sessionless::AnalysisSidecarDocument,
         crate::schemas::trajectory_postprocessing::TrajectoryFileSummary,
@@ -1794,6 +1805,25 @@ struct ApiDocParametricCube;
         crate::schemas::trajectory_postprocessing::FolderScanMember,
         crate::schemas::trajectory_postprocessing::DetectedSweepParameter,
         crate::schemas::trajectory_postprocessing::TrajectoryFolderScanResponse,
+        crate::schemas::trajectory_postprocessing::TargetDiscretizationKind,
+        crate::schemas::trajectory_postprocessing::AnalysisTargetKind,
+        crate::schemas::trajectory_postprocessing::TargetCoordinateFrame,
+        crate::schemas::trajectory_postprocessing::TargetWeightRule,
+        crate::schemas::trajectory_postprocessing::PhysicalRoiBoxM,
+        crate::schemas::trajectory_postprocessing::AnalysisTargetScope,
+        crate::schemas::trajectory_postprocessing::TargetCatalogObjectEntry,
+        crate::schemas::trajectory_postprocessing::TargetCatalogRegionEntry,
+        crate::schemas::trajectory_postprocessing::TargetCatalogMethodSupport,
+        crate::schemas::trajectory_postprocessing::TrajectoryTargetCatalog,
+        crate::schemas::trajectory_postprocessing::SimulationExecutionProvenance,
+        crate::schemas::trajectory_postprocessing::ResolvedTargetScopeSummary,
+        crate::schemas::fdm_bloch::FdmBlochRequest,
+        crate::schemas::fdm_bloch::FdmBlochRoute,
+        crate::schemas::fdm_bloch::FdmBlochJob,
+        crate::schemas::fdm_bloch::FdmBlochState,
+        crate::schemas::fdm_bloch::FdmBlochResult,
+        crate::schemas::fdm_bloch::FdmBlochSample,
+        crate::schemas::fdm_bloch::FdmBlochMode,
     ))
 )]
 struct ApiDocSessionlessAnalysis;
@@ -1840,6 +1870,7 @@ struct ApiDocSessionlessAnalysis;
         crate::schemas::magnetic_textures::TextureEventSummaryV2,
         crate::schemas::magnetic_textures::LiveTextureFrameResourceV2,
         crate::schemas::magnetic_textures::TextureJobOperationV2,
+        crate::schemas::magnetic_textures::TextureStudyResultIdentityV2,
         crate::schemas::magnetic_textures::TextureJobSourceSpecV2,
         crate::schemas::magnetic_textures::CreateTextureAnalysisJobRequestV2,
         crate::schemas::magnetic_textures::TextureJobStatusV2,
@@ -1865,11 +1896,71 @@ struct ApiDocSessionlessAnalysis;
         crate::schemas::magnetic_textures::PptxReportThemeV2,
         crate::schemas::magnetic_textures::PptxUiCaptureAttachmentV2,
         crate::schemas::magnetic_textures::TopologicalPptxExportRequestV2,
+        crate::schemas::magnetic_textures::TopologicalPptxProvenanceBindingV2,
         crate::schemas::magnetic_textures::PlotProvenanceSummaryV2,
         crate::schemas::magnetic_textures::TopologicalPptxExportReceiptV2,
     ))
 )]
 struct ApiDocMagneticTextures;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::router_v2::handlers::analytical_models::list_analytical_models,
+        crate::router_v2::handlers::analytical_models::create_analytical_model,
+        crate::router_v2::handlers::analytical_models::update_analytical_model,
+        crate::router_v2::handlers::analytical_models::delete_analytical_model,
+        crate::router_v2::handlers::analytical_models::inspect_saved_analytical_model_record,
+        crate::router_v2::handlers::analytical_models::evaluate_analytical_model,
+        crate::router_v2::handlers::analytical_models::fit_analytical_model,
+        crate::router_v2::handlers::analytical_models::validate_analytical_model,
+    ),
+    components(schemas(
+        crate::router_v2::handlers::analytical_models::AnalyticalModelLibraryResource,
+        crate::router_v2::handlers::analytical_models::UserAnalyticalModelLibraryEntry,
+        crate::router_v2::handlers::analytical_models::AnalyticalModelLibraryUpdateRequest,
+        crate::router_v2::handlers::analytical_models::AnalyticalModelLibraryDeleteRequest,
+        crate::router_v2::handlers::analytical_models::AnalyticalModelLibraryDeleteResource,
+        fullmag_workspace::analytical_model_catalog::UserAnalyticalModelEntry,
+        fullmag_workspace::analytical_model_catalog::UserAnalyticalModelWriteRequest,
+        fullmag_workspace::analytical_model_catalog::UserAnalyticalModelMutationResource,
+        fullmag_analytical_models::AnalyticalModelCategory,
+        fullmag_analytical_models::AnalyticalModelManifest,
+        fullmag_analytical_models::AnalyticalQuantityDescriptor,
+        fullmag_analytical_models::AnalyticalQuantityKind,
+        fullmag_analytical_models::ApplicabilityStatus,
+        fullmag_analytical_models::AxisSamplingSpec,
+        fullmag_analytical_models::EquationDoc,
+        fullmag_analytical_models::EvaluateRequest,
+        fullmag_analytical_models::EvaluateResult,
+        fullmag_analytical_models::EvaluatedBranch,
+        fullmag_analytical_models::EvaluatedGrid2D,
+        fullmag_analytical_models::EvaluatedQuantityPayload,
+        fullmag_analytical_models::FitParameterSpec,
+        fullmag_analytical_models::FitRequest,
+        fullmag_analytical_models::FitResult,
+        fullmag_analytical_models::ForbiddenCompositionRule,
+        fullmag_analytical_models::ImplementationValidationStatus,
+        fullmag_analytical_models::ModelCapabilities,
+        fullmag_analytical_models::ModelDocumentation,
+        fullmag_analytical_models::ModelExtensionDescriptor,
+        fullmag_analytical_models::ModelFormulationDescriptor,
+        fullmag_analytical_models::ParameterDescriptor,
+        fullmag_analytical_models::PresetReferencePoint,
+        fullmag_analytical_models::PublicationCitation,
+        fullmag_analytical_models::PublicationPreset,
+        fullmag_analytical_models::SamplingSpec,
+        fullmag_analytical_models::SavedModelCompatibilityReport,
+        fullmag_analytical_models::SavedModelCompatibilityStatus,
+        fullmag_analytical_models::SavedModelRecordInput,
+        fullmag_analytical_models::ScientificModelProvenance,
+        fullmag_analytical_models::SimulationApplicabilityReport,
+        fullmag_analytical_models::SimulationContextMetadata,
+        fullmag_analytical_models::ValidateRequest,
+        fullmag_analytical_models::ValidateResult,
+    ))
+)]
+struct ApiDocAnalyticalModels;
 
 pub fn openapi_json() -> Value {
     std::thread::Builder::new()
@@ -1921,6 +2012,7 @@ fn openapi_json_on_large_stack() -> Value {
         }
     }
     add_session_scope_header_parameter(&mut doc);
+    add_empty_texture_scope_header_parameter(&mut doc);
     add_explicit_session_id_paths(&mut doc);
     add_bearer_security_scheme(&mut doc);
     let build_identity = fullmag_build_info::identity();
@@ -2352,6 +2444,31 @@ fn add_session_scope_header_parameter(doc: &mut Value) {
                 parameters.push(json!({
                     "$ref": "#/components/parameters/FullmagSessionScope"
                 }));
+            }
+        }
+    }
+}
+
+fn add_empty_texture_scope_header_parameter(doc: &mut Value) {
+    doc["components"]["parameters"]["FullmagEmptyTextureScope"] = json!({
+        "name": "x-fullmag-empty-texture-scope",
+        "in": "header",
+        "required": false,
+        "description": "Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope.",
+        "schema": {"type": "string", "minLength": 1, "maxLength": 160}
+    });
+    let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else { return };
+    for (path, item) in paths {
+        if !(path == "/v2/analysis/textures" || path.starts_with("/v2/analysis/textures/")
+            || path == "/v2/analysis/reports/pptx" || path.starts_with("/v2/analysis/reports/pptx/")) {
+            continue;
+        }
+        for method in ["get", "post", "put", "patch", "delete"] {
+            if let Some(operation) = item.get_mut(method).and_then(Value::as_object_mut) {
+                let parameters = operation.entry("parameters".to_string()).or_insert_with(|| json!([]));
+                if let Some(parameters) = parameters.as_array_mut() {
+                    parameters.push(json!({"$ref": "#/components/parameters/FullmagEmptyTextureScope"}));
+                }
             }
         }
     }
@@ -2848,6 +2965,15 @@ mod tests {
         assert!(mat_patch_props.get("Tc").is_some());
         let mfm_path = &document["paths"]["/v2/sessions/current/analysis/extensions/mfm-lift-scan"]["post"];
         assert!(mfm_path.is_object(), "MFM lift-scan POST endpoint must be exposed in OpenAPI v2");
+        let mfm_sessionless_path =
+            &document["paths"]["/v2/analysis/runs/{run_id}/mfm-lift-scans/{scan_id}"]["get"];
+        assert!(
+            mfm_sessionless_path.is_object(),
+            "Sessionless MFM lift-scan GET endpoint must be exposed in OpenAPI v2"
+        );
+        let mfm_req_schema = &schemas["MfmLiftScanRequest"]["properties"];
+        assert!(mfm_req_schema.get("persist_to_results").is_some());
+        assert!(mfm_req_schema.get("scan_id").is_some());
         let mfm_schema = &schemas["MfmLiftScanResource"]["properties"];
         for key in [
             "scan_points_m",
@@ -2861,12 +2987,34 @@ mod tests {
             "top_surface_z_m",
             "phase_peak_to_peak_deg",
             "min_clearance_m",
+            "scan_id",
+            "artifact_path",
         ] {
             assert!(
                 mfm_schema.get(key).is_some(),
                 "MfmLiftScanResource must expose '{key}'"
             );
         }
+        assert!(
+            schemas["TopologicalPptxProvenanceBindingV2"].is_object(),
+            "TopologicalPptxProvenanceBindingV2 must be exported in OpenAPI v2"
+        );
+        assert!(
+            schemas["TopologicalPptxExportReceiptV2"]["properties"]
+                .get("provenance_binding")
+                .is_some(),
+            "TopologicalPptxExportReceiptV2 must expose provenance_binding"
+        );
+        assert!(
+            schemas["TopologicalPptxExportRequestV2"]["properties"]
+                .get("expected_result_cache_key")
+                .is_some()
+        );
+        assert!(
+            schemas["TopologicalPptxExportRequestV2"]["properties"]
+                .get("expected_dataset_revision")
+                .is_some()
+        );
     }
 
     #[test]
@@ -3350,6 +3498,12 @@ mod tests {
         assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/list"]["get"].is_object());
         assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/scan-folder"]["post"].is_object());
         assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/frame"]["post"].is_object());
+        let jobs = "/v2/analysis/postprocessing/fdm-bloch/jobs";
+        assert!(doc["paths"][jobs]["post"]["responses"]["202"].is_object());
+        assert!(doc["paths"][format!("{jobs}/{{job_id}}")]["get"].is_object());
+        assert!(doc["paths"][format!("{jobs}/{{job_id}}/cancel")]["post"].is_object());
+        let mode = format!("{jobs}/{{job_id}}/modes/{{sample_index}}/{{mode_index}}");
+        assert!(doc["paths"][mode]["get"]["responses"]["200"]["content"]["application/octet-stream"].is_object());
         assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/list"]["get"].is_object());
         assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/scan-folder"]["post"].is_object());
         assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/frame"]["post"].is_object());
@@ -3357,6 +3511,8 @@ mod tests {
         let schemas = &doc["components"]["schemas"];
         for schema_name in [
             "WorkspaceBrowseResponse",
+            "AnalysisSidecarSourceEntry",
+            "AnalysisSidecarPersistedResultRef",
             "AnalysisSidecarDocument",
             "TrajectoryListResponse",
             "TrajectoryFolderScanResponse",
@@ -3367,5 +3523,82 @@ mod tests {
                 "schema {schema_name} must be exported"
             );
         }
+    }
+
+    #[test]
+    fn openapi_exposes_analytical_model_library_routes_and_schemas() {
+        let doc = openapi_json();
+        assert!(doc["paths"]["/v2/workspace/analytical-models"]["get"].is_object());
+        assert!(doc["paths"]["/v2/workspace/analytical-models"]["post"].is_object());
+        assert!(doc["paths"]["/v2/workspace/analytical-models/{id}"]["put"].is_object());
+        assert!(doc["paths"]["/v2/workspace/analytical-models/{id}"]["delete"].is_object());
+        assert!(doc["paths"]["/v2/analysis/analytical-models/{model_id}/evaluate"]["post"].is_object());
+        assert!(doc["paths"]["/v2/analysis/analytical-models/{model_id}/fit"]["post"].is_object());
+        assert!(doc["paths"]["/v2/analysis/analytical-models/{model_id}/validate"]["post"].is_object());
+
+        let schemas = &doc["components"]["schemas"];
+        for schema_name in [
+            "AnalyticalModelLibraryResource",
+            "UserAnalyticalModelEntry",
+            "AnalyticalModelManifest",
+            "EvaluateRequest",
+            "EvaluateResult",
+            "EvaluatedBranch",
+            "EvaluatedGrid2D",
+            "EvaluatedQuantityPayload",
+            "FitRequest",
+            "FitResult",
+            "ValidateRequest",
+            "ValidateResult",
+            "ScientificModelProvenance",
+        ] {
+            assert!(
+                schemas[schema_name].is_object(),
+                "schema {schema_name} must be exported"
+            );
+        }
+        let branch_props = &schemas["EvaluatedBranch"]["properties"];
+        assert!(branch_props["branch_id"].is_object());
+        assert!(branch_props["mode_id"].is_object());
+        assert!(branch_props["sample_ids"].is_object());
+    }
+
+    #[test]
+    fn openapi_exposes_stage1d_target_scope_and_provenance_schemas() {
+        let doc = openapi_json();
+        let schemas = &doc["components"]["schemas"];
+        for schema_name in [
+            "TargetDiscretizationKind",
+            "AnalysisTargetKind",
+            "TargetCoordinateFrame",
+            "TargetWeightRule",
+            "PhysicalRoiBoxM",
+            "AnalysisTargetScope",
+            "TargetCatalogObjectEntry",
+            "TargetCatalogRegionEntry",
+            "TargetCatalogMethodSupport",
+            "TrajectoryTargetCatalog",
+            "SimulationExecutionProvenance",
+            "ResolvedTargetScopeSummary",
+        ] {
+            assert!(
+                schemas[schema_name].is_object(),
+                "Stage 1D schema {schema_name} must be exported in OpenAPI v2"
+            );
+        }
+        assert!(schemas["TrajectoryInspectResponse"]["properties"]["target_catalog"].is_object());
+        assert!(
+            schemas["TrajectoryInspectResponse"]["properties"]["simulation_provenance"].is_object()
+        );
+        assert!(schemas["TrajectoryPipelineSpec"]["properties"]["target_scope"].is_object());
+        assert!(schemas["TrajectoryPostprocessResult"]["properties"]["resolved_target"].is_object());
+        assert!(
+            schemas["TrajectoryPostprocessResult"]["properties"]["simulation_provenance"]
+                .is_object()
+        );
+        assert!(
+            schemas["PostprocessComputeTelemetry"]["properties"]["resolved_device"].is_object()
+        );
+        assert!(schemas["PostprocessComputeTelemetry"]["properties"]["precision"].is_object());
     }
 }

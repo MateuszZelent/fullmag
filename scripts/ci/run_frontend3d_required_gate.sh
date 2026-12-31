@@ -38,6 +38,7 @@ run_gate() {
       # Debug-build router tests hold very large async futures on the stack;
       # the default 2 MiB test-thread stack overflows.
       RUST_MIN_STACK=16777216 cargo test -p fullmag-api router_v2 --no-fail-fast
+      RUST_MIN_STACK=16777216 cargo test -p fullmag-api --bin fullmag-api fdm_bloch --no-fail-fast
       RUST_MIN_STACK=16777216 cargo test -p fullmag-api --bin fullmag-api live_command_journal::tests --no-fail-fast
       cargo test -p fullmag-cli interactive_runtime_host --no-fail-fast
       ;;

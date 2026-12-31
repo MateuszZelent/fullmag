@@ -334,6 +334,16 @@ with coordinates in metres and the same cell numbering as its evidence.
 | Find a change in direction | `suggest_magnetization_angle(mesh, values, id=..., marker=..., part_id=..., field_revision=..., generation_id=..., field_generation_id=..., topology_hash=..., field_topology_hash=...)` takes three components per node in global order. Use the actual identities of the mesh and field. Inspect the returned static point rule before applying it. |
 | Compare resolutions | `compare_resolutions(levels, tolerances=limits)` needs at least two distinct generations with the same `geometry_sha256`, each with `generation_id`, `input_sha256` and `size_fields_realized`. Provide `observables` and per-observable `unit`, `atol` and `rtol` to test physical quantities. `save_convergence(report, path)` writes a new JSON file. |
 
+On a tetrahedral mesh with `quadratic_geometry`, all three measurements use
+the stored edge points, even when magnetization is linear. The section view
+samples eight segments along each face edge. It can miss a shallow crossing.
+Use `line_probe` or `minimum_chord` for lengths. They refine intersections
+with the curved faces independently of the displayed lines. Each material
+interval counts distinct original tetrahedra. A single cell can contribute
+to two disjoint intervals. If a probe grazes an edge or runs along a face,
+shift it slightly and repeat. A tangency can produce an ambiguous result
+or a missed contact. A missing edge in a quadratic table raises an error.
+
 For a chord scan, extend the endpoints past both sides of the feature.
 The result gives the number of probes with a complete interval in
 `measured`, the number of truncated intervals in `clipped` and the
@@ -511,6 +521,9 @@ which hides a reversal of phase.
 | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `resolve_local_rules` | Resolve the current geometry and target size |
 | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `periodic_images` | Repeat a spatial zone on identified faces |
 | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `install_local_zone` | Install the local size field |
+| `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | Cut parent cells by a coordinate plane |
+| `packages/fullmag-py/src/fullmag/meshing/_quadratic_section.py` | `curved_section` | Draw the original cell faces on a quadratic map |
+| `packages/fullmag-py/src/fullmag/meshing/_quadratic_section.py` | `curved_intervals` | Measure intervals on quadratic faces |
 | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Measure material runs |
 | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `minimum_chord` | Shortest complete sampled chord for one material marker. |
 | `packages/fullmag-py/src/fullmag/meshing/_suggestions.py` | `suggest_quality` | Propose a quality refinement |

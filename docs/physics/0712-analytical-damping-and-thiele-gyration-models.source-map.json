@@ -1,0 +1,239 @@
+{
+  "document": {
+    "path": "docs/physics/0712-analytical-damping-and-thiele-gyration-models.md"
+  },
+  "backend_matrix": [
+    { "solver": "FEM", "device": "CPU", "status": "documented" },
+    { "solver": "FEM", "device": "GPU", "status": "documented" },
+    { "solver": "FDM", "device": "CPU", "status": "documented" },
+    { "solver": "FDM", "device": "GPU", "status": "documented" }
+  ],
+  "equations": [
+    {
+      "id": "eq-gilbert-fwhm",
+      "symbols": ["delta_f_of_f", "delta_f0", "alpha", "E_nu", "f"],
+      "sources": ["src-gilbert"]
+    },
+    {
+      "id": "eq-gilbert-kittel-ellipticity",
+      "symbols": ["E_nu", "f_Meff", "f", "delta_f_of_f", "delta_f0", "alpha"],
+      "sources": ["src-gilbert"]
+    },
+    {
+      "id": "eq-arias-mills-tms",
+      "symbols": ["delta_f_of_f", "delta_f0", "alpha", "E_nu", "f", "Gamma_TMS", "Phi_AM", "f_eff", "f_Meff"],
+      "sources": ["src-tms-kernel", "src-tms-model"]
+    },
+    {
+      "id": "eq-thiele-eom",
+      "symbols": ["M_eff", "R_c", "G_vec", "u_s", "alpha", "D_thiele", "kappa", "F_ext", "G_z", "mu_0", "M_s", "L_z", "gamma_0", "gamma_over_2pi", "Q_top"],
+      "sources": ["src-thiele-gz", "src-thiele-model"]
+    },
+    {
+      "id": "eq-thiele-massive-roots",
+      "symbols": ["s_pm", "alpha", "D_thiele", "G_z", "M_eff", "kappa", "Z_t", "Z_eq", "C_plus", "C_minus", "t"],
+      "sources": ["src-thiele-model"]
+    },
+    {
+      "id": "eq-guslienko-two-vortex",
+      "symbols": ["kappa_TV", "mu_0", "M_s", "L_z", "F_TV", "beta", "J_1", "R_disk"],
+      "sources": ["src-guslienko-int", "src-guslienko-stiff"]
+    }
+  ],
+  "symbols": [
+    { "id": "delta_f_of_f", "latex": "\\Delta f(f)", "meaning": "Frequency-swept FMR full-width at half-maximum linewidth", "si_unit": "\\mathrm{Hz}" },
+    { "id": "delta_f0", "latex": "\\Delta f_0", "meaning": "Zero-frequency inhomogeneous linewidth broadening", "si_unit": "\\mathrm{Hz}" },
+    { "id": "f", "latex": "f", "meaning": "Ferromagnetic resonance frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "f_eff", "latex": "f_{\\mathrm{eff}}", "meaning": "Shifted frequency above two-magnon onset", "si_unit": "\\mathrm{Hz}" },
+    { "id": "f_onset", "latex": "f_{\\mathrm{onset}}", "meaning": "Two-magnon scattering threshold frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "f_Meff", "latex": "f_{M,\\mathrm{eff}}", "meaning": "Effective magnetization frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "alpha", "latex": "\\alpha", "meaning": "Dimensionless Gilbert damping parameter", "si_unit": "1" },
+    { "id": "E_nu", "latex": "E_\\nu(f)", "meaning": "Verba-Korber precession ellipticity factor", "si_unit": "1" },
+    { "id": "Gamma_TMS", "latex": "\\Gamma_{\\mathrm{TMS}}", "meaning": "Arias-Mills two-magnon scattering strength", "si_unit": "\\mathrm{Hz}" },
+    { "id": "Phi_AM", "latex": "\\Phi_{\\mathrm{AM}}", "meaning": "Dimensionless Arias-Mills scattering frequency kernel", "si_unit": "\\mathrm{rad}" },
+    { "id": "M_s", "latex": "M_s", "meaning": "Saturation magnetization", "si_unit": "\\mathrm{A\\,m^{-1}}" },
+    { "id": "K_u_perp", "latex": "K_{u,\\perp}", "meaning": "Perpendicular uniaxial anisotropy constant", "si_unit": "\\mathrm{J\\,m^{-3}}" },
+    { "id": "gamma_over_2pi", "latex": "\\gamma/(2\\pi)", "meaning": "Reduced gyromagnetic ratio", "si_unit": "\\mathrm{Hz\\,T^{-1}}" },
+    { "id": "gamma_0", "latex": "\\gamma_0", "meaning": "Gyromagnetic ratio for magnetic field H", "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}" },
+    { "id": "mu_0", "latex": "\\mu_0", "meaning": "Vacuum magnetic permeability", "si_unit": "\\mathrm{H\\,m^{-1}}" },
+    { "id": "M_eff", "latex": "\\mathcal{M}", "meaning": "Effective inertial core mass", "si_unit": "\\mathrm{kg}" },
+    { "id": "R_c", "latex": "\\mathbf{R}_c", "meaning": "Instantaneous texture core position vector", "si_unit": "\\mathrm{m}" },
+    { "id": "G_vec", "latex": "\\mathbf{G}", "meaning": "Topological Thiele gyrovector", "si_unit": "\\mathrm{N\\,s\\,m^{-1}}" },
+    { "id": "G_z", "latex": "G_z", "meaning": "Axial z-component of Thiele gyrovector", "si_unit": "\\mathrm{N\\,s\\,m^{-1}}" },
+    { "id": "D_thiele", "latex": "\\mathcal{D}", "meaning": "Isotropic Thiele dissipation dyadic scalar", "si_unit": "\\mathrm{N\\,s\\,m^{-1}}" },
+    { "id": "kappa", "latex": "\\kappa", "meaning": "Harmonic confining potential stiffness", "si_unit": "\\mathrm{N\\,m^{-1}}" },
+    { "id": "kappa_TV", "latex": "\\kappa_{\\mathrm{TV}}", "meaning": "Guslienko two-vortex magnetostatic disk stiffness", "si_unit": "\\mathrm{N\\,m^{-1}}" },
+    { "id": "u_s", "latex": "\\mathbf{u}_s", "meaning": "Spin-transfer drift velocity vector", "si_unit": "\\mathrm{m\\,s^{-1}}" },
+    { "id": "F_ext", "latex": "\\mathbf{F}_{\\mathrm{ext}}", "meaning": "External static generalized core force", "si_unit": "\\mathrm{N}" },
+    { "id": "Q_top", "latex": "Q", "meaning": "Topological skyrmion or vortex charge", "si_unit": "1" },
+    { "id": "L_z", "latex": "L_z", "meaning": "Magnetic layer thickness", "si_unit": "\\mathrm{m}" },
+    { "id": "R_disk", "latex": "R", "meaning": "Cylindrical nanodisk radius", "si_unit": "\\mathrm{m}" },
+    { "id": "beta", "latex": "\\beta", "meaning": "Cylindrical disk aspect ratio L_z / R", "si_unit": "1" },
+    { "id": "F_TV", "latex": "F_{\\mathrm{TV}}(\\beta)", "meaning": "Guslienko two-vortex magnetostatic integral", "si_unit": "1" },
+    { "id": "J_1", "latex": "J_1", "meaning": "Bessel function of the first kind order one", "si_unit": "1" },
+    { "id": "Z_t", "latex": "Z(t)", "meaning": "Complex core orbit coordinate x + i y", "si_unit": "\\mathrm{m}" },
+    { "id": "Z_eq", "latex": "Z_{\\mathrm{eq}}", "meaning": "Shifted complex equilibrium core coordinate", "si_unit": "\\mathrm{m}" },
+    { "id": "s_pm", "latex": "s_{\\pm}", "meaning": "Complex massive Thiele characteristic roots", "si_unit": "\\mathrm{s^{-1}}" },
+    { "id": "C_plus", "latex": "C_+", "meaning": "Gyrotropic eigenmode complex amplitude", "si_unit": "\\mathrm{m}" },
+    { "id": "C_minus", "latex": "C_-", "meaning": "Inertial cyclotron eigenmode complex amplitude", "si_unit": "\\mathrm{m}" },
+    { "id": "t", "latex": "t", "meaning": "Physical elapsed time", "si_unit": "\\mathrm{s}" }
+  ],
+  "sources": [
+    {
+      "id": "src-gilbert",
+      "path": "crates/fullmag-analytical-models/src/models/damping/gilbert.rs",
+      "symbol": "GilbertDampingModel",
+      "responsibility": "Evaluate linear and Verba-Korber ellipticity-corrected Gilbert FWHM linewidth."
+    },
+    {
+      "id": "src-tms-kernel",
+      "path": "crates/fullmag-analytical-models/src/models/damping/two_magnon_arias_mills.rs",
+      "symbol": "arias_mills_tms_kernel",
+      "responsibility": "Compute dimensionless Arias-Mills two-magnon scattering arcsin kernel."
+    },
+    {
+      "id": "src-tms-model",
+      "path": "crates/fullmag-analytical-models/src/models/damping/two_magnon_arias_mills.rs",
+      "symbol": "TwoMagnonAriasMillsModel",
+      "responsibility": "Evaluate combined Gilbert and TMS linewidth with fail-closed OOP suppression."
+    },
+    {
+      "id": "src-thiele-gz",
+      "path": "crates/fullmag-analytical-models/src/models/textures/thiele_vortex_gyration.rs",
+      "symbol": "thiele_gyrocoupling_z",
+      "responsibility": "Compute exact topological gyrovector axial component G_z."
+    },
+    {
+      "id": "src-guslienko-int",
+      "path": "crates/fullmag-analytical-models/src/models/textures/thiele_vortex_gyration.rs",
+      "symbol": "guslienko_two_vortex_integral",
+      "responsibility": "Integrate finite-aspect-ratio Guslienko two-vortex magnetostatic function F_TV(beta)."
+    },
+    {
+      "id": "src-guslienko-stiff",
+      "path": "crates/fullmag-analytical-models/src/models/textures/thiele_vortex_gyration.rs",
+      "symbol": "guslienko_two_vortex_stiffness_n_per_m",
+      "responsibility": "Compute Guslienko two-vortex confining stiffness kappa_TV(beta)."
+    },
+    {
+      "id": "src-thiele-model",
+      "path": "crates/fullmag-analytical-models/src/models/textures/thiele_vortex_gyration.rs",
+      "symbol": "ThieleVortexGyrationModel",
+      "responsibility": "Evaluate massless and massive Thiele gyrotropic eigenfrequency and damped core orbit."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "damping.gilbert.alpha",
+        "type": "float",
+        "default": "0.008",
+        "si_unit": "1",
+        "validation": "0 <= alpha <= 1",
+        "meaning": "Intrinsic Gilbert damping parameter",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"alpha\"]"
+      },
+      {
+        "python": "damping.gilbert.delta_f0_hz",
+        "type": "float",
+        "default": "50000000.0",
+        "si_unit": "\\mathrm{Hz}",
+        "validation": "0 <= delta_f0_hz <= 5e10",
+        "meaning": "Inhomogeneous FWHM linewidth offset",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"delta_f0_hz\"]"
+      },
+      {
+        "python": "damping.gilbert.ellipticity",
+        "type": "float",
+        "default": "1.0",
+        "si_unit": "1",
+        "validation": "1 <= ellipticity <= 100",
+        "meaning": "Constant precession ellipticity factor",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"ellipticity\"]"
+      },
+      {
+        "python": "damping.two_magnon_arias_mills.alpha",
+        "type": "float",
+        "default": "0.006",
+        "si_unit": "1",
+        "validation": "0 <= alpha <= 1",
+        "meaning": "Intrinsic Gilbert damping parameter",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"alpha\"]"
+      },
+      {
+        "python": "damping.two_magnon_arias_mills.gamma_tms_hz",
+        "type": "float",
+        "default": "350000000.0",
+        "si_unit": "\\mathrm{Hz}",
+        "validation": "0 <= gamma_tms_hz <= 5e10",
+        "meaning": "Arias-Mills two-magnon strength",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"gamma_tms_hz\"]"
+      },
+      {
+        "python": "damping.two_magnon_arias_mills.Ms",
+        "type": "float",
+        "default": "800000.0",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "1 <= Ms <= 5e6",
+        "meaning": "Saturation magnetization for f_M",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ms\"]"
+      },
+      {
+        "python": "textures.thiele_vortex_gyration.Ms",
+        "type": "float",
+        "default": "800000.0",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "1 <= Ms <= 5e6",
+        "meaning": "Saturation magnetization",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ms\"]"
+      },
+      {
+        "python": "textures.thiele_vortex_gyration.thickness_m",
+        "type": "float",
+        "default": "2e-08",
+        "si_unit": "\\mathrm{m}",
+        "validation": "2e-10 <= thickness_m <= 1e-4",
+        "meaning": "Magnetic disk or film thickness",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"thickness_m\"]"
+      },
+      {
+        "python": "textures.thiele_vortex_gyration.disk_radius_m",
+        "type": "float",
+        "default": "1.5e-07",
+        "si_unit": "\\mathrm{m}",
+        "validation": "5e-9 <= disk_radius_m <= 1e-3",
+        "meaning": "Cylindrical nanodisk radius",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"disk_radius_m\"]"
+      },
+      {
+        "python": "textures.thiele_vortex_gyration.kappa_n_per_m",
+        "type": "float",
+        "default": "0.002116877921",
+        "si_unit": "\\mathrm{N\\,m^{-1}}",
+        "validation": "1e-12 <= kappa_n_per_m <= 1e3",
+        "meaning": "Harmonic trap confining stiffness",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"kappa_n_per_m\"]"
+      },
+      {
+        "python": "textures.thiele_vortex_gyration.effective_mass_kg",
+        "type": "float",
+        "default": "4e-23",
+        "si_unit": "\\mathrm{kg}",
+        "validation": "0 <= effective_mass_kg <= 1e-15",
+        "meaning": "Effective core inertial mass",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"effective_mass_kg\"]"
+      }
+    ]
+  }
+}

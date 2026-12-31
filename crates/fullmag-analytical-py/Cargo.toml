@@ -1,0 +1,16 @@
+[package]
+name = "fullmag-analytical-py"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Lightweight PyO3 bridge exposing fullmag-analytical-models to Python without FDM/FEM solver or CUDA dependencies."
+
+[lib]
+name = "_fullmag_analytical"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fullmag-analytical-models = { path = "../fullmag-analytical-models" }
+pyo3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

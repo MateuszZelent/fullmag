@@ -27,6 +27,13 @@ struct FemMarkerMaps;
 
 namespace fullmag::fem::frequency_domain {
 
+// Optional, thread-local cache for one explicitly scoped BDMM path. Calls
+// outside the scope retain the ordinary assembly behaviour. The caller must
+// begin and end the scope on the thread that performs the modal solves.
+void begin_bdmm_assembly_cache() noexcept;
+void end_bdmm_assembly_cache() noexcept;
+std::uint64_t bdmm_assembly_cache_hits() noexcept;
+
 struct FloquetAirboxDynamicDemagKResult;
 
 struct PoissonAirboxK0DemagProbeAssembly {

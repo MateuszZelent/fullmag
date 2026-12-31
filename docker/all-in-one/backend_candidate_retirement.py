@@ -201,6 +201,8 @@ def _candidate_file_records(
         _fail(b, "candidate retirement contains an unowned directory")
     records: list[dict[str, Any]] = []
     for relative in sorted(files):
+        if relative.startswith("lib/") and not b._known_failed_candidate_path(relative):
+            _fail(b, f"candidate retirement has an unknown library: {relative}")
         path = candidate.joinpath(*PurePosixPath(relative).parts)
         metadata = path.lstat()
         if (
@@ -846,20 +848,25 @@ def _validate_archive_contents(
     return normalized
 
 
-def _scan_archives(b: Any, archive_root: Path) -> list[tuple[Path, dict[str, Any]]]:
+def _archive_paths(b: Any, archive_root: Path) -> tuple[Path, ...]:
     try:
         entries = tuple(sorted(islice(archive_root.iterdir(), RETIREMENT_MAX_ARCHIVES + 1), key=lambda path: path.name))
     except FileNotFoundError:
-        return []
+        return ()
     except OSError as error:
         _fail(b, f"cannot inspect candidate retirement namespace: {error}")
     if len(entries) > RETIREMENT_MAX_ARCHIVES:
         _fail(b, "candidate retirement archive count exceeds its bound")
-    result: list[tuple[Path, dict[str, Any]]] = []
-    total_bytes = 0
     for archive in entries:
         if not RETIREMENT_ARCHIVE_NAME_RE.fullmatch(archive.name):
             _fail(b, f"candidate retirement namespace has an unknown entry: {archive.name}")
+    return entries
+
+
+def _scan_archives(b: Any, archive_root: Path) -> list[tuple[Path, dict[str, Any]]]:
+    result: list[tuple[Path, dict[str, Any]]] = []
+    total_bytes = 0
+    for archive in _archive_paths(b, archive_root):
         manifest, _raw = _read_archive_manifest(b, archive)
         normalized = _validate_archive_contents(b, archive, manifest)
         total_bytes += _tree_size(b, archive)
@@ -1170,6 +1177,66 @@ def _archive_bytes(
         _fail(b, f"cannot archive {source_label}: {error}")
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _check_record_space(
+    b: Any, archive: Path, document: Mapping[str, Any], old_size: int, size: int, name: str
+) -> None:
+    # The sealed record grows when the full deletion list becomes durable.
+    # Check the final timestamp too, before committing to any payload deletion.
+    if document["state"] == "deletion-pending":
+        terminal = dict(document, state="succeeded", completed_at_ns=2**64 - 1,
+                        payload_deleted=True, marker_deleted=True)
+        size = max(size, len(b._canonical(terminal)))
+    if size > 4 * 1024 * 1024:
+        _fail(b, "candidate retirement record would exceed the reader limit")
+    entries, staging_bytes = _scan_staging(b, _retirement_staging_root(b))
+    if len(entries) >= RETIREMENT_MAX_STAGING_ENTRIES:
+        _fail(b, "candidate retirement staging entry limit is exhausted")
+    archives = _archive_paths(b, _retirement_root(b))
+    if archive not in archives:
+        _fail(b, "candidate retirement target is missing from its namespace")
+    existing = sum(_tree_size(b, path) for path in archives)
+    _reserve_archive_bytes(b, existing - old_size, staging_bytes, 0, size, name)
+
+
+def _write_retirement_record(
+    b: Any, archive: Path, document: Mapping[str, Any], name: str
+) -> None:
+    """Replace a record from separate staging so interruptions cannot pollute its archive."""
+    if archive.parent != _retirement_root(b) or not RETIREMENT_ARCHIVE_NAME_RE.fullmatch(archive.name):
+        _fail(b, "candidate retirement record is outside the archive namespace")
+    target = archive / RETIREMENT_RECORD_NAME
+    _old_data, before = b._read_regular(target, "previous candidate retirement record", 4 * 1024 * 1024)
+    if before.st_nlink != 1:
+        _fail(b, "candidate retirement record is multiply linked")
+    staging_root = _retirement_staging_root(b)
+    b._ensure_directory(staging_root, "candidate retirement staging namespace")
+    data = b._canonical(document)
+    _check_record_space(b, archive, document, before.st_size, len(data), name)
+    stage = Path(tempfile.mkdtemp(prefix=".backend-package-candidate-staging-record-", dir=staging_root))
+    b._fsync_directory(staging_root, "candidate retirement staging namespace")
+    staged = stage / RETIREMENT_RECORD_NAME
+    try:
+        b._write_json(staged, document, name)
+        observed, metadata = b._read_regular(staged, "staged candidate retirement record", 4 * 1024 * 1024)
+        if observed != data or metadata.st_nlink != 1:
+            _fail(b, "staged candidate retirement record changed")
+        b._fsync_directory(stage, "staged candidate retirement record directory")
+        if b._file_signature(target.lstat()) != b._file_signature(before):
+            _fail(b, "candidate retirement record changed before publication")
+        os.replace(staged, target)
+        b._fsync_directory(archive, "candidate retirement archive")
+        b._fsync_directory(stage, "candidate retirement staging directory")
+    finally:
+        # Never recursively remove a staging tree after an interruption.
+        # Nonempty staging is retained and counted by the bounded scanner.
+        try:
+            stage.rmdir()
+        except OSError:
+            pass
+        else:
+            b._fsync_directory(staging_root, "candidate retirement staging namespace")
 
 
 def _reserve_archive_bytes(
@@ -1532,11 +1599,7 @@ def _delete_pending_candidate(
             "marker_deleted": True,
         }
     )
-    b._write_json(
-        archive / RETIREMENT_RECORD_NAME,
-        updated,
-        "candidate retirement record completion",
-    )
+    _write_retirement_record(b, archive, updated, "candidate retirement record completion")
     b._fsync_directory(archive, "candidate retirement archive")
     _validate_archive_contents(b, archive, updated, require_pending=False)
 
@@ -1613,6 +1676,14 @@ def _read_archived_candidate_receipt(
     )
 
 
+def _historical_manifest(
+    manifest: Mapping[str, Any], receipt: str, provenance: str, timestamp: int
+) -> dict[str, Any]:
+    return dict(manifest, state="historical", classification="promoted", deletion_intent=[],
+                current_receipt_sha256=receipt, current_provenance_sha256=provenance,
+                action_at_ns=timestamp, completed_at_ns=timestamp, payload_deleted=False, marker_deleted=True)
+
+
 def _mark_prepared_archive_historical(
     b: Any,
     archive: Path,
@@ -1650,25 +1721,10 @@ def _mark_prepared_archive_historical(
     candidate = normalized["candidate"]
     if candidate.exists() or candidate.is_symlink():
         _fail(b, "promoted candidate has not been finalized by common publication")
-    action_manifest = dict(normalized["_raw_manifest"])
-    action_manifest.update(
-        {
-            "state": "historical",
-            "classification": "promoted",
-            "deletion_intent": [],
-            "current_receipt_sha256": current_sha,
-            "current_provenance_sha256": current_provenance,
-            "action_at_ns": time.time_ns(),
-            "completed_at_ns": time.time_ns(),
-            "payload_deleted": False,
-            "marker_deleted": True,
-        }
+    action_manifest = _historical_manifest(
+        normalized["_raw_manifest"], current_sha, current_provenance, time.time_ns()
     )
-    b._write_json(
-        archive / RETIREMENT_RECORD_NAME,
-        action_manifest,
-        "promoted candidate historical record",
-    )
+    _write_retirement_record(b, archive, action_manifest, "promoted candidate historical record")
     b._fsync_directory(archive, "candidate retirement archive")
     _validate_archive_contents(b, archive, action_manifest)
     return RetirementResult(
@@ -1767,6 +1823,9 @@ def recover_pending_retirements(
             _fail(b, "pending candidate retirement package binding differs")
         if current is None:
             _fail(b, "pending candidate retirement has no current package")
+        # A previous process may have exhausted the staging or archive budget.
+        pending, raw = _read_archive_manifest(b, archive)
+        _check_record_space(b, archive, pending, len(raw), len(raw), "retirement recovery")
         log_retired = _finish_pending_archive(
             b, archive, normalized, current, output, build_root
         )
@@ -1831,17 +1890,6 @@ def retire_candidate(
         current_now is not None
         and list(spec.artifacts) == current_now[0].get("artifacts")
     )
-    if fresh and not duplicate:
-        return RetirementResult(
-            action="promote",
-            classification=None,
-            candidate=spec.candidate,
-            archive=None,
-            external_log_retired=False,
-        )
-    if current_now is None:
-        _fail(b, "candidate retirement requires a verified current package")
-    classification = "duplicate" if duplicate else "stale"
     archive = _archive_target(b, spec)
     try:
         manifest, _raw = _read_archive_manifest(b, archive)
@@ -1862,6 +1910,21 @@ def retire_candidate(
         or normalized["source_manifest_sha256"] != spec.source_manifest_sha256
     ):
         _fail(b, "candidate retirement prepared archive binding differs")
+    if fresh and not duplicate:
+        # Rotation can move both generations before the final history record
+        # is written. Budget both digests and maximum-width timestamps first.
+        historical = _historical_manifest(manifest, spec.candidate_receipt_sha256, "0" * 64, 2**64 - 1)
+        _check_record_space(b, archive, historical, len(_raw), len(b._canonical(historical)), "promotion")
+        return RetirementResult(
+            action="promote",
+            classification=None,
+            candidate=spec.candidate,
+            archive=None,
+            external_log_retired=False,
+        )
+    if current_now is None:
+        _fail(b, "candidate retirement requires a verified current package")
+    classification = "duplicate" if duplicate else "stale"
     _candidate_matches_spec(b, spec)
     action_manifest = dict(manifest)
     action_manifest.update(
@@ -1877,11 +1940,7 @@ def retire_candidate(
             "marker_deleted": False,
         }
     )
-    b._write_json(
-        archive / RETIREMENT_RECORD_NAME,
-        action_manifest,
-        "candidate retirement deletion intent",
-    )
+    _write_retirement_record(b, archive, action_manifest, "candidate retirement deletion intent")
     b._fsync_directory(archive, "candidate retirement archive")
     normalized = _validate_archive_contents(
         b, archive, action_manifest, require_pending=True

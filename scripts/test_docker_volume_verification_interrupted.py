@@ -59,6 +59,40 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(BuildControlError):
             recovery.validate_startup_intent({})
 
+    def test_podman_identity_is_pinned_to_the_store_and_boot_stays_uuid(self):
+        from types import SimpleNamespace
+        uid = "07116e41-40ce-47a2-865f-405f70402df4"
+        args = SimpleNamespace(attempt=TOKEN, development_attempt=TOKEN, apply=False, expected_plan_sha256=None,
+                               receipt_sha256="b" * 64, active_sha256="a" * 64, compose_sha256="c" * 64,
+                               development_terminal_sha256="d" * 64, engine_id="podman-v1-" + "e" * 64, boot_id=uid)
+        recovery.validate_options(args)
+        with patch.object(recovery, "docker_capture", return_value=SimpleNamespace(
+                stdout=(args.engine_id + "\n").encode())), patch.object(recovery, "current_engine") as engine:
+            engine.return_value.engine = "podman"
+            engine.return_value.store_sha256 = "e" * 64
+            self.assertEqual(recovery._observed_engine(args), args.engine_id)
+            engine.return_value.store_sha256 = "f" * 64
+            with self.assertRaises(BuildControlError):
+                recovery._observed_engine(args)
+        args.boot_id = args.engine_id
+        with self.assertRaises(BuildControlError):
+            recovery.validate_options(args)
+        args.engine_id = args.boot_id = uid
+        recovery.validate_options(args)
+
+    def test_interruption_confirmation_requires_absence_and_same_stopped_pair(self):
+        original = dict(receipt(), disk_helper_id='a' * 64, disk_reservation={'token': 'b' * 64})
+        proof = dict(attempt=TOKEN, finished_at=123, receipt_sha256=recovery.sha(canonical(original) + b"\n"),
+                     original_helper_absence_sha256='e' * 64, consumers=['front', 'back'],
+                     containers={name: dict(id=name, state=stopped(name)['State']) for name in ('front', 'back')})
+        payload = recovery.transaction_payload(TOKEN, {}, original, proof)
+        final = json.loads(base64.b64decode(payload['final']))
+        self.assertIs(final.get('disk_dispatch_confirmed'), True)
+        for key, value in (('consumers', ['back']), ('original_helper_absence_sha256', None),
+                           ('receipt_sha256', '1' * 64)):
+            with self.subTest(key=key), self.assertRaises(BuildControlError):
+                recovery.transaction_payload(TOKEN, {}, original, {**proof, key: value})
+
     def test_only_diagnostic_source_verification_is_eligible(self):
         recovery.validate_receipt(receipt(), TOKEN, PROJECT, VOLUME)
         for key,value in [('phase','development'),('state','succeeded'),
@@ -170,6 +204,69 @@ class ReceiptTests(unittest.TestCase):
                 altered=copy.deepcopy(row)
                 next(m for m in altered['HostConfig']['Mounts'] if m['Target']==target)[key]=value
                 with self.subTest(target=target,key=key),self.assertRaises(BuildControlError):validate(altered)
+
+    def test_recovery_joins_native_subpaths_by_full_id_before_service_validation(self):
+        from types import SimpleNamespace
+        import docker_volume_dev as dev
+        ids = ["a" * 64, "b" * 64]
+        pins = dict(backend_container=ids[0], frontend_container=ids[1])
+        rows = [dict(Id=key, Mounts=[dict(SubPath=subpath)]) for key, subpath in
+                zip(ids, ("private/backend", "private/frontend"))]
+        binding = SimpleNamespace(engine="podman")
+        with patch.object(dev, "current_engine", return_value=binding), \
+                patch.object(dev, "inspect_consumers", return_value=SimpleNamespace(documents=rows[::-1])) as inspect:
+            pair = recovery._retained_pair(pins)
+            inspect.assert_called_once_with(binding, tuple(ids))
+            self.assertEqual(pair["frontend"]["Mounts"][0]["SubPath"], "private/frontend")
+            self.assertEqual(pair["backend"]["Mounts"][0]["SubPath"], "private/backend")
+            for bad in ([rows[0]], [rows[1], rows[1]], [rows[1], dict(Id="c" * 64)]):
+                inspect.return_value.documents = bad
+                with self.assertRaises(BuildControlError):
+                    recovery._retained_pair(pins)
+            with self.assertRaises(BuildControlError):
+                recovery._retained_pair(dict(pins, frontend_container=ids[1][:12]))
+
+    def test_rootless_helper_checks_effective_mounts_caps_and_image_on_both_interfaces(self):
+        from types import SimpleNamespace
+        from docker_compose_identity import source_labels
+        from unittest.mock import Mock
+        identity = dict(project_name=PROJECT, project_id="project-example", worktree_id="example", checkout_kind="worktree")
+        control = SimpleNamespace(project=PROJECT, volume=VOLUME, image=IMAGE, labels={}, identity=identity)
+        name, command, key = "selected", "observe", "c" * 64
+        labels = {**source_labels(identity), "com.docker.compose.project": PROJECT,
+                  "com.docker.compose.service": "build-control"}
+        mounts = [dict(Type="volume", Name=VOLUME, Source="/data/vol", Destination="/control", RW=True),
+                  dict(Type="volume", Name=VOLUME, Source="/data/vol", Destination="/host-ledger", RW=False),
+                  dict(Type="bind", Source="/data/store", Destination="/store", RW=False)]
+        row = dict(Id=key, Name="/"+name, Image=IMAGE,
+                   Config=dict(User="65532:65532", Image="localhost/selected:latest", Labels=labels,
+                               Entrypoint=["/bin/bash"], Cmd=["-euo","pipefail","-c",command]),
+                   State=dict(Running=True, Pid=123),
+                   HostConfig=dict(NetworkMode="none", ReadonlyRootfs=True, Privileged=False, SecurityOpt=["no-new-privileges"],
+                                   Binds=[VOLUME+":/control:rw", VOLUME+":/host-ledger:ro", "/data/store:/store:ro"]),
+                   Mounts=mounts)
+        native = copy.deepcopy(row)
+        native.update(Name=name, Image=IMAGE[7:], EffectiveCaps=None)
+        native["Mounts"][1]["SubPath"] = "private/ledger"
+        binding = Mock(engine="podman")
+        def observe():
+            with patch.object(recovery, "docker_capture", return_value=SimpleNamespace(stdout=json.dumps([row]).encode())), \
+                    patch.object(recovery, "current_engine", return_value=binding), \
+                    patch("docker_engine_inventory.native_helper", return_value=native) as fetch:
+                result = recovery._validate_helper(control, name, command, Path("/data/store"))
+                fetch.assert_called_once_with(binding, key)
+                return result
+        self.assertEqual(observe(), key)
+        for obj, field, changed in (
+            (native, "Id", "a" * 64), (native, "Image", "a" * 64), (native, "EffectiveCaps", ["CAP_CHOWN"]),
+            (native["Config"], "Cmd", ["other"]), (native["HostConfig"], "SecurityOpt", []),
+            (native["HostConfig"], "Binds", ["/elsewhere:/store:ro"]),
+            (native["Mounts"][1], "SubPath", ""), (native["Mounts"][0], "RW", False),
+            (native["Mounts"][2], "Source", "/elsewhere"), (row["Mounts"][2], "RW", True),
+            (native, "Mounts", native["Mounts"] * 2), (row["Mounts"][1], "SubPath", "private/backend"),
+        ):
+            with self.subTest(field=field), patch.dict(obj, {field: changed}), self.assertRaises(BuildControlError):
+                observe()
 
     def test_generated_guest_handshake_accepts_real_commit_lf(self):
         import ast

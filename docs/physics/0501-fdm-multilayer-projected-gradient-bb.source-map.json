@@ -335,7 +335,7 @@
     },
     {
       "id": "scene-authoring",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/stages.py",
       "symbol": "_scene_relax_stage_kwargs",
       "responsibility": "Round-trip BB bez dziedziczenia czasowych kontroli LLG."
     },

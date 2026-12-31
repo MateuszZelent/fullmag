@@ -1559,12 +1559,12 @@ describe("AnalysisPlotsView", () => {
 
   it("applies custom className and split-mode data attributes via AnalyzeStudioHost", () => {
     const store = createAnalysisContextStore({
-      activeModuleId: "analysis.postprocess",
+      activeModuleId: "analysis.dispersion",
       splitMode: "split-2d",
       viewSurface: "charts",
     });
     const base = CORE_ANALYZE_MODULE_MANIFESTS.find(
-      (m) => m.id === "analysis.postprocess",
+      (m) => m.id === "analysis.dispersion",
     )!;
     const registry = createAnalyzeModuleRegistry([
       {
@@ -1583,7 +1583,7 @@ describe("AnalysisPlotsView", () => {
     );
 
     expect(html).toContain("custom-analyze-host");
-    expect(html).toContain('data-analyze-module-id="analysis.postprocess"');
+    expect(html).toContain('data-analyze-module-id="analysis.dispersion"');
     expect(html).toContain('data-analyze-split-mode="split-2d"');
   });
 

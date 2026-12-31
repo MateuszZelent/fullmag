@@ -13,7 +13,7 @@ import {
   invalidateAuthoringMutationDependents,
 } from "./authoringMutationInvalidation";
 import { publishCommittedSceneResource } from "../resources/geometryLifecycleResources";
-import { sceneDocumentPayload } from "./sceneDocumentPayload";
+import { sceneDocumentPayload, scenePhysicsSignature, sceneWithCurrentAnalysis } from "./sceneDocumentPayload";
 export { sceneDocumentPayload } from "./sceneDocumentPayload";
 
 export const AUTHORING_HISTORY_MAX_ENTRIES = 50;
@@ -138,6 +138,7 @@ interface HistoryEntry {
   before: JsonObject;
   beforeWorkspaceState: AuthoringHistoryWorkspaceState | null;
   currentRevision: number;
+  currentPhysicalSignature: string;
   currentScriptRevision: number | null;
   id: string;
   label: string;
@@ -330,6 +331,7 @@ export class AuthoringHistoryController {
       before: sceneDocumentPayload(record.before),
       beforeWorkspaceState: cloneWorkspaceState(record.beforeWorkspaceState),
       currentRevision: revision,
+      currentPhysicalSignature: scenePhysicsSignature(record.after),
       currentScriptRevision: resolvedScriptRevisionAfter,
       id: `authoring-history-${++this.sequence}`,
       label: record.label,
@@ -397,11 +399,13 @@ export class AuthoringHistoryController {
     const operationGeneration = this.historyGeneration;
     this.notify();
     try {
-      const currentRevision = await this.currentRevision(sessionScopeKey);
+      const current = await this.currentScene(sessionScopeKey);
+      const currentRevision = current.revision;
       if (this.historyGeneration !== operationGeneration) {
         return this.cancelled("Undo");
       }
-      if (currentRevision !== entry.currentRevision) {
+      if (currentRevision !== entry.currentRevision &&
+          scenePhysicsSignature(current.scene) !== entry.currentPhysicalSignature) {
         return this.externalChange(
           `Undo stopped: the scene changed outside history at revision ${currentRevision}.`,
         );
@@ -413,12 +417,14 @@ export class AuthoringHistoryController {
         currentRevision,
         operationGeneration,
         sessionScopeKey,
+        current.scene,
       );
       if (!response || this.historyGeneration !== operationGeneration) {
         return this.cancelled("Undo");
       }
       this.undoStack.pop();
       entry.currentRevision = response.sceneRevision;
+      entry.currentPhysicalSignature = scenePhysicsSignature(response.committedScene);
       if (response.scriptRevision !== null) {
         entry.currentScriptRevision = response.scriptRevision;
       }
@@ -426,6 +432,7 @@ export class AuthoringHistoryController {
       const nextUndo = this.undoStack.at(-1);
       if (nextUndo) {
         nextUndo.currentRevision = response.sceneRevision;
+        nextUndo.currentPhysicalSignature = scenePhysicsSignature(response.committedScene);
         if (response.scriptRevision !== null) {
           nextUndo.currentScriptRevision = response.scriptRevision;
         }
@@ -467,11 +474,13 @@ export class AuthoringHistoryController {
     const operationGeneration = this.historyGeneration;
     this.notify();
     try {
-      const currentRevision = await this.currentRevision(sessionScopeKey);
+      const current = await this.currentScene(sessionScopeKey);
+      const currentRevision = current.revision;
       if (this.historyGeneration !== operationGeneration) {
         return this.cancelled("Redo");
       }
-      if (currentRevision !== entry.currentRevision) {
+      if (currentRevision !== entry.currentRevision &&
+          scenePhysicsSignature(current.scene) !== entry.currentPhysicalSignature) {
         return this.externalChange(
           `Redo stopped: the scene changed outside history at revision ${currentRevision}.`,
         );
@@ -483,12 +492,14 @@ export class AuthoringHistoryController {
         currentRevision,
         operationGeneration,
         sessionScopeKey,
+        current.scene,
       );
       if (!response || this.historyGeneration !== operationGeneration) {
         return this.cancelled("Redo");
       }
       this.redoStack.pop();
       entry.currentRevision = response.sceneRevision;
+      entry.currentPhysicalSignature = scenePhysicsSignature(response.committedScene);
       if (response.scriptRevision !== null) {
         entry.currentScriptRevision = response.scriptRevision;
       }
@@ -496,6 +507,7 @@ export class AuthoringHistoryController {
       const nextRedo = this.redoStack.at(-1);
       if (nextRedo) {
         nextRedo.currentRevision = response.sceneRevision;
+        nextRedo.currentPhysicalSignature = scenePhysicsSignature(response.committedScene);
         if (response.scriptRevision !== null) {
           nextRedo.currentScriptRevision = response.scriptRevision;
         }
@@ -518,14 +530,14 @@ export class AuthoringHistoryController {
     }
   }
 
-  private async currentRevision(sessionScopeKey?: string | null): Promise<number> {
+  private async currentScene(sessionScopeKey?: string | null): Promise<{ revision: number; scene: SceneResource }> {
     const options = sessionScopeKey ? { sessionScopeKey } : undefined;
     const scene = await this.api.model.scene(options);
     const revision = sceneRevision(scene);
     if (revision === null) {
       throw new Error("The canonical scene revision is unavailable.");
     }
-    return revision;
+    return { revision, scene };
   }
 
   private notifyWorkspaceRestore(
@@ -547,7 +559,8 @@ export class AuthoringHistoryController {
     direction: "undo" | "redo",
     baseRevision: number,
     operationGeneration: number,
-    sessionScopeKey?: string | null,
+    sessionScopeKey: string | null | undefined,
+    currentScene: SceneResource,
   ): Promise<{
     readonly committedScene: SceneResource;
     readonly sceneRevision: number;
@@ -617,7 +630,7 @@ export class AuthoringHistoryController {
     }
 
     const response = await this.restore(
-      targetScene,
+      sceneWithCurrentAnalysis(targetScene, currentScene),
       baseRevision,
       operationGeneration,
       sessionScopeKey,

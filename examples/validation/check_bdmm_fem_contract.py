@@ -20,6 +20,7 @@ from check_bdmm_fem import (
     EXCHANGE_PERIOD_M,
     _diagnostics_path,
     check_antidot,
+    check_continuation,
     check_exchange,
     exchange_frequency,
 )
@@ -100,6 +101,33 @@ class FemBdmmContractTests(unittest.TestCase):
             harmonics[1]["weights_xyz"], harmonics[0]["weights_xyz"])
         with self.assertRaisesRegex(ValueError, "harmonics"):
             check_exchange(parse_fem_bdmm_spectrum(bad))
+
+    def test_continuation_requires_reuse_inertia_and_full_residuals(self):
+        diagnostics = diagnostics_fixture(self.antidot_payload())
+        records = diagnostics["sample_solver_diagnostics"]
+        for r in records:
+            r["diagnostics"]["bdmm_continuation"] = dict(
+                used=False, reason="seed" if r["sample_index"] == 0 else "upper_inertia",
+                assembly_cache_hits=0)
+        with self.assertRaisesRegex(ValueError, "no sample"):
+            check_continuation(diagnostics)
+        detail = records[1]["diagnostics"]
+        decision = detail["bdmm_continuation"]
+        decision.update(used=True, reason="certified", counted_modes=2, basis_size=24, shifted_solves=24)
+        detail["native_mode_block_residuals"] = [
+            {"block_residuals": dict(certified=True, floquet_gauge_policy_satisfied=True,
+                                     eps_q=1e-12, eps_phi=1e-13, eps_full=1e-12)} for _ in range(2)]
+        with self.assertRaisesRegex(ValueError, "no magnetic assembly"):
+            check_continuation(diagnostics)
+        decision["assembly_cache_hits"] = 1
+        self.assertEqual(check_continuation(diagnostics), 1)
+        decision["counted_modes"] = 3
+        with self.assertRaisesRegex(ValueError, "mode count"):
+            check_continuation(diagnostics)
+        decision["counted_modes"] = 2
+        detail["native_mode_block_residuals"][1]["block_residuals"]["eps_full"] = 1e-5
+        with self.assertRaisesRegex(ValueError, "uncertified"):
+            check_continuation(diagnostics)
 
     def test_dipolar_gate_rejects_missing_or_wrong_native_sample(self):
         payload = self.antidot_payload()

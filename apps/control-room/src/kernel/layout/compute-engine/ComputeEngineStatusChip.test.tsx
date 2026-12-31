@@ -6,7 +6,7 @@ import { expect, it, vi } from "vitest";
 import { ComputeEngineStatusChip } from "./ComputeEngineStatusChip";
 import { createDefaultRemoteEnginePolicy, setStudyRouting } from "./computeEngineModel";
 
-const active = vi.hoisted(() => ({ sessionId: "A", locked: [] as string[], stage: "" }));
+const active = vi.hoisted(() => ({ sessionId: "A", locked: [] as string[], stage: "", recovery: "" }));
 vi.mock("@/kernel/remote/microLabModule", () => ({ useMicroLabEnabled: () => true }));
 vi.mock("@/kernel/runtime/useRuntimeContext", () => ({ useIsRemoteBackend: () => false }));
 vi.mock("@/kernel/resources/useSessionStatus", () => ({ useSessionResourceIdentity: () => active }));
@@ -16,7 +16,8 @@ vi.mock("@/kernel/resources/useRemoteEngine", () => ({
     const a = { ...setStudyRouting(policy, "pcss", "pcss_runner", [], "A"), runner_id: "r1" };
     return {
       policy, signedIn: true, runs: active.stage ? [{
-        workspace_project_id: "A", runner_id: "r1", status: "running",
+        workspace_project_id: "A", runner_id: "r1", status: active.stage === "failed" ? "failed" : "running",
+        recovery: active.recovery || undefined,
         current_stage_status: active.stage, completed_stages: 0, total_stages: 1,
       }] : [], reservations: [],
       state: { policy, session_policies: { A: a }, locked_sessions: active.locked },
@@ -31,7 +32,7 @@ it("labels only the active study's runner and distinguishes a locked account", a
   const refresh = () => act(async () => root.render(<ComputeEngineStatusChip onOpen={vi.fn()} />));
   try {
     await refresh();
-    expect(host.textContent).toBe("PCSS · Shared runner");
+    expect(host.textContent).toBe("MicroLab · Shared runner");
     active.stage = "provisioning";
     await refresh();
     expect(host.textContent).toBe("Runner · Queued");
@@ -43,6 +44,17 @@ it("labels only the active study's runner and distinguishes a locked account", a
     expect(host.textContent).toBe("Computing · 0/1");
     expect(host.querySelector("button")?.getAttribute("aria-label")).toBe("Compute Engine · Computing · 0/1");
     expect(host.querySelector('[aria-live="polite"]')?.textContent).toBe("Computing · 0/1");
+    active.stage = "failed";
+    active.recovery = "resume_or_stop";
+    await refresh();
+    expect(host.textContent).toBe("Status unconfirmed");
+    expect(host.querySelector("button")?.dataset.engineTone).toBe("warn");
+    active.recovery = "confirm_stop";
+    await refresh();
+    expect(host.textContent).toBe("Stop unconfirmed");
+    active.recovery = "";
+    await refresh();
+    expect(host.textContent).toBe("Run failed");
     active.sessionId = "B";
     await refresh();
     expect(host.textContent).toMatch(/^Local/);

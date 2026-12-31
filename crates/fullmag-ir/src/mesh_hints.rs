@@ -1428,6 +1428,15 @@ mod multilayer_contract_tests {
     }
 
     #[test]
+    fn quadratic_geometry_does_not_change_corner_connectivity() {
+        // Edge samples belong to MeshIR.quadratic_geometry, never to the native cell ABI.
+        assert!(serde_json::from_str::<FemCellTypeIR>(r#""tet10""#).is_err());
+        assert!(serde_json::from_str::<FemFacetTypeIR>(r#""tri6""#).is_err());
+        assert_eq!(FemCellTypeIR::Tet4.arity(), 4);
+        assert_eq!(FemFacetTypeIR::Tri3.arity(), 3);
+    }
+
+    #[test]
     fn geometry_order_survives_without_changing_the_solver_order() {
         for order in ["auto", "linear", "quadratic"] {
             let input = serde_json::json!({"order":2, "hmax":1e-8, "geometry_order":order});

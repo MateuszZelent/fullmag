@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 import re
 import shutil
+import struct
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -656,6 +658,239 @@ def _mock_browser_qa_reconciliation(qa, case):
 
 
 class DockerDevBrowserQaContractTests(unittest.TestCase):
+    def test_podman_browser_proves_expanded_drops_in_both_engine_views(self):
+        from unittest.mock import Mock
+        qa = self.qa
+        caps = "CHOWN DAC_OVERRIDE FOWNER FSETID KILL NET_BIND_SERVICE SETFCAP SETGID SETPCAP SETUID SYS_CHROOT".split()
+        host = dict(CapDrop=caps, CapAdd=[], SecurityOpt=["no-new-privileges"], Privileged=False, ReadonlyRootfs=True)
+        doc = dict(Id="d"*64, Image="sha256:"+"e"*64, HostConfig=host, State=dict(Running=False, ExitCode=1))
+        peer = dict(Id=doc["Id"], Image="e"*64, EffectiveCaps=None, BoundingCaps=None, State=doc["State"],
+                    HostConfig=dict(host, CapDrop=["CAP_"+k for k in caps]), Mounts=[])
+        engine = Mock(engine="podman")
+        with patch.object(qa.inventory, "current_engine", return_value=engine), patch.object(
+                qa.inventory, "native_helper", return_value=peer):
+            self.assertEqual(qa._browser_privileges(doc), peer)
+            for key, value in (("EffectiveCaps", ["CAP_KILL"]), ("BoundingCaps", ["CAP_SYS_ADMIN"]),
+                               ("Id", "a"*64), ("Image", "f"*64), ("State", {"Running": True, "ExitCode": 1})):
+                with self.subTest(field=key), self.assertRaises(qa.ControlOutcomeUnknown):
+                    qa._browser_privileges(doc, dict(peer, **{key: value}))
+            for key, value in (("CapAdd", ["KILL"]), ("CapDrop", caps[1:]), ("SecurityOpt", []),
+                               ("Privileged", True), ("ReadonlyRootfs", False)):
+                with self.subTest(field=key), self.assertRaises(qa.ControlOutcomeUnknown):
+                    qa._browser_privileges(dict(doc, HostConfig=dict(host, **{key: value})), peer)
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._browser_privileges(doc, {k:v for k,v in peer.items() if k != "BoundingCaps"})
+        with patch.object(qa.inventory, "current_engine", return_value=None):
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._browser_privileges(doc)
+
+    def test_only_podman_can_render_an_absent_image_entrypoint_as_an_empty_list(self):
+        same = self.qa._same_browser_entrypoint
+        self.assertTrue(same(None, [], podman=True))
+        self.assertTrue(same(["node"], ["node"], podman=True))
+        self.assertFalse(same(None, [], podman=False))
+        for value in (["sh"], [""], "", False, {}):
+            self.assertFalse(same(None, value, podman=True))
+        self.assertFalse(same(["node"], [], podman=True))
+
+    def test_auto_removed_podman_lease_requires_exact_terminal_and_both_absences(self):
+        from unittest.mock import Mock
+        import docker_volume_activation_reconcile as activation
+        qa = self.qa
+        control = Mock()
+        helper = "1" * 64
+        root = "browser-qa/attempts/" + "a" * 32
+        payload = b"terminal"
+        with patch.object(qa.inventory, "current_engine", return_value=Mock(engine="podman")), patch.object(
+                activation, "_wait_for_helper_exit", side_effect=AssertionError("wait races --rm")), patch.object(
+                activation, "_probe_helper_absence") as absent:
+            control.read_bytes.return_value = payload
+            absent.side_effect = ("id", "name")
+            qa._confirm_browser_lease_exit(control, helper, root, payload)
+            control.read_bytes.assert_called_once_with(root + "/terminal.json")
+            self.assertEqual([c.args[0] for c in absent.call_args_list], [helper, "fullmag-control-" + "a"*32])
+            absent.side_effect = ("id", None)
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._confirm_browser_lease_exit(control, helper, root, payload)
+            absent.side_effect = ("id", "name")
+            control.read_bytes.return_value = b"changed"
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._confirm_browser_lease_exit(control, helper, root, payload)
+
+    def test_browser_recovery_rechecks_captured_output_instead_of_reporting_loss(self):
+        qa = self.qa
+        root = "browser-qa/attempts/" + "a"*32
+        raw = qa.canonical({"schema": "fullmag.docker-dev-browser-qa-runner-output.v1", "exit_code": 1,
+                            "stdout": "partial", "stderr_tail": "failed"}) + b"\n"
+        digest = hashlib.sha256(raw).hexdigest()
+        receipt = {"retained_control_sha256": {root+"/runner-output.json":digest}}
+        self.assertEqual(qa._captured_runner(receipt, root, raw, 1), digest)
+        for data, code in ((raw+b"x", 1), (raw, 0), (None, 1)):
+            with self.assertRaises(qa.BuildControlError):
+                qa._captured_runner(receipt, root, data, code)
+        self.assertIsNone(qa._captured_runner({}, root, None, 1))
+        with self.assertRaises(qa.BuildControlError):
+            qa._captured_runner({}, root, raw, 1)
+
+    def test_podman_browser_uses_native_subpaths_only_with_an_identical_compatibility_mount(self):
+        import docker_engine_inventory as inventory
+        from unittest.mock import Mock
+        qa = self.qa
+        binding = Mock(engine="podman")
+        identifier = "b" * 64
+        volume = dict(Mountpoint="/store/v/_data")
+        control = SimpleNamespace(volume="v")
+        mount = dict(Type="volume", Name="v", Destination="/state/development",
+                     Source=volume["Mountpoint"], Driver="local", RW=False)
+        doc = dict(Id=identifier, HostConfig={}, Mounts=[mount])
+        expected = {"/state/development": ("private/frontend", True)}
+        native = dict(Id=identifier, Mounts=[dict(mount, SubPath="private/frontend")])
+        with patch.object(inventory, "current_engine", return_value=binding), patch.object(
+                inventory, "native_helper", return_value=native) as observe:
+            qa._validate_group_volume_mounts(doc, control, volume, expected)
+            observe.assert_called_once_with(binding, identifier)
+            for changed in (dict(SubPath="private/backend"), dict(SubPath=""), dict(RW=True),
+                            dict(Name="other"), dict(Source="/elsewhere"), dict(Destination="/other")):
+                native["Mounts"] = [dict({**mount, "SubPath": "private/frontend"}, **changed)]
+                with self.subTest(changed=changed), self.assertRaises(qa.BuildControlError):
+                    qa._validate_group_volume_mounts(doc, control, volume, expected)
+            native.update(Id="a" * 64, Mounts=[dict(mount, SubPath="private/frontend")])
+            with self.assertRaises(qa.BuildControlError):
+                qa._validate_group_volume_mounts(doc, control, volume, expected)
+
+    def test_magnetic_textures_require_real_live_and_replay_observations(self):
+        qa = _load_qa_module()
+        zarr = "/opt/fullmag/script-output/magnetic_textures/two_cores.zarr"
+        env = qa._magnetic_environment("nanotrack", zarr)
+        self.assertEqual(env["CONTROL_ROOM_BROWSER_QA_MAGNETIC_ZARR"], zarr)
+        for obj, path in [(None, zarr), ("a/b", None), ("a", "/other.zarr"), ("a", zarr.replace("two_", "../"))]:
+            with self.assertRaises(qa.BuildControlError):
+                qa._magnetic_environment(obj, path)
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 10, 10, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress((b"\x00" + bytes(30)) * 10)) + chunk(b"IEND", b""))
+        shot = dict(media_type="image/png", image_proof=True, width=10, height=10,
+                    byte_length=len(png), png_base64=base64.b64encode(png).decode(),
+                    sha256=hashlib.sha256(png).hexdigest())
+        canvas = dict(rect=dict(width=10, height=10), width=10, height=10,
+                      drawing_buffer_width=10, drawing_buffer_height=10, context_lost=False,
+                      context_type="WebGL2RenderingContext")
+        markers = [dict(id="a", u=1e-9, v=2e-9), dict(id="b", u=3e-9, v=4e-9)]
+        scene = [dict(id=m["id"], uv_m=[m["u"], m["v"]], world_m=[m["u"], m["v"], 0]) for m in markers]
+        frame = dict(id="live:monitor:frame-10", markers=2, segments=2, sample=scene, step=10, time_s=1e-10)
+        layouts = [dict(viewport_width=w, viewport_height=h, theme=theme, screenshot=shot,
+                        width=800, height=600, client_width=800, scroll_width=800, chart_width=500, chart_height=300)
+                   for w, h in ((1440, 900), (1280, 800), (900, 800)) for theme in ("light", "dark")]
+        status = dict(busy=False, state="completed", step=10)
+        presentation = dict(overlay_id=frame["id"], marker_count=2, dom_received_unix_ms=1000,
+                            dom_received_perf_unix_ms=1000.1, presented_unix_ms=1033,
+                            presented_perf_unix_ms=1033.2, dom_visible=True, visible=True,
+                            frame_read_status="available", step=10, time_s=1e-10,
+                            handoff_unix_ms=990, published_at_unix_ms=995)
+        timing = dict(firstStatus=status, chartStatus=status, viewportStatus=status,
+                      measured=dict(points=11, latest_time_s=1e-10), firstOverlay=deepcopy(frame), lastOverlay=deepcopy(frame),
+                      presentation_basis="two_request_animation_frames", presentations=[presentation], presentations_dropped=0)
+        observation = dict(object_id="nanotrack", source_path=zarr, result_id="r", run_id="run",
+                           live_chart=shot, live_viewport=shot, settled_viewport=shot, live_planar=shot, replay_chart=shot,
+                           settled_field=dict(field_state="data-ready", quantity_id="m", pending_badge=False,
+                                              model_count=3200, vector_segment_count=100,
+                                              overlay_id=frame["id"], marker_count=2, solver_status=status),
+                           scene_memory=[dict(switches=i*6, JSHeapUsedSize=1024, Nodes=10, Documents=1,
+                                              document_elements=8, canvases=1, dom_nodes=10, event_listeners=5)
+                                         for i in range(1, 6)],
+                           scene_detached_dom=[dict(switches=i, state="measured", roots=0, retained_node_ids=0,
+                                                    visited_nodes=0, truncated=False, top_names=[]) for i in (6, 30)],
+                           live_canvas=canvas, webgl_after=canvas, layouts=layouts,
+                           domain_switches=30, scene_transitions=30, additional_analysis_jobs=0,
+                           interactions=dict(track_selection=dict(state="passed", keyboard_track="a", pointer_track="b"),
+                                             time_selection=dict(state="passed", home_frame=0, selected_frame=1,
+                                                                 display_time_ns="0.10", slider_time_ns=0.1)),
+                           webgl_continuity=dict(old_context_lost=False, context_loss_events=0, same_canvas=True),
+                           split_samples=[canvas] * 6, scene_samples=[canvas] * 15,
+                           overlay_pair=dict(scene=frame["id"], map=frame["id"], markers=markers, sceneMarkers=scene),
+                           live_timing=timing,
+                           memory_samples=[dict(switches=i*6, JSHeapUsedSize=1024, Nodes=10, Documents=1)
+                                           for i in range(1, 6)],
+                           returned_live_core_count=2, live_core_count=2, replay_core_count=2, session_unchanged=True,
+                           auto_device_login="disabled_for_local_qa")
+        proof = lambda obs: {"magnetic_textures_observation": obs}
+        qa._check_magnetic_observation(proof(observation), "nanotrack", zarr)
+        # A run may complete after the first status but before the viewport is read.
+        simultaneous = deepcopy(observation)
+        live = simultaneous["live_timing"]
+        live["firstStatus"] = dict(busy=True, state="running", step=1)
+        live["chartStatus"] = dict(busy=True, state="running", step=2)
+        qa._check_magnetic_observation(proof(simultaneous), "nanotrack", zarr)
+        # When the viewport is still running, a later physical frame is required.
+        advancing = deepcopy(simultaneous)
+        live = advancing["live_timing"]
+        live["viewportStatus"] = dict(busy=True, state="running", step=3)
+        live["firstOverlay"] = {**deepcopy(live["lastOverlay"]), "id":"live:monitor:frame-3", "step":3, "time_s":3e-11}
+        qa._check_magnetic_observation(proof(advancing), "nanotrack", zarr)
+        held = deepcopy(observation)
+        for key in ("firstStatus", "chartStatus", "viewportStatus"):
+            held["live_timing"][key] = dict(busy=False, state="awaiting_command", step=None)
+        qa._check_magnetic_observation(proof(held), "nanotrack", zarr)
+        held["live_timing"]["measured"] = dict(points=1, latest_time_s=0.0)
+        with self.assertRaisesRegex(qa.BuildControlError, "without evidence"):
+            qa._check_magnetic_observation(proof(held), "nanotrack", zarr)
+        invalid = [
+            (("returned_live_core_count",), 0), (("live_core_count",), True), (("replay_core_count",), 1),
+            (("run_id",), ""), (("session_unchanged",), False), (("live_canvas", "context_lost"), True),
+            (("settled_viewport",), None), (("settled_field", "pending_badge"), True),
+            (("settled_field", "field_state"), "loading"), (("settled_field", "quantity_id"), ""),
+            (("settled_field", "solver_status", "busy"), True),
+            (("settled_field", "overlay_id"), "live:other:frame-10"),
+            (("scene_detached_dom",), []), (("scene_detached_dom", 0, "visited_nodes"), 20001),
+            (("scene_memory",), []),
+            (("webgl_after", "drawing_buffer_width"), 0), (("webgl_continuity", "same_canvas"), False),
+            (("webgl_continuity", "context_loss_events"), 1), (("split_samples",), []),
+            (("scene_samples", 14, "context_lost"), True), (("scene_transitions",), 0),
+            (("domain_switches",), 29), (("additional_analysis_jobs",), 1),
+            (("live_planar", "sha256"), "0" * 64), (("replay_chart",), None),
+            (("overlay_pair", "map"), "live:other:frame-10"), (("overlay_pair", "markers"), []),
+            (("overlay_pair", "sceneMarkers", 0, "uv_m", 0), 9e-9),
+            (("interactions", "track_selection", "state"), "unavailable"),
+            (("interactions", "track_selection", "pointer_track"), "a"),
+            (("interactions", "time_selection", "slider_time_ns"), 0.2),
+            (("interactions", "time_selection", "selected_frame"), 0),
+            (("live_timing", "measured", "latest_time_s"), float("nan")),
+            (("live_timing", "firstStatus", "state"), "failed"),
+            (("live_timing", "viewportStatus"), dict(busy=True, state="running", step=10)),
+            (("live_timing", "lastOverlay", "time_s"), 2e-10),
+            (("live_timing", "presentations", 0, "overlay_id"), "live:other:frame-10"),
+            (("live_timing", "presentations", 0, "presented_perf_unix_ms"), 999),
+            (("live_timing", "presentations", 0, "visible"), False),
+            (("live_timing", "presentations", 0, "step"), 9),
+            (("live_timing", "presentations", 0, "frame_read_status"), "not_retained"),
+            (("live_timing", "presentations"), []),
+            (("layouts", 0, "chart_width"), 0), (("layouts", 0, "scroll_width"), 900),
+            (("memory_samples",), []),
+        ]
+        for path, value in invalid:
+            with self.subTest(path=path):
+                bad = deepcopy(observation)
+                target = bad
+                for part in path[:-1]:
+                    target = target[part]
+                target[path[-1]] = value
+                with self.assertRaises(qa.BuildControlError):
+                    qa._check_magnetic_observation(proof(bad), "nanotrack", zarr)
+        corrupt = bytearray(png)
+        corrupt[-1] ^= 1
+        bad = deepcopy(observation)
+        bad["live_planar"].update(png_base64=base64.b64encode(corrupt).decode(),
+                                   sha256=hashlib.sha256(corrupt).hexdigest())
+        with self.assertRaises(qa.BuildControlError):
+            qa._check_magnetic_observation(proof(bad), "nanotrack", zarr)
+        bad = deepcopy(advancing)
+        bad["live_timing"]["lastOverlay"]["step"] = 2
+        with self.assertRaises(qa.BuildControlError):
+            qa._check_magnetic_observation(proof(bad), "nanotrack", zarr)
+
+
     def test_prestart_probe_refuses_exec_browser_presence_and_host_controller(self):
         qa=self.qa
         import docker_volume_activation_reconcile as reconcile
@@ -1061,6 +1296,8 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
         for version, index, amd64 in (
             ("1.62.1", "dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e",
              "c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac"),
+            ("1.65.2", "d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5",
+             "3f936b2fe433744e8e63bb238a2659b9eb1fdd201d7aa65e4c43f2a84726f97c"),
             ("1.65.1", "1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579",
              "766137e2d9caad4744187e53cdc89320ba6f2eb57cff097374020944b44dd0a9"),
         ):
@@ -1388,6 +1625,14 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
                 with self.assertRaises(qa.BuildControlError):
                     qa._validate_planar_airbox_observation(invalid, session)
 
+    def test_inspector_ack_pins_the_offline_microlab_device_fixture(self):
+        fixture = ROOT / "apps/control-room/scripts/lib/microlab-device-fixture.mjs"
+        pins = self.qa._inspector_ack_source_sha256(ROOT)
+        self.assertEqual(pins.get("microlab_fixture"), hashlib.sha256(fixture.read_bytes()).hexdigest())
+        del pins["microlab_fixture"]
+        with self.assertRaises(self.qa.BuildControlError):
+            self.qa._validate_inspector_ack_hashes(pins)
+
     def test_inspector_ack_compose_is_standalone_and_attests_its_exact_command_and_sources(self):
         qa = self.qa
         identity = {"project_name": "fullmag-worktree-fixture", "network_name": "fullmag-worktree-fixture_fullmag",
@@ -1692,7 +1937,7 @@ assert.throws(() => cylinderSamples(bytes.subarray(0,-24), 3));
             initial = qa._woodpile_source_sha256(root)
             self.assertEqual(set(initial), {
                 "runner", "loopback_proxy", "inspector", "stage_recovery", "request_budget",
-                "microlab_fixture", "session_errors", "commit_trace",
+                "microlab_fixture", "session_errors", "commit_trace", "workspace_navigation",
             })
             path = root / "apps/control-room/scripts/lib/stage-recovery-browser.mjs"
             path.write_bytes(b"edited")
@@ -2448,10 +2693,32 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
                 self.assertFalse(qa._source_mount_matches_selected(wire, foreign))
                 self.assertFalse(qa._source_mount_matches_selected(wire, expected.parent))
 
+    def test_lost_evidence_write_keeps_browser_helper_pending(self):
+        qa = self.qa
+        operation = {"root": "browser-qa/attempts/" + "a"*32,
+                     "receipt": {"attempt": "a"*32}, "daemon_pending":False}
+        records = {}
+        control = SimpleNamespace(
+            project="fullmag-worktree-fixture", write=lambda path,value: records.update({path:value}),
+            read_bytes=lambda path: b"{}" if path.endswith("/runner-output.json")
+            else qa.canonical(records[path])+b"\n")
+        with patch.object(qa, "_probe_public_loopback", return_value={"state":"passed"}), \
+                patch.object(qa, "docker_capture", return_value=SimpleNamespace(
+                    returncode=0, stdout=b"{}", stderr=b"")), \
+                patch.object(qa, "_inspect") as inspect, patch.object(qa, "_remove_helper") as remove, \
+                self.assertRaisesRegex(qa.ControlOutcomeUnknown, "readback"):
+            qa._run(operation, control, {"services":{"browser-qa":{"command":["node"]}}},
+                    {"project_name":control.project}, ROOT, "frontend-volume", "sha256:"+"c"*64,
+                    "http://127.0.0.1:3242", "http://frontend:8080", 180)
+        self.assertTrue(operation["daemon_pending"])
+        inspect.assert_not_called()
+        remove.assert_not_called()
+
     def test_runner_output_survives_failed_helper_identity_validation_without_parsing(self):
         qa = self.qa
         writes = []
         control = SimpleNamespace(project="fullmag-worktree-fixture",
+                                  read_bytes=lambda path: qa.canonical(dict(writes)[path]) + b"\n",
                                   write=lambda path, value: writes.append((path, deepcopy(value))))
         operation = {"root": "browser-qa/attempts/" + "a" * 32,
                      "receipt": {"attempt": "a" * 32}, "daemon_pending": False}
@@ -2469,6 +2736,9 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0]["stdout"], result.stdout.decode())
         self.assertEqual(saved[0]["exit_code"], 1)
+        path = operation["root"] + "/runner-output.json"
+        self.assertEqual(operation["receipt"]["retained_control_sha256"][path],
+                         hashlib.sha256(control.read_bytes(path)).hexdigest())
         parse.assert_not_called()
         self.assertTrue(operation["daemon_pending"])
         self.assertEqual([call.args[0] for call in daemon.call_args_list], ["compose"])
@@ -3323,6 +3593,9 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
             def write(self, path, value):
                 writes.append((path, deepcopy(value)))
 
+            def read_bytes(self, path):
+                return qa.canonical(dict(writes)[path]) + b"\n"
+
         browser_id = "sha256:" + "b" * 64
         browser_command = ["node", "browser-qa.mjs"]
         observed = {"Id": browser_id, "Config": {"Cmd": browser_command}}
@@ -3369,6 +3642,10 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
         self.assertEqual(operation["receipt"]["browser_container_id"], browser_id)
         self.assertEqual(operation["receipt"]["state"], "failed-confirmed")
         self.assertEqual(operation["receipt"]["error"], "invalid canvas evidence")
+        for name in ("runner-output.json", "result.json", "compose.json", "public-loopback-probe.json"):
+            path = operation["root"] + "/" + name
+            self.assertEqual(operation["receipt"]["retained_control_sha256"][path],
+                             hashlib.sha256(FakeControl().read_bytes(path)).hexdigest())
         self.assertEqual([call[:2] for call in daemon_calls if call[0] in {"rm", "inspect"}], [("rm", browser_id), ("inspect", browser_id)])
         self.assertTrue(any(path.endswith("/result.json") for path, _value in writes))
         receipts = [value for path, value in writes if path.endswith("/receipt.json")]
@@ -3598,6 +3875,56 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
         with self.assertRaises(self.qa.BuildControlError):
             self.qa._parse_result(encoded(invalid_session), payload["public_url"], payload["probe_url"])
 
+    def test_track_focus_requires_positive_selection(self):
+        # Exercise the actual Playwright flow with both fresh and restored selections.
+        source = (ROOT / "apps/control-room/scripts/docker-dev-browser-qa.mjs").read_text()
+        flow = source[source.index("    const choose = async (choice, keyboard)"):
+                      source.index('    const slider = page.getByLabel("Inspect trajectory frame index"')]
+        self.assertIn("interactions.track_selection", flow)
+        script = r"""
+import assert from "node:assert/strict";
+for (const initial of [[true,true],[true,false],[false,true]]) {
+  const selected = [...initial], hits = [], interactions = {}, timeout = 100;
+  let focus = initial.indexOf(true), keyTarget;
+  const toggle = (idx, method) => {
+    if (!selected[idx]) {
+      selected[idx] = true; focus = idx;
+      if (method) hits.push([idx,method]);
+    } else if (selected[1-idx]) {
+      selected[idx] = false; focus = 1-idx;
+    }
+  };
+  const page = {
+    keyboard:{press:key => {assert.equal(key,"Space");toggle(keyTarget,"keyboard");}},
+    waitForFunction:(_,id) => assert.equal(String(focus),id),
+  };
+  const choices = {count:()=>2,nth:i=>({
+    i, isVisible:()=>true, click:()=>toggle(i,"pointer"),
+    getByRole:()=>({
+      focus:()=>{keyTarget=i;}, isChecked:()=>selected[i],
+      check:()=>{if (!selected[i]) toggle(i);},
+      uncheck:()=>{if (selected[i]) toggle(i);assert.equal(selected[i],false);},
+    }),
+  })};
+  const trackLabel = ch=>String(ch.i), focusedTrack = ()=>String(focus);
+  // INSERT_FLOW
+  assert.deepEqual(hits,[[0,"keyboard"],[1,"pointer"]]);
+  assert.deepEqual(selected,initial);
+  assert.equal(interactions.track_selection.state,"passed");
+}
+"""
+        result = subprocess.run([shutil.which("node"), "--input-type=module", "-e",
+                                 script.replace("// INSERT_FLOW", flow)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_magnetic_browser_result_keeps_measured_diagnostics(self):
+        source = (ROOT / "apps/control-room/scripts/docker-dev-browser-qa.mjs").read_text(encoding="utf-8")
+        flow = source.split("async function runMagneticTexturesBrowserQa", 1)[1].split("const activeFemRunIdentity", 1)[0]
+        result = flow.split("return {object_id:objectId,source_path:sourcePath", 1)[1].split("} finally {", 1)[0]
+        for field in ("settled_viewport:settledViewport", "settled_field:{...settledField,solver_status:settledStatus}",
+                      "live_timing:timing", "scene_detached_dom:detachedDom"):
+            self.assertIn(field, result)
+
     def test_browser_flow_proves_existing_session_home_and_webgl(self):
         text = (ROOT / "apps/control-room/scripts/docker-dev-browser-qa.mjs").read_text(encoding="utf-8")
         for required in (
@@ -3666,6 +3993,10 @@ class StudyStageRerunContractTests(unittest.TestCase):
         sources = {**material, **texture}
         for key, relative in expected.items():
             self.assertEqual(sources[key], relative)
+        runner = (ROOT / sources["runner"]).read_text(encoding="utf-8")
+        browser_sources = dict(re.findall(r'(\w+): new URL\("\.\./(src/[^"]+)"', runner))
+        for key, relative in expected.items():
+            self.assertEqual(browser_sources.get(key), relative.removeprefix("apps/control-room/"))
         for relative in set(material.values()) | set(texture.values()):
             self.assertTrue((ROOT / relative).is_file(), f"Missing Study rerun proof source: {relative}")
 
@@ -4311,7 +4642,9 @@ assert.equal(runner.studyStageExecutionBindingMatches({run_id:'new',requested_ta
                 "result_identities": new_results,
                 "preserved_prior_result_identities": deepcopy(before_results),
             },
-            "reload_proof": {"status": 200, "path": "/session/p22-three-relax-stages", "run_id": new_run,
+            "reload_proof": {"status": 200,
+                "path": "/session/session-p22~p22-three-relax-stages/3dview/nodes/model%3Astudy?context=study",
+                "run_id": new_run,
                 "command_count": 1, "command_attempt_count": 1,
                 "stable_projection": True, "history_identity_preserved": True,
                 "canvas": {"visible": True, "context_type": "WebGL2RenderingContext", "context_lost": False,
@@ -4702,6 +5035,11 @@ assert.throws(()=>scope(wrong,ids,['relax-b']));
                 json.dumps(payload).encode(), payload["public_url"], payload["probe_url"], sources, mode,
             )
             self.assertEqual(parsed, payload)
+            legacy = deepcopy(payload)
+            legacy["reload_proof"]["path"] = "/session/p22-three-relax-stages"
+            self.assertEqual(qa._parse_study_stage_rerun_result(
+                json.dumps(legacy).encode(), legacy["public_url"], legacy["probe_url"], sources, mode,
+            ), legacy)
             bad_cases = (
                 ("mode", lambda item: item.update(mode="study" if mode == "stage-b" else "stage-b")),
                 ("source drift", lambda item: item.update(source_sha256_after={**sources, "runner": "b" * 64})),
@@ -4712,6 +5050,14 @@ assert.throws(()=>scope(wrong,ids,['relax-b']));
                 ("missing reload", lambda item: item.pop("reload_proof")),
                 ("reload foreign run", lambda item: item["reload_proof"].update(run_id="foreign")),
                 ("reload foreign route", lambda item: item["reload_proof"].update(path="/session/foreign-session")),
+                ("same name in another session", lambda item: item["reload_proof"].update(
+                    path="/session/foreign~p22-three-relax-stages/3dview")),
+                ("wrong fixture name", lambda item: item["reload_proof"].update(
+                    path="/session/session-p22~other/3dview")),
+                ("reload URL points at prior run", lambda item: item["reload_proof"].update(
+                    path="/session/session-p22~p22-three-relax-stages/3dview/nodes/results?run=run-before")),
+                ("reload URL selects a different API", lambda item: item["reload_proof"].update(
+                    path="/session/session-p22~p22-three-relax-stages/3dview?port=8090")),
                 ("reload generic route", lambda item: item["reload_proof"].update(path="/workspace")),
                 ("reload duplicate submit", lambda item: item["reload_proof"].update(command_attempt_count=2)),
                 ("reload history lost", lambda item: item["reload_proof"].update(history_identity_preserved=False)),
@@ -5091,6 +5437,31 @@ process.stdout.write(JSON.stringify(r.studyStagePreparedGridSummary(JSON.parse(p
         with self.assertRaises(qa.BuildControlError):
             parse(original, None)
 
+
+    def test_fdm_grid_resume_checks_result_pins_before_using_a_new_receipt(self):
+        qa = self.qa
+        control, attempt, identity, current, sources = self.fdm_grid_resume_parent_documents(qa)
+        root = f"browser-qa/attempts/{attempt}/"
+        parent = json.loads(control.documents[root+"receipt.json"])
+        parent["retained_control_sha256"] = {
+            root+name: hashlib.sha256(control.documents[root+name]).hexdigest()
+            for name in ("runner-output.json", "result.json")
+        }
+        for name in ("receipt.json", "terminal.json"):
+            control.documents[root+name] = qa.canonical(parent)+b"\n"
+        def resume():
+            return qa._load_fdm_grid_resume_evidence(
+                control, attempt, selected=ROOT, current=current, identity=identity,
+                frontend_id="frontend-1", frontend_volume="frontend-state",
+                public_url="http://127.0.0.1:3242", browser_url="http://frontend:8080",
+                expected_sources=sources)
+        resume()
+        for name in ("runner-output.json", "result.json"):
+            original = control.documents[root+name]
+            control.documents[root+name] += b" "
+            with self.subTest(name=name), self.assertRaisesRegex(qa.BuildControlError, "retained"):
+                resume()
+            control.documents[root+name] = original
 
     def test_fdm_grid_resume_requires_one_pinned_failed_no_solve_parent_and_consumes_it_once(self):
         qa = self.qa
@@ -5501,6 +5872,19 @@ for(const mutate of [x=>x.prior_report.command_attempt_count=1,
         javascript = r"""
 import assert from 'node:assert/strict';
 const runner = await import(process.argv[1]);
+const origin = "http://127.0.0.1:3242";
+const admitted = (path) => runner.studyStageReloadTarget(new URL(path, origin), origin, "id:a", "run:2");
+const base = "/session/id%3Aa~p22-three-relax-stages/3dview";
+assert(admitted(base + "/nodes/model%3Astudy?context=study&run=run%3A2"));
+assert(admitted(base + "/objects/film/material?tab=magnetic&section=a&section=b"));
+assert(!admitted(base + "/nodes/invalid/node"));
+assert(!admitted(base + "/objects/%FE"));
+assert(!admitted(base + "?tab=one&tab=two"));
+assert(!admitted(base + "?port=8090"));
+assert(!admitted(base + "?run=run%3A1"));
+assert(!admitted(base + "?run=run%3A2&run=run%3A2"));
+assert(!admitted(base.replace("id%3Aa", "id%3Ab")));
+assert(!admitted("http://127.0.0.1:3243" + base));
 assert.deepEqual(runner.studyStageCommandForMode('stage-b'), {
   kind: 'relax', target: {kind:'stage_id', stage_id:'relax-b'},
   initial_state: {kind:'default_for_target'},
@@ -5766,6 +6150,51 @@ class TerminalFooterSampleClockTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.qa._validate_terminal_footer_sample_step(self.sample(label), "0")
 
+    def test_reload_without_query_skips_strict_parser_on_older_guest_python(self):
+        with patch.object(self.qa, "parse_qs", side_effect=ValueError("empty query")) as parse:
+            self.assertTrue(self.qa._session_reload_target("/session/s~ring/script", "s", "r"))
+            parse.assert_not_called()
+            self.assertFalse(self.qa._session_reload_target("/session/s~ring/script?", "s", "r"))
+            self.assertFalse(self.qa._session_reload_target("/session/s~ring/script?malformed", "s", "r"))
+            parse.assert_called_once()
+
+    def test_reload_binds_the_complete_workspace_address_to_the_observed_session_and_run(self):
+        qa = self.qa
+        origin = "http://127.0.0.1:3242"
+        session = {"session_id": "s:α~1"}
+        api = {**session, "run_id": "r:2"}
+
+        def verify(path, final=None):
+            proof = {
+                "schema": qa.TERMINAL_TELEMETRY_RESULT_SCHEMA, "state": "passed",
+                "reload": {"method": "page.reload", "response_status": 200, "path": path, "count": 1},
+                "before_reload": {}, "after_reload": {}, "api_identity_preserved": True,
+                "prohibited_mutations": [], "non_mutating_client_ack_requests": 0,
+                "api_observation_methods": ["GET"] * 6, "energy_format": qa.TERMINAL_TELEMETRY_ENERGY_FORMAT,
+            }
+            # Isolate the document check from the independent API, canvas and footer proof.
+            with patch.object(qa, "_validate_terminal_telemetry_snapshot", return_value=api):
+                qa._validate_terminal_telemetry(proof, session, public_url=origin, document_url=final or origin + path)
+
+        base = "/session/s%3A%CE%B1~1~ring/"
+        selected = base + "3dview/objects/disk/material?context=materials&section=a&section=b&hide=left&hide=bottom"
+        for path in ("/", "/workspace", "/session/ring", "/session/s%3A%CE%B1~1", selected,
+                     base + "2dview/airbox/mesh?dock=logs",
+                     base + "script", base + "analyze", base + "live-charts/nodes/results%3Aenergy?run=r%3A2"):
+            with self.subTest(path=path):
+                verify(path)
+        for bad in ("/session/another~ring/3dview", "/session/other%3Aid", "/workspace?dock=logs", "/session/ring?tab=grid",
+                    base + "unknown", base + "3dview/nodes", base + "3dview/nodes/a/b",
+                    base + "3dview/objects/%2e%2e", base + "3dview/nodes/%FE", base + "3dview#fragment",
+                    base + "script?", base + "analyze?run", base + "analyze?run=",
+                    base + "3dview?port=8090", base + "3dview?run=other",
+                    base + "3dview/nodes/results?run=r%3A2&run=other", base + "3dview?tab=a&tab=b"):
+            with self.subTest(path=bad), self.assertRaises(qa.BuildControlError):
+                verify(bad)
+        for changed in ("http://127.0.0.1:3243" + selected, origin + selected.split("?")[0]):
+            with self.subTest(final=changed), self.assertRaises(qa.BuildControlError):
+                verify(selected, changed)
+
     def test_rejects_solver_clock_in_place_of_authoritative_scalar_sample(self):
         for sample in (self.sample("Solver step"), self.sample("Sample step", "17,767")):
             with self.subTest(sample=sample):
@@ -5786,6 +6215,109 @@ class TerminalFooterSampleClockTests(unittest.TestCase):
         sample["title"] = "Sample step: 0 steps\nLatest step\nSession summary"
         with self.assertRaises(self.qa.BuildControlError):
             self.qa._validate_terminal_footer_sample_step(sample, "0")
+
+
+class MagneticReviewPreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.qa = _load_qa_module()
+
+    def config(self, directory):
+        path = Path(directory) / "private.json"
+        value = {"session_id": "slot-1", "baseline_session_id": "original", "run_id": "run-1",
+                 "object_id": "nanotrack", "confirm_write_to_slot": "slot-1",
+                 "scope": "session=slot-1&epoch=slot-1%401&request_scope_epoch=api%3A1"}
+        path.write_text(json.dumps(value))
+        path.chmod(0o640)
+        return path, value
+
+    def read_config(self, path, *, gid=None):
+        # The managed QA image runs as a reserved service group. Model only
+        # the caller's host group. Exercise real open, mode, owner and data checks.
+        qa = self.qa
+        if gid is None and path.stat().st_gid not in (0, 65532):
+            return qa._read_magnetic_review_config(path)
+        import stat
+        fstat = qa.os.fstat
+
+        def host_group(fd):
+            fields = list(fstat(fd))
+            fields[stat.ST_GID] = 1000 if gid is None else gid
+            return qa.os.stat_result(fields)
+
+        with patch.object(qa.os, "fstat", side_effect=host_group):
+            return qa._read_magnetic_review_config(path)
+
+    def test_reserved_host_groups_are_never_admitted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.config(directory)
+            for gid in (0, 65532):
+                with self.subTest(gid=gid), self.assertRaises(self.qa.BuildControlError):
+                    self.read_config(path, gid=gid)
+
+    def test_private_config_and_no_identity_in_compose_environment(self):
+        qa = self.qa
+        with tempfile.TemporaryDirectory() as directory:
+            path, value = self.config(directory)
+            config = self.read_config(path)
+            self.assertEqual(config["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertNotIn(value["scope"], json.dumps(config["identity_hashes"]))
+            identity = {"project_name": "fullmag-worktree-test", "project_id": "fullmag",
+                        "worktree_id": "test", "checkout_kind": "worktree", "network_name": "test_default"}
+            with patch.object(qa, "_script_bind_groups", return_value=[]):
+                doc = qa._compose_document(Path(directory), identity, "image", "frontend-volume", 3197, 180,
+                                           canvas_only=None, magnetic_review_config=config)
+            service = doc["services"]["browser-qa"]
+            self.assertEqual(service["command"], ["node",
+                "/state/development/workspace/apps/control-room/scripts/prepare-magnetic-texture-review.mjs"])
+            self.assertIn("CONTROL_ROOM_MAGNETIC_REVIEW_CONFIG_SHA256", service["environment"])
+            self.assertNotIn(value["scope"], json.dumps(doc))
+            self.assertTrue(any(v.get("target") == qa.MAGNETIC_REVIEW_CONFIG_TARGET and v.get("read_only")
+                                for v in service["volumes"]))
+            self.assertEqual(service["logging"]["driver"], "none")
+            path.chmod(0o644)
+            with self.assertRaises(qa.BuildControlError):
+                self.read_config(path)
+
+    def test_bad_scope_slot_symlink_and_other_scenarios_fail_closed(self):
+        qa = self.qa
+        with tempfile.TemporaryDirectory() as directory:
+            path, value = self.config(directory)
+            link = Path(directory) / "link"
+            link.symlink_to(path)
+            with self.assertRaises(qa.BuildControlError):
+                qa._read_magnetic_review_config(link)
+            for change in ({"confirm_write_to_slot": "original"}, {"scope": "session=other&epoch=a&request_scope_epoch=b"},
+                           {"baseline_session_id": "slot-1"}, {"extra": "secret"}):
+                path.write_text(json.dumps({**value, **change}))
+                with self.assertRaises(qa.BuildControlError):
+                    self.read_config(path)
+        qa._review_mode_exclusive()
+        for change in ({"canvas_only": False}, {"magnetic_object_id": "x"}, {"study_stage_rerun": "study"},
+                       {"saved_playback_item_id": "1"}, {"woodpile": True}):
+            with self.assertRaises(qa.BuildControlError):
+                qa._review_mode_exclusive(**change)
+
+    def test_result_binds_new_job_and_unchanged_run(self):
+        qa = self.qa
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.config(directory)
+            config = self.read_config(path)
+            payload = {"schema": qa.MAGNETIC_REVIEW_SCHEMA, "state": "passed", "scenario": "magnetic-review-prepare",
+                       "public_url": "http://127.0.0.1:3197", "probe_url": "http://frontend:8080",
+                       "config_sha256": config["sha256"], **config["identity_hashes"],
+                       "job_sha256": "a"*64, "result_sha256": "b"*64, "source_sha256": "c"*64,
+                       "definition_sha256": {"analysis.magnetic-textures." + s + ".v1": digit*64 for s, digit in
+                                             zip(("analysis-recipe", "track-corrections", "workspace-settings"), "def")},
+                       "initial_scene_revision": 8, "final_scene_revision": 11, "track_count": 1,
+                       "job_cache_hit": False, "run_unchanged": True, "default_session_unchanged": True,
+                       "playwright_version": qa.PLAYWRIGHT_VERSION, "browser_gpu_mode": "swiftshader-webgl-requested"}
+            parse = lambda value: qa._parse_magnetic_review_result(json.dumps(value).encode(),
+                                payload["public_url"], payload["probe_url"], config)
+            self.assertEqual(parse(payload), payload)
+            for change in ({"run_sha256": "0"*64}, {"job_cache_hit": True}, {"run_unchanged": False},
+                           {"final_scene_revision": 8}, {"final_scene_revision": 12}, {"definition_sha256": {}}, {"secret": "value"}):
+                with self.assertRaises(qa.BuildControlError):
+                    parse({**payload, **change})
 
 
 if __name__ == "__main__":

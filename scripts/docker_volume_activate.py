@@ -25,6 +25,7 @@ import time
 import uuid
 
 import fullmag_storage as storage
+from docker_engine_inventory import EngineError, managed_engine
 from docker_build_control import (
     BuildControl,
     BuildControlError,
@@ -283,11 +284,9 @@ print(json.dumps(result, sort_keys=True), flush=True)
 
 
 def _docker_text(*args: str, timeout: int = 90, combined: bool = False) -> str:
-    result = docker_capture(*args, timeout=timeout)
-    payload = result.stdout
-    if combined:
-        payload += result.stderr
-    return payload.decode("utf-8", "replace")
+    # Activation and restart must prove the same effective Podman subpaths.
+    from docker_volume_dev import docker_text
+    return docker_text(*args, timeout=timeout, combined=combined)
 
 
 def _helper_error_type(startup_helper):
@@ -1846,6 +1845,7 @@ def _resume_retained_retirement(
     )
 
 
+@managed_engine
 def activate(args: argparse.Namespace) -> dict[str, object]:
     from docker_dev import _compose_identity, _select_source
     from docker_dev_host import require_host
@@ -2110,7 +2110,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         activate(args)
-    except (BuildControlError, OSError, ValueError) as error:
+    except (BuildControlError, EngineError, OSError, ValueError) as error:
         print(f"docker-dev-script: {error}", file=sys.stderr)
         return 2
     return 0

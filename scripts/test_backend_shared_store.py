@@ -20,7 +20,7 @@ def payload(root, data=b"binary"):
     path = root / "bin" / "worker"
     path.write_bytes(data)
     path.chmod(0o755)
-    return {"state": "succeeded", "artifacts": [{"path": "bin/worker",
+    return {"state": "succeeded", "operation": "direct-compose-build", "artifacts": [{"path": "bin/worker",
         "size": len(data), "mode": "100755", "sha256": hashlib.sha256(data).hexdigest()}]}
 
 
@@ -46,6 +46,66 @@ def hold_claim(root, ready):
 
 
 class SharedStoreTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux descriptor and mount contracts")
+    def test_fifty_retirements_keep_one_pinned_publisher_and_no_unaccounted_payload(self):
+        import backend_group_retirement as retirement
+        import backend_storage_inventory as inventory
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            archive, root = base / "control", base / "store"
+            archive.mkdir()
+            root.mkdir()
+            store = shared.Store(root)
+
+            def publish(group, identity):
+                with store.claim(identity) as entry:
+                    receipt = payload(group, identity["source"].encode() * 2048)
+                    receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                                 "inputs": identity, "reuse": "publisher"}
+                    entry.publish(group, receipt)
+
+            pinned = {"source": "active"}
+            neighbor = root / "groups" / ("a" * 64)
+            publish(neighbor, pinned)
+            original = neighbor / "bin/worker"
+            inode = original.stat().st_ino
+            store.collect(max_entries=0, bounded=True)
+            stable = inventory.scan_tree(root)
+            for cycle in range(50):
+                key = f"{cycle:064x}"
+                group = root / "groups" / key
+                marker = group / retirement.MARKER
+                marker.parent.mkdir(parents=True)
+                marker.write_text(json.dumps(dict(schema="fullmag.backend-build-cache-owner.v2",
+                    state="owned", unit_key=key, owner_id=key, role="package",
+                    volume_name="packages", uid=65532, gid=65532)))
+                publish(group, {"source": str(cycle)})
+                rollback = group / ".development/backups/old"
+                rollback.mkdir(parents=True)
+                with store.claim(pinned) as entry:
+                    entry.restore(rollback, entry.lookup_exact())
+                    self.assertTrue(original.samefile(rollback / "bin/worker"))
+                result = store.collect(max_entries=0, bounded=True)
+                self.assertEqual(len(result["indexed"]), 1)
+                with store.claim(pinned):
+                    retired = retirement.retire(root, [key], "packages", archive)
+                    self.assertEqual(retired["groups"][0]["state"], "removed")
+                collected = store.collect(max_entries=0, bounded=True)
+                self.assertEqual(collected["released_references"], result["indexed"])
+                self.assertEqual(collected["staging_retained"], [])
+                self.assertEqual(original.stat().st_ino, inode)
+                self.assertEqual(original.read_bytes(), b"active" * 2048)
+                scan = inventory.scan_tree(root)
+                self.assertEqual(scan["quality"], "stable")
+                self.assertEqual(set(scan["groups"]), {neighbor.name})
+                self.assertEqual(scan["unknown_bytes"], 0)
+                # Empty v1 lock inodes and protected retirement records are
+                # deliberately kept and must be counted separately.
+                self.assertEqual(scan["allocated_unique_bytes"], stable["allocated_unique_bytes"])
+                self.assertEqual(scan["inode_count"], stable["inode_count"] + cycle + 1)
+                self.assertEqual(len(list(archive.iterdir())), cycle + 1)
+
     def test_equal_inputs_share_files_and_have_single_writer(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -90,6 +150,174 @@ class SharedStoreTests(unittest.TestCase):
             self.assertEqual((restored / "bin/worker").read_bytes(), b"binary")
             self.assertEqual((candidate / "bin/worker").stat().st_nlink, 2)
 
+    def test_disabling_reference_index_preserves_v1_limits_and_existing_proofs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            a, b = {"source": "a"}, {"source": "b"}
+            for identity in (a, b):
+                group = root / identity["source"]
+                with store.claim(identity) as entry:
+                    receipt = payload(group)
+                    receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                                 "inputs": identity, "reuse": "publisher"}
+                    entry.publish(group, receipt)
+            self.assertEqual(store.collect(max_entries=1, bounded=True)["indexed"], [shared.key_for(a)])
+            legacy = shared.Store(root, reference_index=False)
+            with legacy.claim(a) as entry:
+                self.assertIsNone(entry.lookup_exact())
+            with legacy.claim(b) as entry:
+                self.assertIsNotNone(entry.lookup_exact())
+            result = legacy.collect(max_entries=0, bounded=True)
+            self.assertEqual(result["evicted"], [shared.key_for(b)])
+            self.assertEqual(result["indexed"], [])
+            with store.claim(a) as entry:
+                self.assertIsNotNone(entry.lookup_exact())
+            for name in ("a", "b"):
+                self.assertEqual((root / name / "bin/worker").read_bytes(), b"binary")
+
+    def test_managed_eviction_preserves_exact_lookup_without_copy_or_group_access(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            a, b = {"source": "a"}, {"source": "b"}
+            for identity in (a, b):
+                group = root / identity["source"]
+                with store.claim(identity) as entry:
+                    receipt = payload(group)
+                    receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                                 "inputs": identity, "reuse": "publisher"}
+                    entry.publish(group, receipt)
+            original = root / "a/bin/worker"
+            links = original.stat().st_nlink
+            result = store.collect(max_entries=1, bounded=True)
+            self.assertEqual(result["indexed"], [shared.key_for(a)])
+            self.assertEqual(original.stat().st_nlink, links)
+            self.assertFalse((root / "artifacts" / shared.key_for(a)).exists())
+            with store.claim(a) as entry:
+                self.assertIsNone(entry.read())
+                restored = root / "new"
+                restored.mkdir()
+                entry.restore(restored, entry.lookup_exact())
+                self.assertTrue(original.samefile(restored / "bin/worker"))
+                with self.assertRaises(shared.StoreBusy):
+                    store.collect(bounded=True)
+            original.unlink()
+            self.assertFalse(store.collect(bounded=True)["released_references"])
+            (restored / "bin/worker").unlink()
+            self.assertEqual(store.collect(bounded=True)["released_references"], [shared.key_for(a)])
+            with store.claim(a) as entry:
+                self.assertIsNone(entry.lookup_exact())
+
+    def test_bounded_gc_prefers_unlinked_payload_and_hashes_only_evictions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            for name in ("pinned", "free"):
+                with store.claim({"source": name}) as entry:
+                    entry.publish(root / name, payload(root / name))
+            (root / "free/bin/worker").unlink()
+            with patch.object(shared, "_verify", wraps=shared._verify) as verify:
+                store.collect(bounded=True)
+                verify.assert_not_called()
+                result = store.collect(max_entries=1, bounded=True)
+                self.assertEqual(result["evicted"], [entry.key])
+                self.assertEqual(verify.call_count, 1)
+            self.assertEqual((root / "pinned/bin/worker").stat().st_nlink, 2)
+
+    def test_preview_yields_to_an_active_reader_before_any_scan(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = shared.Store(root)
+            with store.claim({"source": "active"}), patch.object(shared, "_gc_stamp") as scan:
+                with self.assertRaises(shared.StoreBusy):
+                    store.collect(bounded=True, preview=True)
+                scan.assert_not_called()
+
+    def test_short_gc_fence_does_not_incur_a_full_backoff_on_first_contention(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = shared.Store(root)
+            fence = shared.locked(Path(root) / ".gc.lock", timeout=0)
+            fence.__enter__()
+            with patch.object(shared.time, "sleep", side_effect=lambda delay: fence.__exit__(None, None, None)) as sleep:
+                with store.claim({"source": "same"}, timeout=2):
+                    pass
+                self.assertLessEqual(sleep.call_args.args[0], 0.005)
+
+    def test_preview_verifies_candidates_without_creating_an_index_or_detaching(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            for i in range(3):
+                with store.claim({"source": str(i)}) as entry:
+                    entry.publish(root / str(i), payload(root / str(i)))
+            def snapshot():
+                return {p.relative_to(root): (p.stat().st_ino, p.stat().st_nlink, p.stat().st_ctime_ns)
+                        for p in root.rglob("*")}
+            before = snapshot()
+            with patch.object(shared, "_verify", wraps=shared._verify) as verify:
+                result = store.collect(max_entries=0, bounded=True, preview=True)
+                self.assertEqual(verify.call_count, shared.GC_BATCH)
+            self.assertEqual(snapshot(), before)
+            self.assertEqual(result["state"], "no-op")
+            self.assertEqual(result["evicted"], [])
+            self.assertEqual(result["released_references"], [])
+            self.assertEqual(result["cache_logical_bytes"], 3 * len(b"binary"))
+            self.assertTrue(result["preview"]["more"])
+            applied = store.collect(max_entries=0, bounded=True)
+            self.assertEqual(result["preview"]["evictions"], applied["evicted"])
+            self.assertEqual(result["preview"]["remaining_bytes"], applied["cache_logical_bytes"])
+
+    def test_preview_never_initializes_an_absent_store_or_missing_lock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(FileNotFoundError):
+                shared.Store(root, existing_only=True)
+            self.assertEqual(list(root.iterdir()), [])
+            shared.Store(root)
+            with self.assertRaises(FileNotFoundError):
+                shared.Store(root, existing_only=True).collect(bounded=True, preview=True)
+            self.assertFalse((root / ".gc.lock").exists())
+            self.assertFalse((root / "maintenance-v1").exists())
+
+    def test_preview_preserves_a_releasable_reference(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            identity = {"source": "a"}
+            with store.claim(identity) as entry:
+                receipt = payload(root / "a")
+                receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                             "inputs": identity, "reuse": "publisher"}
+                entry.publish(root / "a", receipt)
+            result = store.collect(max_entries=0, bounded=True, preview=True)
+            self.assertEqual(result["preview"]["index"], [entry.key])
+            self.assertEqual(result["indexed"], [])
+            store.collect(max_entries=0, bounded=True)
+            (root / "a/bin/worker").unlink()
+            observed = store.collect(bounded=True, preview=True)
+            self.assertEqual(observed["preview"]["releases"], [entry.key])
+            self.assertEqual(observed["released_references"], [])
+            with store.claim(identity) as claimed:
+                self.assertIsNotNone(claimed.lookup_exact())
+
+    def test_bounded_gc_defers_more_than_one_batch_and_checks_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            for i in range(3):
+                with store.claim({"source": str(i)}) as entry:
+                    entry.publish(root / str(i), payload(root / str(i)))
+            result = store.collect(max_entries=0, bounded=True)
+            self.assertEqual(result["state"], "deferred-busy")
+            self.assertEqual(len(result["evicted"]), 2)
+            result = store.collect(max_entries=0, bounded=True)
+            self.assertEqual(len(result["evicted"]), 1)
+            with store.claim({"source": "x"}) as entry:
+                entry.publish(root / "final", payload(root / "final"))
+                (entry.path / "foreign").touch()
+            with self.assertRaises(shared.StoreError):
+                store.collect(bounded=True)
+
     def test_gc_refuses_active_publishers_without_deleting(self):
         with tempfile.TemporaryDirectory() as temporary:
             store = shared.Store(temporary)
@@ -105,7 +333,7 @@ class SharedStoreTests(unittest.TestCase):
                 entry.publish(root / "group", payload(root / "group"))
             original_verify = shared._verify
             original_rename = shared.os.rename
-            original_rmtree = shared.shutil.rmtree
+            original_purge = shared._purge_gc
             observations = []
 
             def verify(*args, **kwargs):
@@ -121,15 +349,15 @@ class SharedStoreTests(unittest.TestCase):
                 observations.append("detach")
                 return original_rename(*args)
 
-            def remove(*args):
+            def remove(*args, **kwargs):
                 with self.assertRaises(shared.StoreBusy):
                     with store.claim({"source": "a"}, timeout=0):
                         pass
                 observations.append("unlink")
-                return original_rmtree(*args)
+                return original_purge(*args, **kwargs)
 
             with patch.object(shared, "_verify", verify), patch.object(shared.os, "rename", rename), \
-                    patch.object(shared.shutil, "rmtree", remove):
+                    patch.object(shared, "_purge_gc", remove):
                 self.assertEqual(store.collect()["evicted"], [])
                 self.assertEqual(store.collect(max_entries=0)["evicted"], [entry.key])
             self.assertEqual(observations, ["hash", "hash", "detach", "unlink"])
@@ -232,7 +460,7 @@ class SharedStoreTests(unittest.TestCase):
             receipt = payload(ready)
             with store.claim({"source": "a"}) as entry:
                 entry.publish(ready, receipt)
-            original_rmtree = shared.shutil.rmtree
+            original_purge = shared._purge_gc
             original_sync = shared.fsync_dir
             synced = []
 
@@ -243,19 +471,20 @@ class SharedStoreTests(unittest.TestCase):
                 synced.append(directory)
                 return original_sync(directory)
 
-            def remove(retired):
-                self.assertEqual(synced, [root / "artifacts", root / "staging"])
+            def remove(base, intent, **kwargs):
+                retired = root / "staging" / intent["retired"]
+                self.assertEqual(synced, [root / "maintenance-v1", root / "artifacts", root / "staging"])
                 self.assertTrue((ready / "bin/worker").samefile(retired / "bin/worker"))
                 # A legacy recovery hashes the same inode and checks ctime.
                 # It must start after the last GC hardlink is unlinked.
                 with self.assertRaises(shared.StoreBusy):
                     with store.claim({"source": "a"}, timeout=0):
                         pass
-                return original_rmtree(retired)
+                return original_purge(base, intent, **kwargs)
 
-            with patch.object(shared, "fsync_dir", sync), patch.object(shared.shutil, "rmtree", remove):
+            with patch.object(shared, "fsync_dir", sync), patch.object(shared, "_purge_gc", remove):
                 self.assertEqual(store.collect(max_entries=0)["evicted"], [entry.key])
-            self.assertEqual(synced, [root / "artifacts", root / "staging", root / "staging"])
+            self.assertEqual(synced[-1], root / "maintenance-v1")
             with store.claim({"source": "a"}, timeout=0) as replacement:
                 self.assertIsNone(replacement.read())
                 replacement.publish(ready, receipt)
@@ -318,6 +547,169 @@ class SharedStoreTests(unittest.TestCase):
                         store.collect(max_entries=0)
                     self.assertTrue(entry.path.exists())
 
+    def test_only_single_private_files_may_be_sealed(self):
+        for mode in (0o755, 0o500, 0o4555):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                receipt = payload(root / "group")
+                source = root / "group/bin/worker"
+                source.chmod(mode)
+                os.link(source, root / "foreign")
+                with store.claim({"source": "a"}) as entry, self.assertRaises(shared.StoreError):
+                    entry.publish(root / "group", receipt)
+                self.assertEqual((root / "foreign").stat().st_mode & 0o7777, mode)
+                self.assertIsNone(entry.read())
+
+    def test_republication_never_chmods_a_sealed_inode(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            receipt = payload(root / "group")
+            source = root / "group/bin/worker"
+            source.chmod(0o555)
+            os.link(source, root / "rollback")
+            with store.claim({"source": "a"}) as entry, \
+                    patch.object(os, "chmod", side_effect=AssertionError("chmod")), \
+                    patch.object(os, "fchmod", side_effect=AssertionError("fchmod")):
+                entry.publish(root / "group", receipt)
+                self.assertTrue(source.samefile(entry.path / "bin/worker"))
+                self.assertEqual(entry.read()["receipt"], receipt)
+
+    def test_stable_descriptor_retry_rejects_replaced_or_continuously_changing_inode(self):
+        for action in ("restore-gc", "replace", "mode", "churn"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                record = payload(root)["artifacts"][0]
+                source = root / "bin/worker"
+                source.chmod(0o555)
+                original = shared.hashlib.sha256
+                calls = []
+                def sha256():
+                    calls.append(action)
+                    if action == "churn":
+                        os.link(source, root / f"link{len(calls)}")
+                    elif action == "restore-gc":
+                        if len(calls) == 1:
+                            os.link(source, root / "restore")
+                        elif len(calls) == 2:
+                            (root / "restore").unlink()
+                    elif action == "mode":
+                        source.chmod(0o500)
+                    else:
+                        replacement = root / "replacement"
+                        replacement.write_bytes(b"binary")
+                        replacement.chmod(0o555)
+                        os.replace(replacement, source)
+                    return original()
+                with patch.object(shared.hashlib, "sha256", side_effect=sha256):
+                    if action == "restore-gc":
+                        shared._verify(source, record, sealed=True)
+                        self.assertEqual(len(calls), 3)
+                    else:
+                        with self.assertRaises(shared.StoreError):
+                            shared._verify(source, record, sealed=True)
+                        self.assertLessEqual(len(calls), 3)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "Linux publisher crash recovery")
+    def test_interrupted_links_resume_only_the_pinned_generation(self):
+        for fault in ("none", "foreign", "substituted", "other-group", "manifest", "same-stage-copy"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                receipt = payload(root / "group")
+                identity = {"source": "a"}
+                link = os.link
+
+                def interrupt(*args, **kwargs):
+                    link(*args, **kwargs)
+                    if "dst_dir_fd" not in kwargs:
+                        os._exit(73)
+
+                child = os.fork()
+                if child == 0:
+                    try:
+                        with store.claim(identity) as entry, patch.object(os, "link", interrupt):
+                            entry.publish(root / "group", receipt)
+                    finally:
+                        os._exit(74)
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 73)
+                stage, = (root / "staging").iterdir()
+                worker = stage / "bin/worker"
+                self.assertTrue(worker.samefile(root / "group/bin/worker"))
+                with self.assertRaisesRegex(shared.StoreError, "staging"):
+                    store.collect(max_entries=0, bounded=True)
+                candidate = root / "group"
+                if fault == "foreign":
+                    (stage / "bin/foreign").write_bytes(b"keep")
+                elif fault == "substituted":
+                    worker.unlink()
+                    worker.write_bytes(b"binary")
+                    worker.chmod(0o555)
+                elif fault == "other-group":
+                    candidate = root / "other"
+                    payload(candidate)
+                elif fault == "manifest":
+                    (stage / "manifest.json").write_bytes(b"{}")
+                elif fault == "same-stage-copy":
+                    stage.rename(root / "saved")
+                    stage.mkdir(mode=0o700)
+                    for item in (root / "saved").iterdir():
+                        item.rename(stage / item.name)
+                with store.claim(identity) as entry:
+                    self.assertIsNone(entry.read())
+                    if fault == "none":
+                        entry.publish(candidate, receipt)
+                        self.assertEqual(entry.read()["receipt"], receipt)
+                        self.assertEqual(list((root / "staging").iterdir()), [])
+                    else:
+                        with self.assertRaises(shared.StoreError):
+                            entry.publish(candidate, receipt)
+                        self.assertTrue(stage.is_dir())
+                        self.assertIsNone(entry.read())
+                        self.assertEqual(worker.read_bytes(), b"binary")
+                        if fault == "foreign":
+                            self.assertEqual((stage / "bin/foreign").read_bytes(), b"keep")
+                if fault == "none":
+                    self.assertEqual(len(store.collect(max_entries=0, bounded=True)["evicted"]), 1)
+                self.assertEqual((root / "group/bin/worker").read_bytes(), b"binary")
+
+    def test_anonymous_manifest_retry_and_prebuild_rejection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            receipt = payload(root / "group")
+            with store.claim({"source": "a"}) as entry:
+                with self.assertRaises(shared.StoreError):
+                    entry.publish(root / "group", dict(receipt, huge="x" * 8 * 1024**2))
+                self.assertEqual(list((root / "staging").iterdir()), [])
+                with patch.object(os, "link", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                    entry.publish(root / "group", receipt)
+                stage, = (root / "staging").iterdir()
+                self.assertEqual(list(stage.iterdir()), [])
+                with self.assertRaisesRegex(shared.StoreError, "original ready producer"):
+                    entry.require_publication_slot()
+                entry.publish(root / "group", receipt)
+                self.assertEqual(entry.read()["receipt"], receipt)
+                entry.require_publication_slot()
+
+    def test_failed_publication_keeps_unknown_siblings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            receipt = payload(root / "group")
+
+            def reject(stage, target):
+                (stage / "bin/keep").write_bytes(b"unowned")
+                raise OSError("disk full")
+
+            with store.claim({"source": "a"}) as entry, patch.object(os, "rename", reject):
+                with self.assertRaises((OSError, shared.StoreError)):
+                    entry.publish(root / "group", receipt)
+                self.assertIsNone(entry.read())
+                stage, = (root / "staging").iterdir()
+                self.assertEqual((stage / "bin/keep").read_bytes(), b"unowned")
+
     def test_interrupted_publish_never_exposes_partial_entry(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -331,6 +723,136 @@ class SharedStoreTests(unittest.TestCase):
                 self.assertEqual(list((root / "staging").iterdir()), [])
                 self.assertEqual((root / "group/bin/worker").read_bytes(), b"binary")
 
+    def test_interrupted_journal_publish_retries_only_verified_pending_intent(self):
+        for fault in ("valid", "corrupt", "moved", "unknown-staging"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                with store.claim({"source": "a"}) as entry:
+                    entry.publish(root / "group", payload(root / "group"))
+                pid = os.fork()
+                if not pid:
+                    with patch.object(os, "replace", side_effect=lambda *args: os._exit(73)):
+                        store.collect(max_entries=0, bounded=True)
+                    os._exit(74)
+                self.assertEqual(os.waitpid(pid, 0)[1], 73 << 8)
+                pending = shared._intent_path(root).with_suffix(".pending")
+                self.assertTrue(pending.is_file())
+                if fault == "corrupt":
+                    pending.write_bytes(b"{}")
+                elif fault == "moved":
+                    entry.path.rename(root / "held")
+                elif fault == "unknown-staging":
+                    (root / "staging" / "unknown").touch()
+                if fault == "valid":
+                    with self.assertRaises(shared.StoreBusy):
+                        store.collect(max_entries=0, bounded=True, preview=True)
+                    self.assertTrue(pending.is_file())
+                    self.assertEqual(store.collect(max_entries=0, bounded=True)["evicted"], [entry.key])
+                    self.assertFalse(pending.exists())
+                else:
+                    with self.assertRaises(shared.StoreError):
+                        store.collect(max_entries=0, bounded=True)
+                    self.assertTrue(pending.exists())
+                self.assertEqual((root / "group/bin/worker").read_bytes(), b"binary")
+
+    def test_gc_reuses_only_live_verified_ctime_and_rejects_late_payload_changes(self):
+        import backend_group_retirement as retirement
+        for change in (False, True):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                with store.claim({"source": "a"}) as entry:
+                    entry.publish(root / "group", payload(root / "group"))
+                original = os.rename
+                def rename(path, retired):
+                    original(path, retired)
+                    if change:
+                        path = retired / "bin/worker"
+                        before = path.stat()
+                        path.chmod(0o755)
+                        path.write_bytes(b"broken")
+                        path.chmod(0o555)
+                        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                with patch.object(os, "rename", side_effect=rename), patch.object(
+                        retirement, "_file_digest", wraps=retirement._file_digest) as hashed:
+                    if change:
+                        with self.assertRaises(shared.StoreError):
+                            store.collect(max_entries=0, bounded=True)
+                        self.assertTrue(hashed.called)
+                    else:
+                        self.assertEqual(store.collect(max_entries=0, bounded=True)["evicted"], [entry.key])
+                        hashed.assert_not_called()
+
+    def test_explicit_producer_operation_is_required_for_shared_lookup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            with store.claim({"source": "a"}) as entry:
+                receipt = payload(root / "group")
+                receipt.pop("operation", None)
+                receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                             "inputs": entry.identity, "reuse": "publisher"}
+                entry.publish(root / "group", receipt)
+                with self.assertRaisesRegex(shared.StoreError, "publisher"):
+                    entry.lookup_exact()
+
+    def test_interrupted_gc_resumes_only_its_original_detached_entries(self):
+        for fault in ("after-rename", "after-unlink", "new-file", "replacement", "tampered-intent"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                receipt = payload(root / "group")
+                with store.claim({"source": "a"}) as entry:
+                    entry.publish(root / "group", receipt)
+                pid = os.fork()
+                if not pid:
+                    unlink = os.unlink
+                    rename = os.rename
+
+                    def detach(*args, **kw):
+                        rename(*args, **kw)
+                        if fault == "after-rename":
+                            os._exit(73)
+
+                    def interrupt(*args, **kw):
+                        unlink(*args, **kw)
+                        os._exit(73)
+
+                    with patch.object(os, "rename", detach), patch.object(os, "unlink", interrupt):
+                        store.collect(max_entries=0, bounded=True)
+                    os._exit(74)
+                self.assertEqual(os.waitpid(pid, 0)[1], 73 << 8)
+                retired, = (root / "staging").iterdir()
+                if fault == "new-file":
+                    (retired / "keep").write_text("unowned")
+                if fault == "replacement":
+                    retired.rename(root / "old")
+                    retired.mkdir()
+                if fault == "tampered-intent":
+                    (root / "maintenance-v1/gc-detach-v1.json").write_text("{}")
+                if fault in ("new-file", "replacement", "tampered-intent"):
+                    with self.assertRaises(shared.StoreError):
+                        store.collect(max_entries=0, bounded=True)
+                    self.assertTrue(retired.exists())
+                else:
+                    with self.assertRaises(shared.StoreBusy):
+                        store.collect(max_entries=0, bounded=True, preview=True)
+                    self.assertTrue(retired.exists())
+                    self.assertEqual(store.collect(max_entries=0, bounded=True)["staging_retained"], [])
+                    self.assertEqual(store.collect(max_entries=0, bounded=True)["evicted"], [])
+                self.assertEqual((root / "group/bin/worker").read_bytes(), b"binary")
+
+    def test_unknown_staging_blocks_before_any_gc_mutation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            foreign = root / "staging/evicted-unowned"
+            foreign.mkdir()
+            with self.assertRaises(shared.StoreError):
+                store.collect(max_entries=0, bounded=True)
+            self.assertTrue(foreign.is_dir())
+
     def test_interrupted_gc_never_exposes_a_partial_cache_key(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -340,7 +862,7 @@ class SharedStoreTests(unittest.TestCase):
                 entry.publish(root / "group", receipt)
             class SimulatedStop(BaseException):
                 pass
-            with patch.object(shared.shutil, "rmtree", side_effect=SimulatedStop()):
+            with patch.object(shared, "_purge_gc", side_effect=SimulatedStop()):
                 with self.assertRaises(SimulatedStop):
                     store.collect(max_entries=0)
             self.assertFalse(entry.path.exists())

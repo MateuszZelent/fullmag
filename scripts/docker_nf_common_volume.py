@@ -500,6 +500,57 @@ def scientific_identity(binding, run_id, case_key, record, outputs):
         old_runner_job=False, physics_qualified=False)
 
 
+def result_directory(layout, report_id):
+    """Keep immutable raw results separate from disposable DEV run records."""
+    import fullmag_storage as storage
+    require(isinstance(report_id, str) and TOKEN.fullmatch(report_id), "invalid report ID")
+    base = Path(layout["storage_root"])
+    legacy = storage.validate_path(Path(layout["runs_root"])/report_id/"nf-common-volume", base)
+    target = storage.validate_path(base/"results"/layout["worktree_id"]/report_id/"nf-common-volume",
+                                   base/"results")
+    require(not legacy.exists() and not target.exists(), "report output already exists; no blind retry")
+    return target
+
+
+def _read_result(path):
+    if os.name == "nt":
+        from windows_folder_host import read_owned_regular
+    else:
+        from linux_native_host import read_owned_regular
+    return read_owned_regular(path, maximum=8 << 20)
+
+
+def publish_result_receipt(control, operation, scientific, schema):
+    """Pin the retained terminal without exporting build data into user storage."""
+    import fullmag_storage as storage
+    receipt = operation["receipt"]
+    relative = operation["root"] + "/terminal.json"
+    raw = control.read_bytes(relative)
+    require(raw == canonical(receipt) + b"\n" and receipt.get("state") == "succeeded"
+        and receipt.get("phase") == "nf-scientific" and receipt.get("control_volume") == control.volume
+        and receipt.get("compose_project") == control.project and receipt.get("scientific_root") == str(scientific)
+        and receipt.get("physics_qualified") is False
+        and operation["root"] == "nf-scientific/attempts/" + receipt["attempt"],
+        "durable scientific terminal differs")
+    profile = receipt["profile"]
+    require(profile in ("comparison", "fixed-m-iterations-1248"), "unknown scientific profile")
+    diagnostic = profile == "fixed-m-iterations-1248"
+    report = "boris/r0/diagnostic.json" if diagnostic else "comparison/comparison.json"
+    report_sha = digest(_read_result(scientific/report))
+    require(report_sha == receipt["report_sha256"], "scientific report changed after qualification")
+    pointer = dict(schema=schema,
+        state="diagnostic_complete_unqualified" if diagnostic else "raw_comparison_complete_unqualified",
+        control_volume=control.volume, control_terminal=relative, control_volume_path=control.subpath(relative),
+        terminal_sha256=digest(raw), native=receipt["native"], report_path=report,
+        report_sha256=report_sha, comparison_sha256=None if diagnostic else report_sha,
+        profile=profile, physics_qualified=False, torque_comparable=False)
+    path = storage.validate_path(scientific/"receipt.json", scientific)
+    require(not path.exists(), "result receipt already exists")
+    storage.atomic_json(path, pointer)
+    require(json.loads(_read_result(path)) == pointer and control.read_bytes(relative) == raw
+            and digest(_read_result(scientific/report)) == report_sha, "result receipt readback differs")
+
+
 def run(args):
     profile = getattr(args, "profile", "comparison")
     require(profile in ("comparison", "fixed-m-iterations-1248"), "unknown scientific profile")
@@ -512,7 +563,7 @@ def run(args):
     import run_managed_fullmag_nf_common_v2 as fullmag
     from bootstrap_docker_toolchain import read_input
     from docker_dev import _select_source, _compose_identity
-    from docker_dev_host import require_host
+    from docker_dev_host import require_host, validate_linux_mounts
     from docker_volume_activate import _linked_runtime_terminals, _validate_running_group
     from docker_dev_codegen import _backend_documents, _validate_backend, _probe_source, _source_matches
     import docker_backend_volume_cache as cache_owner
@@ -546,8 +597,9 @@ def run(args):
     cache = control.read(retained + "/backend-cache.json")
     cache_owner.validate_container(before, cache)
     storage.initialize_runtime(layout)
-    scientific = storage.validate_path(Path(layout["runs_root"])/args.report_id/"nf-common-volume", Path(layout["runs_root"]))
-    require(not scientific.exists(), "report output already exists; no blind retry")
+    scientific = result_directory(layout, args.report_id)
+    if os.name != "nt":
+        validate_linux_mounts({scientific: "N/F scientific results"})
     with control.operation("nf-scientific", dict(development_attempt=args.attempt, producer_attempt=args.producer_attempt,
         producer_receipt_sha256=args.producer_receipt_sha256, report_id=args.report_id,
         image_id=image, config_sha256=args.config_sha256, backend_id=backend_id, frontend_id=frontend_id,
@@ -643,9 +695,8 @@ def run(args):
             spec["mounts"].append(dict(kind="bind", source=str(scientific), target="/references", readonly=True, subpath=""))
             run_container(control, operation, spec, 4)
         same_backend(before, inspect(backend_id))
-        from windows_folder_host import read_owned_regular
         report_path = scientific/("boris/r0/diagnostic.json" if diagnostic is not None else "comparison/comparison.json")
-        report_raw = read_owned_regular(report_path, maximum=8 << 20)
+        report_raw = _read_result(report_path)
         report = json.loads(report_raw)
         if diagnostic is not None:
             _, diagnostic_probe, expected_report = diagnostic.validate_outputs(scientific/"boris/r0", diagnostic.descriptor(), binding["boris_build_proof"], binding)
@@ -669,14 +720,7 @@ def run(args):
             native=binding, tool_sha256=hashes, public_dsl_sha256=public, physics_qualified=False,
             torque_comparable=False, scientific_root=str(scientific), source_capsule_attribution=False,
             report_sha256=digest(report_raw), profile=profile, comparison_sha256=None if diagnostic is not None else digest(report_raw), family_binding=family)
-    terminal = control.read(operation["root"] + "/terminal.json")
-    require(terminal.get("state") == "succeeded", "durable scientific terminal receipt missing")
-    storage.atomic_json(scientific/"receipt.json", dict(schema=diagnostic.SCHEMA if diagnostic is not None else SCHEMA,
-        state="diagnostic_complete_unqualified" if diagnostic is not None else "raw_comparison_complete_unqualified",
-        control_volume=control.volume, control_terminal=operation["root"] + "/terminal.json",
-        terminal_sha256=digest(canonical(terminal) + b"\n"), native=binding,
-        report_sha256=digest(report_raw), comparison_sha256=None if diagnostic is not None else digest(report_raw),
-        profile=profile, physics_qualified=False, torque_comparable=False))
+    publish_result_receipt(control, operation, scientific, diagnostic.SCHEMA if diagnostic is not None else SCHEMA)
     print(json.dumps(dict(control_root=operation["root"], scientific_root=str(scientific), physics_qualified=False)))
 
 

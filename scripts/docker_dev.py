@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from docker_build_control import BuildControlError
+from docker_engine_inventory import EngineError
 from fullmag_storage import StorageError
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -84,6 +85,11 @@ RUNTIME_IMAGE_CONTEXT_FILES = (
     ("Dockerfile.backend", "docker/all-in-one/Dockerfile.backend"),
     ("Dockerfile.backend.dockerignore", "docker/all-in-one/Dockerfile.backend.dockerignore"),
     ("backend_dev.py", "docker/all-in-one/backend_dev.py"),
+    ("backend_package_metrics.py", "docker/all-in-one/backend_package_metrics.py"),
+    ("backend_package_profile.py", "docker/all-in-one/backend_package_profile.py"),
+    ("backend_package_trial.py", "docker/all-in-one/backend_package_trial.py"),
+    ("backend_package_aliases.py", "docker/all-in-one/backend_package_aliases.py"),
+    ("backend_dev_inputs.py", "docker/all-in-one/backend_dev_inputs.py"),
     ("backend_native_contracts.py", "docker/all-in-one/backend_native_contracts.py"),
     ("backend_source.py", "docker/all-in-one/backend_source.py"),
     ("backend_shared_store.py", "docker/all-in-one/backend_shared_store.py"),
@@ -376,10 +382,12 @@ def _verify_docker_gpu_access(
             # original visibility proof until a new backend is rendered.
             f"    {CUDA_DEVICE_PROBE}"
         )
+    from docker_dev_host import PODMAN_GPU_DEVICE, container_engine
+    device = ("--device", PODMAN_GPU_DEVICE) if container_engine() == "podman" else ("--gpus", "all")
     try:
         _docker_capture(
             "run", "--rm", "--pull", "never", "--network", "none",
-            "--gpus", "all",
+            *device,
             "--read-only", "--user", "65532:65532", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--pids-limit", "64",
             "--memory", "256m",
@@ -2729,8 +2737,17 @@ def _parser() -> argparse.ArgumentParser:
     maintenance.add_argument("--attempt", required=True)
     maintenance.add_argument("--config-sha256", required=True)
     maintenance.add_argument("--source-root", type=Path, required=True)
+    maintenance.add_argument("--initialize-only", action="store_true",
+                             help="prepare maintenance metadata in the existing store without collecting any cache")
     maintenance.add_argument("--max-shared-entries", type=int, default=8)
     maintenance.add_argument("--max-shared-bytes", type=int, default=64 * 1024**3)
+    trial = subparsers.add_parser("measure-package", help="measure a private copy under the pinned DEV group lease")
+    trial.add_argument("--attempt", required=True)
+    trial.add_argument("--config-sha256", required=True)
+    trial.add_argument("--source-root", type=Path, required=True)
+    trial.add_argument("--checkout-probe", action="store_true",
+                       help="pin the selected checkout's three QA measurement modules in the retained backend")
+    trial.add_argument("--profile", required=True, choices=("baseline-v1", "candidate-zlib-v1"))
     idle_restart = subparsers.add_parser("restart-idle-volume", help="Restart the pinned healthy backend only while no session is active")
     idle_restart.add_argument("--attempt", required=True)
     idle_restart.add_argument("--config-sha256", required=True)
@@ -2997,7 +3014,7 @@ def _parser() -> argparse.ArgumentParser:
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                           "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
                                           "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                                          "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"),
+                                          "fem-cudss-poisson-budget", "fdm-distributed-demag-fft", "cpu-mpi"),
                                  help="require an allowlisted native contract before publishing the replacement backend package")
     recreate_volume.add_argument(
         "--helper-source-root", type=Path,
@@ -3036,6 +3053,7 @@ def _parser() -> argparse.ArgumentParser:
                                  help="exact reconciled failure of this same-store recovery bridge")
     recreate_volume.add_argument("--recovery-network-failure-sha256",
                                  help="SHA-256 of that confirmed network failure terminal")
+    recreate_volume.add_argument("--failed-terminal-start-sha256", help="Pin one unpublished terminal restore after a completed removal")
     recreate_volume.add_argument("--completed-recreation-attempt", help="Continue this exact succeeded removal without repeating rm")
     recreate_volume.add_argument("--completed-recreation-sha256", help="SHA-256 of the completed removal terminal receipt")
     recreate_volume.add_argument("--drained-successor-proof", help="Exact control-volume proof of a later successful managed drain")
@@ -3188,7 +3206,7 @@ def _parser() -> argparse.ArgumentParser:
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                           "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
                                           "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                                          "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"),
+                                          "fem-cudss-poisson-budget", "fdm-distributed-demag-fft", "cpu-mpi"),
                              help="qualify the package with this native contract before API startup")
         command.add_argument(
             "--profile", choices=sorted(BUILD_PROFILE_TO_CARGO_PROFILE),
@@ -3328,9 +3346,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.action == "refresh-frontend-volume":
             from docker_volume_dev import refresh_frontend
             refresh_frontend(args)
-        elif args.action == "maintain-cache":
+        elif args.action in ("maintain-cache", "measure-package"):
             from docker_volume_cache_maintenance import maintain
-            maintain(args)
+            return maintain(args)
         elif args.action == "restart-idle-volume":
             from docker_volume_dev import restart_idle
             result = restart_idle(args)
@@ -3470,6 +3488,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise _fail("Choose one terminal observation source")
             if (args.terminal_observation_proof or args.terminal_observation_stop) and any((args.fresh_state, args.recovery_authorization, args.resume_recreation, args.completed_recreation_attempt, args.drained_successor_proof)):
                 raise _fail("Terminal observation requires plain retained recreation without another restore or recovery request")
+            if args.failed_terminal_start_sha256 and not args.completed_recreation_attempt:
+                raise _fail("a failed terminal start requires the exact completed recreation pins")
             if bool(args.completed_recreation_attempt) != bool(args.completed_recreation_sha256):
                 raise _fail("completed recreation requires both attempt and terminal SHA-256")
             if args.completed_recreation_attempt and (args.fresh_state or args.recovery_authorization or args.resume_recreation):
@@ -3563,7 +3583,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             raise _fail(f"unsupported action: {args.action}")
         return 0
-    except (DirectDockerError, BuildControlError, StorageError, ValueError, OSError,
+    except (DirectDockerError, BuildControlError, EngineError, StorageError, ValueError, OSError,
             subprocess.SubprocessError) as error:
         print(f"docker-dev: {error}", file=sys.stderr)
         return 2

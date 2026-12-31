@@ -153,6 +153,8 @@ pub(crate) struct ArtifactPipelineSummary {
     pub scalar_row_writer_wall_time_ns: u64,
     pub field_snapshot_writer_wall_time_ns: u64,
     pub native_field_snapshot_writer_wall_time_ns: u64,
+    /// The study table must use the same time origin as the streamed FEM fields.
+    pub fem_output_clock: Option<FieldScheduleClock>,
     /// Root of stage-autosave artifacts, including the default same-root case.
     /// Finalization after writer drain uses the exact stage identity below.
     pub autosave_root: Option<PathBuf>,
@@ -950,7 +952,24 @@ impl ArtifactPipeline {
                     }
                     _ => None,
                 };
-                StageAutosavePipelineConfig { stage_id: stage_id.clone(), policy, mesh }
+                let target_domains = if policy.format == fullmag_ir::AutosaveFormatIR::Zarr
+                    && !policy.fields.is_empty()
+                {
+                    crate::autosave_zarr::ZarrTargetDomainsPayload::from_problem_and_plan(
+                        problem,
+                        plan,
+                        mesh.as_deref(),
+                    )
+                    .map(Box::new)
+                } else {
+                    None
+                };
+                StageAutosavePipelineConfig {
+                    stage_id: stage_id.clone(),
+                    policy,
+                    mesh,
+                    target_domains,
+                }
             });
         let physics_execution_context =
             crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_plan(
@@ -1246,6 +1265,7 @@ struct StageAutosavePipelineConfig {
     stage_id: String,
     policy: fullmag_ir::StageAutosaveIR,
     mesh: Option<Box<FemMeshPayload>>,
+    target_domains: Option<Box<crate::autosave_zarr::ZarrTargetDomainsPayload>>,
 }
 
 enum StageAutosaveWriter {
@@ -1367,7 +1387,11 @@ impl StageAutosaveRuntime {
         self.writer.update_provenance(provenance)
     }
 
-    fn new(output_dir: &Path, config: StageAutosavePipelineConfig) -> Result<Self, String> {
+    fn new(
+        output_dir: &Path,
+        config: StageAutosavePipelineConfig,
+        fdm_texture_layout: Option<serde_json::Value>,
+    ) -> Result<Self, String> {
         let policy = config.policy;
         let writer = match policy.format {
             fullmag_ir::AutosaveFormatIR::Txt => {
@@ -1376,7 +1400,9 @@ impl StageAutosaveRuntime {
             fullmag_ir::AutosaveFormatIR::Zarr => {
                 StageAutosaveWriter::Zarr(
                     crate::autosave_zarr::ZarrAutosaveWriter::new(output_dir)
-                        .with_fem_mesh(config.mesh),
+                        .with_fem_mesh(config.mesh)
+                        .with_fdm_texture_layout(fdm_texture_layout)
+                        .with_target_domains(config.target_domains),
                 )
             }
             fullmag_ir::AutosaveFormatIR::Hdf5 => {
@@ -1584,22 +1610,14 @@ impl StageAutosaveRuntime {
     }
 
     fn finish(mut self) -> Result<(), String> {
-        if self.relaxation_clock {
-            if let (Some(table), Some(stats)) = (self.table.as_mut(), self.last_stats.as_ref()) {
-                if table.append_final_if_needed(stats)? {
-                    let values = table
-                        .last_row()
-                        .expect("final append created a row")
-                        .values
-                        .clone();
-                    self.state.append_table_row(
-                        &mut self.writer,
-                        StageSampleCoordinate::AcceptedStep {
-                            accepted_step: stats.step,
-                        },
-                        &values,
-                    )?;
-                }
+        if let (Some(table), Some(stats)) = (self.table.as_mut(), self.last_stats.as_ref()) {
+            if table.append_final_if_needed(stats)? {
+                let row = table.last_row().expect("final append created a row");
+                self.state.append_table_row(
+                    &mut self.writer,
+                    coordinate(self.relaxation_clock, stats),
+                    &row.values,
+                )?;
             }
         }
         self.state.finish_stage(&mut self.writer).map(|_| ())
@@ -2742,7 +2760,10 @@ fn writer_loop(
             .map(|config| config.stage_id.clone()),
     );
     let mut stage_autosave = stage_autosave_config
-        .map(|config| StageAutosaveRuntime::new(autosave_root, config))
+        .map(|config| {
+            let layout = crate::artifacts::compact_fdm_texture_layout(&field_context.layout);
+            StageAutosaveRuntime::new(autosave_root, config, layout)
+        })
         .transpose()?;
     let store_fields = stage_autosave.as_ref().map(|runtime| {
         relative_location(output_dir, autosave_root, &runtime.fields_location)
@@ -2848,6 +2869,9 @@ fn writer_loop(
                 record_writer_job_time(&mut summary, &diagnostics, ArtifactWriterJobKind::NativeFieldSnapshot, start.elapsed());
             }
             ArtifactJob::FieldScheduleStart { origin_s, clock } => {
+                if matches!(clock, FieldScheduleClock::Fem { .. }) {
+                    summary.fem_output_clock = Some(clock);
+                }
                 if let Some(runtime) = stage_autosave.as_mut() {
                     runtime.field_clock = clock.at_origin(origin_s);
                     runtime.table_clock = clock;
@@ -3750,6 +3774,7 @@ mod tests {
         let stage_autosave = StageAutosavePipelineConfig {
             stage_id: "run".into(),
             mesh: None,
+            target_domains: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),
@@ -5165,6 +5190,7 @@ mod tests {
         StageAutosavePipelineConfig {
             stage_id: "run".into(),
             mesh: None,
+            target_domains: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),
@@ -5183,11 +5209,54 @@ mod tests {
     }
 
     #[test]
+    fn physical_table_includes_the_last_accepted_time_once() {
+        let period = 60e-12;
+        for off_cadence in [false, true] {
+            let output = tempfile::tempdir().unwrap();
+            let mut config = physical_field_autosave_config(period);
+            config.policy.fields.clear();
+            config.policy.table = Some(fullmag_ir::TableAutosaveIR {
+                kind: "table_autosave".into(),
+                table_id: "default".into(),
+                sample_period_s: Some(period),
+                sample_period_policy: None,
+                resolved_sample_period_s: None,
+                every_steps: None,
+                quantities: vec!["step".into()],
+                expressions: Vec::new(),
+            });
+            let mut runtime = StageAutosaveRuntime::new(output.path(), config, None).unwrap();
+            let mut expected: Vec<_> = (0..=66).map(|k| k as f64 * period).collect();
+            if off_cadence {
+                expected.push(4e-9);
+            }
+            for (step, &time) in expected.iter().enumerate() {
+                runtime.append_scalar(&StepStats {
+                    step: step as u64,
+                    time,
+                    ..StepStats::default()
+                }).unwrap();
+            }
+            runtime.finish().unwrap();
+            let index = crate::autosave_zarr::read_logical_index(
+                &output.path().join("state.zarr"),
+            ).unwrap();
+            assert_eq!(index.len(), expected.len());
+            for (row, time) in index.iter().zip(expected) {
+                let StageSampleCoordinate::PhysicalTime { time_s } = row.coordinate else {
+                    panic!("expected physical time, got {:?}", row.coordinate);
+                };
+                assert!(crate::time_events::same_physical_time(time_s, time));
+            }
+        }
+    }
+
+    #[test]
     fn field_autosave_preserves_snapshots_admitted_by_the_output_clock() {
         let output = tempfile::tempdir().expect("temporary field autosave");
         let period = 10e-12;
         let tolerance = crate::schedules::OUTPUT_TIME_TOLERANCE;
-        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
+        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period), None)
             .expect("start autosave");
         let dt = 0.4e-12;
         let early = period - 2.0 * tolerance;
@@ -5225,7 +5294,7 @@ mod tests {
     fn only_copy_keeps_the_final_sample_off_the_cadence() {
         let output = tempfile::tempdir().expect("temporary field autosave");
         let period = 10e-12;
-        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
+        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period), None)
             .expect("start autosave");
         // The producer already applied the cadence; the last state repeats step 3.
         for (step, time) in [(0, 0.0), (1, period), (3, 1.3 * period), (3, 1.3 * period)] {
@@ -5244,7 +5313,7 @@ mod tests {
     fn duplicate_mechanical_initial_field_does_not_consume_the_next_deadline() {
         let output = tempfile::tempdir().expect("temporary field autosave");
         let period = 1e-18;
-        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
+        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period), None)
             .expect("start autosave");
         runtime.field_clock = FieldScheduleClock::Mechanics(0.0);
         for (step, time) in [(0, 0.0), (0, 0.0), (1, period), (1, period)] {
@@ -5276,8 +5345,9 @@ mod tests {
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Mechanics(origin))),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Mechanics(origin))),
+            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Fem { origin, offset: 0.0, end: origin + 2.0 * period })),
         ] {
-            let due = if absolute_clock == Some(FieldScheduleClock::Mechanics(origin)) {
+            let due = if matches!(absolute_clock, Some(FieldScheduleClock::Mechanics(_) | FieldScheduleClock::Fem { .. })) {
                 period
             } else {
                 due
@@ -5324,7 +5394,11 @@ mod tests {
                 .expect("enqueue field");
             }
             drop(recorder);
-            pipeline.finish().expect("drain field writer");
+            let summary = pipeline.finish().expect("drain field writer");
+            assert_eq!(
+                summary.fem_output_clock,
+                absolute_clock.filter(|clock| matches!(clock, FieldScheduleClock::Fem { .. })),
+            );
             let index = fs::read_to_string(recording.path().join("state.zarr/continuous/index.jsonl"))
                 .expect("read stage coordinates");
             let times: Vec<_> = index
@@ -5368,6 +5442,7 @@ mod tests {
         let stage_autosave = StageAutosavePipelineConfig {
             stage_id: "run".into(),
             mesh: None,
+            target_domains: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),
@@ -5446,6 +5521,7 @@ mod tests {
         let stage_autosave = StageAutosavePipelineConfig {
             stage_id: "relax".into(),
             mesh: None,
+            target_domains: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),
@@ -5564,6 +5640,7 @@ mod tests {
         let stage_autosave = StageAutosavePipelineConfig {
             stage_id: "relax".into(),
             mesh: None,
+            target_domains: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),
@@ -5748,6 +5825,7 @@ mod tests {
         let stage_autosave = StageAutosavePipelineConfig {
             stage_id: "relax".into(),
             mesh: None,
+            target_domains: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),

@@ -128,6 +128,7 @@ import {
 
 import { resolveArtifactAssessment } from "@/shared/domain/mesh/artifactAssessment";
 import { routeStudyCompute } from "./computeEngineRun";
+import { commandQueueNeedsRefresh, isActiveRuntimeCommandStatus } from "./runtimeCommandStatus";
 import { isStudyComputeKind as isStudyCompute } from "../commands/studyComputeObservations";
 
 import {
@@ -319,14 +320,6 @@ const DEFAULT_SAVE_STATE_STAGE: JsonObject = {
   kind: "save_state",
 };
 
-const ACTIVE_RUNTIME_COMMAND_STATUSES = new Set([
-  "accepted",
-  "dispatched",
-  "pending",
-  "queued",
-  "running",
-]);
-
 // Runtime states in which no durable run can be stopped any more.
 const TERMINAL_RUNTIME_STATES: ReadonlySet<string> = new Set([
   "cancelled",
@@ -389,12 +382,16 @@ function runtimeCommandDisabledReason(
 
   const state = runtimeState(context);
   if (!state) return "Runtime state is unavailable.";
-  const staleQueue = runtimeCommandQueueIsStale(context, queue, state);
+  const queueState = runtimeCommandQueueState(context, queue, state);
+  if (isStudyCompute(kind) && queueState === "refreshing") {
+    return "Checking Compute status.";
+  }
+  const staleQueue = queueState !== "current";
   if (
-    (kind === "solve" || kind === "run" || kind === "relax") &&
+    isStudyCompute(kind) &&
     !staleQueue &&
     queue?.commands.some((command) =>
-      ACTIVE_RUNTIME_COMMAND_STATUSES.has(command.status),
+      isActiveRuntimeCommandStatus(command.status),
     )
   ) {
     return "A runtime command is already active.";
@@ -530,22 +527,27 @@ function backendRuntimeControlReasonIsActiveCommandDerived(reason: string): bool
   return reason === "A runtime command is already active.";
 }
 
-function runtimeCommandQueueIsStale(
+function runtimeCommandQueueState(
   context: CommandContext,
   queue: CommandQueueStatusResource | null | undefined,
   state: string,
-): boolean {
-  if (state === "running" || state === "paused") return false;
+): "current" | "refreshing" | "obsolete" {
+  if (state === "running" || state === "paused") return "current";
   if (state === "idle" && !queueHasActiveCommandDerivedControl(queue)) {
-    return false;
+    return "current";
   }
   const queueRevision = numericRevision(queue?.revision);
+  // The ribbon can report awaiting_command while the current run is waiting for Solve.
+  if (state === "waiting_for_compute" || state === "waiting_for_solve" || state === "awaiting_command") {
+    const commandsRevision = commandRevisionPrecondition(context);
+    if (commandsRevision !== undefined && commandsRevision > 0) {
+      return commandQueueNeedsRefresh(queueRevision, commandsRevision) ? "refreshing" : "current";
+    }
+  }
   const lifecycleRevision = runtimeLifecycleRevision(context);
-  return (
-    queueRevision !== null &&
-    lifecycleRevision !== null &&
-    queueRevision < lifecycleRevision
-  );
+  return queueRevision !== null && lifecycleRevision !== null && queueRevision < lifecycleRevision
+    ? "obsolete"
+    : "current";
 }
 
 function queueHasActiveCommandDerivedControl(
@@ -946,13 +948,13 @@ function activeRuntimeCommandResource(
     SIMULATION_COMMANDS_PATH,
   );
   const state = runtimeState(context);
-  if (state && runtimeCommandQueueIsStale(context, queue, state)) {
+  if (state && runtimeCommandQueueState(context, queue, state) !== "current") {
     return null;
   }
   const command = queue?.commands.find(
     (entry) =>
       entry.kind === kind &&
-      ACTIVE_RUNTIME_COMMAND_STATUSES.has(entry.status) &&
+      isActiveRuntimeCommandStatus(entry.status) &&
       (reason === undefined || entry.reason === reason),
   );
   return command?.command_id
@@ -1887,6 +1889,8 @@ function isAmbiguousRuntimeCommandSubmitError(error: unknown, kind: string): boo
   if (error instanceof Error && error.name === "AbortError") return isStudyCompute(kind);
   if (!(error instanceof ControlRoomApiError)) return false;
   if (error.code === "API_UNAVAILABLE" || error.status === 0) return true;
+  // The browser's timer can expire while the server is preparing a durable Compute.
+  if (error.status === 408 && error.code === "REQUEST_TIMEOUT") return isStudyCompute(kind);
   // Compute can be durable even when the API fails to publish its response.
   // Preserve explicit pre-admission errors so the user can resolve them.
   return isStudyCompute(kind) && error.status >= 500 && error.status < 600 &&
@@ -2749,7 +2753,6 @@ function runtimeCommand(
     category: "Study",
     group: "study-runtime",
     scope: "runtime",
-    shortcut: id === "study.run" ? "F5" : undefined,
     isEnabled: (context) => runtimeCommandDisabledReason(context, kind) === null,
     disabledReason: (context) => runtimeCommandDisabledReason(context, kind),
     isActive: (context) => isRuntimeCommandActive(context, kind),

@@ -96,6 +96,35 @@ export {
   type FormattedAnalyzeStateNotice,
 } from "./components/AnalyzeStateNotice";
 
+export {
+  AnalyzeTreePanel,
+  type AnalyzeTreePanelProps,
+} from "./components/workspace/AnalyzeTreePanel";
+
+export {
+  buildAnalyzeTreeProjection,
+  computeNextTreeRowIndex,
+  formatInstanceStatusLabel,
+  type AnalyzeTreeFlatRow,
+  type AnalyzeTreeProjection,
+  type AnalyzeTreeRowKind,
+  type AnalyzeTreeSectionProjection,
+} from "./components/workspace/analyzeTreeModel";
+
+export {
+  AnalyzeCatalogPanel,
+  type AnalyzeCatalogPanelProps,
+} from "./components/workspace/AnalyzeCatalogPanel";
+
+export {
+  ANALYZE_CATALOG_CATEGORY_LABELS,
+  buildAnalyzeCatalogGroups,
+  filterCatalogAnalyticalModels,
+  filterCatalogTemplates,
+  type AnalyzeCatalogCategoryGroup,
+  type EvaluatedCatalogModuleItem,
+} from "./components/workspace/analyzeCatalogModel";
+
 export { AnalysisPlotsView, type AnalysisPlotsViewProps } from "./AnalysisPlotsView";
 export { analysisPlotsManifest } from "./manifest";
 export {

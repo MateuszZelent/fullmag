@@ -45,8 +45,21 @@ pub(super) fn invalid_reply() -> ApiError {
     )
 }
 
+// A validation response can include the entire submitted scene. Discard its
+// body while retaining the HTTP rejection so submit() can settle the request.
+fn oversized_reply(status: StatusCode) -> ApiError {
+    if status.is_client_error() || status.is_server_error() {
+        rejected(status, &[])
+    } else {
+        invalid_reply()
+    }
+}
+
 // Do not return an upstream error body (validation errors can contain input).
 fn rejected(status: StatusCode, body: &[u8]) -> ApiError {
+    if !status.is_client_error() && !status.is_server_error() {
+        return invalid_reply();
+    }
     let value = serde_json::from_slice::<Value>(body).ok();
     let code = value
         .as_ref()
@@ -69,16 +82,12 @@ fn rejected(status: StatusCode, body: &[u8]) -> ApiError {
         (_, Some("RUNNER_INCOMPATIBLE_LANE")) => "This runner does not support the requested method, precision or device.",
         (_, Some("RUNNER_NOT_ACCEPTING")) => "This runner is no longer accepting new work.",
         (_, Some("RUNNER_STORAGE_UNAVAILABLE")) => "Project storage is unavailable. Check MicroLab before retrying.",
-        (StatusCode::UNPROCESSABLE_ENTITY, _) => "MicroLab rejected the request. Check resource limits and the study input.",
+        (StatusCode::PAYLOAD_TOO_LARGE, _) => "MicroLab rejected the request as too large. Check the study and mesh sizes.",
+        (StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, _) => "MicroLab rejected the request. Check resource limits and the study input.",
         (StatusCode::CONFLICT, _) => "The runner changed. Refresh its queue and check the current status.",
         _ => "MicroLab could not confirm the operation. Check the existing runner before retrying.",
     };
     let message = code.map_or_else(|| reason.to_string(), |c| format!("{reason} ({c})"));
-    let status = if status.is_client_error() || status.is_server_error() {
-        status
-    } else {
-        StatusCode::BAD_GATEWAY
-    };
     ApiError::with_status_and_code(status, code.unwrap_or("runner_request_failed"), message)
 }
 
@@ -154,7 +163,8 @@ impl Client<'_> {
         };
         while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
             if bytes.len().saturating_add(chunk.len()) > limit {
-                return Err(invalid_reply());
+                self.check_owner()?;
+                return Err(oversized_reply(status));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -203,9 +213,25 @@ impl Client<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn large_validation_errors_still_report_a_definite_rejection() {
+        let err = oversized_reply(StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.message.contains("study input"));
+        assert_eq!(
+            oversized_reply(StatusCode::OK).status,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            oversized_reply(StatusCode::ACCEPTED).status,
+            StatusCode::BAD_GATEWAY
+        );
+    }
+
+    #[test]
     fn rejects_html_accepted_and_never_echoes_upstream_input() {
         let err = rejected(StatusCode::ACCEPTED, b"<html>not an allocation</html>");
         assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(err.code.as_deref(), Some("runner_invalid_reply"));
         let err = rejected(
             StatusCode::UNPROCESSABLE_ENTITY,
             br#"{"detail":[{"input":"private-model"}]}"#,

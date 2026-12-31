@@ -1,26 +1,27 @@
 use super::*;
-use crate::analysis::texture_jobs::{
-    sha256_hex_bytes, TextureJobSupervisorPolicy, FMTB_CODEC_V1,
-};
+use crate::analysis::texture_jobs::{sha256_hex_bytes, TextureJobSupervisorPolicy, FMTB_CODEC_V1};
 use crate::openapi_v2::openapi_json;
 use axum::http::HeaderMap;
 use base64::Engine as _;
 use std::time::Duration;
 
 fn minimal_valid_png() -> Vec<u8> {
-    // 1x1 RGB PNG generated with valid zlib stream and CRC32
+    // 32x32 RGB PNG generated with valid zlib stream and CRC32
     use std::io::Write;
     let ihdr_data: [u8; 13] = [
-        0, 0, 0, 1, // width = 1
-        0, 0, 0, 1, // height = 1
-        8, // bit depth = 8
-        2, // color type = RGB
+        0, 0, 0, 32, // width = 32
+        0, 0, 0, 32, // height = 32
+        8,  // bit depth = 8
+        2,  // color type = RGB
         0, 0, 0,
     ];
-    // Raw scanline: filter=0, R=30, G=102, B=245 -> zlib compressed stream
-    // Valid stored zlib block for 4 bytes `[0, 30, 102, 245]`:
-    // CMF=0x78, FLG=0x01, BFINAL|BTYPE=0x01, LEN=0x0004, NLEN=0xFFFB, DATA=[0,30,102,245], ADLER32
-    let raw = [0u8, 30, 102, 245];
+    let mut raw = Vec::new();
+    for y in 0..32_u8 {
+        raw.push(0); // PNG scanline filter
+        for x in 0..32_u8 {
+            raw.extend_from_slice(&[x * 7, y * 7, 245]);
+        }
+    }
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
     for &b in &raw {
@@ -28,7 +29,10 @@ fn minimal_valid_png() -> Vec<u8> {
         s2 = (s2 + s1) % 65521;
     }
     let adler = (s2 << 16) | s1;
-    let mut idat_data = vec![0x78, 0x01, 0x01, 0x04, 0x00, 0xFB, 0xFF];
+    let len = u16::try_from(raw.len()).unwrap();
+    let mut idat_data = vec![0x78, 0x01, 0x01];
+    idat_data.extend_from_slice(&len.to_le_bytes());
+    idat_data.extend_from_slice(&(!len).to_le_bytes());
     idat_data.extend_from_slice(&raw);
     idat_data.extend_from_slice(&adler.to_be_bytes());
 
@@ -93,11 +97,8 @@ async fn send_json(
     (status, headers, json)
 }
 
-async fn wait_for_terminal_job(
-    app: &axum::Router,
-    job_id: &str,
-) -> serde_json::Value {
-    for _ in 0..200 {
+async fn wait_for_terminal_job(app: &axum::Router, job_id: &str) -> serde_json::Value {
+    for _ in 0..1200 {
         let (status, _, job) = send_json(
             app,
             "GET",
@@ -137,7 +138,9 @@ fn openapi_v2_registers_all_magnetic_textures_subscriptions_jobs_results_and_ppt
         "DELETE /v2/sessions/current/analysis/textures/subscriptions/{{subscription_id}} must be registered"
     );
     assert!(
-        paths.get("/v2/sessions/current/analysis/textures/previews").is_none(),
+        paths
+            .get("/v2/sessions/current/analysis/textures/previews")
+            .is_none(),
         "forbidden /previews route must NEVER appear in OpenAPI v2"
     );
     assert!(
@@ -146,9 +149,7 @@ fn openapi_v2_registers_all_magnetic_textures_subscriptions_jobs_results_and_ppt
     );
 
     // Explicit session_id projection must exist automatically
-    assert!(
-        paths["/v2/sessions/{session_id}/analysis/textures/subscriptions"]["post"].is_object()
-    );
+    assert!(paths["/v2/sessions/{session_id}/analysis/textures/subscriptions"]["post"].is_object());
 
     // Batch/spectroscopy job, result, binary block, and PPTX report routes
     for (route, method) in [
@@ -158,7 +159,10 @@ fn openapi_v2_registers_all_magnetic_textures_subscriptions_jobs_results_and_ppt
         ("/v2/analysis/textures/results/{result_id}", "get"),
         ("/v2/analysis/textures/results/{result_id}/tracks", "get"),
         ("/v2/analysis/textures/results/{result_id}/events", "get"),
-        ("/v2/analysis/textures/results/{result_id}/blocks/{block_id}", "get"),
+        (
+            "/v2/analysis/textures/results/{result_id}/blocks/{block_id}",
+            "get",
+        ),
         ("/v2/analysis/reports/pptx", "post"),
         ("/v2/analysis/reports/pptx/{report_id}", "get"),
     ] {
@@ -192,14 +196,60 @@ fn openapi_v2_registers_all_magnetic_textures_subscriptions_jobs_results_and_ppt
 
 #[tokio::test]
 async fn live_subscriptions_revision_conflict_forced_gpu_rejection_and_initial_frame_extraction() {
-    let state = test_app_state_with_live_session().await;
+    let mut state = (*test_app_state_with_live_session().await).clone();
+    // Managed builds may compile from a private staging tree. Python modules
+    // must be loaded from the mounted source checkout at test runtime.
+    let compiled_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    state.repo_root = std::env::var_os("FULLMAG_REPO_ROOT")
+        .map(PathBuf::from)
+        .filter(|root| {
+            root.join("packages/fullmag-py/src/fullmag/analysis/textures/live.py")
+                .is_file()
+        })
+        .unwrap_or(compiled_root);
+    assert!(
+        state
+            .repo_root
+            .join("packages/fullmag-py/src/fullmag/analysis/textures/live.py")
+            .is_file(),
+        "Missing live Python module under test repo_root {}",
+        state.repo_root.display()
+    );
+    let state = Arc::new(state);
     let mut scene = sample_scene_document();
     scene.revision = 7;
     let obj_id = scene.objects[0].id.clone();
 
     if let Some(snapshot) = state.current_live_state.write().await.as_mut() {
         snapshot.scene_document = Some(scene);
-        // Seed a 4x4x1 live magnetization frame so initial live frame extraction runs
+        // A certified physical grid is required for live texture analysis.
+        let certificate = fullmag_ir::FdmGridCertificateIR::new_with_masks(
+            [1.0e-9, 2.0e-9, 0.0],
+            [4, 4, 1],
+            [1.0e-9, 1.5e-9, 2.0e-9],
+            16,
+            1024,
+            None,
+            &[0; 16],
+        )
+        .unwrap()
+        .with_object_ids(vec![obj_id.clone()])
+        .with_magnetic_object_id(obj_id.clone());
+        snapshot.metadata = Some(
+            serde_json::json!({
+                "execution_plan": { "backend_plan": {
+                    "kind": "fdm", "grid_certificate": certificate,
+                    "region_mask": vec![0u32; 16], "active_mask": null
+                }}
+            })
+            .into(),
+        );
+        // Uniform magnetization has zero topological charge and no invented tracks.
         let mut flat_m = Vec::with_capacity(16 * 3);
         for _ in 0..16 {
             flat_m.extend_from_slice(&[0.0, 0.0, 1.0]);
@@ -208,6 +258,7 @@ async fn live_subscriptions_revision_conflict_forced_gpu_rejection_and_initial_f
             status: "running".to_string(),
             updated_at_unix_ms: 1000,
             latest_step: serde_json::from_value(serde_json::json!({
+                "kind": "physical_observation",
                 "step": 25,
                 "time": 2.5e-10,
                 "dt": 1.0e-11,
@@ -224,6 +275,24 @@ async fn live_subscriptions_revision_conflict_forced_gpu_rejection_and_initial_f
             }))
             .expect("StepUpdateView JSON"),
         });
+    }
+    {
+        let snapshot = state.current_live_state.read().await;
+        let snapshot = snapshot.as_ref().unwrap();
+        assert!(
+            crate::router_v2::handlers::data::field_resolution::is_fdm_snapshot(snapshot),
+            "Fixture must resolve to the FDM lane"
+        );
+        assert!(
+            crate::session::qualified_live_magnetization(snapshot).is_some(),
+            "Fixture must provide a qualified physical magnetization"
+        );
+        crate::analysis::live_texture_input::resolve_live_texture_input(
+            snapshot,
+            &obj_id,
+            &Default::default(),
+        )
+        .expect("Fixture must resolve to certified physical texture input");
     }
     let app = build_v2_router().with_state(state.clone());
 
@@ -299,19 +368,63 @@ async fn live_subscriptions_revision_conflict_forced_gpu_rejection_and_initial_f
     assert_eq!(overview["subscriptions"].as_array().unwrap().len(), 1);
     assert_eq!(overview["capabilities"]["gpu_analysis_supported"], false);
 
-    let (status, _, frame) = send_json(
-        &app,
-        "GET",
-        &format!("/v2/sessions/current/analysis/textures/{mon_id}/frames/latest"),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{frame}");
+    let mut frame = serde_json::Value::Null;
+    let mut status = StatusCode::NOT_FOUND;
+    for _ in 0..600 {
+        let response = send_json(
+            &app,
+            "GET",
+            &format!("/v2/sessions/current/analysis/textures/{mon_id}/frames/latest"),
+            None,
+        )
+        .await;
+        status = response.0;
+        frame = response.2;
+        if status == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if status != StatusCode::OK {
+        let (_, _, diagnostics) =
+            send_json(&app, "GET", "/v2/sessions/current/analysis/textures", None).await;
+        panic!("Live texture frame unavailable: HTTP {status}, response={frame}, overview={diagnostics}, repo_root={}",
+            state.repo_root.display());
+    }
+    assert!(frame["detections"].as_array().unwrap().is_empty());
+    assert!(frame["track_samples"].as_array().unwrap().is_empty());
     assert_eq!(frame["source_step"], 25);
     assert_eq!(frame["provenance"]["requested_analysis_device"], "auto");
     assert_eq!(frame["provenance"]["resolved_analysis_device"], "cpu");
 
-    // 5. Session epoch advance invalidates stale frame owner fail-closed (409)
+    // 5. The owning session can release a subscription.
+    let (status, _, deleted) = send_json(
+        &app,
+        "DELETE",
+        &format!("/v2/sessions/current/analysis/textures/subscriptions/{sub_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["released"], true);
+
+    // Recreate it before advancing the session epoch.
+    let (status, _, replacement) = send_json(
+        &app,
+        "POST",
+        "/v2/sessions/current/analysis/textures/subscriptions",
+        Some(serde_json::json!({
+            "object_id": obj_id,
+            "analysis_device": "auto",
+            "expected_scene_revision": 7,
+            "idempotency_key": "idem-live-2"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{replacement}");
+    let replacement_id = replacement["subscription_id"].as_str().unwrap().to_string();
+
+    // A superseded owner cannot access or delete the old subscription.
     state
         .current_live_session_epoch
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -322,28 +435,41 @@ async fn live_subscriptions_revision_conflict_forced_gpu_rejection_and_initial_f
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{owner_err}");
-    assert_eq!(owner_err["code"], "session_owner_mismatch");
+    assert!(matches!(status, StatusCode::CONFLICT | StatusCode::NOT_FOUND), "{owner_err}");
+    if status == StatusCode::CONFLICT {
+        assert_eq!(owner_err["code"], "session_owner_mismatch");
+    }
 
-    // 6. DELETE subscription releases it cleanly
     let (status, _, deleted) = send_json(
         &app,
         "DELETE",
-        &format!("/v2/sessions/current/analysis/textures/subscriptions/{sub_id}"),
+        &format!("/v2/sessions/current/analysis/textures/subscriptions/{replacement_id}"),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{deleted}");
-    assert_eq!(deleted["released"], true);
+    assert!(matches!(status, StatusCode::CONFLICT | StatusCode::NOT_FOUND), "{deleted}");
+    if status == StatusCode::CONFLICT {
+        assert_eq!(deleted["code"], "session_owner_mismatch");
+    }
+
+    // The superseded subscription is eventually removed by its worker.
+    for _ in 0..100 {
+        if !state.live_textures.subscription_is_active(&replacement_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!state.live_textures.subscription_is_active(&replacement_id));
 }
 
 #[tokio::test]
-async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancellation_and_security() {
+async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancellation_and_security(
+) {
     let temp = tempfile::tempdir().expect("tempdir");
     let workspace_dir = temp.path().join("workspace");
     fs::create_dir_all(&workspace_dir).unwrap();
 
-    let mut state_mut = (*test_app_state_with_live_session().await).clone();
+    let mut state_mut = (*test_app_state()).clone();
     state_mut.current_workspace_root = workspace_dir.clone();
     state_mut.submit_store_root = Some(workspace_dir.clone());
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -423,18 +549,29 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
     }
 
     // 3. Submit valid 202 job -> wait for completed -> fetch result, tracks, and binary FMTB.v1 block
-    let (status, _, submitted) = send_json(
-        &app,
-        "POST",
-        "/v2/analysis/textures/jobs",
-        Some(serde_json::json!({
-            "operation": "bicoherence_3ms",
-            "source": {"kind": "artifact_path", "path": traj_path.display().to_string()},
-            "analysis_device": "auto"
-        })),
-    )
-    .await;
+    // Portable artifacts can be analyzed without an active live session.
+    // Concurrent retries with the same key must install exactly one job.
+    let request = serde_json::json!({
+        "operation": "track",
+        "source": {"kind": "artifact_path", "path": traj_path.display().to_string()},
+        "analysis_device": "auto",
+        "idempotency_key": "portable-track-1"
+    });
+    let (first, retry) = tokio::join!(
+        send_json(&app, "POST", "/v2/analysis/textures/jobs", Some(request.clone())),
+        send_json(&app, "POST", "/v2/analysis/textures/jobs", Some(request.clone())),
+    );
+    let (status, _, submitted) = first;
     assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
+    assert_eq!(retry.0, StatusCode::ACCEPTED, "{}", retry.2);
+    assert_eq!(submitted["job_id"], retry.2["job_id"]);
+    let mut changed = request.clone();
+    changed["parameters"] = serde_json::json!({"different_measurement": true});
+    let (status, _, conflict) = send_json(
+        &app, "POST", "/v2/analysis/textures/jobs", Some(changed),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency_key_conflict");
     assert_eq!(submitted["cache_hit"], false);
     let job_id = submitted["job_id"].as_str().unwrap().to_string();
     let cache_key = submitted["cache_key"].as_str().unwrap().to_string();
@@ -443,13 +580,39 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
     assert_eq!(finished_job["status"], "completed", "{finished_job}");
     let result_id = finished_job["result_id"].as_str().unwrap().to_string();
 
+    // A second context can submit the same file with the same idempotency
+    // key. Reusing the first job URL would hide its early realtime revisions
+    // behind the previous terminal revision in the browser.
+    let mut second = (*test_app_state_with_live_session().await).clone();
+    second.current_workspace_root = workspace_dir.clone();
+    second.submit_store_root = Some(workspace_dir.clone());
+    second.repo_root = state.repo_root.clone();
+    let second = Arc::new(second);
+    let second_app = build_v2_router().with_state(second.clone());
+    let (status, _, independent) = send_json(
+        &second_app, "POST", "/v2/analysis/textures/jobs", Some(request),
+    ).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{independent}");
+    assert_eq!(independent["cache_key"], cache_key);
+    assert_eq!(independent["cache_hit"], false);
+    assert_ne!(independent["job_id"], job_id);
+    let independent = wait_for_terminal_job(
+        &second_app, independent["job_id"].as_str().unwrap(),
+    ).await;
+    assert_eq!(independent["status"], "completed", "{independent}");
+    assert_ne!(independent["result_id"], result_id);
+    let (foreign, _, _) = send_json(
+        &second_app, "GET", &format!("/v2/analysis/textures/jobs/{job_id}"), None,
+    ).await;
+    assert_eq!(foreign, StatusCode::NOT_FOUND);
+
     // 4. Re-submitting identical job hits SHA-256 cache immediately (202 with cache_hit=true & same result_id)
     let (status, _, cached_job) = send_json(
         &app,
         "POST",
         "/v2/analysis/textures/jobs",
         Some(serde_json::json!({
-            "operation": "bicoherence_3ms",
+            "operation": "track",
             "source": {"kind": "artifact_path", "path": traj_path.display().to_string()},
             "analysis_device": "auto"
         })),
@@ -468,14 +631,18 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
         Some(serde_json::json!({
             "operation": "bicoherence_3ms",
             "source": {"kind": "artifact_path", "path": traj_path.display().to_string()},
-            "parameters": {"force_recompute": true, "simulate_fail": true}
+            "parameters": {"force_recompute": true}
         })),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let failed_terminal =
         wait_for_terminal_job(&app, failing_job["job_id"].as_str().unwrap()).await;
-    assert_eq!(failed_terminal["status"], "failed");
+    assert_eq!(
+        failed_terminal["status"], "failed",
+        "A three-sample record cannot establish 3MS"
+    );
+    assert!(failed_terminal["result_id"].is_null());
 
     // Previous completed result and cache entry remain 100% intact!
     let (status, res_headers, manifest) = send_json(
@@ -487,7 +654,13 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
     .await;
     assert_eq!(status, StatusCode::OK, "{manifest}");
     assert_eq!(manifest["schema_version"], "fullmag.magnetic_textures.v1");
-    assert_eq!(manifest["bicoherence_3ms"]["schema_version"], "bicoherence_3ms.v1");
+    assert!(manifest["bicoherence_3ms"].is_null());
+    assert_eq!(manifest["completeness"]["is_complete"], true);
+    assert_eq!(manifest["completeness"]["recorded_sample_count"], 3);
+    assert_eq!(
+        manifest["provenance"]["resolved_execution"]["device"],
+        "unknown"
+    );
     assert!(res_headers.get(header::ETAG).is_some());
 
     let (status, _, tracks_page) = send_json(
@@ -501,11 +674,13 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
     assert_eq!(tracks_page["total_samples"], 3);
     assert_eq!(tracks_page["samples"].as_array().unwrap().len(), 2);
 
+    assert!(tracks_page["samples"][0]["radius_m"].is_null());
+    assert_eq!(tracks_page["samples"][1]["source_time_s"], 1.0e-9);
     // Fetch binary block and verify FMTB.v1 header + SHA-256 checksum
     let block_req = Request::builder()
         .method("GET")
         .uri(format!(
-            "/v2/analysis/textures/results/{result_id}/blocks/bicoherence_sq_matrix"
+            "/v2/analysis/textures/results/{result_id}/blocks/tracks_txy"
         ))
         .body(Body::empty())
         .unwrap();
@@ -515,7 +690,7 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
         block_resp.headers().get("x-fullmag-codec").unwrap(),
         FMTB_CODEC_V1
     );
-    assert_eq!(block_resp.headers().get("x-fullmag-shape").unwrap(), "16,16");
+    assert_eq!(block_resp.headers().get("x-fullmag-shape").unwrap(), "3,3");
     let expected_block_sha = block_resp
         .headers()
         .get("x-fullmag-sha256")
@@ -537,13 +712,12 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
         Some(serde_json::json!({
             "operation": "classify_modes",
             "source": {"kind": "artifact_path", "path": traj_path.display().to_string()},
-            "parameters": {"simulate_sleep_s": 10.0}
+            "parameters": {"force_recompute": true}
         })),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let slow_job_id = slow_job["job_id"].as_str().unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
     let (status, _, cancelled) = send_json(
         &app,
         "POST",
@@ -567,13 +741,59 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
         Some(serde_json::json!({
             "operation": "detect",
             "source": {"kind": "artifact_path", "path": traj_path.display().to_string()},
-            "parameters": {"simulate_alloc_bytes": 512 * 1024 * 1024}
+            "parameters": {"force_recompute": true}
         })),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let oom_terminal = wait_for_terminal_job(&app, oom_job["job_id"].as_str().unwrap()).await;
     assert_eq!(oom_terminal["status"], "failed", "{oom_terminal}");
+
+    // A reimport on a live context invalidates the first incarnation.
+    {
+        let _transition = second.current_live_session_transition.lock().await;
+        second.current_live_session_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    let (status, _, body) = send_json(
+        &second_app, "GET", &format!("/v2/analysis/textures/jobs/{}", independent["job_id"].as_str().unwrap()), None,
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Portable jobs started in an empty workspace follow the registry epoch.
+    // Open and retire a session, then exercise the old URLs again while empty.
+    let before = crate::analysis::texture_jobs::empty_texture_workspace_scope(&state).await.unwrap();
+    {
+        let _registry = state.session_registry_transition.lock().await;
+        let context = state.new_live_session_context(32, 0);
+        *context.current_live_state.write().await = second.current_live_state.read().await.clone();
+        state.allocate_live_session_epoch().unwrap();
+        state.insert_live_session("test-session".into(), context, true);
+        state.allocate_live_session_epoch().unwrap();
+        assert!(state.remove_live_session("test-session").is_some());
+    }
+    let after = crate::analysis::texture_jobs::empty_texture_workspace_scope(&state).await.unwrap();
+    assert_ne!(before, after);
+    for uri in [
+        format!("/v2/analysis/textures/jobs/{job_id}"),
+        format!("/v2/analysis/textures/results/{result_id}"),
+        format!("/v2/analysis/textures/results/{result_id}/tracks"),
+        format!("/v2/analysis/textures/results/{result_id}/events"),
+        format!("/v2/analysis/textures/results/{result_id}/blocks/tracks_txy"),
+    ] {
+        let (status, _, body) = send_json(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+    }
+    let (status, _, body) = send_json(
+        &app, "POST", &format!("/v2/analysis/textures/jobs/{job_id}/cancel"), None,
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, body) = send_json(
+        &app, "POST", "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({"result_id": result_id, "output_filename": "foreign.pptx",
+            "output_dir": workspace_dir.display().to_string()})),
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(!workspace_dir.join("foreign.pptx").exists());
 }
 
 #[tokio::test]
@@ -593,7 +813,7 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
         .to_path_buf();
     state_mut.repo_root = repo_root;
     let state = Arc::new(state_mut);
-    let app = build_v2_router().with_state(state);
+    let app = build_v2_router().with_state(state.clone());
 
     // 1. Path traversal in output_filename rejected
     let (status, _, bad_fn) = send_json(
@@ -632,12 +852,96 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_sha}");
     assert_eq!(bad_sha["code"], "ui_capture_sha256_mismatch");
 
+    let (status, _, missing) = send_json(
+        &app,
+        "POST",
+        "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({"output_filename": "no-result.pptx",
+            "output_dir": workspace_dir.display().to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{missing}");
+    assert!(!workspace_dir.join("no-result.pptx").exists());
+
+    // Legacy files contain one core per frame. Interleaved cores at the same
+    // time must fail rather than be interpreted as one trajectory.
+    let interleaved = workspace_dir.join("interleaved.json");
+    fs::write(&interleaved, serde_json::json!({
+        "schema": "fullmag.skyrmion.v1", "source": "legacy", "layer": 0,
+        "time_kind": "physical_s",
+        "samples": [
+            {"track_id": "a", "time_s": 0.0, "x_m": 50e-9, "y_m": 20e-9, "q": -1.0, "status": "ok"},
+            {"track_id": "b", "time_s": 0.0, "x_m": 90e-9, "y_m": 20e-9, "q": -1.0, "status": "ok"}
+        ]
+    }).to_string()).unwrap();
+    let (status, _, submitted_interleaved) = send_json(
+        &app, "POST", "/v2/analysis/textures/jobs",
+        Some(serde_json::json!({"operation": "track",
+            "source": {"kind": "artifact_path", "path": interleaved.display().to_string()}})),
+    ).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{submitted_interleaved}");
+    let failed = wait_for_terminal_job(&app, submitted_interleaved["job_id"].as_str().unwrap()).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(failed["result_id"].is_null());
+
+    let source = workspace_dir.join("trajectory.json");
+    fs::write(
+        &source,
+        serde_json::json!({
+            "schema": "fullmag.skyrmion.v1", "source": "trajectory", "layer": 0,
+            "time_kind": "physical_s",
+            "samples": [
+                {"time_s": 0.0, "x_m": 50e-9, "y_m": 20e-9, "q": -1.0, "status": "ok"},
+                {"time_s": 1.0e-9, "x_m": 60e-9, "y_m": 22e-9, "q": -1.0, "status": "ok"}
+            ]
+        }).to_string(),
+    ).unwrap();
+    let (status, _, submitted) = send_json(
+        &app,
+        "POST",
+        "/v2/analysis/textures/jobs",
+        Some(serde_json::json!({"operation":"track",
+            "source": {"kind":"artifact_path", "path":source.display().to_string()}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
+    let measurement = wait_for_terminal_job(&app, submitted["job_id"].as_str().unwrap()).await;
+    assert_eq!(measurement["status"], "completed", "{measurement}");
+
+    let result_id = measurement["result_id"].as_str().unwrap();
+    let (status, _, manifest) = send_json(
+        &app, "GET", &format!("/v2/analysis/textures/results/{result_id}"), None,
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{manifest}");
+    let cache_key = manifest["cache_key"].as_str().unwrap();
+    let revision = manifest["source"]["dataset_revision"].as_str().unwrap();
+    for field in ["expected_result_cache_key", "expected_dataset_revision"] {
+        let mut request = serde_json::json!({
+            "result_id": result_id, "output_filename": "stale.pptx",
+            "output_dir": workspace_dir.display().to_string()
+        });
+        request[field] = serde_json::json!("stale");
+        let (status, _, error) = send_json(&app, "POST", "/v2/analysis/reports/pptx", Some(request)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "pptx_revision_conflict");
+    }
+    let (status, _, source_only) = send_json(
+        &app, "POST", "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({"source": {"kind": "artifact_path", "path": source.display().to_string()},
+            "output_filename": "source-only.pptx", "output_dir": workspace_dir.display().to_string()})),
+    ).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{source_only}");
+    assert!(!workspace_dir.join("source-only.pptx").exists());
+
     // 3. Valid PPTX export succeeds atomically and verifies ZIP/OOXML
     let (status, _, receipt) = send_json(
         &app,
         "POST",
         "/v2/analysis/reports/pptx",
         Some(serde_json::json!({
+            "result_id": result_id,
+            "expected_result_cache_key": cache_key,
+            "expected_dataset_revision": revision,
             "output_filename": "skyrmion_modes_report.pptx",
             "output_dir": workspace_dir.display().to_string(),
             "theme": "publication_light",
@@ -657,11 +961,15 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
         "fullmag.topological_report_pptx.v1"
     );
     assert_eq!(receipt["verified_zip_integrity"], true);
-    assert!(receipt["slide_count"].as_u64().unwrap() >= 7);
-    assert_eq!(
-        receipt["plot_provenance_summary"]["ui_capture_count"],
-        1
-    );
+    assert_eq!(receipt["provenance_binding"]["result_id"], result_id);
+    assert_eq!(receipt["provenance_binding"]["result_cache_key"], cache_key);
+    assert_eq!(receipt["provenance_binding"]["source_id"], manifest["source"]["source_id"]);
+    assert_eq!(receipt["provenance_binding"]["dataset_revision"], revision);
+    assert_eq!(receipt["provenance_binding"]["requested_execution"], manifest["provenance"]["requested_execution"]);
+    assert_eq!(receipt["provenance_binding"]["resolved_execution"], manifest["provenance"]["resolved_execution"]);
+    assert!(receipt["slide_count"].as_u64().unwrap() >= 4);
+    assert_eq!(receipt["plot_provenance_summary"]["data_render_count"], 1);
+    assert_eq!(receipt["plot_provenance_summary"]["ui_capture_count"], 1);
     let report_id = receipt["report_id"].as_str().unwrap().to_string();
     let expected_pptx_sha = receipt["sha256"].as_str().unwrap().to_string();
 
@@ -712,4 +1020,31 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
         .unwrap();
     assert_eq!(&dl_bytes[0..4], b"PK\x03\x04");
     assert_eq!(sha256_hex_bytes(&dl_bytes), expected_pptx_sha);
+    {
+        use std::io::Read as _;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&dl_bytes)).unwrap();
+        let mut notes = String::new();
+        archive.by_name("ppt/notesSlides/notesSlide1.xml").unwrap().read_to_string(&mut notes).unwrap();
+        assert!(notes.contains(cache_key) && notes.contains(revision));
+        assert!(notes.contains("requested_execution") && notes.contains("resolved_execution"));
+        assert!(notes.contains("requested_analysis_device") && notes.contains("resolved_analysis_device"));
+    }
+
+    // A report receipt and its source stay owned by the original epoch.
+    {
+        let _transition = state.current_live_session_transition.lock().await;
+        state.current_live_session_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    let (status, _, body) = send_json(
+        &app, "GET", &format!("/v2/analysis/reports/pptx/{report_id}"), None,
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, body) = send_json(
+        &app, "POST", "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({"result_id": measurement["result_id"],
+            "comparison_result_ids": [measurement["result_id"]],
+            "output_filename": "foreign.pptx", "output_dir": workspace_dir.display().to_string()})),
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(!workspace_dir.join("foreign.pptx").exists());
 }

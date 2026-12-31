@@ -134,6 +134,33 @@ class StartupSplashBridge {
 
 export const startupSplashBridge = new StartupSplashBridge();
 
+const subscribeNever = () => () => undefined;
+
+/**
+ * True when the Tauri desktop host owns a dedicated frameless native splash
+ * window and injected `window.__FULLMAG_DESKTOP_SPLASH__ = true` into the
+ * hidden `"main"` webview so Control Room skips its duplicate fullscreen
+ * `SessionAssembly` cover and reveals `"main"` directly once ready.
+ */
+export function isDesktopSplashHosted(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(
+      (window as Window & { __FULLMAG_DESKTOP_SPLASH__?: unknown })
+        .__FULLMAG_DESKTOP_SPLASH__,
+    )
+  );
+}
+
+/** SSR-safe subscription to `isDesktopSplashHosted()`. */
+export function useDesktopSplashHosted(): boolean {
+  return useSyncExternalStore(
+    subscribeNever,
+    isDesktopSplashHosted,
+    () => false,
+  );
+}
+
 export function useStartupSplashState(): StartupSplashSnapshot {
   return useSyncExternalStore(
     startupSplashBridge.subscribe,

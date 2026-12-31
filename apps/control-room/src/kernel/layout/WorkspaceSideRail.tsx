@@ -3,7 +3,6 @@
 import {
   Activity,
   Box,
-  Check,
   Crosshair,
   Database,
   Download,
@@ -12,6 +11,7 @@ import {
   GitBranch,
   History,
   LayoutGrid,
+  ListTree,
   Move3d,
   Plus,
   ShieldCheck,
@@ -22,6 +22,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -31,9 +32,13 @@ import {
 
 import {
   ANALYZE_MODULE_REGISTRY,
+  ANALYZE_NODE_INSPECTOR_TOOL_ID,
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
   buildDerivedDatasetOwnerKey,
+  selectActiveInstance,
+  spectrumViewInput,
   useAnalysisContextSelector,
+  useAnalyzeWorkspaceSelector,
   useDerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import {
@@ -52,16 +57,17 @@ import {
   useInspectorTabs,
 } from "@/modules/inspector/public";
 import {
+  isBuiltinLiveChartPaneKey,
   liveChartsUiStore,
   useLiveChartsUiSelector,
   type LiveChartsLeftTab,
   type LiveChartsRightTool,
+  type LiveChartsViewTab,
 } from "@/modules/live-charts/public";
 import {
   setViewport3DInspectorContext,
   useViewport3DInspectorContext,
 } from "@/modules/viewport-3d/public";
-import { Popover, PopoverContent, PopoverTrigger } from "@/shared/ui/Popover";
 import {
   Tooltip,
   TooltipContent,
@@ -73,6 +79,7 @@ import { useToolbarRovingFocus } from "@/shared/ui/useToolbarRovingFocus";
 import { useSessionErrorCount } from "../diagnostics/sessionErrorStore";
 import { useKernel } from "../KernelContext";
 import { useSessionStatusSelector } from "../resources/useSessionStatus";
+import { liveChartsWorkspaceStore } from "../workspace/liveChartsWorkspace";
 import { analyzeShellState, useAnalyzeShellState } from "./analyzeShellState";
 import { useLayoutSelector } from "./useLayout";
 import {
@@ -80,11 +87,16 @@ import {
   isLiveChartsViewportModule,
 } from "./ViewportTabHost.model";
 import { useWorkspaceSessionMode } from "./WorkspaceContentScope";
+import { workspaceNavigation } from "./workspaceNavigation";
 import {
   buildLeftRailZones,
   buildRightRailZones,
   type RailItemTone,
 } from "./WorkspaceSideRail.model";
+
+const CHART_TABS: readonly LiveChartsViewTab[] = [
+  "overview", "magnetization", "energy", "convergence", "custom", "hysteresis", "fmr",
+];
 
 const INSPECTOR_TAB_ICONS: Record<string, LucideIcon> = {
   data: Database,
@@ -158,15 +170,10 @@ function LeftRailSessionErrorBridge({
 }
 
 function useAnalyzeModuleRegistryRevision(): number {
-  const revisionRef = useRef(0);
   return useSyncExternalStore(
-    (onStoreChange) =>
-      ANALYZE_MODULE_REGISTRY.subscribe(() => {
-        revisionRef.current += 1;
-        onStoreChange();
-      }),
-    () => revisionRef.current,
-    () => 0,
+    useCallback((onStoreChange) => ANALYZE_MODULE_REGISTRY.subscribe(onStoreChange), []),
+    () => ANALYZE_MODULE_REGISTRY.getRevision(),
+    () => ANALYZE_MODULE_REGISTRY.getRevision(),
   );
 }
 
@@ -177,6 +184,7 @@ function useAnalyzeModuleRegistryRevision(): number {
  */
 export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
   const kernel = useKernel();
+  const navigation = workspaceNavigation(kernel);
   const sessionMode = useWorkspaceSessionMode();
   const panelVisible = useLayoutSelector((layout) => layout.panelVisible);
   const activeViewportId = useLayoutSelector(
@@ -192,6 +200,8 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     (s) => s.rightToolActive,
   );
   const activeLiveChartsRightTool = useLiveChartsUiSelector((s) => s.rightTool);
+  const chartTab = useLiveChartsUiSelector((s) => s.viewTab);
+  const chartPane = useLiveChartsUiSelector((s) => s.selectedPaneId);
 
   const explorerTab = useExplorerStoreSelector((explorer) => explorer.activeTab);
   const [liveErrorScope, setLiveErrorScope] = useState<LeftRailLiveErrorScope>({
@@ -220,10 +230,21 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     (s) => s.rightAnalyzeToolActive,
   );
 
+  const activeWorkspaceSelection = useAnalyzeWorkspaceSelector(
+    (s) => s.selection,
+    { store: kernel.analyzeWorkspace },
+  );
+  const activeWorkspaceInstance = useAnalyzeWorkspaceSelector(
+    (s) => selectActiveInstance(s),
+    { store: kernel.analyzeWorkspace },
+  );
   const activeAnalyzeModuleId = useAnalysisContextSelector(
     (s) => s.activeModuleId,
     { store: kernel.analysisContext },
   );
+  const effectiveAnalyzePluginId = activeWorkspaceInstance
+    ? ANALYZE_MODULE_REGISTRY.resolveLegacyPluginId(activeWorkspaceInstance.moduleId)
+    : activeAnalyzeModuleId;
   const activeAnalysisSource = useAnalysisContextSelector(
     (s) => s.activeSource,
     { store: kernel.analysisContext },
@@ -250,31 +271,21 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
         : null;
 
   const registryRevision = useAnalyzeModuleRegistryRevision();
-  const [addPopoverOpen, setAddPopoverOpen] = useState(false);
 
-  // Ensure the active Analyze plugin is loaded so its RightToolPanels[] populate the right rail.
+  // Ensure the active Analyze plugin is loaded only when an instance is selected.
   useEffect(() => {
-    if (!isAnalyze) return;
-    if (ANALYZE_MODULE_REGISTRY.getLoadedPlugin(activeAnalyzeModuleId)) return;
-    void ANALYZE_MODULE_REGISTRY.loadPlugin(activeAnalyzeModuleId).catch(
+    if (!isAnalyze || !activeWorkspaceInstance) return;
+    if (ANALYZE_MODULE_REGISTRY.getLoadedPlugin(effectiveAnalyzePluginId)) return;
+    void ANALYZE_MODULE_REGISTRY.loadPlugin(effectiveAnalyzePluginId).catch(
       () => undefined,
     );
-  }, [activeAnalyzeModuleId, isAnalyze, registryRevision]);
-
-  const visibleAnalyzeManifests = useMemo(() => {
-    void registryRevision;
-    return ANALYZE_MODULE_REGISTRY.listManifests();
-  }, [registryRevision]);
-
-  const optionalAnalyzeManifests = useMemo(() => {
-    void registryRevision;
-    return ANALYZE_MODULE_REGISTRY.listOptionalManifests();
-  }, [registryRevision]);
+  }, [activeWorkspaceInstance, effectiveAnalyzePluginId, isAnalyze, registryRevision]);
 
   const activeLoadedPlugin = useMemo(() => {
     void registryRevision;
-    return ANALYZE_MODULE_REGISTRY.getLoadedPlugin(activeAnalyzeModuleId) ?? null;
-  }, [activeAnalyzeModuleId, registryRevision]);
+    if (!activeWorkspaceInstance || spectrumViewInput(activeWorkspaceInstance)) return null;
+    return ANALYZE_MODULE_REGISTRY.getLoadedPlugin(effectiveAnalyzePluginId) ?? null;
+  }, [activeWorkspaceInstance, effectiveAnalyzePluginId, registryRevision]);
 
   const derivedRegistry = useDerivedDatasetRegistry(kernel.derivedDatasets);
   const derivedVersion = useSyncExternalStore(
@@ -298,6 +309,8 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
 
   const choose = (active: boolean, disabled: boolean, select: () => void) => () => {
     if (disabled) return;
+    const pending = navigation.getSnapshot().restore;
+    if (pending) navigation.cancelRestore(pending.id);
     if (open && active) {
       setOpen(false);
       return;
@@ -309,17 +322,6 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
   const explorerIconById = useMemo(
     () => new Map(EXPLORER_TABS.map((tab) => [tab.id, tab.icon] as const)),
     [],
-  );
-
-  const manifestIconById = useMemo(
-    () =>
-      new Map(
-        visibleAnalyzeManifests.map((manifest) => [
-          manifest.id,
-          manifest.icon,
-        ] as const),
-      ),
-    [visibleAnalyzeManifests],
   );
 
   const rightToolIconById = useMemo(
@@ -344,27 +346,24 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
         explorerTabs: EXPLORER_TABS,
         activeExplorerTab: explorerTab,
         leftDrawerView,
-        activeAnalyzeModuleId,
-        visibleAnalyzeManifests,
         sessionErrorCount,
       });
 
       const toRenderable = (
         item: (typeof model.zone1)[number],
       ): RenderableRailItem => {
-        if (item.kind === "analyze-module" && item.moduleId) {
-          const modId = item.moduleId;
+        if (item.kind === "analyze-drawer" && item.drawerView) {
+          const targetDrawerView = item.drawerView;
           return {
             id: item.id,
             label: item.label,
             active: item.active,
             disabled: item.disabled,
             disabledReason: item.disabledReason,
-            icon: manifestIconById.get(modId) ?? LayoutGrid,
+            icon: targetDrawerView === "analyze-catalog" ? Plus : ListTree,
             tone: item.tone,
             onSelect: choose(item.active, item.disabled, () => {
-              analyzeShellState.setLeftDrawerView("analyze-module");
-              (kernel.analysisContext ?? undefined)?.setActiveModuleId(modId);
+              analyzeShellState.setLeftDrawerView(targetDrawerView);
             }),
           };
         }
@@ -491,11 +490,13 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
       if (item.kind === "analyze-tool" && item.toolId) {
         const toolId = item.toolId;
         const toolIcon =
-          toolId === ANALYZE_SPATIAL_INSPECTOR_TOOL_ID
-            ? spatialVisualMode === "3d"
-              ? Box
-              : LayoutGrid
-            : (rightToolIconById.get(toolId) ?? SlidersHorizontal);
+          toolId === ANALYZE_NODE_INSPECTOR_TOOL_ID
+            ? SlidersHorizontal
+            : toolId === ANALYZE_SPATIAL_INSPECTOR_TOOL_ID
+              ? spatialVisualMode === "3d"
+                ? Box
+                : LayoutGrid
+              : (rightToolIconById.get(toolId) ?? SlidersHorizontal);
         return {
           id: item.id,
           label: item.label,
@@ -553,7 +554,6 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     leftDrawerView,
     liveChartsLeftDrawerMode,
     liveChartsRightToolActive,
-    manifestIconById,
     open,
     rightAnalyzeToolActive,
     rightToolIconById,
@@ -562,7 +562,151 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     side,
     spatialVisualMode,
     stagedDirtyCount,
-    visibleAnalyzeManifests,
+  ]);
+
+  // Both rails observe the same controls. Only the right one owns the address
+  // projection because it also knows which plugin tools are currently available.
+  const restoreId = useSyncExternalStore(navigation.subscribe, () => {
+    const state = navigation.getSnapshot();
+    return state.restore ? null : state.restoreId;
+  }, () => null);
+  const applied = useRef(0);
+  useLayoutEffect(() => {
+    if (side !== "right" || sessionMode !== "live-session" || restoreId === null) return;
+    const state = navigation.getSnapshot();
+    if (state.restore || state.restoreId !== restoreId) return;
+    if (applied.current !== restoreId && restoreId !== 0) {
+      applied.current = restoreId;
+      const { drawer, plugin, tool, surface, analysisSplit, chart, pane } = state.panels;
+      if (isLiveCharts) {
+        const chartTab = CHART_TABS.find((tab) => tab === chart) ?? "overview";
+        const selected = liveChartsUiStore.getSnapshot().paneOrder.find((id) => id === pane);
+        const paneId = pane && isBuiltinLiveChartPaneKey(pane) ? pane : selected ?? "mag";
+        liveChartsUiStore.setViewTab(chartTab);
+        liveChartsUiStore.selectPane(paneId);
+        liveChartsWorkspaceStore.setSelectedDescriptorId(
+          chartTab === "energy" || chartTab === "convergence" || chartTab === "custom" ? chartTab : "magnetization",
+        );
+        liveChartsUiStore.setLeftDrawerMode(drawer === "model" ? "explorer" : "live-charts");
+        const leftTab = drawer === "entries" || drawer === "windows" ? drawer : "explorer";
+        const rightTool = tool === "measure" || tool === "export" ? tool : "inspector";
+        liveChartsUiStore.setLeftTab(leftTab);
+        const showTool = state.inspector.right === "live-chart-tool";
+        if (showTool) liveChartsUiStore.setRightTool(rightTool);
+        // Applying defaults may leave every store unchanged. In that case there
+        // is no subsequent render to remove stale parameters from the address.
+        navigation.publishPanels({
+          drawer: drawer === "model" ? drawer : leftTab, tool: showTool ? rightTool : null,
+          chart: chartTab, pane: paneId,
+        }, true);
+      } else if (isAnalyze) {
+        const {
+          analysisInstance,
+          analysisSource,
+          analysisModel,
+          analysisView,
+        } = state.panels;
+        const resolvedDrawer =
+          drawer === "model"
+            ? "explorer"
+            : drawer === "analyze-catalog"
+              ? "analyze-catalog"
+              : "analyze-tree";
+        analyzeShellState.setLeftDrawerView(resolvedDrawer);
+
+        const ws = kernel.analyzeWorkspace;
+        if (ws) {
+          const snap = ws.get();
+          if (analysisInstance && snap.instances.some((i) => i.instanceId === analysisInstance)) {
+            ws.select({
+              kind: "analysis-instance",
+              instanceId: analysisInstance,
+              viewId: analysisView ?? undefined,
+            });
+          } else if (
+            analysisModel &&
+            snap.analyticalModels.some((m) => m.modelInstanceId === analysisModel)
+          ) {
+            ws.select({ kind: "analytical-model", modelInstanceId: analysisModel });
+          } else if (analysisSource && snap.sources.some((s) => s.id === analysisSource)) {
+            ws.select({ kind: "source", sourceId: analysisSource });
+          } else if (plugin) {
+            // Spec 36 §3: legacy `plugin` query param alone never fabricates a draft or computes;
+            // select an existing instance ONLY when unambiguous.
+            const matching = snap.instances.filter(
+              (i) => i.moduleId === plugin || ANALYZE_MODULE_REGISTRY.resolveLegacyPluginId(i.moduleId) === plugin,
+            );
+            if (matching.length === 1) {
+              ws.select({
+                kind: "analysis-instance",
+                instanceId: matching[0]!.instanceId,
+                viewId: matching[0]!.activeViewId,
+              });
+            }
+          }
+        }
+
+        const resolvedSurface =
+          surface === "analyze-2d" ? surface :
+          surface === "analyze-3d" ? surface : "charts";
+        const resolvedSplit =
+          analysisSplit === "split-2d" ? analysisSplit :
+          analysisSplit === "split-3d" ? analysisSplit :
+          analysisSplit === "compare-ab" ? analysisSplit : "solo";
+        kernel.analysisContext?.setViewSurface(resolvedSurface);
+        kernel.analysisContext?.setSplitMode(resolvedSplit);
+        if (state.inspector.right === "analyze-tool") {
+          kernel.analysisContext?.setActiveRightToolId(
+            activeAnalyzeModuleId,
+            tool ?? ANALYZE_NODE_INSPECTOR_TOOL_ID,
+          );
+        }
+        navigation.publishPanels({
+          drawer: resolvedDrawer === "explorer" ? "model" : resolvedDrawer,
+          analysisInstance: analysisInstance ?? null,
+          analysisSource: analysisSource ?? null,
+          analysisModel: analysisModel ?? null,
+          analysisView: analysisView ?? null,
+          surface: resolvedSurface,
+          analysisSplit: resolvedSplit,
+          tool: state.inspector.right === "analyze-tool" ? (tool ?? ANALYZE_NODE_INSPECTOR_TOOL_ID) : null,
+        }, true);
+      }
+      return;
+    }
+    applied.current = restoreId;
+    if (isLiveCharts) {
+      navigation.publishPanels({
+        drawer: liveChartsLeftDrawerMode === "explorer" ? "model" : activeLiveChartsLeftTab,
+        tool: liveChartsRightToolActive ? activeLiveChartsRightTool : null,
+        chart: chartTab, pane: chartPane,
+      });
+    } else if (isAnalyze) {
+      const resolved = zones[1].find((item) => item.active)?.id.slice("analyze-tool:".length);
+      const sel = activeWorkspaceSelection;
+      navigation.publishPanels({
+        drawer: leftDrawerView === "explorer" ? "model" : leftDrawerView,
+        analysisInstance:
+          sel.kind === "analysis-instance" || sel.kind === "analysis-reference"
+            ? sel.instanceId
+            : null,
+        analysisSource: sel.kind === "source" ? sel.sourceId : null,
+        analysisModel: sel.kind === "analytical-model" ? sel.modelInstanceId : null,
+        analysisView: sel.kind === "analysis-instance" ? (sel.viewId ?? null) : null,
+        analysisRev: activeWorkspaceInstance ? String(activeWorkspaceInstance.resultRevision) : null,
+        tool: rightAnalyzeToolActive ? (resolved ?? activeAnalyzeRightToolId ?? ANALYZE_NODE_INSPECTOR_TOOL_ID) : null,
+        surface: analyzeViewSurface, analysisSplit: analyzeSplitMode,
+      }, Boolean(rightAnalyzeToolActive && resolved && resolved !== activeAnalyzeRightToolId));
+    } else {
+      navigation.publishPanels({});
+    }
+  }, [
+    activeAnalyzeModuleId, activeAnalyzeRightToolId, activeLiveChartsLeftTab, activeLiveChartsRightTool,
+    activeLoadedPlugin, activeWorkspaceInstance, activeWorkspaceSelection, analyzeSplitMode,
+    analyzeViewSurface, chartPane, chartTab, isAnalyze, isLiveCharts, kernel.analysisContext,
+    kernel.analyzeWorkspace, leftDrawerView, liveChartsLeftDrawerMode,
+    liveChartsRightToolActive, navigation, restoreId, rightAnalyzeToolActive, sessionMode, side,
+    zones,
   ]);
 
   const railRef = useRef<HTMLDivElement | null>(null);
@@ -570,8 +714,8 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     () =>
       zones
         .map((zone) => zone.map((item) => `${item.id}:${item.disabled}`).join(","))
-        .join("|") + `|add:${side === "left" && isAnalyze}`,
-    [isAnalyze, side, zones],
+        .join("|"),
+    [zones],
   );
   const onToolbarKeyDown = useToolbarRovingFocus(railRef, {
     orientation: "vertical",
@@ -703,106 +847,6 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
                 </Tooltip>
               );
             })}
-
-            {side === "left" && isAnalyze && zoneIndex === 1 ? (
-              <Popover open={addPopoverOpen} onOpenChange={setAddPopoverOpen}>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <PopoverTrigger asChild>
-                      <button
-                        aria-expanded={addPopoverOpen}
-                        aria-haspopup="dialog"
-                        aria-label="Manage optional Analyze modules"
-                        className="fm-side-rail__item fm-side-rail__item--add"
-                        data-rail-item="analyze-add-module"
-                        data-rail-tone="mauve"
-                        title="Add or toggle optional Analyze modules"
-                        type="button"
-                      >
-                        <Plus aria-hidden="true" size={16} strokeWidth={2} />
-                        <span className="sr-only">
-                          Manage optional Analyze modules
-                        </span>
-                      </button>
-                    </PopoverTrigger>
-                  </TooltipTrigger>
-                  <TooltipContent
-                    className="fm-side-rail__tooltip"
-                    data-side={tooltipSide}
-                    side={tooltipSide}
-                    sideOffset={8}
-                  >
-                    Optional Analyze modules
-                  </TooltipContent>
-                </Tooltip>
-                <PopoverContent
-                  align="start"
-                  aria-label="Optional Analyze modules"
-                  className="fm-side-rail__popover"
-                  side="right"
-                  sideOffset={8}
-                >
-                  <div className="fm-side-rail__popover-head">
-                    <strong>Analyze Extensions</strong>
-                    <span>Enable optional physics modules on the rail</span>
-                  </div>
-                  {optionalAnalyzeManifests.length === 0 ? (
-                    <p className="fm-side-rail__popover-empty">
-                      No optional Analyze modules registered yet.
-                    </p>
-                  ) : (
-                    <div
-                      className="fm-side-rail__popover-list"
-                      role="group"
-                      aria-label="Optional module toggles"
-                    >
-                      {optionalAnalyzeManifests.map((manifest) => {
-                        const ModIcon = manifest.icon;
-                        const enabled =
-                          ANALYZE_MODULE_REGISTRY.isOptionalModuleEnabled(
-                            manifest.id,
-                          );
-                        return (
-                          <button
-                            aria-pressed={enabled}
-                            className="fm-side-rail__popover-item"
-                            data-optional-module-id={manifest.id}
-                            key={manifest.id}
-                            onClick={() => {
-                              const nextEnabled =
-                                ANALYZE_MODULE_REGISTRY.toggleOptionalModule(
-                                  manifest.id,
-                                );
-                              if (nextEnabled) {
-                                analyzeShellState.setLeftDrawerView(
-                                  "analyze-module",
-                                );
-                                (
-                                  kernel.analysisContext ?? undefined
-                                )?.setActiveModuleId(manifest.id);
-                                if (!open) setOpen(true);
-                              }
-                            }}
-                            type="button"
-                          >
-                            <ModIcon aria-hidden="true" size={15} />
-                            <span className="fm-side-rail__popover-label">
-                              {manifest.label}
-                            </span>
-                            <span
-                              aria-hidden="true"
-                              className="fm-side-rail__popover-check"
-                            >
-                              {enabled ? <Check size={14} /> : null}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </PopoverContent>
-              </Popover>
-            ) : null}
           </div>
         ))}
       </div>

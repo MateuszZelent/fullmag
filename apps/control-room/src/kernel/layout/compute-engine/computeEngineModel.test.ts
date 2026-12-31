@@ -298,7 +298,7 @@ describe("computeEngineModel", () => {
       tone: "local",
     });
     expect(summarizeActiveComputeChip(true, false, hybrid, null)).toEqual({
-      label: "PCSS · Sign in",
+      label: "MicroLab · Sign in",
       tone: "warn",
     });
     expect(summarizeActiveComputeChip(true, true, hybrid, "PCSS 4h")).toEqual({

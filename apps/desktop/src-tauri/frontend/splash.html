@@ -1,0 +1,781 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Fullmag Startup</title>
+    <link rel="modulepreload" href="/brand/hybrid-assembly-renderer.mjs" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --splash-solid-bg: #0d0d16;
+        --splash-surface: rgb(16 18 32 / 0.94);
+        --splash-surface-opaque: #121422;
+        --splash-border: rgb(148 163 184 / 0.16);
+        --splash-highlight: rgb(255 255 255 / 0.08);
+        --splash-text-primary: #e6ecff;
+        --splash-text-secondary: #a8b5d4;
+        --splash-text-muted: #8492b5;
+        --splash-pill-bg: rgb(255 255 255 / 0.05);
+        --splash-pill-border: rgb(205 214 244 / 0.12);
+        --splash-track: rgb(148 163 184 / 0.2);
+        --splash-grid-dot: rgb(137 180 250 / 0.14);
+        --splash-glow-fdm: rgb(56 189 248 / 0.16);
+        --splash-glow-fem: rgb(217 70 239 / 0.15);
+        --splash-glow-core: rgb(137 180 250 / 0.11);
+        --splash-guide-stroke: rgb(137 180 250 / 0.48);
+        --splash-error-bg: rgb(243 139 168 / 0.1);
+        --splash-error-border: rgb(243 139 168 / 0.34);
+        --splash-error-text: #f592ad;
+        --splash-btn-bg: rgb(255 255 255 / 0.06);
+        --splash-btn-border: rgb(205 214 244 / 0.2);
+        --splash-btn-hover: rgb(255 255 255 / 0.12);
+        --splash-btn-primary-bg: #89b4fa;
+        --splash-btn-primary-fg: #11111b;
+        --splash-focus: #89b4fa;
+        --splash-shadow:
+          0 2px 6px rgb(4 6 14 / 0.35),
+          0 10px 22px rgb(4 6 14 / 0.42),
+          0 18px 24px -10px rgb(4 6 14 / 0.5);
+        --splash-ease-soft: cubic-bezier(0.3, 0.7, 0.2, 1);
+        --splash-spring: linear(
+          0, 0.014 1.5%, 0.058 3.2%, 0.228 6.8%, 0.946 18%, 1.045 25%,
+          1.055 30%, 1.012 44%, 0.996 62%, 1
+        );
+        --splash-font-ui: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+        --splash-font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, monospace;
+      }
+
+      @media (prefers-color-scheme: light) {
+        :root {
+          --splash-solid-bg: #e9ecf3;
+          --splash-surface: rgb(246 247 251 / 0.96);
+          --splash-surface-opaque: #f5f6fa;
+          --splash-border: rgb(76 79 105 / 0.18);
+          --splash-highlight: rgb(255 255 255 / 0.94);
+          --splash-text-primary: #1e243d;
+          --splash-text-secondary: #4c4f69;
+          --splash-text-muted: #585c71;
+          --splash-pill-bg: rgb(76 79 105 / 0.06);
+          --splash-pill-border: rgb(76 79 105 / 0.14);
+          --splash-track: rgb(76 79 105 / 0.16);
+          --splash-grid-dot: rgb(30 102 245 / 0.12);
+          --splash-glow-fdm: rgb(14 165 233 / 0.14);
+          --splash-glow-fem: rgb(192 38 211 / 0.12);
+          --splash-glow-core: rgb(99 102 241 / 0.08);
+          --splash-guide-stroke: rgb(30 102 245 / 0.42);
+          --splash-error-bg: rgb(210 15 57 / 0.08);
+          --splash-error-border: rgb(210 15 57 / 0.28);
+          --splash-error-text: #b4082d;
+          --splash-btn-bg: rgb(76 79 105 / 0.06);
+          --splash-btn-border: rgb(76 79 105 / 0.24);
+          --splash-btn-hover: rgb(76 79 105 / 0.12);
+          --splash-btn-primary-bg: #1e66f5;
+          --splash-btn-primary-fg: #ffffff;
+          --splash-focus: #1e66f5;
+          --splash-shadow:
+            0 2px 6px rgb(30 36 61 / 0.12),
+            0 10px 20px rgb(30 36 61 / 0.16),
+            0 18px 24px -10px rgb(30 36 61 / 0.18);
+        }
+      }
+
+      @media (prefers-reduced-transparency: reduce) {
+        :root {
+          --splash-surface: var(--splash-surface-opaque);
+        }
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background: transparent;
+        color: var(--splash-text-primary);
+        font-family: var(--splash-font-ui);
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+
+      body {
+        padding: 24px;
+        display: grid;
+        place-items: center;
+      }
+
+      html[data-opaque-window],
+      html[data-opaque-window] body {
+        background: var(--splash-solid-bg);
+      }
+
+      html[data-opaque-window] body {
+        padding: 0;
+      }
+
+      .fm-splash-card {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        display: grid;
+        grid-template-rows: auto minmax(0, 1fr) auto;
+        padding: 18px 24px 20px;
+        gap: 6px;
+        border-radius: 24px;
+        border: 1px solid var(--splash-border);
+        background:
+          radial-gradient(ellipse 56% 62% at 28% 48%, var(--splash-glow-fdm), transparent 68%),
+          radial-gradient(ellipse 56% 62% at 72% 48%, var(--splash-glow-fem), transparent 68%),
+          radial-gradient(ellipse 46% 42% at 50% 50%, var(--splash-glow-core), transparent 70%),
+          var(--splash-surface);
+        box-shadow:
+          inset 0 1px 0 var(--splash-highlight),
+          var(--splash-shadow);
+        contain: layout style paint;
+        overflow: hidden;
+        opacity: 1;
+        scale: 1;
+        transition-property: opacity, scale;
+        transition-duration: 220ms, 340ms;
+        transition-timing-function: ease-out, var(--splash-ease-soft);
+        cursor: default;
+      }
+
+      @supports (transition-timing-function: linear(0, 1)) {
+        .fm-splash-card {
+          transition-timing-function: ease-out, var(--splash-spring);
+        }
+      }
+
+      @starting-style {
+        .fm-splash-card {
+          opacity: 0;
+        }
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        @starting-style {
+          .fm-splash-card {
+            scale: 0.96;
+          }
+        }
+      }
+
+      .fm-splash-card[data-closing] {
+        opacity: 0;
+        transition-property: opacity, scale;
+        transition-duration: 180ms, 180ms;
+        transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1), cubic-bezier(0.4, 0, 0.2, 1);
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .fm-splash-card[data-closing] {
+          scale: 1.02;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .fm-splash-card {
+          scale: 1;
+          transition-property: opacity;
+          transition-duration: 100ms;
+          transition-timing-function: ease-out;
+        }
+        .fm-splash-card[data-closing] {
+          scale: 1;
+          transition-property: opacity;
+          transition-duration: 80ms;
+          transition-timing-function: ease-out;
+        }
+      }
+
+      html[data-opaque-window] .fm-splash-card {
+        border-radius: 0;
+        box-shadow: inset 0 1px 0 var(--splash-highlight);
+      }
+
+      /* Top brand row */
+      .fm-splash-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        min-height: 24px;
+        z-index: 2;
+      }
+
+      .fm-splash-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      .fm-splash-brand__mark {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 16px;
+        flex-shrink: 0;
+      }
+
+      .fm-splash-brand__mark img {
+        display: block;
+        width: 24px;
+        height: 15px;
+      }
+
+      .fm-splash-brand__name {
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: -0.015em;
+        color: var(--splash-text-primary);
+      }
+
+      .fm-splash-brand__tag {
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--splash-text-muted);
+      }
+
+      .fm-splash-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 3px 9px;
+        border-radius: 9999px;
+        border: 1px solid var(--splash-pill-border);
+        background: var(--splash-pill-bg);
+        color: var(--splash-text-secondary);
+        font: 500 11px/1.2 var(--splash-font-mono);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+
+      /* Center animated stage */
+      .fm-splash-body {
+        position: relative;
+        min-height: 0;
+        display: grid;
+        place-items: center;
+      }
+
+      .fm-splash-stage {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        min-height: 210px;
+        display: grid;
+        place-items: center;
+        background-image: radial-gradient(var(--splash-grid-dot) 1px, transparent 1px);
+        background-size: 20px 20px;
+        background-position: center;
+        mask-image: radial-gradient(ellipse 68% 72% at 50% 50%, black 42%, transparent 98%);
+        -webkit-mask-image: radial-gradient(ellipse 68% 72% at 50% 50%, black 42%, transparent 98%);
+      }
+
+      .fm-splash-card[data-act="morph"] .fm-splash-stage,
+      .fm-splash-card[data-act="logo"] .fm-splash-stage {
+        background-image: none;
+        mask-image: none;
+        -webkit-mask-image: none;
+      }
+
+      .fm-splash-canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        display: block;
+        opacity: 1;
+        transition: opacity 320ms ease-out;
+        pointer-events: none;
+      }
+
+      .fm-splash-card[data-act="logo"] .fm-splash-canvas {
+        opacity: 0;
+      }
+
+      /* Instant frame-0 blueprint guide before canvas first paint */
+      .fm-splash-guide {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        color: var(--splash-guide-stroke);
+        opacity: 1;
+        transition: opacity 200ms ease-out;
+        pointer-events: none;
+      }
+
+      .fm-splash-canvas[data-drawn] + .fm-splash-guide,
+      .fm-splash-card[data-act="logo"] .fm-splash-guide {
+        opacity: 0;
+      }
+
+      @keyframes fm-guide-trace {
+        to {
+          stroke-dashoffset: -360;
+        }
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .fm-splash-guide__trace {
+          animation: fm-guide-trace 1.6s linear infinite;
+        }
+      }
+
+      /* Calm ambient aura behind the settled HiDPI emblem — fills stage so gradients reach 0 well before any edge */
+      .fm-splash-aura {
+        position: absolute;
+        inset: 0;
+        background:
+          radial-gradient(ellipse 32% 54% at 39% 50%, var(--splash-glow-fdm), transparent 72%),
+          radial-gradient(ellipse 32% 54% at 61% 50%, var(--splash-glow-fem), transparent 72%);
+        opacity: 0;
+        transition: opacity 360ms ease-out;
+        pointer-events: none;
+      }
+
+      .fm-splash-card[data-act="logo"] .fm-splash-aura {
+        opacity: 0.9;
+      }
+
+      @keyframes fm-aura-breath {
+        0%,
+        100% {
+          opacity: 0.65;
+          scale: 0.98;
+        }
+        50% {
+          opacity: 1;
+          scale: 1.04;
+        }
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .fm-splash-card[data-act="logo"] .fm-splash-aura {
+          animation: fm-aura-breath 3.2s ease-in-out infinite;
+        }
+      }
+
+      .fm-splash-emblem {
+        position: relative;
+        width: 210px;
+        height: 210px;
+        display: grid;
+        place-items: center;
+        opacity: 0;
+        transition: opacity 320ms ease-out;
+        pointer-events: none;
+      }
+
+      .fm-splash-emblem img {
+        display: block;
+        width: 210px;
+        height: 210px;
+      }
+
+      .fm-splash-card[data-act="logo"] .fm-splash-emblem {
+        opacity: 1;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .fm-splash-canvas,
+        .fm-splash-guide {
+          display: none;
+        }
+        .fm-splash-emblem {
+          opacity: 1;
+          transition: none;
+        }
+        .fm-splash-stage {
+          background-image: none;
+          mask-image: none;
+          -webkit-mask-image: none;
+        }
+      }
+
+      /* Error panel (replaces stage + progress when sidecar boot fails) */
+      .fm-splash-error {
+        width: 100%;
+        max-width: 500px;
+        display: grid;
+        gap: 12px;
+        padding: 16px 18px;
+        border-radius: 16px;
+        border: 1px solid var(--splash-error-border);
+        background: var(--splash-error-bg);
+        text-align: left;
+        opacity: 1;
+        translate: 0 0;
+        transition: opacity 200ms ease-out, translate 200ms var(--splash-ease-soft);
+      }
+
+      @starting-style {
+        .fm-splash-error {
+          opacity: 0;
+        }
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        @starting-style {
+          .fm-splash-error {
+            translate: 0 6px;
+          }
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .fm-splash-error {
+          translate: 0 0;
+          transition: opacity 80ms ease-out;
+        }
+      }
+
+      .fm-splash-error[hidden] {
+        display: none;
+      }
+
+      .fm-splash-error__head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .fm-splash-error__icon {
+        width: 20px;
+        height: 20px;
+        flex-shrink: 0;
+        color: var(--splash-error-text);
+      }
+
+      .fm-splash-error__title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--splash-text-primary);
+      }
+
+      .fm-splash-error__detail {
+        margin: 0;
+        max-height: 92px;
+        overflow: auto;
+        padding: 8px 10px;
+        border-radius: 10px;
+        border: 1px solid var(--splash-border);
+        background: var(--splash-pill-bg);
+        color: var(--splash-text-secondary);
+        font: 400 11.5px/1.45 var(--splash-font-mono);
+        white-space: pre-wrap;
+        word-break: break-word;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+
+      .fm-splash-error__actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .fm-splash-btn {
+        appearance: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 30px;
+        padding: 0 13px;
+        border-radius: 9px;
+        border: 1px solid var(--splash-btn-border);
+        background: var(--splash-btn-bg);
+        color: var(--splash-text-primary);
+        font: 500 12px/1 var(--splash-font-ui);
+        cursor: pointer;
+        transition: background-color 140ms ease, border-color 140ms ease;
+      }
+
+      .fm-splash-btn:hover {
+        background: var(--splash-btn-hover);
+      }
+
+      .fm-splash-btn:focus-visible {
+        outline: 2px solid var(--splash-focus);
+        outline-offset: 2px;
+      }
+
+      .fm-splash-btn--primary {
+        border-color: transparent;
+        background: var(--splash-btn-primary-bg);
+        color: var(--splash-btn-primary-fg);
+        font-weight: 600;
+      }
+
+      .fm-splash-btn--primary:hover {
+        filter: brightness(1.06);
+        background: var(--splash-btn-primary-bg);
+      }
+
+      .fm-splash-btn[hidden] {
+        display: none;
+      }
+
+      .fm-splash-card[data-failed] .fm-splash-stage,
+      .fm-splash-card[data-failed] .fm-splash-footer {
+        display: none;
+      }
+
+      /* Bottom status & progress strip (~48px) */
+      .fm-splash-footer {
+        display: grid;
+        gap: 8px;
+        min-height: 36px;
+        align-content: end;
+        z-index: 2;
+      }
+
+      .fm-splash-progress {
+        appearance: none;
+        -webkit-appearance: none;
+        display: block;
+        width: 100%;
+        height: 4px;
+        border: 0 solid;
+        border-radius: 9999px;
+        overflow: clip;
+        container-type: inline-size;
+        background: var(--splash-track);
+        --progress-bar-indeterminate-size: 32%;
+        --progress-bar-indeterminate-animation-duration: 1.4s;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .fm-splash-progress {
+          --progress-bar-indeterminate-animation-duration: 10s;
+        }
+      }
+
+      .fm-splash-progress:indeterminate {
+        --progress-bar-animation: fm-splash-indeterminate
+          var(--progress-bar-indeterminate-animation-duration) infinite linear;
+      }
+
+      .fm-splash-progress::-webkit-progress-bar {
+        background: transparent;
+      }
+
+      .fm-splash-progress::-webkit-progress-value {
+        border-radius: 9999px;
+        background: linear-gradient(90deg, #38bdf8 0%, #a855f7 56%, #e879f9 100%);
+        transition: inline-size 220ms var(--splash-ease-soft);
+        animation: var(--progress-bar-animation, revert-rule);
+      }
+
+      .fm-splash-progress::-moz-progress-bar {
+        border-radius: 9999px;
+        background: linear-gradient(90deg, #38bdf8 0%, #a855f7 56%, #e879f9 100%);
+        transition: inline-size 220ms var(--splash-ease-soft);
+        animation: var(--progress-bar-animation, revert-rule);
+      }
+
+      @keyframes fm-splash-indeterminate {
+        from,
+        to {
+          inline-size: var(--progress-bar-indeterminate-size);
+          margin-right: auto;
+        }
+        from {
+          translate: -100%;
+        }
+        to {
+          translate: 100cqi;
+        }
+      }
+
+      .fm-splash-meta {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        min-height: 16px;
+      }
+
+      .fm-splash-status {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.3;
+        color: var(--splash-text-secondary);
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .fm-splash-percent {
+        font: 500 11px/1.2 var(--splash-font-mono);
+        font-variant-numeric: tabular-nums;
+        color: var(--splash-text-muted);
+        flex-shrink: 0;
+      }
+
+      @media (forced-colors: active) {
+        .fm-splash-card {
+          background: Canvas;
+          color: CanvasText;
+          border-color: CanvasText;
+          box-shadow: none;
+        }
+        .fm-splash-stage {
+          background-image: none;
+        }
+        .fm-splash-aura {
+          display: none;
+        }
+        .fm-splash-progress {
+          appearance: auto;
+        }
+        .fm-splash-btn {
+          background: ButtonFace;
+          color: ButtonText;
+          border-color: ButtonText;
+        }
+        .fm-splash-btn--primary {
+          background: Highlight;
+          color: HighlightText;
+        }
+      }
+    </style>
+    <script type="module" src="/splash.mjs"></script>
+  </head>
+  <body>
+    <main class="fm-splash-card" data-splash-card data-act="build">
+      <header class="fm-splash-header">
+        <div class="fm-splash-brand">
+          <picture class="fm-splash-brand__mark" aria-hidden="true">
+            <source media="(prefers-color-scheme: light)" srcset="/brand/fullmag-mark-compact-light.svg" />
+            <img src="/brand/fullmag-mark-compact-dark.svg" width="24" height="15" alt="" decoding="sync" />
+          </picture>
+          <span class="fm-splash-brand__name">Fullmag</span>
+          <span class="fm-splash-brand__tag" aria-hidden="true">FDM · FEM Micromagnetics</span>
+        </div>
+        <span class="fm-splash-badge" data-splash-version>v0.1.0 · Desktop</span>
+      </header>
+
+      <section class="fm-splash-body" aria-label="Fullmag startup visual">
+        <div class="fm-splash-stage" data-splash-stage>
+          <canvas class="fm-splash-canvas" data-splash-canvas aria-hidden="true"></canvas>
+          <svg
+            class="fm-splash-guide"
+            viewBox="0 0 640 360"
+            fill="none"
+            stroke="currentColor"
+            aria-hidden="true"
+          >
+            <line x1="320" y1="36" x2="320" y2="324" opacity="0.34" stroke-dasharray="3 6" />
+            <circle cx="192" cy="180" r="88" opacity="0.28" stroke-dasharray="2 6" />
+            <circle cx="448" cy="180" r="88" opacity="0.28" stroke-dasharray="2 6" />
+            <path
+              class="fm-splash-guide__trace"
+              d="M 192 98 C 122 98 112 262 192 262 C 254 262 386 98 448 98 C 528 98 518 262 448 262 C 386 262 254 98 192 98 Z"
+              stroke-width="2.5"
+              stroke-linecap="round"
+              stroke-dasharray="140 220"
+            />
+          </svg>
+          <div class="fm-splash-aura" aria-hidden="true"></div>
+          <picture class="fm-splash-emblem" data-splash-emblem>
+            <source media="(prefers-color-scheme: light)" srcset="/brand/fullmag-logo-mark-light.svg" />
+            <img
+              src="/brand/fullmag-logo-vector.svg"
+              width="210"
+              height="210"
+              alt="Fullmag hybrid FDM and Delaunay FEM emblem"
+              fetchpriority="high"
+              decoding="sync"
+            />
+          </picture>
+        </div>
+
+        <div
+          class="fm-splash-error"
+          data-splash-error
+          role="alert"
+          aria-labelledby="fm-splash-error-title"
+          hidden
+        >
+          <div class="fm-splash-error__head">
+            <svg
+              class="fm-splash-error__icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="10" />
+              <line x1="12" y1="8" x2="12" y2="12" />
+              <line x1="12" y1="16" x2="12.01" y2="16" />
+            </svg>
+            <h1 class="fm-splash-error__title" id="fm-splash-error-title">Couldn’t start Fullmag</h1>
+          </div>
+          <p class="fm-splash-error__detail" data-splash-error-detail>
+            The local compute engine did not respond in time.
+          </p>
+          <div class="fm-splash-error__actions">
+            <button
+              type="button"
+              class="fm-splash-btn fm-splash-btn--primary"
+              data-splash-action="retry"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              class="fm-splash-btn"
+              data-splash-action="open-log"
+              hidden
+            >
+              Open API log
+            </button>
+            <button
+              type="button"
+              class="fm-splash-btn"
+              data-splash-action="quit"
+            >
+              Quit
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <footer class="fm-splash-footer">
+        <progress
+          class="fm-splash-progress"
+          data-splash-progress
+          max="100"
+          aria-label="Fullmag startup progress"
+        ></progress>
+        <div class="fm-splash-meta">
+          <p class="fm-splash-status" role="status" aria-live="polite" data-splash-label>
+            Starting local engine…
+          </p>
+          <span class="fm-splash-percent" aria-hidden="true" data-splash-percent></span>
+        </div>
+      </footer>
+    </main>
+  </body>
+</html>

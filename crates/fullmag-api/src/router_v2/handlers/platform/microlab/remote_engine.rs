@@ -2,6 +2,8 @@
 //! A completed stage requires a real solver receipt and locally verified files.
 
 mod execution;
+mod mpi_policy;
+use mpi_policy::{CpuMpiAllocation, CpuMpiDefaults};
 mod reservation;
 mod shared;
 mod study;
@@ -541,6 +543,8 @@ pub(super) struct PcssEngineDefaults {
     pub(super) requested_device: RequestedDevice,
     pub(super) num_cpus: u32,
     pub(super) memory_gb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cpu_mpi: Option<CpuMpiDefaults>,
     pub(super) reserved_duration_minutes: u32,
     pub(super) idle_auto_release_minutes: u32,
     pub(super) pool_max_workers: usize,
@@ -560,6 +564,7 @@ impl Default for PcssEngineDefaults {
             requested_device: RequestedDevice::Gpu,
             num_cpus: MIN_PCSS_CPUS,
             memory_gb: MIN_PCSS_MEMORY_GB,
+            cpu_mpi: None,
             reserved_duration_minutes: 240, // 4 hours default
             idle_auto_release_minutes: 60,  // 1 hour idle guard
             pool_max_workers: 4,
@@ -612,7 +617,7 @@ impl Default for RemoteEnginePolicy {
 
 impl RemoteEnginePolicy {
     fn normalize_shared_requested_device(&mut self) {
-        if self.runner_id.is_none() {
+        if self.runner_id.is_none() || self.pcss_defaults.cpu_mpi.is_some() {
             return;
         }
         let primary = match self.pcss_defaults.partition {
@@ -625,6 +630,14 @@ impl RemoteEnginePolicy {
     }
 
     fn validate(&self) -> Result<(), ApiError> {
+        if self.pcss_defaults.cpu_mpi.is_some()
+            && (self.runner_id.is_some()
+                || self.default_target == EngineTarget::PcssRunner
+                || self.stage_kind_routes.values().any(|t| *t == EngineTarget::PcssRunner)
+                || self.stage_overrides.values().any(|t| *t == EngineTarget::PcssRunner))
+        {
+            self.require_legacy_worker(EngineTarget::PcssRunner)?;
+        }
         shared::validate_policy(self)?;
         let catalog_kinds: HashSet<&'static str> = canonical_stage_catalog()
             .compute_stages
@@ -706,6 +719,7 @@ impl RemoteEnginePolicy {
             ));
         }
         validate_gpu_partition(p.requested_device, p.partition)?;
+        p.cpu_mpi_allocation()?;
         Ok(())
     }
 
@@ -766,6 +780,10 @@ impl RemoteEnginePolicy {
         } else {
             format!("{{\n{}\n    }}", override_lines.join("\n"))
         };
+        let cpu_mpi_line = self.pcss_defaults.cpu_mpi.as_ref().map(|mpi| {
+            format!(r#"    cpu_mpi={{"nodes": {}, "ranks_per_node": {}, "fabric": "infiniband_required"}},"#,
+                mpi.nodes, mpi.ranks_per_node) + "\n"
+        }).unwrap_or_default();
 
         format!(
             r#"import fullmag as fm
@@ -786,7 +804,7 @@ with fm.remote_engine(
     device="{device}",
     num_cpus={num_cpus},
     memory_gb={memory_gb},
-    reserved_duration="{duration_hms}",
+{cpu_mpi_line}    reserved_duration="{duration_hms}",
     idle_auto_release_minutes={idle_guard},
     pool_max_workers={pool_workers},
     per_compute_time_limit="{per_compute_tl}",
@@ -799,6 +817,7 @@ with fm.remote_engine(
             device = self.pcss_defaults.requested_device.as_str(),
             num_cpus = self.pcss_defaults.num_cpus,
             memory_gb = self.pcss_defaults.memory_gb,
+            cpu_mpi_line = cpu_mpi_line,
             idle_guard = self.pcss_defaults.idle_auto_release_minutes,
             pool_workers = self.pcss_defaults.pool_max_workers,
             per_compute_tl = self.pcss_defaults.per_compute_time_limit,
@@ -1114,6 +1133,8 @@ pub(super) struct PlannedStageNode {
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct HybridExecutionPlan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cpu_mpi_allocation: Option<CpuMpiAllocation>,
     pub(super) ready: bool,
     pub(super) blockers: Vec<String>,
     pub(super) warnings: Vec<String>,
@@ -1690,6 +1711,9 @@ impl HybridEngineCoordinator {
         let request_id = req.request_id.unwrap_or_else(Uuid::new_v4);
         {
             let mut guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
+            guard
+                .session_policy(Some(user.id), req.workspace_project_id.as_deref())?
+                .require_legacy_worker(EngineTarget::PcssReserved)?;
             if let Some(existing) = guard.reservations.get(&request_id.to_string()) {
                 if existing.owner_id == user.id
                     && existing.project_id == req.project_id
@@ -1872,6 +1896,7 @@ impl HybridEngineCoordinator {
             )
         });
 
+        let cpu_mpi_allocation = policy.pcss_defaults.cpu_mpi_allocation()?;
         let mut blockers = Vec::new();
         let mut warnings = Vec::new();
         let mut planned_stages = Vec::with_capacity(req.stages.len());
@@ -1905,6 +1930,11 @@ impl HybridEngineCoordinator {
             }
             let (resolved_target, source) =
                 policy.resolve_stage_target(&stage.stage_id, &norm_kind, stage.target_override);
+            if let Err(error) = policy.require_legacy_worker(resolved_target) {
+                if !blockers.contains(&error.message) {
+                    blockers.push(error.message);
+                }
+            }
             if resolved_target.is_remote() {
                 any_remote = true;
                 any_project_remote |= resolved_target != EngineTarget::PcssRunner;
@@ -2040,6 +2070,7 @@ impl HybridEngineCoordinator {
             .collect();
 
         Ok(HybridExecutionPlan {
+            cpu_mpi_allocation,
             ready: blockers.is_empty(),
             blockers,
             warnings,
@@ -2154,6 +2185,7 @@ impl HybridEngineCoordinator {
                 validate_stage(&mut ids, &st.stage_id, &st.stage_kind)?;
             let (resolved_target, _) =
                 scoped.resolve_stage_target(&st.stage_id, &norm_kind, st.target_override);
+            policy.require_legacy_worker(resolved_target)?;
 
             if (resolved_target == EngineTarget::PcssRunner) != st.scene.is_some()
                 || (resolved_target == EngineTarget::PcssRunner && (!canonical_study || policy.runner_id.is_none()))
@@ -2495,6 +2527,9 @@ impl HybridEngineCoordinator {
                 build_run_detail(&entry)
             }
             HybridRunControlAction::ResumeFromFailedStage => {
+                for stage in &entry.resolved_stages {
+                    entry.policy.require_legacy_worker(stage.resolved_target)?;
+                }
                 let resume_idx = {
                     let mut guard = entry.inner.lock().map_err(|_| coordinator_unavailable())?;
                     if guard.cancel_requested {
@@ -2912,6 +2947,9 @@ fn matching_reservation<'a>(
     policy: &RemoteEnginePolicy,
 ) -> Option<&'a ReservedEngineLease> {
     let p = &policy.pcss_defaults;
+    if p.cpu_mpi.is_some() {
+        return None;
+    }
     let mut matching = guard.reservations.values().filter(|lease| {
         requested_id.is_none_or(|id| id == lease.reservation_id)
             && lease.owner_id == owner

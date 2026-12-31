@@ -22,7 +22,9 @@ import fullmag_storage as storage
 from docker_build_control import (BuildControl, BuildControlError, DockerObservationBudgetExceeded, canonical, control_read_script, docker_capture,
                                   compose_capture, build_volume_toolchain, build_volume_runtime_images, bounded_capture,
                                   DEV_CUDA_TARGET_ENV, mirror_console, receipt_dev_cuda_target)
+from docker_engine_inventory import EngineError, current_engine, inspect_consumers, managed_engine
 from docker_dev_host import (
+    PODMAN_GPU_DEVICE, container_engine, compose_service_logging, podman_argv,
     docker_argv, local_volume, require_host, validate_compose_binds,
     validate_daemon_bind_aliases, validate_host_path, validate_linux_mounts,
 )
@@ -31,6 +33,9 @@ import docker_saved_authoring_history as retained_history
 import docker_saved_authoring_generated as generated_authoring
 
 INCLUDE_UNTRACKED_ENV = "FULLMAG_DEV_INCLUDE_UNTRACKED"
+SHARED_PREVIEW_ENV = "FULLMAG_DEV_SHARED_GC_PREVIEW"
+PACKAGE_REFERENCES_ENV = "FULLMAG_DEV_PACKAGE_REFERENCES"
+GIT_INDEX_REUSE_ENV = "FULLMAG_DEV_GIT_INDEX_REUSE"
 _MAX_INCLUDE_UNTRACKED_FILES = 10000
 _MAX_INCLUDE_UNTRACKED_BYTES = 64 * 1024
 _CONTROL_NAMESPACE = re.compile(r"^namespaces/[0-9a-f]{32}$")
@@ -44,7 +49,26 @@ def _session_host():
     return host
 
 
-def _prepare_script_output_permissions(document):
+def _validate_runtime_user_namespace(document):
+    if container_engine() != "podman":
+        return
+    for name in ("backend", "frontend"):
+        service = document["services"][name]
+        if service.get("user") != "65532:65532" or service.get("userns_mode") != "host":
+            raise BuildControlError("Podman runtime user namespace differs from the engine UID mapping")
+
+
+def _pin_runtime_user_namespace(document):
+    if container_engine() != "podman":
+        return
+    # In rootless Podman, host selects the engine's own user namespace.
+    # A second mapping such as keep-id would invalidate the host ACL calculation.
+    for name in ("backend", "frontend"):
+        document["services"][name].setdefault("userns_mode", "host")
+    _validate_runtime_user_namespace(document)
+
+
+def _prepare_script_output_permissions(document, *, verify_retained=False):
     """Grant UID 65532 access only to the explicitly opted-in Linux output tree."""
     from docker_script_output_mounts import OUTPUT_ROOT
 
@@ -60,6 +84,7 @@ def _prepare_script_output_permissions(document):
     if not sys.platform.startswith("linux"):
         raise BuildControlError("Script output permission setup supports only Linux or Windows hosts")
 
+    _validate_runtime_user_namespace(document)
     output_directory = Path(outputs[0].get("source", ""))
     if not output_directory.is_absolute() or ".." in output_directory.parts:
         raise BuildControlError("Script output permission setup requires an absolute child directory")
@@ -74,7 +99,18 @@ def _prepare_script_output_permissions(document):
         )
     try:
         import docker_script_output_permissions as permissions
-        return permissions.prepare_output_tree(output_directory)
+        from linux_native_host import resolve_runtime_host_uid
+        runtime_uid = resolve_runtime_host_uid()
+        try:
+            if verify_retained and container_engine() == "podman":
+                info = output_directory.lstat()
+                return permissions.prepare_output_tree(
+                    output_directory, runtime_uid=runtime_uid, verify_pin=(info.st_dev, info.st_ino))
+            return permissions.prepare_output_tree(output_directory, runtime_uid=runtime_uid)
+        except permissions.ProtectedScratch as error:
+            if container_engine() != "podman":
+                raise
+            return permissions.verify_rootless_tree(output_directory, runtime_uid, error.pin)
     except (OSError, ValueError) as error:
         raise BuildControlError(
             "Cannot safely admit the opted-in script-output directory to backend UID 65532: "
@@ -272,25 +308,51 @@ def _assert_post_build_removed_namespace_absent(metadata):
     for service in ("backend", "frontend"):
         item = absence.get(service)
         identifier = item.get("container_id") if isinstance(item, Mapping) else None
-        if not isinstance(identifier, str):
-            raise BuildControlError("Post-build continuation absence proof has no " + service + " ID")
-        inspected = docker_capture("inspect", identifier, allow_failure=True, timeout=60)
-        if inspected.returncode == 0:
-            raise BuildControlError("A removed post-build service ID is inspectable under the new lease")
-        detail = (inspected.stderr + inspected.stdout).decode("utf-8", "replace")
-        if re.search(
-            r"(?:no such object|no such container):\s*" + re.escape(identifier) + r"(?:\s|$)",
-            detail,
-            re.IGNORECASE,
-        ) is None:
-            raise BuildControlError("Docker did not confirm removed " + service + " absence under the new lease")
-        listed = docker_capture(
-            "ps", "--all", "--quiet", "--no-trunc", "--filter", "id=" + identifier,
-            timeout=60,
-        )
-        if listed.returncode or listed.stdout.decode("utf-8", "replace").split():
-            raise BuildControlError("Removed " + service + " ID is present under the new lease")
+        _removed_container_absence(identifier)
 
+
+def _removed_container_absence(identifier):
+    """Use identical engine proofs before and after the development lease changes."""
+    if not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{64}", identifier):
+        raise BuildControlError("Expected the full removed application container ID")
+    binding = current_engine()
+    podman = binding is not None and binding.engine == "podman"
+    if podman:
+        binding.recheck()
+        if bounded_capture(binding.native_argv("container", "exists", identifier), timeout=60).returncode != 1:
+            raise BuildControlError("Native Podman did not confirm the exact container absence")
+    command = ("container", "inspect") if podman else ("inspect",)
+    inspected = docker_capture(*command, identifier, allow_failure=True, timeout=60)
+    if inspected.returncode == 0:
+        raise BuildControlError("A retained app-container ID is still inspectable in Docker")
+    detail = (inspected.stderr + inspected.stdout).decode("utf-8", "replace")
+    not_found = re.search(
+        r"(?:no such object|no such container):\s*" + re.escape(identifier) + r"(?:\s|$)",
+        detail,
+        re.IGNORECASE,
+    )
+    if podman:
+        not_found = re.fullmatch(
+            r'Error response from daemon: no container with name or ID "' + identifier
+            + r'" found: no such container', inspected.stderr.decode("utf-8", "replace").strip())
+    if not_found is None:
+        raise BuildControlError("Docker inspect did not authoritatively confirm removed app-container absence")
+    absence_result = docker_capture(
+        "ps", "--all", "--quiet", "--no-trunc", "--filter", "id=" + identifier, timeout=60
+    )
+    if absence_result.returncode:
+        raise BuildControlError("Cannot verify removed app-container absence")
+    if absence_result.stdout.decode("utf-8", "replace").split():
+        raise BuildControlError("A retained app-container ID is still present in Docker")
+    return {
+        "container_id": identifier,
+        "inspect_returncode": inspected.returncode,
+        "inspect_output_sha256": hashlib.sha256(
+            inspected.stderr + inspected.stdout
+        ).hexdigest(),
+        "ps_returncode": absence_result.returncode,
+        "ps_output_sha256": hashlib.sha256(absence_result.stdout).hexdigest(),
+    }
 
 
 _PROCESS_RECEIPT_PROBE = """import json,pathlib,sys
@@ -339,6 +401,13 @@ _ACCEPTED_REATTACH_ENVIRONMENT_KEYS = frozenset({
     "FULLMAG_ACCEPTED_REATTACH_REQUEST_SHA256",
 })
 _FRONTEND_OWNER_TMPFS = "/run/fullmag/frontend-owner"
+_DOCKER_OWNER_TMPFS_OPTIONS = "rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700"
+_PODMAN_OWNER_TMPFS_OPTIONS = "rw,nosuid,nodev,noexec,size=1m,mode=0700,U,notmpcopyup"
+
+
+def _frontend_owner_tmpfs():
+    options = _PODMAN_OWNER_TMPFS_OPTIONS if container_engine() == "podman" else _DOCKER_OWNER_TMPFS_OPTIONS
+    return _FRONTEND_OWNER_TMPFS + ":" + options
 
 
 def _normalize_tmpfs_options(value, *, label):
@@ -588,7 +657,7 @@ def _validate_existing_operation_inputs(receipt, expected):
     required = (
         "source_root", "image_id", "source_project_id", "source_worktree_id",
         "source_checkout_kind", "gpu_access_requested", "device_access",
-        "gpu_preflight", "operator_probe_environment_schema",
+        "gpu_preflight", "operator_probe_environment_schema", "shared_gc_preview", "package_references", "git_index_reuse",
         "operator_probe_environment", "operator_probe_environment_sha256",
     )
     for key in required:
@@ -630,6 +699,10 @@ def _validate_prepared_start_context(prepared):
 
 
 def docker_text(*args, timeout=90, combined=False):
+    binding = current_engine()
+    if (binding is not None and binding.engine == "podman" and args[:1] == ("inspect",)
+            and len(args) > 1 and not combined and all(re.fullmatch(r"[a-f0-9]{64}", i) for i in args[1:])):
+        return json.dumps(inspect_consumers(binding, args[1:]).documents)
     result = docker_capture(*args, timeout=timeout)
     return (result.stdout + (result.stderr if combined else b"")).decode("utf-8", "replace")
 
@@ -645,6 +718,12 @@ def consumers():
     inspect`` is no longer a consumer: it is left out exactly as if it had
     exited before the listing. Any other inspection failure still fails.
     """
+    binding = current_engine()
+    if binding is not None:
+        try:
+            return list(inspect_consumers(binding, include_stopped=False).documents)
+        except EngineError as error:
+            raise BuildControlError("Cannot attest active DEV consumers") from error
     ids = docker_text("ps", "--quiet", "--no-trunc").split()
     if not ids:
         return []
@@ -1994,6 +2073,28 @@ def _record_service_pins(control, operation, document, backend_id, frontend_id):
     return records
 
 
+def _verify_service_volumes(document, ids):
+    """Confirm effective role mounts before starting freshly created services."""
+    try:
+        snapshot = inspect_consumers(current_engine(), list(ids.values()))
+        by_id = {row["Id"]: row for row in snapshot.documents}
+        for service, identifier in ids.items():
+            mounts = {m["Destination"]: m for m in by_id[identifier]["Mounts"] if m["Type"] == "volume"}
+            for wanted in document["services"][service]["volumes"]:
+                if wanted.get("type") != "volume":
+                    continue
+                actual = mounts.pop(wanted["target"])
+                volume = document["volumes"][wanted["source"]]["name"]
+                subpath = wanted.get("volume", {}).get("subpath", "")
+                if (actual.get("SubPath", "") != subpath or actual["Name"] != volume
+                        or actual["RW"] is not (not wanted.get("read_only", False))):
+                    raise BuildControlError("DEV service volume role, access or subpath differs")
+            if mounts:
+                raise BuildControlError("Unexpected DEV service volume mount")
+    except (EngineError, KeyError, TypeError, AttributeError) as error:
+        raise BuildControlError("Cannot attest the exact DEV service mounts") from error
+
+
 def _start_compose_services(control, operation, document, *, headless=False):
     # Reject invalid declarations before crossing the daemon-mutation boundary.
     configured = json.loads(compose_capture(document, "config", "--format", "json", timeout=60))
@@ -2001,7 +2102,21 @@ def _start_compose_services(control, operation, document, *, headless=False):
         raise BuildControlError("DEV Compose preflight changed the selected group or services")
     if operation["receipt"].get("host_capacity_migration") is True:
         _assert_host_capacity_migration_quiescent()
+    _validate_runtime_user_namespace(configured)
     operation["receipt"]["compose_preflight"] = "PASS"
+    if "disk_grant" in operation:
+        # Preparing the ledger and frontend can take minutes after admission.
+        # Recheck before creating either service and persist the new revision.
+        import podman_admission
+        try:
+            binding = current_engine()
+            if binding is None or binding.engine != "podman":
+                raise BuildControlError("Podman reservation lost its engine binding")
+            binding.recheck()
+            podman_admission.recheck(operation)
+            control.write(operation["root"] + "/receipt.json", operation["receipt"])
+        except (RuntimeError, ValueError, OSError) as error:
+            raise BuildControlError(f"Podman service admission refused. {error}") from error
     initialized = operation["receipt"].get("initialized_group_ledger_readmission")
     if initialized is not None:
         if operation["receipt"].get("fresh_group_ledger_admission") is not None:
@@ -2018,12 +2133,19 @@ def _start_compose_services(control, operation, document, *, headless=False):
     if not backend_id or not frontend_id:
         raise BuildControlError("Compose did not create both fixed services")
     _record_service_pins(control, operation, document, backend_id, frontend_id)
+    binding = current_engine()
+    if binding is not None:
+        operation["receipt"]["engine_binding"] = binding.to_record()
+        _verify_service_volumes(document, {"backend": backend_id, "frontend": frontend_id})
     operation["daemon_pending"] = True
+    if "disk_grant" in operation:
+        # A detached Compose client can return while the backend still builds.
+        operation["disk_producer_pending"] = True
     services = ("backend",) if headless else ()
     no_deps = ("--no-deps",) if headless else ()
     compose_capture(
         document, "up", "--detach", "--no-build", "--pull", "never",
-        *no_deps, *services, timeout=180,
+        *(("--no-recreate",) if binding is not None else ()), *no_deps, *services, timeout=180,
     )
     _record_service_pins(control, operation, document, backend_id, frontend_id)
     operation["daemon_pending"] = False
@@ -2145,7 +2267,10 @@ def _retained_device_access(previous, document):
             or (policy == "disabled" and access != "cpu")
             or environment.get("FULLMAG_DOCKER_DEVICE_ACCESS") != access
             or inputs.get("gpu_preflight") != ("PASS" if access == "gpu" else "NOT_REQUIRED")
-            or bool(backend.get("gpus")) != (access == "gpu")):
+            or (container_engine() == "podman" and (
+                bool(backend.get("gpus"))
+                or backend.get("devices", []) != ([PODMAN_GPU_DEVICE] if access == "gpu" else [])))
+            or (container_engine() != "podman" and bool(backend.get("gpus")) != (access == "gpu"))):
         raise BuildControlError("Retained resolved device access differs from its receipt/Compose proof")
     return access
 
@@ -2204,7 +2329,7 @@ def _native_contracts(values):
                                     "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                     "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
                                     "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                                    "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"}
+                                    "fem-cudss-poisson-budget", "fdm-distributed-demag-fft", "cpu-mpi"}
                    for value in values)
             or len(values) > 1
             or len(set(values)) != len(values)):
@@ -2258,6 +2383,117 @@ def _retained_prepared_fresh_contracts(previous, document, admission):
     return actual
 
 
+def package_references(retained=False):
+    mode = os.environ.get(PACKAGE_REFERENCES_ENV, "1" if retained else "0")
+    if mode not in ("0", "1"):
+        raise BuildControlError("Shared package reference mode must be 0 or 1")
+    return mode == "1"
+
+
+def retained_package_references(document):
+    service = document.get("services", {}).get("backend", {})
+    flag = service.get("environment", {}).get(PACKAGE_REFERENCES_ENV)
+    command = service.get("command", [])
+    if (flag not in (None, "1") or not isinstance(command, list)
+            or command.count("--package-references") != int(flag == "1")):
+        raise BuildControlError("Retained package references differ from the start command")
+    return flag == "1"
+
+
+def _pin_package_references(backend, requested):
+    command = backend.get("command", [])
+    environment = backend.get("environment", {})
+    if PACKAGE_REFERENCES_ENV in environment or "--package-references" in command:
+        raise BuildControlError("Ambiguous shared package references in rendered Compose")
+    if requested:
+        if (not isinstance(command, list) or not command or command[0] != "start"
+                or environment.get("FULLMAG_AUTO_CACHE_MAINTENANCE") != "1"):
+            raise BuildControlError("Package references require managed backend maintenance")
+        environment[PACKAGE_REFERENCES_ENV] = "1"
+        backend["command"] = command + ["--package-references"]
+
+
+def shared_gc_preview(retained=False):
+    mode = os.environ.get(SHARED_PREVIEW_ENV, "1" if retained else "0")
+    if mode not in ("0", "1"):
+        raise BuildControlError("Shared GC preview must be 0 or 1")
+    return mode == "1"
+
+
+def retained_shared_gc_preview(document):
+    service = document.get("services", {}).get("backend", {})
+    flag = service.get("environment", {}).get(SHARED_PREVIEW_ENV)
+    command = service.get("command", [])
+    if flag not in (None, "1") or (flag == "1") != ("--preview-shared-gc" in command):
+        raise BuildControlError("Retained shared GC preview differs from the start command")
+    return flag == "1"
+
+
+def git_index_reuse(retained=False):
+    mode = os.environ.get(GIT_INDEX_REUSE_ENV, "1" if retained else "0")
+    if mode not in ("0", "1"):
+        raise BuildControlError("DEV Git index reuse must be 0 or 1")
+    return mode == "1"
+
+
+def retained_git_index_reuse(document):
+    service = document.get("services", {}).get("backend", {})
+    flag = service.get("environment", {}).get(GIT_INDEX_REUSE_ENV)
+    command = service.get("command", [])
+    if (flag not in (None, "1") or not isinstance(command, list)
+            or command.count("--git-index-reuse") != int(flag == "1")):
+        raise BuildControlError("Retained Git index reuse differs from the start command")
+    return flag == "1"
+
+
+def _pin_git_index_reuse(backend, requested):
+    command = backend.get("command", [])
+    environment = backend.get("environment", {})
+    if GIT_INDEX_REUSE_ENV in environment or "--git-index-reuse" in command:
+        raise BuildControlError("Ambiguous DEV Git index reuse in rendered Compose")
+    if requested:
+        if (not isinstance(command, list) or not command or command[0] != "start"
+                or environment.get("FULLMAG_AUTO_CACHE_MAINTENANCE") != "1"):
+            raise BuildControlError("Git index reuse requires a managed DEV backend")
+        environment[GIT_INDEX_REUSE_ENV] = "1"
+        backend["command"] = command + ["--git-index-reuse"]
+
+
+def _cache_mode_inputs(preview, references, index_reuse=False):
+    return {
+        **({"shared_gc_preview": True} if preview else {}),
+        **({"package_references": True} if references else {}),
+        **({"git_index_reuse": True} if index_reuse else {}),
+    }
+
+
+def _recovery_cache_inputs(args, document):
+    """Pin retained or explicitly requested modes before removing any service."""
+    args.retained_shared_preview = retained_shared_gc_preview(document)
+    args.retained_package_references = retained_package_references(document)
+    args.retained_git_index_reuse = retained_git_index_reuse(document)
+    return _cache_mode_inputs(
+        shared_gc_preview(args.retained_shared_preview),
+        package_references(args.retained_package_references),
+        git_index_reuse(args.retained_git_index_reuse),
+    )
+
+
+def _pin_shared_gc_preview(backend, requested):
+    # Old images reject unknown start arguments before serving or running
+    # their worker. The environment also covers managed exec and retries.
+    command = backend.get("command", [])
+    environment = backend.get("environment", {})
+    if SHARED_PREVIEW_ENV in environment or "--preview-shared-gc" in command:
+        raise BuildControlError("Ambiguous shared GC preview in rendered Compose")
+    if requested:
+        if (not isinstance(command, list) or not command or command[0] != "start"
+                or environment.get("FULLMAG_AUTO_CACHE_MAINTENANCE") != "1"):
+            raise BuildControlError("Shared GC preview requires managed backend maintenance")
+        environment[SHARED_PREVIEW_ENV] = "1"
+        backend["command"] = command + ["--preview-shared-gc"]
+
+
 def _pin_native_contract_command(backend, requested):
     requested = _native_contracts(requested)
     if not requested:
@@ -2294,6 +2530,7 @@ def _preflight_prepared_start_budget(control, operation, maintenance, recovery, 
     return document
 
 
+@managed_engine
 def start(args, *, reuse_state=None, control=None, operation=None, prepared=None,
           recovery_environment=None, recovery_metadata=None, previous_config_sha256=None,
           native_restart_metadata=None, accepted_reattach_environment=None,
@@ -2312,6 +2549,9 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
     provided_control = control
     provided_operation = operation
     native_contracts = _native_contracts(getattr(args, "native_contract", None))
+    preview = shared_gc_preview(getattr(args, "retained_shared_preview", False))
+    references = package_references(getattr(args, "retained_package_references", False))
+    index_reuse = git_index_reuse(getattr(args, "retained_git_index_reuse", False))
     if retained_device_access is not None and retained_device_access not in ("cpu", "gpu"):
         raise BuildControlError("Retained device access must be cpu or gpu")
     retained_helper_source_binding = (
@@ -2456,6 +2696,8 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
         )
     from docker_dev import _resolve_gpu_access, _verify_docker_gpu_access
     policy = getattr(args, "gpu_access", None) or "auto"
+    if native_contracts == ("cpu-mpi",) and policy != "disabled":
+        raise BuildControlError("CPU MPI qualification requires --gpu-access disabled")
     if retained_device_access is not None and (
             policy not in ("auto", "required", "disabled")
             or (policy == "required" and retained_device_access != "gpu")
@@ -2544,6 +2786,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
     operation_inputs = {"source_root": str(selected), "image_id": image,
         **({'prepared_cancelled_fresh_admission': prepared_recovery_constraints} if prepared_recovery_constraints is not None else {}),
         **({"native_contracts": list(native_contracts)} if native_contracts else {}),
+        **_cache_mode_inputs(preview, references, index_reuse),
         "source_project_id": identity["project_id"],
         "source_worktree_id": identity["worktree_id"],
         "source_checkout_kind": identity["checkout_kind"],
@@ -2558,6 +2801,11 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
             "attempt": args.completed_recreation_attempt,
             "terminal_sha256": args.completed_recreation_sha256,
         }
+        if getattr(args, "failed_terminal_start_sha256", None):
+            operation_inputs["completed_recreation"].update(
+                failed_start_sha256=args.failed_terminal_start_sha256,
+                failed_start_attempt=reuse_state["failed_start_attempt"],
+            )
     if helper_source_binding is not None:
         operation_inputs["helper_source"] = helper_source_binding
     if previous_config_sha256 is not None:
@@ -2636,12 +2884,16 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
             current = _completed_recreation_start_context(control, args, selected, layout)
             expected = {"previous_config_sha256": previous_config_sha256,
                         "retained_device_access": retained_device_access}
-            if validated_startup_diagnostic_restart is not None:
+            if terminal_observation is not None:
+                expected = {"terminal_observation": terminal_observation,
+                            "retained_device_access": retained_device_access}
+            elif validated_startup_diagnostic_restart is not None:
                 expected["startup_diagnostic_restart"] = validated_startup_diagnostic_restart
             else:
                 expected["native_restart_metadata"] = validated_native_restart_metadata
             if (current.pop("reuse_state") != reuse_state or current != expected):
                 raise BuildControlError("Completed recreation handoff changed before start")
+            operation.pop("terminal_retry_pending", None)
         operation["receipt"].update(operator_probe_record)
         if helper_source_binding is not None:
             operation["receipt"]["helper_source"] = helper_source_binding
@@ -2896,10 +3148,16 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                     if key in approved:
                         target[key] = approved[key]
                 target.setdefault("environment", {}).update(approved.get("environment", {}))
-        if device_access == "gpu":
-            document["services"]["backend"]["gpus"] = [{"count": "all"}]
         backend, frontend = (document["services"][name] for name in ("backend", "frontend"))
+        if device_access == "gpu":
+            if container_engine() == "podman":
+                backend["devices"] = [PODMAN_GPU_DEVICE]
+            else:
+                backend["gpus"] = [{"count": "all"}]
         _pin_native_contract_command(backend, native_contracts)
+        _pin_shared_gc_preview(backend, preview)
+        _pin_package_references(backend, references)
+        _pin_git_index_reuse(backend, index_reuse)
         service_source_groups = (
             (backend, _source_supplementary_groups(selected, git_common)),
             (frontend, _source_supplementary_groups(selected)),
@@ -3005,12 +3263,13 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                 if mount.get("target") == "/state/development":
                     mount["volume"]["subpath"] = group_storage.role_subpath(control, "frontend")
             frontend["environment"]["FULLMAG_PRIVATE_GROUP_STORAGE"] = "group-volume-v1"
-        owner_tmpfs = "/run/fullmag/frontend-owner:rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700"
+        owner_tmpfs = _frontend_owner_tmpfs()
         existing_tmpfs = [
             value for value in frontend.get("tmpfs", [])
             if isinstance(value, str) and value.split(":", 1)[0] == _FRONTEND_OWNER_TMPFS
         ]
-        if existing_tmpfs and existing_tmpfs != [owner_tmpfs]:
+        allowed_tmpfs = {_FRONTEND_OWNER_TMPFS + ":" + _DOCKER_OWNER_TMPFS_OPTIONS, owner_tmpfs}
+        if existing_tmpfs and (len(existing_tmpfs) != 1 or existing_tmpfs[0] not in allowed_tmpfs):
             raise BuildControlError("Frontend owner tmpfs declaration is ambiguous")
         frontend["tmpfs"] = [
             value for value in frontend.get("tmpfs", [])
@@ -3047,13 +3306,17 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                 backend["environment"].pop(key, None)
         _reassert_operator_probe_environment(document, operator_probe_record)
         for service in (backend, frontend):
-            service["logging"] = {"driver": "local", "options": {"max-size": "10m", "max-file": "3"}}
+            service["logging"] = compose_service_logging()
         readonly_archive.configure(document, control, selected, archive_pins)
         from docker_script_output_mounts import configure as configure_script_output, validate as validate_script_output
-        configure_script_output(document, selected)
+        if reuse_state is not None and "terminal_output_grant" in reuse_state:
+            configure_script_output(document, selected, configured=reuse_state["terminal_output_grant"])
+        else:
+            configure_script_output(document, selected)
         validate_script_output(document)
         validate_compose_binds(document)
-        _prepare_script_output_permissions(document)
+        _pin_runtime_user_namespace(document)
+        _prepare_script_output_permissions(document, verify_retained=terminal_observation is not None)
         # All writable bind destinations are runtime/user stores, never build data.
         for service in (backend, frontend):
             for mount in service["volumes"]:
@@ -3134,6 +3397,113 @@ def _read_publication_observation(read, *, deadline):
 _PUBLICATION_PHASE_SECONDS = 4 * 60 * 60
 
 
+def _confirm_failed_producer(control, operation, backend, logs, *, diagnostic=None):
+    """Distinguish a completed build from loss of the detached Compose client."""
+    from docker_volume_development_interrupted import _docker_timestamp_ns
+    import docker_volume_resources as resources
+
+    receipt = operation["receipt"]
+    if (not operation.get("disk_producer_pending") or operation.get("daemon_pending") is not False
+            or receipt.get("phase") != "development" or receipt.get("state") != "starting-services"
+            or receipt.get("ui_mode") != "gui" or receipt.get("control_volume") != control.volume
+            or receipt.get("compose_project") != control.project or "disk_grant" not in operation):
+        return
+    if diagnostic is not None:
+        from docker_volume_preowner_drained import OWNERLESS_PARENT_ERROR, _ownerless_api_probe
+
+        if (_readiness_failure(diagnostic, logs) != OWNERLESS_PARENT_ERROR
+                or receipt.get("ledger_profile") != "group-ledger-v1"
+                or receipt.get("worker_cgroup", {}).get("state") != "ready"
+                or receipt["worker_cgroup"].get("container_id") != backend.get("Id")
+                or not receipt.get("inputs", {}).get("terminal_observation")):
+            return
+    elif ("phase=start state=handoff" in logs
+            or not re.search(r"(?m)^backend-dev: phase=make state=complete exit_code=2 duration_ms=\d+\r?\n"
+                             r"backend-dev: canonical Make target failed with exit code 2\s*\Z", logs)):
+        return
+    binding = current_engine()
+    if binding is None or binding.engine != "podman":
+        return
+    ids = [receipt.get(name + "_container") for name in ("backend", "frontend")]
+    if (not all(isinstance(i, str) and re.fullmatch("[a-f0-9]{64}", i) for i in ids)
+            or ids[0] == ids[1] or backend.get("Id") != ids[0]):
+        return
+    root = operation["root"]
+    with resources._resource_lock(control, root, receipt["attempt"]):
+        resources._assert_no_unresolved_increases(control, root)
+        resources._podman_start(control, binding, receipt, ids[0])
+        if (control._assert_live_operation_helper(operation) != receipt["disk_helper_id"]
+                or receipt["disk_reservation"] != operation["disk_grant"].to_record()):
+            return
+        document = control.read(root + "/compose.json")
+        if document["name"] != control.project:
+            return
+
+        def observe():
+            rows = inspect_consumers(binding, ids).documents
+            if len(rows) != 2:
+                raise BuildControlError("Incomplete DEV producer inspection")
+            for role, pin, row in zip(("backend", "frontend"), ids, rows):
+                labels = row["Config"]["Labels"]
+                if (row["Id"] != pin or row["Image"] != document["services"][role]["image"]
+                        or labels["com.docker.compose.project"] != control.project
+                        or labels["com.docker.compose.service"] != role
+                        or row["State"]["StartedAt"] != receipt[role + "_started_at"]
+                        or row["HostConfig"]["RestartPolicy"]["Name"] != "no" or row["RestartCount"] != 0):
+                    raise BuildControlError("DEV producer incarnation changed")
+            state = rows[0]["State"]
+            if diagnostic is not None:
+                if (state["Status"] != "running" or state["Running"] is not True
+                        or state["Pid"] <= 1 or state["Pid"] != backend["State"]["Pid"]
+                        or any(state[k] is not False for k in ("Paused", "Dead", "Restarting", "OOMKilled"))
+                        or state.get("Error")):
+                    raise BuildControlError("Diagnostic backend changed during admission")
+                return rows
+            fields = ("StartedAt", "FinishedAt", "Status", "Running", "Pid", "ExitCode", "OOMKilled")
+            if (any(state[k] != backend["State"][k] for k in fields)
+                    or state["Status"] != "exited" or state["ExitCode"] != 2 or state["Pid"] != 0
+                    or type(state["OOMKilled"]) is not bool
+                    or any(state[k] is not False for k in ("Running", "Dead", "Paused", "Restarting"))
+                    or state.get("Error")
+                    or _docker_timestamp_ns(state["FinishedAt"]) <= _docker_timestamp_ns(state["StartedAt"])):
+                raise BuildControlError("Backend Make exit is not proven")
+            return rows
+
+        observed_backend, frontend = observe()
+        for role, row in (("backend", observed_backend), ("frontend", frontend)):
+            image, = json.loads(docker_capture("image", "inspect", row["Image"]).stdout)
+            _validate_retained_service(document, row, role, image["Config"],
+                                       expected_started_at=receipt[role + "_started_at"])
+        if diagnostic is not None:
+            handoff = control.read(root + "/handoff-log.json")
+            if (handoff.get("started_at") != receipt["backend_started_at"]
+                    or "phase=start state=handoff" not in handoff.get("log", "")):
+                return
+            probe = _ownerless_api_probe(ids[0])
+            if probe["process_receipt"] != diagnostic or probe["active_session"] is not False:
+                return
+        # A concurrent frontend install is a producer too. Require the image's
+        # own liveness probe and recheck both incarnations after running it.
+        if not _run_podman_healthcheck(frontend, ids[1]):
+            return
+        observed_backend, frontend = observe()
+        if (frontend["State"]["Running"] is not True
+                or frontend["State"]["Health"]["Status"] != "healthy"):
+            return
+        if diagnostic is not None:
+            if _ownerless_api_probe(ids[0]) != probe or control.read(root + "/handoff-log.json") != handoff:
+                return
+            evidence = {k: probe[k] for k in ("process_tree_sha256", "processes_sha256", "api_instance_sha256")}
+        else:
+            state = observed_backend["State"]
+            evidence = {"finished_at": state["FinishedAt"], "exit_code": state["ExitCode"],
+                        "oom_killed": state["OOMKilled"], "log_sha256": hashlib.sha256(logs.encode()).hexdigest()}
+        resources._podman_start(control, binding, receipt, ids[0])
+    # Only BuildControl may settle after durable LOGGED, terminal and lease exit.
+    receipt["diagnostic_handoff" if diagnostic is not None else "builder_exit"] = evidence
+    operation.pop("disk_producer_pending")
+
+
 def _wait_for_publication(control, operation, backend_id, *, timeout=None, publication_pins=None,
                           defer_handoff_log=False):
     """A previous succeeded package is not evidence that this start finished."""
@@ -3161,6 +3531,11 @@ def _wait_for_publication(control, operation, backend_id, *, timeout=None, publi
                 combined=True, timeout=budget), deadline=deadline)
             control.write(operation["root"] + "/backend-failure-log.json",
                           {"started_at": started_at, "log": logs})
+            if not handoff_seen and operation.get("disk_producer_pending"):
+                try:
+                    _confirm_failed_producer(control, operation, actual, logs)
+                except (BuildControlError, EngineError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+                    mirror_console("Make exit unconfirmed, retaining Podman reservation: " + type(error).__name__ + "\n")
             raise BuildControlError("Backend exited during build; logs and volumes retained: " + logs[-4000:])
         if not handoff_seen:
             logs = _read_publication_observation(lambda budget: docker_text(
@@ -3182,6 +3557,8 @@ def _wait_for_publication(control, operation, backend_id, *, timeout=None, publi
                 separate_make = False
             if handoff_seen:
                 operation["receipt"]["backend_package_cache_hit"] = "phase=start state=cache-hit" in logs
+                if "phase=start state=cache-hit reason=git-index" in logs:
+                    operation["receipt"]["backend_package_git_index_reuse"] = True
                 handoff_record = {"started_at": started_at, "log": logs}
                 if defer_handoff_log:
                     operation["_pending_handoff_log"] = handoff_record
@@ -3227,6 +3604,19 @@ def _service_readiness_satisfied(document, observed, service, image_config, *,
     if not service_state.get("Running"):
         raise BuildControlError("DEV service exited before readiness: " + service)
     return service_state.get("Health", {}).get("Status") == "healthy"
+
+
+def _run_podman_healthcheck(observed, expected_id):
+    check = observed.get("Config", {}).get("Healthcheck")
+    if (observed.get("Id") != expected_id or not re.fullmatch(r"[a-f0-9]{64}", expected_id)
+            or not isinstance(check, Mapping)
+            or check.get("Test") != ["CMD", "/usr/local/bin/python3", "/opt/fullmag/healthcheck.py"]):
+        raise BuildControlError("Podman healthcheck does not match the pinned DEV service")
+    result = bounded_capture(podman_argv("healthcheck", "run", expected_id), timeout=30)
+    if result.returncode not in (0, 1):
+        raise BuildControlError("Podman could not execute the DEV healthcheck: "
+                                + result.stderr.decode("utf-8", "replace")[-2048:])
+    return result.returncode == 0
 
 
 def _finish(control, operation, document, backend_id, frontend_id, selected, state,
@@ -3376,6 +3766,7 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
         operation["receipt"]["unclaimed_cancellation_admission"] = admission
         from docker_volume_unclaimed_cancellation import wait_for_maintenance
         result = wait_for_maintenance(control, operation, backend_id, document, maintenance)
+        operation.pop("disk_producer_pending", None)
         operation["receipt"].update(state="succeeded", unclaimed_cancellation_result=result)
         return
     # Observe the existing incarnations; a readiness check must never run up
@@ -3409,9 +3800,21 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
                     "backend_started_at": operation["receipt"]["backend_started_at"],
                     "error": failure,
                 })
+                if operation.get("disk_producer_pending"):
+                    try:
+                        _confirm_failed_producer(control, operation, services[0], logs, diagnostic=process_receipt)
+                    except (BuildControlError, EngineError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+                        mirror_console("Diagnostic handoff unconfirmed, retaining reservation: "
+                                       + type(error).__name__ + "\n")
                 raise BuildControlError(failure)
         if all(readiness):
             break
+        if container_engine() == "podman":
+            # The rootless API service may not schedule periodic checks.
+            # Run the configured healthcheck and re-read the engine's result.
+            for ready, observed, identifier in zip(readiness, services, (backend_id, frontend_id), strict=True):
+                if not ready:
+                    _run_podman_healthcheck(observed, identifier)
         time.sleep(3)
     else:
         label = "API/frontend" if frontend_required else "API"
@@ -3471,6 +3874,7 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
             from docker_volume_cache_maintenance import run_guest_maintenance
             operation["receipt"]["cache_maintenance"] = run_guest_maintenance(operation, backend_id)
         control.write(operation["root"] + "/cache-maintenance.json", operation["receipt"]["cache_maintenance"])
+    operation.pop("disk_producer_pending", None)
     operation["receipt"].update(state="succeeded", ui_mode=ui_mode,
         backend_container=backend_id, frontend_container=frontend_id,
         source_commit=provenance["commit"], source_digest=provenance["source_digest"],
@@ -3526,6 +3930,7 @@ def _validate_retained_service(document, actual, service, image_config, *,
         raise BuildControlError("Retained service has duplicate mount destinations")
     targets = {mount["target"] for mount in expected["volumes"]}
     temporary = {value.split(":", 1)[0] for value in expected.get("tmpfs", [])}
+    podman = container_engine() == "podman"
     if (targets - set(mounts) or set(mounts) - targets - temporary
             or set(host.get("Tmpfs") or {}) != temporary
             or any(mounts[target].get("Type") != "tmpfs" for target in set(mounts) - targets)):
@@ -3546,13 +3951,11 @@ def _validate_retained_service(document, actual, service, image_config, *,
             actual_normalized = _normalize_tmpfs_options(
                 actual_options, label="frontend owner observed"
             )
-            required = _normalize_tmpfs_options(
-                "rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700",
-                label="frontend owner required",
-            )
-            if expected_normalized != required:
+            declared = _PODMAN_OWNER_TMPFS_OPTIONS if podman else _DOCKER_OWNER_TMPFS_OPTIONS
+            effective = _DOCKER_OWNER_TMPFS_OPTIONS + (",rprivate" if podman else "")
+            if expected_normalized != _normalize_tmpfs_options(declared, label="frontend owner required declaration"):
                 raise BuildControlError("Frontend owner tmpfs declaration is not private and bounded")
-            if actual_normalized != required:
+            if actual_normalized != _normalize_tmpfs_options(effective, label="frontend owner required mount"):
                 raise BuildControlError("Frontend owner tmpfs mount is not private and bounded")
         if not owner_specs and not allow_legacy_frontend:
             raise BuildControlError("Retained frontend is missing the ephemeral owner tmpfs")
@@ -3571,6 +3974,8 @@ def _validate_retained_service(document, actual, service, image_config, *,
             name = document["volumes"][mount["source"]]["name"]
             if observed.get("Name") != name:
                 raise BuildControlError("Retained named-volume identity differs: " + mount["target"])
+            if podman and observed.get("SubPath") != mount.get("volume", {}).get("subpath", ""):
+                raise BuildControlError("Retained Podman volume subpath differs: " + mount["target"])
         elif mount["type"] == "bind":
             pinned = daemon_binds.get(mount["target"])
             matches = (observed["Source"] == pinned if pinned is not None else
@@ -3797,6 +4202,17 @@ def require_empty_commands(commands):
         and commands.get("can_accept_commands") is False)
 def require_ready_runtime(runtime):
     return runtime.get("configured") is True and runtime.get("state")=="ready"
+def same_startup_error(summary,message):
+    # docker_startup.rs keeps the first 1024 Unicode characters. The activation
+    # marker keeps both ends (docker_startup_script._bounded_rejection_message).
+    # Compare every shared character, only at the canonical cut and full size.
+    if not isinstance(summary,str) or not summary.strip() or not isinstance(message,str):
+        return False
+    marker="\n...[message middle truncated]...\n"
+    head=(2048-len(marker)+1)//2
+    if len(message)==2048 and message.startswith(marker,head):
+        return len(summary)==1024 and summary[:head]==message[:head]
+    return len(message)<=2048 and summary==message[:1024]
 def startup_failed_preacceptance(status,run,identity):
     session=status.get("session") or {}
     run_not_found=last_current_run_not_found
@@ -3823,8 +4239,7 @@ def startup_failed_preacceptance(status,run,identity):
         or (failure.get("error_code")=="docker_startup_failed"
             and rejection.get("code")=="bad_request"
             and rejection.get("http_status")==400
-            and isinstance(failure.get("summary"),str) and bool(failure["summary"].strip())
-            and rejection["message"].startswith(failure["summary"])))
+            and same_startup_error(failure.get("summary"),rejection.get("message"))))
     if (preparation.get("status")!="failed"
             or preparation.get("active_stage_id") is not None
             or not isinstance(preparation.get("started_at_unix_ms"),int)
@@ -6833,6 +7248,13 @@ def _validate_failed_prestart_successor(
         "build_data_qualification", "filesystem_before", "filesystem_after",
         "state_root", "post_build_generation", "post_build_start", *operator_probe_record,
     }
+    import podman_admission as admission
+    if admission.RECEIPT_FIELDS.intersection(current):
+        try:
+            admission.validate_reservation(current_engine(), current)
+        except (RuntimeError, ValueError, OSError, TypeError, KeyError) as error:
+            raise BuildControlError("Pre-start successor Podman reservation differs") from error
+        allowed_fields.update(admission.RECEIPT_FIELDS)
     if accepted_run:
         allowed_fields.add("accepted_reattach")
     if helper_source_binding is not None:
@@ -6996,33 +7418,7 @@ def _validate_removed_recreation_proof(
     # start guard below still rejects every remaining group container.
     absence_proof = {}
     for service in ("backend", "frontend"):
-        inspected = docker_capture("inspect", ids[service], allow_failure=True, timeout=60)
-        if inspected.returncode == 0:
-            raise BuildControlError("A retained app-container ID is still inspectable in Docker")
-        detail = (inspected.stderr + inspected.stdout).decode("utf-8", "replace")
-        not_found = re.search(
-            r"(?:no such object|no such container):\s*" + re.escape(ids[service]) + r"(?:\s|$)",
-            detail,
-            re.IGNORECASE,
-        )
-        if not_found is None:
-            raise BuildControlError("Docker inspect did not authoritatively confirm removed app-container absence")
-        absence_result = docker_capture(
-            "ps", "--all", "--quiet", "--no-trunc", "--filter", "id=" + ids[service], timeout=60
-        )
-        if absence_result.returncode:
-            raise BuildControlError("Cannot verify removed app-container absence")
-        if absence_result.stdout.decode("utf-8", "replace").split():
-            raise BuildControlError("A retained app-container ID is still present in Docker")
-        absence_proof[service] = {
-            "container_id": ids[service],
-            "inspect_returncode": inspected.returncode,
-            "inspect_output_sha256": hashlib.sha256(
-                inspected.stderr + inspected.stdout
-            ).hexdigest(),
-            "ps_returncode": absence_result.returncode,
-            "ps_output_sha256": hashlib.sha256(absence_result.stdout).hexdigest(),
-        }
+        absence_proof[service] = _removed_container_absence(ids[service])
 
     proof = {
         "schema": "fullmag.docker-removed-recreation-container.v1",
@@ -7571,7 +7967,7 @@ def _frontend_refresh_document(document, volume, inputs, *, frontend_image=None)
         frontend['image'] = frontend_image
         frontend['tmpfs'] = [value for value in frontend.get('tmpfs', [])
             if value.split(':', 1)[0] != _FRONTEND_OWNER_TMPFS] + [
-            _FRONTEND_OWNER_TMPFS + ':rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700']
+            _frontend_owner_tmpfs()]
     if refreshed['services']['backend'] != document['services']['backend']:
         raise BuildControlError('Frontend refresh changed the retained backend declaration')
     return refreshed
@@ -7743,11 +8139,14 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
     health_script = "import json,urllib.request\nwith urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5) as r:\n value=json.load(r)\n if r.status!=200 or value.get('status')!='ok' or value.get('active_session') is not False:raise RuntimeError('Frontend refresh requires an empty healthy API')\n print(json.dumps(value))"
     def source_matches(probe, backend_source, package):
         if frozen_context is None:
-            return codegen._source_matches(probe, backend_source)
+            return codegen._dev_source_matches(probe, backend_source, package_sha)
         from docker_volume_frontend_frozen_recovery import source_qualification
         source_qualification(control, frozen_context['request'], actual['backend'],
                              probe, backend_source, package['source'])
         return True
+    def probe_current_source():
+        return codegen._probe_source(ids['backend'], operation['receipt']['attempt'],
+                                     dev_index=frozen_context is None)
     def healthy_idle():
         if frozen_context is not None:
             value = backend_observation(ids['backend'])
@@ -7787,7 +8186,7 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
             backend_source, _, _ = codegen._validate_backend(package, provenance, package_sha, binary_provenance)
             source_probe = None
             if not recover_oom:
-                source_probe, _ = codegen._probe_source(ids['backend'], operation['receipt']['attempt'])
+                source_probe, _ = probe_current_source()
         except codegen.CodegenError as error:
             if error.reconciliation_required:
                 raise ControlOutcomeUnknown(str(error)) from error
@@ -7810,7 +8209,7 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
             raise BuildControlError('Owned frontend did not quiesce before refresh')
         healthy_idle()
         if not recover_oom:
-            source_probe, _ = codegen._probe_source(ids['backend'], operation['receipt']['attempt'])
+            source_probe, _ = probe_current_source()
             if not source_matches(source_probe, backend_source, package):
                 raise BuildControlError('Backend source changed after frontend quiescence')
         seeded, volume = _frontend(control, operation, selected, state, args.port, frontend_image)
@@ -7850,6 +8249,8 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
                 raise BuildControlError('New frontend exited; old cache and rollback configuration retained')
             if current['frontend']['State'].get('Health', {}).get('Status') == 'healthy':
                 break
+            if container_engine() == 'podman':
+                _run_podman_healthcheck(current['frontend'], frontend_id)
             time.sleep(3)
         else:
             raise BuildControlError('New frontend readiness timed out; exact resources retained')
@@ -7859,7 +8260,7 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
         again_package, again_provenance, again_sha, again_binary = codegen._backend_documents(ids['backend'])
         again_probe = None
         if not recover_oom:
-            again_probe, _ = codegen._probe_source(ids['backend'], operation['receipt']['attempt'])
+            again_probe, _ = probe_current_source()
         if (again_package != package or again_provenance != provenance or again_sha != package_sha
                 or again_binary != binary_provenance
                 or (not recover_oom and not source_matches(again_probe, backend_source, package))
@@ -7904,6 +8305,107 @@ def refresh_frontend(args):
     return _retained_operation(args, recreate_services=False, refresh_frontend_service=True)
 
 
+def _terminal_output_grant(document, selected):
+    """Retain the exact previous writable alias even if its process override is gone."""
+    import docker_script_output_mounts as outputs
+
+    outputs.validate(document)
+    backend = document["services"]["backend"]
+    relative = backend.get("x-fullmag-script-output", {}).get("source_relative", "")
+    if bool(relative) != any(m.get("target") == outputs.OUTPUT_ROOT for m in backend["volumes"]):
+        raise BuildControlError("Retained terminal script-output descriptor differs")
+    directory = outputs.selected_directory(selected, configured=relative)
+    requested = outputs.selected_directory(selected)
+    if requested is not None and requested != directory:
+        raise BuildControlError("Terminal observation must preserve the previous script-output grant")
+    if directory is not None and not any(
+            mount.get("target") == outputs.OUTPUT_ROOT and Path(mount["source"]) == directory
+            for mount in backend["volumes"]):
+        raise BuildControlError("Retained terminal script-output source differs")
+    return relative
+
+
+def _failed_observation_start(control, args, current_raw, previous, completed, *, parent=None, depth=0):
+    """Authenticate exactly one unpublished Linux start after a completed removal."""
+    from docker_volume_stop_unadmitted import _control_bytes
+    import podman_admission as admission
+
+    binding = current_engine()
+    if depth > 16:
+        raise BuildControlError("Terminal pre-start history exceeds verification bound")
+    digest = (parent["failed_start_sha256"] if parent is not None
+              else getattr(args, "failed_terminal_start_sha256", None))
+    if (binding is None or binding.engine != "podman" or not isinstance(digest, str)
+            or hashlib.sha256(current_raw).hexdigest() != digest):
+        raise BuildControlError("A newer or inconsistent development authority superseded this continuation")
+    current = json.loads(current_raw)
+    if not isinstance(current, dict) or canonical(current) + b"\n" != current_raw:
+        raise BuildControlError("Terminal observation pre-start receipt is not canonical")
+    identifier = current.get("attempt")
+    observation = completed.get("terminal_observation")
+    if not isinstance(current.get("inputs"), dict):
+        raise BuildControlError("Terminal pre-start inputs are missing")
+    inputs = dict(current["inputs"])
+    image = inputs.get("image_id")
+    prior = inputs.pop("completed_recreation", None)
+    if (not isinstance(identifier, str) or not _RECOVERY_ATTEMPT.fullmatch(identifier)
+            or (parent is not None and identifier != parent["failed_start_attempt"])
+            or not admission.RECEIPT_FIELDS.issubset(current)
+            or identifier in (args.attempt, completed.get("attempt"))
+            or current.get("schema") != "fullmag.docker-build-operation.v1"
+            or current.get("phase") != "development" or current.get("state") != "failed-confirmed"
+            or current.get("compose_project") != control.project or current.get("control_volume") != control.volume
+            or not isinstance(observation, dict) or current.get("terminal_observation") != observation
+            or not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image)
+            or inputs != dict(previous["inputs"], image_id=image, terminal_observation=observation)
+            or not str(current.get("error")).startswith(
+                "Cannot safely admit the opted-in script-output directory to backend UID 65532: ")
+            or any(key in current for key in ("config_sha256", "backend_container", "frontend_container"))
+            or any(current.get(key) != previous.get(key) for key in
+                   ("state_root", "frontend_volume", "backend_volumes", "shared_storage",
+                    "private_group_storage", "ui_mode", "operator_probe_environment"))
+            or any(type(value) not in (int, float) for value in
+                   (completed.get("finished_at"), current.get("started_at"), current.get("finished_at")))
+            or not (completed["finished_at"] <= current["started_at"] <= current["finished_at"])):
+        raise BuildControlError("Terminal observation pre-start successor identity or boundary differs")
+    root = "development/attempts/" + identifier
+    if (any(_control_bytes(control, root + suffix) != current_raw for suffix in ("/terminal.json", "/receipt.json"))
+            or _control_bytes(control, root + "/compose.json", optional=True) is not None):
+        raise BuildControlError("Terminal observation successor changed or already published Compose")
+    admission.validate_reservation(binding, current)
+    if prior is not None:
+        if (not isinstance(prior, dict)
+                or set(prior) != {"attempt", "terminal_sha256", "failed_start_sha256", "failed_start_attempt"}
+                or prior["attempt"] != args.completed_recreation_attempt
+                or prior["terminal_sha256"] != args.completed_recreation_sha256
+                or not isinstance(prior["failed_start_attempt"], str)
+                or not _RECOVERY_ATTEMPT.fullmatch(prior["failed_start_attempt"])):
+            raise BuildControlError("Terminal observation retry changed the removal pins")
+        prior_raw = _control_bytes(control, "development/attempts/" + prior["failed_start_attempt"] + "/terminal.json")
+        _failed_observation_start(control, args, prior_raw, previous, completed, parent=prior, depth=depth + 1)
+        if json.loads(prior_raw)["finished_at"] > current["started_at"]:
+            raise BuildControlError("Terminal observation pre-start attempts overlap")
+    return image
+
+
+def _continued_observation(control, args, state, selected, retained, metadata):
+    from docker_volume_terminal_observation import (
+        REQUEST_ENV, REQUEST_SHA_ENV, revalidate_context, validate_context,
+    )
+    context = validate_context({"metadata": metadata, "environment": {
+        REQUEST_ENV: "terminal-observation/" + metadata["proof_sha256"] + "/request.json",
+        REQUEST_SHA_ENV: metadata["request_sha256"],
+    }})
+    successor = revalidate_context(
+        control, context, store_root=storage.validate_path(
+            state / "runs" / "docker-all" / "session-store", state, "retained accepted session store"),
+        source_root=str(selected), attempt=args.attempt, config_sha256=args.config_sha256, actual=retained,
+    )
+    if successor is not None:
+        raise BuildControlError("Terminal continuation cannot combine a diagnostic successor")
+    return context
+
+
 def _completed_recreation_start_context(control, args, selected, layout):
     """Continue one exact completed removal; never repeat container deletion."""
     from docker_volume_stop_unadmitted import _control_bytes
@@ -7924,9 +8426,15 @@ def _completed_recreation_start_context(control, args, selected, layout):
             raise BuildControlError("Completed recreation terminal/current/verified CAS differs")
     previous_base = "development/attempts/" + args.attempt
     previous_raw = _control_bytes(control, previous_base + "/terminal.json")
-    if any(_control_bytes(control, path) != previous_raw for path in ("development/current.json", "development/verified.json")):
+    if _control_bytes(control, "development/verified.json") != previous_raw:
         raise BuildControlError("A newer or inconsistent development authority superseded this continuation")
     previous = json.loads(previous_raw)
+    current_raw = _control_bytes(control, "development/current.json")
+    failed_image = None
+    if current_raw != previous_raw:
+        failed_image = _failed_observation_start(control, args, current_raw, previous, completed)
+    elif getattr(args, "failed_terminal_start_sha256", None) or completed.get("terminal_observation") is not None:
+        raise BuildControlError("Terminal observation continuation requires the exact failed start")
     document_raw = _control_bytes(control, previous_base + "/compose.json")
     document = json.loads(document_raw)
     image = previous.get("inputs", {}).get("image_id")
@@ -7950,15 +8458,18 @@ def _completed_recreation_start_context(control, args, selected, layout):
         raise BuildControlError("Completed recreation removal/state/cache proof differs")
     if completed.get("accepted_reattach") is not None or completed.get("activation_reconciliation") is not None:
         raise BuildControlError("Completed recreation with accepted-run reattach requires its retained handoff; continuation refused")
-    for identifier in ids:
-        _assert_container_absent(identifier)
+    binding = current_engine()
+    if binding is None or binding.engine != "podman":
+        for identifier in ids:
+            _assert_container_absent(identifier)
     state = storage.validate_path(Path(previous["state_root"]), layout["runtime_root"], "retained sessions")
     host = _session_host()
     certificate_path = _certificate_path(state)
     owner_marker = state / host.OWNER_NAME
     certificate = json.loads(host.read_owned_regular(certificate_path))
     if (canonical(json.loads(host.read_owned_regular(owner_marker))) != canonical(certificate)
-            or certificate.get("image_id") != image or certificate.get("restart_verified") is not True
+            or certificate.get("image_id") != (failed_image or image)
+            or certificate.get("restart_verified") is not (failed_image is None)
             or document["services"]["backend"]["environment"].get("FULLMAG_STARTUP_ENABLED") == "1"):
         raise BuildControlError("Completed recreation session owner/admission/startup differs")
     if str(args.port) != document["services"]["frontend"]["environment"].get("FULLMAG_FRONTEND_HOST_PORT"):
@@ -7975,14 +8486,24 @@ def _completed_recreation_start_context(control, args, selected, layout):
     )
     from docker_volume_drained_successor import DrainedSuccessorContext
     from docker_volume_startup_diagnostic_restart import StartupDiagnosticStopContext
-    if (not isinstance(recovery, (DrainedSuccessorContext, StartupDiagnosticStopContext))
+    if failed_image is not None:
+        if recovery or getattr(args, "script", None) is not None:
+            raise BuildControlError("Terminal continuation conflicts with another recovery or activation")
+        recovery = {"terminal_observation": _continued_observation(
+            control, args, state, selected, retained, completed["terminal_observation"])}
+    elif (not isinstance(recovery, (DrainedSuccessorContext, StartupDiagnosticStopContext))
             and (not recovery.get("previous_config_sha256") or not recovery.get("native_restart_metadata")
                  or recovery.get("recovery_environment") or recovery.get("recovery_metadata"))):
         raise BuildControlError("Completed recreation requires the exact managed failed-owner restart proof")
     reuse = {"state": state, "host_certificate": certificate_path,
-        "owner_marker": owner_marker, "receipt": {"image_id": image},
+        "owner_marker": owner_marker, "receipt": {"image_id": failed_image or image},
         "operator_probe_environment_record": operator_probe_record,
         "removed_recreation_proof_sha256": hashlib.sha256(canonical(removed_proof)).hexdigest()}
+    if failed_image is not None:
+        reuse["failed_start_attempt"] = json.loads(current_raw)["attempt"]
+        reuse["terminal_output_grant"] = _terminal_output_grant(document, selected)
+        reuse["certificate_sha256"] = hashlib.sha256(canonical(certificate)).hexdigest()
+        _prepare_script_output_permissions(document, verify_retained=True)
     return {"reuse_state": reuse,
             "retained_device_access": _retained_device_access(previous, document),
             **{key: value for key, value in recovery.items()
@@ -8042,12 +8563,40 @@ print(json.dumps(sorted(result,key=lambda p:p['pid'])))
         output, _ = codegen._exec(ids['backend'], ('/usr/local/bin/python3', '-B', '-c', process_probe), stdout_limit=65536)
         return json.loads(output)
     process_before = processes()
+    environment = document['services'].get('backend', {}).get('environment', {})
+    terminal = {k for k in environment if k.startswith('FULLMAG_TERMINAL_OBSERVATION_')}
+    session = None
+    if terminal:
+        if (terminal != {'FULLMAG_TERMINAL_OBSERVATION_REQUEST', 'FULLMAG_TERMINAL_OBSERVATION_REQUEST_SHA256'}
+                or not environment['FULLMAG_TERMINAL_OBSERVATION_REQUEST']
+                or not _SHA256.fullmatch(environment['FULLMAG_TERMINAL_OBSERVATION_REQUEST_SHA256'])):
+            raise BuildControlError('Incomplete terminal observation binding')
+        session = _frontend_recovery_backend_observation(ids['backend'])
+        if not session.get('run_id'):
+            raise BuildControlError('No retained terminal observation run')
     inputs = {'development_attempt': args.attempt, 'config_sha256': args.config_sha256,
               'source_root': str(selected), 'backend_container': ids['backend'],
               'frontend_container': ids['frontend'], 'fingerprints': pins,
               'frontend_oom_finished_at': frontend_state['FinishedAt'],
               'frontend_oom_exit_code': frontend_state['ExitCode']}
+    if session is not None:
+        inputs['terminal_observation_sha256'] = hashlib.sha256(canonical(session)).hexdigest()
+
+    def confirm_installation():
+        if session is None:
+            return
+        from docker_volume_terminal_observation import REQUEST_ENV, validate_frontend_observation
+        scope = dict(compose_project=control.project, control_volume=control.volume,
+                     source_root=str(selected), image_id=document['services']['backend']['image'])
+        try:
+            validate_frontend_observation(control.read_bytes, scope, environment[REQUEST_ENV], session,
+                                          _terminal_session_restart_probe(ids['backend']))
+        except ValueError as error:
+            raise BuildControlError('Retained terminal observation differs from the installed result') from error
+
     def inspect_unchanged():
+        if session is not None and _frontend_recovery_backend_observation(ids['backend']) != session:
+            raise BuildControlError('Terminal observation changed during frontend recovery')
         current = {name: json.loads(docker_text('inspect', ids[name]))[0] for name in ('backend', 'frontend')}
         for name in current:
             if fingerprint(current[name]) != pins[name]:
@@ -8063,6 +8612,7 @@ print(json.dumps(sorted(result,key=lambda p:p['pid'])))
         if any(current['frontend']['State'].get(key) != frontend_state.get(key)
                for key in ('Running', 'OOMKilled', 'ExitCode', 'StartedAt', 'FinishedAt')):
             raise BuildControlError('OOM frontend incarnation changed before recovery admission')
+        confirm_installation()
         # Starting the retained service preserves its seed, dependencies and current session.
         operation['daemon_pending'] = True
         docker_capture('start', ids['frontend'], timeout=90)
@@ -8083,9 +8633,12 @@ print(json.dumps(sorted(result,key=lambda p:p['pid'])))
                 break
             if time.monotonic() >= deadline:
                 raise BuildControlError('Frontend recovery observation timed out; reconcile the same incarnation')
+            if container_engine() == 'podman':
+                _run_podman_healthcheck(current['frontend'], ids['frontend'])
             time.sleep(3)
         if codegen._backend_documents(ids['backend']) != package_before:
             raise BuildControlError('Backend package/provenance changed during OOM frontend recovery')
+        confirm_installation()
         final = inspect_unchanged()
         state = final['frontend']['State']
         if (state.get('Running') is not True or state.get('Health', {}).get('Status') != 'healthy'
@@ -8415,6 +8968,7 @@ def _retained_recovery_build(args, control, previous, document, selected, layout
             package_built=True, runtime_started=False, storage_admitted=False, runtime_qualification="NOT VERIFIED")
 
 
+@managed_engine
 def _retained_operation(
     args, *, recreate_services, restart_idle_service=False, stop_after_drain=False,
     resume_recreation_id=None, refresh_frontend_service=False, retire_only=False,
@@ -8525,7 +9079,19 @@ def _retained_operation(
     configured = toolchain_configuration(selected, identity)
     helper_image = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper_image, **({"pending_namespace_read": reader} if reader else {}))
-    control.prepare()
+    # A plain stop uses retained services, a local helper and bounded control
+    # documents only. Never apply this budget to a restart or a capture.
+    plain_stop = (restart_idle_service is True and stop_after_drain is True
+                  and not any((recreate_services, refresh_frontend_service, resume_recreation_id, retire_only,
+                               capture_terminal, capture_native, capture_prelaunch_failure, quiesce_api,
+                               fenced_idle_pins, getattr(args, "saved_authoring_checkpoint", None))))
+    stop_limits = {}
+    if plain_stop:
+        from docker_build_control import MIN_FREE_CONTROL_BYTES
+        stop_limits = {"minimum_free_bytes": MIN_FREE_CONTROL_BYTES}
+        control.prepare(existing_only=True, **stop_limits)
+    else:
+        control.prepare()
     if not re.fullmatch(r"[0-9a-f]{32}", args.attempt):
         raise BuildControlError("Resume requires an exact attempt UUID")
     previous_root = "development/attempts/" + args.attempt
@@ -8588,6 +9154,16 @@ def _retained_operation(
         retained_contracts = archive_contracts(previous, document)
     else:
         retained_contracts = _retained_prepared_fresh_contracts(previous, document, prepared_fresh_archive)
+    if not stop_after_drain and not retire_only:
+        args.retained_git_index_reuse = retained_git_index_reuse(document)
+        if not recreate_services and git_index_reuse(args.retained_git_index_reuse) != args.retained_git_index_reuse:
+            raise BuildControlError("Changing Git index reuse requires managed service recreation")
+        args.retained_package_references = retained_package_references(document)
+        if not recreate_services and package_references(args.retained_package_references) != args.retained_package_references:
+            raise BuildControlError("Changing shared package references requires managed service recreation")
+        args.retained_shared_preview = retained_shared_gc_preview(document)
+        if not recreate_services and shared_gc_preview(args.retained_shared_preview) != args.retained_shared_preview:
+            raise BuildControlError("Changing shared GC preview requires managed service recreation")
     requested_contracts = getattr(args, "native_contract", None)
     if requested_contracts is None and retained_contracts:
         args.native_contract = list(retained_contracts)
@@ -8607,6 +9183,20 @@ def _retained_operation(
         name.startswith("FULLMAG_TERMINAL_OBSERVATION_")
         for name in document["services"]["backend"]["environment"]
     )
+    # A successful terminal-observation backend can keep serving while its
+    # exact frontend dies. This path never recreates either service or seeds
+    # the frontend, and verifies the retained API and session under the lease.
+    oom_resume = (previous.get('state') == 'succeeded' and not recreate_services
+                  and not restart_idle_service and not refresh_frontend_service
+                  and not getattr(args, 'restart_backend', False))
+    legacy_oom_recreation = oom_resume and not any(
+        value.split(':', 1)[0] == _FRONTEND_OWNER_TMPFS
+        for value in document['services']['frontend'].get('tmpfs', []))
+    terminal_frontend_only = (oom_resume and not legacy_oom_recreation and not stop_after_drain
+                              and resume_recreation_id is None and not retire_only and not headless
+                              and not any(getattr(args, name, None) for name in (
+                                  "script", "fresh_state", "recovery_authorization", "resume_recreation",
+                                  "completed_recreation_attempt", "build_for_recovery")))
     terminal_observation_exit = (
         (restart_idle_service and not recreate_services)
         or (recreate_services and bool(getattr(args, "fresh_state", False)))
@@ -8621,9 +9211,9 @@ def _retained_operation(
             and not (getattr(args, "terminal_observation_proof", None)
                      or getattr(args, "terminal_observation_stop", None))
             and not terminal_observation_exit
-            and not terminal_observation_failed_resume):
+            and not terminal_frontend_only and not terminal_observation_failed_resume):
         raise BuildControlError(
-            "Retained terminal observation requires proof pins, managed stop-only, explicit fresh state, or same-container failed-start resume"
+            "Retained terminal observation requires proof pins, managed stop, explicit fresh state, same-container failed-start resume or frontend-only OOM recovery"
         )
     if resume_recreation_id is not None:
         if (recreate_services or restart_idle_service or stop_after_drain or refresh_frontend_service
@@ -8695,12 +9285,6 @@ def _retained_operation(
         and previous.get("state") == "failed-confirmed" and not getattr(args, "script", None)
         and previous.get("reconciliation", {}).get("schema") == RECREATED_WRITE_SCHEMA
     )
-    oom_resume = (previous.get('state') == 'succeeded' and not recreate_services
-                  and not restart_idle_service and not refresh_frontend_service
-                  and not getattr(args, 'restart_backend', False))
-    legacy_oom_recreation = oom_resume and not any(
-        value.split(':', 1)[0] == _FRONTEND_OWNER_TMPFS
-        for value in document['services']['frontend'].get('tmpfs', []))
     for service, identifier in ids.items():
         service_image = document['services'][service].get('image')
         if (not isinstance(service_image, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', service_image)
@@ -8759,6 +9343,17 @@ def _retained_operation(
             layout, actual, ids, image, operator_probe_record, frozen_context=frozen_context)
     if (previous.get('state') == 'succeeded' and not recreate_services
             and not restart_idle_service and not getattr(args, 'restart_backend', False)):
+        if retained_terminal_observation:
+            from docker_volume_terminal_observation import validate_context
+            environment = document["services"]["backend"]["environment"]
+            try:
+                validate_context({
+                    "environment": {k: v for k, v in environment.items()
+                                    if k.startswith("FULLMAG_TERMINAL_OBSERVATION_")},
+                    "metadata": previous["inputs"].get("terminal_observation"),
+                })
+            except ValueError as error:
+                raise BuildControlError("Retained terminal observation differs from the original start") from error
         return _resume_oom_frontend(control, args, document, actual, ids, selected)
     checkpoint_path = getattr(args, "saved_authoring_checkpoint", None)
     checkpoint_sha = getattr(args, "saved_authoring_checkpoint_sha256", None)
@@ -8817,7 +9412,8 @@ def _retained_operation(
                                             **({"prelaunch_failure_source_binding": prelaunch_source_binding}
                                                if prelaunch_source_binding is not None else {}),
                                             **({"saved_authoring_checkpoint_sha256": checkpoint_sha} if saved_authoring else {}),
-                                            **operator_probe_record}) as operation:
+                                            **({"idle_stop_only": True} if plain_stop else {}),
+                                            **operator_probe_record}, **stop_limits) as operation:
             operation["receipt"].update(operator_probe_record)
             operation["receipt"]["ui_mode"] = ui_mode
             _record_service_pins(control, operation, document, ids["backend"], ids["frontend"])
@@ -9099,6 +9695,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 return
             import docker_worker_cgroup
             docker_worker_cgroup.stage_helper(control, operation, document, selected)
+            if "disk_grant" in operation:
+                operation["disk_producer_pending"] = True
             docker_capture("start", ids["backend"], timeout=90)
             if not headless:
                 docker_capture("start", ids["frontend"], timeout=90)
@@ -9313,6 +9911,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 "store_root": store_root, "source_root": str(selected), "attempt": args.attempt,
                 "config_sha256": args.config_sha256, "actual": actual,
             }
+            terminal_output_grant = _terminal_output_grant(document, selected)
+            _prepare_script_output_permissions(document, verify_retained=True)
             if observation_stop:
                 terminal_observation = prepare_captured_context(
                     control, stop_attempt=observation_stop, **observation_context,
@@ -10083,6 +10683,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
             "operator_probe_environment_record": operator_probe_record}
         if reuse is not None and helper_source_binding is not None:
             reuse["helper_source_binding"] = helper_source_binding
+        if reuse is not None and terminal_observation is not None:
+            reuse["terminal_output_grant"] = terminal_output_grant
         recovery_context.update(accepted_reattach_context)
         if retained_restore_pin is not None and not fresh_state:
             recovery_context["cold_budget_restore"] = retained_restore_pin
@@ -10156,6 +10758,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 prestart_reconciliation=args.prestart_reconciliation,
                 prestart_reconciliation_sha256=args.prestart_reconciliation_sha256)
             operation["daemon_pending"] = True
+        if "disk_grant" in operation:
+            operation["disk_producer_pending"] = True
         if not headless and not actual["frontend"]["State"]["Running"]:
             _frontend(control, operation, selected, state, args.port, image)
             operation["daemon_pending"] = True

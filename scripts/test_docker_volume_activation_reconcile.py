@@ -428,6 +428,28 @@ class UnknownActivationTests(unittest.TestCase):
                     module, "docker_capture", return_value=failed), self.assertRaises(BuildControlError):
                 module._probe_helper_absence(helper)
 
+    def test_podman_helper_absence_needs_native_and_compatibility_inventories(self):
+        import docker_engine_inventory as inventory
+        from unittest.mock import Mock
+        binding = Mock(engine="podman")
+        binding.native_argv.side_effect = lambda *a: list(a)
+        with patch.object(inventory, "current_engine", return_value=binding), patch.object(
+                module, "bounded_capture") as native, patch("podman_admission._helpers") as listed, patch.object(
+                module, "docker_capture", side_effect=AssertionError("image inspect is ambiguous")):
+            native.return_value = CompletedProcess([], 0, b"", b"")
+            self.assertIsNone(module._probe_helper_absence(HELPER))
+            native.return_value = CompletedProcess([], 1, b"", b"")
+            listed.return_value = {HELPER}
+            with self.assertRaises(BuildControlError):
+                module._probe_helper_absence(HELPER)
+            listed.return_value = set()
+            self.assertEqual(len(module._probe_helper_absence(HELPER)), 64)
+            self.assertEqual(native.call_args.args[0], ["container", "exists", HELPER])
+            for failed in (CompletedProcess([], 125, b"", b"lost"), CompletedProcess([], 1, b"", b"denied")):
+                native.return_value = failed
+                with self.assertRaises(BuildControlError):
+                    module._probe_helper_absence(HELPER)
+
     def test_helper_absence_probe_rejects_live_and_foreign_names(self) -> None:
         live = CompletedProcess([], 0, b"[]", b"")
         with patch.object(module, "docker_capture", return_value=live):

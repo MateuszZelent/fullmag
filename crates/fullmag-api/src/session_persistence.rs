@@ -3424,6 +3424,9 @@ fn copy_artifact_tree(source: &Path, destination: &Path) -> Result<(), ApiError>
             .file_name()
             .into_string()
             .map_err(|_| ApiError::conflict("non-UTF8 solved artifact name"))?;
+        if name.starts_with(fullmag_runner::SOLVER_STAGING_PREFIX) {
+            continue;
+        }
         fullmag_session::repository_path::checked_path(source, &name)
             .map_err(|error| ApiError::conflict(error.to_string()))?;
         let target = destination.join(entry.file_name());

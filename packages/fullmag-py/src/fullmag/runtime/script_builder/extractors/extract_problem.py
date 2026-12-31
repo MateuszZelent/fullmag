@@ -274,6 +274,9 @@ def export_builder_draft(
         "field_drives": [drive.to_ir() for drive in base_problem.field_drives],
         "mask_field_drives": [antenna.to_ir() for antenna in base_problem.mask_field_drives],
         "planar_monitors": [monitor.to_ir() for monitor in base_problem.monitors],
+        "texture_monitors": copy.deepcopy(
+            (base_problem.runtime_metadata or {}).get("texture_monitors") or []
+        ),
         "spin_torques": [
             _export_spin_torque_entry(module) for module in base_problem.spin_torques
         ],

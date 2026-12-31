@@ -81,10 +81,25 @@ def _layer(
     commands: list[tuple[list[str], Path, dict[str, str] | None]],
     *,
     skipped_reason: str | None = None,
+    session=None,
 ) -> dict[str, object]:
     if skipped_reason is not None:
         return {"status": "pass", "skipped": True, "reason": skipped_reason, "checks": []}
-    results = [_run(label, command, cwd=cwd, env=env) for command, cwd, env in commands]
+    results = []
+    for command, cwd, env in commands:
+        if session is None:
+            results.append(_run(label, command, cwd=cwd, env=env))
+            continue
+        container, *argv = command
+        process = session.execute(container, argv, env=env)
+        results.append({
+            "label": label,
+            "status": "pass" if process.returncode == 0 else "fail",
+            "exit_code": process.returncode,
+            "command": shlex.join(argv),
+            "container_id": container,
+            "output_tail": (process.stdout + process.stderr)[-5000:],
+        })
     return {
         "status": "pass" if all(result["status"] == "pass" for result in results) else "fail",
         "checks": results,
@@ -92,14 +107,29 @@ def _layer(
 
 
 def run_gate(
-    output_path: Path,
+    output_path: Path | None,
     *,
     skip_rust: bool = False,
     skip_ui: bool = False,
     allow_ci_cargo: bool = False,
     container_backend: str | None = None,
     container_frontend: str | None = None,
+    session=None,
 ) -> dict[str, object]:
+    if session is None and (container_backend or container_frontend):
+        if not container_backend or (not skip_ui and not container_frontend):
+            raise ValueError("Managed parity requires the backend and each requested frontend service")
+        from docker_qualification import capture, qualification
+        with qualification(REPO_ROOT, capture(REPO_ROOT), "mtj-parity",
+                           container_backend, container_frontend) as selected:
+            report = run_gate(None, skip_rust=skip_rust, skip_ui=skip_ui,
+                              container_backend=selected.backend, container_frontend=selected.frontend,
+                              session=selected)
+            selected.finish(0 if report["status"] == "pass" else 1)
+        _write_report(output_path, report)
+        return report
+    if session is not None and (container_backend != session.backend or container_frontend != session.frontend):
+        raise ValueError("Parity service IDs differ from the original qualification")
     manifest_path = REPO_ROOT / MANIFEST_RELATIVE
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
@@ -116,8 +146,8 @@ def run_gate(
     if not skip_rust:
         if container_backend:
             rust_cmds = [
-                (["docker", "exec", "-w", "/opt/fullmag/source", "-e", "CARGO_TARGET_DIR=/workspace/.fullmag-build/cargo-targets/direct", container_backend, "cargo", "test", "--locked", "--lib", "-p", "fullmag-authoring", "mtj"], REPO_ROOT, None),
-                (["docker", "exec", "-w", "/opt/fullmag/source", "-e", "CARGO_TARGET_DIR=/workspace/.fullmag-build/cargo-targets/direct", container_backend, "cargo", "test", "--locked", "--lib", "-p", "fullmag-api", "mtj_authoring"], REPO_ROOT, None),
+                ([container_backend, "cargo", "test", "--locked", "--lib", "-p", "fullmag-authoring", "mtj"], REPO_ROOT, None),
+                ([container_backend, "cargo", "test", "--locked", "--lib", "-p", "fullmag-api", "mtj_authoring"], REPO_ROOT, None),
             ]
         elif allow_ci_cargo and os.environ.get("GITHUB_ACTIONS") == "true":
             rust_cmds = [
@@ -138,13 +168,16 @@ def run_gate(
         ]
         if container_frontend:
             ui_cmds = [
-                (["docker", "exec", "-w", "/state/development/workspace/apps/control-room", container_frontend, *vitest_args], REPO_ROOT, None),
+                ([container_frontend, *vitest_args], REPO_ROOT, None),
             ]
-        else:
+        elif os.environ.get("GITHUB_ACTIONS") == "true":
             ui_cmds = [(vitest_args, REPO_ROOT / "apps/control-room", None)]
+        else:
+            raise ValueError("Refusing to invoke host pnpm; pass --container-frontend and --container-backend or --skip-ui")
 
     python_cmds = (
-        [(["docker", "exec", "-w", "/opt/fullmag/source", "-e", "PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src", container_backend, "python3", "-m", "unittest", "packages.fullmag-py.tests.test_mtj_authoring_parameter_parity"], REPO_ROOT, None)]
+        [([container_backend, "python3", "-B", "-m", "unittest", "packages.fullmag-py.tests.test_mtj_authoring_parameter_parity"],
+          REPO_ROOT, {"PYTHONPATH": "/opt/fullmag/source/packages/fullmag-py/src"})]
         if container_backend
         else [([sys.executable, "-m", "unittest", "packages.fullmag-py.tests.test_mtj_authoring_parameter_parity"], REPO_ROOT, python_env)]
     )
@@ -157,15 +190,18 @@ def run_gate(
         "python": _layer(
             "python",
             python_cmds,
+            session=session,
         ),
         "rust": _layer(
             "rust",
             rust_cmds,
+            session=session,
             skipped_reason="skipped by caller (--skip-rust)" if skip_rust else None,
         ),
         "ui": _layer(
             "ui",
             ui_cmds,
+            session=session,
             skipped_reason="skipped by caller (--skip-ui)" if skip_ui else None,
         ),
     }
@@ -198,9 +234,14 @@ def run_gate(
         },
     }
     validate_report(report)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_report(output_path, report)
     return report
+
+
+def _write_report(output_path: Path | None, report: dict) -> None:
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def main() -> int:
@@ -226,7 +267,7 @@ def main() -> int:
             container_backend=args.container_backend,
             container_frontend=args.container_frontend,
         )
-    except (OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
         print(f"mtj authoring parity gate failed: {error}", file=sys.stderr)
         return 1
     print(f"mtj authoring parity: {report['status']}")

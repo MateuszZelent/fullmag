@@ -345,6 +345,8 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 self.assertNotIn("if", checks[0])
                 self.assertIn("script_mode_worker_exit", checks[0]["run"].split())
                 self.assertIn("desktop_window::tests", checks[0]["run"].split())
+                self.assertIn("splash::tests", checks[0]["run"].split())
+                self.assertIn("api_sidecar::tests", checks[0]["run"].split())
                 self.assertIn("desktop_updates::tests", checks[0]["run"].split())
                 stage = next(s for s in steps if "stage_release_runtime.py" in s.get("run", ""))
                 self.assertLess(steps.index(checks[0]), steps.index(stage))

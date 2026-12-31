@@ -37,6 +37,7 @@ import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import {
   invalidateFdmGridResources,
+  publishCommittedSceneResource,
   useSceneResource,
 } from "@/kernel/resources/geometryLifecycleResources";
 import { resolveSessionDiscretization } from "@/kernel/resources/sessionDiscretization";
@@ -106,6 +107,7 @@ import type { PipelineStripStep } from "./ConnectedInspectorSpec";
 const RUNTIME_PEEK_PATHS = [
   MODEL_READINESS_PATH,
   PERSISTENCE_CHECKPOINTS_PATH,
+  SIMULATION_COMMANDS_PATH,
   SIMULATION_RUN_CURRENT_PATH,
   SIMULATION_STAGES_EXECUTION_PATH,
   SIMULATION_SOLVER_STATUS_PATH,
@@ -164,6 +166,11 @@ export function buildStudyCommandContext(
     sessionScopeKey: options?.sessionScopeKey ?? undefined,
     sourceDetail: options?.sourceDetail ?? "study",
   });
+}
+
+// The Inspector launches Compute without presenting its pending or terminal outcome inline.
+function computeFeedback(context: ReturnType<typeof buildStudyCommandContext>) {
+  return { ...context, feedback: "foreground" as const };
 }
 
 export function buildPipelineStripStepsFromDrafts(
@@ -300,42 +307,102 @@ export function useKernelStudyAuthoring(selection: Selection) {
     revision: number;
     scene: SceneResource | null;
   } | null> => {
-    const cachedRevision = readNumericSceneRevision(scene.data);
-    if (scene.data && cachedRevision !== null) {
-      return { revision: cachedRevision, scene: scene.data };
+    const peekFn = (
+      kernel.resources as unknown as
+        | { peek?: (key: string) => { data?: unknown } | undefined }
+        | undefined
+    )?.peek;
+    const peekedScene =
+      typeof peekFn === "function"
+        ? ((peekFn.call(kernel.resources, MODEL_SCENE_PATH)?.data as
+            | SceneResource
+            | null
+            | undefined) ?? null)
+        : null;
+
+    const candidates: SceneResource[] = [];
+    if (latestCommittedSceneRef.current) {
+      candidates.push(latestCommittedSceneRef.current);
     }
+    if (peekedScene) {
+      candidates.push(peekedScene);
+    }
+    if (scene.data) {
+      candidates.push(scene.data);
+    }
+
+    let bestScene: SceneResource | null = null;
+    let bestRevision: number | null = null;
+    for (const candidate of candidates) {
+      const candidateRevision = readNumericSceneRevision(candidate);
+      if (
+        candidateRevision !== null &&
+        (bestRevision === null || candidateRevision > bestRevision)
+      ) {
+        bestRevision = candidateRevision;
+        bestScene = candidate;
+      }
+    }
+
+    if (
+      scene.status === "stale" &&
+      typeof kernel.api?.model?.scene === "function"
+    ) {
+      try {
+        const fetched = await kernel.api.model.scene(
+          sessionScopeKey ? { sessionScopeKey } : undefined,
+        );
+        const fetchedRevision = readNumericSceneRevision(fetched);
+        if (
+          fetchedRevision !== null &&
+          (bestRevision === null || fetchedRevision >= bestRevision)
+        ) {
+          latestCommittedSceneRef.current = fetched;
+          return { revision: fetchedRevision, scene: fetched };
+        }
+      } catch {
+        // Fall back to the highest known local revision when live refresh fails.
+      }
+    }
+
+    if (bestScene && bestRevision !== null) {
+      return { revision: bestRevision, scene: bestScene };
+    }
+
     if (typeof kernel.api?.model?.scene === "function") {
       const fetched = await kernel.api.model.scene(
         sessionScopeKey ? { sessionScopeKey } : undefined,
       );
       const fetchedRevision = readNumericSceneRevision(fetched);
       if (fetchedRevision !== null) {
+        latestCommittedSceneRef.current = fetched;
         return { revision: fetchedRevision, scene: fetched };
       }
     }
     return null;
-  }, [kernel.api, scene.data, sessionScopeKey]);
+  }, [kernel.api, kernel.resources, scene.data, scene.status, sessionScopeKey]);
 
   const invalidateStudyResources = useCallback(
     (revision: number, geometryChanged = false) => {
       if (!kernel.resources?.invalidate) return;
-      kernel.resources.invalidate(MODEL_STUDY_PATH, revision);
-      kernel.resources.invalidate(SIMULATION_COMMANDS_PATH, revision);
+      const studySceneToken = `study-scene:${revision}`;
+      kernel.resources.invalidate(MODEL_STUDY_PATH, studySceneToken);
+      kernel.resources.invalidate(SIMULATION_COMMANDS_PATH, studySceneToken);
       if (geometryChanged) {
-        // Refresh scene qualification now. Only a successful Build can
-        // publish a different mesh generation and its binary topology.
+        // Refresh scene qualification now. Only a successful Build can publish new topology.
         invalidateAuthoringMutationDependents(kernel.resources, "geometry", revision);
         kernel.resources.invalidate(MESHING_SUMMARY_PATH, `scene:${revision}`);
         return;
       }
       kernel.resources.invalidate(MODEL_SCENE_PATH, revision);
-      kernel.resources.invalidate(MODEL_READINESS_PATH, revision);
-      kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
-      kernel.resources.invalidate(SIMULATION_STAGES_EXECUTION_PATH, revision);
-      kernel.resources.invalidate(SIMULATION_STAGES_RESULTS_PATH, revision);
+      kernel.resources.invalidate(MODEL_READINESS_PATH, studySceneToken);
+      kernel.resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, studySceneToken);
+      kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, studySceneToken);
+      kernel.resources.invalidate(SIMULATION_STAGES_EXECUTION_PATH, studySceneToken);
+      kernel.resources.invalidate(SIMULATION_STAGES_RESULTS_PATH, studySceneToken);
       kernel.resources.invalidatePrefix?.(
         `${SIMULATION_STAGES_RESULTS_PATH}?`,
-        revision,
+        studySceneToken,
       );
     },
     [kernel.resources],
@@ -353,30 +420,89 @@ export function useKernelStudyAuthoring(selection: Selection) {
       }
       setLastAuthoringError(null);
       const writeOpts = sessionScopeKey ? { sessionScopeKey } : undefined;
-      try {
+      const isRevisionConflictError = (error: unknown): boolean =>
+        error instanceof ControlRoomApiError &&
+        (error.status === 409 ||
+          error.code === "revision_conflict" ||
+          error.code === "scene_revision_conflict" ||
+          error.code === "revision_mismatch");
+
+      const executeAttempt = async (
+        attemptScene: SceneResource | null,
+        attemptRequest: AuthoringTransactionRequest,
+      ) => {
         const commandContext = buildStudyCommandContext(kernel, {
           runtimeStatus,
-          sceneData: sceneSnapshot,
+          sceneData: attemptScene,
           sessionScopeKey,
           sourceDetail: "study",
         });
         const response = kernel.authoringHistory
           ? await runAuthoringMutationWithHistory(commandContext, label, () =>
-              kernel.api.model.commitTransaction(request, writeOpts),
+              kernel.api.model.commitTransaction(attemptRequest, writeOpts),
             )
-          : await kernel.api.model.commitTransaction(request, writeOpts);
+          : await kernel.api.model.commitTransaction(attemptRequest, writeOpts);
+        return { commandContext, response };
+      };
+
+      let effectiveSceneSnapshot = sceneSnapshot;
+      let attemptResult: Awaited<ReturnType<typeof executeAttempt>>;
+      try {
+        try {
+          attemptResult = await executeAttempt(sceneSnapshot, request);
+        } catch (firstError) {
+          if (
+            !isRevisionConflictError(firstError) ||
+            typeof kernel.api?.model?.scene !== "function"
+          ) {
+            throw firstError;
+          }
+          // MO-8 / MO-8b: resync authoritative scene revision and retry once on 409.
+          const freshScene = await kernel.api.model.scene(writeOpts);
+          const freshRevision = readNumericSceneRevision(freshScene);
+          if (freshRevision === null) {
+            throw firstError;
+          }
+          latestCommittedSceneRef.current = freshScene;
+          effectiveSceneSnapshot = freshScene;
+          attemptResult = await executeAttempt(freshScene, {
+            ...request,
+            base_revision: freshRevision,
+          });
+        }
+
+        const { commandContext, response } = attemptResult;
         if (
           response.committed_scene &&
           typeof response.committed_scene === "object"
         ) {
-          const baseScene = sceneSnapshot ?? scene.data ?? null;
-          latestCommittedSceneRef.current =
+          const baseScene = effectiveSceneSnapshot ?? scene.data ?? null;
+          const nextCommittedScene = (
             "study" in response.committed_scene || !baseScene
-              ? response.committed_scene
-              : ({
+              ? {
+                  ...response.committed_scene,
+                  revision: response.scene_revision,
+                }
+              : {
                   ...baseScene,
                   ...response.committed_scene,
-                } as SceneResource);
+                  revision: response.scene_revision,
+                }
+          ) as SceneResource;
+          latestCommittedSceneRef.current = nextCommittedScene;
+          if (
+            kernel.resources &&
+            typeof kernel.resources.getRevision === "function"
+          ) {
+            publishCommittedSceneResource(
+              kernel.resources,
+              nextCommittedScene,
+              response.scene_revision,
+              undefined,
+              false,
+              sessionScopeKey,
+            );
+          }
         }
         invalidateStudyResources(response.scene_revision, options?.femGeometryChanged);
         if (
@@ -396,12 +522,7 @@ export function useKernelStudyAuthoring(selection: Selection) {
         }
         return true;
       } catch (error) {
-        if (
-          error instanceof ControlRoomApiError &&
-          (error.status === 409 ||
-            error.code === "revision_conflict" ||
-            error.code === "scene_revision_conflict")
-        ) {
+        if (isRevisionConflictError(error)) {
           scene.refetch?.();
           setLastAuthoringError(
             "Scene revision changed concurrently. Reloaded the latest scene — review and apply again.",
@@ -811,7 +932,7 @@ export function useKernelStudyAuthoring(selection: Selection) {
   const resolveFreshStudyCommandContext = useCallback(
     async (refreshRuntimeSnapshots: boolean, sourceDetail = "study") => {
       const reqOpts = sessionScopeKey ? { sessionScopeKey } : undefined;
-      const [fetchedStatus, fetchedReadiness, fetchedScene] =
+      const [fetchedStatus, fetchedReadiness, fetchedScene, fetchedQueue, fetchedSolver] =
         refreshRuntimeSnapshots
           ? await Promise.all([
               typeof kernel.api?.sessions?.current?.status === "function"
@@ -823,8 +944,14 @@ export function useKernelStudyAuthoring(selection: Selection) {
               typeof kernel.api?.model?.scene === "function"
                 ? kernel.api.model.scene(reqOpts).catch(() => undefined)
                 : Promise.resolve(undefined),
+              typeof kernel.api?.commands?.list === "function"
+                ? kernel.api.commands.list(reqOpts).catch(() => undefined)
+                : Promise.resolve(undefined),
+              typeof kernel.api?.simulation?.solver?.status === "function"
+                ? kernel.api.simulation.solver.status(reqOpts).catch(() => undefined)
+                : Promise.resolve(undefined),
             ])
-          : [undefined, undefined, undefined];
+          : [undefined, undefined, undefined, undefined, undefined];
 
       const committedScene = latestCommittedSceneRef.current;
       const baseScene = scene.data ?? null;
@@ -841,6 +968,11 @@ export function useKernelStudyAuthoring(selection: Selection) {
       const extraResourceData: Record<string, unknown> = {};
       if (fetchedReadiness !== undefined) {
         extraResourceData[MODEL_READINESS_PATH] = fetchedReadiness;
+      }
+      if (refreshRuntimeSnapshots) {
+        // A failed read must not revive the command or solver state of an older snapshot.
+        extraResourceData[SIMULATION_COMMANDS_PATH] = fetchedQueue ?? null;
+        extraResourceData[SIMULATION_SOLVER_STATUS_PATH] = fetchedSolver ?? null;
       }
       return {
         commandContext: buildStudyCommandContext(kernel, {
@@ -868,7 +1000,10 @@ export function useKernelStudyAuthoring(selection: Selection) {
         commandId.startsWith("study."),
         "study",
       );
-      await kernel.commands.execute(commandId, commandContext, resolvedInput);
+      const launchesCompute = commandId === "study.run" || commandId === "study.execute-stage" ||
+        commandId === "study.build-and-run";
+      const context = launchesCompute ? computeFeedback(commandContext) : commandContext;
+      await kernel.commands.execute(commandId, context, resolvedInput);
     },
     [kernel.commands, resolveFreshStudyCommandContext],
   );
@@ -892,13 +1027,13 @@ export function useKernelStudyAuthoring(selection: Selection) {
       const resolvedKind =
         explicitKind ?? matched?.kind ?? selectedStageDraft?.kind;
       if (resolvedKind === "run" || resolvedKind === "relax") {
-        await kernel.commands.execute("study.execute-stage", commandContext, {
+        await kernel.commands.execute("study.execute-stage", computeFeedback(commandContext), {
           initialState: initialState ?? { kind: "default_for_target" },
           stageId,
         });
         return;
       }
-      await kernel.commands.execute("study.run", commandContext);
+      await kernel.commands.execute("study.run", computeFeedback(commandContext));
     },
     [
       kernel.commands,

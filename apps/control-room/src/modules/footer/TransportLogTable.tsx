@@ -739,7 +739,14 @@ export function CommandCorrelationPanel({
         label="Resolved execution"
         value={formatExecutionReadback(command.resolved_execution)}
       />
-      <DetailRow label="Command reason" value={command.reason ?? "—"} />
+      <DetailRow
+        label="Command reason"
+        value={
+          command.reason && command.reason.trim().toLowerCase() !== "unspecified"
+            ? command.reason
+            : "—"
+        }
+      />
       <DetailRow label="Completion" value={command.completion_status ?? "—"} />
       <DetailRow
         label="Accepted"
