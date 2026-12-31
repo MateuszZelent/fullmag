@@ -908,7 +908,9 @@ int restore_accepted_state(
         return FULLMAG_FEM_ERR_INTERNAL;
     }
     std::vector<double> restored_m(m_xyz, m_xyz + static_cast<size_t>(len));
-    constexpr double unit_roundoff_budget = 8.0 * std::numeric_limits<double>::epsilon();
+    // Accepted nodes can be 8 epsilon from unit length: the step normalization
+    // skips smaller errors. Leave room for a different rounding of the norm.
+    constexpr double unit_roundoff_budget = 16.0 * std::numeric_limits<double>::epsilon();
     for (size_t node = 0; node < static_cast<size_t>(ctx.mesh.n_nodes); ++node) {
         const size_t base = node * 3u;
         const double x = restored_m[base];
@@ -920,7 +922,7 @@ int restore_accepted_state(
         }
         const bool active = ctx.mesh.magnetic_node_mask.empty() ||
             ctx.mesh.magnetic_node_mask[node] != 0u;
-        if (active && std::abs(std::hypot(std::hypot(x, y), z) - 1.0) > unit_roundoff_budget) {
+        if (active && std::abs(vector_norm3(x, y, z) - 1.0) > unit_roundoff_budget) {
             error = "accepted-state restore requires bit-preserving unit magnetization on active nodes";
             return FULLMAG_FEM_ERR_INVALID;
         }

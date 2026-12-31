@@ -382,6 +382,24 @@ void qualify_accepted_state_restore_case(
             resumed, invalid_m.data(), invalid_m.size(),
             checkpoint_stats.step, checkpoint_stats.time_seconds, 0.0) != FULLMAG_FEM_OK,
         "accepted-state restore must reject non-unit active magnetization");
+    // A node from a real run: its length is 8 epsilon from one with sqrt and
+    // 9 epsilon with hypot. The step normalization keeps such a node as it is.
+    const auto edge_m = uniform_magnetization(
+        0x1.b6f8ff1098bd8p-2, 0x1.cdb226f0e0ae6p-1, 0x1.c66c80eeb3723p-5);
+    fullmag_fem_backend *edge = fullmag_fem_backend_create(&plan);
+    require(edge != nullptr, "create roundoff-edge restore backend");
+    require(
+        fullmag_fem_backend_begin_stage_v2(edge, plan.stage_start_time_s, 0.0) == FULLMAG_FEM_OK,
+        std::string("initialize roundoff-edge restore stage: ") + last_error(edge));
+    require(
+        fullmag_fem_backend_restore_accepted_state_v1(
+            edge, edge_m.data(), edge_m.size(),
+            checkpoint_stats.step, checkpoint_stats.time_seconds, 0.0) == FULLMAG_FEM_OK,
+        std::string("restore a field at the normalization limit: ") + last_error(edge));
+    require(
+        copy_field(edge, FULLMAG_FEM_OBSERVABLE_M, "roundoff-edge M") == edge_m,
+        "restoring a field at the normalization limit must preserve its bits");
+    fullmag_fem_backend_destroy(edge);
     require(
         fullmag_fem_backend_restore_accepted_state_v1(
             resumed, checkpoint_m.data(), checkpoint_m.size(),
