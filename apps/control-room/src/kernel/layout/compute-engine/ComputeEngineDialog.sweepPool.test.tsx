@@ -642,6 +642,27 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
     expect(mockCancelStudySweepRun).toHaveBeenCalledWith("other-pool", true);
   });
 
+  it("can return to the pinned run if a historical pool can no longer be loaded", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 23 });
+    setupEngine();
+    const key = 'fullmag:study-sweep-pool:["session-sweep-1",23,"sweep_bias_field"]';
+    sessionStorage.setItem(key, JSON.stringify({ id: "current-pool", local: false }));
+    sessionStorage.setItem(key + ":historical", JSON.stringify({ id: "gone", local: true }));
+    mockGetStudySweepRun.mockRejectedValueOnce(new Error("Missing historical run")).mockResolvedValue({
+      pool_id: "current-pool", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ status: "running" }),
+    });
+    await mountDialog();
+    expect(document.body.textContent).toContain("Missing historical run");
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    await act(async () => findButtonByText("Return to current plan").click());
+    expect(mockGetStudySweepRun).toHaveBeenLastCalledWith("current-pool", expect.any(AbortSignal), false);
+    expect(document.body.textContent).not.toContain("Missing historical run");
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    expect(mockLaunchStudySweep).not.toHaveBeenCalled();
+    expect(mockCancelStudySweepRun).not.toHaveBeenCalled();
+  });
+
   it("opens a legacy pool without a revision as historical until it can be left", async () => {
     activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 24 });
     setupEngine();

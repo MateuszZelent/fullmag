@@ -176,9 +176,15 @@ export function StudySweepPoolSection({
   const historyKey = sessionId
     ? `fullmag:study-sweep-pool:${JSON.stringify([sessionId, sweep.sceneRevision, sweep.sweepNodeId])}:historical`
     : null;
-  const [restorePending, setRestorePending] = useState(() =>
-    Boolean(readRememberedPool(historyKey) ?? readRememberedPool(legacyKey) ?? readRememberedPool(storageKey)));
-  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState(() => {
+    // Older entries have no scene revision. Keep their results separate.
+    const history = readRememberedPool(historyKey) ?? readRememberedPool(legacyKey);
+    if (history) return { ...history, historical: true };
+    const current = readRememberedPool(storageKey);
+    return current && { ...current, historical: false };
+  });
+  const restorePending = restoreTarget !== null;
+  const [restoreFailure, setRestoreFailure] = useState<string | null>(null);
   const [restoreAttempt, setRestoreAttempt] = useState(0);
 
   const availablePartitions: readonly MicroLabPoolPartition[] =
@@ -351,46 +357,40 @@ export function StudySweepPoolSection({
     engine.getStudySweepFmrMap,
   );
 
+  const restoreUnavailable = restoreTarget && !restoreTarget.local && !signedIn
+    ? "Sign in to restore the saved PCSS pool."
+    : typeof getSweepRun !== "function" ? "The saved pool cannot be loaded." : null;
+  const restoreError = restoreUnavailable ?? restoreFailure;
+
   useEffect(() => {
-    if (!restorePending) return;
-    // Older entries have no scene revision and must be opened as historical.
-    const historicalSaved = readRememberedPool(historyKey) ?? readRememberedPool(legacyKey);
-    const saved = historicalSaved ?? readRememberedPool(storageKey);
-    if (!saved) {
-      setRestorePending(false);
-      return;
-    }
-    if (typeof getSweepRun !== "function" || (!saved.local && !signedIn)) {
-      setRestoreError(saved.local ? "The saved pool cannot be loaded." : "Sign in to restore the saved PCSS pool.");
-      return;
-    }
+    const saved = restoreTarget;
+    if (!saved || restoreUnavailable || typeof getSweepRun !== "function") return;
     const controller = new AbortController();
-    setRestoreError(null);
     void getSweepRun(saved.id, controller.signal, saved.local).then(run => {
       if (controller.signal.aborted) return;
-      if (!run || run.pool_id !== saved.id || (!historicalSaved && run.plan.sweep_node_id !== sweep.sweepNodeId)) {
-        setRestoreError("The saved pool could not be matched to this sweep.");
+      if (!run || run.pool_id !== saved.id || (!saved.historical && run.plan.sweep_node_id !== sweep.sweepNodeId)) {
+        setRestoreFailure("The saved pool could not be matched to this sweep.");
         return;
       }
       setActiveRun(run);
-      setHistorical(Boolean(historicalSaved));
-      if (historicalSaved && historyKey !== legacyKey) {
+      setHistorical(saved.historical);
+      if (saved.historical) {
         rememberPool(historyKey, saved.id, saved.local);
       }
       setActiveRunLocal(saved.local);
-      if (!historicalSaved) {
+      if (!saved.historical) {
         setLocal(saved.local);
         setPartition(run.plan.partition);
         setRequestedDevice(run.plan.requested_device);
       }
-      setRestorePending(false);
+      setRestoreTarget(null);
     }).catch(cause => {
       if (!controller.signal.aborted) {
-        setRestoreError(cause instanceof Error ? cause.message : "Could not restore the saved pool.");
+        setRestoreFailure(cause instanceof Error ? cause.message : "Could not restore the saved pool.");
       }
     });
     return () => controller.abort();
-  }, [restorePending, restoreAttempt, storageKey, historyKey, legacyKey, sweep.sweepNodeId, signedIn, getSweepRun]);
+  }, [restoreTarget, restoreUnavailable, restoreAttempt, historyKey, sweep.sweepNodeId, getSweepRun]);
 
   useEffect(() => {
     if (!activePoolId || !shouldPoll || typeof getSweepRun !== "function") return;
@@ -491,17 +491,17 @@ export function StudySweepPoolSection({
   function returnToCurrentPlan() {
     if (!canReplaceRun || actionLock.current) return;
     try {
-      if (historyKey) sessionStorage.removeItem(historyKey);
-      if (legacyKey && readRememberedPool(legacyKey)?.id === activePoolId) sessionStorage.removeItem(legacyKey);
+      const leaving = activePoolId ?? restoreTarget?.id;
+      for (const key of [historyKey, legacyKey]) {
+        if (key && leaving && readRememberedPool(key)?.id === leaving) sessionStorage.removeItem(key);
+      }
     } catch { /* Storage may be unavailable. */ }
     setActiveRun(null);
     setHistorical(false);
     setResumeId("");
-    setRestoreError(null);
-    if (readRememberedPool(storageKey)) {
-      setRestorePending(true);
-      setRestoreAttempt(n => n + 1);
-    }
+    setRestoreFailure(null);
+    const current = readRememberedPool(storageKey);
+    setRestoreTarget(current && { ...current, historical: false });
   }
 
   async function handleLaunch(pilotOnly: boolean) {
@@ -734,8 +734,10 @@ export function StudySweepPoolSection({
       {restorePending && (
         <div role="status">
           <p>{restoreError ?? "Restoring the saved pool…"}</p>
-          {restoreError && <Button type="button" size="sm" variant="secondary"
-            onClick={() => setRestoreAttempt(n => n + 1)}>Retry restore</Button>}
+          {restoreFailure && !restoreUnavailable && <Button type="button" size="sm" variant="secondary"
+            onClick={() => { setRestoreFailure(null); setRestoreAttempt(n => n + 1); }}>Retry restore</Button>}
+          {restoreError && restoreTarget.historical && <Button type="button" size="sm" variant="secondary"
+            onClick={returnToCurrentPlan}>Return to current plan</Button>}
         </div>
       )}
       <div className="fm-ce__field">
