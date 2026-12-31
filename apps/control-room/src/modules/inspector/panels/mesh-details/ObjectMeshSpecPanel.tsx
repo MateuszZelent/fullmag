@@ -24,6 +24,11 @@ import { hasShellOperations, readShellRecipe, shellExtent } from "@/shared/domai
 import { ImportedStlSummary } from "./ImportedStlSummary";
 import type { CommandQueueStatusResource, JsonObject, MeshObjectConfigResource } from "@/kernel/api/apiTypes";
 import { SIMULATION_COMMANDS_PATH } from "@/kernel/api/apiPaths";
+import {
+  MODEL_GEOMETRY_DIAGNOSTICS_PATH,
+  MODEL_GEOMETRY_VALIDATION_PATH,
+  MODEL_READINESS_PATH,
+} from "@/kernel/api/apiPaths";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import * as geometryLifecycleResources from "@/kernel/resources/geometryLifecycleResources";
@@ -35,6 +40,7 @@ import {
   normalizeMeshBuildHistory,
   type MeshBuildHistoryEntry,
 } from "@/shared/domain/mesh/meshBuildHistory";
+import { resolveMeshBuildFreshness } from "@/shared/domain/mesh/meshBuildFreshness";
 import { normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
 import { Button } from "@/shared/ui/Button";
 
@@ -113,6 +119,9 @@ const useSafeMeshBuildHistoryResource =
   safeModField(geometryLifecycleResources, "useMeshBuildHistoryResource") ??
   ((_opts?: { enabled?: boolean }) =>
     emptyResource<{ entries?: unknown[]; history?: unknown }>());
+const useSafeMeshSharedDomainManifestResource =
+  safeModField(geometryLifecycleResources, "useMeshSharedDomainManifestResource") ??
+  ((_opts?: { enabled?: boolean }) => emptyResource<Record<string, unknown>>());
 const useSafeFdmRegionMembershipResource =
   safeModField(geometryLifecycleResources, "useFdmRegionMembershipResource") ??
   ((_opts?: { enabled?: boolean }) => emptyResource<never>());
@@ -273,6 +282,22 @@ function useActiveMeshLane(): "fdm" | "fem" | "unresolved" {
   return "unresolved";
 }
 
+function createMeshPolicyControllerSlot(): {
+  acknowledgeCommitted: () => void;
+  set: (ctrl: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> }) => void;
+} {
+  let current: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> } | null =
+    null;
+  return {
+    acknowledgeCommitted: () => {
+      current?.acknowledgeCommitted();
+    },
+    set: (ctrl) => {
+      current = ctrl;
+    },
+  };
+}
+
 export function ObjectMeshInspectorSpecPanel({
   selection,
 }: InspectorPanelProps): ReactNode {
@@ -318,6 +343,8 @@ export function ObjectMeshInspectorSpecPanel({
   });
   const capabilitiesRes = useSafeMeshCapabilitiesResource({ enabled: femMode });
   const buildHistoryRes = useSafeMeshBuildHistoryResource({ enabled: femMode });
+  const sharedManifestRes = useSafeMeshSharedDomainManifestResource({ enabled: femMode });
+  const [controllerSlot] = useState(createMeshPolicyControllerSlot);
 
   const fdmDomain = geometryLifecycleResources.useDomainMetaResource({
     enabled: fdmMode,
@@ -598,9 +625,21 @@ export function ObjectMeshInspectorSpecPanel({
     !("refreshError" in sizeFieldRes && sizeFieldRes.refreshError);
   const reportGeneration = matchingReport && reportSummary?.status === "current" ? currentGeneration : null;
   const staleBinding = matchingReport && reportSummary?.status === "stale";
-  const commandContext = useMemo(
-    () =>
+  const sharedDomainFreshness = useMemo(() => {
+    if (!femMode) return null;
+    const manifestRec = asRecord(sharedManifestRes.data);
+    if (!manifestRec) return null;
+    return resolveMeshBuildFreshness({
+      manifest: manifestRec,
+      sceneRevision: scene.data?.revision ?? null,
+      statusMeshRevision: sessionStatusData?.resources?.mesh_revision ?? null,
+    });
+  }, [femMode, scene.data?.revision, sessionStatusData?.resources?.mesh_revision, sharedManifestRes.data]);
+
+  const buildCommandContext = useCallback(
+    (input?: unknown) =>
       createCommandContext("inspector", kernel, {
+        ...(input !== undefined ? { input } : {}),
         resourceData: {
           ...(sessionStatusData
             ? {
@@ -612,12 +651,20 @@ export function ObjectMeshInspectorSpecPanel({
             ? { [geometryLifecycleResources.SCENE_RESOURCE_KEY]: scene.data }
             : {}),
           [SIMULATION_COMMANDS_PATH]: commandQueue.data,
+          ...(capabilitiesRes.data
+            ? {
+                [geometryLifecycleResources.MESH_CAPABILITIES_RESOURCE_KEY]:
+                  capabilitiesRes.data,
+              }
+            : {}),
         },
         sessionScopeKey: sessionScopeKey ?? null,
         sourceDetail: "object.mesh",
       }),
-    [commandQueue.data, kernel, scene.data, sessionScopeKey, sessionStatusData],
+    [capabilitiesRes.data, commandQueue.data, kernel, scene.data, sessionScopeKey, sessionStatusData],
   );
+
+  const commandContext = useMemo(() => buildCommandContext(), [buildCommandContext]);
 
   const persistObjectPolicy = useCallback(
     async (draft: ObjectMeshSpecDraft): Promise<boolean> => {
@@ -762,6 +809,16 @@ export function ObjectMeshInspectorSpecPanel({
         geometryLifecycleResources.MESH_SEMANTICS_RESOURCE_KEY,
         policyMutationToken,
       );
+      const universePolicyKey = safeModField(
+        geometryLifecycleResources,
+        "MESH_UNIVERSE_POLICY_RESOURCE_KEY",
+      );
+      if (universePolicyKey) {
+        kernel.resources.invalidate(universePolicyKey, nextRev);
+      }
+      kernel.resources.invalidate(MODEL_GEOMETRY_VALIDATION_PATH, nextRev);
+      kernel.resources.invalidate(MODEL_GEOMETRY_DIAGNOSTICS_PATH, nextRev);
+      kernel.resources.invalidate(MODEL_READINESS_PATH, nextRev);
       kernel.resources.invalidate(
         geometryLifecycleResources.SCENE_RESOURCE_KEY,
         policyMutationToken,
@@ -808,16 +865,23 @@ export function ObjectMeshInspectorSpecPanel({
       currentDraft: ObjectMeshSpecDraft,
       baseDraft: ObjectMeshSpecDraft,
     ) => {
+      setStatusFeedback(null);
       try {
         if (JSON.stringify(currentDraft) !== JSON.stringify(baseDraft)) {
           if (!await applyRef.current?.()) return;
         }
-        const result = await kernel.commands.execute(commandId, commandContext);
-        if (result.status === "failed" || result.status === "pending") {
+        const ctx = commandId === "mesh.build-selected" && objectId
+          ? buildCommandContext({ object_id: objectId }) : buildCommandContext();
+        const result = await kernel.commands.execute(commandId, ctx);
+        if (result.status === "failed" || (result.status === "cancelled" && result.message)) {
           setStatusFeedback({
-            tone: result.status === "failed" ? "err" : "warn",
-            text: result.message ?? (result.status === "failed"
-              ? "Build failed. Review the build report." : "Build completion is unconfirmed."),
+            tone: "err",
+            text: result.message ?? "Build failed. Review the build report.",
+          });
+        } else if (result.status === "pending") {
+          setStatusFeedback({
+            tone: "warn",
+            text: result.message ?? "Build completion is unconfirmed.",
           });
         }
       } catch (error) {
@@ -827,7 +891,7 @@ export function ObjectMeshInspectorSpecPanel({
         });
       }
     },
-    [commandContext, kernel.commands],
+    [buildCommandContext, kernel.commands, objectId],
   );
 
   const hoverSizeDistributionBin = useCallback(
@@ -860,6 +924,23 @@ export function ObjectMeshInspectorSpecPanel({
         helpers.patchDraft(toSpecDraft(updated));
         return;
       }
+      if (key === "coreRelaxationEnabled") {
+        const enabled = Boolean(value);
+        const corePatch: Partial<ObjectMeshPolicyDraft> = enabled
+          ? {
+              coreRelaxationEnabled: true,
+              coreRelaxationGeometryName:
+                helpers.draft.coreRelaxationGeometryName.trim() || objectId || "",
+              coreRelaxationSamplingSurface:
+                helpers.draft.coreRelaxationSamplingSurface.trim() || "12",
+              coreRelaxationSamplingEdge:
+                helpers.draft.coreRelaxationSamplingEdge.trim() || "20",
+            }
+          : { coreRelaxationEnabled: false };
+        const updated = updateObjectMeshPolicyDraft(basePolicyDraft, corePatch);
+        helpers.patchDraft(toSpecDraft(updated));
+        return;
+      }
       if (key === "meshStrategy") {
         const nextStrategy = String(value ?? "");
         const strategyPatch: Partial<ObjectMeshPolicyDraft> =
@@ -868,28 +949,74 @@ export function ObjectMeshInspectorSpecPanel({
                 exactLayerCount: "true",
                 meshStrategy: "swept_prism",
                 order: "1",
+                sweepDirection: helpers.draft.sweepDirection || "auto",
                 sweepFaceMeshing: "triangular",
                 throughThicknessDistribution: "fixed",
-                throughThicknessElementRatio: "1",
-                throughThicknessElements: "1",
-                throughThicknessSymmetric: "false",
+                throughThicknessElementRatio:
+                  helpers.draft.throughThicknessElementRatio || "1",
+                throughThicknessElements:
+                  helpers.draft.throughThicknessElements || "2",
+                throughThicknessSymmetric:
+                  helpers.draft.throughThicknessSymmetric || "false",
                 topology: "prismatic",
-                transitionPolicy: "pyramid_to_tetrahedra",
+                transitionPolicy:
+                  helpers.draft.transitionPolicy === "pure_prism"
+                    ? "pure_prism"
+                    : "pyramid_to_tetrahedra",
               }
-            : {
-                configText: clearObjectMeshStrategyFromConfig(
-                  helpers.draft.configText,
-                ),
-                exactLayerCount: "",
-                meshStrategy: nextStrategy,
-                sweepFaceMeshing: "",
-                throughThicknessDistribution: "",
-                throughThicknessElementRatio: "",
-                throughThicknessElements: "",
-                throughThicknessSymmetric: "",
-                topology: "",
-                transitionPolicy: "",
-              };
+            : nextStrategy === "swept_hex"
+              ? {
+                  exactLayerCount: "true",
+                  meshStrategy: "swept_hex",
+                  order: "1",
+                  sweepDirection: helpers.draft.sweepDirection || "auto",
+                  sweepFaceMeshing: "quadrilateral",
+                  throughThicknessDistribution:
+                    helpers.draft.throughThicknessDistribution || "fixed",
+                  throughThicknessElementRatio:
+                    helpers.draft.throughThicknessElementRatio || "1",
+                  throughThicknessElements:
+                    helpers.draft.throughThicknessElements || "2",
+                  throughThicknessSymmetric:
+                    helpers.draft.throughThicknessSymmetric || "false",
+                  topology: "hexahedral",
+                  transitionPolicy:
+                    helpers.draft.transitionPolicy === "pyramid_to_tetrahedra"
+                      ? "pyramid_to_tetrahedra"
+                      : "pure_hex",
+                }
+              : nextStrategy === "thin_film_tetrahedral"
+                ? {
+                    configText: clearObjectMeshStrategyFromConfig(
+                      helpers.draft.configText,
+                    ),
+                    exactLayerCount: "",
+                    meshStrategy: "thin_film_tetrahedral",
+                    sweepDirection: "",
+                    sweepFaceMeshing: "",
+                    throughThicknessDistribution: "",
+                    throughThicknessElementRatio: "",
+                    throughThicknessElements:
+                      helpers.draft.throughThicknessElements || "2",
+                    throughThicknessSymmetric: "",
+                    topology: "",
+                    transitionPolicy: "",
+                  }
+                : {
+                    configText: clearObjectMeshStrategyFromConfig(
+                      helpers.draft.configText,
+                    ),
+                    exactLayerCount: "",
+                    meshStrategy: nextStrategy,
+                    sweepDirection: "",
+                    sweepFaceMeshing: "",
+                    throughThicknessDistribution: "",
+                    throughThicknessElementRatio: "",
+                    throughThicknessElements: "",
+                    throughThicknessSymmetric: "",
+                    topology: "",
+                    transitionPolicy: "",
+                  };
         const updated = updateObjectMeshPolicyDraft(basePolicyDraft, strategyPatch);
         helpers.patchDraft(toSpecDraft(updated));
         return;
@@ -928,7 +1055,7 @@ export function ObjectMeshInspectorSpecPanel({
         });
       }
     },
-    [],
+    [objectId],
   );
 
   const spec = useMemo<InspectorSpec<ObjectMeshSpecDraft>>(() => {
@@ -1053,11 +1180,13 @@ export function ObjectMeshInspectorSpecPanel({
         statePill: (d) =>
           fdmMode
             ? { label: "Structured mask", tone: "info" }
-            : automaticBodyActive
-              ? { label: "Automatic", tone: "info" }
-              : d.policyMode === "custom"
-                ? { label: "Custom policy", tone: "ok" }
-                : { label: "Inherited", tone: "neutral" },
+            : sharedDomainFreshness?.state === "stale"
+              ? { label: "Stale", tone: "warn" }
+              : automaticBodyActive
+                ? { label: "Automatic", tone: "info" }
+                : d.policyMode === "custom"
+                  ? { label: "Custom policy", tone: "ok" }
+                  : { label: "Inherited", tone: "neutral" },
         title: () => `${objectName} Mesh`,
       },
       facts: (d) => {
@@ -1131,6 +1260,14 @@ export function ObjectMeshInspectorSpecPanel({
             }),
           });
         }
+        if (femMode && sharedDomainFreshness?.state === "stale") {
+          notices.push({
+            id: "shared-domain-stale",
+            text: "Shared-domain mesh is stale relative to scene edits; rebuild required.",
+            title: "Mesh rebuild required",
+            tone: "warn",
+          });
+        }
         if (fdmMode && fdmGridMissing) {
           notices.push({
             id: "fdm-notice",
@@ -1168,6 +1305,24 @@ export function ObjectMeshInspectorSpecPanel({
             notices.push({
               id: "single-prism-layer",
               text: "One exact prism layer requires layer-convergence evidence (1/2/3 layers) before scientific qualification.",
+              tone: "warn",
+            });
+          }
+          const hasBoundarySizing =
+            Boolean(d.boundaryLayerCount.trim()) ||
+            d.boundaryLayerThickness !== null;
+          const hasBoundaryTargets =
+            Boolean(d.boundaryLayerTargetSurfaceTags.trim()) ||
+            Boolean(d.boundaryLayerTargetCurveTags.trim()) ||
+            (Boolean(d.boundaryLayerTargetSurfaceSelectors.trim()) &&
+              d.boundaryLayerTargetSurfaceSelectors.trim() !== "[]") ||
+            (Boolean(d.boundaryLayerTargetCurveSelectors.trim()) &&
+              d.boundaryLayerTargetCurveSelectors.trim() !== "[]");
+          if (hasBoundarySizing && !hasBoundaryTargets) {
+            notices.push({
+              id: "boundary-layer-missing-targets",
+              text: 'Boundary layer sizing requires at least one target surface/curve tag or selector (e.g. [{"kind":"nearest_surface_to_point","point":[0,0,8e-8]}]), otherwise Gmsh ignores it.',
+              title: "Boundary-layer targets required",
               tone: "warn",
             });
           }
@@ -1531,8 +1686,8 @@ export function ObjectMeshInspectorSpecPanel({
                     usesShell(d) ? "Set quadratic geometry in the study." :
                     automaticBodyActive ? "Automatic sizing fixes Tet4 connectivity at order 1." : d.policyMode !== "custom"
                       ? "Switch to Custom object policy to edit connectivity order."
-                      : d.meshStrategy === "swept_prism"
-                        ? "Exact layered prisms require connectivity order 1."
+                      : d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex"
+                        ? "Swept strategies require connectivity order 1."
                         : null,
                   key: "order",
                   label: "Connectivity order",
@@ -1563,6 +1718,7 @@ export function ObjectMeshInspectorSpecPanel({
                   options: [
                     { label: "Inherited", value: "" },
                     { label: "Free tetrahedral", value: "free_tetrahedral" },
+                    { label: "Thin-film tetrahedral", value: "thin_film_tetrahedral" },
                     {
                       disabledReason: topologyCapabilities.layeredPrism.enabled
                         ? undefined
@@ -1570,8 +1726,18 @@ export function ObjectMeshInspectorSpecPanel({
                             topologyCapabilities.layeredPrism.reason,
                             "Layered prism capability is not enabled",
                           ),
-                      label: "Layered prism (exact)",
+                      label: "Layered prism (swept / mixed)",
                       value: "swept_prism",
+                    },
+                    {
+                      disabledReason: topologyCapabilities.sweptHex.enabled
+                        ? undefined
+                        : sanitizeMeshDisplayText(
+                            topologyCapabilities.sweptHex.reason,
+                            "Swept hex capability is not enabled",
+                          ),
+                      label: "Swept hexahedral (hex8)",
+                      value: "swept_hex",
                     },
                   ],
                   structural: true,
@@ -1579,11 +1745,29 @@ export function ObjectMeshInspectorSpecPanel({
                 },
                 {
                   disabledReason: (d) => {
-                    if (d.policyMode !== "custom" || d.meshStrategy !== "swept_prism") {
-                      return "Select Custom object policy and Layered prism (exact) to choose layer count.";
+                    if (
+                      d.policyMode !== "custom" ||
+                      (d.meshStrategy !== "thin_film_tetrahedral" &&
+                        d.meshStrategy !== "swept_prism" &&
+                        d.meshStrategy !== "swept_hex")
+                    ) {
+                      return "Select Thin-film tetrahedral, Layered prism, or Swept hexahedral to choose layer count.";
                     }
-                    if (!topologyCapabilities.layeredPrism.enabled) {
-                      return sanitizeMeshDisplayText(topologyCapabilities.layeredPrism.reason);
+                    if (
+                      d.meshStrategy === "swept_prism" &&
+                      !topologyCapabilities.layeredPrism.enabled
+                    ) {
+                      return sanitizeMeshDisplayText(
+                        topologyCapabilities.layeredPrism.reason,
+                      );
+                    }
+                    if (
+                      d.meshStrategy === "swept_hex" &&
+                      !topologyCapabilities.sweptHex.enabled
+                    ) {
+                      return sanitizeMeshDisplayText(
+                        topologyCapabilities.sweptHex.reason,
+                      );
                     }
                     return null;
                   },
@@ -1594,19 +1778,141 @@ export function ObjectMeshInspectorSpecPanel({
                     { label: "2 layers (3 node planes)", value: "2" },
                     { label: "3 layers (4 node planes)", value: "3" },
                   ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "thin_film_tetrahedral" ||
+                    d.meshStrategy === "swept_prism" ||
+                    d.meshStrategy === "swept_hex",
+                  type: "select",
+                },
+                {
+                  disabledReason: customDisabled,
+                  key: "transitionPolicy",
+                  label: "Transition policy",
+                  options: [
+                    {
+                      label: "Mixed pyramid to tetrahedra (airbox)",
+                      value: "pyramid_to_tetrahedra",
+                    },
+                    { label: "Pure extruded prism", value: "pure_prism" },
+                  ],
+                  showWhen: (d) => d.meshStrategy === "swept_prism",
+                  type: "select",
+                },
+                {
+                  disabledReason: customDisabled,
+                  key: "transitionPolicy",
+                  label: "Transition policy",
+                  options: [
+                    { label: "Pure extruded hex", value: "pure_hex" },
+                    {
+                      label: "Mixed pyramid to tetrahedra (airbox)",
+                      value: "pyramid_to_tetrahedra",
+                    },
+                  ],
+                  showWhen: (d) => d.meshStrategy === "swept_hex",
+                  type: "select",
+                },
+                {
+                  disabledReason: customDisabled,
+                  key: "sweepDirection",
+                  label: "Sweep direction",
+                  options: [
+                    { label: "Auto (thin axis)", value: "auto" },
+                    { label: "X axis", value: "x" },
+                    { label: "Y axis", value: "y" },
+                    { label: "Z axis", value: "z" },
+                  ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex",
+                  type: "select",
+                },
+                {
+                  disabledReason: (d) =>
+                    customDisabled(d) ??
+                    (d.meshStrategy === "swept_prism"
+                      ? "Swept prism strategy requires triangular (prism6) face meshing."
+                      : d.meshStrategy === "swept_hex"
+                        ? "Swept hex strategy requires quadrilateral (hex8) face meshing."
+                        : null),
+                  key: "sweepFaceMeshing",
+                  label: "Sweep face meshing",
+                  options: [
+                    { label: "Triangular (prism6)", value: "triangular" },
+                    { label: "Quadrilateral (hex8)", value: "quadrilateral" },
+                  ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex",
+                  type: "select",
+                },
+                {
+                  disabledReason: (d) =>
+                    customDisabled(d) ??
+                    (d.meshStrategy === "swept_prism"
+                      ? "Strict prismatic sweeps require fixed (uniform) layer distribution."
+                      : null),
+                  key: "throughThicknessDistribution",
+                  label: "Through-thickness distribution",
+                  options: [
+                    { label: "Fixed (uniform)", value: "fixed" },
+                    { label: "Linear progression", value: "linear" },
+                    { label: "Exponential progression", value: "exponential" },
+                  ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex",
+                  structural: true,
+                  type: "select",
+                },
+                {
+                  disabledReason: customDisabled,
+                  key: "throughThicknessElementRatio",
+                  label: "Thickness element ratio",
+                  mono: true,
+                  placeholder: "1.0",
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_hex" &&
+                    (d.throughThicknessDistribution === "linear" ||
+                      d.throughThicknessDistribution === "exponential"),
+                  type: "text",
+                },
+                {
+                  disabledReason: customDisabled,
+                  key: "throughThicknessSymmetric",
+                  label: "Symmetric layer grading",
+                  options: [
+                    { label: "Off", value: "false" },
+                    { label: "On", value: "true" },
+                  ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex",
+                  type: "select",
+                },
+                {
+                  disabledReason: (d) =>
+                    customDisabled(d) ??
+                    (d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex"
+                      ? "Swept prism and swept hex strategies always enforce exact layer counts."
+                      : null),
+                  key: "exactLayerCount",
+                  label: "Exact layer count",
+                  options: [
+                    { label: "Enforced", value: "true" },
+                    { label: "Advisory", value: "false" },
+                  ],
+                  showWhen: (d) =>
+                    d.meshStrategy === "swept_prism" || d.meshStrategy === "swept_hex",
                   type: "select",
                 },
                 {
                   format: (d) => {
                     const planes = nodePlaneCount(d.throughThicknessElements);
-                    return `${d.topology || "inherited"} · node planes: ${planes ?? "unset"} · transition: ${d.transitionPolicy || "none"}`;
+                    return `${d.topology || "inherited"} · dir: ${d.sweepDirection || "auto"} · node planes: ${planes ?? "unset"} · transition: ${d.transitionPolicy || "none"}`;
                   },
                   label: "Resolved sweep contract",
                   mono: true,
                   type: "readonly",
                 },
               ],
-              title: "Thin-film sweep strategy",
+              title: "Mesh strategy & sweep topology",
             },
             {
               defaultOpen: false,
@@ -1655,7 +1961,7 @@ export function ObjectMeshInspectorSpecPanel({
                   options: [
                     { label: "Inherited", value: "" },
                     { label: "Netgen", value: "Netgen" },
-                    { label: "High order", value: "HighOrder" },
+                    { disabledReason: "HighOrder requires quadratic connectivity.", label: "High order", value: "HighOrder" },
                     { label: "Relocate 3D", value: "Relocate3D" },
                   ],
                   type: "select",
@@ -1739,10 +2045,11 @@ export function ObjectMeshInspectorSpecPanel({
                 },
                 {
                   disabledReason: conventionalOnly,
+                  hint: 'Example: [{"kind":"nearest_surface_to_point","point":[0,0,8e-8]}]',
                   key: "boundaryLayerTargetSurfaceSelectors",
                   label: "Boundary-layer surface selectors (JSON)",
                   multiline: true,
-                  placeholder: "[]",
+                  placeholder: '[{"kind":"nearest_surface_to_point","point":[0,0,8e-8]}]',
                   type: "expression",
                   wide: true,
                 },
@@ -1921,8 +2228,13 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   key: "coreRelaxationGeometryName",
                   label: "Geometry name",
+                  placeholder: objectId || "object_id",
                   showWhen: (d) => d.coreRelaxationEnabled,
                   type: "text",
+                  validate: (val, d) =>
+                    d.coreRelaxationEnabled && !val.trim()
+                      ? "Geometry name is required (defaults to object ID)."
+                      : null,
                 },
                 {
                   allowEmpty: true,
@@ -1983,15 +2295,31 @@ export function ObjectMeshInspectorSpecPanel({
                   key: "coreRelaxationSamplingSurface",
                   label: "Surface sampling",
                   mono: true,
+                  placeholder: "12",
                   showWhen: (d) => d.coreRelaxationEnabled,
                   type: "text",
+                  validate: (val, d) => {
+                    if (!d.coreRelaxationEnabled) return null;
+                    const n = Number(val.trim());
+                    return !val.trim() || !Number.isInteger(n) || n < 2
+                      ? "Surface sampling must be an integer >= 2."
+                      : null;
+                  },
                 },
                 {
                   key: "coreRelaxationSamplingEdge",
                   label: "Edge sampling",
                   mono: true,
+                  placeholder: "20",
                   showWhen: (d) => d.coreRelaxationEnabled,
                   type: "text",
+                  validate: (val, d) => {
+                    if (!d.coreRelaxationEnabled) return null;
+                    const n = Number(val.trim());
+                    return !val.trim() || !Number.isInteger(n) || n < 2
+                      ? "Edge sampling must be an integer >= 2."
+                      : null;
+                  },
                 },
               ],
               title: "Object Core Relaxation",
@@ -2339,10 +2667,18 @@ export function ObjectMeshInspectorSpecPanel({
     sessionScopeKey,
     setStatusFeedback,
     fieldReportText,
+    sharedDomainFreshness,
     statusFeedback,
     topologyCapabilities,
     topologyRes.data,
   ]);
+
+  const handleControllerReady = useCallback(
+    (ctrl: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> }) => {
+      controllerSlot.set(ctrl);
+    },
+    [controllerSlot],
+  );
 
   return (
     <SpecInspectorHost
@@ -2358,6 +2694,7 @@ export function ObjectMeshInspectorSpecPanel({
       selection={selection}
       spec={spec}
       onAfterFieldChange={handleAfterFieldChange}
+      onControllerReady={handleControllerReady}
     />
   );
 }

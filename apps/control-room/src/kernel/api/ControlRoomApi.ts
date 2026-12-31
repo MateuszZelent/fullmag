@@ -3763,7 +3763,11 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         this.postJson<CommandResponse, StructuredCommandRequest>(
           SIMULATION_COMMANDS_PATH,
           pinned,
-          options,
+          // Applied scripts may realize the FEM mesh before acknowledgement.
+          // Allow 1800 s plus staging, within the 1920.25 s dev proxy budget.
+          compute && options?.timeoutMs === undefined && this.defaultTimeoutMs === undefined
+            ? { ...options, timeoutMs: 1_900_000 }
+            : options,
           undefined,
           key ? { "Idempotency-Key": key } : undefined,
         );
@@ -9052,23 +9056,30 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           );
           this.requireApiInstanceCurrent();
         } catch (error) {
-          this.requestDiagnostics?.record({
-            byteLength,
-            channel: "http",
-            contentType: response.headers.get("content-type"),
-            detail: "binary decode failed",
-            direction: "rx",
-            durationMs: Math.max(0, nowMs() - decodeStartedAt),
-            etag,
-            method: "GET",
-            outcome: "error",
-            path: requestState.lastRequestPath,
-            requestId:
-              response.headers.get("x-request-id") ?? "binary-payload",
-            resourceKey: requestState.lastRequestPath,
-            sessionScopeKey,
-            status: response.status,
-          });
+          const isAbortedOrSuperseded =
+            Boolean(options.signal?.aborted) ||
+            (error instanceof Error && error.name === "AbortError") ||
+            (error instanceof ControlRoomApiError &&
+              error.code === "API_INSTANCE_MISMATCH");
+          if (!isAbortedOrSuperseded) {
+            this.requestDiagnostics?.record({
+              byteLength,
+              channel: "http",
+              contentType: response.headers.get("content-type"),
+              detail: "binary decode failed",
+              direction: "rx",
+              durationMs: Math.max(0, nowMs() - decodeStartedAt),
+              etag,
+              method: "GET",
+              outcome: "error",
+              path: requestState.lastRequestPath,
+              requestId:
+                response.headers.get("x-request-id") ?? "binary-payload",
+              resourceKey: requestState.lastRequestPath,
+              sessionScopeKey,
+              status: response.status,
+            });
+          }
           throw error;
         }
         const decodeDurationMs = Math.max(0, nowMs() - decodeStartedAt);

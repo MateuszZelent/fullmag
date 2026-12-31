@@ -4,6 +4,10 @@ import { ControlRoomApiError } from "../api/ControlRoomApi";
 import {
   DATA_DOMAIN_META_PATH,
   DATA_DOMAIN_TOPOLOGY_PATH,
+  DATA_FIELDS_PATH,
+  DATA_MESH_REGION_MEMBERSHIP_PATH,
+  DATA_MESH_REGION_MEMBERSHIPS_PATH,
+  DATA_QUANTITIES_PATH,
   MESHING_BUILDS_PATH,
   MESHING_BUILDS_CURRENT_PATH,
   MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
@@ -19,6 +23,9 @@ import {
   MESHING_SHARED_DOMAIN_REPORT_PATH,
   MESHING_SEMANTICS_PATH,
   MESHING_SUMMARY_PATH,
+  MESHING_UNIVERSE_POLICY_PATH,
+  MESHING_UNIVERSE_QUALITY_PATH,
+  MESHING_UNIVERSE_REPORT_PATH,
   MODEL_GEOMETRY_CAPABILITIES_PATH,
   MODEL_GEOMETRY_DIAGNOSTICS_PATH,
   MODEL_GEOMETRY_REALIZATION_CURRENT_PATH,
@@ -30,6 +37,7 @@ import {
   MODEL_UNIVERSE_PATH,
   SIMULATION_COMMANDS_PATH,
   SIMULATION_PREPARATION_PATH,
+  VISUALIZATION_STATE_PATH,
 } from "../api/apiPaths";
 import type {
   AuthoringTransactionRequest,
@@ -706,6 +714,53 @@ function objectResourceKey(path: string, objectId: string): string {
   return path.replace("{object_id}", encodeURIComponent(objectId));
 }
 
+function invalidateAllMeshRebuildResources(
+  context: CommandContext,
+  revision: string | number,
+  completionToken: string,
+): void {
+  // MO-6b: pass opaque `completionToken` (not bare numeric `mesh_revision`) to
+  // all mesh-derived resources so command-completion invalidation is never
+  // dropped by `isOlderNumericRevision` when `mesh_build_revision > mesh_revision`
+  // and never collides with a cached `snapshot.revision`.
+  context.resources?.invalidate(SIMULATION_COMMANDS_PATH, completionToken);
+  context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, completionToken);
+  context.resources?.invalidate(MESHING_BUILDS_PATH, completionToken);
+  context.resources?.invalidate(MESHING_BUILDS_CURRENT_PATH, completionToken);
+  context.resources?.invalidate(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SUMMARY_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SEMANTICS_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SHARED_DOMAIN_REPORT_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, completionToken);
+  context.resources?.invalidate(
+    MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
+    completionToken,
+  );
+  context.resources?.invalidate(MESHING_UNIVERSE_POLICY_PATH, completionToken);
+  context.resources?.invalidate(MESHING_UNIVERSE_QUALITY_PATH, completionToken);
+  context.resources?.invalidate(MESHING_UNIVERSE_REPORT_PATH, completionToken);
+  context.resources?.invalidate(MODEL_READINESS_PATH, completionToken);
+  context.resources?.invalidate(MODEL_GEOMETRY_VALIDATION_PATH, completionToken);
+  context.resources?.invalidate(MODEL_GEOMETRY_DIAGNOSTICS_PATH, completionToken);
+  context.resources?.invalidate(SIMULATION_PREPARATION_PATH, `mesh:${revision}`);
+  context.resources?.invalidate(DATA_DOMAIN_META_PATH, completionToken);
+  context.resources?.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, completionToken);
+  context.resources?.invalidate(DATA_MESH_REGION_MEMBERSHIPS_PATH, completionToken);
+  context.resources?.invalidatePrefix?.(
+    `${DATA_MESH_REGION_MEMBERSHIP_PATH}:`,
+    completionToken,
+  );
+  context.resources?.invalidate(DATA_FIELDS_PATH, completionToken);
+  context.resources?.invalidate(DATA_QUANTITIES_PATH, completionToken);
+  context.resources?.invalidate(VISUALIZATION_STATE_PATH, completionToken);
+  // Use an opaque token so MODEL_SCENE_PATH always refetches cleared mesh:dirty tags
+  // even when scene_revision is numerically larger than mesh_revision.
+  context.resources?.invalidate(MODEL_SCENE_PATH, completionToken);
+}
+
 function invalidateObjectMeshResources(
   context: CommandContext,
   objectId: string,
@@ -713,64 +768,28 @@ function invalidateObjectMeshResources(
   commandId: string,
 ): void {
   const completionToken = `object-mesh-completion:${commandId}:${objectId}:${revision}`;
-  context.resources?.invalidate(MESHING_BUILDS_PATH, revision);
-  context.resources?.invalidate(MESHING_BUILDS_CURRENT_PATH, revision);
-  context.resources?.invalidate(MODEL_READINESS_PATH, revision);
-  context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, completionToken);
-  context.resources?.invalidate(MESHING_SUMMARY_PATH, revision);
-  context.resources?.invalidate(MESHING_SEMANTICS_PATH, revision);
-  context.resources?.invalidate(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, revision);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, revision);
-  context.resources?.invalidate(SIMULATION_PREPARATION_PATH, `mesh:${revision}`);
+  invalidateAllMeshRebuildResources(context, revision, completionToken);
   context.resources?.invalidate(
     objectResourceKey(MESHING_OBJECT_TOPOLOGY_PATH, objectId),
-    revision,
+    completionToken,
   );
   context.resources?.invalidate(
     objectResourceKey(MESHING_OBJECT_REPORT_PATH, objectId),
-    revision,
+    completionToken,
   );
   context.resources?.invalidate(
     objectResourceKey(MESHING_OBJECT_QUALITY_PATH, objectId),
-    revision,
+    completionToken,
   );
-  context.resources?.invalidate(MODEL_SCENE_PATH, completionToken);
 }
 
 function invalidateSharedDomainMeshResources(
   context: CommandContext,
   revision: string | number,
   commandId: string,
-  kind: ObservableMeshCommandKind,
 ): void {
   const completionToken = `mesh-completion:${commandId}:${revision}`;
-  context.resources?.invalidate(MESHING_BUILDS_PATH, revision);
-  context.resources?.invalidate(MODEL_READINESS_PATH, revision);
-  // Compute pins its mesh revision from the session status resource.
-  context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, completionToken);
-  context.resources?.invalidate(MESHING_SUMMARY_PATH, revision);
-  context.resources?.invalidate(MESHING_SEMANTICS_PATH, revision);
-  context.resources?.invalidate(MESHING_BUILDS_CURRENT_PATH, revision);
-  context.resources?.invalidate(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, revision);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, revision);
-  context.resources?.invalidate(SIMULATION_PREPARATION_PATH, `mesh:${revision}`);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_REPORT_PATH, revision);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_PATH, revision);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH, revision);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, revision);
-  context.resources?.invalidate(
-    MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
-    revision,
-  );
-  if (kind === "mesh_build") {
-    // The viewport also needs fresh bytes after a disconnected build.
-    // Scene and mesh revisions are not a common monotone sequence.
-    context.resources?.invalidate(DATA_DOMAIN_META_PATH, completionToken);
-    context.resources?.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, completionToken);
-  }
-  // Use an opaque token so MODEL_SCENE_PATH always refetches cleared mesh:dirty tags
-  // even when scene_revision is numerically larger than mesh_revision.
-  context.resources?.invalidate(MODEL_SCENE_PATH, completionToken);
+  invalidateAllMeshRebuildResources(context, revision, completionToken);
 }
 
 function currentMeshRevision(context: CommandContext): number | null {
@@ -793,6 +812,8 @@ function authoritativeMeshCommandRevision(detail: CommandDetailResource): number
 let meshCancelInvalidationSeq = 0;
 
 function invalidateMeshBuildStatus(context: CommandContext, revision: string | number): void {
+  const statusToken = `mesh-status:${revision}`;
+  context.resources?.invalidate(SIMULATION_COMMANDS_PATH, statusToken);
   context.resources?.invalidate(MESHING_BUILDS_PATH, revision);
   context.resources?.invalidate(MESHING_BUILDS_CURRENT_PATH, revision);
   context.resources?.invalidate(MODEL_READINESS_PATH, revision);
@@ -963,9 +984,15 @@ async function observeMeshBuildOperation(
   if (terminal.status === "completed") {
     meshRevision = authoritativeMeshCommandRevision(terminal.detail);
     if (objectId) invalidateObjectMeshResources(context, objectId, meshRevision, commandId);
-    else invalidateSharedDomainMeshResources(context, meshRevision, commandId, operation.commandKind);
+    else invalidateSharedDomainMeshResources(context, meshRevision, commandId);
   } else if (terminal.detail) {
     invalidateMeshBuildStatus(context, terminal.detail.seq);
+    if (terminal.status === "failed" || terminal.status === "cancelled") {
+      context.resources?.invalidate(
+        SESSION_STATUS_RESOURCE_KEY,
+        `mesh-terminal:${commandId}:${terminal.detail.seq}`,
+      );
+    }
   }
   const result: CommandResult = {
     commandId,

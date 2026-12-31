@@ -14,6 +14,7 @@ import type {
 } from "@/kernel/api/apiTypes";
 import { antennaPortValidationMessages } from "@/shared/domain/physics/antennaPortValidation";
 import { antennaStageValidationMessages } from "@/shared/domain/physics/antennaStageValidation";
+import type { MeshFreshnessState } from "@/shared/domain/mesh/meshBuildFreshness";
 
 import { buildGeometryTreeExplorerNodes } from "./geometryTreeExplorerNodes";
 import { buildPhysicsGraphObjectNode } from "./physicsGraphTree";
@@ -68,10 +69,15 @@ export function buildObjectExplorerNode(
   object: ModelTreeObjectSnapshot,
   resources: ModelTreeResources = {},
   physicsGraph?: unknown | null,
+  sharedDomainFreshness?: MeshFreshnessState,
 ): ExplorerNode {
   const objectId = object.id;
   const parentId = `model:object:${objectId}`;
-  const meshStatus = object.meshStatus ?? "primitive-only";
+  const rawMeshStatus = object.meshStatus ?? "primitive-only";
+  const meshStatus: ExplorerNodeStatus =
+    sharedDomainFreshness === "stale" && rawMeshStatus === "mesh-ready"
+      ? "mesh-stale"
+      : rawMeshStatus;
   const meshBadge = meshStatus === "mesh-stale" ? "mesh build required" : meshStatusBadge(meshStatus);
   const createObjectMonitorInput = planarMonitorObjectCreationInput(resources, objectId);
   if (object.objectRole === "antenna") {

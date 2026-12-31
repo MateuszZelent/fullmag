@@ -555,6 +555,7 @@ jobs:
           cargo test --locked -p fullmag-api --bin fullmag-api microlab --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api development_accepted_restore::terminal_observation::tests --no-fail-fast
           cargo test -p fullmag-api --bin fullmag-api session_output_target_tests --no-fail-fast
+          cargo test --locked -p fullmag-api --bin fullmag-api mesh_realized_size_fields --no-fail-fast
           python3 -B scripts/ci/run_exact_cargo_test.py -p fullmag-api --bin fullmag-api session::tests::active_run_accepts_next_solver_m_after_same_run_stage_preparation -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py -p fullmag-api --bin fullmag-api session::tests::authored_initial_state_retires_finished_run_but_not_another_run -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py -p fullmag-api --bin fullmag-api session::tests::pending_user_magnetization_apply_still_supersedes_its_run -- --exact

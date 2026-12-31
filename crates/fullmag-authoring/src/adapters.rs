@@ -1929,6 +1929,45 @@ fn geometry_mesh_override_value(mesh: &ScriptBuilderPerGeometryMeshState) -> Val
         "transition_growth".to_string(),
         serde_json::to_value(mesh.transition_growth).unwrap_or(Value::Null),
     );
+    if let Some(thickness) = mesh.boundary_layer_thickness.as_deref() {
+        map.insert(
+            "boundary_layer_thickness".to_string(),
+            parse_optional_text_f64(thickness),
+        );
+    }
+    if let Some(count) = mesh.boundary_layer_count {
+        map.insert("boundary_layer_count".to_string(), Value::from(count));
+    }
+    if let Some(stretching) = mesh.boundary_layer_stretching {
+        map.insert(
+            "boundary_layer_stretching".to_string(),
+            serde_json::to_value(stretching).unwrap_or(Value::Null),
+        );
+    }
+    if !mesh.boundary_layer_target_surface_selectors.is_empty() {
+        map.insert(
+            "boundary_layer_target_surface_selectors".to_string(),
+            Value::Array(mesh.boundary_layer_target_surface_selectors.clone()),
+        );
+    }
+    if !mesh.boundary_layer_target_surface_tags.is_empty() {
+        map.insert(
+            "boundary_layer_target_surface_tags".to_string(),
+            serde_json::to_value(&mesh.boundary_layer_target_surface_tags).unwrap_or(Value::Null),
+        );
+    }
+    if !mesh.boundary_layer_target_curve_selectors.is_empty() {
+        map.insert(
+            "boundary_layer_target_curve_selectors".to_string(),
+            Value::Array(mesh.boundary_layer_target_curve_selectors.clone()),
+        );
+    }
+    if !mesh.boundary_layer_target_curve_tags.is_empty() {
+        map.insert(
+            "boundary_layer_target_curve_tags".to_string(),
+            serde_json::to_value(&mesh.boundary_layer_target_curve_tags).unwrap_or(Value::Null),
+        );
+    }
     map.insert(
         "size_fields".to_string(),
         Value::Array(
@@ -3900,6 +3939,7 @@ mod tests {
                         params: serde_json::json!({ "iterations": 2 }),
                     }],
                     build_requested: true,
+                    ..Default::default()
                 }),
                 object_regions: vec![crate::SceneObjectRegion {
                     region_id: "flower:r1".to_string(),
@@ -3989,6 +4029,7 @@ mod tests {
                     size_fields: Vec::new(),
                     operations: Vec::new(),
                     build_requested: false,
+                    ..Default::default()
                 },
             }],
             field_drives: Vec::new(),
@@ -5424,6 +5465,37 @@ mod tests {
             projection.rewrite_overrides["geometries"][0]["mesh"]["exact_layer_count"],
             serde_json::json!(true)
         );
+    }
+
+    #[test]
+    fn boundary_layer_sizing_round_trips_numeric_inputs_and_rejects_partial_requests() {
+        let mut builder = sample_builder();
+        let geometry = &mut builder.geometries[0];
+        let mut payload = serde_json::to_value(geometry.mesh.as_ref().unwrap()).unwrap();
+        payload["boundary_layer_target_surface_tags"] = serde_json::json!([2, 4]);
+        payload["boundary_layer_count"] = serde_json::json!(3);
+        payload["boundary_layer_thickness"] = serde_json::json!(2e-9);
+        geometry.mesh = Some(serde_json::from_value(payload.clone()).unwrap());
+        let scene = scene_document_from_script_builder(&builder);
+        let projection = scene_document_problem_projection(&scene).unwrap();
+        let mesh = &projection.rewrite_overrides["geometries"][0]["mesh"];
+        assert_eq!(mesh["boundary_layer_target_surface_tags"], serde_json::json!([2, 4]));
+        assert_eq!(mesh["boundary_layer_count"], 3);
+        assert_eq!(mesh["boundary_layer_thickness"], 2e-9);
+        for (field, invalid) in [
+            ("boundary_layer_count", Value::Null),
+            ("boundary_layer_thickness", Value::Null),
+            ("boundary_layer_thickness", serde_json::json!("NaN")),
+            ("boundary_layer_thickness", serde_json::json!("-1e-9")),
+            ("boundary_layer_target_surface_tags", serde_json::json!([])),
+        ] {
+            let mut bad = payload.clone();
+            bad[field] = invalid;
+            builder.geometries[0].mesh = Some(serde_json::from_value(bad).unwrap());
+            let err = scene_document_problem_projection(&scene_document_from_script_builder(&builder))
+                .expect_err("incomplete or invalid boundary layers must fail before meshing");
+            assert!(err.message.contains("boundary_layer"), "{}", err.message);
+        }
     }
 
     #[test]

@@ -879,6 +879,19 @@ study.exchange()
                 baseline = _collect_mesh_workflow_metadata()
                 self.assertEqual(_qualified_mixed_per_geometry_body_hmax(baseline, geometries), 3e-9)
 
+                # Both the UI and the Python API can supply a single spelling.
+                for key in ("hmax", "maximum_element_size"):
+                    single = dict(baseline["per_geometry"][0])
+                    single.pop(key)
+                    self.assertEqual(_qualified_mixed_per_geometry_body_hmax(
+                        {**baseline, "per_geometry": [single]}, geometries,
+                    ), 3e-9)
+                conflicting = {**baseline["per_geometry"][0], "hmax": 7e-9}
+                with self.assertRaisesRegex(ValueError, "hmax"):
+                    _qualified_mixed_per_geometry_body_hmax(
+                        {**baseline, "per_geometry": [conflicting]}, geometries,
+                    )
+
                 film.mesh(
                     size_factor=np.float64(1.0), size_from_curvature=np.int64(0),
                     narrow_regions=0, smoothing_steps=1.0, optimize_iterations=np.int64(1),

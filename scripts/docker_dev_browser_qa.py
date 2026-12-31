@@ -92,6 +92,7 @@ WOODPILE_SOURCES = {
 }
 INSPECTOR_ACK_RESULT_SCHEMA = "fullmag.docker-dev-inspector-ack-result.v1"
 INSPECTOR_ACK_SOURCES = {
+    "microlab_fixture": "apps/control-room/scripts/lib/microlab-device-fixture.mjs",
     "runner": "apps/control-room/scripts/check-inspector-ack-browser.mjs",
     "loopback_proxy": "apps/control-room/scripts/lib/browser-qa-loopback-proxy.mjs",
     "request_budget": "apps/control-room/scripts/lib/inspector-request-budget.mjs",

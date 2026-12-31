@@ -3862,6 +3862,31 @@ describe("ControlRoomApi", () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
+  it("allows long Compute preparation without extending control commands", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ accepted: true, command_id: "cmd" }));
+    const api = new ControlRoomApi({ baseUrl: "http://127.0.0.1:8765", fetchImpl });
+    const timer = vi.spyOn(AbortSignal, "timeout");
+    try {
+      await api.commands.submit({ kind: "solve" });
+      expect(timer).toHaveBeenCalledWith(1_900_000);
+      timer.mockClear();
+      await api.commands.submit({ kind: "pause" });
+      expect(timer).toHaveBeenCalledWith(180_000);
+      timer.mockClear();
+      await api.commands.submit({ kind: "solve" }, { timeoutMs: 1_234 });
+      expect(timer).toHaveBeenCalledWith(1_234);
+      timer.mockClear();
+      const custom = new ControlRoomApi({
+        baseUrl: "http://127.0.0.1:8765", fetchImpl, defaultTimeoutMs: 5_000,
+      });
+      await custom.commands.submit({ kind: "solve" });
+      expect(timer).toHaveBeenCalledWith(5_000);
+      expect(fetchImpl).toHaveBeenCalledTimes(4);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
   it.each(["disconnect", "gateway"] as const)("replays the same pinned mesh command once after %s", async (loss) => {
     const sends: Array<{ key: string | null; body: BodyInit | null | undefined }> = [];
     const command = {
@@ -6125,6 +6150,35 @@ describe("ControlRoomApi", () => {
     expect(JSON.stringify(diagnostics.list())).not.toContain(
       "Invalid FMVP magic",
     );
+  });
+
+  it("does not log 'binary decode failed' when a binary decode is aborted (B3-10)", async () => {
+    const diagnostics = new RequestDiagnosticsController();
+    const valid = makeFieldVectorBuffer();
+    const controller = new AbortController();
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      diagnostics,
+      binaryDecodeScheduler: async () => {
+        controller.abort();
+        const err = new Error("The operation was aborted");
+        err.name = "AbortError";
+        throw err;
+      },
+      fetchImpl: async () =>
+        binaryResponse(valid, {
+          headers: { etag: '"ok-field"', ...contractHeaders },
+        }),
+      requestIdFactory: () => "req-decode-abort",
+    });
+
+    await expect(
+      api.data.fields.vector("m", { signal: controller.signal }),
+    ).rejects.toThrow(/aborted/i);
+
+    expect(
+      diagnostics.list().some((entry) => entry.detail === "binary decode failed"),
+    ).toBe(false);
   });
 
   it("patches visualization state through the typed v2 facade", async () => {
