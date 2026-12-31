@@ -153,7 +153,8 @@ działającej grupy DEV. Podaj w `CONTROL_ROOM_URL` lokalny adres jej strony
 `node apps/control-room/scripts/check-microlab-cpu-mpi-browser.mjs`.
 Próba używa nowego profilu przeglądarki i symuluje odpowiedzi MicroLaba.
 Sprawdza wybór partycji, liczbę węzłów, zakres projektu oraz zwolnienie
-przydziału w 14 kombinacjach. Nie składa zadań na PCSS.
+przydziału w 14 kombinacjach. Dla każdej przechodzi także przez import modelu,
+potwierdzenie Solve i odczyt stanu FDM oraz FEM. Nie składa zadań na PCSS.
 
 ### Solve CPU MPI na zarezerwowanych węzłach
 
