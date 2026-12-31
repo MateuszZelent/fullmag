@@ -112,8 +112,8 @@ performance on graded airbox meshes, see {ref}`numerical-methods-performance-fem
 
 Failure behavior: non-positive values → `ValueError`; mixing FDM controls
 (`cell_size`) with FEM ones → `ValueError`; a growth rate that has no effect,
-because `minimum_element_size` is missing and the air starts at its maximum
-size → warning when the mesh is generated (not when it comes from the cache).
+because the air starts at its maximum size (for example, `minimum_element_size`
+is missing or equal to `maximum_element_size`) → warning when the mesh is generated (not when it comes from the cache).
 
 ProblemIR mapping: airbox hmin/hmax/growth/grading in mesh workflow metadata;
 realization in the build report.

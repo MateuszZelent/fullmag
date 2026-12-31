@@ -1975,22 +1975,46 @@ def _study_universe_airbox_options(
     )
 
 
-def _warn_if_air_cannot_grow(airbox: AirboxOptions, hmax: float, options: MeshOptions) -> None:
+def _air_curvature_can_refine(airbox: AirboxOptions, geometries: Sequence[Geometry]) -> bool:
+    """Return False only when no air curvature field can become active on these bodies.
+
+    The builder samples the real surfaces. Before meshing, only flat boxes and
+    circular cylinders are certain, so every other shape counts as curved.
+    """
+    factor, outer = airbox.curvature_factor, airbox.maximum_element_size
+    if factor is None or outer is None or (airbox.minimum_element_size or 0.0) >= outer:
+        return False
+    for geometry in geometries:
+        while isinstance(geometry, Translate):
+            geometry = geometry.geometry
+        if isinstance(geometry, Box):
+            continue
+        if isinstance(geometry, Cylinder) and factor * geometry.radius >= outer:
+            continue
+        return True
+    return False
+
+
+def _warn_if_air_cannot_grow(
+    airbox: AirboxOptions, hmax: float, options: MeshOptions, geometries: Sequence[Geometry]
+) -> None:
     """Warn when the growth rate changes nothing: the air is at its outer size at every interface."""
     from ._gmsh_occ import _component_interface_size_targets
 
-    outer = airbox.maximum_element_size or hmax * airbox.grading_ratio**4
+    # Without a maximum air size, Gmsh limits every element to hmax.
+    outer = airbox.maximum_element_size or hmax
     inner = min(
         airbox.minimum_element_size or hmax,
         *_component_interface_size_targets(options).values(),
         outer,
     )
-    if inner < outer or airbox.has_feature_refinement:
+    # The narrow-gap field does not use the growth rate. The curvature field does.
+    if inner < outer or _air_curvature_can_refine(airbox, geometries):
         return
     message = (
         f"the airbox growth rate {airbox.grading_ratio:g} has no effect, because the air mesh "
-        "starts at the magnet with its maximum element size. Set minimum_element_size in "
-        "study.universe.mesh(...), for example to the element size of the magnet"
+        "starts at its maximum size. Use a smaller minimum_element_size or a larger "
+        "maximum_element_size in study.universe.mesh(...)"
     )
     # The CLI and the Control Room show progress lines, plain Python shows the warning.
     emit_progress(f"Gmsh: warning - {message}")
@@ -4284,7 +4308,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                     # Automatic sizing uses the rate in its own size fields.
                     and not (mesh_workflow or {}).get("automatic")
                 ):
-                    _warn_if_air_cannot_grow(airbox, effective_hmax, mesh_options)
+                    _warn_if_air_cannot_grow(airbox, effective_hmax, mesh_options, geometries)
 
             latest_mesh_phase = "meshing"
             if mixed_v2_direct:

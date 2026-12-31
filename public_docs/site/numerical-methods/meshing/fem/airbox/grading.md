@@ -59,10 +59,16 @@ narrow-region fields restrict body-surface/body-volume refinement so outer airbo
 treated as magnetic narrow-region walls.
 
 Set `minimum_element_size` together with the growth rate. Without an inner size the air mesh starts
-at the magnet with $h_{\max}$, and the growth rate has no effect. `asset_pipeline` then gives a
-warning when it generates the mesh, and keeps the mesh. A mesh from the cache gives no warning. An
-`interface_hmax` of the magnet, `curvature_factor` and `narrow_region_resolution` also give the air
-an inner size.
+at the magnet with $h_{\max}$, and the growth rate has no effect. If you omit `maximum_element_size`,
+the element size of the magnet limits the air too, so the inner size must be smaller than that.
+`asset_pipeline` gives a warning when it generates such a mesh, and keeps the mesh. A mesh from the
+cache gives no warning.
+
+An `interface_hmax` of the magnet also gives the air an inner size. `curvature_factor` does so only
+at curved surfaces where the factor times the radius is below `maximum_element_size`. It changes
+nothing at a flat face. `narrow_region_resolution` refines the air in gaps, but this refinement does
+not use the growth rate. Before meshing, the warning can rule out curvature refinement only for
+boxes and circular cylinders. Other shapes with a `curvature_factor` give no warning.
 
 | Solver lane | Status | Limit |
 | --- | --- | --- |
