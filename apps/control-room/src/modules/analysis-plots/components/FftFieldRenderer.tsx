@@ -8,9 +8,12 @@ import {
 } from "@/kernel/analysis";
 import type { FftSpatialModeViewProps } from "@/shared/analysis/FftSpatialModeView";
 
+import { dispersionDirection } from "./dispersionDirection";
 import { SpatialModeViewerPane, resolveDominantVectorComponent, resolveSpatialFieldDataFromPayload } from "./SpatialModeViewerPane";
 
-export function FftFieldRenderer({ view, sourceId, payload, leaseId, showLayer3D }: FftSpatialModeViewProps) {
+export function FftFieldRenderer({
+  view, sourceId, payload, leaseId, showLayer3D, axisAngleDeg = 0,
+}: FftSpatialModeViewProps) {
   const store = useAnalysisContextStore();
   const field = useMemo((): ActiveResultFieldRef | null => {
     if (!payload || !view.sampleId || !view.outputRevision || view.frequencyHz == null) return null;
@@ -60,10 +63,13 @@ export function FftFieldRenderer({ view, sourceId, payload, leaseId, showLayer3D
     );
   }
 
+  const singleK = payload && "mode_wavevector_rad_per_m" in payload && payload.mode_wavevector_rad_per_m;
+  const direction = singleK ? dispersionDirection(singleK, axisAngleDeg, payload.ny) : undefined;
+
   return (
     <section className="flex flex-col gap-fm-2" data-slot="fft-spatial-mode" data-mode-sample-id={view.sampleId}>
       <div className="flex flex-wrap items-center justify-between gap-fm-2 text-xs">
-        {payload && "mode_wavevector_rad_per_m" in payload && payload.mode_wavevector_rad_per_m ? (
+        {singleK ? (
           <strong className="text-fm-primary">
             {"nz" in payload ? `Volume · ${payload.nx} × ${payload.ny} × ${payload.nz}` :
               showLayer3D ? "Single layer" : "XY · thickness average"}
@@ -77,6 +83,7 @@ export function FftFieldRenderer({ view, sourceId, payload, leaseId, showLayer3D
       <div className="h-[clamp(380px,58vh,720px)] min-w-0">
         <SpatialModeViewerPane
           mode={showLayer3D || data.kind === "fem-surface" || data.nz > 1 ? "3d" : "2d"}
+          dispersionDirection={direction}
           primaryData={data}
           primaryFieldRef={field}
           secondaryFieldRef={null}

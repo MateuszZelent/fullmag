@@ -17,6 +17,7 @@ export interface FftSpatialModeViewProps {
   payload?: FftSpatialPayload | null;
   leaseId?: string;
   showLayer3D?: boolean;
+  axisAngleDeg?: number;
 }
 
 // The host supplies its spatial viewer. Neither FFT plugin loads the shell or the other plugin.
