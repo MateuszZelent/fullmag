@@ -495,6 +495,34 @@ pub(crate) fn prepare(
     })
 }
 
+/// Validate the future P2 layout on a private copy only. The worker must
+/// still materialize and verify the actual predecessor's final state.
+pub(crate) fn live_preflight_plan<'a>(
+    execution: &'a fullmag_ir::ExecutionPlanIR,
+    inputs: &[fullmag_authoring::StudyInputPort],
+) -> Result<std::borrow::Cow<'a, fullmag_ir::ExecutionPlanIR>> {
+    let BackendPlanIR::FemFrequencyResponse(plan) = &execution.backend_plan else {
+        bail!("expected a FEM frequency-response plan");
+    };
+    if plan.fe_order != 2 || plan.equilibrium_magnetization.len() != plan.mesh.nodes.len()
+        || !inputs.iter().any(|input| {
+            input.required && matches!(input.data_kind, StudyPortDataKind::State | StudyPortDataKind::InitialState)
+                && matches!(&input.source, fullmag_authoring::StudyInputSource::StepOutput { port, .. }
+                    if port == "final_state")
+        })
+    {
+        return Ok(std::borrow::Cow::Borrowed(execution));
+    }
+    let space = fullmag_runner::p2_magnetization_space(&plan.mesh)
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    let expanded = space.expand_initial(&plan.equilibrium_magnetization)
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    let mut preview = execution.clone();
+    let BackendPlanIR::FemFrequencyResponse(response) = &mut preview.backend_plan else { unreachable!() };
+    response.equilibrium_magnetization = expanded;
+    Ok(std::borrow::Cow::Owned(preview))
+}
+
 pub(crate) fn preflight_live_resources(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     inputs: &[fullmag_authoring::StudyInputPort],
@@ -1547,6 +1575,47 @@ mod tests {
         let required = storage_reservation_bytes(actual).unwrap();
         assert!(required > storage_reservation_bytes(known).unwrap());
         assert!(required <= storage);
+    }
+
+    #[cfg(feature = "fem-native")]
+    #[test]
+    fn pending_lagrange_rf_checks_full_layout_without_changing_the_frozen_state() {
+        let mut rf = response_test_plan();
+        rf.fe_order = 2;
+        rf.requested_device = fullmag_ir::ExecutionDevice::Cpu;
+        rf.solver_policy.as_mut().unwrap().method =
+            Some(fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+        rf.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
+        rf.enable_demag = true;
+        rf.operator.include_demag = true;
+        rf.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
+        let frozen = fullmag_ir::ExecutionPlanIR {
+            common: fullmag_ir::CommonPlanMeta {
+                ir_version: fullmag_ir::IR_VERSION.to_string(),
+                requested_backend: BackendTarget::Fem,
+                resolved_backend: BackendTarget::Fem,
+                execution_mode: ExecutionMode::Strict,
+                material_field_plans: Vec::new(),
+            },
+            backend_plan: BackendPlanIR::FemFrequencyResponse(rf),
+            output_plan: fullmag_ir::OutputPlanIR { outputs: Vec::new() },
+            provenance: fullmag_ir::ProvenancePlanIR::default(),
+        };
+        let pending = live_preflight_plan(&frozen, &[final_state_port()]).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(expanded) = &pending.backend_plan else { unreachable!() };
+        assert_eq!(expanded.equilibrium_magnetization.len(), 10);
+        assert!(expanded.is_lagrange_consistent());
+        assert_eq!(expanded.equilibrium, fullmag_ir::EquilibriumSourceIR::RelaxedInitialState);
+        fullmag_runner::validate_accepted_frequency_response_physics(expanded).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(original) = &frozen.backend_plan else { unreachable!() };
+        assert_eq!(original.equilibrium_magnetization.len(), 4);
+        assert!(fullmag_runner::validate_accepted_frequency_response_physics(original).is_err());
+        let mut optional = final_state_port();
+        optional.required = false;
+        for ports in [vec![], vec![optional]] {
+            assert!(matches!(live_preflight_plan(&frozen, &ports).unwrap(), std::borrow::Cow::Borrowed(_)));
+        }
+        assert!(matches!(live_preflight_plan(&pending, &[final_state_port()]).unwrap(), std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]
