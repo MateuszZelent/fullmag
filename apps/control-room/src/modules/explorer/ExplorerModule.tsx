@@ -24,6 +24,7 @@ import {
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import type { EventBus } from "@/kernel/events/EventBus";
 import {
+  resolveSceneResourceRevision,
   useMeshBuildCurrent,
   useMeshBuildLatestSuccessful,
   useGeometryValidationResource,
@@ -69,10 +70,11 @@ import {
 import { projectFlatActiveLaneDiscretization, resolveSessionAuthoringDiscretization, resolveSessionDiscretization, resolveSessionTopologyDiscretization } from "@/kernel/resources/sessionDiscretization";
 import { WorkspaceRenderProfiler } from "@/kernel/performance/reactRenderProfiler";
 import { usePhysicsGraphResource } from "@/kernel/resources/physicsGraphResources";
+import { useObservationFrameResource } from "@/kernel/resources/observationFrameResources";
 import { useObservationFrameListPages } from "@/kernel/resources/useObservationFrameListPages";
 import { Button } from "@/shared/ui/Button";
 import { useCurrentTransportsResource } from "@/kernel/resources/spinAuthoringResources";
-import { useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
+import { useSessionResourceIdentity, useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
 import { matchesAirboxTopologyIdentity } from "@/kernel/resources/meshTopologyIdentity";
 import {
   usePlatformCapabilitiesResource,
@@ -133,11 +135,17 @@ import {
   modelTreeSnapshotWithHysteresisExecutionTree,
   modelTreeSnapshotWithStageExecution,
 } from "./builders/sceneModelTreeAdapter";
+import {
+  explorerResourceLoading,
+  useExplorerNavigation,
+  useExplorerSelectionNavigation,
+} from "./useExplorerNavigation";
 import { SessionFilesPanel } from "./session-files/SessionFilesPanel";
 import { ExplorerTabBar } from "./ExplorerTabBar";
 import { ExplorerErrorsPanel } from "./ExplorerErrorsPanel";
 import { ExplorerHelperPanel } from "./ExplorerHelperPanel";
 import { ScriptOutlinePanel } from "./ScriptOutlinePanel";
+import { explorerFrameId, explorerRunSource, withSelectedExplorerFrame } from "./explorerResultFrames";
 import { publishExplorerNodePath } from "./explorerNodePath";
 import { resolveCurrentFemAirboxEvidence } from "./femAirboxEvidence";
 import {
@@ -332,6 +340,8 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     useCallback(() => null, []),
   );
   const activeTab = useExplorerStoreSelector((explorer) => explorer.activeTab);
+  const navigation = useExplorerNavigation(kernel, activeTab, useSessionResourceIdentity(), sessionScopeKey);
+  const { treeTab, pending: restoring, request } = navigation;
   const filterText = useExplorerStoreSelector((explorer) => explorer.filterText);
   const keyboardRow = useExplorerStoreSelector((explorer) => explorer.keyboardRow);
   const expandedIds = useExplorerStoreSelector(
@@ -377,7 +387,7 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     }
     return ids;
   }, [crossSections]);
-  const modelTabActive = activeTab === "model";
+  const modelTabActive = treeTab === "model";
   const planarMonitors = usePlanarMonitorsResource({ enabled: modelTabActive });
   const frozenSpins = useFrozenSpinsCollectionResource({ enabled: modelTabActive });
   const analysisFieldOverlayContext = useAnalysisFieldOverlayContext(
@@ -388,15 +398,15 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   const modeVisualizationResourceActive =
     modelTabActive && Boolean(activeAnalysisFieldOverlay);
   const frequencyDomainTabActive =
-    activeTab === "results" ||
-    activeTab === "resources" ||
-    activeTab === "jobs" ||
-    activeTab === "diagnostics";
+    treeTab === "results" ||
+    treeTab === "resources" ||
+    treeTab === "jobs" ||
+    treeTab === "diagnostics";
   const runtimeTabActive =
-    activeTab === "resources" ||
-    activeTab === "jobs" ||
-    activeTab === "diagnostics";
-  const resultsResourceActive = runtimeTabActive || activeTab === "results";
+    treeTab === "resources" ||
+    treeTab === "jobs" ||
+    treeTab === "diagnostics";
+  const resultsResourceActive = runtimeTabActive || treeTab === "results";
   const runtimeSessionStatus = useSessionStatusSelector(
     runtimeResourceSnapshot,
     {
@@ -540,31 +550,53 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     selectedRunId: resultContextRunId,
     selectedResultRunId,
   });
-  const resolvedResultContextRunId = reconciledResultContextRunId;
-  const viewingHistoricalRun = Boolean(
-    resolvedResultContextRunId && resolvedResultContextRunId !== currentRunId,
+  const resolvedResultContextRunId = request
+    ? request.run ?? currentRunId
+    : reconciledResultContextRunId;
+  const advertisedRunId = useSessionStatusSelector(
+    (status) => status.data?.session ? status.data.run?.run_id ?? null : undefined,
+    { enabled: resultsResourceActive },
   );
+  const runSource = explorerRunSource(resolvedResultContextRunId, currentRunId, advertisedRunId);
+  const viewingHistoricalRun = runSource === "historical";
   const effectiveResultsRunId = resolvedResultContextRunId ?? currentRunId;
-  const observationFrames = useObservationFrameListPages({
+  const focusFrameId = request
+    ? explorerFrameId(request.nodeId, effectiveResultsRunId)
+    : selectedRef?.type === "observation-frame" && selectedRef.runId === effectiveResultsRunId
+      ? selectedRef.frameId : null;
+  const framePages = useObservationFrameListPages({
     enabled:
       resultsResourceActive ||
       (modelHasRuntimeResults && Boolean(effectiveResultsRunId)),
     runId: effectiveResultsRunId,
-    selectedFrameId: selectedRef?.type === "observation-frame" && selectedRef.runId === effectiveResultsRunId
-      ? selectedRef.frameId
-      : null,
+    selectedFrameId: focusFrameId,
   });
+  // An exact lookup avoids walking an unbounded page list on reload.
+  const offPage = treeTab === "results" && framePages.hasMore && Boolean(focusFrameId) &&
+    !framePages.data?.frames.some((frame) => frame.frame_id === focusFrameId);
+  const linkedFrame = useObservationFrameResource(focusFrameId, { enabled: offPage });
+  const observationFrames = useMemo(() => offPage ? {
+    ...framePages,
+    data: withSelectedExplorerFrame(framePages.data, focusFrameId, linkedFrame.data),
+  } : framePages, [focusFrameId, framePages, linkedFrame.data, offPage]);
   const resultContextRun = useResultContextRunResource(
     viewingHistoricalRun ? resolvedResultContextRunId : null,
     { enabled: resultsResourceActive },
   );
-  const resultsRun = viewingHistoricalRun && resultContextRun.data ? resultContextRun : currentRun;
+  // Never substitute the live run while resolving a historical result.
+  const resultsRun = viewingHistoricalRun ? resultContextRun : currentRun;
+  const resultOwner = resultsRun.data?.run_id === effectiveResultsRunId ? resultsRun.data : null;
   const resultContextContractGaps = useMemo(
-    () => viewingHistoricalRun && resultContextRun.status === "error"
+    () => viewingHistoricalRun && (resultContextRun.status === "error" ||
+      (resultContextRun.status === "ready" && !resultOwner))
       ? ["Selected result run could not be loaded."]
       : [],
-    [viewingHistoricalRun, resultContextRun.status],
+    [resultOwner, viewingHistoricalRun, resultContextRun.status],
   );
+  const chooseResultRun = useCallback((runId: string | null) => {
+    if (request) navigation.nav.cancelRestore(request.id);
+    setExplorerResultContextRunId(runId);
+  }, [navigation.nav, request]);
   const knownResultContextRunIds = [
     resultContextRunId,
     selectedResultRunId,
@@ -584,28 +616,28 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   );
   const frequencyDomainSpectrum = useFrequencyDomainEigenSpectrumResource({
     enabled:
-      activeTab === "results" ||
+      treeTab === "results" ||
       modeVisualizationResourceActive ||
       (modelHasArtifacts && publishedModelFrequencyResources.has(ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V2_PATH)),
   });
   const analysisDefinitions = usePostprocessingDefinitionsResource({
-    enabled: activeTab === "results",
+    enabled: treeTab === "results",
   });
   const analysisDatasetCatalog = useAnalysisResultDatasetCatalogResource(effectiveResultsRunId, {
     enabled:
-      activeTab === "results" ||
+      treeTab === "results" ||
       (modelHasRuntimeResults && Boolean(effectiveResultsRunId)),
   });
   const frequencyDomainBranches = useFrequencyDomainEigenBranchesResource({
-    enabled: activeTab === "results",
+    enabled: treeTab === "results",
   });
   const frequencyDomainDispersion = useFrequencyDomainEigenDispersionResource({
-    enabled: activeTab === "results" ||
+    enabled: treeTab === "results" ||
       (modelHasArtifacts && publishedModelFrequencyResources.has(ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DISPERSION_PATH)),
   });
   const frequencyDomainResponseSweep = useFrequencyDomainResponseSweepResource({
     enabled:
-      activeTab === "results" ||
+      treeTab === "results" ||
       modeVisualizationResourceActive ||
       (modelHasArtifacts && publishedModelFrequencyResources.has(ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH)),
   });
@@ -841,13 +873,13 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
           })
         : null;
     const baseNodes =
-      activeTab === "live-charts" ||
-      activeTab === "helper" ||
-      activeTab === "errors" ||
-      activeTab === "script-outline" ||
-      activeTab === "session-files"
+      treeTab === "live-charts" ||
+      treeTab === "helper" ||
+      treeTab === "errors" ||
+      treeTab === "script-outline" ||
+      treeTab === "session-files"
         ? []
-        : activeTab === "model"
+        : treeTab === "model"
         ? buildModelTree(
             {
               ...modelSnapshot,
@@ -878,14 +910,15 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
               planarMonitorTargetCapabilities,
             },
           )
-        : buildExplorerTree(activeTab, {
+        : buildExplorerTree(treeTab, {
               apiBaseUrl,
               activeSessionId,
               sessionScopeKey,
               activeAnalysisFieldOverlay,
               analysisDefinitions: analysisDefinitions.data?.definitions ?? null,
               analysisDatasets: analysisDatasetCatalog.data?.items ?? null,
-              artifacts: runtimeSnapshot.source.artifacts,
+              // Session catalogs do not certify historical ownership.
+              artifacts: viewingHistoricalRun ? undefined : runtimeSnapshot.source.artifacts,
               resultContextContractGaps,
               resultContextRunId: effectiveResultsRunId,
               frequencyDomainBranches: frequencyDomainBranches.data,
@@ -897,18 +930,18 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
               fieldCatalog: runtimeSnapshot.source.fieldCatalog,
               observationFrames: runtimeResourceSnapshot(observationFrames),
               pinnedObservationFrameId:
-                pinnedObservationSource?.runId === effectiveResultsRunId
+                pinnedObservationSource && pinnedObservationSource.runId === effectiveResultsRunId
                   ? pinnedObservationSource.frameId
                   : null,
               pinnedQuickChart,
-              tableCatalog: runtimeSnapshot.source.tableCatalog,
-              currentRun: resultsRun.data,
+              tableCatalog: viewingHistoricalRun ? undefined : runtimeSnapshot.source.tableCatalog,
+              currentRun: resultOwner,
           }, runtimeSnapshot);
     return baseNodes;
   }, [
     activeBuild.data,
     latestSuccessfulBuild.data,
-    activeTab,
+    treeTab,
     apiBaseUrl,
     activeSessionId,
     sessionScopeKey,
@@ -960,28 +993,73 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     resultContextContractGaps,
     effectiveResultsRunId,
     currentRun.data,
-    resultsRun.data,
+    resultOwner,
+    viewingHistoricalRun,
     runtimeSnapshot,
   ]);
 
+  // Only wait on the tree being restored. Hooks disabled by the lane or by
+  // missing capabilities stay idle and must not block the rest of the UI.
+  const loadingTarget = Boolean(request?.nodeId) && (
+    treeTab === "model"
+      ? modelResource.sessionScopeKey !== sessionScopeKey || modelResource.status === "idle" ||
+        explorerResourceLoading(modelResource) ||
+        (request?.nodeId?.startsWith("model:study:") &&
+          [stageExecution, hysteresisExecutionTree].some(explorerResourceLoading)) ||
+        (request?.nodeId?.startsWith("model:results:") &&
+          [stageExecution, currentRun, artifacts, analysisDatasetCatalog].some(explorerResourceLoading)) ||
+        [
+          modelRegions, modelMaterialFields, modelCouplings, physicsGraph, currentTransports,
+          frozenSpins, planarMonitors, domainMeta, fdmMultilayerLayout, universeMeshPolicy,
+          fdmRegionMembership, manifest, meshSummary, regionMemberships,
+        ].some(explorerResourceLoading)
+      : treeTab === "results"
+        ? runSource === "pending" ||
+          (Boolean(request?.run) && resultsRun.status === "idle") || [
+            currentRun, resultsRun, artifacts, tableCatalog, analysisDatasetCatalog, analysisDefinitions,
+            frequencyDomainManifest, frequencyDomainBranches, frequencyDomainSpectrum,
+            frequencyDomainDispersion, frequencyDomainResponseSweep, observationFrames, linkedFrame,
+          ].some(explorerResourceLoading)
+        : treeTab === "jobs" &&
+          [currentRun, commandQueue, commandDetails, stageExecution].some(explorerResourceLoading)
+  );
+  const revision = resolveSceneResourceRevision(modelResource.data);
+  const rememberRestoredSelection = useCallback((nodeId: string | null, path: string[] | null) => {
+    previousSelectedNodeId.current = nodeId;
+    // URL navigation has already handled expansion, including explicit collapses.
+    lastRevealedSelectionPath.current = path
+      ? JSON.stringify([modelResource.sessionScopeKey, activeTab, path])
+      : null;
+  }, [activeTab, modelResource.sessionScopeKey]);
+  useExplorerSelectionNavigation(navigation, {
+    baseNodes,
+    loading: loadingTarget,
+    onSelectionRestored: rememberRestoredSelection,
+    resultContextRunId: effectiveResultsRunId,
+    resultsRunId: resultOwner?.run_id,
+    sceneRevision: revision === null ? null : String(revision),
+    selectedNodeId,
+  });
+
   const nodes = useMemo(
-    () => filterExplorerNodes(baseNodes, filterText, selectedNodeId),
-    [baseNodes, filterText, selectedNodeId],
+    () => treeTab === activeTab ? filterExplorerNodes(baseNodes, filterText, selectedNodeId) : [],
+    [activeTab, baseNodes, filterText, selectedNodeId, treeTab],
   );
   // The Inspector shows the selected node's full tree path.
   useEffect(() => {
+    if (restoring || (selectedNodeId && !selectedNodeId.startsWith(treeTab + ":"))) return;
     publishExplorerNodePath(baseNodes, selectedNodeId);
-  }, [baseNodes, selectedNodeId]);
+  }, [baseNodes, restoring, selectedNodeId, treeTab]);
 
   useEffect(() => {
     previousCurrentRunId.current = currentRunId;
     if (
-      resolvedResultContextRunId &&
+      (resolvedResultContextRunId || request) &&
       resultContextRunId !== resolvedResultContextRunId
     ) {
       setExplorerResultContextRunId(resolvedResultContextRunId);
     }
-  }, [currentRunId, resolvedResultContextRunId, resultContextRunId]);
+  }, [currentRunId, request, resolvedResultContextRunId, resultContextRunId]);
 
   useAnalysisFieldOverlayResultContext(
     kernel.analysisFieldOverlay,
@@ -996,6 +1074,7 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   }, [activeTab, nodes]);
 
   useEffect(() => {
+    if (restoring) return;
     const previous = previousSelectedNodeId.current;
     previousSelectedNodeId.current = selectedNodeId;
     if (
@@ -1006,9 +1085,10 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     ) {
       setExplorerActiveTab("model");
     }
-  }, [activeTab, activeViewportMainModuleId, selectedNodeId, selectedRef?.type]);
+  }, [activeTab, activeViewportMainModuleId, restoring, selectedNodeId, selectedRef?.type]);
 
   useEffect(() => {
+    if (restoring) return;
     const path = selectedNodeId ? findExplorerNodePath(nodes, selectedNodeId) : null;
     if (!selectedNodeId || !path) {
       lastRevealedSelectionPath.current = null;
@@ -1019,10 +1099,10 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     if (lastRevealedSelectionPath.current === revealKey) return;
     lastRevealedSelectionPath.current = revealKey;
     revealExplorerNode(activeTab, selectedNodeId, path.slice(0, -1));
-  }, [activeTab, modelResource.sessionScopeKey, nodes, selectedNodeId]);
+  }, [activeTab, modelResource.sessionScopeKey, nodes, restoring, selectedNodeId]);
 
   useEffect(() => {
-    if (activeTab !== "results") return;
+    if (restoring || activeTab !== "results" || explorerResourceLoading(linkedFrame)) return;
     const currentNode = resolveCurrentExplorerSelectionNode(
       nodes,
       selectedNodeId,
@@ -1041,10 +1121,10 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     const currentRef = selectionRefFromNode(currentNode);
     if (selectionRefEquals(selectedRef, currentRef)) return;
     selectExplorerNode(kernel, currentNode, "explorer");
-  }, [activeTab, baseNodes, kernel, nodes, selectedNodeId, selectedRef]);
+  }, [activeTab, baseNodes, kernel, linkedFrame, nodes, restoring, selectedNodeId, selectedRef]);
 
   useEffect(() => {
-    if (!modelTabActive || selectedRef?.type !== "scene-object" ||
+    if (restoring || !modelTabActive || selectedRef?.type !== "scene-object" ||
       selectedRef.kind !== "object.root") {
       parentWithoutAbsorbingBoundary.current = null;
       return;
@@ -1060,10 +1140,10 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     } else if (wasAbsent) {
       expandExplorerNodes("model", [parent.id]);
     }
-  }, [baseNodes, modelResource.sessionScopeKey, modelResource.status, modelTabActive, selectedRef]);
+  }, [baseNodes, modelResource.sessionScopeKey, modelResource.status, modelTabActive, restoring, selectedRef]);
 
   useEffect(() => {
-    if (!modelTabActive || !selectedNodeId) return;
+    if (restoring || !modelTabActive || !selectedNodeId) return;
     const boundarySelected = selectedRef?.type === "scene-object" &&
       selectedRef.kind === "object.absorbing-boundary";
     if (boundarySelected && modelResource.status !== "ready") return;
@@ -1082,7 +1162,7 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     const currentRef = selectionRefFromNode(currentNode);
     if (selectionRefEquals(selectedRef, currentRef)) return;
     selectExplorerNode(kernel, currentNode, "explorer");
-  }, [baseNodes, kernel, modelResource.status, modelTabActive, selectedNodeId, selectedRef]);
+  }, [baseNodes, kernel, modelResource.status, modelTabActive, restoring, selectedNodeId, selectedRef]);
 
   useEffect(() => {
     const unsubscribe = subscribeExplorerTextureLoadNodeRequested(
@@ -1121,7 +1201,7 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   useEffect(() => {
     const previousTab = previousRibbonTabRef.current;
     previousRibbonTabRef.current = activeRibbonTab;
-    if (activeRibbonTab === "results" && previousTab !== "results") {
+    if (!restoring && activeRibbonTab === "results" && previousTab !== "results") {
       if (kernel.commands.get("explorer.activate-tab")) {
         void kernel.commands.execute(
           "explorer.activate-tab",
@@ -1131,7 +1211,7 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
         setExplorerActiveTab("results");
       }
     }
-  }, [activeRibbonTab, kernel]);
+  }, [activeRibbonTab, kernel, restoring]);
 
   useEffect(() => {
     if (crossSectionExpansionIds.length === 0) return;
@@ -1173,11 +1253,11 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
                 <ResultContextSelector
                   currentRunId={currentRunId}
                   knownRunIds={knownResultContextRunIds}
-                  onChange={setExplorerResultContextRunId}
+                  onChange={chooseResultRun}
                   selectedRunId={resolvedResultContextRunId}
                 />
                 <StudyResultHistory runId={viewingHistoricalRun ? resolvedResultContextRunId ?? undefined : undefined}
-                  onPreviewRun={setExplorerResultContextRunId} />
+                  onPreviewRun={chooseResultRun} />
               </>
             ) : null}
             <AnalysisFieldOverlayContextNotice
@@ -1252,9 +1332,11 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
               kernel={kernel}
               moduleId={moduleId}
               nodes={nodes}
+              restoring={restoring}
               sceneResourceData={
                 modelResource.status === "ready" ? modelResource.data : null
               }
+              sessionScopeKey={sessionScopeKey}
               sharedCommandResources={sharedCommandResources}
               tabId={activeTab}
             />

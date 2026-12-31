@@ -4,15 +4,13 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react"
 
 import { useKernel } from "@/kernel/KernelContext";
 import type { WorkspaceArchivedResultList } from "@/kernel/api/apiTypes";
+import { nextWorkspaceRevision, notifyWorkspacePeers, WORKSPACE_ARCHIVED_RESULTS_RESOURCE_KEY } from "@/kernel/resources/workspaceSync";
 import { useResource } from "@/kernel/resources/useResource";
 
 import {
   ALL_ITEMS_QUERY,
   WORKSPACE_API_UNAVAILABLE,
-  WORKSPACE_RESOURCE_PREFIX,
   isRouteMissing,
-  nextWorkspaceRevision,
-  useWorkspaceFocusRefetch,
   workspaceItemsResourceKey,
 } from "./useWorkspaceItems";
 import {
@@ -22,11 +20,10 @@ import {
   type ApiWorkspaceItem,
 } from "./workspaceApiTypes";
 
-export const WORKSPACE_ARCHIVED_RESULTS_RESOURCE_KEY = `${WORKSPACE_RESOURCE_PREFIX}archived-results`;
 
 export type WorkspaceArchivedResultsState =
   | { readonly kind: "loading" }
-  | { readonly kind: "ready"; readonly entries: readonly ApiWorkspaceArchivedResult[] }
+  | { readonly kind: "ready"; readonly retry?: () => void; readonly entries: readonly ApiWorkspaceArchivedResult[] }
   | { readonly kind: "unavailable"; readonly reason: string }
   | { readonly kind: "error"; readonly message: string };
 
@@ -74,17 +71,20 @@ export function useWorkspaceArchivedResults(
     }
     previousHomeVisibility.current = { enabled, homeViewOpen };
   }, [enabled, homeViewOpen, refetch]);
-  useWorkspaceFocusRefetch(refetch, enabled);
 
   const state = useMemo<WorkspaceArchivedResultsState>(() => {
-    if (resource.data) return { kind: "ready", entries: resource.data.entries };
+    if (resource.data) return {
+      kind: "ready",
+      ...(resource.refreshError || resource.error ? { retry: refetch } : {}),
+      entries: resource.data.entries,
+    };
     if (resource.status === "error" && resource.error) {
       return isRouteMissing(resource.error)
         ? { kind: "unavailable", reason: WORKSPACE_API_UNAVAILABLE }
         : { kind: "error", message: describe(resource.error) };
     }
     return { kind: "loading" };
-  }, [resource.data, resource.error, resource.status]);
+  }, [resource.data, resource.error, resource.refreshError, resource.status, refetch]);
 
   const restore = useCallback(
     async (id: string): Promise<ApiWorkspaceItem> => {
@@ -112,6 +112,7 @@ export function useWorkspaceArchivedResults(
           workspaceItemsResourceKey(ALL_ITEMS_QUERY),
           nextWorkspaceRevision(),
         );
+        notifyWorkspacePeers(api, "items");
         return item;
       } finally {
         restoringIds.current.delete(id);

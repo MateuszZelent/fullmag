@@ -27,6 +27,7 @@ describe("MeshBuildConfirmDialog", () => {
       />,
     );
 
+    expect(html).toContain(">Policy edits</span>");
     expect(html).toContain("Strict no-fallback");
     expect(html).toContain("layer-convergence evidence");
   });
@@ -64,6 +65,8 @@ describe("MeshBuildConfirmDialog", () => {
     );
 
     expect(html).toContain("Mesh Build Confirmation");
+    expect(html).toContain(">Policy edits</span>");
+    expect(html).not.toContain("Global h_max");
     expect(html).toContain("Shared-domain mesh");
     expect(html).toContain("New Mesh Request");
     expect(html).toContain("Requested target");
@@ -80,6 +83,7 @@ describe("MeshBuildConfirmDialog", () => {
       <MeshBuildConfirmDialogContent
         commandId="cmd-1"
         commandStatus="rendered"
+        globalHmaxLabel="115 nm"
         currentSummary={[{ label: "Mesh", value: "old" }]}
         diffRows={[]}
         mode="post-build"
@@ -101,6 +105,9 @@ describe("MeshBuildConfirmDialog", () => {
     );
 
     expect(html).toContain("Build Result Summary");
+    expect(html).toContain(">Max size</span>");
+    expect(html).toContain(">115 nm</span>");
+    expect(html).not.toContain(">Policy edits</span>");
     expect(html).toContain("Elements");
     expect(html).toContain("367");
     expect(html).toContain("Close");

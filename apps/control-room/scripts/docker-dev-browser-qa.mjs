@@ -30,7 +30,7 @@ const fixtureDataPath = fileURLToPath(new URL("./fixtures/scratch-authoring/fdm.
 const cameraSourcePath = fileURLToPath(new URL("./lib/viewport-camera-browser-qa.mjs", import.meta.url));
 const terminalTelemetrySourcePath = fileURLToPath(new URL("./docker-dev-terminal-telemetry.mjs", import.meta.url));
 const planarFieldEvidenceSourcePath = fileURLToPath(new URL("./lib/planar-field-evidence.mjs", import.meta.url));
-const pinnedPlaywrightVersion = "1.65.2";
+const pinnedPlaywrightVersion = "1.66.1";
 const expectedVersion = process.env.CONTROL_ROOM_EXPECTED_PLAYWRIGHT_VERSION ?? pinnedPlaywrightVersion;
 // Leave room for bounded UI restoration and result publication before the
 // managed outer runtime deadline expires.
@@ -2349,7 +2349,12 @@ const main = async () => {
 
     const response = await page.goto(loopbackProxy.origin, { waitUntil: "domcontentloaded", timeout });
     if (!response || response.status() >= 400) throw new Error(`Fullmag DEV returned ${response?.status() ?? "no response"}`);
-    if (!new URL(page.url()).pathname.startsWith("/workspace")) throw new Error(`Expected /workspace, got ${page.url()}`);
+    // Test the HTTP redirect independently of the client's first history update.
+    const entry = new URL(response.url());
+    if (entry.origin !== loopbackProxy.origin || !["/workspace", "/workspace/"].includes(entry.pathname)
+        || new URL(page.url()).origin !== loopbackProxy.origin) {
+      throw new Error("Expected the selected frontend's /workspace document");
+    }
     const home = page.locator('.fm-home-overlay[data-state="home-overlay"]');
     if (await home.isVisible()) {
       await selectSessionTab(page, await sessionIdentity(page));

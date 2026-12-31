@@ -950,6 +950,7 @@ function LiveViewport3DModule({
       dimensionFrameMode={commandState.widgets.dimensionFrameMode}
       effectAntialias={commandState.widgets.effectAntialias}
       fitRevision={commandState.fitRevision}
+      fitSelection={commandState.fitTarget === "selection"}
       kernel={kernel}
       fdmSelectionCellOrdinal={fdmSelectionCellOrdinal}
       fdmSelectionAnnouncement={fdmSelectionAnnouncement}
@@ -1226,7 +1227,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
   const localMeshTool = useLocalMeshTool(
     kernel.bus, savedViewportActive ? null : sceneProps.primitiveModel ?? null,
     sessionIdentity ? sessionResourceIdentityKey(sessionIdentity) : null,
-    sceneProps.topologyModel,
+    sceneProps.topologyModel, sceneProps.topologyFreshness === "current",
   );
   const onViewCommand = useCallback((id: string) => {
     void kernel.commands.execute(id, {

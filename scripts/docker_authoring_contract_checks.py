@@ -1,8 +1,10 @@
 """Fixed Rust source regressions in the selected healthy Compose backend."""
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from uuid import uuid4
@@ -51,7 +53,8 @@ sys.exit(result)
 
 
 def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False,
-                   woodpile: bool = False) -> dict[str, str]:
+                   woodpile: bool = False, prescribed_mel: bool = False,
+                   relax_stop: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
                                          'scripts/docker_diagnostic_source_checks.py',
@@ -62,6 +65,14 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
                      if path.is_file() and path.suffix in ('.rs', '.toml'))
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
+    if prescribed_mel:
+        paths.extend(selected / name for name in (
+            'scripts/check_fdm_cuda_prescribed_mel.py',
+            'examples/validation/test_task07_fdm_cpu_reference.py',
+            'examples/validation/test_task08_fdm_gpu_cuda.py',
+        ))
+    if relax_stop:
+        paths.append(selected / 'examples/validation/fdm_gpu_relax_stop_independence.py')
     if woodpile:
         paths.append(selected / 'packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json')
         paths.append(selected / 'examples/fem_woodpile_mesh_qa.py')
@@ -118,6 +129,83 @@ def _fdm_cuda_build(backend: str, selected: Path, *, include_fem: bool = False) 
             **{f'{lib}_library_sha256': actual[f'lib/libfullmag_{lib}.so'] for lib in libraries},
             **({'python_core_sha256': actual['_fullmag_core.so']} if include_fem else {}),
             'package_receipt_sha256': receipt_sha}
+
+
+def _published_cli_binding(backend):
+    receipt, provenance, _, _ = codegen._backend_documents(backend)
+    artifacts = [item for item in receipt.get('artifacts', []) if item.get('path') == 'bin/fullmag-bin']
+    if (len(artifacts) != 1 or not re.fullmatch(r'[0-9a-f]{64}', artifacts[0].get('sha256', ''))
+            or provenance.get('binary_hashes', {}).get('fullmag-bin') != artifacts[0]['sha256']):
+        raise BuildControlError('FDM CUDA CLI is not bound to the published package')
+    actual = docker_capture('exec', backend, 'sha256sum', '--', '/opt/fullmag/package/bin/fullmag-bin')
+    if actual.stdout.decode().split() != [artifacts[0]['sha256'], '/opt/fullmag/package/bin/fullmag-bin']:
+        raise BuildControlError('FDM CUDA CLI differs from the published package')
+    return artifacts[0]['sha256']
+
+
+def _relax_stop_gpu(stdout, target):
+    rows = list(csv.reader(stdout.decode('utf-8', 'strict').splitlines(), skipinitialspace=True))
+    if len(rows) != 1 or len(rows[0]) != 4:
+        raise BuildControlError('Relaxation verification requires exactly one visible CUDA GPU')
+    index, name, uuid, capability = (value.strip() for value in rows[0])
+    match = re.fullmatch(r'([1-9][0-9]?)\.([0-9])', capability)
+    if (not index.isdigit() or not name or not re.fullmatch(r'GPU-[0-9a-fA-F-]{36}', uuid)
+            or match is None or ''.join(match.groups()) + '-real' != target):
+        raise BuildControlError('Visible CUDA GPU does not match the published architecture')
+    return dict(index=int(index), name=name, uuid=uuid, compute_capability=capability)
+
+
+def _relax_stop_report(stdout):
+    lines = stdout.decode('utf-8', 'strict').splitlines()
+    prefix = 'FDM_RELAX_STOP_REPORT '
+    reports = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+    if len(reports) != 1 or not lines or lines[-1] != 'failures: 0':
+        raise BuildControlError('Relaxation verification has no complete report')
+    try:
+        report = json.loads(reports[0])
+        cases = report['cases']
+        if report['schema'] != 'fdm.relax-stop.cuda.v1' or not isinstance(cases, list):
+            raise ValueError('invalid report schema')
+        lanes = ('single layer projected_gradient_bb double', 'single layer projected_gradient_bb single',
+                 'single layer nonlinear_cg double', 'single layer nonlinear_cg single',
+                 'multilayer projected_gradient_bb double')
+        expected = {(lane, 'satisfied', energy) for lane in lanes for energy in (None, 1e-20, 1e-28)}
+        expected.update((lane, kind, None) for lane in lanes if not lane.endswith(' single')
+                        for kind in ('resolvable', 'near_roundoff'))
+        seen = set()
+        for case in cases:
+            key = (case['lane'], case['kind'], case.get('energy_j'))
+            if key not in expected or key in seen:
+                raise ValueError('unexpected or duplicate case')
+            seen.add(key)
+            if case['kind'] == 'satisfied':
+                if (case['converged'] is not True or case['reason'] != 'torque'
+                        or 'cuda' not in str(case.get('execution_engine')).lower()):
+                    raise ValueError('satisfied torque lacks CUDA completion')
+                continue
+            probe = case['initial_probe']
+            torque = probe['initial_torque_apm']
+            if (case['converged'] is not False or probe['initial_step'] != 0
+                    or type(torque) not in (int, float) or not math.isfinite(torque) or torque <= 1e-9
+                    or 'cuda' not in str(probe.get('execution_engine')).lower()):
+                raise ValueError('control lacks a nonconverged initial CUDA torque')
+            if case['reason'] == 'max_steps':
+                if 'cuda' not in str(case['execution'].get('execution_engine')).lower():
+                    raise ValueError('control completion lacks CUDA provenance')
+            elif case['kind'] == 'near_roundoff' and case['reason'] == 'line_search_error':
+                diagnostic = case['diagnostic']
+                value = diagnostic['value_apm']
+                if (diagnostic['kind'] not in ('active_tangent_gradient', 'max_torque')
+                        or type(value) not in (int, float) or not math.isfinite(value) or value <= 1e-9):
+                    raise ValueError('control line search lacks a nonzero CUDA residual')
+            else:
+                raise ValueError('control did not reach its expected stop')
+        if seen != expected:
+            raise ValueError('missing cases')
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise BuildControlError(f'Relaxation verification did not pass every CUDA lane and control: {error}') from error
+    return {'satisfied_cases': 15, 'resolvable_controls': 3, 'near_roundoff_controls': 3,
+            'line_search_errors': sum(case['reason'] == 'line_search_error' for case in cases)}
 
 
 def _static_probe_tests():
@@ -209,7 +297,8 @@ def _woodpile_commands():
                        'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
                        'test_mesh_bulk_fields.py',
                        'test_airbox_feature_refinement.py', 'test_mesh_diagnostics.py', 'test_stl_inspection.py',
-                       'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py')
+                       'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py',
+                       'test_quadratic_section.py')
     )
     cargo = ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
@@ -306,6 +395,9 @@ def _woodpile_commands():
              'router_v2::tests::openapi_documents_malformed_topology_without_claiming_fmmt_v1_limitations',
              'router_v2::handlers::persistence::solutions::saved_geometry::tests::fmmt_preflight_counts_geometry_after_unaligned_final_marker',
              'live_geometry_mesh_build::tests::geometry_mesh_publication_rebinds_worst_elements_after_air_moves_last',
+             'live_geometry_mesh_build::tests::geometry_mesh_publication_keeps_explicit_sources_and_checks_ownership',
+             'live_geometry_mesh_build::tests::geometry_mesh_publication_resolves_explicit_script_and_scratch_roots',
+             'live_geometry_mesh_build::tests::geometry_mesh_publication_import_preserves_quadratic_edge_points',
              'live_geometry_mesh_build::tests::geometry_order_reaches_both_build_paths_and_invalidates_reuse',
              'router_v2::handlers::model::script_authoring::tests::script_authoring_routes::fem_geometry_order_patch_has_a_distinct_binding'),
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
@@ -783,6 +875,20 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '-p', 'test_fdm_ui_roundtrip.py', '-k',
              'scene_ui_round_trip_keeps_exchange_only_time_dependent_stt', '-v'),
         ),
+        "fdm-cuda-prescribed-mel": (
+            ('/usr/bin/env', 'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
+             'PYTHONDONTWRITEBYTECODE=1', 'FULLMAG_BIN=/opt/fullmag/package/bin/fullmag-bin',
+             'FULLMAG_ARTIFACT_FIELD_STORAGE=json', 'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib',
+             '/usr/local/bin/python3', '-B', '/opt/fullmag/source/scripts/check_fdm_cuda_prescribed_mel.py'),
+        ),
+        "fdm-cuda-relax-stop": (
+            ('nvidia-smi', '--query-gpu=index,name,uuid,compute_cap', '--format=csv,noheader'),
+            ('/usr/bin/env', 'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
+             'PYTHONDONTWRITEBYTECODE=1', 'FULLMAG_BIN=/opt/fullmag/package/bin/fullmag-bin',
+             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib',
+             '/usr/local/bin/python3', '-B',
+             '/opt/fullmag/source/examples/validation/fdm_gpu_relax_stop_independence.py'),
+        ),
         "fdm-cuda-single-layer": (
             ('nvidia-smi', '--query-gpu=index,name,uuid,compute_cap', '--format=csv,noheader'),
             ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
@@ -924,7 +1030,10 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                            'test_frozen_boundary_stl_export.py')
         ),
         "microlab-runner-contracts": (
-            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+            # Artifact and checkpoint fixtures live under private TMPDIR. They
+            # do not inherit the ACL of the live service's /state bind.
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-api', '--bin', 'fullmag-api', 'microlab::',
              '--', '--test-threads=1'),
@@ -949,7 +1058,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
            for destination in ('/build', '/opt/fullmag/control')):
         raise BuildControlError('Authoring checks require the selected private build/control volume')
     probes = scope == 'static-field-probes'
-    source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS)
+    source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS,
+                          prescribed_mel=scope == 'fdm-cuda-prescribed-mel',
+                          relax_stop=scope == 'fdm-cuda-relax-stop')
     before = _source_hashes(selected, **source_options)
     inputs = {'scope': scope, 'container_id': backend,
               'image_id': document['Image'], 'source_hashes': before,
@@ -959,10 +1070,17 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     or scope == 'woodpile-quadratic-geometry-rust'
                     or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
     cpu_lagrange = scope == FEM_LAGRANGE_CPU_SCOPE
-    native_checks = requires_fem or scope == 'fdm-cuda-single-layer' or cpu_lagrange
+    native_checks = requires_fem or scope in ('fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'fdm-cuda-prescribed-mel') or cpu_lagrange
     package_key = 'native_cpu_package' if cpu_lagrange else 'fdm_cuda_package'
     if native_checks:
         inputs[package_key] = _fdm_cuda_build(backend, selected, include_fem=requires_fem or cpu_lagrange)
+    if scope == 'fdm-cuda-relax-stop':
+        receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
+        if receipt_sha != inputs['fdm_cuda_package']['package_receipt_sha256']:
+            raise BuildControlError('Native package changed before relaxation verification')
+        inputs['cuda_architectures'] = _relaxation_architecture(receipt)
+    if scope in ('fdm-cuda-relax-stop', 'fdm-cuda-prescribed-mel'):
+        inputs['cli_sha256'] = _published_cli_binding(backend)
     if scope == 'woodpile-relaxation-contracts':
         receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
         package = inputs['fdm_cuda_package']
@@ -975,7 +1093,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
     with control.operation('verification', inputs) as operation:
         root = operation['root']
         qualification = {
+            'fdm-cuda-prescribed-mel': 'FDM CUDA prescribed-strain field and energy snapshots',
             'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
+            'fdm-cuda-relax-stop': 'FDM CUDA relaxation stopping criteria, five lanes and six controls',
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
             'woodpile-relaxation-contracts': 'Isolated checks of FEM relaxation, energy, operators, magnetic spaces and stage completion',
@@ -1005,6 +1125,22 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     operation['receipt']['error'] = 'Backend build lock busy before command, retry after package maintenance'
                     operation['receipt']['blocked_command_index'] = len(outputs) - 1
                 break
+            if scope == 'fdm-cuda-prescribed-mel':
+                from check_fdm_cuda_prescribed_mel import validate_report
+                try:
+                    operation['receipt']['prescribed_mel_report'] = validate_report(result.stdout)
+                except (ValueError, TypeError) as error:
+                    harness_error = str(error)
+                    break
+            if scope == 'fdm-cuda-relax-stop':
+                try:
+                    if command[0] == 'nvidia-smi':
+                        operation['receipt']['gpu'] = _relax_stop_gpu(result.stdout, inputs['cuda_architectures'])
+                    else:
+                        operation['receipt']['cases'] = _relax_stop_report(result.stdout)
+                except (BuildControlError, UnicodeError, csv.Error) as error:
+                    harness_error = str(error)
+                    break
             output = result.stdout.decode('utf-8', 'replace')
             if ('/root/.cargo/bin/cargo' in command
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
@@ -1082,6 +1218,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Backend identity changed during authoring tests')
         if diagnostic is not None and admit_diagnostic_source_checks(backend, after, control.volume) != diagnostic:
             raise BuildControlError('Diagnostic source-check authority changed during tests')
+        if (scope in ('fdm-cuda-relax-stop', 'fdm-cuda-prescribed-mel')
+                and _published_cli_binding(backend) != inputs['cli_sha256']):
+            raise BuildControlError('FDM CUDA CLI changed during verification')
         if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem or cpu_lagrange) != inputs[package_key]:
             raise BuildControlError('Native solver package changed during the regressions')
         if _source_hashes(selected, **source_options) != before:
@@ -1093,6 +1232,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             print(harness_error)
             exit_code = 1
             operation['receipt']['error'] = harness_error
+        if scope in ('fdm-cuda-relax-stop', 'fdm-cuda-prescribed-mel') and exit_code == 0:
+            operation['receipt']['runtime_qualification'] = qualification
         if scope == 'fdm-cuda-single-layer' and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'single-layer FDM CUDA field, energy and preview residency'
         if (scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3) and exit_code == 0:

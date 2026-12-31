@@ -19,6 +19,8 @@ import { ownerWoodpile, readLocalMeshRules, validateLocalMeshFields } from "@/sh
 import { minimumSizeConflict } from "@/shared/domain/mesh/localRulePreview";
 import { CadReferencePreview } from "./CadRuleEditor";
 import { LocalRuleEditor } from "./LocalRuleEditor";
+import { WoodpileShellEditor } from "./WoodpileShellEditor";
+import { hasShellOperations, readShellRecipe, shellExtent } from "@/shared/domain/mesh/woodpileShell";
 import { ImportedStlSummary } from "./ImportedStlSummary";
 import type { CommandQueueStatusResource, JsonObject, MeshObjectConfigResource } from "@/kernel/api/apiTypes";
 import { SIMULATION_COMMANDS_PATH } from "@/kernel/api/apiPaths";
@@ -26,7 +28,7 @@ import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import * as geometryLifecycleResources from "@/kernel/resources/geometryLifecycleResources";
 import * as meshPolicyResourceCache from "@/kernel/resources/meshPolicyResourceCache";
-import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
+import { sessionRequestScopeKey, sessionResourceIdentityKey } from "@/kernel/resources/sessionResourceIdentity";
 import * as studyRuntimeResources from "@/kernel/resources/studyRuntimeResources";
 import * as sessionStatusHooks from "@/kernel/resources/useSessionStatus";
 import {
@@ -275,8 +277,9 @@ export function ObjectMeshInspectorSpecPanel({
   selection,
 }: InspectorPanelProps): ReactNode {
   const kernel = useKernel();
-  const sessionScopeKey =
-    sessionRequestScopeKey(sessionStatusHooks.useSessionResourceIdentity()) ?? undefined;
+  const identity = sessionStatusHooks.useSessionResourceIdentity();
+  const sessionScopeKey = sessionRequestScopeKey(identity) ?? undefined;
+  const previewSession = identity ? sessionResourceIdentityKey(identity) : null;
   const activeLane = useActiveMeshLane();
   const fdmMode = activeLane === "fdm";
   const femMode = activeLane === "fem";
@@ -482,6 +485,7 @@ export function ObjectMeshInspectorSpecPanel({
   const [statusFeedback, setStatusFeedback] = useState<{
     tone: "info" | "warn" | "err";
     text: string;
+    reviewScript?: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -543,6 +547,9 @@ export function ObjectMeshInspectorSpecPanel({
 
   const savedFieldsText = useMemo(() => {
     if (!latest || policyRes.status !== "ready") return "Saved size fields unavailable";
+    const shell = readShellRecipe(latest.config?.operations);
+    if (typeof shell === "string") return shell;
+    if (shell) return "Saved woodpile shell · " + shell.regions.length + " refinement regions";
     const saved = latest.config?.size_fields;
     const entries = Array.isArray(saved) ? saved : [];
     const disabled = entries.filter((entry) => {
@@ -585,10 +592,12 @@ export function ObjectMeshInspectorSpecPanel({
           sessionStatusData?.resources?.mesh_revision);
   const reportSummary = asRecord(asRecord(asRecord(sizeFieldRes.data)?.size_field)?.realization_summary);
   const currentGeneration = sessionStatusData?.resources?.domain_generation_id ?? sessionStatusData?.domain?.generation_id;
-  const reportGeneration = sizeFieldRes.status === "ready" && reportSummary?.status === "current" &&
-    reportSummary.mesh_generation_id === currentGeneration && asRecord(sizeFieldRes.data)?.object_id === objectId &&
+  const matchingReport = sizeFieldRes.status === "ready" && currentGeneration != null &&
+    reportSummary?.mesh_generation_id === currentGeneration && asRecord(sizeFieldRes.data)?.object_id === objectId &&
     asRecord(sizeFieldRes.data)?.revision === sessionStatusData?.resources?.mesh_revision &&
-    !("refreshError" in sizeFieldRes && sizeFieldRes.refreshError) ? currentGeneration : null;
+    !("refreshError" in sizeFieldRes && sizeFieldRes.refreshError);
+  const reportGeneration = matchingReport && reportSummary?.status === "current" ? currentGeneration : null;
+  const staleBinding = matchingReport && reportSummary?.status === "stale";
   const commandContext = useMemo(
     () =>
       createCommandContext("inspector", kernel, {
@@ -646,6 +655,15 @@ export function ObjectMeshInspectorSpecPanel({
       if ("error" in built) {
         throw new Error(built.error);
       }
+      const shell = readShellRecipe(built.request.config?.operations);
+      if (typeof shell === "string") throw Error(shell);
+      if (shell) {
+        if (sceneRevision == null || scene.status !== "ready") throw Error("Wait for the current CAD scene.");
+        if (automaticBodyActive) throw Error("Disable automatic sizing before applying a woodpile shell.");
+        const owner = scene.data?.objects?.find(obj => obj.id === objectId);
+        if (owner?.role !== "magnet") throw Error("A woodpile shell requires a magnetic body.");
+        if (!shellExtent(owner.geometry)) throw Error("A shell requires a Difference of two Woodpile stacks.");
+      }
       const localError = validateLocalMeshFields(built.request.config?.size_fields, objectId, scene.data?.objects);
       if (localError) throw new Error(localError);
       const localRules = readLocalMeshRules(built.request.config?.size_fields);
@@ -690,7 +708,7 @@ export function ObjectMeshInspectorSpecPanel({
           kernel.api.meshing,
           objectId,
           { ...wireRequest, expected_revision: expectedRevision,
-            ...(cad.length && sceneRevision != null ? { expected_scene_revision: sceneRevision } : {}) },
+            ...((cad.length || shell) && sceneRevision != null ? { expected_scene_revision: sceneRevision } : {}) },
           sessionScopeKey,
         );
       } catch (error) {
@@ -753,7 +771,10 @@ export function ObjectMeshInspectorSpecPanel({
         policyMutationToken,
       );
       setRestoredOverrides(undefined);
-      setStatusFeedback(null);
+      setStatusFeedback(shell || hasShellOperations(baseline.configText) ? {
+        tone: "info", reviewScript: true,
+        text: "Check Code before saving the workspace. If Python is out of sync, review your edits and use Sync Script from Scene.",
+      } : null);
       setPinned((previous) => previous?.key === policyKey
         ? { key: policyKey, resource: next, expectedRevision: next.revision }
         : previous);
@@ -937,6 +958,18 @@ export function ObjectMeshInspectorSpecPanel({
         ? "Switch Policy ownership to Custom object policy to edit per-object mesh parameters."
         : null;
     };
+    // Each policy row asks about the same immutable draft during render.
+    const shells = new WeakMap<ObjectMeshSpecDraft, boolean>();
+    const usesShell = (d: ObjectMeshSpecDraft) => {
+      const known = shells.get(d);
+      if (known !== undefined) return known;
+      const active = hasShellOperations(d.configText);
+      shells.set(d, active);
+      return active;
+    };
+    const conventionalOnly = (d: ObjectMeshSpecDraft) => usesShell(d)
+      ? "Woodpile shell uses its own sizing and meshing settings."
+      : customDisabled(d);
     const studyFdm = asRecord(asRecord(asRecord(scene.data)?.study)?.fdm);
     const authoredDefaultCell =
       Array.isArray(studyFdm?.default_cell) && studyFdm.default_cell.length >= 3
@@ -1090,6 +1123,12 @@ export function ObjectMeshInspectorSpecPanel({
             id: "restore-feedback",
             text: statusFeedback.text,
             tone: statusFeedback.tone,
+            ...(statusFeedback.reviewScript && {
+              quickFix: {
+                label: "Review Python",
+                onApply: () => { void kernel.commands.execute("workspace.script-view", commandContext); },
+              },
+            }),
           });
         }
         if (fdmMode && fdmGridMissing) {
@@ -1312,7 +1351,8 @@ export function ObjectMeshInspectorSpecPanel({
                   render: (context: { baseline: ObjectMeshSpecDraft; draft: ObjectMeshSpecDraft }) => (
                     <AutomaticMeshPreparationControl
                       bodyId={objectId}
-                      disabled={JSON.stringify(context.draft) !== JSON.stringify(context.baseline)}
+                      disabled={(!automaticBodyActive && usesShell(context.draft)) ||
+                        JSON.stringify(context.draft) !== JSON.stringify(context.baseline)}
                       scene={scene.data}
                       sessionScopeKey={sessionScopeKey}
                     />
@@ -1355,21 +1395,21 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "readonly",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "calibrateFor",
                   label: "Calibrate for",
                   options: MESH_SIZE_CALIBRATIONS,
                   type: "select",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "sizePreset",
                   label: "Size preset",
                   options: MESH_SIZE_PRESETS,
                   type: "select",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "sizeFactor",
                   label: "Preset size factor",
                   mono: true,
@@ -1430,7 +1470,7 @@ export function ObjectMeshInspectorSpecPanel({
                   units: LENGTH_UNITS,
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "maximumElementGrowthRate",
                   label: automaticLabel(
                     "maximumElementGrowthRate",
@@ -1444,7 +1484,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "curvatureFactor",
                   label: automaticLabel(
                     "curvatureFactor",
@@ -1458,7 +1498,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "sizeFromCurvature",
                   label: "Size from curvature",
                   mono: true,
@@ -1466,7 +1506,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "narrowRegions",
                   label: "Narrow regions",
                   mono: true,
@@ -1474,7 +1514,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "narrowRegionResolution",
                   label: automaticLabel(
                     "narrowRegionResolution",
@@ -1488,6 +1528,7 @@ export function ObjectMeshInspectorSpecPanel({
                 },
                 {
                   disabledReason: (d) =>
+                    usesShell(d) ? "Set quadratic geometry in the study." :
                     automaticBodyActive ? "Automatic sizing fixes Tet4 connectivity at order 1." : d.policyMode !== "custom"
                       ? "Switch to Custom object policy to edit connectivity order."
                       : d.meshStrategy === "swept_prism"
@@ -1512,7 +1553,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: true,
               icon: Layers,
               id: "sweep-strategy",
-              showWhen: () => !automaticBodyActive,
+              showWhen: d => !automaticBodyActive && !usesShell(d),
               modeTabId: "policy",
               rows: [
                 {
@@ -1574,7 +1615,7 @@ export function ObjectMeshInspectorSpecPanel({
               modeTabId: "policy",
               rows: [
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "algorithm2d",
                   label: "Gmsh 2D algorithm",
                   mono: true,
@@ -1582,7 +1623,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "algorithm3d",
                   label: automaticLabel(
                     "algorithm3d",
@@ -1595,7 +1636,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "smoothingSteps",
                   label: "Smoothing steps",
                   mono: true,
@@ -1603,7 +1644,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "optimize",
                   label: automaticLabel(
                     "optimize",
@@ -1620,7 +1661,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "select",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "optimizeIterations",
                   label: automaticLabel(
                     "optimizeIterations",
@@ -1633,7 +1674,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "computeQuality",
                   label: "Compute quality",
                   options: [
@@ -1644,7 +1685,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "select",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "perElementQuality",
                   label: "Per-element quality",
                   options: [
@@ -1655,7 +1696,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "select",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerCount",
                   label: "Boundary-layer count",
                   mono: true,
@@ -1664,7 +1705,7 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   allowEmpty: true,
                   defaultDisplayUnit: "nm",
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerThickness",
                   label: "Boundary-layer thickness",
                   min: 0,
@@ -1674,14 +1715,14 @@ export function ObjectMeshInspectorSpecPanel({
                   units: LENGTH_UNITS,
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerStretching",
                   label: "Boundary-layer stretching",
                   mono: true,
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerTargetSurfaceTags",
                   label: "Boundary-layer surface tags",
                   mono: true,
@@ -1689,7 +1730,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerTargetCurveTags",
                   label: "Boundary-layer curve tags",
                   mono: true,
@@ -1697,7 +1738,7 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerTargetSurfaceSelectors",
                   label: "Boundary-layer surface selectors (JSON)",
                   multiline: true,
@@ -1706,7 +1747,7 @@ export function ObjectMeshInspectorSpecPanel({
                   wide: true,
                 },
                 {
-                  disabledReason: customDisabled,
+                  disabledReason: conventionalOnly,
                   key: "boundaryLayerTargetCurveSelectors",
                   label: "Boundary-layer curve selectors (JSON)",
                   multiline: true,
@@ -1750,10 +1791,39 @@ export function ObjectMeshInspectorSpecPanel({
                     )}
                     <div className="mb-2 space-y-1 break-words text-xs tabular-nums">
                       <p>{savedFieldsText}</p>
-                      <p>Object build report · {fieldReportText}</p>
+                      {!usesShell(ctx.draft) && <p>Object build report · {fieldReportText}</p>}
                     </div>
+                    {sceneObject?.role === "magnet" && <WoodpileShellEditor
+                      key={"shell-" + policyKey}
+                      objectId={objectId}
+                      geometry={geometryRec}
+                      publication={{
+                        session: previewSession, binding: staleBinding ? "stale" : reportGeneration ? "current" : "unreported",
+                        sceneRevision, generation: currentGeneration, meshRevision: sessionStatusData?.resources?.mesh_revision,
+                        saved: ctx.draft.configText === ctx.baseline.configText && conflict === null &&
+                          ctx.draft.policyMode === "custom" && ctx.baseline.policyMode === "custom",
+                      }}
+                      configText={ctx.draft.configText}
+                      custom={ctx.draft.policyMode === "custom"}
+                      onIncompatibleRequest={pendingEdit ? () => {
+                        setRuleEdit(null);
+                        setStatusFeedback({ tone: "warn", text: "This shell uses ordered refinement regions. Remove the profile before adding conventional size fields." });
+                      } : undefined}
+                      disabled={automaticBodyActive || (policyRes.status !== "ready" && !draftBase)}
+                      onChange={configText => {
+                        if (usesShell(ctx.draft) && hasShellOperations(configText) && ctx.draft.policyMode === "custom") {
+                          // Only ordered operations changed. Project sizes on Apply
+                          // instead of staging auxiliary sync flags as user edits.
+                          ctx.patchDraft({ configText });
+                        } else {
+                          ctx.setField("configText", configText);
+                          ctx.patchDraft({ present: true, policyMode: "custom" });
+                        }
+                      }}
+                    />}
                     {cadReferenceOnly ? <CadReferencePreview objectId={objectId} sceneRevision={sceneRevision}
-                      onOpened={pendingEdit ? () => setRuleEdit(null) : undefined} /> : <LocalRuleEditor
+                      onOpened={pendingEdit ? () => setRuleEdit(null) : undefined} /> :
+                      usesShell(ctx.draft) ? null : <LocalRuleEditor
                       key={JSON.stringify([sessionScopeKey, objectId])}
                       configText={ctx.draft.configText}
                       custom={ctx.draft.policyMode === "custom"}
@@ -1788,6 +1858,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: true,
               icon: Ruler,
               id: "interface-transition",
+              showWhen: d => !usesShell(d),
               modeTabId: "refinement",
               rows: [
                 {
@@ -1837,6 +1908,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: true,
               icon: Activity,
               id: "core-relaxation",
+              showWhen: d => !usesShell(d),
               modeTabId: "refinement",
               rows: [
                 {
@@ -1928,6 +2000,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: false,
               icon: Box,
               id: "manual-box-field",
+              showWhen: d => !usesShell(d),
               modeTabId: "refinement",
               rows: [
                 {
@@ -2020,6 +2093,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: false,
               icon: SlidersHorizontal,
               id: "edge-corner-refinement",
+              showWhen: d => !usesShell(d),
               modeTabId: "refinement",
               rows: [
                 {
@@ -2247,9 +2321,13 @@ export function ObjectMeshInspectorSpecPanel({
     persistObjectPolicy,
     draftBase,
     pendingEdit,
+    previewSession,
     cadReferenceOnly,
+    currentGeneration,
+    sessionStatusData?.resources?.mesh_revision,
     sceneRevision,
     reportGeneration,
+    staleBinding,
     latest,
     policyRes.status,
     qualityRes.data,

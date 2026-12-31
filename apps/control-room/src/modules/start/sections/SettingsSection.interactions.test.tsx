@@ -4,11 +4,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { ThemeProvider } from "@/design/theme/ThemeProvider";
+import { HOME_PAGES } from "@/kernel/layout/homePages";
+import { homeView } from "@/kernel/layout/homeView";
 
 import type { RecentIndexController } from "../model/useRecentIndex";
 
 import { SettingsSection } from "./SettingsSection";
-import { openSettingsPage } from "./SettingsSection.navigation";
 import { homeAppearance } from "./SettingsSection.preferences";
 
 vi.mock("./ExecutionProfilesSettings", () => ({ ExecutionProfilesSettings: () => null }));
@@ -28,7 +29,7 @@ let host: HTMLDivElement;
 
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  openSettingsPage("appearance");
+  homeView.setSection("settings");
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -48,6 +49,7 @@ afterEach(async () => {
   host.remove();
   localStorage.clear();
   homeAppearance.resetForTests();
+  homeView.resetForTests();
   vi.unstubAllGlobals();
 });
 
@@ -69,6 +71,20 @@ async function editName(value: string) {
   return input;
 }
 
+it("updates the active settings panel from the shared route and records explicit first-page clicks", async () => {
+  const picker = host.querySelector<HTMLSelectElement>('select[aria-label="Settings section"]')!;
+  expect(Array.from(picker.options, (option) => option.value)).toEqual(HOME_PAGES.settings);
+  expect(picker.value).toBe("appearance");
+  expect(homeView.getSnapshot().page).toBeNull();
+  await navigate("Appearance");
+  expect(homeView.getSnapshot().page).toBe("appearance");
+  await act(async () => homeView.setPage("diagnostics"));
+  expect(picker.value).toBe("diagnostics");
+  expect(host.querySelector('pre[aria-label="Diagnostics preview"]')).not.toBeNull();
+  await act(async () => homeView.setPage(null));
+  expect(picker.value).toBe("appearance");
+});
+
 it("keeps local author edits across narrow and wide navigation and only saves on submission", async () => {
   await navigate("Author profile");
   const author = host.querySelector<HTMLFormElement>('form[aria-label="Author profile"]')!;
@@ -81,6 +97,7 @@ it("keeps local author edits across narrow and wide navigation and only saves on
     picker.value = "author";
     picker.dispatchEvent(new Event("change", { bubbles: true }));
   });
+  expect(homeView.getSnapshot().page).toBe("author");
   expect(input.value).toBe("Local author");
   await act(async () => author.requestSubmit());
   expect(homeAppearance.getSnapshot().author.name).toBe("Local author");

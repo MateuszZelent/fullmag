@@ -15,6 +15,7 @@ export {
   type PlanarTextureOverlayProps,
 } from "./components/PlanarTextureOverlay";
 export { fieldMapManifest } from "./manifest";
+export { usePlanarSamplingState } from "./hooks/usePlanarSamplingState";
 export {
   fieldMapDisplayStore,
   useFieldMapDisplayOptions,

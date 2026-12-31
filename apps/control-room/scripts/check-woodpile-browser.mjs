@@ -19,6 +19,7 @@ async function hashes() {
     stage_recovery: sha(await readFile(new URL("./lib/stage-recovery-browser.mjs", import.meta.url))),
     request_budget: sha(await readFile(new URL("./lib/inspector-request-budget.mjs", import.meta.url))),
     microlab_fixture: sha(await readFile(new URL("./lib/microlab-device-fixture.mjs", import.meta.url))),
+    workspace_navigation: sha(await readFile(new URL("./lib/workspace-navigation-browser.mjs", import.meta.url))),
     session_errors: sha(await readFile(new URL("./lib/session-error-history-fixture.mjs", import.meta.url))),
     commit_trace: sha(await readFile(new URL("./lib/inspector-commit-trace.mjs", import.meta.url))),
   };
@@ -203,6 +204,12 @@ async function openMesh(ownerId = objectId) {
   return page.locator(".fm-inspector");
 }
 
+// Both fixture names are already canonical slugs. The ID disambiguates other sessions on this origin.
+function fixtureDocument(session) {
+  assert(typeof session.session_id === "string" && session.session_id.length > 0);
+  return new URL("/session/" + encodeURIComponent(session.session_id) + "~" + session.name + "/3dview", proxy.origin);
+}
+
 // The optional second fixture is read-only. Never apply or build in the presentation tab.
 async function previewNickel() {
   const name = "woodpile_ni_cad_28";
@@ -235,7 +242,39 @@ async function previewNickel() {
   assert.equal(rule.target.include.length, 4);
   assert.equal(rule.target.thickness, 20e-9);
   phase = "Ni reference Edge preview";
-  await page.goto(new URL("/session/" + name, proxy.origin).href, { waitUntil: "domcontentloaded", timeout: budget() });
+  const nickel = fixtureDocument(session);
+  await page.addInitScript((target) => {
+    if (location.href !== target) return;
+    // Inspect the actual SI positions uploaded by Three.js. The saved scene
+    // alone cannot reveal a renderer that collapses Translate.by to z = 0.
+    const expected = new Set();
+    [-1236, -886, -529, -179, 179, 529, 886, 1236].forEach((z, layer) => {
+      for (const offset of layer % 4 < 2 ? [-1500, -500, 500, 1500] : [-1000, 0, 1000]) {
+        for (const end of [-2155, 2155]) {
+          expected.add((layer % 2 ? [end, offset, z] : [offset, end, z]).join(","));
+        }
+      }
+    });
+    const proto = WebGL2RenderingContext.prototype;
+    const upload = proto.bufferData;
+    proto.bufferData = function (...args) {
+      const result = upload.apply(this, args);
+      const data = args[1];
+      if (args[0] === this.ARRAY_BUFFER && data instanceof Float32Array && data.length % 3 === 0) {
+        const found = new Set();
+        for (let i = 0; i < data.length; i += 3) {
+          const x = Math.round(data[i] * 1e9), y = Math.round(data[i + 1] * 1e9);
+          if (Math.max(Math.abs(x), Math.abs(y)) !== 2155) continue;
+          const key = [x, y, Math.round(data[i + 2] * 1e9)].join(",");
+          if (expected.has(key)) found.add(key);
+        }
+        window.__niRenderedTips = Math.max(window.__niRenderedTips || 0, found.size);
+        if (found.size === expected.size) proto.bufferData = upload;
+      }
+      return result;
+    };
+  }, nickel.href);
+  await page.goto(nickel.href, { waitUntil: "domcontentloaded", timeout: budget() });
   await openMesh("woodpile-ni");
   phase = "Ni reference rendered end points";
   await page.waitForFunction(() => window.__niRenderedTips === 56, null, { timeout: Math.min(45_000, budget()) });
@@ -340,45 +379,16 @@ async function run() {
   await page.addInitScript(() => {
     if (!localStorage.getItem("fullmag.control-room.theme")) localStorage.setItem("fullmag.control-room.theme", "dark");
     window.__FULLMAG_CONFIG__ = { ...window.__FULLMAG_CONFIG__, enableAuditHooks: true };
-    if (location.pathname !== "/session/woodpile_ni_cad_28") return;
-    // Inspect the actual SI positions uploaded by Three.js. The saved scene
-    // alone cannot reveal a renderer that collapses Translate.by to z = 0.
-    const expected = new Set();
-    [-1236, -886, -529, -179, 179, 529, 886, 1236].forEach((z, layer) => {
-      for (const offset of layer % 4 < 2 ? [-1500, -500, 500, 1500] : [-1000, 0, 1000]) {
-        for (const end of [-2155, 2155]) {
-          expected.add((layer % 2 ? [end, offset, z] : [offset, end, z]).join(","));
-        }
-      }
-    });
-    const proto = WebGL2RenderingContext.prototype;
-    const upload = proto.bufferData;
-    proto.bufferData = function (...args) {
-      const result = upload.apply(this, args);
-      const data = args[1];
-      if (args[0] === this.ARRAY_BUFFER && data instanceof Float32Array && data.length % 3 === 0) {
-        const found = new Set();
-        for (let i = 0; i < data.length; i += 3) {
-          const x = Math.round(data[i] * 1e9), y = Math.round(data[i + 1] * 1e9);
-          if (Math.max(Math.abs(x), Math.abs(y)) !== 2155) continue;
-          const key = [x, y, Math.round(data[i + 2] * 1e9)].join(",");
-          if (expected.has(key)) found.add(key);
-        }
-        window.__niRenderedTips = Math.max(window.__niRenderedTips || 0, found.size);
-        if (found.size === expected.size) proto.bufferData = upload;
-      }
-      return result;
-    };
   });
   phase = "waiting session";
-  await page.goto(new URL("/session/woodpile_mesh_qa", proxy.origin).href,
-    { waitUntil: "domcontentloaded", timeout: Math.min(100_000, budget()) });
   result.session = await fixture();
+  const coupon = fixtureDocument(result.session);
+  await page.goto(coupon.href, { waitUntil: "domcontentloaded", timeout: Math.min(100_000, budget()) });
+  assert.deepEqual(await fixture(), result.session);
   await previewNickel();
   if (result.nickel) {
     phase = "return to coupon";
-    await page.goto(new URL("/session/woodpile_mesh_qa", proxy.origin).href,
-      { waitUntil: "domcontentloaded", timeout: budget() });
+    await page.goto(coupon.href, { waitUntil: "domcontentloaded", timeout: budget() });
     assert.deepEqual(await fixture(), result.session);
   }
   const scene = await get(root + "/model/scene");

@@ -134,6 +134,14 @@ Inspector fields show:
 
 No frontend-only naming for canonical physics concepts.
 
+The Relax stage offers named torque thresholds next to the editable value:
+Light (1e-5 T), Medium (1e-6 T, the default shared with Python), Strong
+(1e-7 T), Very strong (0.003 A/m) and Custom. The preset is derived from the
+value. Only the number in A/m is stored, so existing studies keep their
+threshold and show Custom when it matches no preset. Presets never change the
+step limit or the energy tolerance. Hysteresis settle steps keep their own
+default of 1e-4 A/m.
+
 ## 6. Panel Composition
 
 Panel files stay small:

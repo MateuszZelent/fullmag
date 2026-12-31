@@ -2,6 +2,10 @@
 export const openApiV2PathLiterals = [
   "/v2/",
   "/v2/analysis/persistence/sidecar",
+  "/v2/analysis/postprocessing/fdm-bloch/jobs",
+  "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}",
+  "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/cancel",
+  "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/modes/{sample_index}/{mode_index}",
   "/v2/analysis/postprocessing/trajectories/fem-mode",
   "/v2/analysis/postprocessing/trajectories/frame",
   "/v2/analysis/postprocessing/trajectories/inspect",

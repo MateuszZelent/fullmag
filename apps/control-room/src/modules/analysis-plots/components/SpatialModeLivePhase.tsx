@@ -6,6 +6,7 @@ import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/Anal
 import type { StandaloneField3DGeometry } from "@/modules/viewport-3d/public";
 import {
   computeModeScalarField,
+  prepareModePhasor,
   rotateComplexVectorsByPhasor,
   type ComplexModeSlice2D,
   type ModeComponentSelector,
@@ -152,6 +153,7 @@ export interface SpatialModePlanarInputs {
 export function LivePhasePlanarField({
   children,
   clock,
+  includeWorldVectors = true,
   m0Dir = DEFAULT_M0_DIR,
   projection,
   range,
@@ -163,6 +165,7 @@ export function LivePhasePlanarField({
     range: SpatialModeViewerRangeProps,
   ) => ReactNode;
   readonly clock: AnalysisFieldOverlayPhaseClock;
+  readonly includeWorldVectors?: boolean;
   readonly m0Dir?: readonly [number, number, number];
   readonly projection: SpatialModeProjection;
   readonly range: SpatialModeRangeSelection;
@@ -181,8 +184,27 @@ export function LivePhasePlanarField({
     }),
     [slice],
   );
+  const phasor = useMemo(
+    () => projection.representation === "phasor"
+      ? prepareModePhasor(slice.vector, m0Dir, {
+          component: projection.component,
+          phasorConvention: projection.phasorConvention,
+        })
+      : null,
+    [m0Dir, projection, slice],
+  );
   const phaseInputs = useMemo(() => {
     const phasorConvention = projection.phasorConvention ?? "exp_minus_i_omega_t";
+    const worldVectors = includeWorldVectors && !projection.isScalarQuantity
+      ? rotateComplexVectorsByPhasor(slice.vector, slice.nu * slice.nv, phaseRad, phasorConvention)
+      : null;
+    if (phasor) {
+      return {
+        phasorEnvelopeMax: phasor.componentMaxAmplitude,
+        scalar: phasor.sample(phaseRad),
+        worldVectors,
+      };
+    }
     const scalarField = computeModeScalarField(
       slice.vector,
       projection.representation,
@@ -193,16 +215,9 @@ export function LivePhasePlanarField({
     return {
       phasorEnvelopeMax: scalarField.componentMaxAmplitude,
       scalar: Float32Array.from(scalarField.values),
-      worldVectors: projection.isScalarQuantity
-        ? null
-        : rotateComplexVectorsByPhasor(
-            slice.vector,
-            slice.nu * slice.nv,
-            phaseRad,
-            phasorConvention,
-          ),
+      worldVectors,
     };
-  }, [m0Dir, phaseRad, projection, slice]);
+  }, [includeWorldVectors, m0Dir, phaseRad, phasor, projection, slice]);
   const viewerRangeProps = useViewerRangeProps(
     projection.representation,
     range,

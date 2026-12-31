@@ -36,6 +36,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/analysis/postprocessing/fdm-bloch/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_postprocessing_fdm_bloch_jobs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_postprocessing_fdm_bloch_jobs_job_id_cancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/modes/{sample_index}/{mode_index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id_modes_sample_index_mode_index"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/analysis/postprocessing/trajectories/fem-mode": {
         parameters: {
             query?: never;
@@ -16038,6 +16102,62 @@ export interface components {
         };
         /** @enum {string} */
         FailurePolicy: "continue_independent" | "stop_on_first_error";
+        FdmBlochJob: {
+            job_id: string;
+            message: string;
+            result?: null | components["schemas"]["FdmBlochResult"];
+            state: components["schemas"]["FdmBlochState"];
+        };
+        FdmBlochMode: {
+            branch_id: string;
+            /** Format: double */
+            frequency_hz: number;
+            /** Format: int32 */
+            mode_index: number;
+            /** Format: double */
+            overlap: number;
+            quantity_id: string;
+            /** Format: double */
+            residual: number;
+        };
+        FdmBlochRequest: {
+            /**
+             * Format: int32
+             * @description Lowest positive frequencies per point, up to 256 modes across the path.
+             * @default 4
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Number of intervals on each path segment.
+             * @default 2
+             */
+            intervals: number;
+            /** @description Absolute server path of a completed Fullmag FDM equilibrium Zarr bundle. */
+            path: string;
+            route: components["schemas"]["FdmBlochRoute"];
+        };
+        FdmBlochResult: {
+            cell_m: number[];
+            grid: number[];
+            m0_dir: number[];
+            /** Format: double */
+            max_residual: number;
+            samples: components["schemas"]["FdmBlochSample"][];
+            source_hash: string;
+        };
+        /** @enum {string} */
+        FdmBlochRoute: "GXMYG" | "GX" | "GY" | "GXMG" | "G";
+        FdmBlochSample: {
+            k_vector_rad_per_m: number[];
+            label: string;
+            modes: components["schemas"]["FdmBlochMode"][];
+            sample_id: string;
+            /** Format: int32 */
+            sample_index: number;
+        };
+        /** @enum {string} */
+        FdmBlochState: "running" | "succeeded" | "failed" | "cancelled";
         FdmCommonTransformLayoutResource: {
             cell_size: number[];
             fft_shape: number[];
@@ -30997,10 +31117,12 @@ export interface components {
             recursive?: boolean;
         };
         WorkspaceRoots: {
+            revision: string;
             roots: components["schemas"]["WorkspaceRoot"][];
             source: components["schemas"]["WorkspaceRootsSource"];
         };
         WorkspaceRootsRequest: {
+            expected_revision: string;
             roots: components["schemas"]["WorkspaceRoot"][];
         };
         /** @enum {string} */
@@ -31197,6 +31319,232 @@ export interface operations {
             };
             /** @description Folder is read-only, outside data_root, or not writable */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_analysis_postprocessing_fdm_bloch_jobs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FdmBlochRequest"];
+            };
+        };
+        responses: {
+            /** @description CPU FP64 Bloch eigensolve started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FdmBlochJob"];
+                };
+            };
+            /** @description Invalid path, sample count or mode count */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Disallowed source or destination */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid request body */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A Bloch worker is already running */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current job or completed manifest */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FdmBlochJob"];
+                };
+            };
+            /** @description Invalid job identifier */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unknown job */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_analysis_postprocessing_fdm_bloch_jobs_job_id_cancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled or already terminal job */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FdmBlochJob"];
+                };
+            };
+            /** @description Invalid job identifier */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unknown job */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id_modes_sample_index_mode_index: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-None-Match"?: string | null;
+            };
+            path: {
+                job_id: string;
+                /** @description Zero-based path sample */
+                sample_index: number;
+                /** @description Zero-based mode within the sample */
+                mode_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description FMVP v2, f64, ReX ImX ReY ImY ReZ ImZ per cell */
+            200: {
+                headers: {
+                    /** @description SHA-256 of FMVP body */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Unchanged mode */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid identifier or indices */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No published mode at this index */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid stored mode or manifest */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -37016,7 +37364,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description The shared profile changed since it was read */
+            /** @description The shared profile changed or disabling remember requires explicitly forgetting the saved login */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -37406,6 +37754,29 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    allocation: {
+                        /** @enum {string} */
+                        fabric: "infiniband_required";
+                        memory_mib_per_node: number;
+                        nodes: number;
+                        ranks_per_node: number;
+                        /** @enum {string} */
+                        schema: "fullmag.microlab.cpu_mpi.v1";
+                        threads_per_rank: number;
+                    };
+                    /** @description One except for independent workers in pool mode. */
+                    max_workers?: number;
+                    /** @enum {string} */
+                    mode: "pcss_runner" | "pcss_per_compute" | "pcss_reserved" | "headless" | "remote-controlled" | "remote" | "pool";
+                    /** @enum {integer} */
+                    num_gpus?: 0;
+                    /** @enum {string} */
+                    operation: "plan_cpu_mpi";
+                    /** @enum {string} */
+                    partition: "standard" | "proxima-cpu";
+                    /** @description Only a personal Shared Runner can omit the project. */
+                    project_id?: number | null;
+                } | {
                     /** @enum {string} */
                     operation: "catalog";
                 } | {
@@ -37467,6 +37838,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        allocation: {
+                            /** @enum {string} */
+                            fabric: "infiniband_required";
+                            memory_mib_per_node: number;
+                            nodes: number;
+                            ranks_per_node: number;
+                            /** @enum {string} */
+                            schema: "fullmag.microlab.cpu_mpi.v1";
+                            threads_per_rank: number;
+                        };
+                        allocation_sha256: string;
+                        budget: {
+                            allocated_cpus: number;
+                            allocated_cpus_per_node: number;
+                            concurrent_nodes: number;
+                            memory_mib: number;
+                            ranks: number;
+                            slurm_cpus_per_task: number;
+                            solver_cpus: number;
+                        };
+                        /** @enum {boolean} */
+                        can_submit: false;
+                        /** @description One except for independent workers in pool mode. */
+                        max_workers: number;
+                        /** @enum {string} */
+                        mode: "pcss_runner" | "pcss_per_compute" | "pcss_reserved" | "headless" | "remote-controlled" | "remote" | "pool";
+                        /** @enum {string} */
+                        operation: "plan_cpu_mpi";
+                        /** @enum {string} */
+                        partition: "standard" | "proxima-cpu";
+                        /** @description Only a personal Shared Runner can omit the project. */
+                        project_id: number | null;
+                        reasons: "MPI_RUNTIME_UNQUALIFIED"[];
+                    } | {
                         activity?: {
                             created_at: string | null;
                             error_code: string | null;
@@ -38638,7 +39043,7 @@ export interface operations {
                 "application/json": {
                     /** Format: password */
                     cli_token: string;
-                    /** @description Encrypt and store the CLI token in the shared Windows-user profile for 1-click and automatic local resumption. False clears any older saved token. */
+                    /** @description Save this login on the host. False or omitted requests a temporary session. In the trusted local UI this returns 409 if a login is already saved. Forget the saved login explicitly first. */
                     remember_on_host?: boolean;
                 } | {
                     /** @enum {boolean} */
@@ -38699,6 +39104,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description A saved login prevents a temporary session, or the shared profile changed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Rate limit reached */
             429: {
@@ -85445,7 +85859,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The database is read-only (newer schema) */
+            /** @description Indexed locations changed or the database is read-only */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -89,6 +89,31 @@ siatkę i pokazujemy jej nieaktualność względem zapisanych parametrów.
 Powtórne użycie prostej siatki w Compute wymaga potwierdzenia tożsamości
 wejść. Dla złożonych selekcji wymagana jest pełna ścieżka realizacji.
 
+## Siatka wskazana przez study.domain_mesh
+
+Jeżeli skrypt przypisuje domenę FEM do archiwum `.fullmag-mesh` przez
+`study.domain_mesh(..., region_markers=...)`, Build All ma pokazać tę siatkę.
+Źródło jest częścią tożsamości wejścia. Przycisk sprawdza właścicieli markerów,
+ogranicza odczyt do katalogu skryptu i jego podkatalogów, a do weryfikacji
+archiwum używa tego samego czytnika co Compute. Dodatkowe przypięcie przez
+`fem_domain_mesh` wymaga zgodności ścieżki i SHA-256. Brak pliku, rozbieżność
+markerów, sprzeczny rząd geometrii lub nieobsługiwany format kończy operację
+komunikatem. W takim przypadku nie wolno rozpocząć generacji z CAD.
+
+Build publikuje topologię, statystyki, SHA-256 odczytanej wersji archiwum
+i identyfikator topologii źródłowej. Dla jednego obiektu w powietrzu zachowuje
+wspólne węzły na granicy z powietrzem, znaczniki komórek i punkty P2.
+Pakowanie kilku obiektów na potrzeby widoku może powielić węzły styku.
+Gdy skrypt pomija tablicę markerów regionów obiektu, Build pobiera ją
+z archiwum i sprawdza właścicieli w scenie. Projekcja dla viewportu wiąże
+nazwy geometrii z identyfikatorami obiektów. Oryginalny skrypt i tablice
+markerów pozostają źródłem dla Compute. Import nie wymaga celu `h_max`,
+nie realizuje reguł zagęszczania i nie tworzy kopii na potrzeby późniejszej
+generacji z CAD. Po wymianie pliku pod tą samą nazwą trzeba ponowić Build
+i porównać skrót wejścia w historii. Zmiana ścieżki w skrypcie zmienia
+rewizję siatki. Próba lokalnego zagęszczenia według jakości ma się zakończyć
+przed zapisaniem reguły. Widok CAD przed publikacją nie potwierdza stanu FEM.
+
 ## Konsekwencje
 
 - Scenariusz z audytu nie wymaga fizyki do zbudowania i oceny siatki,

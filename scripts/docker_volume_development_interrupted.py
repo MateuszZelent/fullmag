@@ -1006,6 +1006,12 @@ def validate_starting_storage(state, document, r, original):
     return certificate
 
 
+def _interrupted_request_path(attempt, sha):
+    require(isinstance(attempt, str) and TOKEN.fullmatch(attempt)
+            and isinstance(sha, str) and SHA.fullmatch(sha), "Invalid interruption request pin")
+    return f"verification/development-interrupted/{attempt}/{sha}/request.json"
+
+
 def fresh_starting_services_certificate(control, previous, document, actual, state):
     """Authorize archival only from the exact failure-only terminal and its request."""
     proof = previous.get("reconciliation", {})
@@ -1015,7 +1021,10 @@ def fresh_starting_services_certificate(control, previous, document, actual, sta
             and isinstance(sha, str) and SHA.fullmatch(sha),
             "Fresh recovery requires a reconciled interrupted development")
     root = "development/attempts/" + previous["attempt"]
-    request_raw = read_raw(control, "verification/development-interrupted/" + sha + "/request.json")
+    request_raw = read_raw(control, _interrupted_request_path(previous["attempt"], sha), optional=True)
+    if request_raw is None:
+        # Legacy requests were addressed by digest alone. Never retry a malformed scoped record.
+        request_raw = read_raw(control, "verification/development-interrupted/" + sha + "/request.json")
     original_raw = read_raw(control, root + "/unknown-receipt.json")
     require(digest(request_raw) == sha, "Interrupted development request changed")
     r = json.loads(request_raw)
@@ -1953,7 +1962,7 @@ def build_interrupted_request(control, source, attempt):
     observe(control, source, r)
 
     payload = canonical(r) + b"\n"
-    path = "verification/development-interrupted/" + attempt + "/" + digest(payload) + "/request.json"
+    path = _interrupted_request_path(attempt, digest(payload))
     write_immutable(control, path, payload)
     return {"state": "request-pinned", "request": path, "request_sha256": digest(payload),
             "opis": "Zapisano żądanie w wolumenie control; bez zmian receiptów, active, owner ani runtime"}

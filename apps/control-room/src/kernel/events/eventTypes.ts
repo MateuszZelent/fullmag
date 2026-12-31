@@ -1,4 +1,5 @@
 import type { CadAction, CadCatalog, CadTarget } from "@/shared/domain/mesh/cadSelection";
+import type { ShellZones } from "@/shared/domain/mesh/woodpileShell";
 import type { LocalMeshEdit, LocalMeshRule, MeshVector } from "@/shared/domain/mesh/localRules";
 import type {
   RuntimeCommandPrecondition,
@@ -143,7 +144,13 @@ export interface KernelEventMap {
   "mesh:cad-pick": {
     objectId: string; ruleId: string; revision: number; entityId: string; action: CadAction; ambiguous?: boolean;
   };
-  "mesh:local-rule-preview": { objectId: string; rule: LocalMeshRule | null; editing?: boolean; rules?: LocalMeshRule[]; background?: number | null };
+  "mesh:local-rule-preview-requested": { session: string };
+  "mesh:local-rule-preview": {
+    session?: string; objectId: string; rule: LocalMeshRule | null; editing?: boolean; rules?: LocalMeshRule[];
+    background?: number | null;
+    /** Null keeps shell measurements available without a region preview. */
+    shellZones?: ShellZones | null;
+  };
   "mesh:local-rule-edit": LocalMeshEdit & { objectId: string };
   "mesh:local-rule-editor-ready": { objectId: string };
   "mesh:build-history-editor-ready": { target: string };
