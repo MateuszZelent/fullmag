@@ -180,6 +180,7 @@ EOF
 )"
 fi
 
+podman_desktop_resolve_source_identity "$SOURCE_ROOT"
 RUN_ARGS=(
   "${PODMAN_CMD[@]}" run --rm
   -v "${SOURCE_ROOT}:/src-ro:ro"
@@ -190,6 +191,9 @@ RUN_ARGS=(
   -e "CARGO_TARGET_DIR=${PODMAN_DESKTOP_CONTAINER_TARGET_DIR}"
   -e "RUSTUP_TOOLCHAIN=stable"
 )
+if [[ ${#PODMAN_DESKTOP_SOURCE_IDENTITY_ENV_ARGS[@]} -gt 0 ]]; then
+  RUN_ARGS+=("${PODMAN_DESKTOP_SOURCE_IDENTITY_ENV_ARGS[@]}")
+fi
 if [[ "$SKIP_FRONTEND" == "0" ]]; then
   RUN_ARGS+=(
     -v "${PODMAN_DESKTOP_PNPM_VOLUME}:${PODMAN_DESKTOP_CONTAINER_PNPM_STORE}:rw"

@@ -5,14 +5,17 @@ cleanly on bare WSL/Linux hosts.
 """
 from __future__ import annotations
 
+import http.server
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
 
 
@@ -28,12 +31,14 @@ PODMAN_SCRIPTS = (
     SCRIPTS_DIR / "build_desktop_linux_podman.sh",
     SCRIPTS_DIR / "test_desktop_linux_podman.sh",
     SCRIPTS_DIR / "build_installer_linux_podman.sh",
+    SCRIPTS_DIR / "run_desktop_linux_podman.sh",
 )
 
 ENTRYPOINT_SCRIPTS = (
     SCRIPTS_DIR / "build_desktop_linux_podman.sh",
     SCRIPTS_DIR / "test_desktop_linux_podman.sh",
     SCRIPTS_DIR / "build_installer_linux_podman.sh",
+    SCRIPTS_DIR / "run_desktop_linux_podman.sh",
 )
 
 
@@ -68,7 +73,18 @@ def _clean_env(bin_dir: Path, **overrides: str) -> dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("FULLMAG_PODMAN", "FULLMAG_LINUX_DESKTOP", "DOCKER_", "CONTAINER_HOST"))
+        if not k.startswith(
+            (
+                "FULLMAG_PODMAN",
+                "FULLMAG_LINUX_DESKTOP",
+                "FULLMAG_FRONTEND_PORT",
+                "FULLMAG_API_BASE",
+                "FULLMAG_LAUNCH_INTENT",
+                "FULLMAG_SOURCE_",
+                "DOCKER_",
+                "CONTAINER_HOST",
+            )
+        )
     }
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
     env.update(overrides)
@@ -625,6 +641,7 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
             ("build-desktop-linux-podman", "./scripts/build_desktop_linux_podman.sh"),
             ("test-desktop-linux-podman", "./scripts/test_desktop_linux_podman.sh"),
             ("diag-desktop-linux-podman", "./scripts/test_desktop_linux_podman.sh"),
+            ("run-desktop-linux-podman", "./scripts/run_desktop_linux_podman.sh"),
             ("build-installer-linux-podman", "./scripts/build_installer_linux_podman.sh"),
         ):
             self.assertRegex(justfile, rf"(?m)^\[positional-arguments\]\n{re.escape(recipe)}\b")
@@ -692,12 +709,566 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         self.assertEqual(spaced_build.returncode, 0, spaced_build.stderr)
         self.assertIn(f"output_dir={spaced_out.resolve()}", spaced_build.stdout)
 
-        # 4. Neither `<repo>/target` nor `<repo>/.fullmag` may be created by Podman desktop recipes.
+        # 4. `just run-desktop-linux-podman` forwards flags and spaces cleanly without creating repo links.
+        spaced_run = subprocess.run(
+            [
+                "just",
+                "-f",
+                str(JUSTFILE),
+                "-d",
+                str(ROOT),
+                "run-desktop-linux-podman",
+                "--standalone",
+                "--detach",
+                "--output-dir",
+                str(spaced_out),
+                "--dry-run",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(spaced_run.returncode, 0, spaced_run.stderr)
+        self.assertIn(f"run_dir={spaced_out.resolve()}", spaced_run.stdout)
+        self.assertIn("--target gui-diag", spaced_run.stdout)
+        self.assertIn("dbus-run-session", spaced_run.stdout)
+
+        # 5. `just run-desktop-linux-podman` rejects duplicate `--source-root`.
+        fake = _create_fake_source_repo(self.tmp / "just-dup-src")
+        dup_src = subprocess.run(
+            [
+                "just",
+                "-f",
+                str(JUSTFILE),
+                "-d",
+                str(ROOT),
+                "run-desktop-linux-podman",
+                "--source-root",
+                str(fake),
+                "--dry-run",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(dup_src.returncode, 0)
+        self.assertIn("--source-root", dup_src.stderr)
+
+        # 6. Neither `<repo>/target` nor `<repo>/.fullmag` may be created by Podman desktop recipes.
         if not had_target:
             self.assertFalse((ROOT / "target").exists() or (ROOT / "target").is_symlink())
         if not had_fullmag:
             self.assertFalse((ROOT / ".fullmag").exists() or (ROOT / ".fullmag").is_symlink())
         self.assertFalse(self.podman_log.exists())
+
+    def _split_run_dry_run_sections(self, stdout: str) -> tuple[str, str]:
+        build_marker = "[dry-run] build container command:\n"
+        gui_marker = "[dry-run] gui container command:\n"
+        self.assertIn(gui_marker, stdout)
+        before_gui, gui_cmd = stdout.split(gui_marker, 1)
+        if build_marker in before_gui:
+            _, build_cmd = before_gui.split(build_marker, 1)
+        else:
+            build_cmd = ""
+        return build_cmd, gui_cmd
+
+    def test_run_script_dry_run_ui_url_mode_splash_preview_and_container_isolation(self):
+        script = SCRIPTS_DIR / "run_desktop_linux_podman.sh"
+        out_dir = self.tmp / "run-ui-url"
+        # Positional URL + default splash preview (3500ms) + WSLg defaults (X11 fallback when WAYLAND_DISPLAY unset).
+        result = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "http://127.0.0.1:3297/workspace/",
+            "--output-dir",
+            out_dir,
+            "--dry-run",
+            WSL_DISTRO_NAME="Ubuntu",
+            DISPLAY=":0",
+            WAYLAND_DISPLAY="",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        build_cmd, gui_cmd = self._split_run_dry_run_sections(result.stdout)
+        # Build step: fast Rust-only build without pnpm volume.
+        self.assertIn(f"{ROOT.resolve()}:/src-ro:ro", build_cmd)
+        self.assertIn("cargo build --locked", build_cmd)
+        self.assertIn("-p fullmag-desktop --bin fullmag-ui", build_cmd)
+        self.assertNotIn("fullmag-podman-desktop-pnpm-v2", build_cmd)
+        # GUI container: NEVER mounts git checkout or cargo volumes.
+        self.assertNotIn("/src-ro", gui_cmd)
+        self.assertNotIn(str(ROOT.resolve()), gui_cmd)
+        self.assertNotIn("fullmag-podman-desktop-", gui_cmd)
+        self.assertIn("--rm --init --network host", gui_cmd)
+        self.assertIn("FULLMAG_UI_URL=http://127.0.0.1:3297/workspace/", gui_cmd)
+        self.assertIn("FULLMAG_DESKTOP_SPLASH_PREVIEW=1", gui_cmd)
+        self.assertIn("FULLMAG_SPLASH_PREVIEW_MS=3500", gui_cmd)
+        self.assertIn("WEBKIT_DISABLE_DMABUF_RENDERER=1", gui_cmd)
+        self.assertIn("WSL_DISTRO_NAME=Ubuntu", gui_cmd)
+        self.assertIn("LIBGL_ALWAYS_SOFTWARE=1", gui_cmd)
+        self.assertIn("GDK_BACKEND=x11", gui_cmd)
+        self.assertIn("DISPLAY=:0", gui_cmd)
+        self.assertIn("/tmp/.X11-unix:/tmp/.X11-unix:ro", gui_cmd)
+        self.assertIn("dbus-run-session -- /app/bin/fullmag-ui", gui_cmd)
+        self.assertFalse(self.podman_log.exists())
+
+        # Custom --splash-ms, --enable-dmabuf, --no-software-gl, --transparent.
+        custom = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--ui-url",
+            "http://127.0.0.1:3297/workspace/",
+            "--splash-ms",
+            "4800",
+            "--enable-dmabuf",
+            "--no-software-gl",
+            "--transparent",
+            "--output-dir",
+            out_dir,
+            "--dry-run",
+            WSL_DISTRO_NAME="Ubuntu",
+            DISPLAY=":0",
+        )
+        self.assertEqual(custom.returncode, 0, custom.stderr)
+        _, custom_gui = self._split_run_dry_run_sections(custom.stdout)
+        self.assertIn("FULLMAG_SPLASH_PREVIEW_MS=4800", custom_gui)
+        self.assertIn("FULLMAG_SPLASH_TRANSPARENT=1", custom_gui)
+        self.assertNotIn("WEBKIT_DISABLE_DMABUF_RENDERER=1", custom_gui)
+        self.assertNotIn("LIBGL_ALWAYS_SOFTWARE=1", custom_gui)
+
+        # --no-splash-preview + --opaque.
+        no_preview = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--ui-url",
+            "http://127.0.0.1:3297/workspace/",
+            "--no-splash-preview",
+            "--opaque",
+            "--output-dir",
+            out_dir,
+            "--dry-run",
+            DISPLAY=":0",
+        )
+        self.assertEqual(no_preview.returncode, 0, no_preview.stderr)
+        _, np_gui = self._split_run_dry_run_sections(no_preview.stdout)
+        self.assertIn("FULLMAG_DESKTOP_SPLASH_PREVIEW=0", np_gui)
+        self.assertNotIn("FULLMAG_SPLASH_PREVIEW_MS=", np_gui)
+        self.assertIn("FULLMAG_SPLASH_TRANSPARENT=0", np_gui)
+
+    def test_run_script_dry_run_standalone_detach_stages_bundle_and_isolates_gui_mounts(self):
+        script = SCRIPTS_DIR / "run_desktop_linux_podman.sh"
+        out_dir = self.tmp / "run-standalone"
+        result = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--standalone",
+            "--detach",
+            "--profile",
+            "release",
+            "--output-dir",
+            out_dir,
+            "--dry-run",
+            DISPLAY=":0",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        build_cmd, gui_cmd = self._split_run_dry_run_sections(result.stdout)
+        # Build step stages fullmag, fullmag-api, fullmag-ui, static web, and CPU reference pack,
+        # and injects valid 40-hex commit + 64-hex source snapshot identity for worktree sidecar attach.
+        self.assertIn("--bin fullmag --bin fullmag-api --bin fullmag-ui", build_cmd)
+        self.assertRegex(build_cmd, r"FULLMAG_SOURCE_GIT_COMMIT=[0-9a-f]{40}\b")
+        self.assertRegex(build_cmd, r"FULLMAG_SOURCE_WORKTREE_STATE=(clean|dirty)\b")
+        self.assertRegex(build_cmd, r"FULLMAG_SOURCE_SNAPSHOT_SHA256=[0-9a-f]{64}\b")
+        self.assertNotIn("FULLMAG_SOURCE_GIT_COMMIT=", gui_cmd)
+        self.assertIn("--release", build_cmd)
+        self.assertIn("fullmag-podman-desktop-pnpm-v2", build_cmd)
+        self.assertIn("FULLMAG_CONTROL_ROOM_STATIC_EXPORT=1", build_cmd)
+        self.assertIn("stage_control_room_static_runtime.py", build_cmd)
+        self.assertIn("stage_release_runtime.py", build_cmd)
+        self.assertIn("--packs-only", build_cmd)
+        # GUI step: detached, named, mounts ONLY bundle RO + state RW, NEVER repo checkout.
+        self.assertIn("-d --name fullmag-tauri-desktop-", gui_cmd)
+        self.assertNotIn("/src-ro", gui_cmd)
+        self.assertNotIn(str(ROOT.resolve()), gui_cmd)
+        self.assertIn(f"{out_dir.resolve()}/run.XXXXXXXX/bundle:/app:ro", gui_cmd)
+        self.assertIn(f"{out_dir.resolve()}/run.XXXXXXXX/state:/state:rw", gui_cmd)
+        self.assertIn("XDG_DATA_HOME=/state/data", gui_cmd)
+        self.assertIn("XDG_CONFIG_HOME=/state/config", gui_cmd)
+        self.assertIn("XDG_STATE_HOME=/state/state", gui_cmd)
+        self.assertIn("FULLMAG_STATE_ROOT=/state/fullmag", gui_cmd)
+        self.assertIn("FULLMAG_PROJECT_STORAGE_ROOT=/state/storage", gui_cmd)
+        self.assertNotIn("FULLMAG_UI_URL=", gui_cmd)
+        self.assertIn("dbus-run-session -- /app/bin/fullmag-ui", gui_cmd)
+        self.assertFalse(self.podman_log.exists())
+
+    def test_run_script_display_forwarding_wayland_xauthority_and_headless_failure(self):
+        script = SCRIPTS_DIR / "run_desktop_linux_podman.sh"
+        out_dir = self.tmp / "run-display"
+
+        # 1. Wayland mounts ONLY the single socket file, never exposing sibling runtime sockets,
+        # and WSLg auto mode prefers Wayland even when DISPLAY=:0 is also present.
+        rt_dir = self.tmp / "xdg-rt"
+        rt_dir.mkdir()
+        wayland_sock = rt_dir / "wayland-9"
+        podman_secret = rt_dir / "fullmag-podman.sock"
+        podman_secret.write_text("decoy", encoding="utf-8")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(srv.close)
+        srv.bind(str(wayland_sock))
+
+        wslg_auto = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--standalone",
+            "--output-dir",
+            out_dir,
+            "--dry-run",
+            WSL_DISTRO_NAME="Ubuntu",
+            XDG_RUNTIME_DIR=str(rt_dir),
+            WAYLAND_DISPLAY="wayland-9",
+            DISPLAY=":0",
+        )
+        self.assertEqual(wslg_auto.returncode, 0, wslg_auto.stderr)
+        _, wslg_auto_gui = self._split_run_dry_run_sections(wslg_auto.stdout)
+        self.assertIn(f"{wayland_sock}:/tmp/fullmag-wayland/wayland-9", wslg_auto_gui)
+        self.assertNotIn(f"{rt_dir}:", wslg_auto_gui)
+        self.assertIn("GDK_BACKEND=wayland", wslg_auto_gui)
+        self.assertIn("WAYLAND_DISPLAY=wayland-9", wslg_auto_gui)
+        self.assertIn("XDG_RUNTIME_DIR=/tmp/fullmag-wayland", wslg_auto_gui)
+
+        wl = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--standalone",
+            "--wayland",
+            "--output-dir",
+            out_dir,
+            "--dry-run",
+            XDG_RUNTIME_DIR=str(rt_dir),
+            WAYLAND_DISPLAY="wayland-9",
+            DISPLAY="",
+        )
+        self.assertEqual(wl.returncode, 0, wl.stderr)
+        _, wl_gui = self._split_run_dry_run_sections(wl.stdout)
+        self.assertIn(f"{wayland_sock}:/tmp/fullmag-wayland/wayland-9", wl_gui)
+        self.assertNotIn(f"{rt_dir}:", wl_gui)
+        self.assertIn("GDK_BACKEND=wayland", wl_gui)
+        self.assertIn("WAYLAND_DISPLAY=wayland-9", wl_gui)
+        self.assertIn("XDG_RUNTIME_DIR=/tmp/fullmag-wayland", wl_gui)
+
+        # 2. Readable XAUTHORITY file is mounted read-only in X11 mode, while a directory is ignored.
+        xauth = self.tmp / "test.Xauthority"
+        xauth.write_bytes(b"cookie")
+        x11 = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--standalone",
+            "--x11",
+            "--output-dir",
+            out_dir,
+            "--dry-run",
+            DISPLAY=":0",
+            XAUTHORITY=str(xauth),
+        )
+        self.assertEqual(x11.returncode, 0, x11.stderr)
+        _, x11_gui = self._split_run_dry_run_sections(x11.stdout)
+        if Path("/tmp/.X11-unix").is_dir():
+            self.assertIn(f"{xauth}:/tmp/.fullmag-Xauthority:ro", x11_gui)
+            self.assertIn("XAUTHORITY=/tmp/.fullmag-Xauthority", x11_gui)
+
+        xauth_dir = self.tmp / "xauth-dir"
+        xauth_dir.mkdir()
+        x11_dir = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--standalone",
+            "--x11",
+            "--output-dir",
+            out_dir,
+            "--dry-run",
+            DISPLAY=":0",
+            XAUTHORITY=str(xauth_dir),
+        )
+        self.assertEqual(x11_dir.returncode, 0, x11_dir.stderr)
+        _, x11_dir_gui = self._split_run_dry_run_sections(x11_dir.stdout)
+        self.assertNotIn("/tmp/.fullmag-Xauthority", x11_dir_gui)
+
+        # 3. Non-dry-run with NO live display fails cleanly before running Podman or creating output.
+        headless_out = self.tmp / "headless-out"
+        headless = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--standalone",
+            "--output-dir",
+            headless_out,
+            DISPLAY="",
+            WAYLAND_DISPLAY="",
+            XDG_RUNTIME_DIR=str(self.tmp / "missing-rt"),
+        )
+        self.assertNotEqual(headless.returncode, 0)
+        self.assertRegex(headless.stderr, r"No live (X11 or Wayland|Wayland or X11) display socket")
+        self.assertFalse(headless_out.exists())
+        self.assertFalse(self.podman_log.exists())
+
+    def test_run_script_auto_mode_probes_frontend_port_and_falls_back_to_standalone(self):
+        script = SCRIPTS_DIR / "run_desktop_linux_podman.sh"
+        out_dir = self.tmp / "run-auto"
+
+        # Bind an ephemeral port with a real HTTP server serving /workspace/.
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200 if self.path == "/workspace/" else 404)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        live = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--output-dir",
+            out_dir,
+            "--dry-run",
+            FULLMAG_FRONTEND_PORT=str(port),
+            DISPLAY=":0",
+        )
+        self.assertEqual(live.returncode, 0, live.stderr)
+        self.assertIn("mode=ui-url", live.stdout)
+        self.assertIn(f"FULLMAG_UI_URL=http://127.0.0.1:{port}/workspace/", live.stdout)
+
+        # Now shut down server so the same port is unreachable -> falls back to standalone.
+        httpd.shutdown()
+        fallback = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--output-dir",
+            out_dir,
+            "--dry-run",
+            FULLMAG_FRONTEND_PORT=str(port),
+            DISPLAY=":0",
+        )
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn("mode=standalone", fallback.stdout)
+        self.assertNotIn("FULLMAG_UI_URL=", fallback.stdout)
+
+    def test_run_script_skip_build_and_conflicting_flags_validation(self):
+        script = SCRIPTS_DIR / "run_desktop_linux_podman.sh"
+        # Conflicting flag pairs fail closed without invoking podman.
+        for bad_args in (
+            ["--transparent", "--opaque"],
+            ["--x11", "--wayland"],
+            ["--disable-dmabuf", "--enable-dmabuf"],
+            ["--software-gl", "--no-software-gl"],
+            ["--standalone", "--ui-url", "http://127.0.0.1:3297/workspace/"],
+            ["--standalone", "--no-splash-preview"],
+            ["--standalone", "--splash-ms", "2000"],
+            ["--skip-image-build", "--rebuild-image"],
+            ["--ui-url", "not-a-url"],
+            ["--name", "bad/name"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                res = self._invoke(script, "--source-root", ROOT, *bad_args, "--dry-run")
+                self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(self.podman_log.exists())
+
+        # --skip-build resolves an existing staged bundle and skips the build container.
+        staged = self.tmp / "staged-standalone"
+        (staged / "bundle/bin").mkdir(parents=True)
+        (staged / "bundle/web").mkdir(parents=True)
+        (staged / "bundle/bin/fullmag-ui").write_text("ui", encoding="utf-8")
+        (staged / "bundle/bin/fullmag-api").write_text("api", encoding="utf-8")
+        (staged / "bundle/web/index.html").write_text("<html></html>", encoding="utf-8")
+        skip_res = self._invoke(
+            script,
+            "--source-root",
+            ROOT,
+            "--standalone",
+            "--skip-build",
+            "--output-dir",
+            staged,
+            "--dry-run",
+            DISPLAY=":0",
+        )
+        self.assertEqual(skip_res.returncode, 0, skip_res.stderr)
+        build_cmd, gui_cmd = self._split_run_dry_run_sections(skip_res.stdout)
+        self.assertEqual(build_cmd, "")
+        self.assertIn(f"{staged.resolve()}/bundle:/app:ro", gui_cmd)
+        self.assertIn(f"{staged.resolve()}/state:/state:rw", gui_cmd)
+
+        # --skip-build rejects in-repo output directory too.
+        fake_repo = _create_fake_source_repo(self.tmp / "skip-in-repo")
+        bad_skip = self._invoke(
+            script,
+            "--source-root",
+            fake_repo,
+            "--standalone",
+            "--skip-build",
+            "--output-dir",
+            fake_repo / "out",
+            "--dry-run",
+        )
+        self.assertNotEqual(bad_skip.returncode, 0)
+        self.assertIn("outside the source checkout", bad_skip.stderr)
+
+        # --skip-build rejects symlinked `<output-dir>/bundle -> <source_root>` (both standalone & ui-url, dry & live).
+        (fake_repo / "bin").mkdir(parents=True)
+        (fake_repo / "web").mkdir(parents=True)
+        (fake_repo / "bin/fullmag-ui").write_text("ui", encoding="utf-8")
+        (fake_repo / "bin/fullmag-api").write_text("api", encoding="utf-8")
+        (fake_repo / "web/index.html").write_text("<html></html>", encoding="utf-8")
+        symlink_out = self.tmp / "skip-symlink-bundle"
+        symlink_out.mkdir()
+        (symlink_out / "bundle").symlink_to(fake_repo)
+        rt_dir = self.tmp / "skip-rt"
+        rt_dir.mkdir()
+        wayland_sock = rt_dir / "wayland-8"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(srv.close)
+        srv.bind(str(wayland_sock))
+        for mode_args in (
+            ["--standalone", "--dry-run"],
+            ["--standalone"],
+            ["--ui-url", "http://127.0.0.1:3297/workspace/", "--dry-run"],
+            ["--ui-url", "http://127.0.0.1:3297/workspace/"],
+        ):
+            with self.subTest(mode_args=mode_args):
+                bad_link = self._invoke(
+                    script,
+                    "--source-root",
+                    fake_repo,
+                    *mode_args,
+                    "--skip-build",
+                    "--wayland",
+                    "--output-dir",
+                    symlink_out,
+                    XDG_RUNTIME_DIR=str(rt_dir),
+                    WAYLAND_DISPLAY="wayland-8",
+                    DISPLAY="",
+                )
+                self.assertNotEqual(bad_link.returncode, 0)
+                self.assertIn("must not be a symlink", bad_link.stderr)
+        self.assertFalse(self.podman_log.exists())
+
+    def test_run_script_cleans_up_run_dir_on_failed_build_and_fails_fast_on_existing_detached_container(self):
+        script = SCRIPTS_DIR / "run_desktop_linux_podman.sh"
+        fake_repo = _create_fake_source_repo(self.tmp / "run-lifecycle-repo")
+        rt_dir = self.tmp / "lifecycle-rt"
+        rt_dir.mkdir()
+        wayland_sock = rt_dir / "wayland-7"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(srv.close)
+        srv.bind(str(wayland_sock))
+
+        # 1. Detached container collision must fail fast BEFORE image/volume/build and without creating run.*.
+        conflict_bin = self.tmp / "conflict-bin"
+        conflict_bin.mkdir()
+        conflict_log = self.tmp / "conflict-podman.log"
+        conflict_podman = conflict_bin / "podman"
+        conflict_podman.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' \"$*\" >> {str(conflict_log)!r}\n"
+            "if [[ \"$*\" == *'container exists'* ]]; then exit 0; fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        conflict_podman.chmod(0o755)
+        conflict_out = self.tmp / "conflict-out"
+        conflict_res = subprocess.run(
+            [
+                str(script),
+                "--source-root",
+                str(fake_repo),
+                "--standalone",
+                "--detach",
+                "--wayland",
+                "--output-dir",
+                str(conflict_out),
+            ],
+            env=_clean_env(
+                conflict_bin,
+                FULLMAG_PODMAN_MODE="local",
+                XDG_RUNTIME_DIR=str(rt_dir),
+                WAYLAND_DISPLAY="wayland-7",
+                DISPLAY="",
+            ),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(conflict_res.returncode, 0)
+        self.assertIn("already exists", conflict_res.stderr)
+        self.assertFalse(conflict_out.exists(), "fail-fast container collision must not create output dir")
+        logged = conflict_log.read_text(encoding="utf-8")
+        self.assertIn("container exists", logged)
+        self.assertNotIn("image exists", logged)
+        self.assertNotIn("volume create", logged)
+        self.assertNotIn("run --rm", logged)
+
+        # 2. Failed Step 1 build must remove the newly allocated run.* dir (no leaked temp dirs).
+        fail_build_bin = self.tmp / "fail-build-bin"
+        fail_build_bin.mkdir()
+        fail_build_log = self.tmp / "fail-build-podman.log"
+        fail_build_podman = fail_build_bin / "podman"
+        fail_build_podman.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' \"$*\" >> {str(fail_build_log)!r}\n"
+            "case \"$*\" in\n"
+            "  *'container exists'*) exit 1 ;;\n"
+            "  *'image exists'*) exit 0 ;;\n"
+            "  *'volume exists'*) exit 0 ;;\n"
+            "  *'volume inspect'*fullmag-podman-desktop-cargo-*) echo cargo; exit 0 ;;\n"
+            "  *'volume inspect'*fullmag-podman-desktop-pnpm-*) echo pnpm; exit 0 ;;\n"
+            "  *'volume inspect'*fullmag-podman-desktop-target-*) "
+            "    vol=\"${@: -1}\"; key=\"${vol#fullmag-podman-desktop-target-v2-}\"; echo \"target-${key}\"; exit 0 ;;\n"
+            "  *'run --rm'*) exit 42 ;;\n"
+            "esac\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fail_build_podman.chmod(0o755)
+        fail_out = self.tmp / "fail-build-out"
+        fail_out.mkdir()
+        fail_res = subprocess.run(
+            [
+                str(script),
+                "--source-root",
+                str(fake_repo),
+                "--standalone",
+                "--wayland",
+                "--output-dir",
+                str(fail_out),
+            ],
+            env=_clean_env(
+                fail_build_bin,
+                FULLMAG_PODMAN_MODE="local",
+                XDG_RUNTIME_DIR=str(rt_dir),
+                WAYLAND_DISPLAY="wayland-7",
+                DISPLAY="",
+            ),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(fail_res.returncode, 42, fail_res.stderr)
+        self.assertEqual(
+            list(fail_out.glob("run.*")),
+            [],
+            f"Failed build leaked run.* dir under {fail_out}: {list(fail_out.iterdir())}",
+        )
 
 
 if __name__ == "__main__":

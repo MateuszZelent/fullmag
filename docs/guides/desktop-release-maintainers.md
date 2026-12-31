@@ -150,6 +150,7 @@ Etap `builder` dostarcza Node 24.18.0, pnpm 10.8.1 i Rust stable. Etap
 | `just build-desktop-linux-podman` | `scripts/build_desktop_linux_podman.sh` | Buduje `fullmag-ui` (oraz opcjonalny statyczny eksport Control Room; szybki build Rust: `--profile debug --skip-frontend`) i eksportuje artefakty poza repozytorium (`--output-dir`). |
 | `just test-desktop-linux-podman` | `scripts/test_desktop_linux_podman.sh` | Uruchamia `check_linux_desktop_deps.sh`, `scripts/test_cargo_target_guard.py` oraz testy jednostkowe Rust `fullmag-desktop` (`fullmag-ui`). |
 | `just diag-desktop-linux-podman [url] [flagi]` | `scripts/test_desktop_linux_podman.sh --gui-diag` | Uruchamia zbudowane `fullmag-ui` w etapie `gui-diag` pod `Xvfb` + `Fluxbox` + `dbus-run-session`, mierzy czas mapowania okna, geometrię X11, logi WebKitGTK/EGL oraz opcjonalne zrzuty PNG (`--screenshots`, `--disable-dmabuf`, `--software-gl`, `--output-dir`). Akceptuje zarówno flagi (`--dry-run`), jak i goły adres `http(s)://...`. |
+| `just run-desktop-linux-podman [url] [flagi]` | `scripts/run_desktop_linux_podman.sh` | Buduje (o ile nie podano `--skip-build`) i uruchamia żywe okno aplikacji desktopowej Tauri (`fullmag-ui`) bezpośrednio na lokalnym ekranie WSLg lub Linux Wayland/X11 (na WSLg domyślnie wybiera natywny Wayland z obsługą prawdziwej przezroczystości pikseli ekranu startowego; `--x11` i `--wayland` pozwalają na jawny wybór). Tryb `--standalone` buduje pełny pakiet (`fullmag-ui`, `fullmag-api`, `fullmag`, statyczny Control Room `web/` i manifest `cpu-reference`) z zapisywalnym katalogiem stanu `/state`; tryb `--ui-url <url>` podpina się pod działający Control Room z podglądem ekranu startowego (`--splash-ms`, `--no-splash-preview`, `--transparent`/`--opaque`). Bez podanego trybu sprawdza lokalny port frontendu DEV i w razie braku przełącza się na `--standalone`. Kontener GUI nie montuje repozytorium ani wolumenów Cargo. |
 | `just build-installer-linux-podman` | `scripts/build_installer_linux_podman.sh` | Buduje minimalną lokalną paczkę linuksową (`.tar.zst` i samowypakowujący instalator `makeself` `.run` bez osadzonego Pythona ani `release-manifest.json` z CI) poza drzewem źródeł (`--output-dir`). |
 
 Paczka domyślna zawiera `fullmag-ui`, `fullmag-api`, `fullmag`, statyczny
@@ -179,6 +180,12 @@ scripts/build_desktop_linux_podman.sh --profile debug --skip-frontend --output-d
 scripts/test_desktop_linux_podman.sh --skip-rust-tests --gui-diag \
   --ui-url http://127.0.0.1:3297/workspace/ --disable-dmabuf --screenshots \
   --output-dir "$HOME/.cache/fullmag/desktop-podman/gui-diag"
+
+# Uruchomienie pełnej, samodzielnej aplikacji Tauri (standalone + fullmag-api + splash) na żywym ekranie WSLg/X11
+just run-desktop-linux-podman --standalone --detach
+
+# Szybkie uruchomienie samego fullmag-ui przeciwko działającemu Control Room DEV
+just run-desktop-linux-podman http://127.0.0.1:3297/workspace/ --splash-ms 3500
 ```
 
 Lista wolumenów używanych przez skrypty paczki desktopowej

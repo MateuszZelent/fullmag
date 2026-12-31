@@ -230,6 +230,7 @@ EOF
 HOST_GIT_SHA="$(git -C "$SOURCE_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 HOST_GIT_SHORT="$(git -C "$SOURCE_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo dev)"
 
+podman_desktop_resolve_source_identity "$SOURCE_ROOT"
 RUN_ARGS=(
   "${PODMAN_CMD[@]}" run --rm
   -v "${SOURCE_ROOT}:/src-ro:ro"
@@ -242,6 +243,9 @@ RUN_ARGS=(
   -e "FULLMAG_INSTALLER_GIT_SHA=${HOST_GIT_SHA}"
   -e "FULLMAG_INSTALLER_GIT_SHORT=${HOST_GIT_SHORT}"
 )
+if [[ ${#PODMAN_DESKTOP_SOURCE_IDENTITY_ENV_ARGS[@]} -gt 0 ]]; then
+  RUN_ARGS+=("${PODMAN_DESKTOP_SOURCE_IDENTITY_ENV_ARGS[@]}")
+fi
 if [[ "$SKIP_FRONTEND" == "0" ]]; then
   RUN_ARGS+=(
     -v "${PODMAN_DESKTOP_PNPM_VOLUME}:${PODMAN_DESKTOP_CONTAINER_PNPM_STORE}:rw"
