@@ -370,12 +370,13 @@ endif()
 if(FULLMAG_FDM_ENABLE_MPI)
     find_package(MPI COMPONENTS CXX QUIET)
     if(MPI_CXX_FOUND)
-        target_link_libraries(fullmag_fdm PRIVATE MPI::MPI_CXX)
-        target_sources(fullmag_fdm PRIVATE
-            cpu/distributed/grid.cpp
-            cpu/distributed/halo.cpp
-            cpu/distributed/exchange.cpp
-        )
+        include("${CMAKE_CURRENT_SOURCE_DIR}/../../native/mpi/fdm_exchange.cmake")
+        if("$ENV{FULLMAG_INTERNAL_NATIVE_CONTRACTS}" STREQUAL "cpu-mpi")
+            fullmag_find_fdm_fftw_mpi(REQUIRED)
+        else()
+            fullmag_find_fdm_fftw_mpi()
+        endif()
+        fullmag_add_fdm_mpi_sources(fullmag_fdm "${CMAKE_CURRENT_SOURCE_DIR}")
         target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_MPI=1)
     else()
         target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_MPI=0)
@@ -399,20 +400,7 @@ set_target_properties(fullmag_fdm PROPERTIES
 enable_testing()
 
 if(FULLMAG_FDM_ENABLE_MPI AND MPI_CXX_FOUND)
-    add_executable(fdm_mpi_exchange_contract
-        tests/mpi_exchange.cpp
-        cpu/distributed/grid.cpp
-        cpu/distributed/halo.cpp
-        cpu/distributed/exchange.cpp
-    )
-    target_compile_features(fdm_mpi_exchange_contract PRIVATE cxx_std_17)
-    target_include_directories(fdm_mpi_exchange_contract PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-    )
-    target_link_libraries(fdm_mpi_exchange_contract PRIVATE MPI::MPI_CXX)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(fdm_mpi_exchange_contract PRIVATE -Wall -Wextra -Wpedantic -Werror)
-    endif()
+    fullmag_add_fdm_mpi_exchange("${CMAKE_CURRENT_SOURCE_DIR}")
     find_package(Threads REQUIRED)
     add_executable(fdm_mpi_elastic_halo_reject tests/mpi_elastic_halo_reject.cpp)
     target_compile_features(fdm_mpi_elastic_halo_reject PRIVATE cxx_std_17)
@@ -423,17 +411,6 @@ if(FULLMAG_FDM_ENABLE_MPI AND MPI_CXX_FOUND)
                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:fdm_mpi_elastic_halo_reject> ${MPIEXEC_POSTFLAGS} ${mode})
             set_tests_properties(fdm_mpi_${mode} PROPERTIES PROCESSORS 2 TIMEOUT 60)
-        endforeach()
-        foreach(ranks RANGE 1 4)
-            if(ranks EQUAL 2)
-                set(test_name fdm_mpi_exchange_contract)
-            else()
-                set(test_name fdm_mpi_exchange_${ranks})
-            endif()
-            add_test(NAME ${test_name}
-                COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks}
-                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:fdm_mpi_exchange_contract> ${MPIEXEC_POSTFLAGS} ${ranks})
-            set_tests_properties(${test_name} PROPERTIES PROCESSORS ${ranks} TIMEOUT 60)
         endforeach()
     endif()
 endif()

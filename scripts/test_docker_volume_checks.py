@@ -137,14 +137,14 @@ class FdmCudaRelaxStopChecks(unittest.TestCase):
         result = subprocess.CompletedProcess([], 0, stdout=(digest + '  /opt/fullmag/package/bin/fullmag-bin\n').encode())
         with mock.patch.object(authoring.codegen, '_backend_documents', return_value=(receipt, provenance, '', '')), \
                 mock.patch.object(authoring, 'docker_capture', return_value=result) as capture:
-            self.assertEqual(authoring._relax_stop_cli_binding('backend'), digest)
+            self.assertEqual(authoring._published_cli_binding('backend'), digest)
             result.stdout = b'wrong  /opt/fullmag/package/bin/fullmag-bin\n'
             with self.assertRaises(authoring.BuildControlError):
-                authoring._relax_stop_cli_binding('backend')
+                authoring._published_cli_binding('backend')
             capture.reset_mock()
             provenance['binary_hashes']['fullmag-bin'] = 'b' * 64
             with self.assertRaises(authoring.BuildControlError):
-                authoring._relax_stop_cli_binding('backend')
+                authoring._published_cli_binding('backend')
             capture.assert_not_called()
 
     def test_scope_qualifies_only_after_gpu_and_complete_report(self):
@@ -165,7 +165,7 @@ class FdmCudaRelaxStopChecks(unittest.TestCase):
                         mock.patch.object(authoring, '_fdm_cuda_build', return_value={'package_receipt_sha256': 'd' * 64}), \
                         mock.patch.object(authoring.codegen, '_backend_documents', return_value=(
                             {'build': {'cuda_architectures': '89-real'}}, {}, 'd' * 64, '')), \
-                        mock.patch.object(authoring, '_relax_stop_cli_binding', return_value='a' * 64), \
+                        mock.patch.object(authoring, '_published_cli_binding', return_value='a' * 64), \
                         mock.patch.object(authoring, '_relax_stop_report', side_effect=(
                             None if report_ok else authoring.BuildControlError('incomplete')),
                             return_value={'satisfied_cases': 15, 'control_cases': 3}), \
@@ -329,6 +329,16 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         self.assertEqual(receipt['exit_code'], expected)
         self.assertEqual(receipt['runtime_qualification'], 'NOT VERIFIED')
         return receipt
+
+    def test_microlab_cold_api_compile_has_a_longer_observation_budget(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = 'microlab-runner-contracts'
+        result = subprocess.CompletedProcess([], 0, b"running 1 test\ntest result: ok. 1 passed\n", b"")
+        command, = self._check_authoring_scope(scope, [result], 0, native=False)['commands']
+        self.assertEqual(authoring._check_timeout(scope, command), 7200)
+        self.assertEqual(authoring._check_timeout(scope, ('/usr/bin/env', 'python3')), 1800)
+        self.assertEqual(authoring._check_timeout('authoring-contracts', command), 1800)
 
     def test_static_probe_cold_compile_budget_only_applies_to_its_cargo_commands(self):
         import docker_authoring_contract_checks as authoring
@@ -1393,7 +1403,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                          ['--source-root', '/selected', '--scope', 'frontend-field-map'])
 
     def test_dispatches_closed_material_and_authoring_scopes(self):
-        for scope in ('fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
+        for scope in ('fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
                       'material-library-contracts',
                       'material-library-python-contracts', 'frontend-materials', 'frontend-materials-full'):
             with self.subTest(scope=scope):
