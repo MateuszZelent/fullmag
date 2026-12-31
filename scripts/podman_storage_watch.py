@@ -74,12 +74,51 @@ def read(root, day, *, recover=False):
 
 def package(row):
     measurement = row["measurement"] or {}
-    return dict(id=hashlib.sha256(row["name"].encode()).hexdigest()[:24],
+    accounting = measurement.get("accounting") if measurement.get("quality") == "stable" else None
+    return dict(accounting=accounting, id=hashlib.sha256(row["name"].encode()).hexdigest()[:24],
                 classification=row["classification"], quality=measurement.get("quality", "unknown"),
                 unresolved=len(row.get("unresolved_groups", ())) if measurement else None,
                 groups=len(measurement.get("groups", {})) if measurement else None,
                 **{k: measurement.get(k) for k in ("allocated_unique_bytes", "logical_bytes",
                                                    "directory_bytes", "unknown_bytes", "pinned_bytes")})
+
+
+def package_change(before, after):
+    """Compare disjoint owner totals without comparing inode numbers across scans."""
+    if before["id"] != after["id"]:
+        return None
+    for sample in (before, after):
+        a = sample.get("accounting")
+        if (sample["quality"] != "stable" or sample["unknown_bytes"] != 0 or not a
+                or sum(a["by_owner"].values()) != sample["allocated_unique_bytes"]
+                or sample["logical_bytes"] - a["duplicate_logical_bytes"]
+                + a["allocation_delta_bytes"] != sample["allocated_unique_bytes"]):
+            return None
+    left, right = before["accounting"], after["accounting"]
+    delta = {key: after[key] - before[key] for key in ("logical_bytes", "allocated_unique_bytes")}
+    for key in ("duplicate_logical_bytes", "allocation_delta_bytes"):
+        delta[key] = right[key] - left[key]
+    old, new = left["by_owner"], right["by_owner"]
+    delta["by_owner"] = {k: new.get(k, 0) - old.get(k, 0) for k in old.keys() | new.keys()
+                         if old.get(k, 0) != new.get(k, 0)}
+    delta["cache_added"] = sorted(right["cache"].keys() - left["cache"].keys())
+    delta["cache_removed"] = sorted(left["cache"].keys() - right["cache"].keys())
+    return delta
+
+
+def changes(samples):
+    result = {}
+    for day, sample in sorted(samples.items()):
+        if day - 1 not in samples:
+            continue
+        previous = samples[day - 1]
+        if (sample["store"] != previous["store"] or sample["volume_list_changed"]
+                or previous["volume_list_changed"]):
+            continue
+        old = {row["id"]: row for row in previous["packages"]}
+        result[day] = {row["id"]: package_change(old[row["id"]], row)
+                       for row in sample["packages"] if row["id"] in old}
+    return result
 
 
 def stable(packages, before, after, parent, *, parent_required=True):
@@ -168,10 +207,15 @@ def run(binding, args):
                         late_seconds=now - start - day * DAY, **sample(binding))
             if identity(root) != (pinned.st_dev, pinned.st_ino) or root.resolve(strict=True) != root:
                 raise ValueError("observation root changed")
+            # Keep the original aggregate sample even for very large inventories.
+            if len(json.dumps(item, sort_keys=True, allow_nan=False).encode()) >= MAX_BYTES:
+                for row in item["packages"]:
+                    row["accounting"] = None
+                item["accounting_omitted"] = "size-limit"
             publish(root, day, item)
             samples[day] = item
         return dict(**summary(samples), start_epoch=start, start_utc=timestamp(start),
-                    due_utc=timestamp(start + DAYS * DAY), days=samples)
+                    due_utc=timestamp(start + DAYS * DAY), changes=changes(samples), days=samples)
     finally:
         os.close(fd)
 

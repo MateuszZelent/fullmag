@@ -70,6 +70,48 @@ class Allocation:
                 row[field] += size
         return groups
 
+    def accounting(self):
+        """Partition observed blocks once. The cache key view is non-additive."""
+        owners, cache = {}, {}
+        unique_logical = blocks = 0
+        for (size, links, logical), names in self.files.values():
+            unique_logical += logical
+            blocks += size
+            groups = set()
+            keys = {}
+            kinds = set()
+            for path in names:
+                parts = path.split("/")
+                group, kind, _ = _category(parts, "packages")
+                if group:
+                    groups.add(group)
+                kinds.add(kind)
+                if kind == "artifacts" and len(parts) >= 3 and re.fullmatch("[a-f0-9]{64}", parts[1]):
+                    keys[parts[1]] = keys.get(parts[1], 0) + logical
+            if len(names) != links:
+                # The unseen name could be a group pin outside the scan.
+                return None
+            if len(groups) == 1:
+                bucket = "group/" + next(iter(groups))
+            elif groups:
+                bucket = "multiple-groups"
+            elif kinds == {"artifacts"}:
+                bucket = "cache-only"
+            elif len(kinds) == 1:
+                bucket = next(iter(kinds))
+            else:
+                bucket = "mixed"
+            owners[bucket] = owners.get(bucket, 0) + size
+            for key, length in keys.items():
+                entry = cache.setdefault(key, dict(logical=0, group_linked=0, cache_only=0))
+                entry["logical"] += length
+                if groups:
+                    entry["group_linked"] += size
+                elif bucket == "cache-only" and len(keys) == 1:
+                    entry["cache_only"] += size
+        return dict(duplicate_logical_bytes=self.logical - unique_logical,
+                    allocation_delta_bytes=blocks - unique_logical, by_owner=owners, cache=cache)
+
     def result(self):
         unique = shared = pinned = unknown = eligible = 0
         for (size, links, _), names in self.files.values():
@@ -195,6 +237,7 @@ def _pass(root_fd, role, candidates, *, collect):
     if collect and role == "control":
         report["qa_retention"] = ledger.qa_retention()
     if collect and role == "packages":
+        report["accounting"] = ledger.accounting()
         report["group_allocations"] = ledger.group_allocations()
         for key in sorted(namespaces):
             groups.setdefault(key, {})
@@ -296,7 +339,7 @@ def scan_tree(root, *, role="packages", candidates=frozenset(), mode="deep"):
                 issues.add("snapshot-changed")
             if issues:
                 if role == "packages":
-                    report["group_allocations"] = None
+                    report["group_allocations"] = report["accounting"] = None
                 elif role == "control":
                     report["qa_retention"].update(review_required=True, retained_reason="unstable-observation")
                 report.update(estimated_reclaimable_bytes=0, pinned_bytes=0,

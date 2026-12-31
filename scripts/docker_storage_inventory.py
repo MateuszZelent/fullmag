@@ -388,7 +388,7 @@ def scan_storage(binding, scope="packages", mode="fast"):
             measurement.update(quality="unstable", estimated_reclaimable_bytes=0, pinned_bytes=0,
                                unknown_bytes=measurement["allocated_unique_bytes"])
             if result["role"] == "packages":
-                measurement["group_allocations"] = None
+                measurement["group_allocations"] = measurement["accounting"] = None
         if result["role"] == "packages":
             project = result["cache_project"]
             for key, group in measurement["groups"].items():

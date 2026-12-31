@@ -33,6 +33,26 @@ class WatchTests(unittest.TestCase):
             metadata.assert_not_called()
 
     @unittest.skipUnless(os.name == "posix", "Podman journal uses O_NOFOLLOW and POSIX ownership")
+    def test_change_balances_owners_and_hardlinks_but_never_invents_legacy_history(self):
+        def sample(logical, physical, duplicate, owners):
+            return dict(name="private", classification="active", measurement=dict(
+                quality="stable", logical_bytes=logical, allocated_unique_bytes=physical,
+                unknown_bytes=0, accounting=dict(duplicate_logical_bytes=duplicate,
+                    allocation_delta_bytes=physical - logical + duplicate, by_owner=owners, cache={})))
+        left = watch.package(sample(100, 40, 60, {"cache-only": 40}))
+        right = watch.package(sample(90, 72, 20, {"cache-only": 12, "multiple-groups": 60}))
+        change = watch.package_change(left, right)
+        self.assertEqual(change["by_owner"], {"cache-only": -28, "multiple-groups": 60})
+        self.assertEqual(change["allocated_unique_bytes"], 32)
+        self.assertEqual(change["logical_bytes"], -10)
+        self.assertEqual(change["duplicate_logical_bytes"], -40)
+        self.assertEqual(change["allocation_delta_bytes"], 2)
+        self.assertIsNone(watch.package_change(left, dict(right, id="other")))
+        self.assertIsNone(watch.package_change(left, dict(right, accounting=None)))
+        self.assertIsNone(watch.package_change(left, dict(right, quality="unstable")))
+        self.assertIsNone(watch.package_change(left, dict(right, allocated_unique_bytes=0)))
+        self.assertNotIn("private", str(change))
+
     def test_duplicate_slot_and_replaced_path_are_not_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

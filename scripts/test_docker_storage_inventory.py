@@ -209,6 +209,41 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(result["quality"], "unstable")
         self.assertIn("invalid-group-namespace", result["issues"])
 
+    def test_usage_charges_cache_links_once_and_explains_fewer_names_with_more_blocks(self):
+        # One inode under many long logical paths, then a smaller dense file.
+        with self.paths[0].open("wb") as stream:
+            stream.truncate(128 * 1024)
+        left = self.scan()
+        self.assertEqual(left["accounting"]["by_owner"], {"multiple-groups": left["allocated_unique_bytes"]})
+        self.assertEqual(left["accounting"]["duplicate_logical_bytes"], 256 * 1024)
+        self.paths[2].unlink()
+        self.paths[0].unlink()
+        self.paths[1].write_bytes(b"z" * 32768)
+        right = self.scan()
+        self.assertLess(right["logical_bytes"], left["logical_bytes"])
+        self.assertGreater(right["allocated_unique_bytes"], left["allocated_unique_bytes"])
+        self.assertEqual(right["accounting"]["by_owner"], {"group/" + A: right["allocated_unique_bytes"]})
+        for result in (left, right):
+            rec = result["accounting"]
+            self.assertEqual(result["allocated_unique_bytes"],
+                             result["logical_bytes"] - rec["duplicate_logical_bytes"] + rec["allocation_delta_bytes"])
+
+    def test_accounting_preserves_the_shared_cache_key_without_counting_it_as_free(self):
+        self.paths[2].unlink()
+        directory = self.root / "artifacts" / B
+        directory.mkdir()
+        self.paths[0].rename(directory / "binary")
+        manifest = directory / "manifest.json"
+        manifest.write_bytes(b"record")
+        info = self.scan()["accounting"]
+        meta = manifest.stat().st_blocks * 512
+        self.assertEqual(info["by_owner"], {"group/" + A: self.blocks, "cache-only": meta})
+        self.assertEqual(info["cache"][B], {"logical": 9, "group_linked": self.blocks, "cache_only": meta})
+        self.paths[1].unlink()
+        self.assertEqual(self.scan()["accounting"]["by_owner"], {"cache-only": self.blocks + meta})
+        os.symlink(self.paths[1], self.root / "bad")
+        self.assertIsNone(self.scan()["accounting"])
+
     def test_group_cost_separates_shared_blocks_from_files_owned_by_one_group(self):
         isolated = self.root / "groups" / A / "isolated"
         isolated.write_bytes(b"payload")
