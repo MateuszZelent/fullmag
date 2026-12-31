@@ -99,7 +99,13 @@ def _prepare_script_output_permissions(document):
     try:
         import docker_script_output_permissions as permissions
         from linux_native_host import resolve_runtime_host_uid
-        return permissions.prepare_output_tree(output_directory, runtime_uid=resolve_runtime_host_uid())
+        runtime_uid = resolve_runtime_host_uid()
+        try:
+            return permissions.prepare_output_tree(output_directory, runtime_uid=runtime_uid)
+        except permissions.ProtectedScratch as error:
+            if container_engine() != "podman":
+                raise
+            return permissions.verify_rootless_tree(output_directory, runtime_uid, error.pin)
     except (OSError, ValueError) as error:
         raise BuildControlError(
             "Cannot safely admit the opted-in script-output directory to backend UID 65532: "

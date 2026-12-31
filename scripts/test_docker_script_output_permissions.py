@@ -151,6 +151,57 @@ class ScriptOutputPermissionTests(unittest.TestCase):
         os.chmod(self.output, 0o755)
         os.chmod(self.nested, 0o755)
 
+    def test_readonly_namespace_requires_exact_operator_and_engine_uid_map(self):
+        for mapping in ("0 1000 1\n1 100000 65536", "0 1000 1\n65532 165531 1"):
+            permissions._verify_mapping(mapping, 1000, 165531)
+        for mapping in ("0 1001 1\n1 100000 65536", "0 1000 1\n1 99999 65536",
+                        "0 1000 1", "0 1000 1\n65532 165531 1\n65532 165531 1"):
+            with self.assertRaises(permissions.ScriptOutputPermissionError):
+                permissions._verify_mapping(mapping, 1000, 165531)
+
+    def test_readonly_namespace_rechecks_identity_and_never_grants_missing_rights(self):
+        root = self.output.stat()
+        pin = (root.st_dev, root.st_ino)
+        with patch.object(permissions, "_write_acl", side_effect=AssertionError):
+            with self.assertRaises(permissions.ScriptOutputPermissionError):
+                permissions.prepare_output_tree(self.output, verify_pin=pin)
+        permissions.prepare_output_tree(self.output)
+        with patch.object(permissions, "_write_acl", side_effect=AssertionError):
+            self.assertEqual(0, permissions.prepare_output_tree(self.output, verify_pin=pin))
+            with self.assertRaises(permissions.ScriptOutputPermissionError):
+                permissions.prepare_output_tree(self.output, verify_pin=(pin[0], pin[1] + 1))
+            (self.nested / "file").touch()
+            with patch.object(permissions, "_mount_id", side_effect=[1, 1, 2]):
+                with self.assertRaisesRegex(permissions.ScriptOutputPermissionError, "nested mount"):
+                    permissions.prepare_output_tree(self.output, verify_pin=pin)
+            (self.nested / "hidden").symlink_to(self.root)
+            with self.assertRaisesRegex(permissions.ScriptOutputPermissionError, "symlink"):
+                permissions.prepare_output_tree(self.output, verify_pin=pin)
+
+    def test_namespace_retry_only_for_protected_fullmag_scratch(self):
+        scratch = self.output / ".fullmag-tmp"
+        scratch.mkdir()
+        name = "fullmag-26ae621c64e8ee2e-644524e3-498f-4e4a-b708-42ac46ca85af"
+        runtime = os.getuid() or 10100
+        original = os.open
+
+        def denied(path, *args, **kwargs):
+            if path == name:
+                raise PermissionError(errno.EACCES, "denied", path)
+            return original(path, *args, **kwargs)
+
+        with patch.object(os, "open", side_effect=denied):
+            for parent in (self.output, scratch):
+                (parent / name).mkdir(mode=0o700)
+                with self.assertRaises(permissions.ScriptOutputPermissionError) as error:
+                    permissions.prepare_output_tree(self.output, runtime_uid=runtime)
+                self.assertEqual(isinstance(error.exception, permissions.ProtectedScratch),
+                                 bool(os.getuid()) and parent == scratch)
+                with self.assertRaises(permissions.ScriptOutputPermissionError) as error:
+                    permissions.prepare_output_tree(self.output, runtime_uid=runtime + 1)
+                self.assertNotIsInstance(error.exception, permissions.ProtectedScratch)
+                (parent / name).rmdir()
+
     def test_nested_directories_get_runtime_access_without_touching_files_or_neighbors(self):
         outside = self.root / "outside"
         outside.mkdir()

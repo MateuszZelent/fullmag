@@ -4,7 +4,9 @@ from __future__ import annotations
 import errno
 import os
 from pathlib import Path
+import re
 import stat
+import sys
 import struct
 
 
@@ -40,6 +42,14 @@ _OPEN_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 class ScriptOutputPermissionError(ValueError):
     """The opted-in output tree cannot be safely admitted to the runtime UID."""
+
+
+class ProtectedScratch(ScriptOutputPermissionError):
+    """The operator cannot traverse a private runtime scratch directory."""
+
+    def __init__(self, root_info):
+        super().__init__("runtime scratch requires a read-only rootless namespace check")
+        self.pin = (root_info.st_dev, root_info.st_ino)
 
 
 def _canonical_entries(entries):
@@ -211,8 +221,10 @@ def _identity(metadata):
     return metadata.st_dev, metadata.st_ino, metadata.st_uid, stat.S_IFMT(metadata.st_mode)
 
 
-def _walk_output_tree(root: Path, root_descriptor: int, *, max_directories: int, max_entries: int):
+def _walk_output_tree(root: Path, root_descriptor: int, *, max_directories: int, max_entries: int,
+                      runtime_uid=RUNTIME_UID, readonly=False):
     root_info = os.fstat(root_descriptor)
+    root_mount = _mount_id(root_descriptor) if readonly else None
     if not stat.S_ISDIR(root_info.st_mode):
         raise ScriptOutputPermissionError("selected script-output path is not a directory")
     records = [{"fd": root_descriptor, "parent": None, "name": None,
@@ -246,7 +258,17 @@ def _walk_output_tree(root: Path, root_descriptor: int, *, max_directories: int,
                         "script-output tree crosses a filesystem boundary: "
                         + str(records[index]["path"] / name)
                     )
+                if readonly and metadata.st_uid not in (os.getuid(), runtime_uid):
+                    raise ScriptOutputPermissionError("unexpected owner in namespace verification")
                 if stat.S_ISREG(metadata.st_mode):
+                    if readonly:
+                        # O_PATH pins metadata without opening the file for I/O.
+                        handle = os.open(name, os.O_PATH | _OPEN_NOFOLLOW, dir_fd=descriptor)
+                        try:
+                            if _mount_id(handle) != root_mount or _identity(os.fstat(handle)) != _identity(metadata):
+                                raise ScriptOutputPermissionError("nested mount or changed output entry")
+                        finally:
+                            os.close(handle)
                     continue
                 if not stat.S_ISDIR(metadata.st_mode):
                     raise ScriptOutputPermissionError(
@@ -255,11 +277,24 @@ def _walk_output_tree(root: Path, root_descriptor: int, *, max_directories: int,
                     )
                 if len(records) >= max_directories:
                     raise ScriptOutputPermissionError("script-output tree exceeds its directory-count bound")
-                child_fd = os.open(name, _OPEN_DIRECTORY | _OPEN_NOFOLLOW, dir_fd=descriptor)
-                child_info = os.fstat(child_fd)
-                if _identity(child_info) != _identity(metadata):
+                try:
+                    child_fd = os.open(name, _OPEN_DIRECTORY | _OPEN_NOFOLLOW, dir_fd=descriptor)
+                except PermissionError as error:
+                    if (not readonly and error.errno == errno.EACCES and metadata.st_uid == runtime_uid
+                            and stat.S_IMODE(metadata.st_mode) == 0o700
+                            and records[index]["path"].name == ".fullmag-tmp"
+                            and re.fullmatch(r"fullmag-[a-f0-9]{16}-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", name)):
+                        raise ProtectedScratch(root_info) from error
+                    raise
+                try:
+                    if readonly and _mount_id(child_fd) != root_mount:
+                        raise ScriptOutputPermissionError("nested mount in namespace verification")
+                    child_info = os.fstat(child_fd)
+                    if _identity(child_info) != _identity(metadata):
+                        raise ScriptOutputPermissionError("script-output directory changed during validation")
+                except BaseException:
                     os.close(child_fd)
-                    raise ScriptOutputPermissionError("script-output directory changed during validation")
+                    raise
                 child_index = len(records)
                 records.append({"fd": child_fd, "parent": index, "name": name,
                                 "identity": _identity(child_info),
@@ -306,7 +341,7 @@ def _write_acl(descriptor: int, name: str, value: bytes | None):
 
 
 def prepare_output_tree(path, *, runtime_uid: int = RUNTIME_UID, max_directories: int = MAX_OUTPUT_DIRECTORIES,
-                        max_entries: int = MAX_OUTPUT_ENTRIES) -> int:
+                        max_entries: int = MAX_OUTPUT_ENTRIES, verify_pin=None) -> int:
     """Admit the host mapping of UID 65532 beneath one explicitly opted-in directory, preserving ownership.
 
     Existing regular files are never opened or changed. Existing ACLs are
@@ -329,11 +364,15 @@ def prepare_output_tree(path, *, runtime_uid: int = RUNTIME_UID, max_directories
     root_descriptor = _open_absolute_directory(root)
     records = []
     try:
+        if verify_pin is not None:
+            current = os.fstat(root_descriptor)
+            if (current.st_dev, current.st_ino, current.st_uid) != (*verify_pin, os.getuid()):
+                raise ScriptOutputPermissionError("selected script-output directory identity differs")
         records = _walk_output_tree(
             root,
             root_descriptor,
             max_directories=max_directories,
-            max_entries=max_entries,
+            max_entries=max_entries, runtime_uid=runtime_uid, readonly=verify_pin is not None,
         )
         # The walk owns the root descriptor too; the records list is complete
         # only after every path, ACL and ownership decision has been validated.
@@ -356,6 +395,12 @@ def prepare_output_tree(path, *, runtime_uid: int = RUNTIME_UID, max_directories
                     (_ACL_OTHER, mode & 7, _ACL_UNDEFINED_ID),
                 ]
 
+            if verify_pin is not None:
+                if (not _access_sufficient(access_entries, owner_uid=metadata.st_uid, runtime_uid=runtime_uid)
+                        or not _default_sufficient(default_entries, operator_uid=operator_uid, runtime_uid=runtime_uid)):
+                    raise ScriptOutputPermissionError("missing permissions in read-only output verification")
+                _revalidate_linkage(records, index, root)
+                continue
             if metadata.st_uid != operator_uid:
                 if _foreign_directory_already_admitted(
                     metadata.st_uid, operator_uid, access_entries, default_entries, runtime_uid=runtime_uid
@@ -435,3 +480,50 @@ def prepare_output_tree(path, *, runtime_uid: int = RUNTIME_UID, max_directories
                 os.close(descriptor)
             except OSError:
                 pass
+
+
+def _mount_id(descriptor):
+    info = Path(f"/proc/self/fdinfo/{descriptor}").read_text(encoding="ascii")
+    for line in info.splitlines():
+        if line.startswith("mnt_id:"):
+            return int(line.split()[1])
+    raise ScriptOutputPermissionError("cannot verify mount identity")
+
+
+def _verify_mapping(mapping, operator, runtime):
+    rows = [tuple(map(int, row.split())) for row in mapping.splitlines()]
+    for inside, outside in ((0, operator), (RUNTIME_UID, runtime)):
+        if (outside <= 0 or [host + inside - first for first, host, size in rows
+                            if first <= inside < first + size] != [outside]):
+            raise ScriptOutputPermissionError("local Podman namespace does not match the engine UID mapping")
+
+
+def verify_rootless_tree(path, runtime_uid, pin):
+    """Retry validation only. Never change ACLs from a user namespace."""
+    from docker_build_control import bounded_capture
+
+    if os.getuid() == 0 or os.getuid() == runtime_uid:
+        raise ScriptOutputPermissionError("expected separate rootless operator and runtime")
+    result = bounded_capture([
+        "podman", "unshare", sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+        str(path), str(os.getuid()), str(runtime_uid), str(pin[0]), str(pin[1]),
+    ], maximum=4096, timeout=60)
+    if result.returncode or result.stdout != b"verified\n":
+        raise ScriptOutputPermissionError("rootless output verification failed: "
+                                          + result.stderr.decode("utf-8", "replace")[-512:])
+    descriptor = _open_absolute_directory(path)
+    try:
+        info = os.fstat(descriptor)
+        if (info.st_dev, info.st_ino, info.st_uid) != (*pin, os.getuid()):
+            raise ScriptOutputPermissionError("script-output root changed during namespace verification")
+    finally:
+        os.close(descriptor)
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 6 or os.getuid() != 0:
+        raise SystemExit("expected read-only Podman namespace verification")
+    _verify_mapping(Path("/proc/self/uid_map").read_text(), int(sys.argv[2]), int(sys.argv[3]))
+    prepare_output_tree(sys.argv[1], verify_pin=(int(sys.argv[4]), int(sys.argv[5])))
+    print("verified")
