@@ -220,7 +220,7 @@ study.stages.add_relax(
 | fm.RelaxStop(energy_tolerance_j=...) | float or None | None | $\mathrm{J}$ | finite and positive; None disables the criterion | threshold for the energy range over 50 accepted states | FDM and FEM, CPU and GPU | study.stop.energy_tolerance_j |
 | fm.RelaxStop(max_steps=...) | int or None | 50000 | $1$ | positive integer; None removes the budget | accepted-step budget | FDM and FEM, CPU and GPU | study.stop.max_steps |
 | fm.RelaxStop(max_relaxation_time_s=...) | float or None | None | $\mathrm{s}$ | finite and positive; llg_overdamped only | stage-local relaxation clock budget | FDM and FEM, CPU and GPU | study.stop.max_relaxation_time_s |
-| fm.FieldRefreshPolicy(demag_interval_s=...) | float or None | None | $\mathrm{s}$ | finite and positive; llg_overdamped only | largest demag field age | FDM CPU and GPU, FEM CPU; refused on the FEM GPU | study.dynamics.field_refresh.demag_interval_s |
+| fm.FieldRefreshPolicy(demag_interval_s=...) | float or None | None | $\mathrm{s}$ | finite and positive; llg_overdamped only | largest demag field age | FEM CPU; refused on the FEM GPU; recorded but not applied on single-grid FDM; refused for multilayer FDM CPU | study.dynamics.field_refresh.demag_interval_s |
 
 (relax-stop-refresh-problem-ir)=
 ### 4.2 ProblemIR representation

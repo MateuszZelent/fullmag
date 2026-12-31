@@ -5918,7 +5918,12 @@ pub(crate) fn plan_fem(
         }
     }
 
+    // Same condition as `FemPlanIR::has_demag_refresh_interval`, before the plan exists.
     if runtime_requests_cuda(problem)
+        && problem
+            .energy_terms
+            .iter()
+            .any(|term| matches!(term, fullmag_ir::EnergyTermIR::Demag { .. }))
         && field_refresh
             .as_ref()
             .is_some_and(|policy| policy.demag_interval_s.is_some())

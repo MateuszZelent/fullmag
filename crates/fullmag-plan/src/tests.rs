@@ -10760,6 +10760,9 @@ fn fem_demag_interval_is_refused_on_a_requested_gpu_and_kept_elsewhere() {
         ir.backend_policy.requested_backend = BackendTarget::Fem;
         ir.backend_policy.execution_precision = ExecutionPrecision::Double;
         attach_unit_fem_domain_mesh(&mut ir);
+        ir.energy_terms.push(fullmag_ir::EnergyTermIR::Demag {
+            realization: fullmag_ir::RequestedFemDemagIR::default(),
+        });
         let metadata = &mut ir.problem_meta.runtime_metadata;
         metadata.insert(
             "runtime_selection".into(),
@@ -10819,8 +10822,17 @@ fn fem_demag_interval_is_refused_on_a_requested_gpu_and_kept_elsewhere() {
     };
     assert!(refused(&stage));
 
+    // Without a demagnetizing field the interval has no effect on any device.
+    let without_demag = |device: &str| {
+        let mut ir = problem(device, None, Some(5.0e-13));
+        ir.energy_terms
+            .retain(|term| !matches!(term, fullmag_ir::EnergyTermIR::Demag { .. }));
+        ir
+    };
+    assert!(!refused(&without_demag("cuda")));
+
     // The CPU applies the interval, so its plan keeps it.
-    let planned = plan(&problem("cpu", None, Some(5.0e-13))).expect("FEM CPU supports the interval");
+    let planned = plan(&without_demag("cpu")).expect("FEM CPU supports the interval");
     let BackendPlanIR::Fem(fem) = planned.backend_plan else {
         panic!("expected FEM plan");
     };

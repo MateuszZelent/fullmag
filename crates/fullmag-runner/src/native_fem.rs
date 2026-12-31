@@ -16120,6 +16120,24 @@ mod tests {
         assert_ne!(key(&plan), without_interval);
         let error = NativeFemBackend::create(&plan).err().expect("the GPU must refuse the interval");
         assert_eq!(error.message, fullmag_ir::FieldRefreshPolicyIR::FEM_GPU_INTERVAL_ERROR);
+
+        // `auto` on the GPU has no device string. The session refuses before it creates a backend.
+        plan.mfem_device_string = None;
+        let mut session = PersistentNativeFemSession::new();
+        let context = crate::types::FemStageExecutionContext::from_fem_plan(&plan);
+        let error = session
+            .execute_relax_with_context(
+                crate::fem::engine::FemEngineKind::NativeGpu, &plan, &context, 1.0e-15, None,
+                fullmag_ir::ExecutionMode::Strict,
+            )
+            .err()
+            .expect("the GPU session must refuse the interval");
+        assert_eq!(error.message, fullmag_ir::FieldRefreshPolicyIR::FEM_GPU_INTERVAL_ERROR);
+        assert!(session.backend.is_none());
+
+        // Without a demagnetizing field the interval has no effect.
+        plan.enable_demag = false;
+        assert!(refuse_gpu_demag_interval(true, &plan).is_ok());
     }
 
     #[test]
@@ -16133,26 +16151,26 @@ mod tests {
             if !available {
                 continue;
             }
-            let mut plan = make_llg_test_plan();
-            for node in &mut plan.mesh.nodes {
-                for coordinate in node {
-                    *coordinate *= 1.0e-8;
-                }
-            }
-            plan.hmax *= 1.0e-8;
+            let mut plan = with_poisson_demag(make_exchange_only_plan());
+            plan.relaxation = None;
             plan.mfem_device_string = Some(device.into());
             plan.external_field = Some([0.0, 0.0, 1.0e5]);
             plan.fixed_timestep = Some(1.0e-15);
             plan.integrator = Some(IntegratorChoice::Heun);
             plan.adaptive_timestep = None;
             let mut session = PersistentNativeFemSession::new();
+            // Four steps. Returns the number of demagnetization solves.
             let run_stage = |session: &mut PersistentNativeFemSession, plan: &FemPlanIR| {
                 let context = crate::types::FemStageExecutionContext::from_fem_plan(plan);
                 session.execute_relax_with_context(
-                    engine, plan, &context, 1.0e-15, None, fullmag_ir::ExecutionMode::Strict,
-                ).map(|_| ()).map_err(|error| error.message)
+                    engine, plan, &context, 4.0e-15, None, fullmag_ir::ExecutionMode::Strict,
+                )
+                .map(|run| run.result.steps.iter().map(|step| step.demag_solves).sum::<u32>())
+                .map_err(|error| error.message)
             };
-            assert_eq!(run_stage(&mut session, &plan), Ok(()), "{device}: stage without an interval");
+            let every_stage = run_stage(&mut session, &plan)
+                .unwrap_or_else(|error| panic!("{device}: stage without an interval: {error}"));
+            assert!(every_stage >= 4, "{device}: {every_stage} solves without an interval");
             plan.field_refresh = Some(fullmag_ir::FieldRefreshPolicyIR {
                 demag_interval_s: Some(5.0e-12),
             });
@@ -16165,10 +16183,11 @@ mod tests {
                 // The refusal keeps the first backend, so the next valid stage reuses it.
                 assert!(session.backend.is_some());
                 plan.field_refresh = None;
-                assert_eq!(run_stage(&mut session, &plan), Ok(()));
+                assert!(run_stage(&mut session, &plan).is_ok());
                 assert_eq!((session.stats().create_count, session.stats().reuse_count), (1, 1));
             } else {
-                assert_eq!(second_stage, Ok(()));
+                let gated = second_stage.expect("the CPU supports the interval");
+                assert!(gated < every_stage, "{gated} solves with, {every_stage} without the interval");
                 assert_eq!(session.stats().create_count, 2, "the CPU must apply the new interval");
             }
         }

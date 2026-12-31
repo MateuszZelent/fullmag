@@ -95,7 +95,7 @@
         "si_unit": "$1$",
         "validation": "`\"exact\"`, `\"balanced\"`, or `\"fast\"`",
         "meaning": "sets demag refresh cadence (`None`, `5e-13` s, `2e-12` s)",
-        "backend_support": "FEM/FDM CPU/GPU: lowers to `field_refresh.demag_interval_s`; the FEM GPU accepts only `None`",
+        "backend_support": "FEM CPU applies it; the FEM GPU accepts only `None`; recorded but not applied on single-grid FDM; refused for multilayer FDM CPU",
         "problem_ir": "field_refresh.demag_interval_s"
       }
     ],

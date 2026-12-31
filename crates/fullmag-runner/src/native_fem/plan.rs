@@ -65,11 +65,7 @@ pub(super) fn refuse_gpu_demag_interval(
     on_gpu: bool,
     plan: &fullmag_ir::FemPlanIR,
 ) -> Result<(), crate::types::RunError> {
-    let has_interval = plan
-        .field_refresh
-        .as_ref()
-        .is_some_and(|policy| policy.demag_interval_s.is_some());
-    if on_gpu && has_interval {
+    if on_gpu && plan.has_demag_refresh_interval() {
         return Err(crate::types::RunError {
             message: fullmag_ir::FieldRefreshPolicyIR::FEM_GPU_INTERVAL_ERROR.to_string(),
         });

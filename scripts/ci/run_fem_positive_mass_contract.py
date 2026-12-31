@@ -472,6 +472,9 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
         (("fullmag-runner", "--features", "fem-gpu", "--lib"), (
             "native_fem::mesh_preparation::tests::runner_preparation_exercises_native_mesh_space_abi",
             "native_fem::mesh_preparation::tests::runner_preparation_tracks_geometry_independently_of_field_order",
+            "interactive_runtime::tests::fem_runtime_context_signature_keeps_the_demag_interval",
+            "native_fem::tests::gpu_backend_refuses_demag_interval_and_sessions_never_reuse_another_one",
+            "native_fem::tests::second_stage_with_demag_interval_stops_on_gpu_and_applies_on_cpu",
             "native_fem::tests::runner_mesh_pack_borrows_complete_lagrange_geometry_in_si",
             "native_fem::p2_magnetization::tests::p2_support_positions_follow_global_geometry",
             "native_fem::p2_magnetization::tests::p2_descriptors_distinguish_the_basis_even_on_an_identical_mfem_map",

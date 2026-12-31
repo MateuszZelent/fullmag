@@ -7591,6 +7591,10 @@ fn normalize_fem_runtime_context_signature(plan: &FemPlanIR) -> FemPlanIR {
     normalized.integrator = None;
     normalized.fixed_timestep = None;
     normalized.adaptive_timestep = None;
+    // An empty policy means the same as no policy.
+    normalized.field_refresh = normalized
+        .field_refresh
+        .filter(|policy| policy.demag_interval_s.is_some());
     normalized.relaxation = None;
     normalized.time_stage = Default::default();
     normalized
