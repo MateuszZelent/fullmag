@@ -1206,6 +1206,18 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
     package_key = 'native_cpu_package' if native_cpu else 'fdm_cuda_package'
     if native_checks:
         inputs[package_key] = _fdm_cuda_build(backend, selected, include_fem=requires_fem or native_cpu)
+    if scope == FMR_NATIVE_SCOPE:
+        # The test runner produces a real Relax certificate. Use the same
+        # verified source identity as the linked native libraries.
+        package = inputs[package_key]
+        command, = commands
+        cargo = command.index('/root/.cargo/bin/cargo')
+        commands = ((*command[:cargo],
+                     'FULLMAG_SOURCE_GIT_COMMIT=' + package['commit'],
+                     'FULLMAG_SOURCE_WORKTREE_STATE=clean',
+                     'FULLMAG_SOURCE_SNAPSHOT_SHA256=' + package['snapshot'],
+                     *command[cargo:]),)
+        inputs['commands'] = [list(commands[0])]
     if scope == 'fdm-cuda-relax-stop':
         receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
         if receipt_sha != inputs['fdm_cuda_package']['package_receipt_sha256']:
