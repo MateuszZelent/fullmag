@@ -57,10 +57,12 @@ def set_optional(key, value)
 end
 
 def apply_topic_approval!(category, require_approval)
-  if category.respond_to?(:category_setting) && category.category_setting.respond_to?(:topic_posting_review_mode=)
+  if category.respond_to?(:category_setting) &&
+       defined?(::CategorySetting) &&
+       ::CategorySetting.method_defined?(:topic_posting_review_mode=)
     setting = category.category_setting || category.build_category_setting
     setting.topic_posting_review_mode = require_approval ? "everyone" : "no_one"
-    setting.save! if setting.persisted?
+    setting.save! if category.persisted?
   elsif category.respond_to?(:require_topic_approval=)
     category.require_topic_approval = require_approval
   elsif require_approval
@@ -175,7 +177,6 @@ manifest.fetch("categories").each do |spec|
 
   approval_env = spec["require_topic_approval_env"]
   require_approval = approval_env ? env_bool(approval_env, default: false) : false
-  apply_topic_approval!(category, require_approval)
 
   if spec.fetch("allow_accepted_answers", false)
     category.custom_fields["enable_accepted_answers"] = "true"
@@ -184,6 +185,8 @@ manifest.fetch("categories").each do |spec|
   end
 
   category.save!
+  apply_topic_approval!(category, require_approval)
+  category.save! if category.changed?
   category.save_custom_fields(true)
   puts "[category] #{category.slug} (#{category.name}) approval=#{require_approval} solved=#{spec['allow_accepted_answers']}"
 end

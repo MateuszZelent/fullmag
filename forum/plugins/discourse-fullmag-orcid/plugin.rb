@@ -153,19 +153,19 @@ after_initialize do
 
   # Read from TopicView's preloaded user_custom_fields batch map to avoid N+1 queries on topic streams.
   add_to_serializer(:post, :user_orcid_id, respect_plugin_enabled: true) do
-    preloaded = @topic_view&.user_custom_fields&.[](object.user_id)
-    if preloaded.is_a?(Hash)
-      ::FullmagOrcid.extract_from_custom_fields(preloaded)
+    topic_fields = @topic_view&.user_custom_fields
+    if topic_fields.is_a?(Hash)
+      ::FullmagOrcid.extract_from_custom_fields(topic_fields[object.user_id])
     else
       ::FullmagOrcid.verified_orcid_for_user(object.user)
     end
   end
 
   add_to_serializer(:post, :user_orcid_url, respect_plugin_enabled: true) do
-    preloaded = @topic_view&.user_custom_fields&.[](object.user_id)
+    topic_fields = @topic_view&.user_custom_fields
     orcid_id =
-      if preloaded.is_a?(Hash)
-        ::FullmagOrcid.extract_from_custom_fields(preloaded)
+      if topic_fields.is_a?(Hash)
+        ::FullmagOrcid.extract_from_custom_fields(topic_fields[object.user_id])
       else
         ::FullmagOrcid.verified_orcid_for_user(object.user)
       end

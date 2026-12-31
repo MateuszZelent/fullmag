@@ -12,10 +12,14 @@ import zipfile
 FORUM_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = FORUM_DIR.parent
 THEME_SRC = FORUM_DIR / "theme/fullmag-discourse-theme"
+# Assets under assets/ must use Discourse theme_authorized_extensions (woff2, svg, etc.).
 CANONICAL_ASSETS = {
     "InterVariable-v4.1.woff2": REPO_ROOT / "apps/control-room/public/fonts/InterVariable-v4.1.woff2",
-    "LICENSE-Inter-OFL.txt": REPO_ROOT / "apps/control-room/public/fonts/LICENSE-Inter-OFL.txt",
     "fullmag-favicon.svg": REPO_ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
+}
+# License notices live at the theme root so Discourse's assets/ extension filter never rejects .txt.
+ROOT_NOTICES = {
+    "LICENSE-Inter-OFL.txt": REPO_ROOT / "apps/control-room/public/fonts/LICENSE-Inter-OFL.txt",
 }
 
 
@@ -29,6 +33,10 @@ def populate_theme_dir(destination: Path) -> None:
         if not src.is_file():
             raise FileNotFoundError(f"Canonical theme asset missing: {src}")
         shutil.copyfile(src, assets_dir / name)
+    for name, src in ROOT_NOTICES.items():
+        if not src.is_file():
+            raise FileNotFoundError(f"Canonical theme notice missing: {src}")
+        shutil.copyfile(src, destination / name)
 
 
 def build_theme_zip(output_zip: Path) -> None:
@@ -37,11 +45,15 @@ def build_theme_zip(output_zip: Path) -> None:
         for file_path in sorted(THEME_SRC.rglob("*")):
             if file_path.is_file():
                 rel = file_path.relative_to(THEME_SRC)
-                archive.write(file_path, arcname=str(rel))
+                archive.write(file_path, arcname=rel.as_posix())
         for name, src in CANONICAL_ASSETS.items():
             if not src.is_file():
                 raise FileNotFoundError(f"Canonical theme asset missing: {src}")
             archive.write(src, arcname=f"assets/{name}")
+        for name, src in ROOT_NOTICES.items():
+            if not src.is_file():
+                raise FileNotFoundError(f"Canonical theme notice missing: {src}")
+            archive.write(src, arcname=name)
 
 
 def main(argv: list[str] | None = None) -> int:

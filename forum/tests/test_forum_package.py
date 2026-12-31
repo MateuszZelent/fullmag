@@ -135,10 +135,11 @@ class ForumManifestAndThemeTest(unittest.TestCase):
                     "common/color_definitions.scss",
                     "locales/en.yml",
                     "assets/InterVariable-v4.1.woff2",
-                    "assets/LICENSE-Inter-OFL.txt",
+                    "LICENSE-Inter-OFL.txt",
                     "assets/fullmag-favicon.svg",
                 ):
                     self.assertIn(required, names)
+                self.assertNotIn("assets/LICENSE-Inter-OFL.txt", names)
 
 
 class RenderAppYmlTest(unittest.TestCase):
@@ -291,6 +292,7 @@ class ForumPluginAndProvisioningContractTest(unittest.TestCase):
         self.assertIn("set_required!(:enable_local_logins", provision)
         self.assertIn("set_required!(:openid_connect_match_by_email", provision)
         self.assertIn("set_required!(:openid_connect_allow_association_change", provision)
+        self.assertIn("defined?(::CategorySetting)", provision)
         self.assertIn("topic_posting_review_mode", provision)
         self.assertIn('category.custom_fields["enable_accepted_answers"] = "true"', provision)
         self.assertIn("parent_category_id: nil", provision)

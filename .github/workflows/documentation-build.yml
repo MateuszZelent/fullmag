@@ -133,6 +133,7 @@ jobs:
           cp "$changes_dir/changes.html" "$published_dir/index.html"
           grep --fixed-strings --quiet "development" "$published_dir/changes.html"
           grep --fixed-strings --quiet "Automatically generated list of changes" "$published_dir/index.html"
+          ! grep -rn "@@FORUM_NAV@@" "$published_dir"
 
       - name: Validate rendered scientific documentation
         run: >-
