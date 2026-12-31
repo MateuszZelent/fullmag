@@ -100,7 +100,7 @@ class AdmissionTests(AdmissionFixture):
                     patch.object(admission, "podman_socket", return_value=primary), \
                     patch.object(admission, "_socket_identity", return_value=(1, 2)), \
                     patch.object(admission, "_store", return_value=(["podman"], self.root, self.binding.store_sha256)), \
-                    patch.object(admission, "_capture", side_effect=["fs", "", AssertionError]) as capture:
+                    patch.object(admission, "_capture", side_effect=["12345678-9abc-4def-8012-3456789abcde", "", AssertionError]) as capture:
                 with self.assertRaisesRegex(disk.BudgetError, "selection changed"):
                     admission.metadata_volume(self.binding, "disk-budget", create=create)
                 self.assertEqual(capture.call_count, 2)

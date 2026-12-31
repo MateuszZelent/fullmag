@@ -123,6 +123,58 @@ class ReservationTests(unittest.TestCase):
             self.assertEqual(self.reserve("A").reason, "journal-unavailable")
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_uuid_bound_restart_keeps_inflight_reservations_and_waiters(self):
+        grant = self.reserve("A")
+        waiting = self.reserve("B", 45)
+        self.assertIsInstance(waiting, disk.Wait)
+        path, = (self.root / "maintenance-v1").glob("*.json")
+        lock = path.with_suffix(".lock")
+        state = disk._read(path)
+        state["lock"][0] += 16  # WSL assigned the disk a different minor number.
+        disk._write(path, state)
+        before = path.read_bytes()
+        with self.assertRaises(disk.BudgetError):
+            disk.inspect_budget(self.domain)
+        domain = dataclasses.replace(self.domain, journal_root=self.root,
+                                     journal_identity=(self.root.stat().st_dev, self.root.stat().st_ino),
+                                     uuid_bound=True)
+        self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 30 * GIB)
+        self.assertEqual(path.read_bytes(), before)
+        self.update(active_holders={grant.token: grant.attempt.holder})
+        self.assertEqual(disk.restore_grant(domain, grant.to_record()).token, grant.token)
+        with disk._transaction(domain) as current:
+            self.assertEqual(current["waiting"], state["waiting"])
+            self.assertTrue(current["waiting"])
+            self.assertEqual(current["active"], state["active"])
+            self.assertEqual(current["closed"], state["closed"])
+        self.assertEqual(path.read_bytes(), before)
+        disk.withdraw(domain, attempt("B"), "gen")
+        self.assertEqual(disk._read(path)["lock"], [lock.stat().st_dev, lock.stat().st_ino])
+        state["lock"][1] += 1
+        disk._write(path, state)
+        with self.assertRaises(disk.BudgetError):
+            disk.inspect_budget(domain)
+
+    def test_renumbering_does_not_evict_a_locked_fifo_owner(self):
+        grant = self.reserve("A")
+        domain = dataclasses.replace(self.domain, journal_root=self.root,
+                                     journal_identity=(self.root.stat().st_dev, self.root.stat().st_ino),
+                                     uuid_bound=True)
+        with disk.queue_owner() as owner:
+            waiting = disk.reserve(domain, attempt("B"), "gen", disk.PeakBytes(45 * GIB), owner=owner)
+            self.assertIsInstance(waiting, disk.Wait)
+            path, = (self.root / "maintenance-v1").glob("*.json")
+            state = disk._read(path)
+            state["lock"][0] += 16
+            ticket, = state["waiting"].values()
+            ticket["owner"][1] += 16
+            disk._write(path, state)
+            self.assertEqual(disk.reserve(domain, attempt("C"), "gen", disk.PeakBytes(GIB)).reason,
+                             "older-waiter")
+            self.assertEqual(disk.inspect_budget(domain)["waiting"], 2)
+        self.assertIsInstance(disk.reserve(domain, attempt("C"), "gen", disk.PeakBytes(GIB)), disk.Grant)
+        self.assertIn(grant.to_record(), disk.pending_for(domain, "group-A", "gen")[0])
+
     def test_journal_has_one_stable_lock_and_bounded_receipts(self):
         for number in range(disk.MAX_HISTORY + 4):
             grant = self.reserve(f"A{number}", 1)

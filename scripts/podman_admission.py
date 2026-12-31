@@ -125,6 +125,7 @@ def metadata_volume(binding, role, *, create):
     _require(binding.store_sha256 == selected_id and graph.stat().st_dev == selected.stat().st_dev,
              "Podman graph outside the coordinator domain")
     filesystem = _capture(["findmnt", "-rn", "-o", "UUID", "--target", str(graph)]).strip()
+    _require(re.fullmatch(r"[a-fA-F0-9][a-fA-F0-9-]+", filesystem), "missing coordinator filesystem UUID")
     key = _digest("v1", filesystem, os.getuid())
     name = f"fullmag-shared-{role}-v1-{key[:24]}"
     label = role + "-v1-" + key
@@ -189,7 +190,7 @@ def coordinator(binding, *, create=True):
                              parent_free_bytes=parent_free, terminals=terminals)
 
     return disk.Domain(f"podman-rootless-{os.getuid()}", store_id, key, policy, observe,
-                       journal_root=path, journal_identity=identity(path)), terminals
+                       journal_root=path, journal_identity=identity(path), uuid_bound=True), terminals
 
 
 def _admit(domain, attempt, peak, timeout, generation):

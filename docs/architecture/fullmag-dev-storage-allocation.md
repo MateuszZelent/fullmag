@@ -142,3 +142,19 @@ Różnica długości dwóch zmienionych zestawów, 6 590 820 100 −
 6 529 002 452, odpowiada dokładnie zmianie D. Tym razem da się wskazać
 każdą składową. Spisy są tylko odczytami. Zachowano wszystkie przypięcia
 i pierwszy dzienny zapis obserwacji.
+
+## Zmiana numeru urządzenia po restarcie WSL
+
+Podczas późniejszej kompilacji 31 grudnia WSL uruchomił się ponownie.
+Dla blokady globalnego budżetu zmienił się numer urządzenia 2096 → 2112.
+Inode 1708365, tożsamość maszyny, UUID systemu plików, katalog magazynu
+i polityka pozostały zgodne. Stary czytnik odrzucał cały rejestr.
+
+Dla domeny uwierzytelnionej przez Podmana z UUID w kluczu magazynu
+wiążemy numery urządzeń blokady i zajętych miejsc kolejki pod tą samą
+blokadą plikową. Sprawdzamy każdy inode. Odczyt nie zmienia dziennika.
+Nowe numery zapisuje atomowo dopiero kolejna transakcja zmieniająca stan.
+Pozostałe domeny wciąż wymagają ścisłej zgodności numeru urządzenia.
+Pierwsza kontrola po zmianie odczytała rewizję 753, 32 zamknięte wpisy
+i wciąż aktywną rezerwację 60 129 542 144 B. Sam restart hosta nie
+rozlicza procesu budowania ani nie upoważnia do zwolnienia miejsca.

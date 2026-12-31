@@ -254,6 +254,7 @@ class Domain:
 
     journal_root: Path | None = field(default=None, repr=False)
     journal_identity: tuple[int, int] | None = field(default=None, repr=False)
+    uuid_bound: bool = False
 
     def __post_init__(self):
         _labels(self.engine_id, self.store_id, self.filesystem_id)
@@ -376,6 +377,33 @@ def _sync(directory):
         os.close(fd)
 
 
+def _bind_lock_devices(domain, state, root, info):
+    """WSL can renumber a mounted disk across boots. Never replace a lock or a ticket."""
+    pin = state["lock"]
+    _check(isinstance(pin, list) and len(pin) == 2 and all(type(n) is int and n > 0 for n in pin)
+           and pin[1] == info.st_ino and info.st_dev == root.stat().st_dev, "budget lock changed")
+    if pin[0] == info.st_dev:
+        return
+    # The caller already checked the checksum, machine, graph, filesystem UUID,
+    # user, journal directory and policy. Non-UUID domains require exact st_dev.
+    _check(domain.uuid_bound and domain.journal_identity is not None
+           and domain.journal_identity[0] == info.st_dev and info.st_size == 1
+           and info.st_uid == os.getuid(), "budget lock device changed")
+    for ticket in state["waiting"].values():
+        owner = ticket.get("owner")
+        if owner is None:
+            continue
+        _check(isinstance(owner, list) and len(owner) == 3 and all(type(n) is int for n in owner)
+               and 0 <= owner[0] < MAX_ACTIVE and owner[1] == pin[0], "invalid queue owner")
+        slot = (root / f"waiter-{owner[0]}.lock").lstat()
+        _check(stat.S_ISREG(slot.st_mode) and slot.st_nlink == 1 and slot.st_uid == info.st_uid
+               and (slot.st_dev, slot.st_ino) == (info.st_dev, owner[2]), "queue ownership changed")
+        owner[1] = info.st_dev
+    # Normalize before computing the baseline. Read-only calls remain read-only,
+    # and the next real transaction persists all device numbers atomically.
+    pin[0] = info.st_dev
+
+
 @contextmanager
 def _transaction(domain, *, bootstrap=False):
     """No upgrades, no GC and no acquisitions of work locks under this lock."""
@@ -417,9 +445,9 @@ def _transaction(domain, *, bootstrap=False):
             if path.exists() or path.is_symlink():
                 state = _read(path)
                 _check(set(state) == {"schema", "domain", "lock", "revision", "active", "waiting", "closed"}
-                       and state["schema"] == SCHEMA and state["domain"] == domain.binding()
-                       and state["lock"] == [info.st_dev, info.st_ino],
+                       and state["schema"] == SCHEMA and state["domain"] == domain.binding(),
                        "budget lock, domain or approved policy changed")
+                _bind_lock_devices(domain, state, root, info)
             else:
                 _check(bootstrap and info.st_size == 0, "previously initialized budget is missing")
                 state = {"schema": SCHEMA, "domain": domain.binding(), "revision": 0,
