@@ -20,6 +20,7 @@ pub(crate) const MAX_HANDOFF_BYTES: usize =
 const MAX_HANDOFF_BASE64_BYTES: usize = MAX_HANDOFF_BYTES.div_ceil(3) * 4;
 pub(crate) const MAX_HANDOFF_REQUEST_BYTES: usize = MAX_HANDOFF_BASE64_BYTES + 1024;
 const MAX_BUNDLE_BYTES: usize = fullmag_application::FREQUENCY_RESPONSE_BUNDLE_MAX_BYTES;
+const STORE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub(crate) struct FmrBand {
@@ -75,6 +76,15 @@ struct CommandSource {
 
 fn invalid(message: impl std::fmt::Display) -> ApiError {
     ApiError::conflict(format!("FMR accepted study transport: {message}"))
+}
+
+// Acquire on a blocking thread. Only native lock contention is retried by the
+// runtime helper. Keep the fence alive through the accepted evidence read.
+fn acquire_fmr_read(
+    store: &SessionStore,
+    wait: std::time::Duration,
+) -> Result<fullmag_session::ReadTransaction, ApiError> {
+    fullmag_runtime_control::acquire_store_read_transaction(store, wait).map_err(invalid)
 }
 
 fn open_store(state: &AppState) -> Result<SessionStore, ApiError> {
@@ -160,7 +170,7 @@ fn handoff_step(source: &CommandSource) -> Result<String, ApiError> {
     } else {
         None
     };
-    let _read = source.store.read_transaction().map_err(invalid)?;
+    let _read = acquire_fmr_read(&source.store, STORE_READ_WAIT)?;
     let run = source
         .store
         .read_run_catalog(source.run.as_str())
@@ -340,7 +350,7 @@ fn read_fmr_band(source: CommandSource, command_id: String) -> Result<FmrBand, A
         &source.project,
     )
     .map_err(invalid)?;
-    let _read = source.store.read_transaction().map_err(invalid)?;
+    let _read = acquire_fmr_read(&source.store, STORE_READ_WAIT)?;
     let run = source
         .store
         .read_run_catalog(source.run.as_str())
@@ -611,4 +621,50 @@ fn read_fmr_point(
         solver_relative_tolerance: meta.solver_relative_tolerance,
         converged: true,
     })
+}
+
+#[cfg(test)]
+mod read_fence_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn read_fence_waits_for_writer_and_preserves_conflict_on_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(directory.path()).unwrap();
+        let writer = store.write_transaction().unwrap();
+        let error = acquire_fmr_read(&store, Duration::ZERO).err().unwrap();
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let root = directory.path().to_owned();
+            scope.spawn(move || {
+                let reader = SessionStore::open_existing(root).unwrap();
+                started_tx.send(()).unwrap();
+                let result = acquire_fmr_read(&reader, Duration::from_secs(3)).map(|_| ());
+                done_tx.send(result).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(matches!(
+                done_rx.recv_timeout(Duration::from_millis(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            drop(writer);
+            done_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn corrupt_descriptor_is_not_retried() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(directory.path()).unwrap();
+        std::fs::write(directory.path().join("WRITER.lock"), b"invalid").unwrap();
+        let start = Instant::now();
+        let error = acquire_fmr_read(&store, Duration::from_secs(5)).err().unwrap();
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+        assert!(error.message.contains("corrupt"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }

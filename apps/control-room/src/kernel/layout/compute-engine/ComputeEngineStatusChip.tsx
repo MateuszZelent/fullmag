@@ -4,12 +4,13 @@ import { Monitor, Server } from "lucide-react";
 
 import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import { isEngineRunActive } from "@/kernel/resources/computeEngineStore";
+import { useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
 import { useRemoteEngine } from "@/kernel/resources/useRemoteEngine";
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import { useIsRemoteBackend } from "@/kernel/runtime/useRuntimeContext";
 
 import { matchesAllocation } from "./allocationRules";
-import { forSession, summarizeActiveComputeChip } from "./computeEngineModel";
+import { extractActiveSweepLoopFromScene, forSession, summarizeActiveComputeChip } from "./computeEngineModel";
 
 export interface ComputeEngineStatusChipProps {
   readonly onOpen: () => void;
@@ -18,7 +19,15 @@ export interface ComputeEngineStatusChipProps {
 export function ComputeEngineStatusChip(props: ComputeEngineStatusChipProps) {
   const enabled = useMicroLabEnabled();
   const remote = useIsRemoteBackend();
-  return enabled && !remote ? <ActiveComputeChip {...props} /> : null;
+  if (remote) return null;
+  return enabled ? <ActiveComputeChip {...props} /> : <LocalSweepChip {...props} />;
+}
+
+function LocalSweepChip({ onOpen }: ComputeEngineStatusChipProps) {
+  const identity = useSessionResourceIdentity();
+  const scene = useSceneResource({ enabled: Boolean(identity) });
+  if (!identity || !extractActiveSweepLoopFromScene(scene.data)) return null;
+  return <ComputeChip onOpen={onOpen} label="Local sweep" tone="local" />;
 }
 
 function chipState(engine: ReturnType<typeof useRemoteEngine>, sessionId?: string) {
@@ -49,11 +58,19 @@ function ActiveComputeChip({ onOpen }: ComputeEngineStatusChipProps) {
   const engine = useRemoteEngine({ pollActive: true });
   const sessionId = useSessionResourceIdentity()?.sessionId;
   const { label, tone } = chipState(engine, sessionId);
+  return <ComputeChip onOpen={onOpen} label={label} tone={tone} shortcut />;
+}
+
+function ComputeChip({ onOpen, label, tone, shortcut }: ComputeEngineStatusChipProps & {
+  readonly label: string;
+  readonly tone: string;
+  readonly shortcut?: boolean;
+}) {
   const Icon = tone === "local" ? Monitor : Server;
   return (
     <button type="button" className={"fm-compute-engine-chip fm-compute-engine-chip--" + tone}
       data-action="open-compute-engine" data-engine-tone={tone}
-      title="Compute Engine · Ctrl+Shift+E" aria-label={"Compute Engine · " + label}
+      title={shortcut ? "Compute Engine · Ctrl+Shift+E" : "Compute Engine · Local sweep"} aria-label={"Compute Engine · " + label}
       onClick={onOpen}>
       <span className="fm-compute-engine-chip__dot" aria-hidden />
       <Icon size={12} aria-hidden />

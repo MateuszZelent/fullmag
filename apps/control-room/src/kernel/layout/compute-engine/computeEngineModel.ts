@@ -672,6 +672,18 @@ function flattenEnabledComputeStages(
   return out;
 }
 
+// Python may serialize an unspecified RF wave vector as an empty string.
+// Match the API's three-component SI input without coercing booleans or blanks.
+function isZeroRfWaveVector(value: unknown): boolean {
+  if (value == null) return true;
+  if (Array.isArray(value)) return value.length === 3 && value.every(component => component === 0);
+  if (typeof value !== "string") return false;
+  if (!value.trim()) return true;
+  const components = value.split(",");
+  return components.length === 3 && components.every(component =>
+    /^[+-]?(?:0+(?:\.0*)?|\.0+)(?:[eE][+-]?\d+)?$/.test(component.trim()));
+}
+
 export function extractActiveSweepLoopFromScene(scene: unknown, sweepId?: string): ActiveStudySweepSummary | null {
   const root = record(scene);
   const study = root.study ?? record(root.scene).study ?? root;
@@ -684,10 +696,9 @@ export function extractActiveSweepLoopFromScene(scene: unknown, sweepId?: string
   const totalCases = Math.max(1, caseCountResult.count || 1);
   const computeStages = flattenEnabledComputeStages(sweep.children);
   const response = computeStages.find(stage => stage.stageKind === "frequency_response")?.payload;
-  const kVector = response?.frequency_k_vector ?? response?.k_vector;
-  const kSampling = response?.frequency_k_sampling ?? response?.k_sampling;
-  const atKZero = (kVector == null || (Array.isArray(kVector) && kVector.length === 3 &&
-    kVector.every(value => Number(value) === 0))) && kSampling == null;
+  const atKZero = isZeroRfWaveVector(response?.frequency_k_vector) &&
+    isZeroRfWaveVector(response?.k_vector) &&
+    response?.frequency_k_sampling == null && response?.k_sampling == null;
   const sequentialPrefixUntilStageId =
     sweep.state_policy.kind === "pipelined_continuation"
       ? sweep.state_policy.sequential_prefix_until_stage_id

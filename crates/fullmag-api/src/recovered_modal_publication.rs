@@ -799,7 +799,7 @@ fn verify_under_writer(
             until_seconds: lowered.until_seconds,
             resolved_input: resolved_task_input,
         };
-        let (_bound_plan, handoff) = crate::accepted_relax_equilibrium::prepare_modal_handoff(
+        let handoff = crate::accepted_relax_equilibrium::recover_modal_handoff(
             store,
             &accepted,
             &worker_step,

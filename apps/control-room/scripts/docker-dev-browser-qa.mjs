@@ -433,16 +433,22 @@ async function proveFmrMap(page, session, origin) {
   await modal.waitFor({ timeout });
   const section = modal.locator('section[aria-label="Parametric Study Sweep"]');
   await section.waitFor({ timeout });
-  const planWait = page.waitForResponse(response => {
-    if (new URL(response.url()).pathname !== "/v2/platform/microlab/study-sweeps/plan" ||
-        response.request().method() !== "POST") return false;
-    const body = response.request().postDataJSON();
-    return body?.local === true && body?.requested_device === "cpu" && body?.fmr_max_band_size === 151;
-  }, { timeout });
-  await section.getByLabel("Sweep execution location").selectOption("local");
-  await section.getByRole("radio", { name: "CPU", exact: true }).check();
-  await section.getByLabel("Maximum frequencies per band").fill("151");
-  const planResponse = await planWait;
+  await section.getByLabel("Sweep execution location").selectOption("local", { timeout });
+  // The keyboard-accessible radio itself is clipped. Exercise its visible label.
+  const cpu = section.getByRole("radio", { name: "CPU", exact: true });
+  await section.locator("label").filter({
+    has: page.getByRole("radio", { name: "CPU", exact: true }),
+  }).click({ timeout });
+  if (!await cpu.isChecked()) throw new Error("The CPU sweep option was not selected");
+  const [planResponse] = await Promise.all([
+    page.waitForResponse(response => {
+      if (new URL(response.url()).pathname !== "/v2/platform/microlab/study-sweeps/plan" ||
+          response.request().method() !== "POST") return false;
+      const body = response.request().postDataJSON();
+      return body?.local === true && body?.requested_device === "cpu" && body?.fmr_max_band_size === 151;
+    }, { timeout }),
+    section.getByLabel("Maximum frequencies per band").fill("151", { timeout }),
+  ]);
   if (!planResponse.ok()) throw new Error("FMR plan validation failed");
   const plan = await planResponse.json();
   if (plan.sweep_node_id !== run.plan.sweep_node_id) throw new Error("FMR pool belongs to another sweep");
@@ -467,7 +473,8 @@ async function proveFmrMap(page, session, origin) {
     const expected = col === 150 ? "2.500" : "2.510";
     await map.getByText(new RegExp("Frequency " + expected.replace(".", "[.]") + " GHz")).waitFor({ timeout });
     const status = await map.getByRole("status").innerText();
-    if (!status.includes("verified") || !status.includes("W/m³") ||
+    const power = bytes.readDoubleLE(16 + 8 * (rows + cols + cols + col));
+    if (status.trim() !== "verified · " + power.toPrecision(4) + " W/m³" ||
         await fieldSlider.inputValue() !== "1" || await frequencySlider.inputValue() !== String(col)) {
       throw new Error("FMR selected sample did not show a verified power density");
     }
@@ -478,7 +485,10 @@ async function proveFmrMap(page, session, origin) {
     const chart = map.getByRole("img", { name });
     await chart.waitFor({ timeout });
     const path = await chart.locator("path").last().getAttribute("d");
-    if (!path?.includes("M")) throw new Error("FMR slice is empty: " + name);
+    const samples = name === cuts[0] ? cols : rows;
+    if (!path?.startsWith("M") || (path.match(/L/g) ?? []).length !== samples - 1) {
+      throw new Error("Incomplete FMR slice: " + name);
+    }
   }
   await modal.getByRole("button", { name: "Close Compute Engine" }).click();
   await modal.waitFor({ state: "hidden", timeout });
@@ -2922,7 +2932,8 @@ const main = async () => {
     let fmrSessionId = null;
     if (scenarioSetting === "fmr-map") {
       // The isolated browser may not use any MicroLab credentials or dispatch
-      // any compute. The sole admitted POST is the local, read-only plan.
+      // any compute. Allow the local plan, static script analysis, and the
+      // same display and diagnostics traffic as the regular workspace.
       await page.route("**/v2/**", async route => {
         const request = route.request(), url = new URL(request.url()), method = request.method();
         if (url.origin !== loopbackProxy.origin) throw new Error("Unexpected FMR API origin");
@@ -2934,9 +2945,17 @@ const main = async () => {
           if (fmrSessionId && body?.session_id === fmrSessionId && body.local === true && body.project_id === 0 &&
               !request.headers()["x-fullmag-microlab-session"]) return route.continue();
         }
-        // Presentation acknowledgements are not model edits or execution.
-        if (method === "POST" && url.pathname === "/v2/sessions/current/visualization/client-acks") {
-          return route.fulfill({ status: 204 });
+        const activePath = fmrSessionId && "/v2/sessions/" + encodeURIComponent(fmrSessionId);
+        if ((method === "PUT" && (url.pathname === "/v2/sessions/current/thumbnail" ||
+              (activePath && url.pathname === activePath + "/thumbnail"))) ||
+            (method === "POST" && activePath && url.pathname === activePath + "/diagnostics/session-errors") ||
+            (method === "POST" && [
+          "/v2/sessions/current/model/script/analyze",
+          "/v2/sessions/current/diagnostics/session-errors",
+          "/v2/sessions/current/visualization/client-acks",
+        ].includes(url.pathname)) ||
+            (method === "PATCH" && url.pathname === "/v2/sessions/current/visualization/state")) {
+          return route.continue();
         }
         if (blockedMutations.length < 16) blockedMutations.push({ method, path: url.pathname });
         return route.abort("blockedbyclient");

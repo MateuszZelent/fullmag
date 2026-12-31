@@ -1149,7 +1149,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                 ('-p', 'fullmag-runner', '--lib', 'fem::eigen_equilibrium_contract::producer_provenance_tests::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'microlab::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'accepted_relax_equilibrium::'),
-                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'fmr_map_stage_identity_'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'recovered_modal_publication::tests::'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'results::generation_snapshot_tests::'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'sessions::fmr_study::'),
                 ('-p', 'fullmag-application', '--lib', 'fmr_map_'),
                 ('-p', 'fullmag-runtime-control', '--lib', 'process_environment::'),
                 ('-p', 'fullmag-api', '--test', 'microlab_study_dag_orchestrator'),
@@ -1207,6 +1209,18 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
     package_key = 'native_cpu_package' if native_cpu else 'fdm_cuda_package'
     if native_checks:
         inputs[package_key] = _fdm_cuda_build(backend, selected, include_fem=requires_fem or native_cpu)
+    if scope == FMR_NATIVE_SCOPE:
+        # The test runner produces a real Relax certificate. Use the same
+        # verified source identity as the linked native libraries.
+        package = inputs[package_key]
+        command, = commands
+        cargo = command.index('/root/.cargo/bin/cargo')
+        commands = ((*command[:cargo],
+                     'FULLMAG_SOURCE_GIT_COMMIT=' + package['commit'],
+                     'FULLMAG_SOURCE_WORKTREE_STATE=clean',
+                     'FULLMAG_SOURCE_SNAPSHOT_SHA256=' + package['snapshot'],
+                     *command[cargo:]),)
+        inputs['commands'] = [list(commands[0])]
     if scope == 'fdm-cuda-relax-stop':
         receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
         if receipt_sha != inputs['fdm_cuda_package']['package_receipt_sha256']:

@@ -2159,11 +2159,9 @@ pub fn estimate_pilot_sizing(
         .unwrap_or("case_0000")
         .to_string();
 
-    let shard_sum_ms: u64 = detail
-        .shards
-        .iter()
-        .map(|shard| shard.elapsed_ms.unwrap_or(0))
-        .sum();
+    let shard_sum_ms = detail.shards.iter().try_fold(0u64, |sum, shard| {
+        sum.checked_add(shard.elapsed_ms.unwrap_or(0))
+    })?;
     let pool_span_ms = detail
         .ended_at_ms
         .map(|end| end.saturating_sub(detail.created_at_ms))
@@ -2199,12 +2197,84 @@ pub fn estimate_pilot_sizing(
             }
         }
     };
-    let recommended_workers = plan
-        .requested_max_workers
-        .min(dag_max_parallelism)
-        .min(total_cases)
-        .clamp(1, 32);
+    let worker_limit = plan.requested_max_workers.min(dag_max_parallelism).clamp(1, 32);
+    let (recommended_workers, estimated_full_sweep_wall_ms) = if plan.fmr_frequency_bands.is_empty() {
+        estimate_case_schedule(plan, detail, measured_wall_ms, worker_limit)
+    } else {
+        estimate_fmr_schedule(plan, detail, worker_limit)?
+    };
+    let estimated_full_sweep_wall_s = estimated_full_sweep_wall_ms.div_ceil(1000).max(1);
 
+    // 50% walltime margin + 5 min minimum Slurm startup/staging buffer, capped at 7 days.
+    let buffered_s = estimated_full_sweep_wall_s
+        .saturating_mul(3)
+        .div_ceil(2)
+        .max(300)
+        .min(7 * 86_400);
+    let recommended_time_limit = format_slurm_time_limit(buffered_s);
+
+    Some(PilotSizingEstimate {
+        pilot_case_id,
+        measured_wall_ms,
+        recommended_memory_gb,
+        recommended_time_limit,
+        recommended_workers,
+        estimated_full_sweep_wall_s,
+    })
+}
+
+// The FMR compiler emits one Relax followed by its independent bands per visit.
+// Replay the pool's first-ready dispatch order with the pilot timings. The next
+// Relax depends only on the previous Relax, never on the completion of its bands.
+fn estimate_fmr_schedule(
+    plan: &StudySweepDagPlanPreview,
+    detail: &MicroLabPoolDetail,
+    worker_limit: usize,
+) -> Option<(usize, u64)> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+
+    if plan.total_cases == 0
+        || detail.shards.len() != plan.fmr_frequency_bands.len() + 1
+        || plan.total_cases.checked_mul(detail.shards.len())? > MAX_POOL_TASKS
+    {
+        return None;
+    }
+    let times = detail.shards.iter()
+        .map(|s| s.elapsed_ms.filter(|&ms| ms > 0))
+        .collect::<Option<Vec<_>>>()?;
+    let (&relax_ms, bands) = times.split_first()?;
+    // A one-worker local pilot alone does not establish disjoint resource offers.
+    let cap = if detail.project_id == 0 { 1 } else { worker_limit };
+    let mut best = None;
+    for workers in 1..=cap {
+        let mut available = BinaryHeap::from(vec![Reverse(0u64); workers]);
+        let mut relaxed = 0;
+        let mut end = 0;
+        for _ in 0..plan.total_cases {
+            let Reverse(free) = available.pop()?;
+            relaxed = free.max(relaxed).checked_add(relax_ms)?;
+            available.push(Reverse(relaxed));
+            for &ms in bands {
+                let Reverse(free) = available.pop()?;
+                let finish = free.max(relaxed).checked_add(ms)?;
+                end = end.max(finish);
+                available.push(Reverse(finish));
+            }
+        }
+        // Prefer the smallest allocation at the same predicted duration.
+        best = Some(best.map_or((end, workers), |old| std::cmp::min(old, (end, workers))));
+    }
+    best.map(|(end, workers)| (workers, end))
+}
+
+fn estimate_case_schedule(
+    plan: &StudySweepDagPlanPreview,
+    detail: &MicroLabPoolDetail,
+    measured_wall_ms: u64,
+    worker_limit: usize,
+) -> (usize, u64) {
+    let total_cases = plan.total_cases.max(1);
+    let recommended_workers = worker_limit.min(total_cases);
     let waves = (total_cases as u64).div_ceil(recommended_workers as u64);
     let wave_wall_ms = waves.saturating_mul(measured_wall_ms);
 
@@ -2253,24 +2323,7 @@ pub fn estimate_pilot_sizing(
         SweepStatePolicyKind::Independent | SweepStatePolicyKind::Continuation => wave_wall_ms,
     };
 
-    let estimated_full_sweep_wall_s = estimated_full_sweep_wall_ms.div_ceil(1000).max(1);
-
-    // 50% walltime margin + 5 min minimum Slurm startup/staging buffer, capped at 7 days.
-    let buffered_s = estimated_full_sweep_wall_s
-        .saturating_mul(3)
-        .div_ceil(2)
-        .max(300)
-        .min(7 * 86_400);
-    let recommended_time_limit = format_slurm_time_limit(buffered_s);
-
-    Some(PilotSizingEstimate {
-        pilot_case_id,
-        measured_wall_ms,
-        recommended_memory_gb,
-        recommended_time_limit,
-        recommended_workers,
-        estimated_full_sweep_wall_s,
-    })
+    (recommended_workers, estimated_full_sweep_wall_ms)
 }
 
 fn extract_peak_memory_gb(exec: &Value) -> Option<u32> {

@@ -195,27 +195,7 @@ pub(super) async fn execute(st: &FakeWorkerServerState) -> Result<(), StatusCode
     Ok(())
 }
 
-#[tokio::test]
-async fn two_field_fmr_bands_keep_their_own_handoff_across_parallel_relaxation() {
-    let temp = tempfile::tempdir().unwrap();
-    let fmr = Arc::new(Harness::default());
-    let mut shared = SharedTestHarness::new();
-    Arc::get_mut(&mut shared).unwrap().fmr = Some(fmr.clone());
-    let mut endpoints = Vec::new();
-    let mut servers = Vec::new();
-    for slot in 0..2 {
-        let token = format!("worker_fmr_{slot}_0123456789abcdef01234567");
-        let (url, handle) = spawn_fake_worker_server(slot, &token, shared.clone()).await;
-        endpoints.push((url, token));
-        servers.push(handle);
-    }
-    let driver = Arc::new(MockSlurmDriver::new(endpoints));
-    let manager = Arc::new(PoolManager::with_driver_and_policy(
-        driver.clone(),
-        PoolFsPolicy::for_roots(vec![temp.path().to_path_buf()]),
-        fast_timings(),
-    ));
-    let orchestrator = StudyDagOrchestrator::new(manager);
+fn two_field_scene() -> SceneDocument {
     let sweep = SweepLoopNode {
         id: "sweep_fmr".into(),
         label: "Two-field FMR".into(),
@@ -258,6 +238,77 @@ async fn two_field_fmr_bands_keep_their_own_handoff_across_parallel_relaxation()
     let mut scene = build_scene_with_sweep(sweep);
     scene.study.requested_precision = "double".into();
     scene.study.requested_mode = "strict".into();
+    scene
+}
+
+#[test]
+fn fmr_pilot_sizes_parallel_bands_and_respects_the_relax_chain() {
+    let mut req = base_submit_request(10, Partition::ProximaCpu, RequestedDevice::Cpu);
+    req.pilot_only = true;
+    let (mut plan, pool) = compile_study_sweep_pool_request(&two_field_scene(), &req).unwrap();
+    assert_eq!((plan.total_cases, pool.tasks.len()), (2, 3));
+    let shards: Vec<_> = pool.tasks.iter().zip([2000, 10000, 8000]).map(|(task, ms)| {
+        json!({"shard_id":task.shard_id,"label":"pilot","status":"completed",
+               "attempts":1,"elapsed_ms":ms,"output_files":[]})
+    }).collect();
+    let mut detail: MicroLabPoolDetail = serde_json::from_value(json!({
+        "pool_id":"pilot","name":"FMR","status":"completed","project_id":44,
+        "partition":"proxima-cpu","requested_device":"cpu","failure_policy":"continue_independent",
+        "max_workers":1,"num_cpus":10,"memory_gb":24,"time_limit":"01:00:00",
+        "total_tasks":3,"completed_tasks":3,"running_tasks":0,"failed_tasks":0,
+        "queued_tasks":0,"output_directory":"/results","shards":shards,
+        "workers":[],"created_at_ms":1,"updated_at_ms":20001,"ended_at_ms":20001
+    })).unwrap();
+
+    // Four RF slots are legal. Relax 1 can start at 2 s and its last band ends at 14 s.
+    for (cap, workers, seconds) in [(10, 4, 14), (3, 3, 18), (2, 2, 22), (1, 1, 40)] {
+        plan.requested_max_workers = cap;
+        let estimate = estimate_pilot_sizing(&plan, &detail).unwrap();
+        assert_eq!(estimate.measured_wall_ms, 20000);
+        assert_eq!((estimate.recommended_workers, estimate.estimated_full_sweep_wall_s),
+                   (workers, seconds));
+    }
+    plan.requested_max_workers = 10;
+    plan.dag_effective_max_parallelism = 2;
+    assert_eq!(estimate_pilot_sizing(&plan, &detail).unwrap().recommended_workers, 2);
+    // A long prefix leaves no work for a fourth worker.
+    plan.dag_effective_max_parallelism = 4;
+    detail.shards[0].elapsed_ms = Some(15000);
+    let estimate = estimate_pilot_sizing(&plan, &detail).unwrap();
+    assert_eq!((estimate.recommended_workers, estimate.estimated_full_sweep_wall_s), (3, 40));
+    // A local pilot proves just one slot. Never promise extra local allocations.
+    detail.project_id = 0;
+    let local = estimate_pilot_sizing(&plan, &detail).unwrap();
+    assert_eq!((local.recommended_workers, local.estimated_full_sweep_wall_s), (1, 66));
+    detail.shards[2].elapsed_ms = None;
+    assert!(estimate_pilot_sizing(&plan, &detail).is_none());
+    detail.shards[2].elapsed_ms = Some(8000);
+    plan.total_cases = 1000;
+    assert!(estimate_pilot_sizing(&plan, &detail).is_none());
+}
+
+#[tokio::test]
+async fn two_field_fmr_bands_keep_their_own_handoff_across_parallel_relaxation() {
+    let temp = tempfile::tempdir().unwrap();
+    let fmr = Arc::new(Harness::default());
+    let mut shared = SharedTestHarness::new();
+    Arc::get_mut(&mut shared).unwrap().fmr = Some(fmr.clone());
+    let mut endpoints = Vec::new();
+    let mut servers = Vec::new();
+    for slot in 0..2 {
+        let token = format!("worker_fmr_{slot}_0123456789abcdef01234567");
+        let (url, handle) = spawn_fake_worker_server(slot, &token, shared.clone()).await;
+        endpoints.push((url, token));
+        servers.push(handle);
+    }
+    let driver = Arc::new(MockSlurmDriver::new(endpoints));
+    let manager = Arc::new(PoolManager::with_driver_and_policy(
+        driver.clone(),
+        PoolFsPolicy::for_roots(vec![temp.path().to_path_buf()]),
+        fast_timings(),
+    ));
+    let orchestrator = StudyDagOrchestrator::new(manager);
+    let scene = two_field_scene();
     let mut req = base_submit_request(10, Partition::ProximaCpu, RequestedDevice::Cpu);
     let preview = plan_study_sweep_dag(&scene, &req).expect("FMR plan");
     assert_eq!(preview.dag_effective_max_parallelism, 4);

@@ -49,7 +49,9 @@ class FemLagrangeCpuScopeTests(unittest.TestCase):
                 control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
                 with mock.patch.object(authoring.codegen, '_running_service', return_value=('backend', backend)), \
                         mock.patch.object(authoring, '_source_hashes', return_value={}), \
-                        mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
+                        mock.patch.object(authoring, '_fdm_cuda_build', return_value={
+                            'commit': 'c' * 40, 'snapshot': 'a' * 64,
+                        }) as package, \
                         mock.patch.object(authoring, 'docker_capture', return_value=result) as execute, \
                         mock.patch('builtins.print'):
                     self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), int(missing is not None))
@@ -58,6 +60,12 @@ class FemLagrangeCpuScopeTests(unittest.TestCase):
                 self.assertIn('fem-native', command)
                 self.assertNotIn('fem-gpu', command)
                 self.assertNotIn('cuda', command)
+                if scope == authoring.FMR_NATIVE_SCOPE:
+                    env = command[command.index('-u') + 2:command.index('/root/.cargo/bin/cargo')]
+                    self.assertIn('FULLMAG_SOURCE_GIT_COMMIT=' + 'c' * 40, env)
+                    self.assertIn('FULLMAG_SOURCE_WORKTREE_STATE=clean', env)
+                    self.assertIn('FULLMAG_SOURCE_SNAPSHOT_SHA256=' + 'a' * 64, env)
+                    self.assertEqual(receipt['commands'][0], list(command[command.index('/usr/bin/env'):]))
                 self.assertEqual(command[-len(cases):], cases)
                 self.assertIn('--exact', command)
                 self.assertEqual(package.call_count, 2)
