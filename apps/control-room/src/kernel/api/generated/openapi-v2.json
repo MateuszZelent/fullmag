@@ -69482,6 +69482,17 @@
               "null"
             ]
           },
+          "mode_wavevector_rad_per_m": {
+            "description": "Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "nx": {
             "minimum": 0,
             "type": "integer"
@@ -69538,6 +69549,17 @@
           },
           "m0_dir": {
             "description": "Equilibrium magnetization unit vector `m0` estimated from the ROI initial frame.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "mode_wavevector_rad_per_m": {
+            "description": "Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field.",
             "items": {
               "format": "double",
               "type": "number"
@@ -69729,6 +69751,17 @@
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          },
+          "mode_wavevector_rad_per_m": {
+            "description": "Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "operation": {
             "$ref": "#/components/schemas/TrajectoryOperation"

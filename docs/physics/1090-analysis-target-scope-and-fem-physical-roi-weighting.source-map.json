@@ -158,6 +158,26 @@
         "native-disp-bridge",
         "native-cpp-disp"
       ]
+    },
+    {
+      "id": "eq-target-fdm-single-k",
+      "symbols": [
+        "q_mode",
+        "cell_j",
+        "pos_j",
+        "group_G",
+        "count_G",
+        "unit_i",
+        "mode_U",
+        "mode_A",
+        "mode_iso",
+        "f_k",
+        "c"
+      ],
+      "sources": [
+        "fdm-single-k",
+        "native-fft-bridge"
+      ]
     }
   ],
   "symbols": [
@@ -209,7 +229,16 @@
     {"id": "r_i", "latex": "\\mathbf{r}_i", "meaning": "Położenie kartezjańskie węzła FEM $i$", "si_unit": "\\mathrm{m}"},
     {"id": "m_tilde_ic", "latex": "\\tilde{m}_{i,c}", "meaning": "Zespolone widmo czasowe składowej $c$ w węźle $i$", "si_unit": "1"},
     {"id": "S_fem", "latex": "S_{\\mathrm{FEM}}", "meaning": "Ważone natężenie dyspersji fal spinowych FEM", "si_unit": "1"},
-    {"id": "c", "latex": "c", "meaning": "Indeks składowej magnetyzacji", "si_unit": "1"}
+    {"id": "c", "latex": "c", "meaning": "Indeks składowej magnetyzacji", "si_unit": "1"},
+    {"id": "q_mode", "latex": "\\mathbf{q}", "meaning": "Wybrany wektor falowy w płaszczyźnie siatki", "si_unit": "\\mathrm{rad\\,m^{-1}}"},
+    {"id": "cell_j", "latex": "j", "meaning": "Indeks aktywnej komórki", "si_unit": "1"},
+    {"id": "pos_j", "latex": "\\mathbf{r}_j", "meaning": "Położenie komórki na efektywnej siatce FDM", "si_unit": "\\mathrm{m}"},
+    {"id": "group_G", "latex": "G", "meaning": "Niepusta grupa aktywnych komórek jednej linii lub płaszczyzny", "si_unit": "1"},
+    {"id": "count_G", "latex": "\\lvert G\\rvert", "meaning": "Liczba aktywnych komórek w grupie", "si_unit": "1"},
+    {"id": "unit_i", "latex": "\\mathrm{i}", "meaning": "Jednostka urojona", "si_unit": "1"},
+    {"id": "mode_U", "latex": "U_{j,c}", "meaning": "Zespolona składowa czasowa przed rzutem", "si_unit": "1"},
+    {"id": "mode_A", "latex": "A_{G,c}", "meaning": "Zespolona amplituda wybranej fali w grupie", "si_unit": "1"},
+    {"id": "mode_iso", "latex": "U^{\\mathrm{iso}}_{j,c}", "meaning": "Zespolone pole wybranej składowej po rekonstrukcji", "si_unit": "1"}
   ],
   "sources": [
     {
@@ -333,7 +362,7 @@
     },
     {
       "id": "mode-xyz",
-      "path": "apps/control-room/src/modules/analysis-plots/components/spatialModeViewerModel.ts",
+      "path": "apps/control-room/src/shared/domain/analysis/fftModeChannels.ts",
       "symbol": "modeChannelAxes",
       "responsibility": "Przeliczenie zespolonych składowych z bazy poprzecznej na osie XYZ",
       "evidence_status": "source_only_unqualified"
@@ -357,6 +386,13 @@
       "path": "crates/fullmag-runner/src/hysteresis.rs",
       "symbol": "fem_accumulate_cell_nodal_moment_weights",
       "responsibility": "Referencyjne skupione wagi objętościowe dla nieprzycinanych Tet4/Prism6/Pyramid5/Hex8",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "fdm-single-k",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_mode_projection.rs",
+      "symbol": "project_spatial_mode",
+      "responsibility": "Rzut składowych zespolonych na wskazany wektor falowy po masce i przed redukcją do 2D",
       "evidence_status": "source_only_unqualified"
     }
   ],

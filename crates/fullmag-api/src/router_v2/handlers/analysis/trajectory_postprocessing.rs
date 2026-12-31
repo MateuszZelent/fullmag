@@ -24,6 +24,8 @@ use zip::ZipArchive;
 
 #[path = "trajectory_target_scope.rs"]
 mod target_scope;
+#[path = "trajectory_mode_projection.rs"]
+mod mode_projection;
 
 use crate::error::ApiError;
 use crate::router_v2::handlers::analysis::results::dir_has_saved_result_artifacts;
@@ -5038,6 +5040,7 @@ fn compute_spatial_roi(
 }
 
 fn validate_pipeline_spec(spec: &TrajectoryPipelineSpec) -> Result<(), ApiError> {
+    mode_projection::validate_selection(spec)?;
     if !matches!(spec.zero_pad_factor, 1 | 2 | 4 | 8) {
         return Err(ApiError::bad_request(format!(
             "zero_pad_factor must be 1, 2, 4, or 8 (got {})",
@@ -5319,6 +5322,9 @@ fn run_trajectory_pipeline_core(
             let primary = select_primary_array(&index, spec.array_name.as_deref())?.clone();
             let axis = read_time_axis(&mut source, &index, &primary)?;
             let spatial = resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
+            if spec.mode_wavevector_rad_per_m.is_some() && spatial.fem_nodal {
+                return Err(ApiError::bad_request("Mode isolation requires a regular spatial grid"));
+            }
             if include_fem_mode && !spatial.fem_nodal {
                 return Err(ApiError::conflict(
                     "The selected trajectory no longer identifies a FEM magnetization field",
@@ -6809,8 +6815,8 @@ fn build_ffi_grid_and_pre(
 #[allow(clippy::too_many_arguments)]
 fn build_mode_outputs_from_packed(
     focus_freqs: &[f64],
-    modes_re: &[f64],
-    modes_im: &[f64],
+    modes_re: &mut [f64],
+    modes_im: &mut [f64],
     active_mask_eff: Option<&[u8]>,
     nx: usize,
     ny: usize,
@@ -6818,11 +6824,14 @@ fn build_mode_outputs_from_packed(
     n_ch: usize,
     cell_size_eff: [f64; 3],
     basis: TransverseBasis,
-    component: TrajectoryComponent,
-    extract_mode_3d: bool,
-) -> (Option<TrajectoryModeSlice2D>, Option<Vec<TrajectoryModeVolume3D>>) {
+    spec: &TrajectoryPipelineSpec,
+) -> Result<(Option<TrajectoryModeSlice2D>, Option<Vec<TrajectoryModeVolume3D>>), ApiError> {
+    mode_projection::project_spatial_mode(
+        spec, [nx, ny, nz], cell_size_eff, active_mask_eff, n_ch, modes_re, modes_im,
+    )?;
+    let component = spec.component;
     if focus_freqs.is_empty() || modes_re.is_empty() || nx == 0 || ny == 0 || nz == 0 || n_ch == 0 {
-        return (None, None);
+        return Ok((None, None));
     }
     let n_cells = nz * ny * nx;
     let n_xy = ny * nx;
@@ -6900,12 +6909,13 @@ fn build_mode_outputs_from_packed(
         nx,
         ny,
         focus_frequency_hz: focus_freqs[0],
+        mode_wavevector_rad_per_m: spec.mode_wavevector_rad_per_m.clone(),
         cell_size_m: Some(cell_size_eff),
         component: Some(slice_comp_label),
         m0_dir: Some(basis.m0),
     };
 
-    let volumes_3d = if extract_mode_3d || focus_freqs.len() > 1 {
+    let volumes_3d = if spec.extract_mode_3d || focus_freqs.len() > 1 {
         let stride = n_cells * n_ch;
         let vols = focus_freqs
             .iter()
@@ -6915,6 +6925,7 @@ fn build_mode_outputs_from_packed(
                 let end = (start + stride).min(modes_re.len());
                 TrajectoryModeVolume3D {
                     focus_frequency_hz: f_hz,
+                    mode_wavevector_rad_per_m: spec.mode_wavevector_rad_per_m.clone(),
                     nx,
                     ny,
                     nz,
@@ -6931,7 +6942,7 @@ fn build_mode_outputs_from_packed(
         None
     };
 
-    (Some(slice_2d), volumes_3d)
+    Ok((Some(slice_2d), volumes_3d))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7275,6 +7286,7 @@ fn run_fem_weighted_temporal_fft(
                 }
                 TrajectoryModeVolume3D {
                     focus_frequency_hz: f0,
+                    mode_wavevector_rad_per_m: None,
                     nx: n_nodes,
                     ny: 1,
                     nz: 1,
@@ -7439,7 +7451,7 @@ fn run_temporal_fft(
         &explicit_focus,
     )? {
         let peaks = detect_spectral_peaks(&native.frequencies_hz, &native.psd);
-        let (focus_used, modes_re, modes_im) = if !explicit_focus.is_empty() {
+        let (focus_used, mut modes_re, mut modes_im) = if !explicit_focus.is_empty() {
             (explicit_focus, native.modes_re, native.modes_im)
         } else {
             let auto_focus = peaks.first().map(|p| p.frequency_hz).unwrap_or(0.0);
@@ -7470,8 +7482,8 @@ fn run_temporal_fft(
         });
         let (mode_slice_2d, mode_volumes_3d) = build_mode_outputs_from_packed(
             &focus_used,
-            &modes_re,
-            &modes_im,
+            &mut modes_re,
+            &mut modes_im,
             active_mask_eff.as_deref(),
             native.nx_eff,
             native.ny_eff,
@@ -7479,9 +7491,8 @@ fn run_temporal_fft(
             native.n_out_components,
             native.cell_size_eff_m,
             basis,
-            spec.component,
-            spec.extract_mode_3d,
-        );
+            spec,
+        )?;
 
         return Ok(TrajectoryPostprocessResult {
             cache_key: cache_key.to_string(),
@@ -7838,8 +7849,8 @@ fn run_temporal_fft(
 
     let (mode_slice_2d, mode_volumes_3d) = build_mode_outputs_from_packed(
         &focus_used,
-        &modes_re,
-        &modes_im,
+        &mut modes_re,
+        &mut modes_im,
         active_mask,
         nx,
         ny,
@@ -7847,9 +7858,8 @@ fn run_temporal_fft(
         n_ch,
         rs.cell_size_eff,
         basis,
-        spec.component,
-        spec.extract_mode_3d,
-    );
+        spec,
+    )?;
 
     let elapsed_ms = t_start_wall.elapsed().as_secs_f64() * 1000.0;
     Ok(TrajectoryPostprocessResult {
@@ -9932,6 +9942,7 @@ mod tests {
             axis_angle_deg: Some(0.0),
             focus_frequency_hz: None,
             focus_frequencies_hz: Vec::new(),
+            mode_wavevector_rad_per_m: None,
             extract_mode_3d: false,
             space_window: TrajectoryWindow::Rect,
             space_window_param: None,
@@ -10349,6 +10360,93 @@ mod tests {
             (best_k - k0).abs() < 1.0e6,
             "expected +k0={k0:.3e}, got {best_k:.3e}"
         );
+    }
+
+    #[test]
+    fn selected_wavevector_separates_counterpropagating_modes_before_thickness_average() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("two-waves.zarr");
+        let (nt, nx, ny, nz) = (64usize, 32usize, 3usize, 2usize);
+        let (dt, dx) = (2e-12, 2e-9);
+        write_zarr_v2_store(
+            &store,
+            [nt, nx, ny, nz, 3],
+            [16, nx, ny, nz, 3],
+            dt,
+            [dx, 5e-9, 3e-9],
+            false,
+            |t, x, y, z| {
+                let w = 2.0 * PI * 5.0 * t as f64 / nt as f64;
+                let p = 2.0 * PI * x as f64 / nx as f64;
+                let a = 0.12 + 0.02 * z as f64 + 0.003 * y as f64;
+                let mz = a * (4.0 * p - w + 0.3 * z as f64).cos() + 0.07 * (-3.0 * p - w).cos();
+                [1.0, 0.0, mz as f32]
+            },
+        );
+        let mut spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+        spec.focus_frequency_hz = Some(5.0 / (nt as f64 * dt));
+        spec.extract_mode_3d = true;
+        spec.component = TrajectoryComponent::Mz;
+        spec.compute_device = TrajectoryComputeDevice::Cpu;
+        spec.window = TrajectoryWindow::Rect;
+        spec.zero_pad_factor = 1;
+        let mut keys = BTreeSet::new();
+        for bin in [4.0, -3.0] {
+            let k = 2.0 * PI * bin / (nx as f64 * dx);
+            spec.mode_wavevector_rad_per_m = Some(vec![k]);
+            let result = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+            assert!(keys.insert(result.cache_key));
+            let volume = &result.mode_volumes_3d.as_ref().unwrap()[0];
+            let slice = result.mode_slice_2d.as_ref().unwrap();
+            assert_eq!(volume.mode_wavevector_rad_per_m, spec.mode_wavevector_rad_per_m);
+            assert_eq!(slice.mode_wavevector_rad_per_m, spec.mode_wavevector_rad_per_m);
+            for y in 0..ny {
+                for x in 0..nx {
+                    let mut mean = Complex::new(0.0, 0.0);
+                    for z in 0..nz {
+                        let i = (z * ny + y) * nx + x;
+                        let (amplitude, phase) = if bin > 0.0 {
+                            (0.12 + 0.02 * z as f64 + 0.003 * y as f64, 0.3 * z as f64)
+                        } else {
+                            (0.07, 0.0)
+                        };
+                        let expected = Complex::from_polar(amplitude, -k * dx * x as f64 - phase);
+                        let actual = Complex::new(volume.re[i], volume.im[i]);
+                        assert!((actual - expected).norm() < 1e-5);
+                        mean += expected / nz as f64;
+                    }
+                    let j = y * nx + x;
+                    let actual = Complex::from_polar(slice.amplitude[j], slice.phase[j]);
+                    assert!((actual - mean).norm() < 1e-5);
+                }
+            }
+        }
+        spec.mode_wavevector_rad_per_m = None;
+        let profile = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+        assert!(keys.insert(profile.cache_key));
+        assert!((profile.mode_volumes_3d.unwrap()[0].re[0] - 0.19).abs() < 1e-5);
+    }
+
+    #[test]
+    fn single_k_projection_preserves_the_mask_and_rejects_bad_selection() {
+        let mut spec = base_spec(Path::new("grid.zarr"), TrajectoryOperation::TemporalFft);
+        spec.mode_wavevector_rad_per_m = Some(vec![0.0, 0.0]);
+        assert!(validate_pipeline_spec(&spec).is_err());
+        spec.focus_frequency_hz = Some(1e9);
+        let mut re = vec![1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut im = vec![0.0; 8];
+        let grid = [2, 2, 2];
+        let mask = [1, 0, 1, 0, 0, 0, 0, 0];
+        mode_projection::project_spatial_mode(
+            &spec, grid, [1.0; 3], Some(&mask), 1, &mut re, &mut im,
+        ).unwrap();
+        assert_eq!(re, [1.5, 0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        spec.mode_wavevector_rad_per_m = Some(vec![4.0]);
+        assert!(mode_projection::project_spatial_mode(
+            &spec, grid, [1.0; 3], None, 1, &mut re, &mut im,
+        ).is_err());
+        spec.focus_frequencies_hz = vec![1e9];
+        assert!(validate_pipeline_spec(&spec).is_err());
     }
 
     #[test]

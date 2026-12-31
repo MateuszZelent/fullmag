@@ -30941,6 +30941,8 @@ export interface components {
             focus_frequency_hz: number;
             /** @description Equilibrium magnetization unit vector `m0` estimated from the ROI initial frame. */
             m0_dir?: number[] | null;
+            /** @description Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field. */
+            mode_wavevector_rad_per_m?: number[] | null;
             nx: number;
             ny: number;
             /** @description Row-major `ny * nx` (index `y * nx + x`) phase `arg(m_tilde(x, y, f0))` in radians `[-pi, pi]`. */
@@ -30956,6 +30958,8 @@ export interface components {
             im: number[];
             /** @description Equilibrium magnetization unit vector `m0` estimated from the ROI initial frame. */
             m0_dir?: number[] | null;
+            /** @description Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field. */
+            mode_wavevector_rad_per_m?: number[] | null;
             nx: number;
             ny: number;
             nz: number;
@@ -31012,6 +31016,8 @@ export interface components {
              * @description Spatial zero-padding factor (`1`, `2`, `4`) for dispersion k-space interpolation.
              */
             k_zero_pad_factor?: number;
+            /** @description Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field. */
+            mode_wavevector_rad_per_m?: number[] | null;
             operation?: components["schemas"]["TrajectoryOperation"];
             /** @description Orthogonal axis reduction mode for dispersion (`coherent_magnetization` or `incoherent_power`). */
             orth_avg_mode?: components["schemas"]["TrajectoryOrthAvgMode"];
