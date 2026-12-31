@@ -561,6 +561,7 @@ class Review:
         self.files = files
         self.staging = staging
         self.ranges = {}
+        self.evidence = {}
         self.lengths = {}
         self.indexes = {alias(i) / name for i in range(len(state.get("directories", [])))
                         for name in INDEXES}
@@ -575,7 +576,8 @@ class Review:
         output = details.get("output")
         if not isinstance(output, str) or not output:
             return
-        expected = (self.staging / path.relative_to("/workspace")).read_text(encoding="utf-8").splitlines()
+        source = (self.staging / path.relative_to("/workspace")).read_bytes().decode("utf-8")
+        expected = source.splitlines()
         start = params.get("StartLine", 1)
         end = params.get("EndLine", len(expected))
         if (type(start) is not int or type(end) is not int
@@ -586,6 +588,20 @@ class Review:
         n = len(expected)
         self.lengths[name] = n
         ranges = self.ranges.setdefault(name, [])
+        # Some CLI builds report only a line count and size. Neither the requested
+        # range nor the total file size alone establishes how much was returned.
+        counts = re.fullmatch(r"([0-9]{1,7}) lines?, ([0-9]{1,7}) (bytes?|chars?|characters?)",
+                              output.strip())
+        if counts:
+            length, size, units = counts.groups()
+            last = start + int(length) - 1
+            if start <= last <= min(end, n):
+                chunk = "".join(source.splitlines(keepends=True)[start - 1:last])
+                actual = len(chunk.encode("utf-8")) if units.startswith("byte") else len(chunk)
+                if actual == int(size):
+                    ranges.append((start, last))
+                    self.evidence.setdefault(name, set()).add("counts")
+            return
         last = start - 1
         for number, line in enumerate(lines, start):
             if number > min(end, n):
@@ -596,6 +612,7 @@ class Review:
             last = number
         if last >= start:
             ranges.append((start, last))
+            self.evidence.setdefault(name, set()).add("content")
 
     def coverage(self):
         out = {}
@@ -828,7 +845,9 @@ def turn(args, state, path, empty, folders, text, stack):
     state.update(status="ready", turns=state["turns"] + 1, manifest=manifest)
     save(path, state)
     return {**public_state(state), "files_read": sorted(review.reads),
-            "read_coverage": review.coverage(), "billing": "subscription-only", "advice": answer}
+            "read_coverage": review.coverage(),
+            "read_evidence": {k: sorted(v) for k, v in review.evidence.items()},
+            "billing": "subscription-only", "advice": answer}
 
 
 def main():

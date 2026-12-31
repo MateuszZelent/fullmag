@@ -163,6 +163,17 @@ if approved and mode != "unread":
         target=root/next(x for x in choices if x.endswith("main.py"))
         assert (str(target) in body) == ("Required project files:" in body)
         assert "987654" not in body
+        if mode.startswith("summary-"):
+            assert target.read_text()=="żółty\nbeta\ngamma\n"
+            if mode=="summary-full": emit(target,output="3 lines, 20 bytes")
+            if mode=="summary-parts":
+                emit(target,1,1,"1 line, 9 bytes")
+                emit(target,2,3,"2 lines, 11 chars")
+            if mode=="summary-partial": emit(target,output="1 line, 6 characters")
+            if mode=="summary-bad-size": emit(target,output="3 lines, 17 bytes")
+            if mode=="summary-units": emit(target,output="3 lines, 20 tokens")
+            if mode=="summary-range": emit(target,2,3,"3 lines, 20 bytes")
+            continue
         if mode in ("first-line", "all-lines", "missing-output", "has-gap"):
             assert target.read_text()=="alpha\nbeta\ngamma\n"
             emit(target,1,1,"1: alpha\n")
@@ -837,6 +848,24 @@ class Consult(unittest.TestCase):
                     self.assertEqual(self.invoke(*strict)['read_coverage'], {'src/main.py':expected})
                 else:
                     self.assertEqual(self.invoke(*strict,ok=False)['code'], 'incomplete_reads')
+
+    def test_summary_only_cli_verifies_counts_against_the_approved_bytes(self):
+        self.project()
+        (self.cwd/'src/main.py').write_bytes("żółty\nbeta\ngamma\n".encode())
+        for mode, expected in (("summary-full", "complete"), ("summary-parts", "complete"),
+                               ("summary-partial", "partial"), ("summary-bad-size", "unknown"),
+                               ("summary-units", "unknown"), ("summary-range", "unknown")):
+            with self.subTest(mode=mode):
+                self.mode(mode)
+                response = self.invoke("start", mode, "--project", "src", "--send")
+                self.assertEqual(response["read_coverage"], {"src/main.py": expected})
+                if expected != "unknown":
+                    self.assertEqual(response["read_evidence"]["src/main.py"], ["counts"])
+                opts = ("start", "exact-"+mode, "--project", "src", "--read", "src/main.py", "--send")
+                if expected == "complete":
+                    self.assertEqual(self.invoke(*opts)["read_coverage"], {"src/main.py": expected})
+                else:
+                    self.assertEqual(self.invoke(*opts, ok=False)["code"], "incomplete_reads")
 
     def begin_plan(self, topic="flow"):
         self.project()
