@@ -301,6 +301,25 @@ describe("antenna source-spectrum binary payloads", () => {
   });
 });
 
+describe("texture workspace request scope", () => {
+  it("sends an explicit empty-workspace fence without changing normal session scope headers", async () => {
+    const observed: Headers[] = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (_url, init) => {
+        observed.push(new Headers(init?.headers));
+        return jsonResponse({ schema_version:"2.0.0", sessions:[] });
+      },
+    });
+    await api.sessions.list({sessionScopeKey:"empty-texture=api:7"});
+    await api.sessions.list({sessionScopeKey:"session=a&epoch=b&request_scope_epoch=api%3A1"});
+    expect(observed[0]?.get("x-fullmag-empty-texture-scope")).toBe("api:7");
+    expect(observed[0]?.get("x-fullmag-session-scope")).toBeNull();
+    expect(observed[1]?.get("x-fullmag-empty-texture-scope")).toBeNull();
+    expect(observed[1]?.get("x-fullmag-session-scope")).toBe("session=a&epoch=b&request_scope_epoch=api%3A1");
+  });
+});
+
 describe("antenna external-lead inspection facade", () => {
   const sessionScopeKey = "session=session-1&epoch=epoch-1&request_scope_epoch=instance-1%3A7";
 

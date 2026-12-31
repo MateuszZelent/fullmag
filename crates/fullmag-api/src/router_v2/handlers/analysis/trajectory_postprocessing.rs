@@ -792,63 +792,35 @@ fn detect_sweep_from_attr_maps(
     }
 
     // 1. Check explicit `sweep_param_name` + `sweep_param_value`.
-    let mut explicit_name: Option<String> = None;
-    let mut explicit_unit = String::new();
-    let mut explicit_vals = Vec::with_capacity(maps.len());
-    let mut all_explicit = true;
-    for maybe_map in maps {
-        let Some(map) = maybe_map else {
-            all_explicit = false;
-            break;
-        };
-        let name = map
-            .get("sweep_param_name")
-            .or_else(|| map.get("sweep_parameter"))
-            .or_else(|| map.get("parameter_name"))
-            .and_then(Value::as_str);
-        let val = map
-            .get("sweep_param_value")
-            .or_else(|| map.get("parameter_value"))
-            .and_then(Value::as_f64);
-        if let (Some(n), Some(v)) = (name, val) {
-            if v.is_finite() {
-                explicit_name.get_or_insert_with(|| n.to_string());
-                if explicit_unit.is_empty() {
-                    if let Some(u) = map
-                        .get("sweep_param_unit")
-                        .or_else(|| map.get("parameter_unit"))
-                        .and_then(Value::as_str)
-                    {
-                        explicit_unit = u.to_string();
-                    }
-                }
-                explicit_vals.push(v);
-                continue;
+    let explicit_keys = ["sweep_param_name", "sweep_parameter", "parameter_name",
+        "sweep_param_value", "parameter_value", "sweep_param_unit", "parameter_unit"];
+    if maps.iter().flatten().any(|map| explicit_keys.iter().any(|key| map.contains_key(*key))) {
+        let mut identity = None;
+        let mut values = Vec::with_capacity(maps.len());
+        for member in maps {
+            let map = member.as_ref()?;
+            let name = map.get("sweep_param_name").or_else(|| map.get("sweep_parameter"))
+                .or_else(|| map.get("parameter_name"))?.as_str()?.trim();
+            let unit = match map.get("sweep_param_unit").or_else(|| map.get("parameter_unit")) {
+                Some(unit) => unit.as_str()?.trim(),
+                None => "",
+            };
+            let value = map.get("sweep_param_value").or_else(|| map.get("parameter_value"))?.as_f64()?;
+            if name.is_empty() || !value.is_finite() || identity.is_some_and(|id| id != (name, unit)) {
+                return None;
             }
+            identity = Some((name, unit));
+            values.push(value);
         }
-        all_explicit = false;
-        break;
-    }
-    if all_explicit && explicit_vals.len() == maps.len() {
-        if let Some(name) = explicit_name {
-            let labels = explicit_vals
-                .iter()
-                .map(|v| {
-                    if explicit_unit.is_empty() {
-                        format!("{v}")
-                    } else {
-                        format!("{v} {explicit_unit}")
-                    }
-                })
-                .collect();
-            return Some(DetectedSweepParameter {
-                name,
-                unit: explicit_unit,
-                source: source.to_string(),
-                values: explicit_vals,
-                labels,
-            });
-        }
+        let (name, unit) = identity?;
+        let labels = values.iter().map(|value| format!("{value} {unit}").trim_end().to_owned()).collect();
+        return Some(DetectedSweepParameter {
+            name: name.into(),
+            unit: unit.into(),
+            source: source.to_string(),
+            values,
+            labels,
+        });
     }
 
     // 2. Check known varying numeric physics keys present across all members.
@@ -1103,13 +1075,9 @@ fn detect_sweep_parameter_for_members(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let values: Vec<f64> = doc
-                .get("values")?
-                .as_array()?
-                .iter()
-                .filter_map(Value::as_f64)
-                .collect();
-            if values.len() == members.len() {
+            let values: Vec<f64> = doc.get("values")?.as_array()?.iter()
+                .map(Value::as_f64).collect::<Option<_>>()?;
+            if !name.trim().is_empty() && values.len() == members.len() && values.iter().all(|v| v.is_finite()) {
                 let labels = values
                     .iter()
                     .map(|v| {
@@ -8567,6 +8535,20 @@ mod tests {
     use std::time::Instant;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn texture_series_requires_consistent_explicit_parameters_and_units() {
+        let member = |key: &str, unit: &str, value: f64| {
+            json!({"parameter_name": key, "parameter_unit": unit, "parameter_value": value,
+                   "B_ext_mT": value}).as_object().cloned()
+        };
+        let scan = |second| detect_sweep_from_attr_maps(&[member("field", "mT", 10.0), second], "manifest");
+        assert!(scan(member("current", "mT", 20.0)).is_none());
+        assert!(scan(member("field", "T", 20.0)).is_none());
+        assert!(scan(member("field", "", 20.0)).is_none());
+        assert!(scan(None).is_none());
+        assert_eq!(scan(member("field", "mT", 20.0)).unwrap().values, vec![10.0, 20.0]);
+    }
 
     fn write_zarr_v2_store(
         root: &Path,

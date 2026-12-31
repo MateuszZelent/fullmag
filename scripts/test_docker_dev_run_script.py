@@ -70,6 +70,21 @@ class DockerDevRunScriptTests(unittest.TestCase):
         self.assertEqual(len(terminal), 1)
         self.assertIn("Settings > Limits & Budgets", terminal[0])
 
+    def test_full_activation_window_is_a_confirmed_refusal_without_retry(self):
+        with ExitStack() as stack:
+            self._patch_admission(stack)
+            error = run_script_module.ActivationWindowFull("Activation attempt limit (128) reached")
+            activation = self._patch_activation(stack, side_effect=error)
+            stack.enter_context(patch.object(run_script_module, "_probe_with_retry",
+                                             return_value={"api_instance_id": API_INSTANCE}))
+            result = run_script_module.run_script(self.repo, "examples/demo.py", output=lambda _: None)
+            self.assertEqual(result["state"], "rejected")
+            self.assertEqual(result["outcome"], "activation_attempt_limit")
+            self.assertEqual(result["status"], "not_started")
+            self.assertEqual(result["exit_code"], 2)
+            self.assertIn("128", result["message"])
+            activation.assert_called_once()
+
     def test_unknown_activation_reports_bounded_cause_without_retry(self):
         for error in (run_script_module.BuildControlError('Exact retained helper mismatch'),
                       OSError(30,'Read-only file system','/storage/.initialize.lock')):

@@ -453,4 +453,7 @@ def test_all_nine_event_kinds_and_nondestructive_override_history() -> None:
     )
     assert overridden.detections == base_res.detections
     assert len(overridden.provenance["override_history"]) == 1
-    assert t1 not in overridden.track_ids()
+    assert overridden.analysis_id != base_res.analysis_id
+    assert all(s.analysis_id == overridden.analysis_id for s in overridden.tracks)
+    assert len({(s.track_id, s.sequence) for s in overridden.tracks}) == len(overridden.tracks)
+    assert overridden.provenance["override_history"][0]["mode"] in ("swap_suffixes", "join_fragments")

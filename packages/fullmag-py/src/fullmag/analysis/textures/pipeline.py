@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from itertools import chain
 import json
 from pathlib import Path
 from typing import Any
@@ -29,12 +30,14 @@ from .models import (
 )
 from .sources import (
     TextureFrameStream,
+    execution_provenance_from_meta,
     import_skyrmion_v1_report,
     open_texture_frames_from_zarr,
     open_texture_source,
 )
 from .storage import (
     IncrementalTextureStore,
+    texture_frame_input_fingerprint,
     load_texture_result,
     resolve_textures_output_path,
 )
@@ -63,8 +66,9 @@ def open_multistage_zarr_frames(
     stage_ids: Sequence[str] | None = None,
     plane: str = "xy",
     layer: int | None = None,
-    object_id: str = "default",
+    object_id: str | None = None,
     periodic_axes: tuple[bool, bool] | None = None,
+    **source_options: Any,
 ) -> TextureFrameStream:
     """Stream frames across completed stages of a Fullmag ``main.zarr/stages/*`` study directory.
 
@@ -108,18 +112,24 @@ def open_multistage_zarr_frames(
             missing = [s for s in stage_ids if s not in seen_stage_ids]
             raise ValueError(f"Missing requested stages: {missing}")
 
-    stage_streams = [
-        open_texture_frames_from_zarr(
-            st_dir,
-            dataset="fields/m",
-            stage_id=sid,
-            plane=plane,
-            layer=layer,
-            object_id=object_id,
-            periodic_axes=periodic_axes,
+    if not selected_stages:
+        raise ValueError("A study requires at least one selected stage")
+
+    def open_stage(sid: str, directory: Path) -> TextureFrameStream:
+        # Keep the canonical store and dataset address for paired measurements.
+        # Older studies only created Zarr groups inside individual stages.
+        store = directory.parents[1]
+        grouped = any((store / key).is_file() for key in (".zgroup", "zarr.json"))
+        return open_texture_frames_from_zarr(
+            store if grouped else directory,
+            dataset=f"stages/{directory.name}/fields/m" if grouped else "fields/m",
+            stage_id=sid, plane=plane, layer=layer, object_id=object_id,
+            periodic_axes=periodic_axes, **source_options,
         )
-        for sid, st_dir in selected_stages
-    ]
+
+    stage_streams = [open_stage(sid, directory) for sid, directory in selected_stages]
+    if len(stage_streams) == 1:
+        return stage_streams[0]
     base_sup = stage_streams[0].support
     base_fp = base_sup.space_fingerprint()
     for s_idx, st_stream in enumerate(stage_streams[1:], start=1):
@@ -137,7 +147,10 @@ def open_multistage_zarr_frames(
         dataset_id="stages/*/fields/m",
         run_id=stage_streams[0].source.run_id or str(next(iter(owners)).name),
         path=str(root_path),
-        manifest_meta={"stages": [sid for sid, _ in selected_stages]},
+        manifest_meta={
+            "stages": [sid for sid, _ in selected_stages],
+            "sources": [stream.source.to_dict() for stream in stage_streams],
+        },
     )
 
     def _iter() -> Iterator[TextureFrameV1]:
@@ -147,10 +160,11 @@ def open_multistage_zarr_frames(
         origin_t0: float | None = None
 
         for st_idx, st_stream in enumerate(stage_streams):
-            st_frames = list(st_stream)
-            if not st_frames:
+            st_frames = iter(st_stream)
+            first = next(st_frames, None)
+            if first is None:
                 continue
-            first_t = st_frames[0].source_time_s
+            first_t = first.source_time_s
             if st_idx == 0 and first_t is not None:
                 origin_t0 = first_t
             # Handle stage clock reset to 0.0 on subsequent stages
@@ -168,7 +182,7 @@ def open_multistage_zarr_frames(
             elif origin_t0 is not None and first_t is not None and first_t >= (last_elapsed or 0.0) + origin_t0 - 1.0e-18:
                 time_offset = -origin_t0
 
-            for local_i, frm in enumerate(st_frames):
+            for local_i, frm in enumerate(chain((first,), st_frames)):
                 elapsed = (
                     float(frm.source_time_s + time_offset)
                     if frm.source_time_s is not None
@@ -184,7 +198,6 @@ def open_multistage_zarr_frames(
                             raise ValueError(
                                 f"Discontinuous magnetization at stage boundary handoff t={elapsed} s"
                             )
-                        # Deduplicate verified switch-off boundary point!
                         continue
                     if elapsed < last_elapsed:
                         raise ValueError(
@@ -283,8 +296,10 @@ def track_textures(
         else deterministic_id(
             "ana",
             resolved_source.source_id,
-            resolved_support.support_id,
+            resolved_source.content_hash,
+            resolved_support.space_fingerprint(),
             cfg.config_hash(),
+            ALGORITHM_VERSION_V1,
         )
     )
     provenance: dict[str, Any] = {
@@ -294,6 +309,7 @@ def track_textures(
         "discretization": resolved_support.discretization,
         "method_id": resolved_support.method_id,
         "ownership_epoch": resolved_source.ownership_epoch,
+        **execution_provenance_from_meta(resolved_source.manifest_meta),
     }
 
     target_out: Path | None = None
@@ -312,6 +328,8 @@ def track_textures(
             source_path_to_protect=resolved_source.path,
             resume=resume,
         )
+        # The writer retains verified source-location history when a portable input moves.
+        resolved_source = writer.source
 
     tracker = TextureTracker(config=cfg, analysis_id=ana_id)
     curr_state = (
@@ -327,6 +345,8 @@ def track_textures(
     mem_events: list[TextureEventV1] = list(writer.events) if writer is not None else []
     mem_gaps: list[dict[str, Any]] = list(writer.gaps) if writer is not None else []
 
+    committed_ids = {f.sequence: f.frame_id for f in mem_summaries} if skip_up_to_seq is not None else {}
+    seen_committed: set[int] = set()
     processed_new = 0
     try:
         for chunk in _chunked_iterator(_full_frames(), chunk_size):
@@ -335,10 +355,16 @@ def track_textures(
             c_tracks: list[TextureTrackSampleV1] = []
             c_events: list[TextureEventV1] = []
             c_gaps: list[dict[str, Any]] = []
+            c_input_hashes: dict[str, str] = {}
 
             interrupted = False
             for frm in chunk:
                 if skip_up_to_seq is not None and frm.sequence <= skip_up_to_seq:
+                    if (committed_ids.get(frm.sequence) != frm.frame_id
+                            or writer is None
+                            or writer.frame_input_hashes.get(str(frm.sequence)) != texture_frame_input_fingerprint(frm)):
+                        raise ValueError(f"Source frame {frm.sequence} changed; refusing stale checkpoint")
+                    seen_committed.add(frm.sequence)
                     continue
                 if (
                     resolved_source.ownership_epoch is not None
@@ -348,6 +374,8 @@ def track_textures(
                     raise ValueError(
                         f"Frame source_id changed mid-stream ({frm.source_id!r} != {resolved_source.source_id!r})"
                     )
+                if writer is not None:
+                    c_input_hashes[str(frm.sequence)] = texture_frame_input_fingerprint(frm)
                 step_out = tracker.step(frm, curr_state)
                 curr_state = step_out.next_state
                 c_summaries.append(step_out.frame_result)
@@ -381,6 +409,7 @@ def track_textures(
                         events=c_events,
                         gaps=c_gaps,
                         tracker_state=curr_state,
+                        frame_input_hashes=c_input_hashes,
                     )
 
             if interrupted:
@@ -391,6 +420,8 @@ def track_textures(
                     )
                 raise RuntimeError(f"Texture tracking interrupted after {processed_new} frames")
 
+        if skip_up_to_seq is not None and seen_committed != set(committed_ids):
+            raise ValueError("Source no longer contains all committed checkpoint frames")
         if writer is not None:
             return writer.finalize(tracker_state=curr_state)
     except Exception:
@@ -447,20 +478,23 @@ def _normalize_inline_skyrmion_mapping(payload: Mapping[str, Any]) -> dict[str, 
     raw_samples = payload.get("samples")
     if not isinstance(raw_samples, list):
         raise ValueError("Inline trajectory payload requires a 'samples' list")
+    if payload.get("time_kind") == "physical_time_s" and (
+        not raw_samples or any(not isinstance(row, Mapping) or row.get("time_s") is None for row in raw_samples)
+    ):
+        raise ValueError("physical_time_s requires explicit time_s for every sample")
     norm_samples: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_samples):
         if not isinstance(item, Mapping):
             raise ValueError(f"Inline trajectory sample {idx} must be a mapping")
-        t_val = item.get("time_s", item.get("t_s", idx * 1.0e-10))
+        t_val = item.get("time_s", item.get("t_s"))
+        if t_val is None:
+            raise ValueError(f"Inline trajectory sample {idx} requires an explicit time_s")
         x_val = item.get("x_m", item.get("center_x_m"))
         y_val = item.get("y_m", item.get("center_y_m"))
-        q_val = item.get("q", item.get("topological_charge", -1.0))
-        status_raw = str(item.get("status", "ok"))
-        status = (
-            status_raw
-            if status_raw in ("ok", "topology_lost", "under_resolved", "invalid")
-            else "ok"
-        )
+        q_val = item.get("q", item.get("topological_charge"))
+        status = item.get("status", "ok" if x_val is not None and y_val is not None else "invalid")
+        if status not in ("ok", "topology_lost", "under_resolved", "invalid"):
+            raise ValueError(f"Unknown inline trajectory status at sample {idx}: {status!r}")
         norm_samples.append(
             {
                 "time_s": float(t_val),
@@ -474,14 +508,27 @@ def _normalize_inline_skyrmion_mapping(payload: Mapping[str, Any]) -> dict[str, 
             }
         )
     raw_layer = payload.get("layer", 0)
-    layer = int(raw_layer) if (isinstance(raw_layer, int) and not isinstance(raw_layer, bool) and raw_layer >= 0) else 0
+    if isinstance(raw_layer, bool) or not isinstance(raw_layer, int) or raw_layer < 0:
+        raise ValueError("Inline trajectory layer must be a non-negative integer")
+    layer = raw_layer
     src_name = str(payload.get("source") or "inline_trajectory")
     return {
         "schema": SKYRMION_SCHEMA_V1,
         "source": src_name,
         "layer": layer,
+        "time_kind": payload.get("time_kind", "physical_s"),
         "samples": norm_samples,
     }
+
+
+def _validate_loaded_selection(result: TextureResultV1, stage_id: str | None,
+                               dataset_id: str | None) -> TextureResultV1:
+    """A persisted result is already scoped and cannot be silently reselected."""
+    if stage_id is not None and result.source.stage_id != stage_id:
+        raise ValueError(f"Result stage {result.source.stage_id!r} does not match {stage_id!r}")
+    if dataset_id is not None and result.source.dataset_id != dataset_id:
+        raise ValueError(f"Result dataset {result.source.dataset_id!r} does not match {dataset_id!r}")
+    return result
 
 
 def open_textures(
@@ -500,14 +547,14 @@ def open_textures(
         open_kwargs["dataset"] = dataset_id
 
     if isinstance(source, Mapping):
-        if source.get("kind") == "active_session_snapshot":
+        if source.get("kind") in ("active_session_snapshot", "active_fem_snapshot"):
             snap_stream = open_texture_source(source, **open_kwargs)
             return track_textures(snap_stream, config=config)
         schema_tag = source.get("schema") or source.get("schema_version")
         if schema_tag == TEXTURE_SCHEMA_V1:
             norm_tex = dict(source)
             norm_tex.setdefault("schema", TEXTURE_SCHEMA_V1)
-            return TextureResultV1.from_dict(norm_tex)
+            return _validate_loaded_selection(TextureResultV1.from_dict(norm_tex), stage_id, dataset_id)
         if schema_tag == SKYRMION_SCHEMA_V1 or isinstance(source.get("samples"), list):
             if source.get("schema") == SKYRMION_SCHEMA_V1 and isinstance(source.get("source"), str) and isinstance(source.get("layer"), int):
                 res = import_skyrmion_v1_report(source)
@@ -515,7 +562,7 @@ def open_textures(
                 res = import_skyrmion_v1_report(_normalize_inline_skyrmion_mapping(source))
             if source.get("time_kind") == "assumed_1ps":
                 res.provenance["time_kind"] = "assumed_1ps"
-            return res
+            return _validate_loaded_selection(res, stage_id, dataset_id)
         raise ValueError(f"Unsupported mapping schema: {schema_tag!r}")
 
     if isinstance(source, (str, Path)):
@@ -524,31 +571,54 @@ def open_textures(
             payload = json.loads(p.read_text(encoding="utf-8"))
             schema_tag = payload.get("schema") or payload.get("schema_version")
             if schema_tag == SKYRMION_SCHEMA_V1 and payload.get("schema") == SKYRMION_SCHEMA_V1:
-                return import_skyrmion_v1_report(p)
+                return _validate_loaded_selection(import_skyrmion_v1_report(p), stage_id, dataset_id)
             if schema_tag == SKYRMION_SCHEMA_V1 or isinstance(payload.get("samples"), list):
                 res = import_skyrmion_v1_report(_normalize_inline_skyrmion_mapping(payload))
                 if payload.get("time_kind") == "assumed_1ps":
                     res.provenance["time_kind"] = "assumed_1ps"
-                return res
+                return _validate_loaded_selection(res, stage_id, dataset_id)
             if schema_tag == TEXTURE_SCHEMA_V1:
                 norm_tex = dict(payload)
                 norm_tex.setdefault("schema", TEXTURE_SCHEMA_V1)
-                return TextureResultV1.from_dict(norm_tex)
-        if p.is_dir():
-            # Check if it's already a persisted fullmag.magnetic_textures.v1 Zarr store
-            try:
-                import zarr
+                return _validate_loaded_selection(TextureResultV1.from_dict(norm_tex), stage_id, dataset_id)
+        if p.is_file() and p.name.lower().endswith(".zip"):
+            from .sources import _open_zarr_root_and_closer
 
-                grp = zarr.open_group(str(p), mode="r")
-                if grp.attrs.get("schema") == TEXTURE_SCHEMA_V1:
-                    return load_texture_result(p)
-            except Exception:
-                pass
-            # Check if it's a multi-stage study directory with stages/*/manifest.json
-            if stage_id is None and dataset_id is None and (
-                list(p.glob("stages/*/manifest.json")) or list(p.glob("main.zarr/stages/*/manifest.json"))
-            ):
-                ms_stream = open_multistage_zarr_frames(p, **kwargs)
+            grp, close, _ = _open_zarr_root_and_closer(p)
+            try:
+                is_result = grp.attrs.get("schema") == TEXTURE_SCHEMA_V1
+            finally:
+                close()
+            if is_result:
+                return _validate_loaded_selection(load_texture_result(p), stage_id, dataset_id)
+        if p.is_dir():
+            # Once identified as a result, propagate every integrity failure.
+            if p.name.endswith(".textures.zarr") or (p / ".zgroup").is_file() or (p / "zarr.json").is_file():
+                from .sources import _open_zarr_root_and_closer
+
+                grp, close, _ = _open_zarr_root_and_closer(p)
+                try:
+                    def has_node(key: str) -> bool:
+                        try:
+                            grp[key]
+                            return True
+                        except KeyError:
+                            return False
+                    is_result = (grp.attrs.get("schema") == TEXTURE_SCHEMA_V1 or
+                                 all(has_node(k) for k in ("frames", "detections", "tracks", "events")) or
+                                 p.name.endswith(".textures.zarr"))
+                finally:
+                    close()
+                if is_result:
+                    return _validate_loaded_selection(load_texture_result(p), stage_id, dataset_id)
+            # A study directory may contain the actual main.zarr store.
+            main = p / "main.zarr" if (p / "main.zarr").is_dir() else p
+            has_manifests = bool(list(main.glob("stages/*/manifest.json")))
+            if has_manifests and dataset_id is None:
+                selection = [stage_id] if stage_id is not None else None
+                ms_stream = open_multistage_zarr_frames(main, stage_ids=selection, **kwargs)
                 return track_textures(ms_stream, config=config)
+            if main != p:
+                return track_textures(main, config=config, **open_kwargs)
 
     return track_textures(source, config=config, **open_kwargs)  # type: ignore[arg-type]

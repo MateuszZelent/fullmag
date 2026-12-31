@@ -209,6 +209,14 @@ The target defines which magnetic domain may receive the field:
 - `object(object_id)`: one magnetic object;
 - `region(object_id, region_id)`: one region of one magnetic object.
 
+On a single FDM grid, the object target is the intersection of the active mask
+with the certified owner of the magnetic state (`magnetic_object_id`). A matching
+owner receives the drive in every active cell, including cells outside named
+subregions. The legend may be empty. A missing owner or a different object,
+including a transport-only object, makes the target invalid. Only an explicit
+region target selects a region marker. This rule precedes spatial weighting and
+does not change the conversion from $B$ in T to $H$ in A/m.
+
 The spatial profile modulates amplitude within the target:
 
 - `uniform`;
@@ -909,13 +917,13 @@ Regresje authoringu: `RegionalFieldDriveTests`; zegar: osobny skrypt source.
 | Wybór etapów bez aktywacji Relax | `packages/fullmag-py/src/fullmag/model/antenna.py` | `class DriveActivation` | wspólna | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/packages/fullmag-py/src/fullmag/model/antenna.py) |
 | Przebieg sinc i obiektowe lowering | `packages/fullmag-py/src/fullmag/model/energy.py` | `class SincPulse` | wspólna | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/packages/fullmag-py/src/fullmag/model/energy.py) |
 | Rejestr nazw i tożsamości study | `packages/fullmag-py/src/fullmag/world.py` | `class StudyFieldDriveRegistry` | wspólna | przykład wykonany | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/packages/fullmag-py/src/fullmag/world.py) |
-| Eksport typowanych wariantów | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_regional_field_drive_expr` | wspólna | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/packages/fullmag-py/src/fullmag/runtime/script_builder.py) |
+| Eksport typowanych wariantów | `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/antennas_fields.py` | `_render_regional_field_drive_expr` | wspólna | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/2b833fbe960431b266c999a7c2458287df30b684/packages/fullmag-py/src/fullmag/runtime/script_builder/domains/antennas_fields.py) |
 | Migracja prescribed mask, nie conductor solve | `packages/fullmag-py/src/fullmag/model/problem.py` | `_migrate_legacy_prescribed_field_sources` | wspólna | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/packages/fullmag-py/src/fullmag/model/problem.py) |
 | Kanoniczny regionalny descriptor | `crates/fullmag-ir/src/study.rs` | `RegionalFieldDriveIR` | wspólna | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/crates/fullmag-ir/src/study.rs) |
 | Walidacja kolekcji, referencji i parametrów | `crates/fullmag-ir/src/validation.rs` | `validate_field_drives` | wspólna | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/crates/fullmag-ir/src/validation.rs) |
 | Zamknięty katalog i domeny przebiegów | `crates/fullmag-ir/src/field_drive_validation.rs` | `validate_time_dependence` | wspólna | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/crates/fullmag-ir/src/field_drive_validation.rs) |
 | Origin przebiegu i legacy fallback | `crates/fullmag-ir/src/plan.rs` | `TimeStageContextIR` | wspólna | source arithmetic; Rust niewykonany | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/crates/fullmag-ir/src/plan.rs) |
-| Cell-average basis i obecny signature z waveform | `crates/fullmag-plan/src/regional_field_drive.rs` | `resolve_fdm_regional_field_drives` | FDM CPU/GPU | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/crates/fullmag-plan/src/regional_field_drive.rs) |
+| Baza pola na aktywnych komórkach właściciela magnetyzacji lub regionu i podpis z przebiegiem | `crates/fullmag-plan/src/regional_field_drive.rs` | `resolve_fdm_regional_field_drives` | FDM CPU/GPU | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/crates/fullmag-plan/src/regional_field_drive.rs) |
 | Sinc/maska/Gauss w punkcie kwadratury | `crates/fullmag-plan/src/regional_field_drive.rs` | `spatial_point_value` | FDM CPU/GPU | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/crates/fullmag-plan/src/regional_field_drive.rs) |
 | Normalizowany sinc i przestrzenne okno | `crates/fullmag-plan/src/regional_field_drive.rs` | `sinc_value` | FDM CPU/GPU | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/crates/fullmag-plan/src/regional_field_drive.rs) |
 | Skalar czasu mnożący statyczną bazę | `crates/fullmag-engine/src/fdm/shared/terms.rs` | `RegionalFieldDriveTerm` | FDM CPU | source_visible | [źródło](https://github.com/MateuszZelent/fullmag/blob/a9e094f5ab67d54167cbd464c58c4f7eb3250b06/crates/fullmag-engine/src/fdm/shared/terms.rs) |

@@ -1,9 +1,12 @@
 "use client";
 
-import { useCallback, type CSSProperties, type JSX } from "react";
+import { TextureMeasurementPanel } from "./TextureMeasurementPanel";
+
+import { useCallback, useContext, useState, type CSSProperties, type JSX } from "react";
 import { AlertCircle, Download } from "lucide-react";
 
 import { useAnalysisContextStore } from "@/kernel/analysis";
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   ScientificEChart,
   type ResolvedChartThemePalette,
@@ -17,6 +20,7 @@ import {
   triggerBrowserBlobDownload,
 } from "../magneticTexturesModel";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
+import { selectTextureExportData } from "../report/textureDataExport";
 import type { CoreDynamicsSeriesId, CoreSubViewId } from "../magneticTexturesTypes";
 
 const CORE_SUB_TABS: readonly { readonly id: CoreSubViewId; readonly label: string }[] = [
@@ -33,7 +37,7 @@ const CORE_SERIES_TABS: readonly { readonly id: CoreDynamicsSeriesId; readonly l
   { id: "velocity", label: "Velocity vₓ, vᵧ (m/s)" },
   { id: "charge", label: "Topological Charge Q" },
   { id: "radius", label: "Core Radius r_core (nm)" },
-  { id: "energy", label: "Core Energy E_core (aJ)" },
+  { id: "energy", label: "Energy (aJ)" },
 ];
 
 const TRACK_TABLE_LABELS = {
@@ -59,12 +63,20 @@ const EVENT_TABLE_LABELS = {
 
 export function CoreDomainView(): JSX.Element {
   const analysisContext = useAnalysisContextStore();
+  const kernel = useContext(KernelContext);
+  const [overrideReason, setOverrideReason] = useState("");
+  const [pendingLinks, setPendingLinks] = useState<Record<string,string>>({});
   const coreSubView = useMagneticTexturesSelector((s) => s.coreSubView);
   const coreSeriesView = useMagneticTexturesSelector((s) => s.coreSeriesView);
   const tracks = useMagneticTexturesSelector((s) => s.tracks);
   const events = useMagneticTexturesSelector((s) => s.events);
   const eventLinkOverrides = useMagneticTexturesSelector((s) => s.eventLinkOverrides);
+  const reviewHistory = useMagneticTexturesSelector(() => magneticTexturesStore.getReviewHistory());
+  const hasSavedTrackReview = useMagneticTexturesSelector((s) => s.hasSavedTrackReview);
+  const canSaveSelection = useMagneticTexturesSelector(() => magneticTexturesStore.canSaveTrackSelection());
   const selectedTrackIds = useMagneticTexturesSelector((s) => s.selectedTrackIds);
+  const spatialSupport = useMagneticTexturesSelector((s) => s.spatialSupport);
+  const ownerSourceId = useMagneticTexturesSelector((s) => s.ownerSourceId);
   const focusedTrackId = useMagneticTexturesSelector((s) => s.focusedTrackId);
   const inspectedFrameIndex = useMagneticTexturesSelector((s) => s.inspectedFrameIndex);
   const hasSavedFieldFrames = useMagneticTexturesSelector((s) => s.hasSavedFieldFrames);
@@ -89,7 +101,7 @@ export function CoreDomainView(): JSX.Element {
         focusedTrack?.trackId ??
         null;
       magneticTexturesStore.selectTrackAndFrame(
-        { trackId: matchedTrack, frameIndex: params.dataIndex },
+        { trackId: matchedTrack, frameIndex: tracks.find(t=>t.trackId === matchedTrack)?.points[params.dataIndex]?.sampleIndex ?? params.dataIndex },
         analysisContext,
       );
     },
@@ -97,18 +109,18 @@ export function CoreDomainView(): JSX.Element {
   );
 
   const handleExportCsv = () => {
-    const csv = exportTracksToCsv(tracks);
+    const selected = selectTextureExportData(tracks, events, selectedTrackIds);
+    const csv = exportTracksToCsv(selected.tracks, spatialSupport);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     triggerBrowserBlobDownload(blob, "magnetic_texture_tracks_si.csv");
   };
 
   const handleExportJson = () => {
+    const selected = selectTextureExportData(tracks, events, selectedTrackIds);
     const json = exportTexturesDatasetToJson({
-      sourceLabel: sourceDatasetLabel,
-      invariants,
-      tracks,
-      events,
-      provenance,
+      sourceLabel: sourceDatasetLabel, ownerSourceId, spatialSupport,
+      resultId:magneticTexturesStore.getResultId(), selectedTrackIds:selected.tracks.map(t=>t.trackId),
+      invariants, tracks:selected.tracks, events:selected.events, provenance,
     });
     const blob = new Blob([json], { type: "application/json;charset=utf-8" });
     triggerBrowserBlobDownload(blob, "magnetic_texture_analysis.json");
@@ -142,6 +154,7 @@ export function CoreDomainView(): JSX.Element {
             type="button"
             className="fm-magtex-btn"
             data-testid="magtex-export-csv"
+            disabled={!selectedTrackIds.length}
             onClick={handleExportCsv}
           >
             <Download size={12} />
@@ -151,6 +164,7 @@ export function CoreDomainView(): JSX.Element {
             type="button"
             className="fm-magtex-btn"
             data-testid="magtex-export-json"
+            disabled={!selectedTrackIds.length}
             onClick={handleExportJson}
           >
             <Download size={12} />
@@ -159,6 +173,7 @@ export function CoreDomainView(): JSX.Element {
         </div>
       </div>
 
+      {coreSubView === "dynamics" && <TextureMeasurementPanel kind="energy_polarity" />}
       {!hasSavedFieldFrames ? (
         <div
           className="fm-magtex-card"
@@ -169,10 +184,8 @@ export function CoreDomainView(): JSX.Element {
           <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)" }}>
             <AlertCircle size={15} />
             <span>
-              <strong>Magnetization field frame unavailable</strong> — portable{" "}
-              <span className="fm-magtex-mono">fullmag.skyrmion.v1</span> scalar report loaded.
-              Trajectory, topological charge, and null-safe velocity diagnostics are active without
-              synthesizing missing field vectors.
+              <strong>Magnetization field frame unavailable</strong> — load measured spatial modes
+              to inspect field vectors. Available scalar measurements remain accessible.
             </span>
           </div>
         </div>
@@ -201,12 +214,14 @@ export function CoreDomainView(): JSX.Element {
           </div>
         </div>
 
+        <div data-testid="magtex-core-chart">
         <ScientificEChart
           ariaLabel="Magnetic texture core dynamics chart"
           height={270}
           optionBuilder={optionBuilder}
           onPointSelect={handleChartPointSelect}
         />
+        </div>
       </section>
 
       {(coreSubView === "overview" || coreSubView === "tracking") && (
@@ -215,6 +230,29 @@ export function CoreDomainView(): JSX.Element {
             <h3 className="fm-magtex-card__title">Topological Event Journal</h3>
             <span className="fm-magtex-pill">{events.length} events</span>
           </div>
+          {kernel?.api && canSaveSelection && <button type="button" className="fm-magtex-btn" onClick={() => {
+            if (kernel?.api) void magneticTexturesStore.saveTrackSelection(kernel.api)
+              .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Could not save this review."}));
+          }}>Save track selection</button>}
+          {kernel?.api && hasSavedTrackReview && <button type="button" className="fm-magtex-btn" onClick={() => {
+            if (kernel?.api) void magneticTexturesStore.restoreSavedTrackReview(kernel.api)
+              .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Could not restore the saved review."}));
+          }}>Restore saved track review</button>}
+          {(canSaveSelection || hasSavedTrackReview || Object.keys(eventLinkOverrides).length > 0) && <button type="button" className="fm-magtex-btn" onClick={() => {
+            const script = magneticTexturesStore.getTrackReviewPythonScript();
+            if (script) triggerBrowserBlobDownload(new Blob([script], {type:"text/x-python;charset=utf-8"}), "magnetic_texture_track_review.py");
+          }}>Export review Python</button>}
+          {reviewHistory.length > 0 && <details>
+            <summary>Track review history ({reviewHistory.length})</summary>
+            <ol>{reviewHistory.map((entry, index) => <li key={index}>
+              {entry.atIso} · {entry.action} · {entry.eventId} · {entry.correction.reason}
+            </li>)}</ol>
+          </details>}
+          <label>Override explanation <input value={overrideReason} onChange={e=>setOverrideReason(e.target.value)} /></label>
+          {kernel?.api && Object.keys(eventLinkOverrides).length > 0 && <button type="button" className="fm-magtex-btn" onClick={() => {
+            if (kernel?.api) void magneticTexturesStore.clearEventOverrides(kernel.api)
+              .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Could not restore assignments."}));
+          }}>Restore original assignments</button>}
           <div
             className="fm-magtex-table-wrap"
             tabIndex={0}
@@ -261,24 +299,25 @@ export function CoreDomainView(): JSX.Element {
                         [{evt.before_ids.join(", ") || "∅"}] → [{evt.after_ids.join(", ") || "∅"}]
                       </td>
                       <td className="fm-magtex-mono">
-                        {((evt.confidence ?? 0) * 100).toFixed(0)}%
+                        {evt.confidence == null ? "—" : (evt.confidence * 100).toFixed(0) + "%"}
                       </td>
                       <td>
-                        <select
-                          className="fm-magtex-select"
-                          aria-label={`Override track link for ${evt.event_id}`}
-                          value={overrideVal}
-                          onChange={(e) =>
-                            magneticTexturesStore.overrideEventLink(evt.event_id, e.target.value)
-                          }
-                        >
-                          <option value="">Auto link</option>
-                          {tracks.map((t) => (
-                            <option key={t.trackId} value={t.trackId}>
-                              Link → {t.trackId}
-                            </option>
-                          ))}
+                        <select className="fm-magtex-select" aria-label={`Override track link for ${evt.event_id}`}
+                          value={pendingLinks[evt.event_id] ?? overrideVal}
+                          onChange={e=>setPendingLinks(p=>({...p,[evt.event_id]:e.target.value}))}>
+                          <option value="">Select destination</option>
+                          {tracks.map(t=><option key={t.trackId} value={t.trackId}>{t.trackId}</option>)}
                         </select>
+                        <button type="button" className="fm-magtex-btn" disabled={!kernel?.api || !overrideReason.trim() || !(pendingLinks[evt.event_id] ?? overrideVal)}
+                          onClick={() => {
+                            if (!kernel?.api) return;
+                            void magneticTexturesStore.overrideEventLink(kernel.api, evt.event_id, pendingLinks[evt.event_id] ?? overrideVal, overrideReason)
+                              .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Override failed."}));
+                          }}>Apply</button>
+                        {kernel?.api && overrideVal && <button type="button" className="fm-magtex-btn" onClick={() => {
+                          if (kernel?.api) void magneticTexturesStore.undoEventOverride(kernel.api, evt.event_id)
+                            .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Could not undo correction."}));
+                        }}>Undo</button>}
                       </td>
                     </tr>
                   );

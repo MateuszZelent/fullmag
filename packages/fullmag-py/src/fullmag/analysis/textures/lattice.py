@@ -505,12 +505,37 @@ def _minimum_image_delta(
 ) -> NDArray[np.float64]:
     if period_matrix is None or not any(periodic_axes):
         return delta_m
-    inv_period = np.linalg.inv(period_matrix)
-    frac = delta_m @ inv_period
-    for axis in range(2):
-        if periodic_axes[axis]:
-            frac[..., axis] -= np.round(frac[..., axis])
-    return frac @ period_matrix
+    # Reduce the active lattice basis before testing neighboring images. Rounding
+    # fractional coordinates separately is incorrect for oblique cells.
+    vectors = [np.asarray(period_matrix[i], dtype=np.float64).copy()
+               for i in range(2) if periodic_axes[i]]
+    if len(vectors) == 1:
+        v = vectors[0]
+        shift = np.rint(np.sum(delta_m * v, axis=-1) / float(v @ v))
+        return delta_m - shift[..., None] * v
+    a, b = vectors
+    for _ in range(100):
+        if float(b @ b) < float(a @ a):
+            a, b = b, a
+        mu = int(np.rint(float(a @ b) / float(a @ a)))
+        if mu == 0:
+            break
+        b = b - mu * a
+    else:
+        raise ValueError("Periodic lattice basis reduction did not converge")
+    basis = np.stack((a, b))
+    frac = delta_m @ np.linalg.inv(basis)
+    center = np.rint(frac)
+    best = np.asarray(delta_m - center @ basis)
+    best_sq = np.sum(best * best, axis=-1)
+    for i in (-1, 0, 1):
+        for j in (-1, 0, 1):
+            candidate = delta_m - (center + np.array([i, j])) @ basis
+            sq = np.sum(candidate * candidate, axis=-1)
+            use = sq < best_sq
+            best = np.where(use[..., None], candidate, best)
+            best_sq = np.where(use, sq, best_sq)
+    return best
 
 
 def _circle_box_arc_fraction(
@@ -859,7 +884,10 @@ def compute_strain_field(
 
     # Global affine fit (pos - mean_pos) ~= (ref - mean_ref) @ F^T
     ref_c = ref - np.mean(ref, axis=0)
-    pos_c = pos - np.mean(pos, axis=0)
+    # Unwrap each site relative to its reference before removing translation.
+    # This assumes each displacement is within the reference image's Voronoi cell.
+    pos_unwrapped = ref + _minimum_image_delta(pos - ref, period_mat, periodic_axes)
+    pos_c = pos_unwrapped - np.mean(pos_unwrapped, axis=0)
     gram_global = ref_c.T @ ref_c
     if abs(float(np.linalg.det(gram_global))) <= 1.0e-36:
         raise ValueError("Reference lattice is collinear; 2D strain tensor is underdetermined")
@@ -893,7 +921,8 @@ def compute_strain_field(
     for i in range(n):
         nbrs = nbrs_list[i]
         d_ref = _minimum_image_delta(ref[nbrs] - ref[i], period_mat, periodic_axes)
-        d_cur = _minimum_image_delta(pos[nbrs] - pos[i], period_mat, periodic_axes)
+        raw_cur = pos_unwrapped[nbrs] - pos_unwrapped[i]
+        d_cur = d_ref + _minimum_image_delta(raw_cur - d_ref, period_mat, periodic_axes)
         g_loc = d_ref.T @ d_ref
         if len(nbrs) >= 2 and abs(float(np.linalg.det(g_loc))) > 1.0e-36:
             fi = (d_cur.T @ d_ref) @ np.linalg.inv(g_loc)
@@ -1107,6 +1136,23 @@ def compute_burgers_circuit(
     )
 
 
+def _chain_period_length(
+    positions: NDArray[np.float64], period_mat: NDArray[np.float64] | None,
+    axes: tuple[bool, bool],
+) -> float | None:
+    if period_mat is None or len(positions) < 2:
+        return None
+    _, _, vt = np.linalg.svd(positions - np.mean(positions, axis=0), full_matrices=False)
+    axis = vt[0]
+    for i in range(2):
+        if axes[i]:
+            vec = period_mat[i]
+            length = float(np.linalg.norm(vec))
+            if length > 0 and abs(float(axis[0] * vec[1] - axis[1] * vec[0])) <= 1e-6 * length:
+                return length
+    return None
+
+
 def analyze_lattice(
     detections_or_positions: Any,
     *,
@@ -1144,7 +1190,8 @@ def analyze_lattice(
     )
 
     if n < 3:
-        chain = analyze_chain_order(positions, ids=site_ids) if n >= 1 else None
+        chain = analyze_chain_order(positions, ids=site_ids,
+                                    periodic_length_m=_chain_period_length(positions, period_mat, cfg.periodic_axes)) if n >= 1 else None
         return LatticeResult(
             schema_version="texture_lattice.v1",
             site_ids=site_ids,
@@ -1186,7 +1233,8 @@ def analyze_lattice(
     _, svals, _ = np.linalg.svd(centered, full_matrices=False)
     is_collinear = svals[1] <= 1.0e-6 * max(svals[0], 1.0e-30)
     if is_collinear:
-        chain = analyze_chain_order(positions, ids=site_ids)
+        chain = analyze_chain_order(positions, ids=site_ids,
+                                    periodic_length_m=_chain_period_length(positions, period_mat, cfg.periodic_axes))
         return LatticeResult(
             schema_version="texture_lattice.v1",
             site_ids=site_ids,
@@ -1552,7 +1600,8 @@ def analyze_lattice(
         periodic_axes=cfg.periodic_axes,
     )
     chain_res = (
-        analyze_chain_order(positions, ids=site_ids) if resolved_sym == "chain" else None
+        analyze_chain_order(positions, ids=site_ids,
+                                    periodic_length_m=_chain_period_length(positions, period_mat, cfg.periodic_axes)) if resolved_sym == "chain" else None
     )
     strain_res = (
         compute_strain_field(

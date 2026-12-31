@@ -575,3 +575,86 @@ def test_rust_texture_monitor_ir_compat_slice_modes_roi_shapes_config_passthroug
     assert out1["support"]["slice_mode"] == "depth_profile"
     assert out1["config"]["core_threshold_mn"] == pytest.approx(0.4)
     assert out1["config"]["ambiguity_margin_min"] == pytest.approx(0.22)
+
+
+def test_texture_monitor_scene_script_ir_roundtrip(tmp_path: Path) -> None:
+    from fullmag.runtime.scene_document import build_scene_document_from_builder
+    from fullmag.runtime.script_builder import export_builder_draft
+    from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+    from fullmag.runtime.script_builder.render import render_scene_document_as_script
+
+    loaded = _load_script(
+        """
+        import fullmag as fm
+        study = fm.study("scene_texture_roundtrip")
+        study.engine("fdm")
+        study.device("cpu", precision="double")
+        film = study.geometry(fm.Box(120e-9, 120e-9, 4e-9), name="film")
+        film.Ms = 800e3
+        film.Aex = 13e-12
+        film.alpha = 0.01
+        film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+        film.mesh(cell_size=(4e-9, 4e-9, 4e-9))
+        study.monitors.add_textures(
+            monitor_id="tracks-1", name="vortex", stage_id="drive",
+            support={"object_id": "film", "plane": "xy", "slice_mode": "midplane",
+                     "roi_bounds_m": [-40e-9, 40e-9, -30e-9, 30e-9]},
+            every_s=5e-12, storage="replayable",
+            config={"texture_family": "vortex", "min_abs_mz": 0.4},
+            analysis_device="auto",
+        )
+        study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_steps=20)
+        study.stages.add_run(stage_id="drive", until=100e-12)
+        """,
+        tmp_path,
+    )
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    assert scene["monitors"]["textures"][0]["monitor_id"] == "tracks-1"
+    # The Rust typed support stores object identity on the monitor itself.
+    scene["monitors"]["textures"][0]["support"].pop("object_id", None)
+    scene["monitors"]["textures"][0].pop("kind", None)
+    rendered = render_scene_document_as_script(scene, _source_root=tmp_path)
+    assert rendered.count("study.monitors.add_textures(") == 1
+    reloaded = _load_script(rendered, tmp_path, "from_scene.py")
+    materialized = materialize_loaded_problem(scene, source_root=tmp_path, lightweight_assets=True)
+
+    def stage_outputs(result):
+        return [
+            [output for output in stage.problem.to_ir(include_geometry_assets=False)["study"]["sampling"]["outputs"]
+             if output.get("kind") == "texture_monitor"]
+            for stage in result.stages
+        ]
+
+    expected = stage_outputs(loaded)
+    assert expected[0] == []
+    assert len(expected[1]) == 1
+    assert stage_outputs(reloaded) == expected
+    assert stage_outputs(materialized) == expected
+
+
+def test_texture_monitor_name_alias_resolves_to_stable_object_id(tmp_path: Path) -> None:
+    from fullmag.runtime.scene_document import build_scene_document_from_builder
+    from fullmag.runtime.script_builder import export_builder_draft
+
+    loaded = _load_script(
+        """
+        import fullmag as fm
+        study = fm.study("alias_texture")
+        study.engine("fdm")
+        film = study.geometry(fm.Box(120e-9, 120e-9, 4e-9), name="film", object_id="object:film")
+        film.Ms = 800e3
+        film.Aex = 13e-12
+        film.alpha = 0.01
+        film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+        film.mesh(cell_size=(4e-9, 4e-9, 4e-9))
+        study.monitors.add_textures(name="vortex", monitor_id="tracks-1", stage_id="drive",
+            support={"object_id": "film", "plane": "xy"}, every_s=5e-12)
+        study.stages.add_run(stage_id="drive", until=100e-12)
+        """, tmp_path,
+    )
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    monitor = scene["monitors"]["textures"][0]
+    assert monitor["object_id"] == "object:film"
+    assert monitor["support"]["object_id"] == "object:film"
+    outputs = loaded.stages[0].problem.to_ir(include_geometry_assets=False)["study"]["sampling"]["outputs"]
+    assert next(item for item in outputs if item["kind"] == "texture_monitor")["object_id"] == "object:film"

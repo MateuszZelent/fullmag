@@ -82,6 +82,7 @@ import {
   MODEL_REGIONS_PATH,
   MODEL_SCENE_PATH,
   SESSION_CURRENT_PATH,
+  SESSION_TEXTURES_STATUS_PATH,
   SIMULATION_COMMANDS_PATH,
   SIMULATION_OBJECT_METRICS_PATH,
   SIMULATION_PREPARATION_PATH,
@@ -158,6 +159,35 @@ describe("RealtimeInvalidationBridge", () => {
       expect(listener.mock.calls[0]?.[0]).toEqual(revisions[0]);
     });
     expect(resources.getRevision(SESSION_CURRENT_PATH)).toBeNull();
+  });
+
+  it("replays live texture notices only for the owning session without refreshing old frames", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const bridge = new RealtimeInvalidationBridge(resources);
+    const key = (session: string) => "session=" + session + "&epoch=e1&request_scope_epoch=i%3A1|" +
+      SESSION_TEXTURES_STATUS_PATH;
+    const owner = vi.fn();
+    const other = vi.fn();
+    const historical = vi.fn();
+    resources.subscribe(key("owner"), owner);
+    resources.subscribe(key("other"), other);
+    resources.subscribe(key("owner") + "/a/frames/a-f000003", historical);
+    const send = (revision: number) => bridge.handleEvent({
+      session_id: "owner", run_id: "finished", type: "resource.batch_changed",
+      payload: { changes: [{ resource: "live_textures", resource_id: "collection",
+        recommended_fetch: SESSION_TEXTURES_STATUS_PATH, revision, broad: false }] },
+    });
+    expect(send(7)).toBe(true);
+    send(6);
+    send(7);
+    expect(owner).toHaveBeenCalledExactlyOnceWith(7);
+    expect(other).not.toHaveBeenCalled();
+    expect(historical).not.toHaveBeenCalled();
+    expect(resources.getRevision(SESSION_TEXTURES_STATUS_PATH)).toBe(7);
+    expect(resources.getRevision(key("owner").replace("e1", "e2"))).toBe(7);
+    expect(resources.getRevision(key("other"))).toBeNull();
+    expect(resources.getRevision(SIMULATION_SOLVER_STATUS_PATH)).toBeNull();
   });
 
   it("invalidates CPU and GPU diagnostic resources exactly", () => {

@@ -3061,6 +3061,15 @@ fn prepare_live_accepted_with_session_dir(
             if path.starts_with(crate::docker_startup::CONTAINER_SOURCE_ROOT)
     ) && scene.study.requested_backend.eq_ignore_ascii_case("fdm")
         && scene.study.stages.iter().any(|stage| stage.kind == "set_spin_torque_enabled");
+    // Scripted texture monitors carry stage-specific sampling outputs. Capture
+    // the original stage snapshots when the startup pipeline already requires
+    // source binding, just as for scripted STT. Scene-only submissions continue
+    // through the normal SceneDocument projection.
+    let capture_texture_stages = matches!(
+        &submission,
+        LiveAcceptedSubmission::Startup { source_path: Some(_), .. }
+    ) && !scene.monitors.textures.is_empty();
+    let capture_authored_stages = capture_fdm_stt_stages || capture_texture_stages;
     let mut closed_capture = if source_bound_pipeline {
         let source_path = match (&submission, &generated_scene_source, &staged_applied_capture) {
             (_, None, Some(staged)) => &staged.entry_path,
@@ -3085,7 +3094,7 @@ fn prepare_live_accepted_with_session_dir(
                 workspace_root,
                 source_path,
                 None,
-                capture_fdm_stt_stages,
+                capture_authored_stages,
                 session_dir,
             )?
         };
@@ -3191,7 +3200,7 @@ fn prepare_live_accepted_with_session_dir(
             }
             if let Some(mut config) = capture.config.take() {
                 if config.stages.is_empty() {
-                    return Err(ApiError::unprocessable("scripted FDM STT capture has no stage snapshots"));
+                    return Err(ApiError::unprocessable("scripted startup capture has no stage snapshots"));
                 }
                 let problems = std::iter::once(&mut config.ir)
                     .chain(config.stages.iter_mut().map(|stage| &mut stage.ir));
@@ -3456,7 +3465,7 @@ fn prepare_live_accepted_with_session_dir(
         )?);
         let prepared_request = preparation_constraints.for_problem(&bound.problem)
             .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-        let mut config = if capture_fdm_stt_stages {
+        let mut config = if capture_authored_stages {
             config
         } else if is_direct_s2_applied {
             if effective_scene.study.requested_backend.eq_ignore_ascii_case("fem")

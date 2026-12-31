@@ -204,6 +204,8 @@ pub struct SceneFieldDrivesState {
 pub struct SceneMonitorState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub planar: Vec<fullmag_ir::PlanarMonitorIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub textures: Vec<fullmag_ir::TextureMonitorIR>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]

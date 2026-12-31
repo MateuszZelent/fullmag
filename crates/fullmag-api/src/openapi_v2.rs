@@ -1851,6 +1851,7 @@ struct ApiDocSessionlessAnalysis;
         crate::schemas::magnetic_textures::TextureEventSummaryV2,
         crate::schemas::magnetic_textures::LiveTextureFrameResourceV2,
         crate::schemas::magnetic_textures::TextureJobOperationV2,
+        crate::schemas::magnetic_textures::TextureStudyResultIdentityV2,
         crate::schemas::magnetic_textures::TextureJobSourceSpecV2,
         crate::schemas::magnetic_textures::CreateTextureAnalysisJobRequestV2,
         crate::schemas::magnetic_textures::TextureJobStatusV2,
@@ -1932,6 +1933,7 @@ fn openapi_json_on_large_stack() -> Value {
         }
     }
     add_session_scope_header_parameter(&mut doc);
+    add_empty_texture_scope_header_parameter(&mut doc);
     add_explicit_session_id_paths(&mut doc);
     add_bearer_security_scheme(&mut doc);
     let build_identity = fullmag_build_info::identity();
@@ -2363,6 +2365,31 @@ fn add_session_scope_header_parameter(doc: &mut Value) {
                 parameters.push(json!({
                     "$ref": "#/components/parameters/FullmagSessionScope"
                 }));
+            }
+        }
+    }
+}
+
+fn add_empty_texture_scope_header_parameter(doc: &mut Value) {
+    doc["components"]["parameters"]["FullmagEmptyTextureScope"] = json!({
+        "name": "x-fullmag-empty-texture-scope",
+        "in": "header",
+        "required": false,
+        "description": "Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope.",
+        "schema": {"type": "string", "minLength": 1, "maxLength": 160}
+    });
+    let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else { return };
+    for (path, item) in paths {
+        if !(path == "/v2/analysis/textures" || path.starts_with("/v2/analysis/textures/")
+            || path == "/v2/analysis/reports/pptx" || path.starts_with("/v2/analysis/reports/pptx/")) {
+            continue;
+        }
+        for method in ["get", "post", "put", "patch", "delete"] {
+            if let Some(operation) = item.get_mut(method).and_then(Value::as_object_mut) {
+                let parameters = operation.entry("parameters".to_string()).or_insert_with(|| json!([]));
+                if let Some(parameters) = parameters.as_array_mut() {
+                    parameters.push(json!({"$ref": "#/components/parameters/FullmagEmptyTextureScope"}));
+                }
             }
         }
     }

@@ -1,6 +1,17 @@
 {
   "components": {
     "parameters": {
+      "FullmagEmptyTextureScope": {
+        "description": "Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope.",
+        "in": "header",
+        "name": "x-fullmag-empty-texture-scope",
+        "required": false,
+        "schema": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
       "FullmagSessionScope": {
         "description": "Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409.",
         "in": "header",
@@ -9876,6 +9887,22 @@
           },
           "object_id": {
             "type": "string"
+          },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "storage_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureStoragePolicyV2"
+              }
+            ]
           },
           "support": {
             "$ref": "#/components/schemas/TextureSupportRequestV2"
@@ -25767,6 +25794,15 @@
           "frame_id": {
             "type": "string"
           },
+          "handoff_unix_ms": {
+            "description": "Host wall clock at the accepted field handoff. Absent for legacy and unspooled samples.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "mesh_revision": {
             "format": "int64",
             "minimum": 0,
@@ -25786,6 +25822,15 @@
           },
           "provenance": {
             "$ref": "#/components/schemas/TextureExecutionProvenanceV2"
+          },
+          "published_at_unix_ms": {
+            "description": "Host wall clock when inserting the measured frame into the subscription.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "q_total": {
             "format": "double",
@@ -26020,6 +26065,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "every_s": {
+            "format": "double",
+            "type": "number"
+          },
           "monitor_id": {
             "type": "string"
           },
@@ -26045,6 +26094,12 @@
           "session_id": {
             "type": "string"
           },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "start_source_step": {
             "format": "int64",
             "minimum": 0,
@@ -26058,6 +26113,16 @@
             "type": [
               "number",
               "null"
+            ]
+          },
+          "storage_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureStoragePolicyV2"
+              }
             ]
           },
           "subscription_id": {
@@ -26080,6 +26145,7 @@
           "texture_family",
           "requested_analysis_device",
           "resolved_analysis_device",
+          "every_s",
           "created_at_unix_ms",
           "resource_revision"
         ],
@@ -51308,6 +51374,14 @@
             },
             "type": "array"
           },
+          "analysis": {
+            "additionalProperties": {},
+            "description": "Results definitions are part of the authored scene and must survive\nscene projection into project saves and authoring history.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
           "antenna_field_solve_stages": {
             "items": {
               "$ref": "#/components/schemas/AntennaFieldSolveStageResource"
@@ -56682,6 +56756,13 @@
       },
       "SessionListResource": {
         "properties": {
+          "empty_texture_workspace_scope": {
+            "description": "Opaque incarnation of the empty workspace for portable texture analysis.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "schema_version": {
             "type": "string"
           },
@@ -64011,18 +64092,22 @@
           },
           "t_begin_s": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "t_end_s": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           }
         },
         "required": [
           "first_missing_sequence",
           "last_missing_sequence",
-          "t_begin_s",
-          "t_end_s",
           "reason"
         ],
         "type": "object"
@@ -64042,6 +64127,24 @@
       },
       "TextureJobSourceSpecV2": {
         "oneOf": [
+          {
+            "properties": {
+              "identity": {
+                "$ref": "#/components/schemas/TextureStudyResultIdentityV2"
+              },
+              "kind": {
+                "enum": [
+                  "study_result"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "identity",
+              "kind"
+            ],
+            "type": "object"
+          },
           {
             "properties": {
               "expected_field_revision": {
@@ -64181,7 +64284,10 @@
           "planned_sample_count": {
             "format": "int64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "recorded_sample_count": {
             "format": "int64",
@@ -64191,7 +64297,6 @@
         },
         "required": [
           "is_complete",
-          "planned_sample_count",
           "recorded_sample_count",
           "gap_count"
         ],
@@ -64252,6 +64357,13 @@
               "null"
             ]
           },
+          "portable_content_sha256": {
+            "description": "Hash of the physical source excluding live session ownership and revision counters.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "type": [
               "string",
@@ -64299,6 +64411,52 @@
           "replayable"
         ],
         "type": "string"
+      },
+      "TextureStudyResultIdentityV2": {
+        "description": "Immutable identity of a published Study result, including its producing attempt.",
+        "properties": {
+          "artifact_id": {
+            "type": "string"
+          },
+          "artifact_sha256": {
+            "type": "string"
+          },
+          "attempt_id": {
+            "type": "string"
+          },
+          "case_id": {
+            "type": "string"
+          },
+          "ownership_epoch": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "run_id",
+          "task_id",
+          "step_id",
+          "case_id",
+          "attempt_id",
+          "ownership_epoch",
+          "artifact_id",
+          "artifact_sha256"
+        ],
+        "type": "object"
       },
       "TextureSupportPlaneV2": {
         "enum": [
@@ -64369,6 +64527,16 @@
       },
       "TextureSupportSummaryV2": {
         "properties": {
+          "cell_size_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "discretization": {
             "type": "string"
           },
@@ -64393,11 +64561,31 @@
           "object_id": {
             "type": "string"
           },
+          "origin_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "periodic_axes": {
             "items": {
               "type": "boolean"
             },
             "type": "array"
+          },
+          "periodic_bounds_uv_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "plane": {
             "$ref": "#/components/schemas/TextureSupportPlaneV2"
@@ -64752,6 +64940,9 @@
               "null"
             ]
           },
+          "hall_angle_qualified": {
+            "type": "boolean"
+          },
           "identifiable_ratios": {
             "additionalProperties": {
               "format": "double",
@@ -64906,9 +65097,21 @@
       },
       "ThreeMagnonChannelCandidateV2": {
         "properties": {
+          "angular_momentum_conserved": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "b2_peak": {
             "format": "double",
             "type": "number"
+          },
+          "channel_kind": {
+            "type": "string"
+          },
+          "confirmed_3ms": {
+            "type": "boolean"
           },
           "f_1_hz": {
             "format": "double",
@@ -64953,7 +65156,9 @@
           "f_1_hz",
           "f_2_hz",
           "b2_peak",
-          "selection_rule_residual_hz"
+          "selection_rule_residual_hz",
+          "channel_kind",
+          "confirmed_3ms"
         ],
         "type": "object"
       },
@@ -65983,6 +66188,13 @@
           "rotary_sense": {
             "type": "string"
           },
+          "source_kind": {
+            "description": "Unavailable in older results. A response map does not imply an eigenmode.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "top_harmonics": {
             "items": {
               "$ref": "#/components/schemas/AzimuthalHarmonicWeightV2"
@@ -66085,6 +66297,12 @@
       },
       "TopologicalPptxExportRequestV2": {
         "properties": {
+          "comparison_result_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "include_sections": {
             "items": {
               "type": "string"
@@ -66108,6 +66326,12 @@
               "string",
               "null"
             ]
+          },
+          "selected_mode_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "source": {
             "oneOf": [
@@ -71570,6 +71794,11 @@
     "/v2/analysis/reports/pptx": {
       "post": {
         "operationId": "analysis_post_analysis_reports_pptx",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -71643,6 +71872,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -72547,6 +72779,11 @@
     "/v2/analysis/textures/jobs": {
       "post": {
         "operationId": "analysis_post_analysis_textures_jobs",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -72620,6 +72857,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -72673,6 +72913,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -72738,6 +72981,9 @@
                 "null"
               ]
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -72823,6 +73069,9 @@
                 "null"
               ]
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -72965,6 +73214,9 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {
@@ -73062,6 +73314,9 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagEmptyTextureScope"
           }
         ],
         "responses": {

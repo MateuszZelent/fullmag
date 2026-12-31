@@ -81,6 +81,7 @@ import {
   MODEL_STUDY_PATH,
   PLATFORM_GPUS_PATH,
   SESSION_CURRENT_PATH,
+  SESSION_TEXTURES_STATUS_PATH,
   SESSION_FILES_PATH,
   SESSIONS_PATH,
   SIMULATION_COMMANDS_PATH,
@@ -583,6 +584,14 @@ export class RealtimeInvalidationBridge {
           );
         }
 
+        // A monitor revision announces a new index. Frame URLs are immutable
+        // within a subscription. Avoid refetching old frames and solver status.
+        if (change.resource === "live_textures" && recommendedFetch === SESSION_TEXTURES_STATUS_PATH) {
+          this.queueExactResourceInvalidation(SESSION_TEXTURES_STATUS_PATH, change.revision);
+          handled = true;
+          continue;
+        }
+
         if (scalarChange) {
           this.queuePrefixInvalidation(DATA_SCALARS_PATH, change.revision);
           if (
@@ -1014,7 +1023,8 @@ export class RealtimeInvalidationBridge {
     if (
       this.currentSessionId &&
       (resourceKey === ANALYSIS_DYNAMIC_STRUCTURE_FACTOR_V1_PATH ||
-        resourceKey === ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH)
+        resourceKey === ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH ||
+        resourceKey === SESSION_TEXTURES_STATUS_PATH)
     ) {
       this.resources.invalidateSessionResource(
         resourceKey,

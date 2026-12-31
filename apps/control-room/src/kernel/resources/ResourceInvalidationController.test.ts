@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { MODEL_SCENE_PATH, SESSION_CURRENT_PATH, SESSION_GPU_RESERVATION_PATH } from "../api/apiPaths";
+import * as apiRuntimeTarget from "../api/apiRuntimeTarget";
 import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 
@@ -8,6 +9,59 @@ import { ResourceInvalidationController } from "./ResourceInvalidationController
 import { sessionScopedResourceKey } from "./sessionResourceIdentity";
 
 describe("ResourceInvalidationController", () => {
+  it("shares prefix lookups across subscribers while the revision is unchanged", () => {
+    const controller = new ResourceInvalidationController(new EventBus<KernelEventMap>());
+    const key = sessionScopedResourceKey(
+      { sessionId: "session-a", sessionEpoch: "session-a@7", requestScopeEpoch: "test-api:7" },
+      MODEL_SCENE_PATH,
+    );
+    controller.invalidatePrefix(SESSION_CURRENT_PATH, 1);
+    const stopA = controller.subscribe(key, () => {});
+    const stopB = controller.subscribe(key, () => {});
+    const paths = vi.spyOn(apiRuntimeTarget, "canonicalizeSessionResourcePath");
+    try {
+      expect(controller.getRevision(key)).toBe(1);
+      const initialCalls = paths.mock.calls.length;
+      stopA();
+      for (let reader = 0; reader < 100; reader++) {
+        expect(controller.getRevision(key)).toBe(1);
+      }
+      expect(paths.mock.calls.length).toBe(initialCalls);
+      stopB();
+      controller.invalidatePrefix(SESSION_CURRENT_PATH, 2);
+      expect(controller.getRevision(key)).toBe(2);
+    } finally {
+      paths.mockRestore();
+    }
+  });
+
+  it("reads current revisions inside callbacks and isolates late session and prefix changes", () => {
+    const controller = new ResourceInvalidationController(new EventBus<KernelEventMap>());
+    const scoped = (sessionId: string) => sessionScopedResourceKey(
+      { sessionId, sessionEpoch: sessionId + "@1", requestScopeEpoch: "api:1" },
+      MODEL_SCENE_PATH,
+    );
+    const first = scoped("first");
+    const second = scoped("second");
+    const seen: unknown[] = [];
+    controller.subscribe(first, () => seen.push(controller.getRevision(first)));
+    controller.subscribe(second, () => {});
+    expect(controller.getRevision(first)).toBeNull();
+    expect(controller.getRevision(second)).toBeNull();
+    controller.invalidateSessionResource(MODEL_SCENE_PATH, "first", 3);
+    expect(controller.getRevision(first)).toBe(3);
+    expect(controller.getRevision(second)).toBeNull();
+    controller.invalidatePrefix(SESSION_CURRENT_PATH, "new-session");
+    expect(controller.getRevision(second)).toBe("new-session");
+    controller.invalidate(first, 7);
+    controller.invalidate(first, 6);
+    expect(controller.getRevision(first)).toBe(7);
+    expect(seen).toEqual([3, "new-session", 7]);
+    controller.resetForTests();
+    expect(controller.getRevision(first)).toBeNull();
+    expect(controller.getRevision(second)).toBeNull();
+  });
+
   it("tracks resource revisions and emits invalidation events", () => {
     const bus = new EventBus<KernelEventMap>();
     const controller = new ResourceInvalidationController(bus);
