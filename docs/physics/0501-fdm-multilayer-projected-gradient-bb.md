@@ -133,7 +133,10 @@ Kryterium równowagi używa świeżego momentu w A/m i istniejącego potwierdzan
 `RelaxationTorqueConfirmation`; opcjonalny zakres energii używa istniejącego
 okna 50 przyjętych iteracji. Limit iteracji oznacza zakończenie bez deklaracji
 zbieżności. Zerowa reprezentowalna zmiana przy niespełnionym stopie oznacza
-stagnację. Iteracje BB nie przesuwają czasu fizycznego ani pseudoczasu; krok
+stagnację. Gdy dalszy krok nie jest możliwy, a przyjęty stan spełnia próg momentu,
+ścieżka CUDA potwierdza moment na świeżych polach tego samego stanu. Ustawiona
+jednocześnie tolerancja energii nie blokuje potwierdzenia, bo oba kryteria są
+niezależne (`0580`, sekcja 3.4). Iteracje BB nie przesuwają czasu fizycznego ani pseudoczasu; krok
 przeszukiwania ma jednostkę m/A, a nie s.
 
 (python-api)=
@@ -403,7 +406,7 @@ macierzy materiałów, geometrii, obsługi przerwań ani wydania produkcyjnego.
 | crates/fullmag-plan/src/fdm.rs | plan_fdm_multilayer | Kanoniczna istniejąca polityka lub granica realizacji PG-BB. |
 | crates/fullmag-runner/src/relaxation/provenance.rs | apply_energy_minimizer_provenance | Kanoniczna istniejąca polityka lub granica realizacji PG-BB. |
 | crates/fullmag-api/src/live_accepted_execution.rs | bounded_fdm_gpu_bb_plan | Kwalifikacja planu GPU przed publikacją RunIntent. |
-| packages/fullmag-py/src/fullmag/runtime/script_builder.py | _scene_relax_stage_kwargs | Round-trip BB bez dziedziczenia czasowych kontroli LLG. |
+| packages/fullmag-py/src/fullmag/runtime/script_builder/domains/stages.py | _scene_relax_stage_kwargs | Round-trip BB bez dziedziczenia czasowych kontroli LLG. |
 | crates/fullmag-runner/src/fdm/mod.rs | reject_adaptive_multilayer_plan | Kwalifikacja BB bez interpretowania globalnej polityki LLG jako kroku fizycznego. |
 
 | backends/fdm/gpu/cuda/runtime/multilayer_bb.cu | context_multilayer_bb | FDM GPU resident FP64 vector algebra and layer-local reductions; runtime NOT VERIFIED. |

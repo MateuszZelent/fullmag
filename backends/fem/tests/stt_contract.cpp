@@ -374,12 +374,15 @@ void stt_rhs_hot_path_uses_reusable_workspace() {
         rk_workspace.find("SttWorkspace stt;") != std::string::npos,
         "RK stepper workspace must own reusable STT scratch buffers");
     check(
-        rk_stage_rhs.find("add_stt_rhs_aos(ctx, m_state, out_k, max_rhs, ws.stt)") !=
-            std::string::npos,
+        rk_stage_rhs.find("add_stt_rhs_aos(ctx, m_state, out_k, max_rhs, stt_workspace)") !=
+            std::string::npos &&
+            rk_stage_rhs.find("ws.stt, out_k, max_rhs, incoming)") != std::string::npos,
         "RK stage RHS must pass reusable STT workspace into the aggregate");
     check(
-        rk_explicit_step.find("add_stt_rhs_aos(ctx, ctx.state.m_xyz, ws.k[0], max_rhs_final, ws.stt)") !=
-            std::string::npos,
+        rk_explicit_step.find("compose_rk_rhs_from_fields(ctx, ctx.state.m_xyz, ctx.effective_field.h_xyz,") !=
+            std::string::npos &&
+            rk_explicit_step.find("ctx.state.current_time, ws.stt, ws.k[0], max_rhs_final)") !=
+                std::string::npos,
         "RK final RHS fallback must pass reusable STT workspace into the aggregate");
 }
 
@@ -650,6 +653,48 @@ void prescribed_sot_event_alignment_handles_pulse_pwl_and_stage_local_time() {
         !fullmag::fem::next_sot_envelope_event_time(
             sot, 1.0e-12, 5.0e-14, 1.0e-12, event_time_s),
         "PWL event outside the requested interval must not clip the step");
+}
+
+void prescribed_sot_pulse_resolves_binary64_edges_and_small_knots() {
+    fullmag::fem::SotRuntimeState sot;
+    sot.enabled = true;
+    sot.envelope_kind = FULLMAG_FEM_TIME_PULSE;
+    sot.envelope_time_origin = FULLMAG_FEM_TIME_STAGE_LOCAL;
+    sot.envelope_amplitude = -2.0;
+    sot.envelope_t_on_s = 0.1;
+    sot.envelope_t_off_s = 0.2;
+    const double origin = 1.0;
+    const double on = origin + sot.envelope_t_on_s;
+    const double off = origin + sot.envelope_t_off_s;
+    check_near(fullmag::fem::evaluate_sot_envelope(sot, on, origin), -2.0, 0.0,
+               "SOT observed pulse includes onset");
+    check_near(fullmag::fem::evaluate_sot_envelope(sot, off, origin), 0.0, 0.0,
+               "SOT observed pulse excludes offset even after local-clock rounding");
+    check_near(fullmag::fem::evaluate_sot_envelope(sot, on, origin, true), 0.0, 0.0,
+               "SOT incoming pulse excludes onset");
+    check_near(fullmag::fem::evaluate_sot_envelope(sot, off, origin, true), -2.0, 0.0,
+               "SOT incoming pulse includes offset");
+
+    sot.envelope_time_origin = FULLMAG_FEM_TIME_ABSOLUTE;
+    sot.envelope_t_on_s = 1.0e-16;
+    sot.envelope_t_off_s = 2.0e-16;
+    double event = 0.0;
+    check(!fullmag::fem::next_sot_envelope_event_time(sot, 0.0, 0.5e-16, 0.0, event),
+          "SOT event beyond requested duration must not be selected");
+    check(fullmag::fem::next_sot_envelope_event_time(sot, 0.0, 3.0e-16, 0.0, event),
+          "SOT sub-femtosecond onset must be visible");
+    check_near(event, sot.envelope_t_on_s, 0.0, "SOT exact small onset");
+    check(fullmag::fem::next_sot_envelope_event_time(sot, event, 3.0e-16, 0.0, event),
+          "SOT sub-femtosecond offset must be visible");
+    check_near(event, sot.envelope_t_off_s, 0.0, "SOT exact small offset");
+    check(!fullmag::fem::next_sot_envelope_event_time(sot, event, 3.0e-16, 0.0, event),
+          "SOT must not repeat its accepted offset");
+    sot.envelope_kind = FULLMAG_FEM_TIME_PIECEWISE_LINEAR;
+    sot.envelope_point_times_s = {1.0e-16, 2.0e-16};
+    sot.envelope_point_values = {0.0, 1.0};
+    check(fullmag::fem::next_sot_envelope_event_time(sot, 0.0, 3.0e-16, 0.0, event),
+          "SOT sub-femtosecond PWL knot must be visible");
+    check_near(event, 1.0e-16, 0.0, "SOT exact small PWL knot");
 }
 
 void configure_slonczewski_context(fullmag::fem::Context &ctx) {
@@ -1510,6 +1555,7 @@ int main() {
     prescribed_sot_plan_import_validates_append_only_descriptor();
     prescribed_sot_envelope_is_evaluated_at_rk_stage_time();
     prescribed_sot_event_alignment_handles_pulse_pwl_and_stage_local_time();
+    prescribed_sot_pulse_resolves_binary64_edges_and_small_knots();
     gpu_stt_and_sot_masks_use_independent_device_slots();
     zhang_li_cpu_stencil_cache_reuses_and_rebuilds_with_exact_parity();
     slonczewski_thickness_cache_reuses_across_stages_on_cpu_and_gpu_plan();

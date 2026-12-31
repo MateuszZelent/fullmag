@@ -557,7 +557,7 @@ export function TimeTablesCenterWorkspace({
       timeWindowS: [lo, hi],
       timeWindowSeriesId: settings.yColumnIds[0] ?? "mz",
     });
-    store.setActiveModuleId("analysis.postprocess");
+    store.setActiveModuleId("analysis.fft-spectrum");
   }, [activeTable, settings.xColumnId, settings.yColumnIds, store]);
 
   const handleLoadDemo = useCallback(() => {

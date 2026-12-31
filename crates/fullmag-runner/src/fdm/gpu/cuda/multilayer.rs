@@ -1880,7 +1880,7 @@ fn execute_cuda_assisted_multilayer_double(
         )?;
 
         if let Some((grid, field_cadence, layout, on_step)) = live.as_mut() {
-            let fields_due = field_cadence.multilayer_field_due(latest_stats.step);
+            let fields_due = field_cadence.multilayer_field_due_at(latest_stats.step, latest_stats.is_physical_observation().then_some(latest_stats.time));
             let update = make_multilayer_live_step_update(
                 plan,
                 &contexts,
@@ -2163,7 +2163,7 @@ fn execute_cuda_assisted_multilayer_single(
         )?;
 
         if let Some((grid, field_cadence, layout, on_step)) = live.as_mut() {
-            let fields_due = field_cadence.multilayer_field_due(latest_stats.step);
+            let fields_due = field_cadence.multilayer_field_due_at(latest_stats.step, latest_stats.is_physical_observation().then_some(latest_stats.time));
             let update = make_multilayer_live_step_update(
                 plan,
                 &contexts,
@@ -2523,7 +2523,7 @@ fn execute_native_device_resident_cuda_multilayer(
                 .any(|schedule| is_due(native_stats.time, schedule.next_time));
         // Admit once per accepted step; the live block below reuses it.
         let live_snapshot_due = live.as_mut().is_some_and(|(_, field_cadence, _, _)| {
-            field_cadence.multilayer_field_due(native_stats.step)
+            field_cadence.multilayer_field_due_at(native_stats.step, Some(native_stats.time))
         });
         let full_field_snapshot_due = field_output_due || live_snapshot_due;
         let scalar_due = default_scalar_trace
@@ -5492,7 +5492,7 @@ fn execute_native_stacked_cuda_multilayer(
             .any(|schedule| is_due(native_stats.time, schedule.next_time));
         // Admit once per accepted step; the live block below reuses it.
         let live_snapshot_due = live.as_mut().is_some_and(|(_, field_cadence, _, _)| {
-            field_cadence.multilayer_field_due(native_stats.step)
+            field_cadence.multilayer_field_due_at(native_stats.step, Some(native_stats.time))
         });
         let full_field_snapshot_due = field_output_due || live_snapshot_due;
         let scalar_due = default_scalar_trace

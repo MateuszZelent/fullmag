@@ -1,4 +1,4 @@
-import type { PostprocessingDefinition } from "@/kernel/api/apiTypes";
+import type { PostprocessingDataRef, PostprocessingDefinition } from "@/kernel/api/apiTypes";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import {
   isReferenceAxisUnit,
@@ -18,7 +18,7 @@ import { analysisModuleIdForNodeKind } from "./analysisSurfaceRouting";
  * sample/item IDs when the producer supplies them.
  */
 export type ModeVisualizationDefinitionResult =
-  | { definition: PostprocessingDefinition; ok: true }
+  | { definition: PostprocessingDefinition & { data_ref: PostprocessingDataRef }; ok: true }
   | { ok: false; reason: string };
 
 export interface ModeVisualizationOwnerIdentity {
@@ -56,7 +56,7 @@ export function modeVisualizationBaseOwnerKey(
 }
 
 type ModeVisualizationDataRef = Pick<
-  PostprocessingDefinition["data_ref"],
+  PostprocessingDataRef,
   "run_id" | "dataset_id" | "dataset_revision"
 > & {
   field_id: string;
@@ -91,7 +91,14 @@ export function modeVisualizationOwnerMatch(
   left: Pick<PostprocessingDefinition, "module_id" | "node_kind" | "data_ref">,
   right: Pick<PostprocessingDefinition, "module_id" | "node_kind" | "data_ref">,
 ): ModeVisualizationOwnerMatch {
-  const identity = (definition: typeof left): ModeVisualizationOwnerIdentity => ({
+  if (!left.data_ref || !right.data_ref) {
+    return "different";
+  }
+  const identity = (
+    definition: Pick<PostprocessingDefinition, "module_id" | "node_kind"> & {
+      data_ref: PostprocessingDataRef;
+    },
+  ): ModeVisualizationOwnerIdentity => ({
     moduleId: definition.module_id,
     runId: definition.data_ref.run_id,
     datasetId: definition.data_ref.dataset_id,
@@ -100,8 +107,8 @@ export function modeVisualizationOwnerMatch(
     sampleId: definition.data_ref.sample_id ?? null,
     itemId: definition.data_ref.item_id ?? null,
   });
-  const leftIdentity = identity(left);
-  const rightIdentity = identity(right);
+  const leftIdentity = identity({ ...left, data_ref: left.data_ref });
+  const rightIdentity = identity({ ...right, data_ref: right.data_ref });
   if (
     left.module_id !== right.module_id ||
     left.node_kind !== right.node_kind ||
@@ -197,7 +204,9 @@ export const IMPORTED_REFERENCE_SCHEMA = "analysis.dispersion.reference.v1";
  * frequency [Hz]. The reference carries no physics assumptions of its own;
  * its comparison status stays "unknown" until metadata is provided.
  */
-export async function importedReferenceDefinition(input: ImportedReferenceInput): Promise<PostprocessingDefinition> {
+export async function importedReferenceDefinition(
+  input: ImportedReferenceInput,
+): Promise<PostprocessingDefinition & { data_ref: PostprocessingDataRef }> {
   if (!input || typeof input !== "object") {
     throw new TypeError("Reference import details are required.");
   }
@@ -229,18 +238,19 @@ export async function importedReferenceDefinition(input: ImportedReferenceInput)
     throw new TypeError("The selected dispersion result has an invalid published identity.");
   }
   const manifest = ANALYSIS_FEATURE_MANIFESTS.find((candidate) => candidate.id === "analysis.dispersion");
-  const payload: Omit<PostprocessingDefinition, "definition_id"> = {
+  const dataRef: PostprocessingDataRef = {
+    run_id: dataset.runId,
+    dataset_id: dataset.stageId,
+    dataset_revision: String(dataset.artifactRevision),
+  };
+  const payload: Omit<PostprocessingDefinition, "definition_id"> & { data_ref: PostprocessingDataRef } = {
     revision: 0,
     module_id: "analysis.dispersion",
     module_version: manifest?.version ?? "0.1.0",
     definition_schema: IMPORTED_REFERENCE_SCHEMA,
     node_kind: "analysis.dispersion.reference",
     label: input.label,
-    data_ref: {
-      run_id: dataset.runId,
-      dataset_id: dataset.stageId,
-      dataset_revision: String(dataset.artifactRevision),
-    },
+    data_ref: dataRef,
     settings: {
       file_name: input.fileName,
       path_quantity: "path_coordinate_rad_per_m",

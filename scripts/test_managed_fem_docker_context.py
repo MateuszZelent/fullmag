@@ -30,10 +30,13 @@ def root_context_dockerfiles() -> tuple[Path, ...]:
     return tuple(sorted(dockerfiles))
 
 
-def test_root_docker_context_contains_only_docker_definitions() -> None:
+def test_root_docker_context_contains_only_docker_definitions_and_dev_helpers() -> None:
     dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
 
-    assert dockerignore.splitlines() == ["**", "!docker/", "!docker/**"]
+    assert dockerignore.splitlines() == [
+        "**", "!docker/", "!docker/**", "!scripts/", "scripts/**",
+        "!scripts/docker_startup_script.py", "!scripts/fullmag_storage.py",
+    ]
 
 
 def test_root_context_dockerfiles_copy_only_docker_owned_helpers() -> None:

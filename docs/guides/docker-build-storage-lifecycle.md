@@ -1,5 +1,9 @@
 # Docker DEV — budowanie, zapis danych i retencja
 
+> Aktualizacja z 30 grudnia 2026 r. Dla Podmana i Dockera obowiązuje
+> [procedura wycofania cache i zachowania control](shared-build-storage.md#retencja-i-zakończenie-pracy).
+> [Raport P0–P4](../architecture/fullmag-dev-storage-progress.md) podaje zmierzone wartości i otwarte bramki.
+
 Stan audytu źródeł: 18.10.2026. Opisane tu szczegóły zachowują historyczne
 dowody implementacji. Aktualny kontrakt prywatnej topologii daily DEV określa
 [ADR 0076](../adr/0076-single-private-volume-per-dev-group.md); jego wdrożenie
@@ -300,6 +304,63 @@ Nie używamy globalnego `docker system prune`, usuwania volumes ani kasowania
 `fullmag-build-stage-cleanup` nie był dostępny podczas tego audytu; zastosowano
 reguły retencji z build-storage governance, bez usuwania danych użytkownika.
 
+### Przekroczenie limitu czasu testu API MicroLaba
+
+Jeśli klient stracił wynik `microlab-runner-contracts` po 1800 s, a pierwotny
+helper nadal trzyma blokadę, użyj poniższej procedury w źródłowym worktree.
+Obsługuje ona pierwszy test `verification` na działającej parze usług po
+udanej iteracji, przy braku wcześniejszych wpisów `current` i `verified` tej
+fazy. Sprawdza znane wersje skryptów testu i dyspozytora recept. Każda inna
+próba wymaga osobnej diagnozy.
+
+Podaj identyfikator próby, SHA-256 oryginalnego pliku `receipt.json` oraz
+pełne identyfikatory kontenerów właściciela blokady i backendu. Najpierw
+sprawdź podgląd, w tym projekt, czas uruchomienia i listę procesów.
+
+```bash
+just docker-dev-reconcile-timed-out-verification "$PWD" "$attempt" "$receipt_sha256" "$helper_id" "$backend_id"
+just docker-dev-reconcile-timed-out-verification "$PWD" "$attempt" "$receipt_sha256" "$helper_id" "$backend_id" true "$plan_sha256"
+```
+
+Procedura wymaga pustej kolejki i braku aktywnej sesji. Zajmuje blokadę
+testu w backendzie i sprawdza, czy wszystkie pozostałe procesy tego kontenera
+istniały przed próbą. Sprawdza też tożsamość obu usług i wyłączną blokadę
+pierwotnego właściciela. Przy zmianie dowodów przerywa operację. Nie usuwaj
+ręcznie pliku `active`.
+
+Oryginał i plan zostają w katalogu `interrupted` tej próby. Po przerwaniu
+zapisu można powtórzyć wykonanie z tym samym skrótem planu. Jeśli właściciel
+zdążył zwolnić blokadę, ponowienie tylko potwierdza istniejący wynik.
+Po kolejnej weryfikacji procedura odmawia potwierdzenia starego wpisu. Stan
+`failed-confirmed` dotyczy utraty wyniku przez kontroler. Wynik polecenia
+nadal jest nieznany. Dopiero po potwierdzeniu zwolnienia blokady przez
+pierwotnego właściciela ponów test.
+
+```bash
+just docker-dev-control-checks "$PWD" microlab-runner-contracts
+```
+
+### Przerwanie procesu obserwującego test API MicroLaba
+
+Jeśli proces na hoście zakończył się, a `receipt.json` nadal wskazuje
+`running`, najpierw sprawdź pole `host_observer`. Procedura dotyczy
+`microlab-runner-contracts` w Linux lub WSL na tym samym jądrze co backend,
+w pierwotnej przestrzeni PID i przy niezmienionych źródłach. Obie usługi
+muszą być zdrowe, a pierwotny właściciel musi trzymać blokadę. Obowiązują też
+warunki bezczynności opisane powyżej.
+
+```bash
+just docker-dev-reconcile-interrupted-observer "$PWD" "$attempt" "$receipt_sha256" "$helper_id" "$backend_id"
+# Po sprawdzeniu planu i identyfikatorów tej samej próby
+just docker-dev-reconcile-interrupted-observer "$PWD" "$attempt" "$receipt_sha256" "$helper_id" "$backend_id" true "$plan_sha256"
+```
+
+Brak danych obserwatora, niedostępne `pidfd_open` lub zajęty ponownie PID
+blokują zamknięcie. Zachowaj wtedy oryginalne pliki i blokadę do diagnozy.
+Spóźnione polecenie sprawdza aktualność próby pod blokadą backendu przed
+startem testu. Zamknięcie zapisuje `failed-confirmed` i nieznany wynik
+polecenia. Po zwolnieniu blokady przez właściciela powtórz test osobno.
+
 ### Osierocony marker `active` przy zamykaniu worktree
 
 Każda operacja na wolumenie `fullmag-build-control-*` zapisuje plik
@@ -365,36 +426,15 @@ na katalogu tymczasowym i atrapie Dockera. Działanie na rzeczywistym wolumenie:
 
 ### Marker `active` w `just worktree-gc`
 
-`just worktree-gc` odczytuje `/control/active` przed usunięciem czegokolwiek
-z grupy, która ma wolumen `fullmag-build-control-*`. Odczyt działa tak samo
-w podglądzie i przy `apply=true`. Korzysta z krótkiego kontenera pomocniczego
-z montowaniem tylko do odczytu. Grupy działające, zablokowane, z niezapisanymi
-zmianami lub niezmergowane są chronione wcześniej, więc ich marker nie jest czytany.
-
-Jeżeli grupa musi pozostać, `worktree-gc` nie zmienia jej kontenerów, wolumenów,
-obrazów, katalogów efemerycznych, worktree ani brancha. Pozostałe grupy są
-sprzątane dalej. Pole `retained` raportu podaje zasoby grupy, przyczynę
-(`reason`), opis (`detail`) i następny krok (`next_step`):
-
-| `reason` | Znaczenie | Następny krok |
-| --- | --- | --- |
-| `active-control-lease` | Marker istnieje. `detail` podaje próbę, fazę, stan receiptu i naprawę | Wykonaj wskazaną naprawę, potem powtórz podgląd |
-| `control-lease-unreadable` | Markera nie dało się odczytać, na przykład checkout nie ma plików Compose | Usuń przyczynę z `detail` albo zamknij ten worktree z jawnym obrazem helpera |
-| `control-volume-without-checkout` | Katalog worktree nie istnieje. Tożsamości Compose nie można ustalić, więc marker nie jest czytany, a próba i faza są nieznane | Odtwórz worktree pod pierwotną ścieżką i uruchom tam `just worktree-close` |
-
-Nazwa grupy zależy od ścieżki worktree, dlatego odtworzenie wymaga tej samej
-ścieżki. `next_step` podaje ją, jeżeli zachował się wpis w rejestrze `index`.
-Gdy rejestr potwierdza zakończone wycofanie cache, żaden krok nie jest potrzebny.
-
-`worktree-gc` nie usuwa więc już żadnego wolumenu control bez checkoutu, także po
-poprawnym `worktree-close`. Taki wolumen może zawierać jedyne rekordy control
-i ledger. Jego usunięcie wymaga osobnej decyzji. Osierocone grupy bez wolumenu
-control są sprzątane jak dotychczas. Gdy Docker nie zwróci listy wolumenów,
-polecenie kończy się błędem i niczego nie zmienia.
-
-Kontrakt sprawdza
-[`test_worktree_lifecycle.py`](../../scripts/test_worktree_lifecycle.py)
-na atrapie Dockera. Działanie na rzeczywistych wolumenach: **NOT VERIFIED**.
+Spis pracuje bez inicjalizowania control i bez uruchamiania helpera do
+odczytu markera. Dla istniejącego, czystego i scalonego checkoutu z control
+przyczyna `control-requires-managed-close` kieruje do docelowej procedury.
+To właśnie `worktree-close` sprawdza lease i dowody zatrzymania. Gdy brakuje
+checkoutu, należy uzgodnić tożsamość z rejestrem i historią wycofania.
+Lista `unknown` obejmuje także zasoby bez potwierdzonego właściciela.
+Opcja `apply` nie zastępuje wymaganego potwierdzenia. W szczególności nie
+usuwa zachowanego control, nie odłącza cudzych kontenerów i nie uruchamia
+globalnego przycinania.
 
 ## 6. Wynik weryfikacji 18.10.2026
 

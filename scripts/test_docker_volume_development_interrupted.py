@@ -296,12 +296,106 @@ class InterruptedDevelopmentTests(unittest.TestCase):
             self.assertEqual(request["schema"], recovery.SCHEMA)
             self.assertEqual(request["storage_certificate_sha256"], fixture["certificate_sha256"])
             self.assertEqual(request["backend_log_sha256"], fixture["logs_sha256"])
-            self.assertTrue(request_path.startswith("verification/development-interrupted/"))
-            self.assertTrue(request_path.endswith("/request.json"))
+            self.assertEqual(request_path, "verification/development-interrupted/" +
+                             request["attempt"] + "/" + digest(payload) + "/request.json")
             for service, row in fixture["actual"].items():
                 self.assertEqual(request["containers"][service]["id"], row["Id"])
                 self.assertEqual(request["containers"][service]["state_sha256"],
                                  digest(canonical(row["State"])))
+
+    def test_podman_reboot_requires_store_continuity_boot_change_and_absent_helper(self):
+        import podman_admission
+        binding = mock.Mock(engine="podman")
+        prior = dict(engine="podman", store_sha256="b" * 64, session_sha256="a" * 64)
+        live = {**prior, "session_sha256": "c" * 64}
+        binding.to_record.return_value = live
+        original = dict(engine_binding=prior, state="starting-services", started_at=100, disk_helper_id="old")
+        with mock.patch.object(recovery, "current_engine", return_value=binding), \
+                mock.patch.object(podman_admission, "validate_reservation") as validate, \
+                mock.patch.object(podman_admission, "_helpers", return_value=set()) as helpers, \
+                mock.patch.object(Path, "read_text", return_value="btime 200"):
+            self.assertEqual(recovery._podman_reboot(original)["boot_time"], 200)
+            validate.assert_called_once_with(binding, original, running=True)
+            binding.recheck.assert_called_once_with()
+            for update in (dict(engine_binding=live), dict(started_at=200), dict(state="ready"),
+                           dict(engine_binding={**prior, "store_sha256": "d" * 64})):
+                with self.subTest(change=update), self.assertRaises(BuildControlError):
+                    recovery._podman_reboot({**original, **update})
+            helpers.return_value = {"old"}
+            with self.assertRaises(BuildControlError):
+                recovery._podman_reboot(original)
+
+    def test_podman_prior_boot_zero_status_is_never_an_exit_witness(self):
+        r, original, document, actual = self.starting_services_fixture()
+        boot = {"boot_id": "ba802f56-6158-4451-bfaa-5900715afd95", "boot_time": 1798724505,
+                "session_sha256": "1" * 64}
+        r.update(schema=recovery.STARTING_SERVICES_SCHEMA, podman_reboot=boot, observed_at=1798724600,
+                 storage_identity={"root_inode": 11, "retained_device": 33, "observed_device": 33})
+        recovery.validate_request(r)
+        row = actual["backend"]
+        state = row["State"]
+        def check(**updates):
+            observed = {**row, "State": {**state, **updates}}
+            pin = {**r["containers"]["backend"], "state_sha256": digest(canonical(observed["State"]))}
+            recovery.validate_container(observed, pin, "backend", self.control.project, podman_reboot=boot)
+
+        with self.assertRaises(BuildControlError):
+            check()
+        state.update(ExitCode=0, FinishedAt="0001-01-01T00:00:00Z")
+        check()
+        for change in (dict(StartedAt="2027-01-01T01:02:03Z"), dict(Running=True), dict(ExitCode=1),
+                       dict(FinishedAt="2026-11-16T12:00:00Z"), dict(Pid=1), dict(ExitCode=False)):
+            with self.subTest(change=change), self.assertRaises(BuildControlError):
+                check(**change)
+        with self.assertRaises(BuildControlError):
+            recovery.validate_container(row, {**r["containers"]["backend"], "state_sha256": digest(canonical(state))},
+                                        "backend", self.control.project)
+        terminal = json.loads(recovery.failure_result(canonical(original), document, r, "a" * 64))
+        self.assertIsNone(terminal["reconciliation"]["service_exit_codes"])
+        self.assertIsNone(terminal["reconciliation"]["producer_exit_code"])
+        self.assertTrue(terminal["disk_dispatch_confirmed"])
+        self.assertEqual(terminal["state"], "failed-confirmed")
+        self.assertNotIn("exit_code", terminal)
+        for override in (dict(boot_time=0), dict(boot_id="invalid"), dict(session_sha256="")):
+            with self.subTest(change=override), self.assertRaises(BuildControlError):
+                recovery.validate_request({**r, "podman_reboot": {**boot, **override}})
+
+    def test_recreation_reads_the_request_pinned_for_this_start_only(self):
+        request, original, document, actual = self.starting_services_fixture()
+        original_raw, compose_raw = canonical(original), canonical(document)
+        request.update(schema=recovery.STARTING_SERVICES_SCHEMA,
+                       storage_identity={"root_inode": 42, "retained_device": 2128, "observed_device": 2096},
+                       receipt_sha256=digest(original_raw), compose_sha256=digest(compose_raw))
+        payload = canonical(request) + b"\n"
+        sha, attempt = digest(payload), request["attempt"]
+        terminal = recovery.failure_result(original_raw, document, request, sha)
+        root = "development/attempts/" + attempt
+        path = f"verification/development-interrupted/{attempt}/{sha}/request.json"
+        files = {path: payload, root + "/unknown-receipt.json": original_raw,
+                 root + "/compose.json": compose_raw, root + "/terminal.json": terminal}
+
+        def read(control, relative, optional=False):
+            if relative not in files and not optional:
+                raise BuildControlError("missing " + relative)
+            return files.get(relative)
+
+        with (mock.patch.object(recovery, "read_raw", side_effect=read),
+              mock.patch.object(recovery, "validate_starting_storage") as storage):
+            args = (self.control, json.loads(terminal), document, actual, self.state_root)
+            self.assertIs(recovery.fresh_starting_services_certificate(*args), storage.return_value)
+            storage.assert_called_once_with(self.state_root, document, request, original)
+            storage.reset_mock()
+            files[path.replace(attempt, "e" * 32)] = files.pop(path)
+            with self.assertRaises(BuildControlError):
+                recovery.fresh_starting_services_certificate(*args)
+            storage.assert_not_called()
+            legacy = f"verification/development-interrupted/{sha}/request.json"
+            files[legacy] = payload
+            self.assertIs(recovery.fresh_starting_services_certificate(*args), storage.return_value)
+            files[path] = payload + b" "
+            with self.assertRaisesRegex(BuildControlError, "request changed"):
+                recovery.fresh_starting_services_certificate(*args)
+            storage.assert_called_once()
 
     def test_interrupted_request_builder_does_not_publish_when_observation_fails(self):
         with self.interrupted_builder_mocks(observe_error=BuildControlError("guard rejected")) as fixture:

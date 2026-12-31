@@ -65,6 +65,7 @@ export function useSessionStatusSelector<TSelected>(
   selector: (status: ResourceResult<LiveStatusResource>) => TSelected,
   options: {
     enabled?: boolean;
+    allowNonLive?: boolean;
     isEqual?: (previous: TSelected, next: TSelected) => boolean;
   } = {},
 ): TSelected {
@@ -77,7 +78,7 @@ export function useSessionStatusSelector<TSelected>(
   );
 
   return useResourceSelector({
-    enabled: options.enabled !== false && sessionMode === "live-session",
+    enabled: options.enabled !== false && (sessionMode === "live-session" || options.allowNonLive === true),
     isEqual: options.isEqual,
     load,
     minRefetchIntervalMs: statusRefreshIntervalMs(),
@@ -126,11 +127,18 @@ function useConfirmedSessionIdentity(
   return confirmedSessionResourceIdentity(identity, collection, activeSessionId);
 }
 
-export function useSessionResourceIdentity(): SessionResourceIdentity | null {
+/**
+ * An explicit action that switches to the live workspace may discover its
+ * confirmed identity from an Analyze tab. Ordinary resource consumers remain
+ * gated by the workspace mode.
+ */
+export function useSessionResourceIdentity(
+  options: { readonly allowNonLive?: boolean } = {},
+): SessionResourceIdentity | null {
   const sessions = useSessionCollection();
   const identity = useSessionStatusSelector(
     (status) => sessionResourceIdentityFromStatus(status.data),
-    { enabled: sessions.state === "ready", isEqual: sessionResourceIdentitiesEqual },
+    { enabled: sessions.state === "ready", allowNonLive: options.allowNonLive, isEqual: sessionResourceIdentitiesEqual },
   );
   return useConfirmedSessionIdentity(identity, sessions.resource.data);
 }

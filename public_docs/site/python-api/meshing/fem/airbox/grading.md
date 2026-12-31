@@ -117,9 +117,10 @@ Check the actual element sizes after meshing. For FEM GPU demagnetization
 performance on graded airbox meshes, see {ref}`numerical-methods-performance-fem-gpu-demag`.
 
 Use positive sizes. The minimum cannot exceed the maximum. Keep FDM `cell_size`
-separate from FEM controls. During generation, a specified growth rate can give
-a warning if the air already starts at its maximum size at every interface.
-Use a smaller minimum or increase the maximum to allow growth.
+separate from FEM controls. During generation, a specified growth rate gives a
+warning if the air already starts at its maximum size at every interface. A mesh
+from the cache gives no warning. Use a smaller minimum or increase the maximum to
+allow growth.
 
 (python-api-meshing-fem-airbox-grading-problem-ir)=
 ## ProblemIR

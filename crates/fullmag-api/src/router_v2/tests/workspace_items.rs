@@ -379,6 +379,28 @@ fn root(path: &Path) -> WorkspaceRoot {
 }
 
 #[test]
+fn concurrent_root_replacements_accept_only_one_writer() {
+    use crate::router_v2::handlers::workspace_items::put_roots_at_with_policy;
+    let fixture = Fixture::new();
+    let work = fixture.work();
+    let revision = roots_at(&fixture.db).unwrap().revision;
+    let barrier = std::sync::Barrier::new(2);
+    let mut statuses = std::thread::scope(|scope| {
+        let save = |recursive| {
+            let mut item = root(&work);
+            item.recursive = recursive;
+            barrier.wait();
+            put_roots_at_with_policy(&fixture.db, None, &[item], &revision)
+                .map_or_else(|e| e.status, |_| StatusCode::OK)
+        };
+        let first = scope.spawn(move || save(true));
+        [save(false), first.join().unwrap()]
+    });
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+}
+
+#[test]
 fn roots_are_validated_stored_and_scanned() {
     let fixture = Fixture::new();
     let work = fixture.work();
@@ -557,16 +579,22 @@ async fn the_routes_serve_the_workspace_over_http_with_the_documented_status_cod
     assert_eq!(body["items"], json!([]));
     assert_eq!(body["outcome"]["state"], "created");
 
-    // Roots and scan, with and without a body.
+    // Two clients share a baseline. Only the first replacement can commit.
+    let baseline = body_json(call(&app, Method::GET, "/v2/workspace/roots", None, &[]).await).await;
     let roots = call(
         &app,
         Method::PUT,
         "/v2/workspace/roots",
-        Some(json!({"roots": [{"path": work.display().to_string(), "kinds": ["project", "script"]}]})),
+        Some(json!({"expected_revision": baseline["revision"], "roots": [{"path": work.display().to_string(), "kinds": ["project", "script"]}]})),
         &[],
     )
     .await;
     assert_eq!(roots.status(), StatusCode::OK);
+    let stale = call(
+        &app, Method::PUT, "/v2/workspace/roots",
+        Some(json!({"expected_revision": baseline["revision"], "roots": []})), &[],
+    ).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
     let scan = call(&app, Method::POST, "/v2/workspace/scan", None, &[]).await;
     assert_eq!(scan.status(), StatusCode::OK);
     let report = body_json(scan).await;

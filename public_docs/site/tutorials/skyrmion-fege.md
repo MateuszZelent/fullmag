@@ -17,7 +17,8 @@ initial state drifts on its own. You can also extend the waiting time to
 120 ns to see how much of the motion the short run misses.
 
 For the longer runs and the comparisons with Fig. 2, Fig. 3c and Fig. S8,
-go to {ref}`the validation study <fege-validation>`.
+go to {ref}`the validation study <fege-validation>`. You can also jump to
+{ref}`the three 2 nm runs <fege-two-nm>` or {ref}`compare FDM and FEM on the same open track <fege-solvers>`.
 
 ## Download the study
 
@@ -514,8 +515,9 @@ time and repeat over pinning configurations.
 ## 5. Compare Fullmag with the simulations and the experiment
 
 Song et al. used [MicroMagnetic.jl](https://arxiv.org/abs/2406.16064) for
-Fig. 3 and Supplementary Fig. 8. We ran the cases below in **Fullmag FDM
-on a GPU in double precision**. The MuMax3 name in the input selects a
+Fig. 3 and Supplementary Fig. 8. We used **Fullmag FDM on a GPU in
+double precision** for the periodic track. The open-track test below
+also includes **FEM on a GPU in double precision**. The MuMax3 name in the input selects a
 Zhang–Li torque convention. No MuMax3 run is part of this comparison.
 
 ### Follow the core across a periodic boundary
@@ -625,6 +627,298 @@ drifts by at most 0.46 nm. Matching one trajectory does not identify a
 unique arrangement of defects. The original map and a resolution study
 at fixed physical defect volume would help distinguish these effects.
 
+(fege-two-nm)=
+### Repeat the three pulses with 2 nm cells
+
+Open the {download}`57 GA/m² report <../_static/tutorials/skyrmion-fege/two-nm/fig3c.skyrmion.json>`
+in **Analyze Studio**. Locate 5 ns, 65 ns and 125 ns in **Displacement**.
+The chart uses $x(t)-x(0)$. Change the sign to get the distance along
+electron flow. The core moves 39.30 nm during the pulse, reaches 158.10 nm
+in the 65 ns frame and returns to 131.26 nm. In Fig. 3c the largest sampled
+displacement is 150.4 nm at 75 ns. Comparing the final positions alone
+would miss the early peak.
+
+We kept the 1 µm periodic track, switched to $500 \times 50 \times 75$
+cells and used the spin velocity in Supplementary Note I, Eq. 2.
+The field is 150 mT, including our choice for both S8 cases. We placed
+1,000 defect centres at least 15 nm apart in three dimensions. Each centre
+and its 18 nearest face and edge neighbours occupy 152 nm³ in total.
+The defect energy density is $+K m_z^2$ with $K = 20$ kJ/m³, so the
+sampled Fullmag field uses `Ku1 = -20000.0` in J/m³. We took the value of $K$
+from the Fig. 3 caption. The Methods give a value ten times as large.
+
+**This is a calibrated map.** We screened random arrangements with a
+rigid-core model using all three published simulation curves. We then used
+the same map and the same relaxed magnetization for all three Fullmag runs.
+The defect positions and volume in the original calculation are unknown.
+Both the map and the current conversion changed from the 5 nm comparison.
+These runs do not isolate the effect of cell size.
+
+```{figure} ../_static/tutorials/skyrmion-fege/two-nm/trajectories.png
+:alt: The low-current core returns towards its start. At 38 GA/m² it oscillates near 42 nm. At 57 GA/m² the peak precedes the published peak by 10 ns.
+:width: 690px
+
+The shaded band marks the 5 ns pulse. Open circles are readings from
+the simulations by Song et al. Each line connects saved GPU fields.
+The vertical scale changes between panels.
+```
+
+| Report, current (GA/m²) | Time (ns) | Fullmag at end (nm) | Song at end (nm) | Mean absolute error (nm) |
+|---|---:|---:|---:|---:|
+| {download}`9.5 <../_static/tutorials/skyrmion-fege/two-nm/s8a.skyrmion.json>` | 150 | 1.68 | 0.30 | 2.09 |
+| {download}`38 <../_static/tutorials/skyrmion-fege/two-nm/s8b.skyrmion.json>` | 150 | 44.01 | 36.40 | 6.21 |
+| {download}`57 <../_static/tutorials/skyrmion-fege/two-nm/fig3c.skyrmion.json>` | 125 | 131.26 | 129.30 | 6.42 |
+
+We compared 29, 29 and 25 {download}`digitized points <../_static/tutorials/skyrmion-fege/two-nm/periodic.csv>`
+at their original times. The mean absolute error over all 83 points is
+4.83 nm. Fourteen individual errors exceed 10 nm. In the 38 GA/m² trace,
+the oscillations from 35 to 150 ns have a fitted period of about 24 ns,
+compared with 33 ns in S8b. In the 57 GA/m² case the transverse shift at
+switch-off is 3.45 nm, below the roughly 5 nm in the paper.
+
+To repeat the 57 GA/m² run, keep the same development session as in
+section 2. The {download}`2 nm input generator <../../../examples/prepare_fege_2nm.py>`
+belongs next to `prepare_fege_validation.py` and `skyrmion_fege.py`.
+Allow several hours of GPU time and several GiB of free space per run.
+
+```bash
+python3 examples/prepare_fege_2nm.py --current-ga 57 --seed 2954 --shell 2 --k 20000 --shift 435
+case_name=j570_map2954_r2_k20000_x435
+study_path="examples/fege_gpu2/$case_name/$case_name"
+just docker-dev-script "$study_path.py" "$PWD" 3497
+PYTHONPATH=packages/fullmag-py/src python3 examples/analyze_skyrmion_fege.py "$study_path.zarr"
+```
+
+These three reports measure the signed moment in the original window.
+The core stays far from the cut. For a second measurement that includes
+the triangles across the periodic boundary, run the command below. It
+writes a separate `.unwrapped.skyrmion.json` report.
+
+```bash
+PYTHONPATH=packages/fullmag-py/src python3 examples/analyze_skyrmion_fege.py "$study_path.zarr" --unwrap-x
+```
+
+Including the seam changes the displacement by at most 0.193 nm across
+the 88 saved frames. The mean absolute error at the 83 published times
+changes from 4.83 to 4.80 nm. Use the unwrapped coordinate whenever the
+core can cross the end of the grid.
+
+For the other two pulses, use `--current-ga 9.5` or `--current-ga 38`
+and use the path printed by the generator. The prefix changes to `j95`
+or `j380`. Each study starts with a fresh relaxation. The
+{download}`execution records <../_static/tutorials/skyrmion-fege/two-nm/runs.json>`
+include the requested and resolved GPU settings, input and report digests,
+and the shared initial field digest. The completed 57 GA/m² repeat has a
+`_rerun` suffix. Its script differs from the generated study only in that name.
+
+#### Separate defect size from position
+
+Keep the pulse at 38 GA/m². In **Analyze Studio**, open the 38 GA/m²
+report above, then the {download}`smaller defects <../_static/tutorials/skyrmion-fege/two-nm/smaller.skyrmion.json>`
+report. Compare the positions at 5 ns and 40 ns. With the same 1,000
+centres on map 2954, removing the 12 edge neighbours from each defect
+changes the distance by just 0.10 nm during the pulse. By 40 ns the
+difference has grown to **42.04 nm**. The first core has turned back.
+The second is still moving forwards.
+
+```{figure} ../_static/tutorials/skyrmion-fege/two-nm/defects.png
+:alt: The paths coincide during the pulse. After switch-off the core turns back for 19 cells on map 2954 and travels farther with smaller or relocated defects.
+:width: 690px
+
+The blue band marks the pulse. Diamonds show the authors’ S8b simulation.
+The lower panel measures the change in defect energy relative to each
+map’s own starting field. One zeptojoule (zJ) is $10^{-21}$ J.
+```
+
+| Map | Cells per defect | At 5 ns (nm) | At 40 ns (nm) | Mean absolute error (nm) |
+|---|---:|---:|---:|---:|
+| 2954 | 19 | 26.05 | 37.14 | 9.99 |
+| 2954 | 7 | 26.15 | 79.18 | 23.85 |
+| 2955 | 19 | 26.03 | 100.03 | 36.37 |
+| 2955, step limit | 19 | 25.93 | 99.77 | 36.10 |
+
+S8b gives 42.4 nm at 40 ns. The error here uses the seven readings
+from 10 to 40 ns. The 6.21 nm error above uses all 29 readings to 150 ns.
+
+**Move the defects.** Open the {download}`relaxed map 2955 report <../_static/tutorials/skyrmion-fege/two-nm/extended.skyrmion.json>`.
+Keep 19 cells per defect and compare with map 2954. Changing the centres
+alters the distance by only 0.02 nm at switch-off, then by **62.89 nm**
+at 40 ns. For these two maps the difference develops mainly after the
+pulse. It does not tell us where the defects were in the sample.
+
+**Check the starting field.** The {download}`first run on map 2955 <../_static/tutorials/skyrmion-fege/two-nm/relocated.skyrmion.json>`
+stopped at two million relaxation steps (160 ns). Its maximum
+$|\mathbf m\times\mathbf B_\mathrm{eff}|$ was 16.15 µT, above the 10 µT target.
+We kept this run in the last row only. Raising the step limit to eight
+million let the same map reach 9.999992 µT after 4,421,792 steps
+(353.74 ns). The starting position shifted by 1.54 nm. Measure the
+distance from each run’s own starting position. The two distances differ
+by at most 0.73 nm in the saved frames and by 0.25 nm at 40 ns.
+
+From the extracted {download}`validation ZIP <../_static/tutorials/skyrmion-fege/fege-validation.zip>`,
+run the following with NumPy and Matplotlib. The
+{download}`analysis script <../../../examples/fege_defects.py>` checks the
+{download}`trajectories and energies <../_static/tutorials/skyrmion-fege/two-nm/defects.csv>`
+against the tracking reports and prints the initial torque for each run.
+
+```bash
+python3 fege_defects.py reports --plot defects.png
+```
+
+To generate the three controls in your checkout, use the commands below.
+Run each resulting script as in the 57 GA/m² example. Keep the 150 mT
+field, the 5 ns pulse and the same anisotropy in all four studies.
+
+```bash
+python3 examples/prepare_fege_2nm.py --current-ga 38 --seed 2954 --shell 1 --k 20000 --shift 435 --end-ns 40
+python3 examples/prepare_fege_2nm.py --current-ga 38 --seed 2955 --shell 2 --k 20000 --shift 435 --end-ns 40
+python3 examples/prepare_fege_2nm.py --current-ga 38 --seed 2955 --shell 2 --k 20000 --shift 435 --end-ns 40 --relax-steps 8000000
+```
+
+With Fullmag and Zarr installed, add `--zarr path/to/study.zarr` to
+the analysis command to check your own 3D fields. Keep the original
+input script beside the Zarr directory. The script compares the
+{download}`input digests <../_static/tutorials/skyrmion-fege/two-nm/defects.json>`,
+checks continuity at switch-off and recomputes the exchange, bulk DMI,
+Zeeman and defect terms. Only their sum must decrease after switch-off.
+
+(fege-solvers)=
+### Compare FDM and FEM on an open segment
+
+Opening both ends changes the motion. To compare the solvers, we used
+a clean 200 × 100 × 150 nm segment, 150 mT and the same 57 GA/m² pulse.
+The tested FEM version rejects periodic pairs with spin-transfer torque.
+This short open track is a separate check. Compare the two solvers with
+each other here. Use the periodic runs above for the paper.
+
+FDM samples 375,000 cells. FEM uses 391,476 nodes at 2 nm axial spacing
+and 2,250,000 linear tetrahedra. Both runs used GPU double precision
+in strict mode. In FDM we set `degree = 0.7 * (1 + 0.1336**2)` for
+`zl_mumax3_central_v1`. FEM uses `zhang_li.fullmag.v2` with
+`zl_central_reference_v1` and `degree = 0.7`. Both yield a spin
+velocity of 6.01449 m/s. The core speed changes during the pulse.
+
+Open the {download}`FDM <../_static/tutorials/skyrmion-fege/two-nm/open_fdm.skyrmion.json>`
+and {download}`FEM <../_static/tutorials/skyrmion-fege/two-nm/open_fem.skyrmion.json>`
+reports. They use the full plane. Before switch-on the total charges are
+−0.836 and −0.840. Positive contributions from the corners reduce the
+magnitude of the denominator in the position formula. The apparent
+displacements at 5 ns are 44.80 and 44.27 nm. This is a useful warning
+when tracking a single core near open boundaries.
+
+In the {download}`local and full-plane comparison <../_static/tutorials/skyrmion-fege/two-nm/open-track.csv>`
+we also integrate just the triangles whose centroids lie within 32 nm
+of the reversed core, located using weights $\max(-m_z,0)$.
+We evaluate the linear FEM field at the FDM cell centres and normalize
+the vectors before applying the same triangle rule on the middle plane.
+The local charges stay close to −1.
+
+At 5 ns, switch between the **32 nm disk** and the **full plane**.
+The orange core stays in place. The cross moves because the measured
+centre changes. The dashed line marks its starting x coordinate. The
+circle shows the integration disk. Both maps span 200 × 100 nm, with
+positive y pointing up. Energy changes refer to the entire sample.
+
+```{raw} html
+<link rel="stylesheet" href="../_static/tutorials/skyrmion-fege/two-nm/viewer.css">
+<section class="fm-doc-fig" id="fege-pair" aria-label="Compare the FDM and FEM midplanes" hidden>
+  <div class="fm-doc-fig__header">
+    <strong class="fm-doc-fig__title">Open track · 57 GA/m²</strong>
+    <span class="fm-doc-fig__badge" data-stage></span>
+  </div>
+  <div class="fm-doc-fig__controls">
+    <label class="fm-doc-fig__slider-group">Time
+      <input id="fege-pair-time" type="range" min="0" max="6" step="1" value="2" aria-label="Time after switch-on">
+      <span data-time aria-hidden="true"></span>
+    </label>
+    <div class="fm-doc-fig__toolbar" role="group" aria-label="Integration region">
+      <button class="fm-doc-fig__btn" data-region="local" type="button" aria-pressed="true">32 nm disk</button>
+      <button class="fm-doc-fig__btn" data-region="plane" type="button" aria-pressed="false">Full plane</button>
+    </div>
+  </div>
+  <div class="fege-pair-maps">
+    <div data-solver="fdm">
+      <div class="fege-pair-info"><strong>FDM</strong><span data-distance></span></div>
+      <canvas width="600" height="300" role="img" aria-label="FDM magnetization"></canvas>
+      <div class="fege-pair-info"><small data-charge></small><small data-energy></small></div>
+    </div>
+    <div data-solver="fem">
+      <div class="fege-pair-info"><strong>FEM</strong><span data-distance></span></div>
+      <canvas width="600" height="300" role="img" aria-label="FEM magnetization"></canvas>
+      <div class="fege-pair-info"><small data-charge></small><small data-energy></small></div>
+    </div>
+  </div>
+  <div class="fm-doc-fig__footer">
+    <output for="fege-pair-time" aria-live="polite"></output>
+    <span class="fege-pair-legend">m<sub>z</sub> −1 <span class="fege-pair-ramp"></span> +1</span>
+  </div>
+</section>
+<script defer src="../_static/tutorials/skyrmion-fege/two-nm/viewer.js"></script>
+```
+
+| Time (ns) | Local FDM distance (nm) | Local FEM distance (nm) | Absolute difference (nm) |
+|---:|---:|---:|---:|
+| 5 | 37.449 | 37.154 | 0.295 |
+| 10 | 28.758 | 27.810 | 0.948 |
+| 12.5 | 16.327 | 15.265 | 1.061 |
+| 15 | 3.229 | 2.117 | 1.113 |
+
+The difference at switch-off is 0.79%. During the return it exceeds our
+tolerance in the last two samples. We used the larger of 1 nm and 5% of
+the FDM displacement at each time. The full-plane charge also missed
+our target of $|Q+1| < 0.05$ from the start. The local measurement separates motion of the
+core from the contribution of the corners. Spatial convergence remains
+untested.
+
+We also repeated FDM with the same initial field and halved the
+maximum time step from 0.16 to 0.08 ps. The largest change in the core
+position was 0.00037 nm across the {download}`seven saved pairs <../_static/tutorials/skyrmion-fege/two-nm/step.csv>`.
+Their clocks differ by up to 0.049 ps. At 15 ns the two clocks agree and the
+longitudinal difference between the two FDM runs was below $10^{-9}$ nm.
+The FDM time step does not explain the 1.113 nm gap between solvers.
+
+#### Recalculate the centres without a GPU
+
+Extract the {download}`validation ZIP <../_static/tutorials/skyrmion-fege/fege-validation.zip>`.
+Run this command inside the extracted folder with NumPy installed.
+
+```bash
+python3 fege_pair/measure.py reports/two-nm --time-step
+```
+
+The script integrates signed triangle areas on the unit sphere. It checks
+both definitions of the centre against the CSV and prints the seven pairs.
+The files `fdm.npz` and `fem.npz` in `reports/two-nm/fields/` contain the 14
+original midplanes in double precision. Only the colours in the web viewer
+use a lower precision.
+
+The `--time-step` option also reads the seven fields in `halfdt.npz`.
+It compares the starting midplanes, checks both clocks and recalculates
+the displacements. Use the {download}`control report <../_static/tutorials/skyrmion-fege/two-nm/halfdt.skyrmion.json>`
+for the full-plane charge and energy. The {download}`execution record <../_static/tutorials/skyrmion-fege/two-nm/time-step.json>`
+includes the SHA-256 digest of the common 3D starting field.
+
+#### Run the open track on a GPU
+
+The input scripts are in `examples/fege_pair/` in the checkout.
+Build the FEM mesh once with NumPy. Its SHA-256 must match the name of
+the original mesh file. The file takes about 78 MiB. Keep the two solver
+folders beside the generated `meshes/` directory.
+
+```bash
+python3 examples/fege_pair/build_mesh.py
+case_name=open_fdm_200x100x150_h2
+just docker-dev-script "examples/fege_pair/$case_name/$case_name.py" "$PWD" 3497
+case_name=open_fem_200x100x150_h2
+just docker-dev-script "examples/fege_pair/$case_name/$case_name.py" "$PWD" 3497
+```
+
+Use the development session and output directory from section 2. Wait
+for each study to finish before starting the next. To repeat the
+{download}`0.08 ps control <../../../examples/fege_pair/open_fdm_200x100x150_h2_halfdt/open_fdm_200x100x150_h2_halfdt.py>`,
+use `case_name=open_fdm_200x100x150_h2_halfdt`.
+The relaxation step stays at 0.08 ps in both FDM runs.
+
 ### Compare speeds at the experimental field
 
 The drift velocity in Supplementary Note I, Eq. 2, uses $g=2$ here.
@@ -676,6 +970,89 @@ At 84.7 GA/m² the prediction is 46.62 m/s compared with 53.22 m/s from
 the 16-pulse sequence in Fig. 2a. The split is retrospective. The offset absorbs
 unmodelled effects and cannot identify the pinning force. Do not use
 this line to predict the depinning threshold.
+
+### Compare a sequence of pulses with the microscope images
+
+Fig. 2a gives a direct check of the distance after **16 pulses** at
+84.7 GA/m² and 234 mT. Mark the initial position as zero. Each new
+image adds 5 ns of current-on time. Fit a straight line with a free
+intercept to the 17 positions. The measured slope is **53.22 m/s**.
+
+To estimate a whole series, we used the relaxed 3D field and the
+recovery time from the `long2` Fullmag run in a **reduced model**.
+The profile moves through a different pinning potential on each of ten
+10 µm tracks. Between pulses it settles in the first well it can no
+longer escape. The model keeps the core shape fixed. It omits thermal
+noise, heating and sideways motion. The experiment was at 95 K.
+
+```{figure} ../_static/tutorials/skyrmion-fege/pulse-train/pulses.png
+:alt: The mean model trajectory ends about 0.28 micrometres below the last measured point. The predicted speed is already positive at 38 GA per square metre.
+:width: 690px
+
+A. Thin lines show the ten maps. The thick line shows their mean.
+B. The shaded band measures variation across maps. Open circles are
+readings from Fig. 2. A line between model points only guides the eye.
+```
+
+| Measurement at 84.7 GA/m² | Experiment | Reduced model |
+|---|---:|---:|
+| Speed fitted to the 17 positions | 53.22 m/s | 48.61 ± 2.43 m/s |
+| Distance after 16 pulses | 4.152 µm | 3.868 µm |
+
+The mean speed is 8.7% low. The ± value is one standard deviation
+across the maps. The mean absolute position error over the 16
+post-pulse images is 135 nm.
+
+For Fig. 2b, the paper reports 15–30 pulses per series. We chose the
+first 15 pulses of each model trajectory. We selected an effective
+defect strength of 10 kJ/m³ on five other maps using 21 points below
+70 GA/m². The split was retrospective. With this value held fixed,
+the mean absolute speed error is 4.10 m/s over all 39 visible markers
+and 4.25 m/s over the 18 markers at or above 70 GA/m². The 3D runs at
+150 mT still use 20 kJ/m³.
+
+At 86.9 GA/m² the model gives 48.66 m/s, close to the roughly
+50 m/s quoted in the paper. It misses the reported onset of motion
+near 42.4 GA/m².
+
+#### Does a positive fitted speed mean that the core keeps moving?
+
+At 38 GA/m² the core can travel for several pulses before it gets
+trapped. Fit a line through the first 15 pulses and the mean slope
+is positive. Extend the fit to 30 pulses and it drops by about a third.
+
+| Current (GA/m²) | 15 pulses (m/s) | 30 pulses (m/s) | Maps with sustained motion |
+|---:|---:|---:|---:|
+| 38 | 5.29 | 3.60 | 0 of 10 |
+| 42.4 | 8.28 | 4.68 | 0 of 10 |
+| 57 | 26.57 | 21.62 | 1 of 10 |
+| 84.7 | 48.75 | 47.93 | 10 of 10 |
+| 86.9 | 48.66 | 48.79 | 10 of 10 |
+
+The last column describes the **periodic model**. After each pulse,
+record the well in which the core settles. When a well repeats, check
+whether the core has crossed a full 10 µm period. At 38 GA/m² seven
+maps end in a single well. The other three cycle between wells with
+zero net displacement. At 57 GA/m² one trajectory takes 76 pulses
+to reach its repeating pattern.
+
+The 30-pulse fit raises the mean absolute error across the 39 markers
+to 4.55 m/s. Keep the 16-pulse fit for the actual images in Fig. 2a.
+The {download}`extended series <../_static/tutorials/skyrmion-fege/pulse-train/duration.csv>`
+give the distance from the start after pulses 17–30, the number of
+pulses before a cycle starts, its length and its net travel in periods.
+These cycles depend on the assumed repetition of the same defects and
+complete relaxation between pulses.
+
+To check the fit, extract the validation ZIP and run the first command
+below with NumPy. The second command repeats the reduced calculation
+from the ten saved energy profiles at two time steps. It needs SciPy
+and Matplotlib. Neither command starts a 3D solver.
+
+```bash
+python3 fege_pulse_train.py reports --duration
+python3 fege_pulse_train.py reports --verify --plot pulses.png
+```
 
 ### Does the simulated core stop at 250 nm?
 

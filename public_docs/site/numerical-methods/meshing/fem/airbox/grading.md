@@ -64,11 +64,23 @@ without an override. A smaller interface target takes precedence. The starting s
 cannot exceed the outer air size. The derived value does not limit finer curvature
 or gap refinement. Automatic sizing and swept layers keep their own rules.
 
+If component-aware meshing fails, the builder can mesh all bodies as one surface.
+The air then starts at the smallest body target.
+
 If the starting and outer sizes agree at all interfaces, the profile is constant.
-When you specify a growth rate, the builder warns about this case unless air feature
-refinement is active. Cache hits do not repeat the warning. Meshes with an implicit
-minimum can grow in size after an upgrade. A conforming mesh can also change the
-number of magnetic elements. Check convergence again.
+If you omit `maximum_element_size`, the outer size is the study size $h_{\max}$.
+When you specify a growth rate, `asset_pipeline` warns about this case and keeps the
+mesh. A mesh from the cache gives no warning.
+
+`curvature_factor` can still start growth, but only at curved surfaces where the
+factor times the radius is below `maximum_element_size`. It changes nothing at a flat
+face. `narrow_region_resolution` refines the air in gaps, but this refinement does not
+use the growth rate. Before meshing, the warning can rule out curvature refinement
+only for boxes and circular cylinders. Other shapes with a `curvature_factor` give no
+warning.
+
+Meshes with an implicit minimum can grow in size after an upgrade. A conforming mesh
+can also change the number of magnetic elements. Check convergence again.
 
 For a uniform air target, you can set the minimum equal to the maximum if local
 refinements allow it. An explicit minimum also limits CAD refinement in the air.

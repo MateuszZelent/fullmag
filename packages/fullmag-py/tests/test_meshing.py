@@ -12878,16 +12878,21 @@ class FieldStackAcceptanceTests(unittest.TestCase):
         except ImportError:
             self.skipTest("gmsh not available")
 
-        def build(*, interface: dict[str, object] | None = None, direct: bool = False, **air: float):
+        box = fm.Box((64e-9, 32e-9, 16e-9), name="body")
+        cylinder = fm.Cylinder(radius=16e-9, height=16e-9, name="body")
+
+        def build(rate=None, *, body=box, interface=None, direct=False, airbox_hmax=64e-9, **air):
+            universe = {
+                "mode": "manual", "size": [256e-9, 192e-9, 128e-9],
+                "center": [0.0, 0.0, 0.0], "airbox_hmax": airbox_hmax,
+                "airbox_growth_rate": rate, **air,
+            }
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 mesh, _ = realize_fem_domain_mesh_asset(
-                    [fm.Box((64e-9, 32e-9, 16e-9), name="body")],
+                    [body],
                     fm.FEM(order=1, hmax=16e-9),
-                    study_universe={
-                        "mode": "manual", "size": [256e-9, 192e-9, 128e-9],
-                        "center": [0.0, 0.0, 0.0], "airbox_hmax": 64e-9, **air,
-                    },
+                    study_universe={k: v for k, v in universe.items() if v is not None},
                     mesh_workflow={
                         "per_geometry": [interface] if interface else [],
                         "single_geometry_occ_direct": direct,
@@ -12895,30 +12900,84 @@ class FieldStackAcceptanceTests(unittest.TestCase):
                 )
             return mesh, sum("has no effect" in str(w.message) for w in caught)
 
-        sizes = []
-        for rate in (1.2, 1.7):
-            with self.subTest(rate=rate):
-                implicit, warned = build(airbox_growth_rate=rate)
-                sizes.append(implicit.n_nodes)
-                self.assertEqual(warned, 0)
-                explicit, warned = build(airbox_growth_rate=rate, airbox_hmin=16e-9)
-                self.assertEqual(warned, 0)
-                np.testing.assert_array_equal(implicit.nodes, explicit.nodes)
-                np.testing.assert_array_equal(implicit.cell_nodes, explicit.cell_nodes)
+        # Without an air minimum, the air starts at the size of the body.
+        for direct in (False, True):
+            for rate in (1.2, 1.7):
+                with self.subTest(direct=direct, rate=rate):
+                    implicit, warned = build(rate, direct=direct)
+                    explicit, _ = build(rate, direct=direct, airbox_hmin=16e-9)
+                    self.assertEqual(warned, 0)
+                    np.testing.assert_array_equal(implicit.nodes, explicit.nodes)
+                    np.testing.assert_array_equal(implicit.cell_nodes, explicit.cell_nodes)
 
-        self.assertGreater(sizes[0], sizes[1])
-        direct, _ = build(airbox_growth_rate=1.7, direct=True)
-        reference, _ = build(airbox_growth_rate=1.7, direct=True, airbox_hmin=16e-9)
-        np.testing.assert_array_equal(direct.nodes, reference.nodes)
-        np.testing.assert_array_equal(direct.cell_nodes, reference.cell_nodes)
-        flat, warned = build(airbox_growth_rate=1.2, airbox_hmin=64e-9)
-        self.assertEqual(warned, 1)
-        self.assertGreater(sizes[1], flat.n_nodes)
+        # The warning is true in each case: the rate changes no node and no cell.
+        for flat in (
+            {"airbox_hmin": 64e-9},
+            {"airbox_hmax": None},
+            {"airbox_hmax": 16e-9},
+            {"airbox_hmax": None, "airbox_hmin": 40e-9},
+            {"airbox_hmin": 64e-9, "airbox_narrow_region_resolution": 2.0},
+            {"airbox_hmax": 16e-9, "airbox_curvature_factor": 0.3},
+            {"airbox_hmax": 16e-9, "airbox_curvature_factor": 5.0, "body": cylinder},
+        ):
+            with self.subTest(flat=flat):
+                slow, slow_warned = build(1.2, **flat)
+                fast, fast_warned = build(1.7, **flat)
+                self.assertEqual((slow_warned, fast_warned), (1, 1))
+                np.testing.assert_array_equal(slow.nodes, fast.nodes)
+                np.testing.assert_array_equal(slow.cell_nodes, fast.cell_nodes)
+        # A script that sets no rate has no setting to warn about.
         self.assertEqual(build(airbox_hmin=64e-9)[1], 0)
-        self.assertEqual(build(airbox_growth_rate=1.2, airbox_hmax=16e-9)[1], 1)
+
+        # Without a warning, a slower growth rate gives more nodes. The interface and
+        # curvature cases have no other reason to grow.
         shell = {"geometry": "body", "mode": "custom", "hmax": 16e-9, "interface_hmax": 8e-9}
-        self.assertEqual(build(airbox_growth_rate=1.2, interface=shell)[1], 0)
-        self.assertEqual(build(airbox_growth_rate=1.2, airbox_curvature_factor=0.3)[1], 0)
+        for graded in (
+            {},
+            {"direct": True},
+            {"airbox_hmin": 16e-9},
+            {"airbox_hmax": None, "airbox_hmin": 8e-9},
+            {"airbox_hmin": 64e-9, "interface": shell},
+            {"airbox_hmax": 16e-9, "interface": shell, "direct": True},
+            {"airbox_hmax": 16e-9, "airbox_curvature_factor": 0.3, "body": cylinder},
+        ):
+            with self.subTest(graded=graded):
+                slow, slow_warned = build(1.2, **graded)
+                fast, fast_warned = build(1.7, **graded)
+                self.assertEqual((slow_warned, fast_warned), (0, 0))
+                self.assertGreater(slow.n_nodes, fast.n_nodes)
+
+    def test_concatenated_stl_fallback_grades_the_air_from_the_smallest_body(self) -> None:
+        try:
+            import gmsh  # noqa: F401
+        except ImportError:
+            self.skipTest("gmsh not available")
+
+        left = fm.Box((32e-9, 32e-9, 16e-9), name="left")
+        right = fm.Box((32e-9, 32e-9, 16e-9), name="right").translate((64e-9, 0.0, 0.0))
+        failure = {"side_effect": RuntimeError("forced failure")}
+        for bodies in ([left], [left, right]):
+            nodes = []
+            for rate in (1.2, 1.7):
+                with patch(
+                    "fullmag.meshing._gmsh_occ.generate_shared_domain_mesh_via_occ", **failure
+                ), patch(
+                    "fullmag.meshing.asset_pipeline.generate_shared_domain_mesh_from_components",
+                    **failure,
+                ):
+                    mesh, _, report = realize_fem_domain_mesh_asset_from_components_with_report(
+                        bodies,
+                        fm.FEM(order=1, hmax=16e-9),
+                        study_universe={
+                            "mode": "manual", "size": [320e-9, 192e-9, 128e-9],
+                            "center": [32e-9, 0.0, 0.0], "airbox_hmax": 64e-9,
+                            "airbox_growth_rate": rate,
+                        },
+                    )
+                self.assertEqual(report.build_mode, "concatenated_stl_fallback")
+                nodes.append(mesh.n_nodes)
+            with self.subTest(bodies=len(bodies)):
+                self.assertGreater(nodes[0], nodes[1])
 
     def test_airbox_edge_corner_plumes_refine_near_film_perimeter(self) -> None:
         try:

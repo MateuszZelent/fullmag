@@ -495,6 +495,34 @@ pub(crate) fn prepare(
     })
 }
 
+/// Validate the future P2 layout on a private copy only. The worker must
+/// still materialize and verify the actual predecessor's final state.
+pub(crate) fn live_preflight_plan<'a>(
+    execution: &'a fullmag_ir::ExecutionPlanIR,
+    inputs: &[fullmag_authoring::StudyInputPort],
+) -> Result<std::borrow::Cow<'a, fullmag_ir::ExecutionPlanIR>> {
+    let BackendPlanIR::FemFrequencyResponse(plan) = &execution.backend_plan else {
+        bail!("expected a FEM frequency-response plan");
+    };
+    if plan.fe_order != 2 || plan.equilibrium_magnetization.len() != plan.mesh.nodes.len()
+        || !inputs.iter().any(|input| {
+            input.required && matches!(input.data_kind, StudyPortDataKind::State | StudyPortDataKind::InitialState)
+                && matches!(&input.source, fullmag_authoring::StudyInputSource::StepOutput { port, .. }
+                    if port == "final_state")
+        })
+    {
+        return Ok(std::borrow::Cow::Borrowed(execution));
+    }
+    let space = fullmag_runner::p2_magnetization_space(&plan.mesh)
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    let expanded = space.expand_initial(&plan.equilibrium_magnetization)
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    let mut preview = execution.clone();
+    let BackendPlanIR::FemFrequencyResponse(response) = &mut preview.backend_plan else { unreachable!() };
+    response.equilibrium_magnetization = expanded;
+    Ok(std::borrow::Cow::Owned(preview))
+}
+
 pub(crate) fn preflight_live_resources(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     inputs: &[fullmag_authoring::StudyInputPort],
@@ -704,9 +732,8 @@ pub(crate) fn validate_plan_scope(
         Some(fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32) => {
             if !plan.is_lagrange_consistent()
                 || plan.equilibrium != fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-                || plan.frequencies_hz.values_hz.len() != 1
             {
-                bail!("lagrange_direct_fp32 requires one frequency and a matching Lagrange P2 relaxation");
+                bail!("lagrange_direct_fp32 requires a matching Lagrange P2 relaxation");
             }
         }
         Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced) => {
@@ -1549,6 +1576,47 @@ mod tests {
         assert!(required <= storage);
     }
 
+    #[cfg(feature = "fem-native")]
+    #[test]
+    fn pending_lagrange_rf_checks_full_layout_without_changing_the_frozen_state() {
+        let mut rf = response_test_plan();
+        rf.fe_order = 2;
+        rf.requested_device = fullmag_ir::ExecutionDevice::Cpu;
+        rf.solver_policy.as_mut().unwrap().method =
+            Some(fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+        rf.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
+        rf.enable_demag = true;
+        rf.operator.include_demag = true;
+        rf.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
+        let frozen = fullmag_ir::ExecutionPlanIR {
+            common: fullmag_ir::CommonPlanMeta {
+                ir_version: fullmag_ir::IR_VERSION.to_string(),
+                requested_backend: BackendTarget::Fem,
+                resolved_backend: BackendTarget::Fem,
+                execution_mode: ExecutionMode::Strict,
+                material_field_plans: Vec::new(),
+            },
+            backend_plan: BackendPlanIR::FemFrequencyResponse(rf),
+            output_plan: fullmag_ir::OutputPlanIR { outputs: Vec::new() },
+            provenance: fullmag_ir::ProvenancePlanIR::default(),
+        };
+        let pending = live_preflight_plan(&frozen, &[final_state_port()]).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(expanded) = &pending.backend_plan else { unreachable!() };
+        assert_eq!(expanded.equilibrium_magnetization.len(), 10);
+        assert!(expanded.is_lagrange_consistent());
+        assert_eq!(expanded.equilibrium, fullmag_ir::EquilibriumSourceIR::RelaxedInitialState);
+        fullmag_runner::validate_accepted_frequency_response_physics(expanded).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(original) = &frozen.backend_plan else { unreachable!() };
+        assert_eq!(original.equilibrium_magnetization.len(), 4);
+        assert!(fullmag_runner::validate_accepted_frequency_response_physics(original).is_err());
+        let mut optional = final_state_port();
+        optional.required = false;
+        for ports in [vec![], vec![optional]] {
+            assert!(matches!(live_preflight_plan(&frozen, &ports).unwrap(), std::borrow::Cow::Borrowed(_)));
+        }
+        assert!(matches!(live_preflight_plan(&pending, &[final_state_port()]).unwrap(), std::borrow::Cow::Borrowed(_)));
+    }
+
     #[test]
     fn response_plan_scope_admits_gpu_cudss_pbc_and_relaxed_equilibrium_and_rejects_mismatches() {
         let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
@@ -1589,6 +1657,30 @@ mod tests {
         p2.requested_device = fullmag_ir::ExecutionDevice::Cpu;
         p2.equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
         assert!(validate_plan_scope(&problem, &wrap(p2.clone()), "cpu").is_err());
+
+        #[cfg(feature = "fem-native")]
+        {
+            let mut lagrange = p2.clone();
+            lagrange.operator.include_demag = true;
+            lagrange.enable_demag = true;
+            lagrange.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet);
+            lagrange.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
+            lagrange.solver_policy = plan_ir.solver_policy.clone();
+            lagrange.solver_policy.as_mut().unwrap().method =
+                Some(fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+            let mut request = problem.clone();
+            request.backend_policy.discretization_hints = Some(serde_json::from_value(serde_json::json!({
+                "fem": {"order": 2, "hmax": 1e-8, "p2_formulation": "lagrange_consistent"}
+            })).unwrap());
+            lagrange.frequencies_hz.values_hz = vec![14.163e9, 14.263e9, 14.363e9];
+            validate_plan_scope(&request, &wrap(lagrange.clone()), "cpu").unwrap();
+            assert!(validate_plan_scope(&request, &wrap(lagrange.clone()), "gpu").is_err());
+            assert!(validate_plan_scope(&problem, &wrap(lagrange.clone()), "cpu").is_err());
+            for values in [vec![], vec![1e9, 0.0], vec![1e9, f64::NAN]] {
+                lagrange.frequencies_hz.values_hz = values;
+                assert!(validate_plan_scope(&request, &wrap(lagrange.clone()), "cpu").is_err());
+            }
+        }
         p2.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
         p2.spin_wave_bc = fullmag_ir::SpinWaveBoundaryConditionIR::Legacy(
             fullmag_ir::SpinWaveBoundaryKindIR::Periodic,

@@ -1,6 +1,7 @@
 """Resume the host observation of one Linux GUI development build, without replay."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import uuid
 import docker_backend_volume_cache as cache_adapter
 from docker_build_control import BuildControl, canonical, docker_capture, toolchain_configuration
 from docker_dev_host import require_host, validate_compose_binds
+from docker_engine_inventory import current_engine, managed_engine
 import docker_volume_dev as dev
 from docker_volume_reconcile import (SHA, TOKEN, claim_script, digest, fingerprint,
                                      require, validate_original_owner, write_immutable)
@@ -20,6 +22,10 @@ SCHEMA = "fullmag.docker-development-observe-pending.v1"
 
 
 def check_pending(control, args, selected, receipt, document, log):
+    binding = current_engine()
+    if binding is not None and (binding.engine == "podman" or "engine_binding" in receipt):
+        require(receipt.get("engine_binding") == binding.to_record(),
+                "The pending development engine binding has changed")
     require(log == b"READY\nLOGGED\n", "Original launcher has not closed its logging channel")
     require(receipt.get("schema") == "fullmag.docker-build-operation.v1"
             and receipt.get("phase") == "development"
@@ -53,6 +59,19 @@ def finish_verified(finish, receipt, claim):
             "Completion gates or observation lease unconfirmed")
 
 
+def _owner_control(control, development_image):
+    """Match the original launch image independently of the observer."""
+    owner = copy.copy(control)
+    # Mirror docker_volume_dev.start: only an archived ledger generation
+    # requires the Python-capable lease helper at first admission.
+    generation = control.read("group-ledger-generation.json", optional=True)
+    if generation is not None:
+        from docker_volume_fresh_runtime import pinned_group_archive
+        pinned_group_archive(control, generation)
+        owner.image = development_image
+    return owner
+
+
 def _services(control, args, receipt, document, cache):
     control._inspect_operation_helper({"receipt": receipt}, expected_id=args.helper_container_id)
     ids = {s: receipt[s + "_container"] for s in ("backend", "frontend")}
@@ -71,6 +90,7 @@ def _services(control, args, receipt, document, cache):
     return {key: fingerprint(row) for key, row in actual.items()}
 
 
+@managed_engine
 def observe(args):
     from docker_dev import _select_source, _compose_identity
 
@@ -94,6 +114,7 @@ def observe(args):
     require(helper["state"] == "succeeded" and helper["compose_project"] == control.project
             and helper["image_id"].startswith("sha256:") and SHA.fullmatch(helper["image_id"][7:]),
             "Missing exact verified development helper")
+    owner = _owner_control(control, helper["image_id"])
     control.image = helper["image_id"]
     check_pending(control, args, selected, receipt, document,
                   docker_capture("logs", args.helper_container_id).stdout)
@@ -111,7 +132,7 @@ def observe(args):
     ledger = dev._retained_ledger_profile(control, root, document, image)
     require(ledger["profile"] == "group-ledger-v1" and receipt["backend_volumes"] == cache["volume_names"],
             "Retained group ledger or cache changed")
-    pins = _services(control, args, receipt, document, cache)
+    pins = _services(owner, args, receipt, document, cache)
     request = dict(schema=SCHEMA, attempt=args.attempt, unknown_receipt_sha256=args.receipt_sha256,
                    config_sha256=args.config_sha256, helper_container_id=args.helper_container_id,
                    containers=pins)
@@ -127,7 +148,7 @@ def observe(args):
         validate_original_owner(observer, {"helper_container": name}, control, control.image)
         require(observer["State"]["Running"] and observer["Config"]["Cmd"][-1] == script,
                 "Unexpected observation helper")
-        require(_services(control, args, receipt, document, cache) == pins
+        require(_services(owner, args, receipt, document, cache) == pins
                 and dev._retained_certificate(state, document) == certificate,
                 "Service pins changed before observation")
         require(all(control.read_bytes(root + "/" + key + ".json", optional=True) is None
@@ -150,7 +171,7 @@ def observe(args):
             selected, state, dev._certificate_path(state), certificate, cache,
             {"image_id": environment["FULLMAG_TOOLCHAIN_IMAGE_ID"]}, image,
             binds["/opt/fullmag/source-git"], ledger, args.port), result, claim)
-        require(_services(control, args, receipt, document, cache) == pins
+        require(_services(owner, args, receipt, document, cache) == pins
                 and result["config_sha256"] == args.config_sha256, "Service identity changed at publication")
         result.update(finished_at=time.time(), filesystem_after=control.space())
         data = canonical(result) + b"\n"

@@ -27,9 +27,27 @@ describe("instanceTabs", () => {
   beforeEach(() => instanceTabs.resetForTests());
   afterEach(() => vi.unstubAllGlobals());
 
+  it("restores each page independently after edits in two windows", () => {
+    const localStorage = memoryStorage();
+    const a = memoryStorage();
+    const b = memoryStorage();
+    const visit = (sessionStorage: ReturnType<typeof memoryStorage>) => {
+      vi.stubGlobal("window", { localStorage, sessionStorage });
+      instanceTabs.resetForTests();
+    };
+    visit(a);
+    instanceTabs.open(3101);
+    visit(b);
+    instanceTabs.open(3102);
+    visit(a);
+    expect(instanceTabs.getSnapshot()).toEqual({ openPorts: [3101], activePort: null, framedPorts: [] });
+    visit(b);
+    expect(instanceTabs.getSnapshot().openPorts).toEqual([3102]);
+  });
+
   it("opens a tab once, brings it to the front and frames it", () => {
     const storage = memoryStorage();
-    vi.stubGlobal("window", { localStorage: storage });
+    vi.stubGlobal("window", { sessionStorage: storage });
 
     instanceTabs.open(3206);
     instanceTabs.open(3210);
@@ -44,7 +62,7 @@ describe("instanceTabs", () => {
   });
 
   it("returns to Home or this session without closing instance tabs", () => {
-    vi.stubGlobal("window", { localStorage: memoryStorage() });
+    vi.stubGlobal("window", { sessionStorage: memoryStorage() });
     instanceTabs.open(3206);
     instanceTabs.activate(null);
     expect(instanceTabs.getSnapshot()).toMatchObject({ openPorts: [3206], activePort: null });
@@ -53,7 +71,7 @@ describe("instanceTabs", () => {
   });
 
   it("closing a tab drops its frame and leaves the front tab otherwise alone", () => {
-    vi.stubGlobal("window", { localStorage: memoryStorage() });
+    vi.stubGlobal("window", { sessionStorage: memoryStorage() });
     instanceTabs.open(3206);
     instanceTabs.open(3210);
     instanceTabs.close(3206);
@@ -68,7 +86,7 @@ describe("instanceTabs", () => {
 
   it("restores open tabs without loading their frames, ignoring invalid entries", () => {
     vi.stubGlobal("window", {
-      localStorage: memoryStorage({ [INSTANCE_TABS_STORAGE_KEY]: '[3206,"x",3206,0,70000,3210]' }),
+      sessionStorage: memoryStorage({ [INSTANCE_TABS_STORAGE_KEY]: '[3206,"x",3206,0,70000,3210]' }),
     });
     expect(instanceTabs.getSnapshot()).toEqual({
       openPorts: [3206, 3210],
@@ -79,7 +97,7 @@ describe("instanceTabs", () => {
 
   it("keeps working when storage throws", () => {
     vi.stubGlobal("window", {
-      localStorage: {
+      sessionStorage: {
         getItem: () => {
           throw new Error("blocked");
         },
@@ -93,7 +111,7 @@ describe("instanceTabs", () => {
   });
 
   it("keeps only the most recently used frames mounted", () => {
-    vi.stubGlobal("window", { localStorage: memoryStorage() });
+    vi.stubGlobal("window", { sessionStorage: memoryStorage() });
     for (const port of [3201, 3202, 3203, 3204]) instanceTabs.open(port);
     expect(instanceTabs.getSnapshot().framedPorts).toEqual([3202, 3203, 3204]);
     expect(MAX_MOUNTED_FRAMES).toBe(3);
@@ -112,7 +130,7 @@ describe("instanceTabs", () => {
   });
 
   it("notifies subscribers only on change", () => {
-    vi.stubGlobal("window", { localStorage: memoryStorage() });
+    vi.stubGlobal("window", { sessionStorage: memoryStorage() });
     const listener = vi.fn();
     instanceTabs.subscribe(listener);
     instanceTabs.open(3206);

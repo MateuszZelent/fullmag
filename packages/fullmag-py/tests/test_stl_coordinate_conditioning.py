@@ -2,6 +2,7 @@
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from fullmag.meshing import _gmsh_airbox, _gmsh_generators as generators
 from fullmag.meshing._gmsh_types import AirboxOptions, MeshData, MeshOptions, MeshQualityReport
@@ -28,6 +29,38 @@ def test_air_grading_uses_the_study_target_in_stl_work_coordinates(monkeypatch):
             bounds=((-0.5,) * 3, (0.5,) * 3), airbox_bounds=((-1.,) * 3, (1.,) * 3),
         )
         assert grading.call_args.kwargs["h_inner"] == 16e-9 * scale
+
+
+def test_air_grading_uses_the_file_units_of_an_imported_body(monkeypatch, tmp_path):
+    gmsh = pytest.importorskip("gmsh")
+
+    class Stop(Exception):
+        pass
+
+    cad, stl = tmp_path / "nm.step", tmp_path / "nm.stl"
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.occ.addBox(-32, -16, -8, 64, 32, 16)
+        gmsh.model.occ.synchronize()
+        gmsh.write(str(cad))
+        gmsh.model.mesh.generate(2)
+        gmsh.write(str(stl))
+    finally:
+        gmsh.finalize()
+    shell = {"kind": "InterfaceShellThreshold",
+             "params": {"GeometryName": "body", "SizeMin": 8e-9}}
+    for source in (cad, stl):
+        # Stop at the grading call. The mesh itself is not needed.
+        grading = Mock(side_effect=Stop)
+        monkeypatch.setattr(_gmsh_airbox, "_add_airbox_grading_field", grading)
+        with pytest.raises(Stop):
+            generators.generate_mesh_from_file(
+                source, hmax=64e-9, scale=1e-9, geometry_name="body",
+                airbox=AirboxOptions(padding_factor=3.0),
+                options=MeshOptions(size_fields=[shell], algorithm_3d=1),
+            )
+        assert grading.call_args.kwargs["h_inner"] == pytest.approx(8.0)
 
 
 def test_uninterpreted_field_expressions_keep_their_existing_coordinate_frame():

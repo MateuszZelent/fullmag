@@ -125,6 +125,7 @@ import { InspectorGroup } from "../primitives/InspectorGroup";
 import { EmptyState } from "@/shared/ui/EmptyState";
 import {
   buildVisualizationPanelSections,
+  femMeshReadinessLabel,
   isElasticOnlySceneDocument,
   resolveDefaultObjectVisualizationQuantityId,
   resolveObjectVisualizationMaterialScope,
@@ -1303,13 +1304,11 @@ function useObjectVisualizationPanelState(
       : lane === "unresolved"
         ? "Unresolved"
         : lane === "fem"
-          ? manifest.status === "error"
-            ? "Unavailable"
-            : manifest.status !== "ready" || !manifest.data
-              ? manifestStatus?.resources.mesh_revision === 0
-                ? "Not published"
-                : "Loading"
-              : "Ready"
+          ? femMeshReadinessLabel(
+              manifest.status,
+              Boolean(manifest.data),
+              manifestStatus?.resources.mesh_revision,
+            )
           : "Ready";
 
   const fdmMultilayerAirboxCarrierMissing =

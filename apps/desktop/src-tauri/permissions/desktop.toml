@@ -4,6 +4,18 @@ description = "Use the title bar of the calling Fullmag window."
 commands.allow = ["desktop_window"]
 
 [[permission]]
+identifier = "allow-splash-window"
+description = "Control the local Fullmag startup splash window before the main workspace is ready."
+commands.allow = [
+    "desktop_splash_ready",
+    "desktop_splash_retry",
+    "desktop_splash_quit",
+    "desktop_splash_open_log",
+    "desktop_splash_start_dragging",
+    "desktop_splash_close_complete",
+]
+
+[[permission]]
 identifier = "allow-owned-workspace"
 description = "Use the desktop workspace and consent-checked script commands of this Fullmag instance."
 commands.allow = [

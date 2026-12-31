@@ -370,7 +370,13 @@ def recover(args):
                     'docker_isolated_session_recovery.py','docker_isolated_snapshot_copy.py',
                     'docker_isolated_sqlite_snapshot.py','docker_isolated_sqlite_fence.py',
                     'docker_isolated_control_snapshot.py','docker_isolated_stopped_predecessor.py')}}
-        operation_inputs={'source_root':str(context['selected']),'recovery_id':token,'executor':executor}
+        # Include the separately copied live control workspace in the global
+        # reservation. No credit for files on other devices or shared inodes.
+        copy_bytes = source['state']['total_bytes'] + source['user_data']['total_bytes']
+        if live_workspace['present']:
+            copy_bytes += live_workspace['tree']['total_bytes']
+        operation_inputs={'source_root':str(context['selected']),'recovery_id':token,'executor':executor,
+                          'copy_bytes':copy_bytes}
         if proof_path is not None:
             operation_inputs['stopped_predecessor_proof']={'path':proof_path,'sha256':proof_sha}
         with control.operation('isolated-session-snapshot',operation_inputs) as operation:

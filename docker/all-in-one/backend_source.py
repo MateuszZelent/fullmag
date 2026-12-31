@@ -61,7 +61,7 @@ LIVE_SOURCE_MODE = "live-shadow-v1"
 LIVE_MANIFEST_DIRNAME = ".fullmag-live-source"
 LIVE_MANIFEST_FILENAME = "manifest.json"
 LIVE_HASH_CACHE_FILENAME = "hash-cache.json"
-LIVE_HASH_CACHE_SCHEMA = "fullmag.docker-backend-live-hash-cache.v1"
+LIVE_HASH_CACHE_SCHEMA = "fullmag.docker-backend-live-hash-cache.v2"
 LIVE_LFS_POINTER_RE = re.compile(
     rb"\A[vV]ersion https://git-lfs\.github\.com/spec/v1\r?\n"
     rb"oid sha256:[0-9a-f]{64}\r?\n"
@@ -1231,7 +1231,7 @@ def _live_hash_regular(source_root: Path, relative: str) -> tuple[str, int, str]
 
 
 class _LiveHashCache:
-    """Reuse a file digest only while size, nanosecond mtime and mode are unchanged.
+    """Reuse a digest only for the same file and nanosecond change signature.
 
     Reading every tracked file through the Windows bind mount dominated the
     capture.  The key is observed before hashing, so a save during the read
@@ -1253,11 +1253,15 @@ class _LiveHashCache:
         except FileNotFoundError as error:
             raise LiveSourceChanged(f"live source file disappeared while being read: {relative}") from error
         mode = "100755" if metadata.st_mode & stat.S_IXUSR else "100644"
-        key: list[object] = [metadata.st_size, metadata.st_mtime_ns, mode]
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            _live_fail(f"live source file is not one regular file: {relative}")
+        # A save can preserve mtime and length, including an atomic replacement.
+        # Use the same change signature as the bounded reader, independent of Git.
+        key = list(_live_metadata_signature(metadata))
         cached = self.known.get(relative)
-        hit = cached is not None and cached[:3] == key
+        hit = cached is not None and cached[:-1] == key
         if hit:
-            result: tuple[str, int, str] | None = (mode, metadata.st_size, str(cached[3]))
+            result: tuple[str, int, str] | None = (mode, metadata.st_size, str(cached[-1]))
         else:
             result = _live_hash_regular(source_root, relative)
             if result is None:
@@ -1286,7 +1290,8 @@ def _load_live_hash_cache(build_root: Path, source_root: Path) -> _LiveHashCache
         return _LiveHashCache()
     entries = document.get("entries") if isinstance(document, dict) else None
     if (
-        document.get("schema") != LIVE_HASH_CACHE_SCHEMA
+        not isinstance(document, dict)
+        or document.get("schema") != LIVE_HASH_CACHE_SCHEMA
         or document.get("source_root") != str(source_root)
         or not isinstance(entries, dict)
     ):
@@ -1296,12 +1301,10 @@ def _load_live_hash_cache(build_root: Path, source_root: Path) -> _LiveHashCache
         if not (
             isinstance(relative, str)
             and isinstance(value, list)
-            and len(value) == 4
-            and type(value[0]) is int
-            and type(value[1]) is int
-            and value[2] in {"100644", "100755"}
-            and isinstance(value[3], str)
-            and re.fullmatch(r"[0-9a-f]{64}", value[3])
+            and len(value) == 7
+            and all(type(part) is int for part in value[:-1])
+            and isinstance(value[-1], str)
+            and re.fullmatch(r"[0-9a-f]{64}", value[-1])
         ):
             return _LiveHashCache()
         checked[relative] = value
@@ -1597,6 +1600,53 @@ def _live_native_identity(
         "dirty_content_sha256": _live_sha256(_live_canonical(dirty_content)),
         "source_snapshot_sha256": _live_sha256(_live_canonical(payload)),
     }
+
+
+def staged_paths(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str] | None:
+    """Recognize only forward staging of already captured regular-file bytes.
+
+    Both snapshots retain their actual index identities. This predicate does
+    not authorize a cache hit or replace the full file/build comparisons.
+    """
+    if (before["source_snapshot_dirty"] is not True or after["source_snapshot_dirty"] is not True
+            or before["ignored_non_runtime_dirty"] is not True or after["ignored_non_runtime_dirty"] is not True
+            or before["head_commit_full"] != after["head_commit_full"]
+            or before["head_tree_sha256"] != after["head_tree_sha256"]):
+        return None
+
+    def entries(snapshot):
+        status = {}
+        for row in snapshot["git_status_porcelain_v1"]:
+            if (set(row) != {"status", "paths"} or not isinstance(row["paths"], list)
+                    or len(row["paths"]) != 1 or row["paths"][0] in status
+                    or row["status"] not in (" M", "M ", "MM", "??", "A ", "AM")):
+                return None
+            status[row["paths"][0]] = row["status"]
+        result = {}
+        for item in snapshot["dirty_path_content"]:
+            name, index = item["path"], item["git_index_entries"]
+            if (name not in status or name in result or item["kind"] != "regular_file"
+                    or not isinstance(index, list) or len(index) != int(status[name] != "??")
+                    or any(type(entry["stage"]) is not int or entry["stage"] != 0
+                           or entry["object_id"] == "0" * 40 for entry in index)):
+                return None
+            result[name] = (status[name], index, item["mode"], item["sha256"])
+        return result if result.keys() == status.keys() else None
+
+    old, new = entries(before), entries(after)
+    if not old or not new or old.keys() != new.keys():
+        return None
+    staged = []
+    for path, current in new.items():
+        previous = old[path]
+        if previous == current:
+            continue
+        if ((previous[0], current[0]) not in ((" M", "M "), ("MM", "M "), ("??", "A "), ("AM", "A "))
+                or previous[2:] != current[2:] or previous[1] == current[1]
+                or current[1][0]["mode"] != current[2]):
+            return None
+        staged.append(path)
+    return sorted(staged) or None
 
 
 def _capture_live_source_once(

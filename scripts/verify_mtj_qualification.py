@@ -6,6 +6,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Iterable
@@ -21,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RECEIPT_SCHEMA = "fullmag.mtj_qualification.v1"
 SOURCE_IDENTITY_SCHEMA = "fullmag.mtj.source-identity.v1"
 EVIDENCE_LEDGER_SCHEMA = "fullmag.mtj.evidence-ledger.v1"
+PUBLICATION_SCHEMA = "fullmag.mtj.qualification-publication.v1"
 PLACEHOLDER_VALUES = {
     "",
     "unknown",
@@ -258,7 +262,7 @@ def load_receipts(receipt_dir: Path) -> tuple[list[str], list[tuple[Path, Any]]]
 
 
 def append_evidence_ledger(
-    ledger_path: Path, receipts: Iterable[tuple[Path, Any]]
+    ledger_path: Path, receipts: Iterable[tuple[Path, Any]], *, read_only: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     existing: dict[str, dict[str, Any]] = {}
@@ -301,6 +305,8 @@ def append_evidence_ledger(
             additions.append(entry)
     if errors or not additions:
         return errors
+    if read_only:
+        return ["published evidence ledger is incomplete"]
     try:
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
         with ledger_path.open("a", encoding="utf-8", newline="\n") as stream:
@@ -309,6 +315,83 @@ def append_evidence_ledger(
     except OSError as error:
         errors.append(f"unable to append evidence ledger: {error}")
     return errors
+
+
+def _attempt_path(output: Path, token: str) -> Path:
+    if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token):
+        raise ValueError("Invalid MTJ attempt identifier")
+    attempt = output / "attempts" / token
+    if attempt.resolve() != attempt.absolute():
+        raise ValueError("MTJ attempt path must not use a link or alias")
+    return attempt
+
+
+def start_attempt(output: Path, token: str) -> Path:
+    attempt = _attempt_path(output, token)
+    attempt.mkdir(parents=True, exist_ok=False)
+    (attempt / "receipts" / "logs").mkdir(parents=True)
+    return attempt
+
+
+def _regular(path: Path) -> bytes:
+    info = path.lstat()
+    if (path.resolve(strict=True) != path.absolute() or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1):
+        raise ValueError(f"Untrusted MTJ evidence record: {path.name}")
+    return path.read_bytes()
+
+
+def _publication(attempt: Path) -> dict:
+    return {
+        "schema": PUBLICATION_SCHEMA,
+        "attempt": attempt.name,
+        "source_sha256": sha256_bytes(_regular(attempt / "source-baseline.json")),
+        "ledger_sha256": sha256_bytes(_regular(attempt / "evidence-ledger.jsonl")),
+    }
+
+
+def published_attempt(output: Path) -> Path:
+    """Keep reading the original layout only in the absence of a publication."""
+    pointer = output / "current-qualification.json"
+    try:
+        pointer.lstat()
+    except FileNotFoundError:
+        return output
+    record = json.loads(_regular(pointer))
+    if not isinstance(record, dict) or record.get("schema") != PUBLICATION_SCHEMA:
+        raise ValueError("Invalid MTJ qualification publication")
+    attempt = _attempt_path(output, record.get("attempt"))
+    if record != _publication(attempt):
+        raise ValueError("MTJ qualification source or ledger differs from publication")
+    return attempt
+
+
+def publish_attempt(output: Path, attempt: Path, source: dict, scope: dict) -> set[str]:
+    """Publish a verified generation by replacing one small pointer, never old evidence."""
+    if _attempt_path(output, attempt.name) != attempt:
+        raise ValueError("MTJ attempt belongs to a different root")
+    if json.loads(_regular(attempt / "source-baseline.json")) != source:
+        raise ValueError("MTJ qualification source changed during this attempt")
+    errors, receipts = load_receipts(attempt / "receipts")
+    validation, covered = aggregate(scope, receipts, source)
+    if errors or validation:
+        raise ValueError("\n".join(errors + validation))
+    # Each attempt has its own immutable evidence IDs. Reusing the previous
+    # attempt's ledger would either corrupt it or reject every repeat.
+    ledger = attempt / "evidence-ledger.jsonl"
+    with ledger.open("xb"):
+        pass
+    errors = append_evidence_ledger(ledger, receipts) or append_evidence_ledger(ledger, receipts, read_only=True)
+    if errors:
+        raise ValueError("\n".join(errors))
+    published_attempt(output)  # Reject a corrupt or redirected prior pointer.
+    staged = attempt / "publication.pending"
+    with staged.open("x", encoding="utf-8") as stream:
+        json.dump(_publication(attempt), stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    staged.replace(output / "current-qualification.json")
+    return covered
 
 
 def main() -> int:
@@ -321,27 +404,33 @@ def main() -> int:
     parser.add_argument(
         "--receipt-dir",
         type=Path,
-        default=ROOT / "artifacts" / "qualification" / "mtj" / "receipts",
     )
     parser.add_argument(
         "--source-identity",
         type=Path,
-        default=ROOT / "artifacts" / "qualification" / "mtj" / "source-baseline.json",
     )
     parser.add_argument(
         "--evidence-ledger",
         type=Path,
-        default=ROOT / "artifacts" / "qualification" / "mtj" / "evidence-ledger.jsonl",
     )
     args = parser.parse_args()
+    output = ROOT / "artifacts" / "qualification" / "mtj"
     try:
+        attempt = output if args.receipt_dir is not None else published_attempt(output)
+        args.receipt_dir = args.receipt_dir or attempt / "receipts"
+        args.evidence_ledger = args.evidence_ledger or attempt / "evidence-ledger.jsonl"
+        args.source_identity = args.source_identity or attempt / "source-baseline.json"
         scope = load_scope(args.scope)
-    except (OSError, json.JSONDecodeError) as error:
-        print(f"FAIL: unable to load scope ledger: {error}")
+    except (OSError, ValueError) as error:
+        print(f"FAIL: unable to load qualification or scope ledger: {error}")
         return 1
     try:
         source_identity = json.loads(args.source_identity.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        if attempt != output:
+            from capture_mtj_source_identity import capture
+            if source_identity != capture(ROOT):
+                raise ValueError("Published MTJ evidence belongs to a different checkout snapshot")
+    except (OSError, RuntimeError, ValueError) as error:
         print(f"FAIL: unable to load qualification source identity: {error}")
         return 1
     load_errors, receipts = load_receipts(args.receipt_dir)
@@ -355,7 +444,7 @@ def main() -> int:
             f"({len(covered)}/{len(required_test_case_ids(scope))} required test cases covered)"
         )
         return 1
-    ledger_errors = append_evidence_ledger(args.evidence_ledger, receipts)
+    ledger_errors = append_evidence_ledger(args.evidence_ledger, receipts, read_only=attempt != output)
     if ledger_errors:
         for error in ledger_errors:
             print(f"FAIL: {error}")

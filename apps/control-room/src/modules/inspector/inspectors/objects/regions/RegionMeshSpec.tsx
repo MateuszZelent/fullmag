@@ -11,15 +11,25 @@ import {
   useMemo,
   useState,
 } from "react";
+import type { SceneResource } from "@/kernel/api/apiTypes";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
-import { useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
+import {
+  MESH_CAPABILITIES_RESOURCE_KEY,
+  SCENE_RESOURCE_KEY,
+  useSceneResource,
+} from "@/kernel/resources/geometryLifecycleResources";
 import { useActiveLaneCapabilities } from "@/kernel/resources/useActiveLaneCapabilities";
+import {
+  SESSION_STATUS_RESOURCE_KEY,
+  useSessionStatusSelector,
+} from "@/kernel/resources/useSessionStatus";
 import { normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
 import { resolveRegionMeshLifecycle } from "@/shared/domain/mesh/regionMeshLifecycle";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { DisabledReason } from "@/shared/ui/DisabledReason";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/shared/ui/Tooltip";
 import type { InspectorPanelProps } from "../../../inspectorTypes";
 import type { InspectorFact, InspectorNotice, InspectorSpec } from "../../../template";
 import {
@@ -46,6 +56,7 @@ import {
   useFdmRegionMembershipBinaryResourceSafe,
   useFdmRegionMembershipResourceSafe,
   useMeshBuildCurrentSafe,
+  useMeshCapabilitiesResourceSafe,
   useMeshRegionMembershipResourceSafe,
   useMeshRegionQualityResourceSafe,
   useRegionSessionScopeKey,
@@ -65,7 +76,23 @@ interface RegionMeshPolicyDraft {
   maxElementSize: number;
   minElementSize: number;
   transitionDistance: number;
-  order: number;
+  order: "1" | "2";
+}
+
+function createRegionControllerSlot(): {
+  acknowledgeCommitted: () => void;
+  set: (ctrl: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> }) => void;
+} {
+  let current: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> } | null =
+    null;
+  return {
+    acknowledgeCommitted: () => {
+      current?.acknowledgeCommitted();
+    },
+    set: (ctrl) => {
+      current = ctrl;
+    },
+  };
 }
 
 function isAllowedConnectivityOrder(order: number, storedOrder: number): boolean {
@@ -79,6 +106,12 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
   const activeLane = useActiveLaneCapabilities();
   const sessionScopeKey = useRegionSessionScopeKey(kernel);
   const [buildPending, setBuildPending] = useState(false);
+  const [resetPending, setResetPending] = useState(false);
+  const [buildFeedbackError, setBuildFeedbackError] = useState<string | null>(null);
+  const [controllerSlot] = useState(createRegionControllerSlot);
+  const sessionStatusData = useSessionStatusSelector((s) => s.data, {
+    enabled: Boolean(kernel.api?.sessions?.current?.status),
+  });
 
   const { objectId, regionId } = extractSelectionTarget(selection);
 
@@ -141,6 +174,9 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
   const femActiveBuild = useMeshBuildCurrentSafe({
     enabled: femLane && Boolean(regionRec),
   });
+  const femCapabilities = useMeshCapabilitiesResourceSafe({
+    enabled: femLane && Boolean(kernel.api?.meshing?.capabilities),
+  });
   const femQuality = useMeshRegionQualityResourceSafe(regionId, {
     enabled: femLane && Boolean(regionRec) && Boolean(regionId),
   });
@@ -192,10 +228,10 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       typeof policy?.transition_distance === "number" && policy.transition_distance > 0
         ? policy.transition_distance
         : 50e-9;
-    const resolvedOrder =
-      typeof policy?.order === "number" && Number.isFinite(policy.order) && policy.order >= 1
-        ? Math.round(policy.order)
-        : 1;
+    const resolvedOrder: "1" | "2" =
+      typeof policy?.order === "number" && Number.isFinite(policy.order) && Math.round(policy.order) === 2
+        ? "2"
+        : "1";
 
     return {
       objectId,
@@ -212,10 +248,10 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
     };
   }, [objectId, regionId, regionRec, sceneObj?.name]);
 
-  const applyMeshDraft = useCallback(
-    async (draft: RegionMeshPolicyDraft): Promise<boolean> => {
-      if (draft.enableMeshPolicy && !isAllowedConnectivityOrder(draft.order, baseline.order)) {
-        return false;
+  const commitMeshDraft = useCallback(
+    async (draft: RegionMeshPolicyDraft): Promise<SceneResource | null> => {
+      if (draft.enableMeshPolicy && !isAllowedConnectivityOrder(Number(draft.order), Number(baseline.order))) {
+        throw new Error("Keep the stored connectivity order or choose order 1.");
       }
       const regionPatch: SceneObjectRegionPatch = {
         realization_policy: draft.realizationMode,
@@ -224,7 +260,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
               maximum_element_size: draft.maxElementSize,
               minimum_element_size: draft.minElementSize,
               transition_distance: draft.transitionDistance,
-              order: draft.order,
+              order: Number(draft.order),
             }
           : null,
       };
@@ -244,32 +280,115 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
         sceneRevision: tx.scene_revision,
         sessionScopeKey,
       });
-      return true;
+      return tx.committed_scene ?? null;
     },
     [baseline.order, kernel, objectId, regionId, scene.data, sessionScopeKey],
+  );
+
+  const applyMeshDraft = useCallback(
+    async (draft: RegionMeshPolicyDraft): Promise<boolean> => {
+      await commitMeshDraft(draft);
+      return true;
+    },
+    [commitMeshDraft],
   );
 
   const handleBuildRegionMesh = useCallback(
     async (draft: RegionMeshPolicyDraft) => {
       if (!objectId || !regionId || buildPending) return;
       setBuildPending(true);
+      setBuildFeedbackError(null);
       try {
+        let effectiveScene = scene.data;
         if (JSON.stringify(draft) !== JSON.stringify(baseline)) {
-          if (!(await applyMeshDraft(draft))) return;
+          const committedScene = await commitMeshDraft(draft);
+          controllerSlot.acknowledgeCommitted();
+          if (committedScene) effectiveScene = committedScene;
         }
-        await kernel.commands.execute(
+        const resourceData: Record<string, unknown> = {};
+        if (sessionStatusData) {
+          resourceData[SESSION_STATUS_RESOURCE_KEY] = sessionStatusData;
+        }
+        if (effectiveScene) {
+          resourceData[SCENE_RESOURCE_KEY] = effectiveScene;
+        }
+        if (femCapabilities.data) {
+          resourceData[MESH_CAPABILITIES_RESOURCE_KEY] = femCapabilities.data;
+        }
+        const outcome = await kernel.commands.execute(
           "mesh.build-shared-domain",
           createCommandContext("inspector", kernel, {
-            input: { object_id: objectId, region_id: regionId },
+            input: {
+              object_id: objectId,
+              region_id: regionId,
+            },
+            resourceData,
             sessionScopeKey: sessionScopeKey ?? undefined,
             sourceDetail: "object-region-mesh-build",
           }),
+        );
+        if (
+          outcome &&
+          (outcome.status === "failed" ||
+            (outcome.status === "cancelled" && Boolean(outcome.message)))
+        ) {
+          setBuildFeedbackError(
+            outcome.message || "Unable to build shared-domain mesh for this region.",
+          );
+        }
+      } catch (error) {
+        setBuildFeedbackError(
+          error instanceof Error
+            ? error.message
+            : "Failed to build shared-domain mesh for this region.",
         );
       } finally {
         setBuildPending(false);
       }
     },
-    [applyMeshDraft, baseline, buildPending, kernel, objectId, regionId, sessionScopeKey],
+    [
+      baseline,
+      buildPending,
+      commitMeshDraft,
+      controllerSlot,
+      femCapabilities.data,
+      kernel,
+      objectId,
+      regionId,
+      scene.data,
+      sessionScopeKey,
+      sessionStatusData,
+    ],
+  );
+
+  const handleResetToInherited = useCallback(
+    async (
+      draft: RegionMeshPolicyDraft,
+      patchDraft: (patch: Partial<RegionMeshPolicyDraft>) => void,
+    ) => {
+      if (resetPending || buildPending) return;
+      const nextDraft: RegionMeshPolicyDraft = {
+        ...draft,
+        realizationMode: "inherit",
+        enableMeshPolicy: false,
+      };
+      patchDraft({ realizationMode: "inherit", enableMeshPolicy: false });
+      setResetPending(true);
+      setBuildFeedbackError(null);
+      try {
+        await commitMeshDraft(nextDraft);
+        controllerSlot.acknowledgeCommitted();
+      } catch (error) {
+        setBuildFeedbackError(
+          error instanceof Error
+            ? error.message
+            : "Failed to reset region mesh policy to inherited.",
+        );
+      } finally {
+        setResetPending(false);
+      }
+    },
+    [buildPending, commitMeshDraft, controllerSlot, resetPending],
   );
 
   const meshPolicySupported = useMemo(() => {
@@ -485,7 +604,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
               options: [
                 { value: "inherit", label: "Inherit" },
                 { value: "conformal", label: "Conformal" },
-                { value: "project", label: "Project" },
+                { value: "project", label: "Graded (project)" },
               ],
             },
             {
@@ -551,21 +670,13 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
             },
             {
               key: "order",
-              type: "number",
+              type: "segmented",
               label: "Connectivity order",
-              hint: baseline.order === 1
-                ? "Set geometry and magnetization orders separately in Study → Execution."
-                : "Keep this region’s saved connectivity order or enter 1. Choose geometry order in Study → Execution.",
-              disabledReason: () => baseline.order === 1 ? "Region connectivity is fixed at order 1." : null,
-              integer: true,
-              min: 1,
-              max: baseline.order,
-              step: 1,
+              hint: baseline.order === "1" ? "Set geometry and magnetization orders separately in Study → Execution." : "Keep the stored connectivity order or choose 1.",
+              disabledReason: () => baseline.order === "1" ? "Region connectivity is fixed at order 1." : null,
+              options: baseline.order === "2" ? [{ value: "1", label: "P1 Linear (1)" }, { value: "2", label: "Stored legacy order (2)" }] : [{ value: "1", label: "P1 Linear (1)" }],
               showWhen: (d) => d.enableMeshPolicy,
-              validate: (v) =>
-                isAllowedConnectivityOrder(v, baseline.order)
-                  ? null
-                  : "Keep the stored connectivity order or enter 1.",
+              validate: (v) => isAllowedConnectivityOrder(Number(v), Number(baseline.order)) ? null : "Keep the stored connectivity order or choose 1.",
             },
             ...(femLane
               ? [
@@ -631,23 +742,94 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
                           <p className="text-xs text-[var(--fm-text-muted)]">
                             {lifecycle.reason}
                           </p>
-                          {lifecycle.generationId ? (
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[var(--fm-text-muted)]">Mesh generation</span>
-                              <span className="font-mono text-[var(--fm-text)]">
-                                {lifecycle.generationId}
+                          {femMembership.data ? (
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--fm-text-muted)]">
+                              <span>
+                                {(femMembership.data.element_indices?.length ?? 0).toLocaleString("en-US")}{" "}
+                                elements
                               </span>
+                              <span>
+                                {(femMembership.data.node_indices?.length ?? 0).toLocaleString("en-US")}{" "}
+                                nodes
+                              </span>
+                              <span>
+                                {(femMembership.data.boundary_face_indices?.length ?? 0).toLocaleString("en-US")}{" "}
+                                boundary faces
+                              </span>
+                              {typeof femMembership.data.realization === "string" &&
+                              femMembership.data.realization.trim().length > 0 ? (
+                                <span className="font-mono text-[var(--fm-text)]">
+                                  {femMembership.data.realization}
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
+                          {(() => {
+                            const rawWarnings = (
+                              femMembership.data as Record<string, unknown> | null
+                            )?.warnings;
+                            const warnings = Array.isArray(rawWarnings)
+                              ? rawWarnings.filter(
+                                  (entry): entry is string =>
+                                    typeof entry === "string" && entry.trim().length > 0,
+                                )
+                              : [];
+                            return warnings.length > 0 ? (
+                              <ul className="list-disc pl-4 text-xs text-[var(--fm-warn)]">
+                                {warnings.map((warning, idx) => (
+                                  <li key={`${idx}-${warning}`}>{warning}</li>
+                                ))}
+                              </ul>
+                            ) : null;
+                          })()}
+                          {lifecycle.generationId ? (
+                            <div className="flex min-w-0 items-center justify-between gap-2">
+                              <span className="shrink-0 text-[var(--fm-text-muted)]">
+                                Mesh generation
+                              </span>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    className="min-w-0 truncate font-mono text-[var(--fm-text)]"
+                                    data-slot="region-mesh-generation-id"
+                                  >
+                                    {lifecycle.generationId}
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent align="end" side="top">
+                                  {lifecycle.generationId}
+                                </TooltipContent>
+                              </Tooltip>
                             </div>
                           ) : null}
                           {lifecycle.topologyFingerprint ? (
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[var(--fm-text-muted)]">
+                            <div className="flex min-w-0 items-center justify-between gap-2">
+                              <span className="shrink-0 text-[var(--fm-text-muted)]">
                                 Topology fingerprint
                               </span>
-                              <span className="font-mono text-[var(--fm-text)]">
-                                {lifecycle.topologyFingerprint}
-                              </span>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    className="min-w-0 truncate font-mono text-[var(--fm-text)]"
+                                    data-slot="region-topology-fingerprint"
+                                  >
+                                    {lifecycle.topologyFingerprint}
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent align="end" side="top">
+                                  {lifecycle.topologyFingerprint}
+                                </TooltipContent>
+                              </Tooltip>
                             </div>
+                          ) : null}
+                          {buildFeedbackError ? (
+                            <p
+                              className="text-xs text-[var(--fm-err)]"
+                              data-slot="region-fem-mesh-error"
+                              role="alert"
+                            >
+                              {buildFeedbackError}
+                            </p>
                           ) : null}
                           <div className="pt-1">
                             {disabledReason ? (
@@ -668,18 +850,16 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
           footer: (ctx) =>
             ctx.draft.enableMeshPolicy || ctx.draft.realizationMode !== "inherit" ? (
               <Button
+                disabled={resetPending || buildPending}
                 size="sm"
                 type="button"
                 variant="ghost"
-                onClick={() =>
-                  ctx.patchDraft({
-                    realizationMode: "inherit",
-                    enableMeshPolicy: false,
-                  })
-                }
+                onClick={() => {
+                  void handleResetToInherited(ctx.draft, ctx.patchDraft);
+                }}
               >
                 <RotateCcw aria-hidden="true" size={12} />
-                <span>Reset to Inherited</span>
+                <span>{resetPending ? "Resetting\u2026" : "Reset to Inherited"}</span>
               </Button>
             ) : null,
         },
@@ -728,6 +908,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       baseline.objectName,
       baseline.order,
       baseline.regionName,
+      buildFeedbackError,
       buildPending,
       fdmLane,
       fdmModel,
@@ -736,6 +917,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       femMembership.data,
       femQuality.status,
       handleBuildRegionMesh,
+      handleResetToInherited,
       hoverSizeDistributionBin,
       meshLaneInfo.factValue,
       meshLaneInfo.lane,
@@ -743,8 +925,23 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       objectId,
       qualityStatistics,
       regionId,
+      resetPending,
     ],
   );
 
-  return <SpecInspectorHost baseline={baseline} selection={selection} spec={spec} />;
+  const handleControllerReady = useCallback(
+    (ctrl: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> }) => {
+      controllerSlot.set(ctrl);
+    },
+    [controllerSlot],
+  );
+
+  return (
+    <SpecInspectorHost
+      baseline={baseline}
+      onControllerReady={handleControllerReady}
+      selection={selection}
+      spec={spec}
+    />
+  );
 }

@@ -120,10 +120,19 @@ install-cli-static: FULLMAG_BUILD_INCREMENTAL=0
 
 install-cli install-cli-dev install-cli-static:
 	@set -e; \
+	case "$${FULLMAG_INTERNAL_PACKAGE_PROFILE:-baseline-v1}" in \
+		baseline-v1) ;; \
+		link-zlib-v1) \
+			if [ "$@" != "install-cli-dev" ] || [ "$${FULLMAG_DIRECT_COMPOSE:-0}" != "1" ] || [ "$${FULLMAG_BACKEND_CARGO_PROFILE:-}" != "backend-dev" ] || [ "$$(command -v patchelf)" != "/usr/bin/patchelf" ]; then \
+				echo "Compressed diagnostics require the qualified direct backend-dev toolchain" >&2; exit 2; \
+			fi ;; \
+		*) echo "Unknown internal package profile" >&2; exit 2 ;; \
+	esac
+	@set -e; \
 	native_contracts="$${FULLMAG_INTERNAL_NATIVE_CONTRACTS:-}"; \
 	case "$$native_contracts" in \
 		"") ;; \
-		fem-demag-poisson|fem-cuda-activity-trace|fem-cuda-pgbb-reuse|fem-cuda-rk-guard|fem-cpu-pgbb-reuse|fem-cuda-object-average|fem-cpu-threads|fem-cuda-bb-exchange-mass|fem-cuda-mapped-exchange|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|llg-cpu-cuda|fem-cudss-poisson-budget|fdm-distributed-demag-fft) \
+		fem-demag-poisson|fem-cuda-activity-trace|fem-cuda-pgbb-reuse|fem-cuda-rk-guard|fem-cpu-pgbb-reuse|fem-cuda-object-average|fem-cpu-threads|fem-cuda-bb-exchange-mass|fem-cuda-mapped-exchange|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|llg-cpu-cuda|fem-cudss-poisson-budget|fdm-distributed-demag-fft|cpu-mpi) \
 			if [ "$@" != "install-cli-dev" ] || [ "$${FULLMAG_DIRECT_COMPOSE:-0}" != "1" ] || [ "$${FULLMAG_BACKEND_CARGO_PROFILE:-}" != "backend-dev" ]; then \
 				echo "FULLMAG_INTERNAL_NATIVE_CONTRACTS requires direct Compose install-cli-dev backend-dev" >&2; exit 2; \
 			fi ;; \
@@ -175,6 +184,22 @@ install-cli install-cli-dev install-cli-static:
 		export FULLMAG_SOURCE_GIT_COMMIT="$$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["head_commit_full"])' "$$source_identity_file")"; \
 		export FULLMAG_SOURCE_WORKTREE_STATE="$$(python3 -c 'import json,sys; print("dirty" if json.load(open(sys.argv[1], encoding="utf-8"))["source_snapshot_dirty"] else "clean")' "$$source_identity_file")"; \
 		export FULLMAG_SOURCE_SNAPSHOT_SHA256="$$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["source_snapshot_sha256"])' "$$source_identity_file")"; \
+	fi; \
+	unset FULLMAG_LLG_RK45_CONFIGURATION_SHA256; \
+	if [ "$${FULLMAG_DIRECT_COMPOSE:-0}" = "1" ] && [ "$$backend_cargo_profile" = "backend-dev" ] && [ "$${FULLMAG_FORCE_LOCAL_FEM_GPU:-0}" = "1" ]; then \
+		rk45_configuration="$$(python3 -B scripts/hash_llg_rk45_runtime_sources.py --build-configuration-only)" || rk45_configuration=""; \
+		export FULLMAG_LLG_RK45_CONFIGURATION_SHA256="$$rk45_configuration"; \
+	fi; \
+	if [ "$${FULLMAG_INTERNAL_NATIVE_CONTRACTS:-}" = "cpu-mpi" ]; then \
+		cpu_probe_root="$${FULLMAG_FEM_NATIVE_BUILD_ROOT:?}/cpu-mpi"; \
+		case "$$cpu_probe_root" in /*) ;; *) echo "FEM native root must be absolute" >&2; exit 2 ;; esac; \
+		echo "Checking CPU MPI and parallel MFEM before building the full DEV package..."; \
+		"$$cmake_bin" -S native/mpi -B "$$cpu_probe_root" -DCMAKE_BUILD_TYPE=Release -UMFEM_DIR \
+			"-DFULLMAG_FEM_ROOT:PATH=$$PWD/backends/fem" "-DFULLMAG_FDM_ROOT:PATH=$$PWD/backends/fdm" \
+			"-DFULLMAG_FEM_SOURCE_SNAPSHOT_SHA256:STRING=$${FULLMAG_SOURCE_SNAPSHOT_SHA256:?}"; \
+		"$$cmake_bin" --build "$$cpu_probe_root" --target cpu_mpi_runtime_contract fem_mpi_exchange_contract fdm_mpi_exchange_contract fullmag_cpu_mpi_solve \
+			--parallel "$${CARGO_BUILD_JOBS:?}"; \
+		FULLMAG_CMAKE="$$cmake_bin" python3 -B scripts/run_cpu_mpi_dev_contract.py --early; \
 	fi; \
 	cargo_cli_api_build() { \
 		cargo_feature_set="$$1"; \
@@ -335,20 +360,40 @@ install-cli install-cli-dev install-cli-static:
 		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "llg-cpu-cuda" ]; then \
 			if [ "$$build_mode" != "cuda-fem-gpu" ]; then echo "LLG requires both CPU and CUDA" >&2; exit 2; fi; \
 			echo "Testing explicit LLG CPU and CUDA paths before publication..."; llg_status=0; \
+			rk45_binding_required=0; \
+			if [ "$${FULLMAG_SOURCE_WORKTREE_STATE:-}" = "clean" ]; then \
+				rk45_binding_required="$$(python3 -B scripts/resolve_llg_rk45_build_binding.py --repo-root . --expected)" || exit 1; \
+			fi; \
+			export FULLMAG_LLG_RK45_BINDING_REQUIRED="$$rk45_binding_required"; \
 			llg_libs="$$fem_native_root/backends/fem:$${FULLMAG_FDM_NATIVE_BUILD_ROOT:?}/backends/fdm:$${LD_LIBRARY_PATH:-}"; \
 			CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" \
 				FULLMAG_CMAKE="$$cmake_bin" CUDACXX="$$nvcc_bin" FULLMAG_USE_MFEM_STACK=ON \
-				LD_LIBRARY_PATH="$$llg_libs" FULLMAG_LLG_REQUIRE_CUDA=1 \
+				LD_LIBRARY_PATH="$$llg_libs" FULLMAG_LLG_REQUIRE_CUDA=1 FULLMAG_REQUIRE_CUDA_TESTS=1 \
 				cargo +nightly test --locked $$cargo_profile_args --no-default-features \
 				-p fullmag-engine -p fullmag-ir -p fullmag-runner -p fullmag-cli --lib --bin fullmag \
+				--test fdm_adaptive_cpu --test fdm_adaptive_cpu_performance \
+				--test thermal_brown_statistics --test fdm_batch_performance --test mtj_m1_1_saf_b1 --test mtj_m2_1_b1_fem_saf \
+				--test mtj_m3_3b_multilayer_fdm_thermal --test mtj_m3_3c_four_lane_thermal_fdt_b5 \
 				--features "fullmag-runner/cuda fullmag-runner/fem-gpu fullmag-cli/cuda fullmag-cli/fem-gpu" \
 				--no-fail-fast -- --test-threads=1 --nocapture \
-				rk23_ rk45_ llg_ relative_error_scaling_ adaptive_cuda_ adaptive_error_reporting_ spatial_damping_only_ \
-				abm3_ thermal_ brown_ step_toward_stage_end terminal_interval adaptive_batch_limits_work continuation_preserves_entropy \
+				rk23_ rk45_ llg_ timestep_qualification::tests solver_qualification_artifact_carries_fail_closed_registry_provenance timestep_execution_identity_ adaptive_fdm_cuda_identity_ adaptive_cpu_ public_adaptive_controller \
+				adaptive_attempt_rhs_counts fdm_adaptive_cpu_ relative_error_scaling_ adaptive_cuda_ adaptive_error_reporting_ spatial_damping_only_ \
+				abm3_ thermal_ brown_ paused_fdm_ paused_fem_ fdm_cpu_cuda_batch_performance rkky_ab_ m3_3b_ four_lane_ step_toward_stage_end terminal_interval adaptive_batch_limits_work continuation_preserves_entropy \
 				authored_data_cannot_override_a_fixed_seed prescribed_pulse_commits nonterminal_events_keep \
 				headless_adaptive_runner_batches public_cuda_step_rolls_back_after_every_integrator mechanical_batch_ coupled_fdm_prescribed_strain_ || llg_status=$$?; \
-			LD_LIBRARY_PATH="$$llg_libs" FULLMAG_CMAKE="$$cmake_bin" python3 -B scripts/run_llg_dev_contract.py || llg_status=$$?; \
+			CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" \
+				CUDACXX="$$nvcc_bin" FULLMAG_USE_MFEM_STACK=ON \
+				LD_LIBRARY_PATH="$$llg_libs" FULLMAG_CMAKE="$$cmake_bin" FULLMAG_LLG_RUST_TEST_STATUS="$$llg_status" \
+				python3 -B scripts/run_llg_dev_contract.py || llg_status=$$?; \
 			if [ "$$llg_status" != "0" ]; then exit "$$llg_status"; fi; \
+		fi; \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "cpu-mpi" ]; then \
+			if [ "$$build_mode" != "cuda-fem-gpu" ]; then \
+				echo "CPU MPI qualification requires the managed package" >&2; exit 2; \
+			fi; \
+			fdm_native_root="$${FULLMAG_FDM_NATIVE_BUILD_ROOT:?}"; \
+			case "$$fdm_native_root" in /*) ;; *) echo "FDM native root must be absolute" >&2; exit 2 ;; esac; \
+			"$$cmake_bin" --build "$$fdm_native_root" --target fdm_mpi_exchange_contract fdm_mpi_elastic_halo_reject --parallel "$${CARGO_BUILD_JOBS:?}"; \
 		fi; \
 		echo "Building selected native contract target before packaging the library..."; \
 		FULLMAG_CMAKE="$$cmake_bin" python3 "$$contract_helper" prepare; \

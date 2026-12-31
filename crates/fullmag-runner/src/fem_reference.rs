@@ -894,7 +894,7 @@ fn execute_reference_fem_impl(
             )?;
             if let Some(live) = live.as_mut() {
                 let display_selection = display_selection;
-                let magnetization = if live.field_cadence.heavy_payload_due(step_count) {
+                let magnetization = if live.field_cadence.heavy_payload_due_at(step_count, current_stats.is_physical_observation().then_some(current_stats.time)) {
                     Some(flatten_vectors(state.magnetization()))
                 } else {
                     None
@@ -971,7 +971,7 @@ fn execute_reference_fem_impl(
             let preview_targets_global_scalar = display_selection
                 .as_ref()
                 .is_some_and(display_is_global_scalar);
-            let magnetization = if live.field_cadence.heavy_payload_due(step_count) {
+            let magnetization = if live.field_cadence.heavy_payload_due_at(step_count, current_stats.is_physical_observation().then_some(current_stats.time)) {
                 Some(flatten_vectors(state.magnetization()))
             } else {
                 None

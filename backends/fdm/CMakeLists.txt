@@ -370,7 +370,13 @@ endif()
 if(FULLMAG_FDM_ENABLE_MPI)
     find_package(MPI COMPONENTS CXX QUIET)
     if(MPI_CXX_FOUND)
-        target_link_libraries(fullmag_fdm PRIVATE MPI::MPI_CXX)
+        include("${CMAKE_CURRENT_SOURCE_DIR}/../../native/mpi/fdm_exchange.cmake")
+        if("$ENV{FULLMAG_INTERNAL_NATIVE_CONTRACTS}" STREQUAL "cpu-mpi")
+            fullmag_find_fdm_fftw_mpi(REQUIRED)
+        else()
+            fullmag_find_fdm_fftw_mpi()
+        endif()
+        fullmag_add_fdm_mpi_sources(fullmag_fdm "${CMAKE_CURRENT_SOURCE_DIR}")
         target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_MPI=1)
     else()
         target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_MPI=0)
@@ -392,6 +398,22 @@ set_target_properties(fullmag_fdm PROPERTIES
 
 # ── Tests ──
 enable_testing()
+
+if(FULLMAG_FDM_ENABLE_MPI AND MPI_CXX_FOUND)
+    fullmag_add_fdm_mpi_exchange("${CMAKE_CURRENT_SOURCE_DIR}")
+    find_package(Threads REQUIRED)
+    add_executable(fdm_mpi_elastic_halo_reject tests/mpi_elastic_halo_reject.cpp)
+    target_compile_features(fdm_mpi_elastic_halo_reject PRIVATE cxx_std_17)
+    target_link_libraries(fdm_mpi_elastic_halo_reject PRIVATE fullmag_fdm MPI::MPI_CXX Threads::Threads)
+    if(MPIEXEC_EXECUTABLE)
+        foreach(mode IN ITEMS uneven_halo_collective_reject wrong_thread_reject)
+            add_test(NAME fdm_mpi_${mode}
+                COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:fdm_mpi_elastic_halo_reject> ${MPIEXEC_POSTFLAGS} ${mode})
+            set_tests_properties(fdm_mpi_${mode} PROPERTIES PROCESSORS 2 TIMEOUT 60)
+        endforeach()
+    endif()
+endif()
 
 add_executable(fdm_gpu_m1_spin_memory_policy_contract
     tests/gpu_m1_spin_memory_policy_contract.cpp
@@ -777,6 +799,15 @@ add_test(NAME fdm_inactive_torque_mask_contract COMMAND inactive_torque_mask_con
 add_executable(thermal_brown_contract tests/thermal_brown_contract.cpp)
 add_test(NAME fdm_thermal_brown_contract COMMAND thermal_brown_contract)
 
+if(FULLMAG_ENABLE_CUDA)
+    add_executable(fdm_thermal_brown_statistics tests/thermal_brown_contract_statistics.cpp)
+    target_include_directories(fdm_thermal_brown_statistics PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(fdm_thermal_brown_statistics PRIVATE FULLMAG_HAS_CUDA=1)
+    target_link_libraries(fdm_thermal_brown_statistics PRIVATE fullmag_fdm CUDA::cudart)
+    add_test(NAME fdm_thermal_brown_statistics COMMAND fdm_thermal_brown_statistics)
+endif()
+
 add_executable(sot_rhs_contract tests/sot_rhs_contract.cpp)
 add_test(NAME fdm_sot_rhs_contract COMMAND sot_rhs_contract)
 
@@ -798,6 +829,13 @@ else()
     target_compile_definitions(fdm_llg_time_policy_contract PRIVATE FULLMAG_FDM_CONTRACT_HAS_CUDA=0)
 endif()
 add_test(NAME fdm_llg_time_policy_contract COMMAND fdm_llg_time_policy_contract)
+
+if(FULLMAG_ENABLE_CUDA)
+    add_executable(fdm_adaptive_endpoint_contract tests/adaptive_endpoint_contract.cpp)
+    target_include_directories(fdm_adaptive_endpoint_contract PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(fdm_adaptive_endpoint_contract PRIVATE fullmag_fdm)
+    add_test(NAME fdm_adaptive_endpoint_contract COMMAND fdm_adaptive_endpoint_contract)
+endif()
 
 add_executable(fdm_fsal_retry_transaction_contract
     tests/fsal_retry_transaction_contract.cpp)
@@ -1299,6 +1337,10 @@ if(FULLMAG_ENABLE_CUDA)
         FULLMAG_HAS_CUDA=1)
     add_test(NAME fdm_local_pipeline_fusion_cuda_contract
         COMMAND local_pipeline_fusion_cuda_contract)
+
+    add_executable(fdm_abm3_history_copy_benchmark
+        tests/abm3_history_copy_benchmark.cu)
+    target_link_libraries(fdm_abm3_history_copy_benchmark PRIVATE CUDA::cudart)
 
     add_executable(local_pipeline_fusion_cuda_benchmark
         tests/local_pipeline_fusion_cuda_benchmark.cu)

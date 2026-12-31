@@ -35,6 +35,7 @@ PointStabilityLiteral = Literal[
 ]
 ThreeMagnonChannelKindLiteral = Literal[
     "spontaneous_3ms_candidate",
+    "phase_coupled_candidate",
     "driven_harmonic_artifact",
 ]
 
@@ -586,6 +587,245 @@ def _eval_welch_b2_matrix(
     return b2
 
 
+def _primitive_translation_coverage(indices):
+    """Check that integer translations generate the full lattice, avoiding supercell aliases."""
+    rows = [[int(v) for v in row] for row in indices]
+    dimension = len(rows[0]) if rows else 0
+    if not dimension:
+        return False
+    pivots = []
+    for column in range(dimension):
+        pivot = len(pivots)
+        candidate = next((i for i in range(pivot, len(rows)) if rows[i][column]), None)
+        if candidate is None:
+            return False
+        rows[pivot], rows[candidate] = rows[candidate], rows[pivot]
+        for i in range(pivot + 1, len(rows)):
+            while rows[i][column]:
+                quotient = rows[pivot][column] // rows[i][column]
+                rows[pivot], rows[i] = rows[i], [a - quotient * b for a, b in zip(rows[pivot], rows[i])]
+        pivots.append(abs(rows[pivot][column]))
+    return math.prod(pivots) == 1
+
+
+def _three_magnon_spatial_evidence(
+    evidence: Mapping[str, Any] | None,
+    signal: NDArray[np.float64],
+    starts: Sequence[int],
+    window: NDArray[np.float64],
+    frequencies_hz: NDArray[np.float64],
+) -> tuple[dict[int, dict[str, Any]], dict[str, Any]]:
+    """Compare measured spatial Fourier fields with supplied modes on the same mesh."""
+    if evidence is None:
+        return {}, {}
+    if not isinstance(evidence, Mapping):
+        raise ValueError("mode_evidence must be an object")
+    allowed = {"source_id", "mesh_id", "symmetry", "spatial_signal", "readout_weights",
+               "modes", "spatial_weights", "reciprocal_basis_rad_m", "k_tolerance_rad_m",
+               "azimuth_rad", "angular_projection_real", "angular_projection_imag", "angular_ring_ids",
+               "positions_m", "translation_pairs", "bloch_relative_tolerance", "periodic_symmetry_verified"}
+    if set(evidence) - allowed:
+        raise ValueError("Unknown mode_evidence fields")
+    if any(not isinstance(evidence.get(k), str) or not evidence[k].strip()
+           for k in ("source_id", "mesh_id")):
+        raise ValueError("mode_evidence requires source_id and mesh_id")
+    symmetry = evidence.get("symmetry")
+    if symmetry not in ("axisymmetric", "periodic"):
+        raise ValueError("mode_evidence symmetry must be axisymmetric or periodic")
+    fields = np.asarray(evidence.get("spatial_signal"), dtype=np.float64)
+    if (fields.ndim != 3 or fields.shape[0] != len(signal) or fields.shape[1] < 1
+            or fields.shape[2] != 3 or fields.size > 1_000_000 or not np.all(np.isfinite(fields))):
+        raise ValueError("spatial_signal must be finite [T,N,3] within the evidence size limit")
+    readout = np.asarray(evidence.get("readout_weights"), dtype=np.float64)
+    if readout.shape != fields.shape[1:] or not np.all(np.isfinite(readout)):
+        raise ValueError("readout_weights must be finite [N,3]")
+    recovered = np.einsum("tnc,nc->t", fields, readout)
+    scale = float(np.linalg.norm(signal))
+    if scale == 0 or np.linalg.norm(recovered - signal) > 1e-6 * scale:
+        raise ValueError("spatial_signal readout does not reproduce the analyzed signal")
+    weights = np.asarray(evidence.get("spatial_weights", np.ones(fields.shape[1])), dtype=np.float64)
+    if weights.shape != (fields.shape[1],) or not np.all(np.isfinite(weights)) or np.any(weights <= 0):
+        raise ValueError("spatial_weights must be finite positive [N]")
+    modes = evidence.get("modes")
+    if not isinstance(modes, Sequence) or isinstance(modes, (str, bytes)) or not 1 <= len(modes) <= 128:
+        raise ValueError("mode_evidence requires 1 to 128 spatial modes")
+    basis = None
+    tolerance = None
+    pairs = translations = None
+    bloch_tolerance = None
+    periodic_verified = False
+    geometry_complete = False
+    if symmetry == "periodic":
+        basis = np.asarray(evidence.get("reciprocal_basis_rad_m"), dtype=np.float64)
+        tolerance = float(evidence.get("k_tolerance_rad_m", float("nan")))
+        if (basis.ndim != 2 or basis.shape[0] != basis.shape[1] or not 1 <= len(basis) <= 3
+                or not np.all(np.isfinite(basis)) or np.linalg.cond(basis) > 1e6
+                or not math.isfinite(tolerance) or tolerance <= 0):
+            raise ValueError("periodic evidence requires a well-conditioned reciprocal basis and positive k tolerance")
+        periodic_verified = evidence.get("periodic_symmetry_verified", False)
+        if not isinstance(periodic_verified, bool):
+            raise ValueError("periodic_symmetry_verified must be boolean")
+        geometry_keys = ("positions_m", "translation_pairs", "bloch_relative_tolerance")
+        if any(k in evidence for k in geometry_keys):
+            if not all(k in evidence for k in geometry_keys):
+                raise ValueError("Bloch verification requires positions, translation pairs and tolerance")
+            positions = np.asarray(evidence["positions_m"], dtype=np.float64)
+            pairs = np.asarray(evidence["translation_pairs"])
+            bloch_tolerance = float(evidence["bloch_relative_tolerance"])
+            if (positions.shape != (fields.shape[1], len(basis)) or not np.all(np.isfinite(positions))
+                    or pairs.ndim != 2 or pairs.shape[1] != 2 or not 1 <= len(pairs) <= 3 * fields.shape[1]
+                    or not np.issubdtype(pairs.dtype, np.integer)
+                    or np.any(pairs < 0) or np.any(pairs >= fields.shape[1])
+                    or np.any(pairs[:, 0] == pairs[:, 1])
+                    or not math.isfinite(bloch_tolerance) or not 0 < bloch_tolerance <= 0.1):
+                raise ValueError("Invalid sampled Bloch translations or relative tolerance")
+            if len({tuple(sorted(pair)) for pair in pairs.tolist()}) != len(pairs):
+                raise ValueError("Duplicate Bloch translation pairs")
+            translations = positions[pairs[:, 1]] - positions[pairs[:, 0]]
+            lattice_indices = translations @ basis.T / (2 * math.pi)
+            if not np.all(np.isfinite(lattice_indices)) or np.any(np.abs(lattice_indices) > 1e9):
+                raise ValueError("Bloch translation coordinates are outside the resolved lattice range")
+            integers = np.rint(lattice_indices)
+            if (np.any(np.linalg.norm(integers, axis=1) == 0)
+                    or np.any(np.abs(lattice_indices - integers) > 1e-6)):
+                raise ValueError("Translation pairs must span reciprocal-lattice periods")
+            geometry_complete = _primitive_translation_coverage(integers)
+    elif any(k in evidence for k in ("positions_m", "translation_pairs", "bloch_relative_tolerance",
+                                      "periodic_symmetry_verified")):
+        raise ValueError("Bloch evidence is only valid for periodic symmetry")
+    azimuth = projection = rings = None
+    if symmetry == "axisymmetric":
+        azimuth = np.asarray(evidence.get("azimuth_rad"), dtype=np.float64)
+        pr = np.asarray(evidence.get("angular_projection_real"), dtype=np.float64)
+        pi = np.asarray(evidence.get("angular_projection_imag"), dtype=np.float64)
+        rings = np.asarray(evidence.get("angular_ring_ids", np.zeros(fields.shape[1], dtype=int)))
+        if (azimuth.shape != weights.shape or pr.shape != fields.shape[1:] or pi.shape != pr.shape
+                or rings.shape != weights.shape or not np.issubdtype(rings.dtype, np.integer)
+                or not np.all(np.isfinite(azimuth)) or not np.all(np.isfinite(pr)) or not np.all(np.isfinite(pi))):
+            raise ValueError("Axisymmetric evidence requires azimuths, projection vectors and integer ring IDs")
+        projection = pr + 1j * pi
+        if np.any(np.linalg.norm(projection, axis=1) == 0):
+            raise ValueError("Angular projection vectors must be nonzero")
+    df = float(frequencies_hz[1] - frequencies_hz[0])
+    records: dict[int, dict[str, Any]] = {}
+    shapes = {}
+    for mode in modes:
+        if not isinstance(mode, Mapping) or set(mode) - {"frequency_hz", "real", "imag", "m", "k_rad_m"}:
+            raise ValueError("Invalid spatial mode evidence")
+        freq = float(mode["frequency_hz"])
+        if not math.isfinite(freq) or freq <= 0 or freq > frequencies_hz[-1]:
+            raise ValueError("Mode frequency must lie in the sampled positive frequency band")
+        index = int(np.argmin(np.abs(frequencies_hz - freq)))
+        if index in records or abs(float(frequencies_hz[index]) - freq) > 0.5 * df:
+            raise ValueError("Spatial modes must occupy unique Fourier bins")
+        real = np.asarray(mode.get("real"), dtype=np.float64)
+        imag = np.asarray(mode.get("imag"), dtype=np.float64)
+        if (real.shape != fields.shape[1:] or imag.shape != real.shape
+                or not np.all(np.isfinite(real)) or not np.all(np.isfinite(imag))):
+            raise ValueError("Mode real and imag must be finite [N,3] on the measured mesh")
+        shape = real + 1j * imag
+        norm = float(np.sum(weights[:, None] * np.abs(shape) ** 2))
+        if norm <= 0 or not math.isfinite(norm):
+            raise ValueError("Spatial mode norm must be positive and finite")
+        m = mode.get("m")
+        k = None
+        if symmetry == "axisymmetric":
+            if isinstance(m, bool) or not isinstance(m, (int, np.integer)):
+                raise ValueError("Axisymmetric modes require integer m")
+        else:
+            k = np.asarray(mode.get("k_rad_m"), dtype=np.float64)
+            if k.shape != (len(basis),) or not np.all(np.isfinite(k)):
+                raise ValueError("Periodic modes require finite k_rad_m in the reciprocal basis dimensions")
+        angular_score = None
+        if symmetry == "axisymmetric":
+            angular_score = _three_magnon_angular_score(shape, m, azimuth, projection, rings, weights)
+        records[index] = {"m": m, "k": k, "score": 0.0, "angular_score": angular_score}
+        shapes[index] = (shape, norm)
+    projected = {i: 0.0 for i in records}
+    total = {i: 0.0 for i in records}
+    bloch_error = {i: None for i in records}
+    bloch_num = {i: np.zeros(len(pairs)) for i in records} if pairs is not None else {}
+    bloch_den = {i: np.zeros(len(pairs)) for i in records} if pairs is not None else {}
+    if pairs is not None:
+        left, right = pairs[:, 0], pairs[:, 1]
+        phases = {i: np.exp(1j * (translations @ records[i]["k"])) for i in records}
+        for i, (shape, _) in shapes.items():
+            bloch_error[i] = {"mode": _bloch_pair_error(shape[left], shape[right], phases[i])}
+    n = len(window)
+    for start in starts:
+        chunk = fields[start:start+n]
+        spectrum = np.fft.rfft((chunk - np.mean(chunk, axis=0)) * window[:, None, None], axis=0)
+        for i, (shape, norm) in shapes.items():
+            field_bin = spectrum[i]
+            projected[i] += float(abs(np.sum(weights[:, None] * np.conj(shape) * field_bin)) ** 2 / norm)
+            total[i] += float(np.sum(weights[:, None] * np.abs(field_bin) ** 2))
+            if pairs is not None:
+                a, b = field_bin[left], field_bin[right]
+                bloch_num[i] += np.sum(np.abs(b - phases[i][:, None] * a) ** 2, axis=1)
+                bloch_den[i] += 0.5 * np.sum(np.abs(a) ** 2 + np.abs(b) ** 2, axis=1)
+    for i in records:
+        records[i]["score"] = min(1.0, max(0.0, projected[i] / total[i])) if total[i] > 0 else 0.0
+        records[i]["bloch_verified"] = False
+        if pairs is not None:
+            # Empty pairs cannot establish a phase relation.
+            err = (float(np.sqrt(np.max(bloch_num[i] / bloch_den[i])))
+                   if np.all(bloch_den[i] > np.finfo(float).tiny) else None)
+            bloch_error[i]["measured_field"] = err
+            mode_error = bloch_error[i]["mode"]
+            records[i]["bloch_verified"] = bool(periodic_verified and geometry_complete and
+                mode_error is not None and err is not None and max(mode_error, err) <= bloch_tolerance)
+        records[i]["bloch_error"] = bloch_error[i]
+    return records, {"source_id": evidence["source_id"], "mesh_id": evidence["mesh_id"],
+                     "symmetry": symmetry, "basis": basis, "tolerance": tolerance,
+                     "mode_overlap": {str(float(frequencies_hz[i])): r["score"] for i, r in records.items()},
+                     "angular_purity": {str(float(frequencies_hz[i])): r["angular_score"] for i, r in records.items()},
+                     "periodic_symmetry_verified": periodic_verified,
+                     "bloch_geometry_complete": bool(geometry_complete),
+                     "bloch_relative_tolerance": bloch_tolerance,
+                     "bloch_error": {str(float(frequencies_hz[i])): r["bloch_error"] for i, r in records.items()}}
+
+
+def _bloch_pair_error(left, right, phase):
+    """Maximum relative complex-vector mismatch over the sampled translation pairs."""
+    numerator = np.sum(np.abs(right - phase[:, None] * left) ** 2, axis=1)
+    denominator = 0.5 * np.sum(np.abs(left) ** 2 + np.abs(right) ** 2, axis=1)
+    return float(np.sqrt(np.max(numerator / denominator))) if np.all(denominator > np.finfo(float).tiny) else None
+
+
+def _three_magnon_angular_score(shape: NDArray[np.complex128], m: int, azimuth: NDArray[np.float64],
+                               projection: NDArray[np.complex128], rings: NDArray[Any],
+                               weights: NDArray[np.float64]) -> float:
+    """Weighted angular Fourier power on complete rings in a declared local basis."""
+    local = np.sum(projection * shape, axis=1)
+    projected = total = 0.0
+    for ring in np.unique(rings):
+        selected = rings == ring
+        angles = np.mod(azimuth[selected], 2 * math.pi)
+        unique = np.unique(angles)
+        if len(unique) < max(4, 2 * abs(m) + 2):
+            return 0.0
+        gaps = np.diff(np.r_[unique, unique[0] + 2 * math.pi])
+        if float(np.max(gaps)) > math.pi / max(2, abs(m) + 1) * (1 + 1e-8):
+            return 0.0
+        w = weights[selected]
+        values = local[selected]
+        denom = float(np.sum(w))
+        coefficient = np.sum(w * values * np.exp(-1j * m * angles)) / denom
+        projected += float(abs(coefficient) ** 2 * denom)
+        total += float(np.sum(w * np.abs(values) ** 2))
+    return min(1.0, max(0.0, projected / total)) if total > 0 else 0.0
+
+
+def _three_magnon_k_conserved(p: NDArray[np.float64], a: NDArray[np.float64],
+                              b: NDArray[np.float64], basis: NDArray[np.float64],
+                              tolerance: float) -> bool:
+    """Check k_p - k_1 - k_2 = G for an integer reciprocal-lattice vector."""
+    mismatch = p - a - b
+    coefficients = np.linalg.solve(basis.T, mismatch)
+    reciprocal_vector = np.rint(coefficients) @ basis
+    return bool(np.linalg.norm(mismatch - reciprocal_vector) <= tolerance)
+
+
 def compute_three_magnon_bicoherence(
     timestamps_s: Sequence[float] | NDArray[np.floating],
     signal: Sequence[float] | NDArray[np.floating],
@@ -594,8 +834,13 @@ def compute_three_magnon_bicoherence(
     drive_signal: Sequence[float] | NDArray[np.floating] | None = None,
     drive_frequencies_hz: Sequence[float] | None = None,
     mode_m_by_frequency_hz: Mapping[float, int] | None = None,
+    axisymmetric_symmetry_verified: bool = False,
+    mode_evidence: Mapping[str, Any] | None = None,
+    drive_evidence: Mapping[str, Any] | None = None,
 ) -> ThreeMagnonBicoherenceResult:
     """Compute Welch multi-segment 3MS bicoherence ``b^2(f_1, f_2)`` with common-drive & FWER guards."""
+    if not isinstance(axisymmetric_symmetry_verified, bool):
+        raise ValueError("axisymmetric_symmetry_verified must be boolean")
     cfg = config if config is not None else BicoherenceConfig()
     seg_len = cfg.segment_samples
     step = max(1, int(round(seg_len * (1.0 - cfg.overlap_fraction))))
@@ -629,6 +874,27 @@ def compute_three_magnon_bicoherence(
         spec_segs[r] = np.fft.rfft(chunk)
 
     b2_mat = _eval_welch_b2_matrix(spec_segs)
+
+    spatial_modes, spatial_provenance = _three_magnon_spatial_evidence(
+        mode_evidence, s_arr, starts, win, f_axis
+    )
+    drive_qualified = False
+    if drive_evidence is not None:
+        if (not isinstance(drive_evidence, Mapping) or set(drive_evidence) != {"kind", "source_id"}
+                or not isinstance(drive_evidence["source_id"], str) or not drive_evidence["source_id"].strip()
+                or drive_evidence["kind"] not in ("measured", "verified_off")):
+            raise ValueError("drive_evidence requires kind measured/verified_off and source_id")
+        if drive_signal is None:
+            raise ValueError("drive_evidence requires the recorded drive_signal")
+        recorded_drive = np.asarray(drive_signal, dtype=np.float64)
+        if recorded_drive.shape != s_arr.shape or not np.all(np.isfinite(recorded_drive)):
+            raise ValueError("drive_signal must be finite and match signal length")
+        if drive_evidence["kind"] == "measured":
+            if not np.any(recorded_drive != recorded_drive[0]):
+                raise ValueError("Measured drive must contain a nonconstant signal")
+        elif np.any(recorded_drive != 0) or (drive_frequencies_hz is not None and len(drive_frequencies_hz)):
+            raise ValueError("verified_off requires a zero drive signal and no drive frequencies")
+        drive_qualified = True
 
     # Effective independent segments (Welch overlap correlation discount: 1 / (1 + 2 * c_ov^2))
     if step < seg_len:
@@ -674,13 +940,27 @@ def compute_three_magnon_bicoherence(
         psd_s = np.mean(np.abs(spec_segs) ** 2, axis=0)
         csd_sd = np.mean(spec_segs * np.conj(d_segs), axis=0)
         max_psd_d = float(np.max(psd_d[1:])) if n_f > 1 else 0.0
-        if max_psd_d > 1e-30:
+        if max_psd_d > 0:
             has_drive_power = psd_d >= 1e-3 * max_psd_d
             coh = np.zeros(n_f, dtype=np.float64)
-            good_c = (psd_d * psd_s) > 1e-30
+            good_c = (psd_d > 0) & (psd_s > 0)
             coh[good_c] = (np.abs(csd_sd[good_c]) ** 2) / (psd_d[good_c] * psd_s[good_c])
             # Notice: for steady continuous-wave drive, segment-to-segment drive power is present!
             driven_bins |= has_drive_power & (coh > 0.40)
+            # A measured drive with appreciable power at a daughter is a
+            # conservative exclusion even when coherence is poorly estimated.
+            if drive_qualified:
+                driven_bins |= has_drive_power
+                # Screen harmonics of measured spectral peaks even when the
+                # caller did not separately declare a drive frequency list.
+                peaks = np.flatnonzero((psd_d[1:-1] >= psd_d[:-2]) &
+                                       (psd_d[1:-1] >= psd_d[2:]) &
+                                       (psd_d[1:-1] >= 1e-3 * max_psd_d)) + 1
+                if psd_d[-1] >= 1e-3 * max_psd_d and psd_d[-1] >= psd_d[-2]:
+                    peaks = np.r_[peaks, n_f - 1]
+                for peak in peaks:
+                    for harmonic in (1, 2, 3, 4):
+                        driven_bins |= np.abs(f_axis - harmonic * f_axis[peak]) <= 0.75 * df_bin
 
     drive_freqs = (
         [float(f) for f in drive_frequencies_hz if float(f) > 0.0]
@@ -712,6 +992,7 @@ def compute_three_magnon_bicoherence(
 
     # Extract local maxima in upper triangle (1 <= k1 <= k2, k1 + k2 < n_f) exceeding detection_gate
     candidates: list[DetectedThreeMagnonChannel] = []
+    qualifications: list[dict[str, Any]] = []
     for k1 in range(1, n_f):
         for k2 in range(k1, n_f - k1):
             val = float(b2_mat[k1, k2])
@@ -745,13 +1026,44 @@ def compute_three_magnon_bicoherence(
             else:
                 ang_ok = None
 
+            mode_indices = (kp, k1, k2)
+            matched = all(i in spatial_modes and spatial_modes[i]["score"] >= 0.90
+                          for i in mode_indices)
+            spatial_rule = False
             if any_daughter_driven:
                 ch_kind: ThreeMagnonChannelKindLiteral = "driven_harmonic_artifact"
                 confirmed = False
             else:
-                ch_kind = "spontaneous_3ms_candidate"
-                confirmed = (ang_ok is not False)
+                # Confirmation requires measured spatial and drive evidence.
+                if matched and spatial_provenance["symmetry"] == "axisymmetric":
+                    m_values = tuple(spatial_modes[i]["m"] for i in mode_indices)
+                    if any(old is not None and old != new for old, new in zip((m_p, m_1, m_2), m_values)):
+                        raise ValueError("Mode indices disagree with spatial mode evidence")
+                    m_p, m_1, m_2 = m_values
+                    ang_ok = m_p == m_1 + m_2
+                    spatial_rule = (axisymmetric_symmetry_verified and ang_ok and
+                                    all(spatial_modes[i]["angular_score"] >= 0.90 for i in mode_indices))
+                elif matched and spatial_provenance["symmetry"] == "periodic":
+                    spatial_rule = (all(spatial_modes[i]["bloch_verified"] for i in mode_indices)
+                        and _three_magnon_k_conserved(
+                            *(spatial_modes[i]["k"] for i in mode_indices),
+                            spatial_provenance["basis"], spatial_provenance["tolerance"]
+                        ))
+                    # Azimuthal selection is not applicable to a periodic lattice.
+                    ang_ok = None
+                confirmed = (matched and spatial_rule and drive_qualified
+                             and cfg.surrogate_trials > 0)
+                ch_kind = "spontaneous_3ms_candidate" if confirmed else "phase_coupled_candidate"
 
+            qualifications.append({
+                "f_pump_hz": fp_hz, "f_1_hz": f1_hz, "f_2_hz": f2_hz,
+                "mode_overlap": [spatial_modes.get(i, {}).get("score") for i in mode_indices],
+                "angular_purity": [spatial_modes.get(i, {}).get("angular_score") for i in mode_indices],
+                "bloch_verified": [spatial_modes.get(i, {}).get("bloch_verified", False) for i in mode_indices],
+                "spatial_rule_satisfied": spatial_rule if matched and not any_daughter_driven else None,
+                "drive_qualified": drive_qualified, "direct_drive_detected": any_daughter_driven,
+                "confirmed_3ms": confirmed,
+            })
             candidates.append(
                 DetectedThreeMagnonChannel(
                     f_pump_hz=fp_hz,
@@ -787,6 +1099,20 @@ def compute_three_magnon_bicoherence(
             "rng_seed": cfg.rng_seed,
             "surrogate_trials": cfg.surrogate_trials,
             "dt_s": t_info.dt_s,
+            "drive_signal_supplied": drive_signal is not None,
+            "drive_frequencies_hz": drive_freqs,
+            "mode_indices_supplied": bool(mode_m_by_frequency_hz),
+            "axisymmetric_symmetry_verified": axisymmetric_symmetry_verified,
+            "spatial_evidence": {k: v for k, v in spatial_provenance.items() if k not in ("basis", "tolerance")},
+            "reciprocal_basis_rad_m": (spatial_provenance["basis"].tolist()
+                if spatial_provenance.get("basis") is not None else None),
+            "k_tolerance_rad_m": spatial_provenance.get("tolerance"),
+            "drive_evidence": dict(drive_evidence) if drive_evidence is not None else None,
+            "drive_qualified": drive_qualified,
+            "candidate_qualifications": qualifications,
+            "confirmation_scope": "phase, spatial selection and drive screening; causal coupling remains unproven",
+            "multiple_comparison_threshold_95": fwer_95,
+            "surrogate_null_95": surrogate_95,
         },
     )
 

@@ -1,0 +1,307 @@
+{
+  "document": {
+    "path": "docs/physics/0413-fem-cpu-mpi-llg-rk4.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "Separate implementation; this note covers the internal FEM CPU operator."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "Separate implementation; this note covers the internal FEM CPU operator."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "Separate implementation; this note covers the internal FEM CPU operator."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-fem-cpu-mpi-llg-rhs",
+      "symbols": [
+        "m",
+        "t",
+        "gamma",
+        "alpha",
+        "H",
+        "Hex",
+        "Hext",
+        "Hd"
+      ],
+      "sources": [
+        "llg"
+      ]
+    },
+    {
+      "id": "eq-fem-cpu-mpi-llg-rk4",
+      "symbols": [
+        "m",
+        "dt",
+        "k",
+        "P",
+        "n"
+      ],
+      "sources": [
+        "llg"
+      ]
+    },
+    {
+      "id": "eq-fem-cpu-mpi-llg-embedded",
+      "symbols": [
+        "e",
+        "dt",
+        "b",
+        "k"
+      ],
+      "sources": [
+        "rk45"
+      ]
+    },
+    {
+      "id": "eq-fem-cpu-mpi-llg-scaled",
+      "symbols": [
+        "eps",
+        "e",
+        "atol",
+        "rtol",
+        "raw",
+        "m"
+      ],
+      "sources": [
+        "rk45"
+      ]
+    },
+    {
+      "id": "eq-fem-cpu-mpi-llg-volume-mean",
+      "symbols": [
+        "mean",
+        "w",
+        "mj",
+        "j"
+      ],
+      "sources": [
+        "reserved_driver"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "m",
+      "latex": "\\mathbf m",
+      "meaning": "Reduced magnetization",
+      "si_unit": "1"
+    },
+    {
+      "id": "t",
+      "latex": "t",
+      "meaning": "Time",
+      "si_unit": "\\mathrm{s}"
+    },
+    {
+      "id": "gamma",
+      "latex": "\\gamma_0",
+      "meaning": "Positive gyromagnetic coefficient",
+      "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}"
+    },
+    {
+      "id": "alpha",
+      "latex": "\\alpha",
+      "meaning": "Gilbert damping",
+      "si_unit": "1"
+    },
+    {
+      "id": "H",
+      "latex": "\\mathbf H",
+      "meaning": "Effective magnetic field",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "Hex",
+      "latex": "\\mathbf H_{\\rm ex}",
+      "meaning": "Exchange field",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "Hext",
+      "latex": "\\mathbf H_{\\rm ext}",
+      "meaning": "Constant applied field",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "dt",
+      "latex": "\\Delta t",
+      "meaning": "Fixed time step",
+      "si_unit": "\\mathrm{s}"
+    },
+    {
+      "id": "k",
+      "latex": "\\mathbf k_i",
+      "meaning": "Stage derivative",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "P",
+      "latex": "\\mathcal P",
+      "meaning": "Unit-sphere projection",
+      "si_unit": "1"
+    },
+    {
+      "id": "n",
+      "latex": "n",
+      "meaning": "Step index",
+      "si_unit": "1"
+    },
+    {
+      "id": "Hd",
+      "latex": "\\mathbf H_{\\rm d}",
+      "meaning": "Optional projected demagnetizing field",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "e",
+      "latex": "\\mathbf e_n",
+      "meaning": "Embedded magnetization error",
+      "si_unit": "1"
+    },
+    {
+      "id": "b",
+      "latex": "b_i^{(5)}, b_i^{(4)}",
+      "meaning": "Fifth- and fourth-order tableau weights",
+      "si_unit": "1"
+    },
+    {
+      "id": "eps",
+      "latex": "\\epsilon",
+      "meaning": "Maximum scaled embedded error",
+      "si_unit": "1"
+    },
+    {
+      "id": "atol",
+      "latex": "a_{\\rm tol}",
+      "meaning": "Absolute tolerance",
+      "si_unit": "1"
+    },
+    {
+      "id": "rtol",
+      "latex": "r_{\\rm tol}",
+      "meaning": "Relative tolerance",
+      "si_unit": "1"
+    },
+    {
+      "id": "raw",
+      "latex": "\\widetilde{\\mathbf m}_{n+1}",
+      "meaning": "Unprojected high-order candidate",
+      "si_unit": "1"
+    },
+    {
+      "id": "mean",
+      "latex": "\\overline{\\mathbf m}",
+      "meaning": "Volume-weighted mean reduced magnetization",
+      "si_unit": "1"
+    },
+    {
+      "id": "w",
+      "latex": "w_j",
+      "meaning": "Lumped magnetic volume at an owned true DOF",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "mj",
+      "latex": "\\mathbf m_j",
+      "meaning": "Reduced magnetization at a true DOF",
+      "si_unit": "1"
+    },
+    {
+      "id": "j",
+      "latex": "j",
+      "meaning": "Magnetic true-DOF index",
+      "si_unit": "1"
+    }
+  ],
+  "sources": [
+    {
+      "id": "llg",
+      "path": "backends/fem/cpu/mfem/distributed/llg.cpp",
+      "symbol": "rk4",
+      "responsibility": "Advance fixed-step LLG"
+    },
+    {
+      "id": "exchange",
+      "path": "backends/fem/cpu/mfem/distributed/exchange.cpp",
+      "symbol": "apply",
+      "responsibility": "Apply shared exchange"
+    },
+    {
+      "id": "test",
+      "path": "backends/fem/tests/mpi_llg.cpp",
+      "symbol": "run_llg_contract",
+      "responsibility": "Compare against serial FEM"
+    },
+    {
+      "id": "poisson",
+      "path": "backends/fem/cpu/mfem/distributed/poisson.cpp",
+      "symbol": "solve_poisson_dirichlet",
+      "responsibility": "Refresh demagnetization for the current stage"
+    },
+    {
+      "id": "prepare",
+      "path": "backends/fem/cpu/mfem/distributed/llg.cpp",
+      "symbol": "prepare",
+      "responsibility": "Collectively validate operators before allocating the workspace"
+    },
+    {
+      "id": "rk45",
+      "path": "backends/fem/cpu/mfem/distributed/llg.cpp",
+      "symbol": "rk45",
+      "responsibility": "Compute collective embedded attempt"
+    },
+    {
+      "id": "adaptive_test",
+      "path": "backends/fem/tests/mpi_adaptive.cpp",
+      "symbol": "run_adaptive_contract",
+      "responsibility": "Exercise collective decisions and rollback"
+    },
+    {
+      "id": "reserved_driver",
+      "path": "native/mpi/solve_fem.cpp",
+      "symbol": "solve_fem",
+      "responsibility": "Run reserved CPU qualification on a partitioned Cartesian mesh"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "StudyBuilder.exchange.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "\\mathrm{1}",
+        "validation": "Boolean conversion",
+        "meaning": "Enable exchange",
+        "backend_support": "Shared physics",
+        "problem_ir": "energy_terms[kind=exchange]"
+      },
+      {
+        "python": "StudyBuilder.demag.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "\\mathrm{1}",
+        "validation": "Boolean conversion",
+        "meaning": "Enable demagnetization",
+        "backend_support": "Shared physics",
+        "problem_ir": "energy_terms[kind=demag]"
+      }
+    ]
+  }
+}

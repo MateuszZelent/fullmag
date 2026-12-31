@@ -3,6 +3,7 @@ import type { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 import type { ModuleId, SlotId } from "../types";
 
+import { setBottomDockExpanded } from "./bottomDockPreference";
 import {
   DEFAULT_LAYOUT,
   type BottomPanelTabId,
@@ -192,26 +193,28 @@ export class LayoutController {
   }
 
   setBottomPanelTab(tabId: BottomPanelTabId): void {
-    if (this.state.activeBottomPanelTab === tabId) return;
-    this.state = { ...this.state, activeBottomPanelTab: tabId };
-    this.notify("workspace:layout-changed");
+    this.selectBottomPanelTab(tabId, false);
   }
 
   openBottomPanel(tabId: BottomPanelTabId): void {
-    const layoutChanged =
-      !this.state.panelVisible.bottom ||
-      this.state.activeBottomPanelTab !== tabId;
-    const focusChanged = this.state.focusedSlot !== "panel-bottom";
-    if (!layoutChanged && !focusChanged) return;
+    this.selectBottomPanelTab(tabId, true);
+  }
 
-    this.state = {
-      ...this.state,
-      activeBottomPanelTab: tabId,
-      focusedSlot: "panel-bottom",
-      panelVisible: this.state.panelVisible.bottom
-        ? this.state.panelVisible
-        : { ...this.state.panelVisible, bottom: true },
-    };
+  private selectBottomPanelTab(tabId: BottomPanelTabId, revealAndFocus: boolean): void {
+    const reveal = revealAndFocus && !this.state.panelVisible.bottom;
+    const layoutChanged = reveal || this.state.activeBottomPanelTab !== tabId;
+    const focusChanged = revealAndFocus && this.state.focusedSlot !== "panel-bottom";
+    if (layoutChanged || focusChanged) {
+      this.state = {
+        ...this.state,
+        activeBottomPanelTab: tabId,
+        focusedSlot: revealAndFocus ? "panel-bottom" : this.state.focusedSlot,
+        panelVisible: reveal ? { ...this.state.panelVisible, bottom: true } : this.state.panelVisible,
+      };
+    }
+    // Both stores must agree before either publishes the requested tab.
+    // Route restoration uses replace() and retains its explicit collapsed flag.
+    setBottomDockExpanded(true);
     if (layoutChanged) this.notify("workspace:layout-changed");
     if (focusChanged) this.notify("workspace:focus-changed");
   }

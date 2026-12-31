@@ -78,6 +78,54 @@ def _candidate_entities(
     return [(int(dim), int(tag)) for dim, tag in gmsh.model.getEntities(dimension)]
 
 
+def _fallback_closest_entities(
+    gmsh: Any,
+    query_scaled: tuple[float, float, float],
+    candidates: Sequence[tuple[int, int]],
+    count: int,
+) -> tuple[list[tuple[int, int]], list[float], list[float]]:
+    """Deterministic closest-entity fallback for non-OCC GEO and discrete STL models."""
+    import numpy as np
+
+    qx, qy, qz = query_scaled
+    q = np.array([qx, qy, qz], dtype=np.float64)
+    ranked: list[tuple[float, int, int, tuple[float, float, float]]] = []
+    for dim, tag in candidates:
+        closest: tuple[float, float, float] | None = None
+        dist: float | None = None
+        try:
+            _, coords, _ = gmsh.model.mesh.getNodes(int(dim), int(tag), includeBoundary=True)
+            if len(coords) >= 3:
+                pts = np.asarray(coords, dtype=np.float64).reshape(-1, 3)
+                diffs = pts - q
+                d2 = np.einsum("ij,ij->i", diffs, diffs)
+                best_idx = int(np.argmin(d2))
+                dist = float(math.sqrt(max(0.0, float(d2[best_idx]))))
+                best_pt = pts[best_idx]
+                closest = (float(best_pt[0]), float(best_pt[1]), float(best_pt[2]))
+        except Exception:  # noqa: BLE001
+            pass
+        if dist is None or closest is None:
+            try:
+                xmin, ymin, zmin, xmax, ymax, zmax = gmsh.model.getBoundingBox(int(dim), int(tag))
+                cx = min(max(qx, float(xmin)), float(xmax))
+                cy = min(max(qy, float(ymin)), float(ymax))
+                cz = min(max(qz, float(zmin)), float(zmax))
+                dist = float(math.sqrt((qx - cx) ** 2 + (qy - cy) ** 2 + (qz - cz) ** 2))
+                closest = (cx, cy, cz)
+            except Exception:  # noqa: BLE001
+                continue
+        ranked.append((dist, int(tag), int(dim), closest))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    chosen = ranked[:count]
+    out_dim_tags = [(dim, tag) for _dist, tag, dim, _pt in chosen]
+    distances = [dist for dist, _tag, _dim, _pt in chosen]
+    coord: list[float] = []
+    for _dist, _tag, _dim, pt in chosen:
+        coord.extend(pt)
+    return out_dim_tags, distances, coord
+
+
 def resolve_entity_selectors(
     gmsh: Any,
     selectors: Sequence[Mapping[str, object]] | None,
@@ -127,13 +175,21 @@ def resolve_entity_selectors(
             component_surface_tags=component_surface_tags,
         )
         if candidates:
-            out_dim_tags, distances, coord = gmsh.model.occ.getClosestEntities(
-                point[0] * scale,
-                point[1] * scale,
-                point[2] * scale,
-                candidates,
-                n=count,
-            )
+            try:
+                out_dim_tags, distances, coord = gmsh.model.occ.getClosestEntities(
+                    point[0] * scale,
+                    point[1] * scale,
+                    point[2] * scale,
+                    candidates,
+                    n=count,
+                )
+            except Exception:  # noqa: BLE001
+                out_dim_tags, distances, coord = _fallback_closest_entities(
+                    gmsh,
+                    (point[0] * scale, point[1] * scale, point[2] * scale),
+                    candidates,
+                    count,
+                )
         else:
             out_dim_tags, distances, coord = [], [], []
 

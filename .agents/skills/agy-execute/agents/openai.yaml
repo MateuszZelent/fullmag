@@ -1,0 +1,7 @@
+interface:
+  display_name: "Fullmag – wykonanie zadania z Antigravity"
+  short_description: "Plan do zatwierdzenia i kod weryfikowany krok po kroku"
+  default_prompt: "Użyj $agy-execute. Omów plan z agy i przed wdrożeniem poczekaj na moją zgodę."
+
+policy:
+  allow_implicit_invocation: false

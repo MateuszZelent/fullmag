@@ -70,6 +70,70 @@
                 "cache_saved_bytes"
               ],
               "properties": {
+                "cpu_mpi_allocation": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "schema",
+                    "fabric",
+                    "nodes",
+                    "ranks_per_node",
+                    "threads_per_rank",
+                    "memory_mib_per_node"
+                  ],
+                  "properties": {
+                    "schema": {
+                      "type": "string",
+                      "enum": [
+                        "fullmag.microlab.cpu_mpi.v1"
+                      ]
+                    },
+                    "fabric": {
+                      "type": "string",
+                      "enum": [
+                        "infiniband_required"
+                      ]
+                    },
+                    "nodes": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 15
+                    },
+                    "ranks_per_node": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 2
+                    },
+                    "threads_per_rank": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 124
+                    },
+                    "memory_mib_per_node": {
+                      "type": "integer",
+                      "minimum": 24576,
+                      "maximum": 1048576,
+                      "multipleOf": 1024
+                    }
+                  },
+                  "not": {
+                    "properties": {
+                      "nodes": {
+                        "not": {
+                          "enum": [
+                            2,
+                            3
+                          ]
+                        }
+                      },
+                      "ranks_per_node": {
+                        "enum": [
+                          2
+                        ]
+                      }
+                    }
+                  }
+                },
                 "ready": { "type": "boolean" },
                 "blockers": { "type": "array", "items": { "type": "string" } },
                 "warnings": { "type": "array", "items": { "type": "string" } },

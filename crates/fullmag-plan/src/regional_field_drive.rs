@@ -33,14 +33,19 @@ pub(crate) fn resolve_fdm_regional_field_drives(
                     drive.id, object_id, region_id
                 )] })?,
             FieldTargetIR::Object { object_id } => {
-                let regions: BTreeSet<u32> = certificate.into_iter()
-                    .flat_map(|certificate| &certificate.region_legend)
-                    .filter(|entry| entry.object_id == *object_id)
-                    .map(|entry| entry.numeric_id).collect();
-                if regions.is_empty() { return Err(PlanError { reasons: vec![format!(
-                    "RegionalFieldDrive '{}' target object '{}' has no resolved FDM region markers",
-                    drive.id, object_id)] }); }
-                regions
+                // The active mask belongs to the single magnetic state. Neither a
+                // transport object nor the union of named regions defines that state.
+                if certificate.and_then(|grid| grid.magnetic_object_id.as_deref())
+                    != Some(object_id.as_str())
+                {
+                    return Err(PlanError {
+                        reasons: vec![format!(
+                            "RegionalFieldDrive '{}' target object '{}' is not the certified FDM magnetic owner",
+                            drive.id, object_id
+                        )],
+                    });
+                }
+                BTreeSet::new()
             }
             FieldTargetIR::Global {} => BTreeSet::new(),
         };
@@ -553,6 +558,73 @@ mod tests {
         let average = spatial_cell_average(&compiled, [0.0; 3], [0.5; 3]).unwrap();
 
         assert!((average - 1.0).abs() < 1.0e-12, "average={average}");
+    }
+
+    #[test]
+    fn texture_probe_drives_the_certified_object_even_without_region_markers() {
+        use fullmag_ir::{
+            DriveActivationIR, FdmRegionLegendEntryIR, FieldDriveKindIR, FieldTimeOriginIR,
+            TimeDependenceIR,
+        };
+        let target = |id: &str| FieldTargetIR::Object { object_id: id.into() };
+        let probe = RegionalFieldDriveIR {
+            id: "probe".into(),
+            name: "Probe".into(),
+            kind: FieldDriveKindIR::Regional,
+            enabled: true,
+            target: target("film"),
+            amplitude_b_t: 1.0e-3,
+            direction: [1.0, 0.0, 0.0],
+            spatial_profile: FieldSpatialProfileIR::Uniform {},
+            waveform: TimeDependenceIR::SincPulse {
+                cutoff_hz: 20.0e9,
+                t0: 50.0e-12,
+                amplitude: 1.0,
+            },
+            time_origin: FieldTimeOriginIR::StageLocal,
+            activation: DriveActivationIR::AllTimeEvolution {},
+            migration: None,
+        };
+        let active = [true, false, true];
+        let cell = [1e-9; 3];
+        let points = [[0.5e-9; 3], [1.5e-9, 0.5e-9, 0.5e-9], [2.5e-9, 0.5e-9, 0.5e-9]];
+        let grid = |regions: &[u32]| {
+            FdmGridCertificateIR::new_with_masks(
+                [0.0; 3], [3, 1, 1], cell, 2, 1024, Some(&active), regions,
+            )
+            .unwrap()
+            .with_object_ids(vec!["film".into(), "contact".into()])
+        };
+        let resolve = |drive: &RegionalFieldDriveIR, cert: &FdmGridCertificateIR, regions: &[u32]| {
+            resolve_fdm_regional_field_drives(
+                std::slice::from_ref(drive), &points, Some(&active), regions, Some(cert), cell, &[],
+            )
+        };
+        let bare = grid(&[]);
+        assert!(resolve(&probe, &bare, &[]).is_err());
+        let film = bare.with_magnetic_object_id("film".into());
+        let field = resolve(&probe, &film, &[]).unwrap().remove(0).field_xyz;
+        let h = [probe.amplitude_b_t / MU0, 0.0, 0.0];
+        assert_eq!(field, vec![h, [0.0; 3], h]);
+        let mut other = probe.clone();
+        other.target = target("contact");
+        assert!(resolve(&other, &film, &[]).is_err());
+        let markers = [1, 0, 0];
+        let named = grid(&markers)
+            .with_magnetic_object_id("film".into())
+            .with_region_legend(vec![FdmRegionLegendEntryIR {
+                numeric_id: 1,
+                object_id: "film".into(),
+                region_id: "strip".into(),
+                priority: 1,
+            }]);
+        assert_eq!(resolve(&probe, &named, &markers).unwrap()[0].field_xyz, field);
+        other.target = FieldTargetIR::Region { object_id: "film".into(), region_id: "strip".into() };
+        assert!(resolve(&other, &film, &[]).is_err());
+        assert_eq!(
+            resolve(&other, &named, &markers).unwrap()[0].field_xyz,
+            vec![h, [0.0; 3], [0.0; 3]]
+        );
     }
 
     #[test]

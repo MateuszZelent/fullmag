@@ -28,6 +28,8 @@ from docker_build_control import (
 )
 from docker_compose_identity import validate_source_labels
 from docker_dev_host import docker_argv
+from docker_engine_inventory import managed_engine
+from docker_qa_target import QA_TARGET, admit_cargo_home, apply_qa_environment
 
 import docker_dev_recovery_build as recovery_build
 
@@ -341,6 +343,7 @@ def inside_code() -> str:
         + f"CARGO_TEST_COMMANDS = {CARGO_TEST_COMMANDS!r}\n"
     )
     for function in (
+        apply_qa_environment,
         recovery_build.require,
         recovery_build.validate_terminal,
         recovery_build.validate_diagnostic_build,
@@ -612,6 +615,9 @@ def run_claimed_runtime_checks(request):
                     and environment.get('CARGO_HOME') in ('/build/cargo', '/opt/fullmag/shared-cargo')
                     and environment.get('TMPDIR') == '/build/tmp',
                     'Cargo environment differs from the managed backend-dev cache')
+            require(environment['CARGO_HOME'] == request['cargo_home'], 'QA Cargo mount changed')
+            apply_qa_environment(build_root, environment)
+            require(environment['CARGO_TARGET_DIR'] == request['qa_target'], 'QA target differs')
             # These Rust unit filters create temporary local POSIX fixtures.
             # Do not let the container's production store-admission profile
             # reinterpret those temp roots as the actual mounted runtime store.
@@ -706,6 +712,9 @@ def run_claimed_runtime_checks(request):
 
 
 def inspect_one(kind: str, name: str) -> dict[str, Any]:
+    if kind == "container" and CONTAINER_ID_RE.fullmatch(name):
+        from docker_dev_codegen import _inspect
+        return _inspect(name)
     rows = json.loads(docker_capture(kind, "inspect", name).stdout)
     require(len(rows) == 1, "Exactly one Docker identity is required")
     return rows[0]
@@ -746,6 +755,7 @@ def _validate_args(args: argparse.Namespace) -> None:
             "Invalid candidate basename")
 
 
+@managed_engine
 def run(args: argparse.Namespace) -> None:
     from docker_dev import _compose_identity, _select_source
     import docker_backend_volume_cache as cache
@@ -815,6 +825,8 @@ def run(args: argparse.Namespace) -> None:
         "candidate_basename": args.candidate_basename,
         "candidate_receipt_sha256": args.candidate_receipt_sha256,
         "cargo_test_commands": [list(command) for command in CARGO_TEST_COMMANDS],
+        "qa_target": QA_TARGET,
+        "cargo_home": admit_cargo_home(actual, layout),
         "controller_sha256": controller_sha256,
         "runtime_qualification": "NOT VERIFIED",
         **({"retained_authority": authority_pins} if authority_pins else {}),

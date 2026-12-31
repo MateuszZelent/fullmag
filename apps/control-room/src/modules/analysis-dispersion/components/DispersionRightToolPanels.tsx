@@ -77,6 +77,7 @@ import {
   jumpToFourierModeVisualization,
 } from "../fourierColormap";
 import { derivedDatasetRegistry } from "@/kernel/analysis";
+import { useBlochJobSummary } from "../useFdmBloch";
 import { useScopedDispersionSpectra } from "../useDispersionSessionSync";
 
 const RESPONSIVE_TWO_COL_GRID = {
@@ -99,7 +100,41 @@ const FREQ_BIN_OPTIONS: readonly { label: string; value: "200" | "400" | "600" |
  * Spectrum Processing (component, lineshape, γ, frequency bins), and
  * Selected Mode → 2D/3D/Eigensolve/A-B jump actions.
  */
-function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+function DispersionPlotToolPanel(props: AnalyzeModulePanelProps): JSX.Element {
+  const { job, bands } = useBlochJobSummary();
+  if (!job) return <FourierPlotToolPanel />;
+  return (
+    <div className="fm-inspector" data-slot="dispersion-plot-inspector">
+      <div className="fm-inspector-body">
+        <div className="fm-inspector-panel">
+          <InspectorOverviewFrame
+            metrics={[
+              { label: "Solver", value: "FDM Bloch" },
+              { label: "Execution", value: "CPU · FP64" },
+              { label: "State", value: job.state },
+              { label: "Modes", value: bands?.modes.length },
+            ]}
+            primaryTitle="Bloch spectrum"
+            primary={<div className="fm-bloch fm-bloch__content">
+              {bands ? (
+                <>
+                  <span>{bands.fMinGHz.toFixed(5)} – {bands.fMaxGHz.toFixed(5)} GHz</span>
+                  <span>{bands.samples.length} k-points · Max residual {job.result?.max_residual.toExponential(2)}</span>
+                  {bands.samples.length > 1 && <span>Lines follow matched periodic envelopes. A low overlap starts a new branch.</span>}
+                  <span>Phase convention exp(+iωt − ik·r)</span>
+                </>
+              ) : <span>{job.message}</span>}
+            </div>}
+            sections={bands ? [{ id: "spatial", title: "Spatial mode", defaultOpen: true,
+              content: <DispersionModeToolPanel {...props} /> }] : []}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FourierPlotToolPanel(): JSX.Element {
   const analysisContext = useAnalysisContextStore();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
@@ -1577,6 +1612,29 @@ function DispersionModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function DispersionExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const { job, request } = useBlochJobSummary();
+  if (!job) return <DispersionModelExport />;
+  return (
+    <div className="fm-bloch fm-bloch__content">
+      <strong>FDM Bloch analysis</strong>
+      <span>Job ID <code className="select-all">{job.job_id}</code></span>
+      {request ? (
+        <pre className="whitespace-pre-wrap select-all">{[
+          "from fullmag.analysis.fdm_bloch import solve",
+          "",
+          "result = solve(",
+          `    ${JSON.stringify(request.path)},`,
+          '    "bloch-output",',
+          `    route="${request.route}",`,
+          `    intervals=${request.intervals}, count=${request.count},`,
+          ")",
+        ].join("\n")}</pre>
+      ) : <span>The input path is not available for a reopened job.</span>}
+    </div>
+  );
+}
+
+function DispersionModelExport(): JSX.Element {
   const state = useDispersionSelector((s) => s);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);

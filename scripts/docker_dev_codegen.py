@@ -24,7 +24,10 @@ import tempfile
 import threading
 import time
 from typing import Any
+from uuid import uuid4
 
+from docker_dev_host import docker_argv
+from docker_engine_inventory import EngineError, engine_scope, inspect_consumers, managed_engine
 from docker_named_volume_safety import (
     DockerNamedVolumeSafetyError,
     validate_local_named_volume,
@@ -39,6 +42,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CONTROL_NAMESPACE_RE = re.compile(r"^namespaces/[0-9a-f]{32}$")
 DIRECT_CODEGEN_SCHEMA = "fullmag.direct-compose-openapi-codegen.v1"
 FAILURE_RECEIPT_PATH = "/opt/fullmag/control/backend/codegen/openapi-v2/last-failure.json"
+OUTPUT_NAMES = ("openapi-v2.json", "openapi-v2-types.ts", "openapi-v2-client.ts", "openapi-v2-paths.ts")
 API_ENTRYPOINT_PATH = "/opt/fullmag/entrypoint.py"
 API_BINARY_PATH = "/opt/fullmag/package/bin/fullmag-api"
 API_EXPORT_PYTHON = "/usr/local/bin/python3"
@@ -58,7 +62,8 @@ os.execv(api_binary, [api_binary, *api_arguments])
 '''
 
 SOURCE_PROBE_SCRIPT = r'''
-import shutil
+import os
+import stat
 import sys
 from pathlib import Path
 sys.path.insert(0, "/opt/fullmag")
@@ -67,19 +72,61 @@ from backend_source import capture_live_source_manifest
 token = sys.argv[1]
 if not token or any(character not in "0123456789abcdef-" for character in token):
     raise SystemExit("invalid source probe token")
-root = Path("/build/codegen-source-probe") / token
-root.mkdir(parents=True, exist_ok=True)
+parent = Path("/build/codegen-source-probe")
+if parent.resolve() != parent:
+    raise SystemExit("redirected source probe directory")
+parent.mkdir(exist_ok=True)
+flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+parent_fd = os.open(parent, flags)
+os.mkdir(token, mode=0o700, dir_fd=parent_fd)
+fd = os.open(token, flags, dir_fd=parent_fd)
+root = parent / token
 try:
     manifest = capture_live_source_manifest(
         Path("/opt/fullmag/source"), Path("/opt/fullmag/source-git"), root
     )
-    raw = manifest.read_bytes()
+    if manifest != root / ".fullmag-live-source/manifest.json" or manifest.resolve(strict=True) != manifest:
+        raise RuntimeError("live source manifest path differs")
+    with manifest.open("rb") as stream:
+        raw = stream.read(64 * 1024 * 1024 + 1)
     if len(raw) > 64 * 1024 * 1024:
         raise RuntimeError("live source manifest exceeds its bound")
+    if sys.argv[2:] == ["--dev-index"] and os.environ.get("FULLMAG_DEV_GIT_INDEX_REUSE") == "1":
+        import json
+        import backend_dev as b
+        import backend_dev_inputs as inputs
+        receipt, receipt_raw = b._read_json(b.PACKAGE_ROOT / "backend-build-receipt.json",
+                                           "codegen current receipt", 8 * 1024**2)
+        _, toolchain = b._toolchain_identity()
+        proof = inputs.index_proof(b, manifest, toolchain, receipt, receipt_raw)
+        if proof is not None:
+            binding = {"schema": inputs.INDEX_SCHEMA, "receipt_sha256": proof["build_origin"]["raw_receipt_sha256"],
+                       "build_snapshot": proof["build_origin"]["snapshot"],
+                       "checkout_snapshot": proof["launch_binding"]["checkout_snapshot"],
+                       "manifest_sha256": proof["capture"]["manifest_sha256"]}
+            raw = b._canonical({"manifest": json.loads(raw), "git_index": binding})
     sys.stdout.buffer.write(raw)
     sys.stdout.buffer.write(b"\n")
 finally:
-    shutil.rmtree(root, ignore_errors=False)
+    # A previous interrupted probe or another writer's output is never scratch.
+    if not os.path.samestat(os.fstat(fd), os.stat(token, dir_fd=parent_fd, follow_symlinks=False)):
+        raise RuntimeError("source probe ownership changed")
+    for dirname in os.listdir(fd):
+        if dirname != ".fullmag-live-source":
+            raise RuntimeError("unexpected source probe entry")
+        artifacts = os.open(dirname, flags, dir_fd=fd)
+        names = os.listdir(artifacts)
+        for name in names:
+            info = os.stat(name, dir_fd=artifacts, follow_symlinks=False)
+            if name not in {"manifest.json", "hash-cache.json"} or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+                raise RuntimeError("unexpected source probe artifact")
+        for name in names:
+            os.unlink(name, dir_fd=artifacts)
+        os.close(artifacts)
+        os.rmdir(dirname, dir_fd=fd)
+    os.close(fd)
+    os.rmdir(token, dir_fd=parent_fd)
+    os.close(parent_fd)
 '''
 BACKEND_DOCUMENTS_SCRIPT = r'''
 import hashlib
@@ -147,39 +194,76 @@ print(json.dumps({
     "api_binary_sha256": digest_binary("fullmag-api"),
 }, separators=(",", ":")))
 '''
-ATOMIC_WRITE_SCRIPT = r'''
+STAGE_SCRIPT = r'''
 import os
 from pathlib import Path
+import re
+import stat
 import sys
-import tempfile
 
-target = Path(sys.argv[1])
+stage, owner, mode, name = sys.argv[1:]
+if not re.fullmatch("[0-9a-f]{64}", stage) or not re.fullmatch("[0-9a-f]{32}", owner):
+    raise SystemExit("invalid codegen stage identity")
+inputs = {"stdout.raw.json", "codegen-proof.json"}
+outputs = {"openapi-v2.json", "openapi-v2-client.ts", "openapi-v2-types.ts", "openapi-v2-paths.ts"}
 root = Path("/state/development/codegen")
-try:
-    relative = target.relative_to(root)
-except ValueError as error:
-    raise SystemExit("codegen staging path escapes the frontend state volume") from error
-if any(part in {"", ".", ".."} for part in relative.parts):
-    raise SystemExit("codegen staging path contains an unsafe component")
-if target.is_symlink() or (target.exists() and not target.is_file()):
-    raise SystemExit("codegen staging target is not a regular file")
-target.parent.mkdir(parents=True, exist_ok=True)
-data = sys.stdin.buffer.read(64 * 1024 * 1024 + 1)
-if len(data) > 64 * 1024 * 1024:
-    raise SystemExit("codegen staging payload exceeds its bound")
-fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-try:
-    os.fchmod(fd, 0o640)
-    with os.fdopen(fd, "wb", closefd=True) as stream:
+if root.resolve() != root:
+    raise SystemExit("redirected codegen staging root")
+creating = mode == "write" and name == "stdout.raw.json"
+if creating:
+    root.mkdir(exist_ok=True)
+flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+parent = os.open(root, flags)
+if creating:
+    os.mkdir(stage, mode=0o700, dir_fd=parent)
+directory = os.open(stage, flags, dir_fd=parent)
+info = os.fstat(directory)
+marker = f"{stage}:{owner}:{info.st_dev}:{info.st_ino}".encode()
+
+def publish(member, data):
+    fd = os.open(member, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o640, dir_fd=directory)
+    with os.fdopen(fd, "wb") as stream:
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(temporary, target)
-finally:
-    try:
-        os.unlink(temporary)
-    except FileNotFoundError:
-        pass
+    os.fsync(directory)
+
+def read(member, limit):
+    fd = os.open(member, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        data_info = os.fstat(fd)
+        if not stat.S_ISREG(data_info.st_mode) or data_info.st_nlink != 1 or data_info.st_size > limit:
+            raise SystemExit("invalid staging artifact")
+        data = stream.read(limit+1)
+        if len(data) != data_info.st_size:
+            raise SystemExit("staging artifact changed")
+        return data
+
+if creating:
+    publish(".owner", marker)
+elif read(".owner", len(marker)) != marker:
+    raise SystemExit("codegen staging owner changed")
+
+limit = 64 * 1024 * 1024
+if mode == "write" and name in inputs:
+    data = sys.stdin.buffer.read(limit+1)
+    if len(data) > limit:
+        raise SystemExit("codegen staging payload exceeds its bound")
+    publish(name, data)
+elif mode == "read" and name in outputs:
+    sys.stdout.buffer.write(read(name, limit))
+elif mode == "cleanup" and not name:
+    entries = os.listdir(directory)
+    for member in entries:
+        item = os.stat(member, dir_fd=directory, follow_symlinks=False)
+        if member not in inputs | outputs | {".owner"} or not stat.S_ISREG(item.st_mode) or item.st_nlink != 1:
+            raise SystemExit("unrecognized staging data retained")
+    for member in entries:
+        os.unlink(member, dir_fd=directory)
+    os.rmdir(stage, dir_fd=parent)
+    os.fsync(parent)
+else:
+    raise SystemExit("unsupported staging operation")
 '''
 ATOMIC_CONTROL_WRITE_SCRIPT = r'''
 import json
@@ -196,6 +280,8 @@ except ValueError as error:
     raise SystemExit("codegen receipt path escapes the control volume") from error
 if any(part in {"", ".", ".."} for part in relative.parts):
     raise SystemExit("codegen receipt path contains an unsafe component")
+if target.parent.resolve() != target.parent:
+    raise SystemExit("redirected codegen receipt parent")
 if target.is_symlink() or (target.exists() and not target.is_file()):
     raise SystemExit("codegen receipt target is not a regular file")
 target.parent.mkdir(parents=True, exist_ok=True)
@@ -213,17 +299,6 @@ finally:
         os.unlink(temporary)
     except FileNotFoundError:
         pass
-'''
-CLEANUP_SCRIPT = r'''
-from pathlib import Path
-import shutil
-import sys
-
-root = Path("/state/development/codegen") / sys.argv[1]
-if root.is_symlink() or (root.exists() and not root.is_dir()):
-    raise SystemExit("codegen staging root is not a directory")
-if root.exists():
-    shutil.rmtree(root)
 '''
 
 
@@ -328,10 +403,7 @@ def _failure_receipt_document(
 
 
 def _docker_argv(arguments: Sequence[object]) -> list[str]:
-    command = ["docker"]
-    if os.name == "nt":
-        command.extend(("--context", "desktop-linux"))
-    return command + [str(value) for value in arguments]
+    return docker_argv(*(str(value) for value in arguments))
 
 
 def _capture(arguments: Sequence[object], *, timeout: int = 120,
@@ -477,14 +549,14 @@ def _api_openapi_export_arguments(
 
 
 def _inspect(container: str) -> dict[str, Any]:
-    stdout, _ = _capture(("inspect", container), timeout=30, stdout_limit=4 * 1024 * 1024)
+    if not SHA256_RE.fullmatch(container):
+        raise CodegenError("Service inspection requires an immutable full container ID")
     try:
-        value = json.loads(stdout)
-    except json.JSONDecodeError as error:
-        raise CodegenError("Docker inspect returned invalid JSON") from error
-    if not isinstance(value, list) or len(value) != 1 or not isinstance(value[0], dict):
-        raise CodegenError("Docker inspect returned an unexpected document")
-    return value[0]
+        with engine_scope() as binding:
+            document, = inspect_consumers(binding, ids=[container]).documents
+    except (EngineError, ValueError) as error:
+        raise CodegenError(f"Unable to verify service mount identities: {error}") from error
+    return document
 
 
 def _labels(document: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -602,6 +674,7 @@ def _source_mount_matches_selected(value: object, selected: Path) -> bool:
         return False
 
 
+@managed_engine
 def _running_service(
     project: str,
     service: str,
@@ -610,7 +683,7 @@ def _running_service(
     control_namespace: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     stdout, _ = _capture((
-        "ps", "--quiet", "--filter", "status=running",
+        "ps", "--quiet", "--no-trunc", "--filter", "status=running",
         "--filter", f"label=com.docker.compose.project={project}",
         "--filter", f"label=com.docker.compose.service={service}",
     ), timeout=30, stdout_limit=64 * 1024)
@@ -911,14 +984,25 @@ def _validate_backend(receipt: Mapping[str, Any], provenance: Mapping[str, Any],
     }, provenance_sha, binary_sha
 
 
-def _probe_source(container: str, token: str) -> tuple[dict[str, Any], str]:
-    stdout, _ = _exec(container, ("/usr/local/bin/python3", "-c", SOURCE_PROBE_SCRIPT, token),
+def _probe_source(container: str, token: str, *, dev_index=False) -> tuple[dict[str, Any], str]:
+    arguments = ("--dev-index",) if dev_index else ()
+    stdout, _ = _exec(container, ("/usr/local/bin/python3", "-c", SOURCE_PROBE_SCRIPT, token, *arguments),
                       timeout=600, stdout_limit=MAX_OPENAPI_BYTES, stderr_limit=MAX_TOOL_OUTPUT_BYTES)
     document = _read_json_bytes(stdout, "live source identity probe", MAX_OPENAPI_BYTES)
+    binding = None
+    if dev_index and set(document) == {"manifest", "git_index"}:
+        binding = document["git_index"]
+        document = document["manifest"]
+        if not isinstance(binding, dict) or not isinstance(document, dict):
+            raise CodegenError("invalid DEV Git index probe")
+    if "git_index" in document:
+        raise CodegenError("unexpected Git index evidence inside the live manifest")
     if document.get("schema") != "fullmag.docker-backend-live-source.v1":
         raise CodegenError("live source probe returned an unsupported schema")
     if not isinstance(document.get("native_source_identity"), dict):
         raise CodegenError("live source probe has no native source identity")
+    if binding is not None:
+        document["git_index"] = binding
     return document, _sha256(stdout)
 
 
@@ -937,6 +1021,19 @@ def _source_matches(probe: Mapping[str, Any], backend: Mapping[str, Any]) -> boo
         and probe.get("source_snapshot_sha256") == backend["snapshot"]
         and dict(native) == backend["native"]
     )
+
+
+def _dev_source_matches(probe, backend, receipt_sha):
+    """Reserve staged-source compatibility for ordinary DEV readers."""
+    if "git_index" not in probe:
+        return _source_matches(probe, backend)
+    manifest = dict(probe)
+    binding = manifest.pop("git_index")
+    return (backend["worktree_state"] == "dirty" and probe.get("resolved_commit") == backend["commit"]
+            and probe["native_source_identity"].get("source_snapshot_dirty") is True
+            and binding == {"schema": "fullmag.dev-git-index.v1", "receipt_sha256": receipt_sha,
+                            "build_snapshot": backend["snapshot"], "checkout_snapshot": probe["source_snapshot_sha256"],
+                            "manifest_sha256": _sha256(_canonical_json(manifest))})
 
 
 def _frontend_source_digest(source: Path) -> tuple[str, dict[str, str]]:
@@ -961,9 +1058,8 @@ def _frontend_source_digest(source: Path) -> tuple[str, dict[str, str]]:
     return _sha256(_canonical_json(files)), files
 
 
-def _stage_file(frontend: str, stage: str, name: str, data: bytes) -> None:
-    path = f"/state/development/codegen/{stage}/{name}"
-    _exec(frontend, ("/usr/local/bin/python3", "-c", ATOMIC_WRITE_SCRIPT, path),
+def _stage_file(frontend: str, stage: str, owner: str, name: str, data: bytes) -> None:
+    _exec(frontend, ("/usr/local/bin/python3", "-c", STAGE_SCRIPT, stage, owner, "write", name),
           timeout=120, input_bytes=data, stdout_limit=64 * 1024)
 
 
@@ -972,7 +1068,8 @@ def _stage_path(stage: str, name: str) -> str:
 
 
 def _run_frontend(frontend: str, arguments: Sequence[str], *, timeout: int = 600,
-                  stdout_limit: int = MAX_TOOL_OUTPUT_BYTES) -> tuple[bytes, bytes]:
+                  stdout_limit: int = MAX_TOOL_OUTPUT_BYTES,
+                  confirm_exit: bool = False) -> tuple[bytes, bytes]:
     environment = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": "/state/development",
@@ -983,32 +1080,58 @@ def _run_frontend(frontend: str, arguments: Sequence[str], *, timeout: int = 600
         "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
         "TMPDIR": "/tmp",
     }
-    return _exec(frontend, arguments, timeout=timeout, stdout_limit=stdout_limit,
-                 stderr_limit=MAX_TOOL_OUTPUT_BYTES, workdir="/state/development/workspace",
-                 environment=environment)
+    if confirm_exit:
+        from docker_qa_target import EXIT_WITNESS
+        nonce = uuid4().hex
+        arguments = ("/bin/sh", "-c", EXIT_WITNESS, "qa", nonce, *arguments)
+    try:
+        stdout, stderr = _exec(frontend, arguments, timeout=timeout, stdout_limit=stdout_limit,
+                               stderr_limit=MAX_TOOL_OUTPUT_BYTES, workdir="/state/development/workspace",
+                               environment=environment)
+        if not confirm_exit:
+            return stdout, stderr
+        code = 0
+    except CodegenError as error:
+        if not confirm_exit or error.reconciliation_required:
+            raise
+        stdout, stderr, code = error.stdout, error.stderr, error.exit_code
+    marker = f"\nFULLMAG_QA_EXIT={nonce}:{code}\n".encode()
+    if not stderr.endswith(marker):
+        raise CodegenError("Frontend command lost its guest exit record", reconciliation_required=True,
+                           stdout=stdout, stderr=stderr)
+    stderr = stderr[:-len(marker)]
+    if code != 0:
+        message = (stderr or stdout).decode("utf-8", "replace").strip()
+        raise CodegenError(message or f"Frontend command failed ({code})",
+                           stdout=stdout, stderr=stderr, exit_code=code)
+    return stdout, stderr
 
 
-def _read_stage(frontend: str, stage: str, name: str, limit: int) -> bytes:
-    stdout, _ = _exec(frontend, ("/bin/cat", _stage_path(stage, name)), timeout=120,
+def _read_stage(frontend: str, stage: str, owner: str, name: str, limit: int) -> bytes:
+    stdout, _ = _exec(frontend, ("/usr/local/bin/python3", "-c", STAGE_SCRIPT, stage, owner, "read", name), timeout=120,
                       stdout_limit=limit)
     if not stdout:
         raise CodegenError(f"frontend generator produced an empty {name}")
     return stdout
 
 
-def _cleanup_stage(frontend: str, stage: str) -> None:
-    _exec(frontend, ("/usr/local/bin/python3", "-c", CLEANUP_SCRIPT, stage), timeout=120,
+def _cleanup_stage(frontend: str, stage: str, owner: str) -> None:
+    _exec(frontend, ("/usr/local/bin/python3", "-c", STAGE_SCRIPT, stage, owner, "cleanup", ""), timeout=120,
           stdout_limit=64 * 1024)
 
 
 def _output_baseline(source: Path, names: Sequence[str]) -> dict[str, str | None]:
+    from fullmag_storage import is_link
     target_root = source / "apps/control-room/src/kernel/api/generated"
-    if target_root.is_symlink() or not target_root.is_dir():
+    if (set(names) != set(OUTPUT_NAMES) or target_root.resolve() != target_root
+            or any(is_link(item) for item in (target_root, *target_root.parents))
+            or not target_root.is_dir()):
         raise CodegenError("generated frontend directory is not a real directory")
     baseline: dict[str, str | None] = {}
     for name in names:
         path = target_root / name
-        if path.is_symlink() or (path.exists() and not path.is_file()):
+        if is_link(path) or (path.exists() and (not path.is_file() or path.lstat().st_nlink != 1
+                                              or path.lstat().st_size > MAX_GENERATED_BYTES)):
             raise CodegenError(f"generated output is unsafe: {name}")
         baseline[name] = _sha256(path.read_bytes()) if path.exists() else None
     return baseline
@@ -1016,12 +1139,7 @@ def _output_baseline(source: Path, names: Sequence[str]) -> dict[str, str | None
 
 def _publish_outputs(source: Path, outputs: Mapping[str, bytes], before: Mapping[str, str | None]) -> dict[str, str]:
     target_root = source / "apps/control-room/src/kernel/api/generated"
-    current: dict[str, str | None] = {}
-    for name in outputs:
-        path = target_root / name
-        if path.is_symlink() or (path.exists() and not path.is_file()):
-            raise CodegenError(f"generated output is unsafe: {name}")
-        current[name] = _sha256(path.read_bytes()) if path.exists() else None
+    current = _output_baseline(source, tuple(outputs))
     if current != dict(before):
         raise CodegenError("generated source files changed while codegen was running")
     temporary: list[tuple[Path, Path]] = []
@@ -1039,6 +1157,8 @@ def _publish_outputs(source: Path, outputs: Mapping[str, bytes], before: Mapping
                 stream.flush()
                 os.fsync(stream.fileno())
         published: dict[str, str] = {}
+        if _output_baseline(source, tuple(outputs)) != current:
+            raise CodegenError("generated source files changed while codegen was running")
         for temporary_name, destination in temporary:
             os.replace(temporary_name, destination)
             if destination.is_symlink() or not destination.is_file():
@@ -1104,9 +1224,11 @@ def _build_proof(project: str, backend_id: str, frontend_id: str,
         "stderr_sha256": _sha256(stderr),
         "stderr_bytes": len(stderr),
         "source_probe_live_manifest_sha256": source_probe.get("live_manifest_sha256"),
+        **({"git_index": source_probe["git_index"]} if "git_index" in source_probe else {}),
     }
 
 
+@managed_engine
 def run(repo_root: Path, source_root: Path | None) -> int:
     started = time.monotonic()
     selected, identity = _select_checkout(repo_root, source_root)
@@ -1114,6 +1236,7 @@ def run(repo_root: Path, source_root: Path | None) -> int:
     backend_id: str | None = None
     frontend_id: str | None = None
     stage: str | None = None
+    owner = uuid4().hex
     stage_ready = False
     cleanup_attempted = False
     cleanup_state = "not_started"
@@ -1135,18 +1258,17 @@ def run(repo_root: Path, source_root: Path | None) -> int:
             project, backend_document, frontend_document, control_namespace
         )
         frontend_input_digest, frontend_inputs = _frontend_source_digest(selected)
-        output_names = ("openapi-v2.json", "openapi-v2-types.ts", "openapi-v2-client.ts", "openapi-v2-paths.ts")
-        baseline = _output_baseline(selected, output_names)
+        baseline = _output_baseline(selected, OUTPUT_NAMES)
         stage = hashlib.sha256(f"{project}:{backend_id}:{frontend_id}:{time.time_ns()}".encode()).hexdigest()
         # The stage id is intentionally ephemeral and is always cleaned after
         # generation.  It must not enter the durable deterministic receipt key.
         cleanup_state = "pending"
         phase = "source-probe-before"
-        probe_before, _ = _probe_source(backend_id, stage[:32])
+        probe_before, _ = _probe_source(backend_id, stage[:32], dev_index=True)
         phase = "backend-provenance"
         receipt, provenance, receipt_sha, provenance_and_binary = _backend_documents(backend_id)
         backend, provenance_sha, binary_sha = _validate_backend(receipt, provenance, receipt_sha, provenance_and_binary)
-        if not _source_matches(probe_before, backend):
+        if not _dev_source_matches(probe_before, backend, receipt_sha):
             raise CodegenError("backend package is stale relative to the mounted source")
         phase = "openapi-export"
         raw, api_stderr = _exec(backend_id, _api_openapi_export_arguments(),
@@ -1157,10 +1279,10 @@ def run(repo_root: Path, source_root: Path | None) -> int:
             raise CodegenError("backend OpenAPI export identity differs from its receipt")
         proof = _build_proof(project, backend_id, frontend_id, probe_before, backend,
                              receipt_sha, provenance_sha, binary_sha, raw, api_stderr)
-        stage_ready = True
         phase = "stage-backend-output"
-        _stage_file(frontend_id, stage, "stdout.raw.json", raw)
-        _stage_file(frontend_id, stage, "codegen-proof.json", _canonical_json(proof))
+        _stage_file(frontend_id, stage, owner, "stdout.raw.json", raw)
+        stage_ready = True
+        _stage_file(frontend_id, stage, owner, "codegen-proof.json", _canonical_json(proof))
         node = "/usr/local/bin/node"
         generate_openapi = "/state/development/workspace/apps/control-room/scripts/generate-openapi-v2.mjs"
         generate_client = "/state/development/workspace/apps/control-room/scripts/generate-v2-client.mjs"
@@ -1185,25 +1307,28 @@ def run(repo_root: Path, source_root: Path | None) -> int:
                                     "--output", normalized, "--expected-commit", backend["commit"],
                                     "--expected-snapshot", backend["snapshot"], "--expected-source-digest",
                                     backend["source_digest"], "--direct-compose-receipt", _stage_path(stage, "codegen-proof.json")),
-                      timeout=180)
+                      timeout=180, confirm_exit=True)
         _run_frontend(frontend_id, (node, generate_client, "--input", normalized, "--output-dir",
-                                    f"/state/development/codegen/{stage}"), timeout=180)
+                                    f"/state/development/codegen/{stage}"), timeout=180, confirm_exit=True)
         type_output = _stage_path(stage, "openapi-v2-types.ts")
         _run_frontend(frontend_id, ("/usr/local/bin/pnpm", "--dir", "/state/development/workspace/apps/control-room",
                                     "exec", "openapi-typescript", normalized, "--output", type_output,
-                                    "--empty-objects-unknown"), timeout=600)
-        normalized_bytes = _read_stage(frontend_id, stage, "openapi-v2.json", MAX_OPENAPI_BYTES)
-        types_bytes = _read_stage(frontend_id, stage, "openapi-v2-types.ts", MAX_GENERATED_BYTES)
-        client_bytes = _read_stage(frontend_id, stage, "openapi-v2-client.ts", MAX_GENERATED_BYTES)
-        paths_bytes = _read_stage(frontend_id, stage, "openapi-v2-paths.ts", MAX_GENERATED_BYTES)
+                                    "--empty-objects-unknown"), timeout=600, confirm_exit=True)
+        normalized_bytes = _read_stage(frontend_id, stage, owner, "openapi-v2.json", MAX_OPENAPI_BYTES)
+        types_bytes = _read_stage(frontend_id, stage, owner, "openapi-v2-types.ts", MAX_GENERATED_BYTES)
+        client_bytes = _read_stage(frontend_id, stage, owner, "openapi-v2-client.ts", MAX_GENERATED_BYTES)
+        paths_bytes = _read_stage(frontend_id, stage, owner, "openapi-v2-paths.ts", MAX_GENERATED_BYTES)
         normalized_document = _read_json_bytes(normalized_bytes, "normalized OpenAPI", MAX_OPENAPI_BYTES)
         normalized_identity = normalized_document.get("x-fullmag-build-identity")
         if not isinstance(normalized_identity, Mapping) or normalized_identity.get("git_commit") != "generated-artifact":
             raise CodegenError("normalized OpenAPI identity was not canonicalized")
         phase = "source-probe-after"
-        probe_after, _ = _probe_source(backend_id, hashlib.sha256((stage + "-after").encode()).hexdigest()[:32])
+        probe_after, _ = _probe_source(backend_id, hashlib.sha256((stage + "-after").encode()).hexdigest()[:32],
+                                       dev_index=True)
         frontend_after_digest, frontend_after = _frontend_source_digest(selected)
-        if not _source_matches(probe_after, backend) or frontend_after_digest != frontend_input_digest or frontend_after != frontend_inputs:
+        if (not _dev_source_matches(probe_after, backend, receipt_sha)
+                or probe_after["native_source_identity"] != probe_before["native_source_identity"]
+                or frontend_after_digest != frontend_input_digest or frontend_after != frontend_inputs):
             raise CodegenError("source identity changed during OpenAPI codegen")
         outputs = {
             "openapi-v2.json": normalized_bytes,
@@ -1213,7 +1338,7 @@ def run(repo_root: Path, source_root: Path | None) -> int:
         }
         phase = "staging-cleanup"
         cleanup_attempted = True
-        _cleanup_stage(frontend_id, stage)
+        _cleanup_stage(frontend_id, stage, owner)
         stage_ready = False
         cleanup_state = "confirmed"
         phase = "final-service-and-volume-revalidation"
@@ -1279,7 +1404,7 @@ def run(repo_root: Path, source_root: Path | None) -> int:
             elif not cleanup_attempted:
                 cleanup_attempted = True
                 try:
-                    _cleanup_stage(frontend_id, stage)
+                    _cleanup_stage(frontend_id, stage, owner)
                     stage_ready = False
                     cleanup_state = "confirmed"
                 except Exception as cleanup_error:  # noqa: BLE001 - preserve original failure

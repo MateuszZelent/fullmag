@@ -1,3 +1,4 @@
+import type { ResourceStatus } from "@/kernel/resources/resourceTypes";
 import { DATA_FIELD_VECTOR_PATH } from "@/kernel/api/apiPaths";
 import type { DecodedFdmRegionMembership } from "@/kernel/api/codecs";
 import type {
@@ -722,6 +723,20 @@ export function resolveAirboxFieldCarrierIdentity({
   return uniquePartIds.length === 1 && uniquePartIds[0]
     ? { scopeId: uniquePartIds[0], scopeKind: "airbox" }
     : null;
+}
+
+/** A model revision can exist before a solver mesh has been published. */
+export function femMeshReadinessLabel(
+  status: ResourceStatus,
+  hasManifest: boolean,
+  meshRevision: string | number | null | undefined,
+): string {
+  if (status === "error") return "Unavailable";
+  if (status === "ready" && hasManifest) return "Ready";
+  if (status === "idle" || status === "ready" || meshRevision === 0 || meshRevision === "0") {
+    return "Not published";
+  }
+  return "Loading";
 }
 
 export function resolveObjectVisualizationLane(

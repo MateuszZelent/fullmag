@@ -1310,6 +1310,85 @@ mod tests {
                 crate::script_stage_contract::ScriptExecutionStage {ir:second,default_until_seconds:Some(1e-12),entrypoint_kind:"flat_run".into(),action:None},
             ]}
     }
+    fn texture_monitor_for_stage(stage_id: &str, magnet_name: &str) -> fullmag_ir::OutputIR {
+        serde_json::from_value(json!({
+            "kind": "texture_monitor", "monitor_id": format!("textures-{stage_id}"),
+            "name": format!("textures-{stage_id}"), "stage_id": stage_id,
+            "object_id": magnet_name, "every_s": 1e-13, "support": {"plane": "xy"},
+            "storage_policy": "tracks", "texture_family": "auto", "analysis_device": "cpu"
+        })).unwrap()
+    }
+
+    fn texture_pipeline_config() -> ScriptExecutionConfig {
+        // This is an authored pipeline before expansion. The physical fixture
+        // represents an already active second stage with its own drive.
+        let mut config = physical_config();
+        config.stages.clear();
+        config.ir = fullmag_ir::ProblemIR::bootstrap_example();
+        config
+    }
+
+    #[test]
+    fn texture_monitor_authored_run_survives_relax_and_distinct_execution_ids() {
+        let mut config = texture_pipeline_config();
+        let magnet = config.ir.magnets[0].name.clone();
+        config.ir.study.sampling_mut().outputs.push(texture_monitor_for_stage("propagate", &magnet));
+        config.ir.study.sampling_mut().outputs.push(texture_monitor_for_stage("later", &magnet));
+        config.study_pipeline = Some(serde_json::from_value(json!({
+            "version": "study_pipeline.v1", "nodes": [
+                {"node_kind":"primitive","id":"relax","label":"Relax","stage_kind":"relax","payload":{}},
+                {"node_kind":"primitive","id":"propagate","label":"Propagate","stage_kind":"run","payload":{"until_seconds":1e-12}},
+                {"node_kind":"primitive","id":"later","label":"Later","stage_kind":"run","payload":{"until_seconds":1e-12}}
+            ]
+        })).unwrap());
+        let compiled = compile_physical(config).unwrap();
+        assert_eq!(compiled.study.steps.len(), 3);
+        for (index, expected) in [None, Some("propagate"), Some("later")].into_iter().enumerate() {
+            let problem = compiled.catalog.entries()[index].problem();
+            let monitors: Vec<_> = problem.study.sampling().outputs.iter().filter_map(|output| {
+                if let fullmag_ir::OutputIR::TextureMonitor(monitor) = output { monitor.stage_id.as_deref() } else { None }
+            }).collect();
+            assert_eq!(monitors, expected.into_iter().collect::<Vec<_>>());
+            if let Some(authored) = expected {
+                assert_ne!(compiled.study.steps[index].step_id, authored);
+                assert_eq!(problem.problem_meta.runtime_metadata["active_stage_id"], authored);
+            }
+        }
+        let lowered = fullmag_plan::lower_study_plan_with_catalog(&compiled.study, &compiled.catalog).unwrap();
+        assert_eq!(lowered.steps.len(), 3);
+        validate_accepted_script_pipeline_source(&compiled.study, &compiled.catalog, &compiled.source_bytes).unwrap();
+    }
+
+    #[test]
+    fn texture_monitor_single_explicit_run_keeps_authored_target() {
+        let mut config = physical_config();
+        config.stages.truncate(1);
+        let nodes = &mut config.study_pipeline.as_mut().unwrap().nodes;
+        nodes.truncate(1);
+        let magnet = config.stages[0].ir.magnets[0].name.clone();
+        config.stages[0].ir.study.sampling_mut().outputs.push(texture_monitor_for_stage("first", &magnet));
+        let compiled = compile_physical(config).unwrap();
+        assert_eq!(compiled.study.steps.len(), 1);
+        assert!(fullmag_plan::lower_study_plan_with_catalog(&compiled.study, &compiled.catalog).is_ok());
+    }
+
+    #[test]
+    fn texture_monitor_rejects_missing_or_relax_authored_pipeline_target() {
+        for target in ["missing", "relax"] {
+            let mut config = texture_pipeline_config();
+            let magnet = config.ir.magnets[0].name.clone();
+            config.ir.study.sampling_mut().outputs.push(texture_monitor_for_stage(target, &magnet));
+            config.study_pipeline = Some(serde_json::from_value(json!({
+                "version": "study_pipeline.v1", "nodes": [
+                    {"node_kind":"primitive","id":"relax","label":"Relax","stage_kind":"relax","payload":{}},
+                    {"node_kind":"primitive","id":"run","label":"Run","stage_kind":"run","payload":{"until_seconds":1e-12}}
+                ]
+            })).unwrap());
+            let error = compile_physical(config).err().expect("invalid monitor target must be rejected");
+            assert!(format!("{error:#}").contains("missing or non-Run"), "{error:#}");
+        }
+    }
+
     fn physical_profile()->ExecutionProfileIR {
         ExecutionProfileIR {profile_id:"physical".into(),version:"v1".into(),defaults:fullmag_ir::ExecutionRequestPatchIR {
             backend:fullmag_ir::FieldPatch::Value(fullmag_ir::BackendTarget::Fdm),device:fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionDevice::Cpu),

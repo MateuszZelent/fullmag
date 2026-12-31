@@ -53,8 +53,15 @@ function normalizeRuntimeState(value: unknown): string | null {
  *
  * `preparing_model`: the backend reported `accepted_preparation_pending`; the
  * Compute gate stays held until preparation is published.
+ *
+ * `compute_accepted`: a current command in this session has passed admission.
+ * The solver can still be waiting for preparation or resources.
  */
-export type RuntimeUserSolvePhase = "awaiting_user_solve" | "preparing_model";
+export type RuntimeUserSolvePhase =
+  | "awaiting_user_solve"
+  | "preparing_model"
+  | "compute_accepted"
+  | "checking_compute";
 
 export const AWAITING_USER_SOLVE_LABEL = "Model ready — waiting for Compute";
 export const PREPARING_MODEL_LABEL = "Preparing model";
@@ -111,6 +118,8 @@ export function resolveRuntimeUserSolvePhase({
 export function formatRuntimeUserSolvePhaseLabel(
   phase: RuntimeUserSolvePhase,
 ): string {
+  if (phase === "checking_compute") return "Checking Compute status";
+  if (phase === "compute_accepted") return "Compute accepted";
   return phase === "preparing_model"
     ? PREPARING_MODEL_LABEL
     : AWAITING_USER_SOLVE_LABEL;
