@@ -57,6 +57,9 @@ fn oversized_reply(status: StatusCode) -> ApiError {
 
 // Do not return an upstream error body (validation errors can contain input).
 fn rejected(status: StatusCode, body: &[u8]) -> ApiError {
+    if !status.is_client_error() && !status.is_server_error() {
+        return invalid_reply();
+    }
     let value = serde_json::from_slice::<Value>(body).ok();
     let code = value
         .as_ref()
@@ -85,11 +88,6 @@ fn rejected(status: StatusCode, body: &[u8]) -> ApiError {
         _ => "MicroLab could not confirm the operation. Check the existing runner before retrying.",
     };
     let message = code.map_or_else(|| reason.to_string(), |c| format!("{reason} ({c})"));
-    let status = if status.is_client_error() || status.is_server_error() {
-        status
-    } else {
-        StatusCode::BAD_GATEWAY
-    };
     ApiError::with_status_and_code(status, code.unwrap_or("runner_request_failed"), message)
 }
 
@@ -233,6 +231,7 @@ mod tests {
     fn rejects_html_accepted_and_never_echoes_upstream_input() {
         let err = rejected(StatusCode::ACCEPTED, b"<html>not an allocation</html>");
         assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(err.code.as_deref(), Some("runner_invalid_reply"));
         let err = rejected(
             StatusCode::UNPROCESSABLE_ENTITY,
             br#"{"detail":[{"input":"private-model"}]}"#,
