@@ -1,0 +1,67 @@
+## FullMag Discourse standalone container configuration (rendered from app.standalone.yml.tmpl)
+## Intended for a dedicated Linux VM behind Cloudflare Proxy (SSL/TLS mode: Full (strict))
+## Place Cloudflare Origin CA certificate and private key on the host at:
+##   /var/discourse/shared/standalone/ssl/ssl.crt
+##   /var/discourse/shared/standalone/ssl/ssl.key
+## OpenID Connect (ORCID) is bundled in Discourse core — do NOT clone legacy discourse-openid-connect.
+
+templates:
+  - "templates/postgres.template.yml"
+  - "templates/redis.template.yml"
+  - "templates/web.template.yml"
+  - "templates/web.ratelimited.template.yml"
+  - "templates/web.ssl.template.yml"
+  - "templates/cloudflare.template.yml"
+
+expose:
+  - "80:80"
+  - "443:443"
+
+params:
+  db_default_text_search_config: "pg_catalog.english"
+  db_shared_buffers: "__DISCOURSE_DB_SHARED_BUFFERS__"
+
+env:
+  LC_ALL: en_US.UTF-8
+  LANG: en_US.UTF-8
+  LANGUAGE: en_US.UTF-8
+  DISCOURSE_DEFAULT_LOCALE: en
+  DISCOURSE_FORCE_HTTPS: true
+  UNICORN_WORKERS: "__DISCOURSE_UNICORN_WORKERS__"
+
+  DISCOURSE_HOSTNAME: "__DISCOURSE_HOSTNAME__"
+  DISCOURSE_DEVELOPER_EMAILS: "__DISCOURSE_DEVELOPER_EMAILS__"
+
+  DISCOURSE_SMTP_ADDRESS: "__DISCOURSE_SMTP_ADDRESS__"
+  DISCOURSE_SMTP_PORT: "__DISCOURSE_SMTP_PORT__"
+  DISCOURSE_SMTP_USER_NAME: "__DISCOURSE_SMTP_USER_NAME__"
+  DISCOURSE_SMTP_PASSWORD: "__DISCOURSE_SMTP_PASSWORD__"
+  DISCOURSE_SMTP_ENABLE_START_TLS: "__DISCOURSE_SMTP_ENABLE_START_TLS__"
+  DISCOURSE_SMTP_DOMAIN: "__DISCOURSE_SMTP_DOMAIN__"
+  DISCOURSE_NOTIFICATION_EMAIL: "__DISCOURSE_NOTIFICATION_EMAIL__"
+
+volumes:
+  - volume:
+      host: /var/discourse/shared/standalone
+      guest: /shared
+  - volume:
+      host: /var/discourse/shared/standalone/log/var-log
+      guest: /var/log
+  - volume:
+      host: "__FULLMAG_FORUM_HOST_DIR__"
+      guest: /shared/fullmag
+
+hooks:
+  after_code:
+    - exec:
+        cd: $home/plugins
+        cmd:
+          - git clone https://github.com/discourse/docker_manager.git
+          - git clone https://github.com/discourse/discourse-math.git
+          - git clone https://github.com/discourse/discourse-solved.git
+__OPTIONAL_PLUGINS_BLOCK__
+          - rm -rf $home/plugins/discourse-fullmag-orcid
+          - cp -r /shared/fullmag/plugins/discourse-fullmag-orcid $home/plugins/discourse-fullmag-orcid
+
+run:
+  - exec: echo "End of FullMag standalone Discourse build commands"

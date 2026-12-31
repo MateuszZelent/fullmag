@@ -1,0 +1,69 @@
+:root {
+  --font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+  --heading-font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+}
+
+.fm-ecosystem-bar {
+  background: var(--header_background);
+  border-bottom: 1px solid var(--primary-low);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+.fm-ecosystem-bar__inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-height: 36px;
+  padding-block: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.fm-ecosystem-bar__brand {
+  font-weight: 680;
+  letter-spacing: -0.03em;
+  color: var(--primary);
+  text-decoration: none;
+}
+
+.fm-ecosystem-bar__links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 1.1rem;
+}
+
+.fm-ecosystem-bar__links a {
+  color: var(--primary-high);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.fm-ecosystem-bar__links a:hover,
+.fm-ecosystem-bar__links a:focus-visible {
+  color: var(--tertiary);
+  text-decoration: underline;
+  text-underline-offset: 0.25em;
+}
+
+/* Match FullMag website button and card restraint */
+.btn-primary {
+  border-radius: 9px;
+}
+
+.d-header {
+  box-shadow: none;
+  border-bottom: 1px solid var(--primary-low);
+}
+
+/* Highlight scientific code blocks and display math cleanly */
+.cooked pre code {
+  border-radius: 8px;
+  font-size: 0.87rem;
+}
+
+.cooked .math-container {
+  overflow-x: auto;
+  padding-block: 0.25rem;
+}

@@ -18,6 +18,8 @@ apps/desktop/src-tauri/gen/
 !.agents/**/*.md
 !.github/**/*.md
 !testlab/**/*.md
+!forum/*.md
+!forum/**/*.md
 *.zip
 *.patch
 !patches/**/*.patch

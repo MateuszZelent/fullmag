@@ -1,0 +1,149 @@
+# frozen_string_literal: true
+
+# Idempotent Discourse provisioning script for FullMag Forum.
+# Run inside the running Discourse container:
+#   docker exec -e ORCID_CLIENT_ID=... -e ORCID_CLIENT_SECRET=... app \
+#     su discourse -c 'bundle exec rails runner /shared/fullmag/scripts/provision.rb'
+
+require "json"
+
+MANIFEST_PATH = ENV.fetch("FULLMAG_FORUM_MANIFEST", "/shared/fullmag/config/forum-manifest.json")
+
+def env_bool(name, default: false)
+  raw = ENV[name]
+  return default if raw.nil? || raw.strip.empty?
+
+  case raw.strip.downcase
+  when "1", "true", "yes", "on" then true
+  when "0", "false", "no", "off" then false
+  else
+    raise ArgumentError, "Invalid boolean for #{name}: #{raw.inspect}"
+  end
+end
+
+def require_env!(name)
+  value = ENV[name].to_s.strip
+  if value.empty? || value.downcase.include?("change-me")
+    raise ArgumentError, "Required environment variable #{name} is missing or still a placeholder"
+  end
+
+  value
+end
+
+def set_if_defined(key, value)
+  if SiteSetting.respond_to?("#{key}=")
+    SiteSetting.public_send("#{key}=", value)
+    puts "[setting] #{key} = #{key.to_s.include?('secret') ? '<redacted>' : value.inspect}"
+  else
+    warn "[skip] SiteSetting #{key} is not defined in this Discourse build"
+  end
+end
+
+manifest = JSON.parse(File.read(MANIFEST_PATH))
+orcid_cfg = manifest.fetch("orcid")
+auth_cfg = manifest.fetch("auth_policy")
+
+orcid_env = ENV.fetch("ORCID_ENV", "production").strip.downcase
+unless %w[production sandbox].include?(orcid_env)
+  raise ArgumentError, "ORCID_ENV must be 'production' or 'sandbox', got #{orcid_env.inspect}"
+end
+
+orcid_client_id = require_env!("ORCID_CLIENT_ID")
+orcid_client_secret = require_env!("ORCID_CLIENT_SECRET")
+discovery_url =
+  if orcid_env == "sandbox"
+    orcid_cfg.fetch("sandbox_discovery_url")
+  else
+    orcid_cfg.fetch("production_discovery_url")
+  end
+
+# 1. Core branding, legal links, and public-read policy
+set_if_defined(:title, "FullMag Community Forum")
+set_if_defined(:site_description, "Computational micromagnetics forum for ORCID-verified researchers: tutorials, Q&A, ideas, and publications.")
+set_if_defined(:contact_email, "mateusz.zelent@amu.edu.pl")
+set_if_defined(:contact_url, manifest.fetch("website_url"))
+set_if_defined(:privacy_policy_url, manifest.fetch("privacy_url"))
+set_if_defined(:tos_url, manifest.fetch("tos_url"))
+set_if_defined(:force_https, true)
+set_if_defined(:login_required, auth_cfg.fetch("login_required"))
+set_if_defined(:allow_new_registrations, auth_cfg.fetch("allow_new_registrations"))
+set_if_defined(:must_approve_users, auth_cfg.fetch("must_approve_users"))
+
+# 2. Enforce ORCID-only OpenID Connect authentication
+set_if_defined(:enable_local_logins, auth_cfg.fetch("enable_local_logins"))
+set_if_defined(:enable_local_logins_via_email, auth_cfg.fetch("enable_local_logins_via_email"))
+set_if_defined(:enable_google_oauth2_logins, false)
+set_if_defined(:enable_github_logins, false)
+set_if_defined(:enable_facebook_logins, false)
+set_if_defined(:enable_twitter_logins, false)
+set_if_defined(:enable_discord_logins, false)
+
+set_if_defined(:openid_connect_enabled, true)
+set_if_defined(:openid_connect_discovery_document, discovery_url)
+set_if_defined(:openid_connect_client_id, orcid_client_id)
+set_if_defined(:openid_connect_client_secret, orcid_client_secret)
+set_if_defined(:openid_connect_authorize_scope, orcid_cfg.fetch("authorize_scope"))
+set_if_defined(:openid_connect_token_scope, orcid_cfg.fetch("token_scope"))
+set_if_defined(:openid_connect_match_by_email, orcid_cfg.fetch("match_by_email"))
+set_if_defined(:openid_connect_allow_association_change, orcid_cfg.fetch("allow_association_change"))
+set_if_defined(:openid_connect_overrides_email, orcid_cfg.fetch("overrides_email"))
+set_if_defined(:openid_connect_claims, "")
+set_if_defined(:fullmag_orcid_enabled, true)
+set_if_defined(:fullmag_orcid_sandbox_mode, orcid_env == "sandbox")
+
+# Ensure read-only ORCID custom user field exists
+if defined?(::FullmagOrcid) && ::FullmagOrcid.respond_to?(:ensure_user_field!)
+  field = ::FullmagOrcid.ensure_user_field!
+  puts "[orcid] Ensured read-only UserField ##{field.id} (#{field.name})"
+end
+
+# 3. Scientific formatting & solved Q&A plugins
+set_if_defined(:discourse_math_enabled, true)
+set_if_defined(:discourse_math_provider, "katex")
+set_if_defined(:discourse_math_enable_accessibility, true)
+set_if_defined(:solved_enabled, true)
+set_if_defined(:default_code_lang, "python")
+set_if_defined(:highlighted_languages, "python|cpp|rust|bash|yaml|json|toml|glsl|cmake")
+
+# 4. Provision canonical categories idempotently
+system_user = Discourse.system_user
+manifest.fetch("categories").each do |spec|
+  slug = spec.fetch("slug")
+  category = Category.find_by(slug: slug)
+  if category.nil?
+    category = Category.new(
+      name: spec.fetch("name"),
+      slug: slug,
+      user: system_user
+    )
+  end
+
+  category.name = spec.fetch("name")
+  category.color = spec.fetch("color")
+  category.text_color = spec.fetch("text_color")
+  category.position = spec.fetch("position")
+  category.description = spec.fetch("description")
+  category.topic_template = spec.fetch("topic_template", "")
+  category.set_permissions(spec.fetch("permissions"))
+
+  approval_env = spec["require_topic_approval_env"]
+  require_approval = approval_env ? env_bool(approval_env, default: false) : false
+  category.custom_fields["require_topic_approval"] = require_approval
+  category.custom_fields["enable_accepted_answers"] = spec.fetch("allow_accepted_answers", false)
+
+  category.save!
+  category.save_custom_fields(true)
+  puts "[category] #{category.slug} (#{category.name}) approval=#{require_approval} solved=#{spec['allow_accepted_answers']}"
+end
+
+# 5. Optional Discourse Embed allowlist for docs.fullmag.mzelent.pl tutorials
+if env_bool("ENABLE_DOCS_EMBED", default: false)
+  tutorials_category = Category.find_by(slug: "tutorials")
+  host = EmbeddableHost.find_or_initialize_by(host: "docs.fullmag.mzelent.pl")
+  host.allowed_paths = "^/tutorials/.*"
+  host.category_id = tutorials_category&.id
+  host.save!
+  puts "[embed] Enabled EmbeddableHost for docs.fullmag.mzelent.pl (/tutorials/*)"
+end
+
+puts "FullMag Discourse provisioning completed (#{orcid_env} ORCID OIDC)."

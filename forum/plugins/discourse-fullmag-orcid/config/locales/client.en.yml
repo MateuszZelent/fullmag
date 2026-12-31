@@ -1,0 +1,10 @@
+en:
+  js:
+    login:
+      oidc:
+        name: "ORCID"
+        title: "Sign in with ORCID"
+        message: "Authenticate with your ORCID researcher identifier"
+    fullmag_orcid:
+      badge_label: "Verified ORCID profile"
+      profile_link_title: "Open ORCID profile for %{orcid_id}"

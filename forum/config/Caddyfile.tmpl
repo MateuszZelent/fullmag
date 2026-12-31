@@ -1,0 +1,16 @@
+# Host Caddy reverse proxy for forum.fullmag.mzelent.pl
+# Pair with forum/config/app.reverse-proxy.yml.tmpl (templates/web.socketed.template.yml).
+
+forum.fullmag.mzelent.pl {
+    # If behind Cloudflare Proxy (SSL/TLS: Full (strict)), supply Origin CA cert/key:
+    tls /etc/ssl/fullmag-forum/ssl.crt /etc/ssl/fullmag-forum/ssl.key
+
+    encode zstd gzip
+
+    reverse_proxy unix//var/discourse/shared/standalone/nginx.http.sock {
+        header_up Host {http.request.host}
+        header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+        header_up X-Forwarded-Proto https
+        flush_interval -1
+    }
+}

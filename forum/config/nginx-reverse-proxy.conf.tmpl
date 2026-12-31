@@ -1,0 +1,64 @@
+# Host Nginx reverse proxy for forum.fullmag.mzelent.pl behind Cloudflare Proxy (SSL/TLS: Full (strict))
+# Pair with forum/config/app.reverse-proxy.yml.tmpl (templates/web.socketed.template.yml).
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name forum.fullmag.mzelent.pl;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name forum.fullmag.mzelent.pl;
+
+    # Cloudflare Origin CA certificate (or Let's Encrypt fullchain + privkey)
+    ssl_certificate     /etc/ssl/fullmag-forum/ssl.crt;
+    ssl_certificate_key /etc/ssl/fullmag-forum/ssl.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    # Allow scientific figures, logs, and small archive uploads up to 25 MB
+    client_max_body_size 25m;
+
+    # Preserve visitor IP from Cloudflare (keep ranges synced with https://www.cloudflare.com/ips/)
+    real_ip_header CF-Connecting-IP;
+    set_real_ip_from 173.245.48.0/20;
+    set_real_ip_from 103.21.244.0/22;
+    set_real_ip_from 103.22.200.0/22;
+    set_real_ip_from 103.31.4.0/22;
+    set_real_ip_from 141.101.64.0/18;
+    set_real_ip_from 108.162.192.0/18;
+    set_real_ip_from 190.93.240.0/20;
+    set_real_ip_from 188.114.96.0/20;
+    set_real_ip_from 197.234.240.0/22;
+    set_real_ip_from 198.41.128.0/17;
+    set_real_ip_from 162.158.0.0/15;
+    set_real_ip_from 104.16.0.0/13;
+    set_real_ip_from 104.24.0.0/14;
+    set_real_ip_from 172.64.0.0/13;
+    set_real_ip_from 131.0.72.0/22;
+    set_real_ip_from 2400:cb00::/32;
+    set_real_ip_from 2606:4700::/32;
+    set_real_ip_from 2803:f800::/32;
+    set_real_ip_from 2405:b500::/32;
+    set_real_ip_from 2405:8100::/32;
+    set_real_ip_from 2a06:98c0::/29;
+    set_real_ip_from 2c0f:f248::/32;
+
+    location / {
+        proxy_pass http://unix:/var/discourse/shared/standalone/nginx.http.sock:;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+
+        # WebSockets required for Discourse live topic updates and message-bus
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+    }
+}
