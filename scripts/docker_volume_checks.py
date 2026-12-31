@@ -1047,6 +1047,7 @@ MATERIAL_FULL_COMMANDS = (
 
 
 MICROLAB_PROFILE_TESTS = (
+    'src/modules/start/sections/MicroLabCpuMpi.test.tsx',
     'src/kernel/api/ControlRoomApi.microLab.test.ts',
     'src/kernel/remote/microLabModule.test.ts',
     'src/kernel/resources/useMicroLabSession.test.tsx',
@@ -1054,6 +1055,8 @@ MICROLAB_PROFILE_TESTS = (
     'src/modules/start/sections/MicroLabSection.test.tsx',
 )
 MICROLAB_PROFILE_FILES = (
+    'src/kernel/resources/microLabQueue.ts',
+    'src/modules/start/sections/MicroLabCpuMpi.tsx',
     'src/kernel/api/ControlRoomApi.ts',
     'src/kernel/api/apiTypes.ts',
     'src/kernel/remote/microLabModule.ts',
@@ -1255,7 +1258,7 @@ def main():
     parser.add_argument('--offline', action='store_true', help='Run interpreted checks in a private group helper when backend is stopped')
     parser.add_argument('--initial-attempt', help='Pinned pre-service development attempt for offline checks')
     parser.add_argument('--modules', nargs='+', help='Explicit unittest modules (offline mode only)')
-    parser.add_argument('--scope', choices=(*woodpile_backend_checks, 'frontend-woodpile', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'), default='all')
+    parser.add_argument('--scope', choices=(*woodpile_backend_checks, 'frontend-woodpile', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'), default='all')
     args = parser.parse_args()
     if args.initial_attempt is not None and not args.offline:
         raise BuildControlError('--initial-attempt requires --offline')
@@ -1277,7 +1280,7 @@ def main():
     helper = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper)
     control.prepare()
-    if args.scope in (*woodpile_backend_checks, 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
+    if args.scope in (*woodpile_backend_checks, 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
         from docker_authoring_contract_checks import run
         return run(control, selected, identity, scope=args.scope)
     if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):

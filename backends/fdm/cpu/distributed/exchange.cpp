@@ -64,6 +64,13 @@ double harmonic(double a, double b) {
 }
 }
 
+struct ExchangeOperator::Workspace {
+    detail::Halo halo;
+    std::vector<Vec3> out;
+};
+
+ExchangeOperator::~ExchangeOperator() = default;
+
 ExchangeOperator::ExchangeOperator(GridPartition part, const std::vector<CellMaterial>& material,
                                    MPI_Comm comm)
     : part_(std::move(part)), comm_(comm) {
@@ -92,23 +99,24 @@ ExchangeOperator::ExchangeOperator(GridPartition part, const std::vector<CellMat
         throw std::invalid_argument("inconsistent grid plan across MPI ranks");
 
     std::vector<Vec3> encoded;
-    detail::Halo halo;
     try {
+        workspace_ = std::make_unique<Workspace>();
+        workspace_->out.resize(material.size());
         material_ = material;
         weights_.resize(material.size());
         encoded.resize(material.size());
         for (std::size_t i = 0; i < material.size(); ++i)
             encoded[i] = {material[i].a, material[i].ms, material[i].active ? 1.0 : 0.0};
-        valid = detail::prepare_halo(part_, encoded, halo);
+        valid = detail::prepare_halo(part_, encoded, workspace_->halo);
     } catch (const std::exception&) { valid = false; }
     if (!fullmag::mpi::all_ok(comm_, valid))
         throw std::runtime_error("cannot allocate material halo on an MPI rank");
-    detail::begin_halo(part_, encoded, comm_, 901, halo);
-    detail::finish_halo(comm_, halo);
+    detail::begin_halo(part_, encoded, comm_, 901, workspace_->halo);
+    detail::finish_halo(comm_, workspace_->halo);
     valid = true;
     for (std::size_t i = 0; i < material.size(); ++i) {
         for (int d = 0; d < 6; ++d) {
-            const Vec3* nb = neighbor(part_, encoded, halo, i, d);
+            const Vec3* nb = neighbor(part_, encoded, workspace_->halo, i, d);
             double w = 0.0;
             if (material[i].active && material[i].ms > 0.0 && nb && (*nb)[2] > 0.0 && (*nb)[1] > 0.0) {
                 const double h = part_.plan.spacing[static_cast<std::size_t>(d / 2)];
@@ -133,12 +141,11 @@ bool ExchangeOperator::apply(const std::vector<Vec3>& m, std::uint64_t stage,
     checked(comm_, MPI_Allreduce(&stage, &hi, 1, MPI_UINT64_T, MPI_MAX, comm_));
     if (lo != hi) return false;
 
-    detail::Halo halo;
-    std::vector<Vec3> out;
-    try {
-        out.resize(m.size());
-        valid = detail::prepare_halo(part_, m, halo);
-    } catch (const std::exception&) { valid = false; }
+    auto& halo = workspace_->halo;
+    auto& out = workspace_->out;
+    std::fill(out.begin(), out.end(), Vec3{});
+    halo.sent_bytes = 0;
+    valid = detail::prepare_halo(part_, m, halo);
     if (!fullmag::mpi::all_ok(comm_, valid)) return false;
     detail::begin_halo(part_, m, comm_, 911, halo);
 
@@ -175,7 +182,10 @@ bool ExchangeOperator::apply(const std::vector<Vec3>& m, std::uint64_t stage,
     next.owned_cells = m.size();
     next.sent_bytes = halo.sent_bytes;
     for (const auto& face : halo.recv) next.ghost_cells += face.size();
-    field.swap(out);
+    bool output_ok = true;
+    try { field.resize(out.size()); } catch (const std::exception&) { output_ok = false; }
+    if (!fullmag::mpi::all_ok(comm_, output_ok)) return false;
+    std::copy(out.begin(), out.end(), field.begin());
     local_energy = energy;
     metrics = next;
     return true;
@@ -190,20 +200,19 @@ bool ExchangeOperator::apply_zeeman(const std::vector<Vec3>& m, const Vec3& exte
     checked(comm_, MPI_Allreduce(external.data(), lo, 3, MPI_DOUBLE, MPI_MIN, comm_));
     checked(comm_, MPI_Allreduce(external.data(), hi, 3, MPI_DOUBLE, MPI_MAX, comm_));
     for (int c = 0; c < 3; ++c) if (lo[c] != hi[c]) return false;
-    std::vector<Vec3> out;
-    try { out.resize(m.size()); } catch (const std::exception&) { valid = false; }
-    if (!fullmag::mpi::all_ok(comm_, valid)) return false;
     const double volume = part_.plan.spacing[0] * part_.plan.spacing[1] * part_.plan.spacing[2];
     double energy = 0.0;
     for (std::size_t i = 0; i < m.size(); ++i) {
         if (!material_[i].active || material_[i].ms == 0.0) continue;
-        out[i] = external;
         for (int c = 0; c < 3; ++c)
             energy -= mu0 * material_[i].ms * volume * m[i][c] * external[c];
     }
     valid = std::isfinite(energy);
     if (!fullmag::mpi::all_ok(comm_, valid)) return false;
-    field.swap(out);
+    try { field.resize(m.size()); } catch (const std::exception&) { valid = false; }
+    if (!fullmag::mpi::all_ok(comm_, valid)) return false;
+    for (std::size_t i = 0; i < m.size(); ++i)
+        field[i] = material_[i].active && material_[i].ms > 0.0 ? external : Vec3{};
     local_energy = energy;
     return true;
 }

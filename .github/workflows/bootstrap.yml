@@ -28,6 +28,7 @@ on:
           - accepted-control-cpu
           - floquet-source-moments
           - native-modal
+          - fdm-cpu-mpi
           - native-receipt
           - floquet-modal-slepc
           - generic-modal-slepc
@@ -40,6 +41,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  fdm-cpu-mpi-contract:
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') || inputs.contract_scope == 'fdm-cpu-mpi' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install CPU MPI and double-precision FFTW
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openmpi-bin libopenmpi-dev libfftw3-dev libfftw3-mpi-dev
+      - name: Verify exchange-only and distributed LLG configurations
+        run: |
+          python3 -B -m unittest scripts.test_run_cpu_mpi_dev_contract -v
+          python3 -B scripts/ci/run_fdm_cpu_mpi_contract.py
+
   native-modal-cabi-contract:
     if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') || inputs.contract_scope == 'native-modal' }}
     timeout-minutes: 15
@@ -762,6 +782,7 @@ jobs:
       - python-contracts
       - fdm-relaxation-qualification
       - native-modal-cabi-contract
+      - fdm-cpu-mpi-contract
       - api-hygiene-rg13
       - inspector-actions-browser-smoke
       - python-live-client-contracts

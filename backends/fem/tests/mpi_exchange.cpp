@@ -13,6 +13,10 @@
 #include <cstring>
 #include <vector>
 
+bool run_poisson_contract(MPI_Comm comm, bool air_rank, bool reject);
+bool run_llg_contract(MPI_Comm comm, bool air_rank, bool reject, bool with_demag, int mode);
+bool run_adaptive_contract(MPI_Comm comm, bool air_rank, int mode);
+
 namespace {
 constexpr double mu0 = 4.0e-7 * 3.14159265358979323846;
 
@@ -191,27 +195,56 @@ bool run(MPI_Comm comm, bool permuted, bool air) {
     ok = exchange.apply(comm, plus, unused, ep, error) && ok;
     ok = exchange.apply(comm, minus, unused, em, error) && ok;
     ok = ok && close((ep-em)/(2*eps), serial_derivative, 2e-8, 1e-21);
-    return fullmag::mpi::all_ok(comm, ok);
+    if (!fullmag::mpi::all_ok(comm, ok)) return false;
+    // A changed mesh invalidates the previously assembled exchange operator.
+    spaces.mesh().UniformRefinement();
+    const bool stale_accepted = exchange.apply(comm, m, invalid_h, energy, error);
+    return fullmag::mpi::all_ok(comm, !stale_accepted);
 }
 } // namespace
 
 int main(int argc, char **argv) {
-    const bool air = argc == 2 && std::strcmp(argv[1], "--air-only-rank") == 0;
+    const bool adaptive = argc == 2 && std::strncmp(argv[1], "--rk45", 6) == 0;
+    const bool adaptive_air = adaptive && std::strcmp(argv[1], "--rk45-air-only-rank") == 0;
+    const bool adaptive_endpoint = adaptive && std::strcmp(argv[1], "--rk45-endpoint-failure") == 0;
+    const int adaptive_mode = adaptive && std::strcmp(argv[1], "--rk45-retry") == 0 ? 1 :
+        adaptive && std::strcmp(argv[1], "--rk45-collective-reject") == 0 ? 2 :
+        adaptive_endpoint ? 3 : 0;
+    const bool adaptive_valid = adaptive_air || adaptive_mode != 0 ||
+        (adaptive && std::strcmp(argv[1], "--rk45-accept") == 0);
+    const bool llg = !adaptive && argc == 2 && std::strncmp(argv[1], "--rk4", 5) == 0;
+    const bool demag = llg && std::strncmp(argv[1], "--rk4-demag", 11) == 0;
+    const bool llg_air = llg && (std::strcmp(argv[1], "--rk4-air-only-rank") == 0 ||
+        std::strcmp(argv[1], "--rk4-demag-air-only-rank") == 0);
+    const bool llg_reject = llg && (std::strcmp(argv[1], "--rk4-collective-reject") == 0 ||
+        std::strcmp(argv[1], "--rk4-demag-collective-reject") == 0);
+    const int llg_mode = llg && std::strcmp(argv[1], "--rk4-100-steps") == 0 ? 1 :
+        llg && std::strcmp(argv[1], "--rk4-uniform-precession") == 0 ? 2 : 0;
+    const bool llg_valid = llg_air || llg_reject || llg_mode != 0 ||
+        (llg && (std::strcmp(argv[1], "--rk4") == 0 || std::strcmp(argv[1], "--rk4-demag") == 0));
+    const bool poisson = argc == 2 && std::strncmp(argv[1], "--poisson-", 10) == 0;
+    const bool poisson_air = poisson && std::strcmp(argv[1], "--poisson-air-only-rank") == 0;
+    const bool poisson_reject = poisson && std::strcmp(argv[1], "--poisson-collective-reject") == 0;
+    const bool poisson_valid = poisson_air || poisson_reject ||
+        (poisson && std::strcmp(argv[1], "--poisson-dirichlet") == 0);
+    const bool air = adaptive_air || adaptive_endpoint || llg_air || poisson_air || (argc == 2 && std::strcmp(argv[1], "--air-only-rank") == 0);
     const bool permuted = argc == 2 && std::strcmp(argv[1], "--permuted-element-ids") == 0;
     const fullmag_cpu_mpi_desc_v1 desc{1, air ? 3u : 2u};
     fullmag_cpu_mpi_handle handle = 0;
     fullmag_cpu_mpi_info_v1 info{};
     if (fullmag_cpu_mpi_open_v1(&desc, &handle, &info) != FULLMAG_MPI_OK) return 2;
     const auto comm = fullmag::mpi::communicator(handle);
-    const bool valid = argc == 2 && (air || permuted ||
+    const bool valid = argc == 2 && (adaptive_valid || llg_valid || poisson_valid || air || permuted ||
         std::strcmp(argv[1], "--shared-vertex-exchange") == 0);
     bool ok = fullmag::mpi::all_ok(comm, valid);
     if (ok) {
         mfem::Hypre::Init();
-        ok = run(comm, permuted, air);
+        ok = adaptive ? run_adaptive_contract(comm, air, adaptive_mode) :
+            llg ? run_llg_contract(comm, llg_air, llg_reject, demag, llg_mode) :
+            poisson ? run_poisson_contract(comm, poisson_air, poisson_reject) : run(comm, permuted, air);
         mfem::Hypre::Finalize();
     }
     ok = fullmag::mpi::all_ok(comm, ok);
-    if (info.rank == 0) std::fprintf(stderr, "FEM MPI exchange: %s\n", ok ? "PASS" : "FAIL");
+    if (info.rank == 0) std::fprintf(stderr, "FEM MPI contract: %s\n", ok ? "PASS" : "FAIL");
     return fullmag_cpu_mpi_close_v1(handle) == FULLMAG_MPI_OK && ok ? 0 : 1;
 }
