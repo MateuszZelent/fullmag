@@ -121,8 +121,8 @@ class Fixture:
     def verify(self, i, *, running=True):
         return self.verify_document(i, self.inspect("container", self.members[i]["id"]), running=running)
 
-    def verify_document(self, i, row, *, running):
-        item = self.members[i]
+    def verify_document(self, i, row, *, running, pin=None):
+        item = self.members[i] if pin is None else pin
         require(row["Id"] == item["id"] and row["Config"]["Labels"][OWNER] == self.nonce
                 and row["Config"]["Labels"]["com.docker.compose.project"] == item["name"]
                 and row["Config"]["Labels"].get("com.docker.compose.service") == "probe"
@@ -153,11 +153,14 @@ class Fixture:
                       "--no-build", "--pull", "never", "--no-recreate", data=json.dumps(spec).encode())
         except RuntimeError:
             if name in self.call("ps", "-a", "--format", "{{.Names}}").splitlines():
-                row = self.inspect("container", name)
-                if (row["Config"]["Labels"].get(OWNER) == self.nonce and
-                        row["Config"]["Labels"].get("com.docker.compose.project") == name
-                        and row["State"]["Status"] in {"created", "exited", "configured"}):
-                    self.call("rm", row["Id"])
+                original = self.inspect("container", name)
+                cid = original["Id"]
+                require(re.fullmatch(r"[a-f0-9]{64}", cid), "ambiguous failed probe ID")
+                row = self.inspect("container", cid)
+                pin = dict(name=name, id=cid, start=original["State"]["StartedAt"], image=image)
+                self.verify_document(i, row, running=False, pin=pin)
+                if row["State"]["Status"] in {"created", "exited", "configured"}:
+                    self.call("rm", cid)
             raise
         row = self.inspect("container", name)
         item = dict(name=name, id=row["Id"], start=row["State"]["StartedAt"], image=image)

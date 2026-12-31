@@ -89,6 +89,29 @@ class EngineFixture(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Rootless Podman and WSL use Linux UID and socket paths")
 class EngineInventoryTests(EngineFixture):
+    def test_probe_create_failure_does_not_remove_a_foreign_stopped_service(self):
+        import qualify_podman_storage as qa
+        image = "sha256:" + "a" * 64
+        with engine.engine_scope(self.repo) as pin:
+            probe = qa.Fixture(pin, image, None)
+        name = probe.base + "-0"
+        labels = {qa.OWNER: probe.nonce, **qa.fixture_labels(name, probe.nonce, 0),
+                  "com.docker.compose.project": name, "com.docker.compose.service": "stranger"}
+        row = dict(Id=ID, Config=dict(Labels=labels), State=dict(Running=False, StartedAt="", Status="exited"),
+                   Image=image, Mounts=[], HostConfig=dict(ReadonlyRootfs=True))
+        events = []
+
+        def observed(*args, **kwargs):
+            events.append(args[0])
+            if args[0] == "compose":
+                raise RuntimeError("compose failed")
+            return name
+
+        with patch.object(probe, "volume"), patch.object(probe, "inspect", return_value=row), \
+                patch.object(probe, "call", observed), self.assertRaises(RuntimeError):
+            probe.start(0, image)
+        self.assertNotIn("rm", events)
+
     def test_probe_authority_requires_full_identity_and_exact_mounts(self):
         import qualify_podman_storage as qa
         image = "sha256:" + "a" * 64
