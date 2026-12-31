@@ -114,6 +114,9 @@ pub struct SessionThumbnailUploadResponse {
 pub struct SessionListResource {
     pub schema_version: String,
     pub sessions: Vec<SessionSummaryResource>,
+    /// Opaque incarnation of the empty workspace for portable texture analysis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty_texture_workspace_scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

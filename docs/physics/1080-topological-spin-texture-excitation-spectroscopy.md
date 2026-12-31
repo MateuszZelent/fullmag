@@ -88,6 +88,26 @@ w_m = \frac{\int_{R_{\min}}^{R_{\max}} \lvert c_m(r)\rvert^2\,r\,\mathrm{d}r}{\s
 
 Wartość $\mathbf{1}_{\mathrm{st}} \in \{0, 1\}$ wynosi $1$ dla fali stojącej ($|\mathcal{A}_{\mathrm{rot}}| < \tau_{\mathrm{st}}$), gdy mod jest superpozycją $\pm |m|$. W kanonicznej konwencji czasowej $\exp(+\mathrm{i}\omega t)$ (nota `0700`) fala $\operatorname{Re}[c_m \mathrm{e}^{\mathrm{i}(m\varphi + \omega t)}]$ ma stałą fazę dla $\mathrm{d}\varphi/\mathrm{d}t = -\omega/m$, dlatego (patrząc z $+z$): $m < 0$ odpowiada fali biegnącej przeciwnie do ruchu wskazówek zegara (`CCW`, $\mathcal{A}_{\mathrm{rot}} \to +1$), a $m > 0$ fali zgodnej z ruchem wskazówek zegara (`CW`, $\mathcal{A}_{\mathrm{rot}} \to -1$). Dla danych zapisanych w odwrotnej konwencji $\exp(-\mathrm{i}\omega t)$ (domyślnej w części funkcji `modeDiagnostics.ts`) znak $\mathcal{A}_{\mathrm{rot}}$ jest jawnie odwracany przez jawnie przekazywany parametr `phasorConvention`. Liczba kwantowa $n_r$ jest zliczana jako liczba istotnych zmian znaku / minimów węzłowych funkcji $c_{m^*}(r)$ w $(R_{\min}, R_{\max})$ powyżej domyślnego progu względnego $0.05\max|c_{m^*}(r)|$, a indeks grubościowy $n_z$ odpowiada dominującej kosinusowej składowej $\cos(n_z \pi z / L_z)$.
 
+### 2.3.1. Rekonstrukcja fazowa z zapisanej historii FDM
+
+Zarejestrowana odpowiedź czasowa pozwala wyznaczyć zespolony profil przestrzenny przy wskazanych częstotliwościach. Wspólny model najmniejszych kwadratów zawiera stałą i obie kwadratury każdego tonu. Czas odniesienia jest czasem pierwszej zapisanej klatki. Dla konwencji dodatniego wykładnika obowiązuje
+
+```{math}
+:label: eq-1080-recorded-fdm-phasors
+\mathbf{m}(\mathbf{r},t) \simeq \mathbf{c}_0(\mathbf{r}) +
+\sum_{j=1}^{J} \Re\left[\tilde{\mathbf{m}}_j(\mathbf{r})
+ e^{\mathrm{i}2\pi f_j(t-t_0)}\right],\qquad
+\tilde{\mathbf{m}}_j=\mathbf{a}_j-\mathrm{i}\mathbf{b}_j.
+```
+
+Dla konwencji ujemnego wykładnika fazor zastępuje się jego sprzężeniem zespolonym. Magnetyzacja jest bezwymiarowa, a fazor ma amplitudę szczytową. Nie jest normalizowany do jednostkowej normy przestrzennej. Klasyfikator wyznacza względne wagi harmonicznych z energii profilu. Wybrana klatka dostarcza pola odniesienia i położenia rdzenia, lecz sama nie potwierdza stanu równowagi. Wynik ma źródło `phase_reconstruction`. Odpowiedź wymuszona nie potwierdza istnienia modu własnego ani rozszczepienia dubletu.
+
+Operacja `classify_modes` przyjmuje `parameters.recorded_modes` z polami `frequencies_hz` i `equilibrium_frame_index`. Pierwsze pole zawiera od 1 do 8 unikalnych dodatnich częstotliwości w Hz. Drugie jest indeksem klatki od zera. Przy automatycznym środku `track_id` musi wskazywać rdzeń obecny w tej klatce, a podany `frame_id` musi być zgodny z jej identyfikatorem. Ręczne pole i `rf_diagnostics` nie mogą być łączone z rekonstrukcją. Źródło musi zawierać pełną historię natywnego FDM z potwierdzonymi maską, właścicielem i okresowością. Obsługiwana jest płaszczyzna xy z dodatnią orientacją. Zapisany stan końcowy bez historii nie wystarcza.
+
+Wymagane są fizyczne, rosnące i równomierne znaczniki czasu, co najmniej pięć próbek na okres najwyższej częstotliwości oraz cztery okresy najniższej. Odstęp częstotliwości musi wynosić co najmniej dwukrotność odwrotności długości okna. Sprawdzane są uwarunkowanie, energia sygnału, reszta dopasowania i szacowana moc szumu dla każdego tonu. Oszacowanie szumu zakłada niezależne próbki i nie stanowi testu istotności dla szumu skorelowanego. Limit wynosi 20 000 klatek i 512 MiB szacowanej pamięci roboczej. Dla okresowego FDM wymagany jest jawny pierścień całkowicie wewnątrz siatki, ponieważ interpolator nie zawija współrzędnych przez szew.
+
+Wynik `summary.recorded_modes` przechowuje identyfikatory źródła i klatki, początek czasu, długość okna, rozdzielczość, uwarunkowanie, udział wyjaśnionej zmienności oraz jakości poszczególnych fazorów. Profile nie są przesyłane w JSON. FDM CPU i GPU dostarczają dane w tym samym formacie źródłowym. Ta ścieżka nie rekonstruuje profili FEM.
+
 ### 2.4. Rozszczepienie żyroskopowe dubletów i częstotliwość modu translacyjnego
 
 Hybrydyzacja między żyroskopowym ruchem rdzenia a falami spinowymi azymutalnymi znosi degenerację par przeciwnie krążących modów $(n_r, +|m|)$ i $(n_r, -|m|)$ (Ivanov–Zaspel 2005; Guslienko–Slavin 2008). Definiujemy mierzalne rozszczepienie dubletu $\Delta f_{n_r, m}$ oraz analityczną granicę modu translacyjnego $f_{G_0}$ dla sztywności pułapkującej $\kappa$ i składowej żyrowektora $G_z$:
@@ -159,6 +179,152 @@ b^2(f_1, f_2) = \frac{\left\lvert \left\langle S(f_1)\,S(f_2)\,S^*(f_1 + f_2) \r
 
 Wartość $b^2(f_1, f_2) \approx 1$ wskazuje na ścisłą blokadę fazową trójki częstotliwości, odróżniając ją od nieskorelowanego szumu lub niezależnych pików liniowych. Ponieważ deterministyczne wymuszenie wielotonowe lub nieliniowe harmoniczne wspólnego generatora RF ($H_{\mathrm{drive}}(t)$ zawierające składowe na $f_1, f_2$ i $f_1 + f_2$) również dają wysoką surową bikoherencję bez rzeczywistego rozpadu magnonowego, potwierdzenie kanału 3MS wymaga przejścia ochrony przed wspólnym wymuszeniem (*common-drive false-positive guard*): odrzucenia trójek, w których $f_1$ lub $f_2$ występują bezpośrednio w widmie sygnału wymuszającego $H_{\mathrm{drive}}(t)$ (wysoka koherencja liniowa odpowiedzi z napędem na częstotliwościach potomnych), weryfikacji progu istotności względem zrandomizowanych fazowo sygnałów kontrolnych z korektą na wielokrotne porównania oraz sprawdzenia przestrzennej reguły wyboru $m_0 = m_1 + m_2$ (w przeciwnym razie pik otrzymuje wyłącznie status `phase_coupled_candidate`).
 
+Brak identyfikacji liczb azymutalnych któregokolwiek z trzech modów pozostawia
+$ m_0 = m_1 + m_2 $ niesprawdzone. W takim przypadku wynik pozostaje kandydatem
+ze sprzężeniem fazowym i nie otrzymuje flagi `confirmed_3ms`. Wysoka bikoherencja
+w obecności bezpośrednio wzbudzanych częstotliwości potomnych również nie
+potwierdza rozpadu. W analizie danych wymuszanych należy zachować sygnał napędu
+lub jego częstotliwości oraz sposób wyznaczenia liczb azymutalnych. Brak danych
+napędu, jawnego potwierdzenia symetrii osiowej lub kontroli surogatowej pozostawia
+wynik kandydatem. Parametr `axisymmetric_symmetry_verified` oznacza deklarację
+niezależnej weryfikacji symetrii przestrzennej. Sama bikoherencja i zgodność
+indeksów $m$ nie wykluczają wspólnego wymuszenia.
+
+Publiczny worker traktuje przestrzenne i czasowe tablice przekazane w
+parametrach jako dane operatora. Same identyfikatory źródła nie wiążą tablic
+z wybranym archiwum. Worker zachowuje wynik warunkowej kontroli w
+`conditional_criteria_satisfied`, lecz do czasu niezależnego odczytu i
+powiązania pól oraz napędu ze źródłem nie ustawia `confirmed_3ms`.
+Bezpośrednie wywołanie estymatora przyjmuje dane i deklaracje od wywołującego.
+
+Dla natywnego Zarr FDM opcja `parameters.recorded_3ms` wiąże sygnał
+przestrzenny i napęd z tym samym wybranym źródłem i torem. Worker odczytuje
+magnetyzację i `H_drive` z archiwum, sprawdza właściciela, maskę, geometrię,
+fizyczną oś czasu, identyfikatory klatek i zgodność polaryzacji rdzenia.
+Nie przyjmuje równocześnie ręcznych tablic sygnału, napędu ani identyfikatorów
+dowodów. Skrót napędu jest obliczany z odczytanych wartości.
+
+Wymagane pola `recorded_3ms` to `cell_indices_yx` (4–256 par indeksów
+aktywnej siatki), `readout_weights` (bezwymiarowe wagi wektorowe [N,3]),
+`modes` (1–16 hipotez z `frequency_hz` w Hz, całkowitym `m` i
+bezwymiarowymi tablicami `real`, `imag` o wymiarach [N,3]), `helicity`
+(−1 lub +1) oraz `equilibrium_frame_index` (indeks źródłowy od zera).
+Odczyt jest iloczynem skalarnym pola i wag. Kształty modów są hipotezami
+operatora, które porównuje się ze zmierzonym polem. Lokalna polaryzacja
+kołowa powstaje w bazie stycznej do magnetyzacji referencyjnej. Znak fazy
+odpowiada dodatniej konwencji wykładniczej transformaty odwrotnej FFT.
+Klatka referencyjna nie musi być stanem równowagi.
+
+Obsługiwany jest pełny, nieperiodyczny przekrój xy na kwadratowej siatce
+jednowarstwowej, z maską i właścicielem potwierdzonymi przez źródło.
+Tor musi pokrywać wszystkie klatki z jednolitą fizyczną osią czasu.
+Liczba wartości przestrzennego sygnału nie przekracza miliona, a siatka
+natywna ma najwyżej 100 000 komórek. Napęd musi mieć jeden wzorzec
+przestrzenny w aktywnej warstwie. Brak `H_drive`, różne zegary, geometria,
+wiele wzorców napędu lub stały niezerowy napęd uniemożliwiają ten test.
+
+Kontrola obejmuje obrót maski o 90° i rozrzut składowych cylindrycznych
+pola referencyjnego na próbkowanych pierścieniach. Symetria maski i pola
+nie dowodzi ciągłej symetrii Hamiltonianu. Dlatego nawet dla powiązanego
+źródła worker zachowuje wynik jako warunkowy, a `confirmed_3ms` pozostaje
+fałszywe. `source_binding_verified` dotyczy odczytu danych, a
+`conditional_criteria_satisfied` zakłada symetrię osiową. Pole napędu jest
+tylko jednym kanałem wymuszenia. Inne mechanizmy i przyczynowość wymagają
+niezależnej kontroli.
+
+Opcja `parameters.recorded_readout` wiąże dowolny liniowy odczyt próbki
+z tym samym natywnym archiwum FDM. Wymaga wyłącznie `cell_indices_yx`
+(1–256 unikatowych par indeksów aktywnej warstwy) i `readout_weights`
+(skończone, bezwymiarowe wagi wektorowe [N,3], przynajmniej jedna niezerowa).
+Odczyt jest sumą iloczynów skalarnych magnetyzacji i wag. Obowiązują te same
+ograniczenia liczby wartości, zgodności właściciela, maski, źródła, pełnego
+toru i fizycznego zegara oraz kontroli zapisanego `H_drive` co dla
+`recorded_3ms`. Wybór komórek nie musi być osiowosymetryczny. Rozmiary komórek w osiach
+x i y mogą być różne. Worker nie
+sprawdza kształtów modów ani reguły kątowej i nie wyznacza symetrii próbki.
+Odczyt nie może być łączony z ręcznym sygnałem, dowodami lub `recorded_3ms`.
+Wynik pozostaje kandydatem, a `confirmed_3ms` jest fałszywe.
+`summary.bicoherence_evidence.signal_kind` wskazuje źródło sygnału jako
+`track_x`, `track_y`, `supplied_signal`, `recorded_readout` albo
+`recorded_3ms`. Dla odczytów z archiwum `recorded_source` zawiera
+identyfikator i skrót treści źródła, wybór komórek i dane napędu.
+
+Flaga `confirmed_3ms` oznacza kandydata z potwierdzoną zgodnością
+widmową, przestrzenną i kontrolą napędu. Nie dowodzi przyczynowego
+sprzężenia nieliniowego. Wymaga zgodnych kształtów modów i zmierzonego
+pola przestrzennego, udokumentowanego napędu oraz kontroli surogatowej.
+Zadeklarowane indeksy i zerowy sygnał napędu bez pochodzenia nie wystarczają.
+
+Nakładka stabilności Driven-FRC wymaga zakończonego artefaktu
+`fullmag.floquet_stability.v1` z manifestem i rekordami widma.
+`validate_floquet_stability_data` stosuje tę samą kontrolę mnożników,
+wykładników, błędów i rozdzielczości co `floquet_stability_crossings`.
+Publiczny worker przyjmuje dane w `driven_frc.floquet_artifact` jako
+`manifest` i listę `spectra`. Pole `orbit_identity` wskazuje SHA manifestu
+orbity oraz indeks, częstotliwość, SHA certyfikatu punktu i SHA próbek fazowych
+każdego dopasowanego punktu. Worker sprawdza zgodność z manifestem widma,
+źródłowym etapem i skrótem fizyki. Powiązanie z manifestem orbity i jej
+punktami deklaruje operator. Worker nie odczytuje niezależnie manifestu orbity.
+Dla tej nakładki obsługiwany jest jeden sektor $\mathbf{q}=0$.
+Znak w granicach rozdzielczości pozostaje nierozstrzygnięty. Przejście jest
+przedziałem między kolejnymi rozstrzygniętymi znakami w kolejności kontynuacji.
+Bez artefaktu punkty pozostają niezweryfikowane. Same wartości wzrostu
+w dawnym polu `floquet_overlay` są odrzucane.
+
+
+Dla ważonych próbek przestrzennych obliczamy udział energii projekcji na
+dostarczony mod. Sumowanie obejmuje zaakceptowane segmenty tego samego
+pomiaru, a sygnał skalarny musi odpowiadać wskazanemu odczytowi pola.
+
+```{math}
+:label: eq-1080-3ms-spatial-overlap
+\eta = \frac{\sum_j |\sum_i w_i\mathbf{u}_i^*\cdot\mathbf{v}_{ji}|^2}
+{(\sum_i w_i|\mathbf{u}_i|^2)(\sum_{j,i}w_i|\mathbf{v}_{ji}|^2)}.
+```
+
+Wymagany udział wynosi co najmniej 0,90 dla każdego z trzech modów.
+Dla symetrii osiowej rzutujemy kształt na lokalną składową i sprawdzamy
+czystość harmonicznej azymutalnej na pełnych pierścieniach. Brak pokrycia
+pierścienia blokuje potwierdzenie. Dla sieci okresowej sprawdzamy wektor
+falowy modulo wektor sieci odwrotnej z jawną tolerancją w radianach na metr.
+
+```{math}
+:label: eq-1080-3ms-reciprocal
+\left|\mathbf{k}_p-\mathbf{k}_1-\mathbf{k}_2-\mathbf{G}\right|\leq \delta_k.
+```
+
+Dla zadeklarowanego obszaru okresowego sprawdzamy fazę translacji na parach
+punktów o znanych położeniach. Pary muszą odpowiadać całkowitym okresom
+sieci i generować pełną sieć translacji, co wyklucza aliasy superkomórki.
+Sprawdzamy osobno zespolony profil
+modu i zmierzone współczynniki Fouriera pola. Konwencja czasowa współczynników
+jest dodatnia, a faza przestrzenna ma znak dodatni. Błąd jest maksimum
+względnego niedopasowania po parach. Dla pola sumowanie po segmentach
+poprzedza wyznaczenie błędu. Pary o zerowej amplitudzie nie potwierdzają fazy.
+
+```{math}
+:label: eq-1080-bloch-pair-error
+\epsilon_{\mathrm B} = \max_{(i,j)} \frac{\left\|\|\mathbf{u}_j -
+\mathrm{e}^{\mathrm{i}\mathbf{k}_{\mathrm B}\cdot\mathbf{R}_{ij}}\mathbf{u}_i\right\|\|}
+{\sqrt{(\|\|\mathbf{u}_i\|\|^2+\|\|\mathbf{u}_j\|\|^2)/2}}.
+```
+
+Wektory translacji są różnicami współrzędnych wskazanych punktów w metrach.
+`positions_m`, `translation_pairs` oraz `bloch_relative_tolerance` przekazuje
+się łącznie w `mode_evidence`. Tolerancja jest bezwymiarowa, dodatnia i nie
+większa niż 0,1. To kryterium zgodności numerycznej, bez interpretacji jako
+niepewność pomiarowa. `periodic_symmetry_verified` wymaga jawnego potwierdzenia
+okresowości badanego obszaru. Dla defektu lub niepełnego pokrycia nie wolno
+zakładać symetrii całej próbki. Bez tych danych wynik pozostaje kandydatem.
+`window` i `rng_seed` wybierają okno Welcha i ziarno kontroli surogatowej
+także w workerze.
+
+Wektory Blocha pochodzą z identyfikowanego rozwiązania modalnego. Zgodność
+wektorów i kształtów nie wyznacza elementu macierzowego oddziaływania.
+Brak danych o napędzie pozostawia pik kandydatem fazowym. Dane napędu
+zmierzonego muszą zawierać zmienny sygnał, a kontrola wyłączonego napędu
+wymaga zerowego zarejestrowanego sygnału i identyfikatora źródła.
+
 ---
 
 (symbols-and-si-units)=
@@ -166,6 +332,15 @@ Wartość $b^2(f_1, f_2) \approx 1$ wskazuje na ścisłą blokadę fazową trój
 
 | Symbol | Znaczenie | Jednostka SI |
 |---|---|---|
+| $\mathbf{m}(\mathbf{r},t)$ | Zapisana bezwymiarowa magnetyzacja zależna od położenia i czasu | $1$ |
+| $\mathbf{c}_0$ | Stała składowa dopasowania czasowego | $1$ |
+| $\mathbf{a}_j$ | Współczynnik kosinusowy tonu | $1$ |
+| $\mathbf{b}_j$ | Współczynnik sinusowy tonu | $1$ |
+| $\tilde{\mathbf{m}}_j$ | Zespolony fazor tonu o amplitudzie szczytowej | $1$ |
+| $f_j$ | Częstotliwość tonu rekonstrukcji | $\mathrm{Hz}$ |
+| $t_0$ | Czas pierwszej zapisanej klatki | $\mathrm{s}$ |
+| $J$ | Liczba tonów wspólnego dopasowania | $1$ |
+| $j$ | Indeks tonu rekonstrukcji | $1$ |
 | $\mathbf{m}_0$ | Statyczny znormalizowany wektor magnetyzacji równowagi | $1$ |
 | $\mathbf{r}$ | Trójwymiarowy wektor położenia | $\mathrm{m}$ |
 | $x$ | Współrzędna kartezjańska w płaszczyźnie próbki | $\mathrm{m}$ |
@@ -254,6 +429,20 @@ Wartość $b^2(f_1, f_2) \approx 1$ wskazuje na ścisłą blokadę fazową trój
 | $m_2$ | Liczba azymutalna drugiego modu potomnego | $1$ |
 | $S$ | Krótkoczasowe widmo Fouriera w estymatorze bikoherencji | $1$ |
 | $b^2$ | Znormalizowana bikoherencja trójmagnonowa | $1$ |
+| $\eta$ | Ważony udział projekcji przestrzennej | $1$ |
+| $w_i$ | Względna waga kwadratury | $1$ |
+| $\mathbf{u}_i$ | Zespolony kształt modu | $1$ |
+| $\mathbf{v}_{ji}$ | Zespolone pole widmowe segmentu | $1$ |
+| $\mathbf{k}_p$ | Wektor falowy modu p | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf{k}_1$ | Wektor falowy modu 1 | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf{k}_2$ | Wektor falowy modu 2 | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf{G}$ | Wektor sieci odwrotnej | $\mathrm{rad\,m^{-1}}$ |
+| $\delta_k$ | Tolerancja wektora falowego | $\mathrm{rad\,m^{-1}}$ |
+| $\epsilon_{\mathrm B}$ | Maksymalny względny błąd fazy translacji | $1$ |
+| $\mathbf{u}_i$ | Zespolony wektor w pierwszym punkcie pary | $1$ |
+| $\mathbf{u}_j$ | Zespolony wektor w drugim punkcie pary | $1$ |
+| $\mathbf{k}_{\mathrm B}$ | Wektor falowy Blocha | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf{R}_{ij}$ | Translacja między punktami pary | $\mathrm{m}$ |
 
 ---
 
@@ -359,6 +548,8 @@ planned_analysis_config = {
 | `TopologicalModeConfig.projection` | `str` | `"tangent_psi"` | $1$ | `"tangent_psi"` lub `"mz"` | Wybór pola projekcji na bazę harmonicznych cylindrycznych | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.topological_modes.projection` |
 | `TopologicalModeConfig.aperture_radius_m` | `float` | `16.0e-9` | $\mathrm{m}$ | `aperture_radius_m > 0.0` | Promień apertury lokalizacji rdzeniowej i energii rdzenia | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.topological_modes.aperture_radius_m` |
 | `ThieleFitConfig.window_samples` | `int` | `11` | $1$ | Nieparzysta liczba `>= 5` | Szerokość okna Savitzky–Golay do estymacji prędkości i przyspieszenia | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.thiele_fit.window_samples` |
+| `compute_three_magnon_bicoherence.mode_evidence` | `Mapping` lub `None` | `None` | $1$ | Zgodność wymiarów, skończoność danych i jawne pochodzenie | Zmierzony odczyt pola, kształty modów i dane symetrii | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.bicoherence_3ms.mode_evidence` |
+| `compute_three_magnon_bicoherence.drive_evidence` | `Mapping` lub `None` | `None` | $1$ | Zgodność wymiarów, skończoność danych i jawne pochodzenie | Pochodzenie i stan zarejestrowanego napędu | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.bicoherence_3ms.drive_evidence` |
 | `BicoherenceConfig.segment_samples` | `int` | `256` | $1$ | `segment_samples >= 32` | Długość segmentu Welcha dla estymatora bikoherencji 3MS | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.bicoherence_3ms.segment_samples` |
 | `PptxReportConfig.theme` | `str` | `"publication_light"` | $1$ | `"publication_light"` lub `"presentation_dark"` | Motyw kolorystyczny slajdów OOXML 16:9 | Platform-neutral OOXML | `postprocess_only:analysis.reports.pptx.theme` |
 
@@ -417,6 +608,20 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 (validation)=
 ## 10. Strategia walidacji numerycznej i testów
 
+W diagnostyce odpowiedzi na słaby impuls w warstwie 96 × 96 × 3 nm
+porównujemy kontrolę bez napędu i wymuszenia wzdłuż $x$ oraz $y$. Wszystkie
+trzy przebiegi muszą mieć ten sam współczynnik międzyfazowego DMI. Pierwsza
+kontrola przy $D = 3{,}0$ mJ/m² utraciła skyrmion, więc nie wyznaczamy z niej
+podatności. Oddzielny zestaw przy $D = 3{,}65$ mJ/m² podlega tym samym testom
+ładunku, dryfu tła, uwarunkowania macierzy wymuszeń i zaniku odpowiedzi.
+Dla 1 i 0,5 mT mierzymy każdą trójkę niezależnie. Częstotliwości,
+które przeszły kontrolę obu serii, porównujemy za pomocą ilorazu normy
+Frobeniusa różnicy zespolonych tensorów podatności i większej z ich norm.
+Przy nierozróżnialnej od zera odpowiedzi iloraz pozostaje nieokreślony.
+Próg 10% jest konfigurowalnym kryterium tego porównania. Dwie amplitudy nie
+wystarczą do potwierdzenia liniowości w całym zakresie pól.
+Przebieg wymuszony nie jest obliczeniem wartości własnych.
+
 1. **Testy analityczne syntetycznych tekstur:** weryfikacja dokładnych wartości $(Q, W, P, C, \gamma_{\mathrm{hel}})$ dla vorteksu ($P=\pm 1, C=\pm 1$), skyrmionu Néela ($\gamma_{\mathrm{hel}}=0, \pi$), skyrmionu Blocha ($\gamma_{\mathrm{hel}}=\pm\pi/2$), antyskyrmionu ($W=-1$) oraz skyrmionium ($Q \approx 0$).
 2. **Testy czystości i ortogonalności klasyfikatora $(n_r, m, n_z)$:** syntetyczne mody Bessela $J_m(\alpha_{m, n_r} r / R)\mathrm{e}^{\mathrm{i}m\varphi}\cos(n_z \pi z / L_z)$ na regularnej siatce FDM oraz niestrukturalnej siatce dysku FEM (oczekiwana czystość $\Pi_m > 0.99$, dokładne rozpoznanie `CCW`, `CW` oraz fali stojącej przy $|\mathcal{A}_{\mathrm{rot}}| < 0.05$).
 3. **Test hybrydyzacji:** równa superpozycja modów $m=1$ i $m=2$ musi zostać oznaczona statusem `hybrid_unclassified` z jawnym udziałem $w_1 \approx 0.5, w_2 \approx 0.5$.
@@ -471,6 +676,15 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 | `packages/fullmag-py/src/fullmag/analysis/spatial_fft.py` | `compute_core_local_energy` | Całka lokalnej energii w ruchomej aperturze rdzenia | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `solve_conservative_orbit` | Referencyjny korektor okresowych orbit nieliniowych | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Detekcja zmian znaku wykładników Floqueta | Istnieje |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `validate_floquet_stability_data` | Wspólna kontrola certyfikatów widma i przejść | Postprocessing |
+| `packages/fullmag-py/tests/test_texture_recorded_3ms_readout.py` | `test_recorded_readout_uses_selected_cells_without_symmetry_claim` | Regresja odczytu bez deklaracji symetrii | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `recorded_readout_evidence` | Odczyt liniowy bez kontroli symetrii i kształtów modów | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `_recorded_fields` | Wspólna kontrola źródła, toru, maski i zegara pól | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `recorded_3ms_evidence` | Powiązanie sygnału i napędu z natywnym archiwum FDM | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `_read_drive` | Kontrola zapisanego napędu i jego zegara | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `_sampled_symmetry` | Kontrola symetrii próbki i maski | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `execute_texture_analysis_job` | Odróżnia warunkową kontrolę 3MS od potwierdzenia pochodzenia danych | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `_driven_frc_analysis` | Powiązanie punktów Driven-FRC z widmem Floqueta | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Próg parametryczny par 3- i 4-magnonowych | Istnieje |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_eigenmodes` | Publiczny etap liniowej analizy modalnej | Istnieje |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_frequency_response` | Publiczny etap wymuszonej odpowiedzi częstotliwościowej | Istnieje |
@@ -484,9 +698,13 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 | `apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts` | `function computeSymplecticInnerProduct` | Iloczyn symplektyczny Kreina dla modów LLG | Istnieje |
 | `apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts` | `function resolveEigenSpectrumContext` | Klasyfikacja kontekstu widma własnego (`k=0`, dyspersja, fixed $k$) | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/topological_modes.py` | `build_local_tangent_basis` | Ciągła sferyczno-stereograficzna baza styczna z maskowaniem biegunów $\theta_0 \in \{0, \pi\}$ | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_fdm_modes.py` | `reconstruct_recorded_fdm_modes` | Wspólna rekonstrukcja fazowa z natywnej historii FDM | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/topological_modes.py` | `classify_topological_modes` | Klasyfikator harmonicznych cylindrycznych $(n_r, m, n_z)$, czystości $\Pi_m$ i dubletów | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures_driven.py` | `compute_circular_dichroism_spectrum` | Dekompozycja helikalna $\chi_\pm''(\omega)$ i magnetyczny dychroizm kołowy $\mathcal{D}_{\mathrm{CD}}(\omega)$ | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/thiele.py` | `fit_thiele_trajectory` | Odwrotne dopasowanie równania Thielego z bramką identyfikowalności skali siły | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py` | `_three_magnon_spatial_evidence` | Kontrola geometrii i fazy zmierzonego pola | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py` | `_primitive_translation_coverage` | Kontrola generowania pełnej sieci translacji | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py` | `_bloch_pair_error` | Kontrola faz translacji profilu i pola | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py` | `compute_three_magnon_bicoherence` | Estymator bikoherencji trójmagnonowej 3MS $b^2(f_1, f_2)$ ze strażnikiem wspólnego napędu | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/pptx_report.py` | `export_topological_excitation_pptx` | Bez-zależnościowy generator prezentacji ECMA-376 OOXML `.pptx` 16:9 | Zaimplementowane |
 | `crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs` | `submit_texture_analysis_job` | Endpoint OpenAPI v2 asynchronicznych zadań analizy tekstur (`202 Accepted`) | Zaimplementowane |

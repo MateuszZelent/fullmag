@@ -16,6 +16,7 @@ from .models import (
     TextureDetectionV1,
     TextureFrameResultV1,
     TextureFrameV1,
+    TextureSupportV1,
     deterministic_id,
     merge_reason_codes,
     primary_quality,
@@ -35,7 +36,7 @@ from .support import (
     SupportTriangulation,
     UnsupportedGeometryError,
     build_fdm_support_triangulation,
-    qualify_support_topology,
+    build_fem_support_triangulation,
 )
 from .periodic import PeriodicDomain2D
 from .topology import (
@@ -47,7 +48,29 @@ from .topology import (
 )
 
 
-def _triangulation_from_frame(frame: TextureFrameV1) -> tuple[SupportTriangulation, NDArray[np.float64], NDArray[np.bool_] | None]:
+class _FdmGeometryCache:
+    """One qualified mesh per tracker. Never retain a frame or magnetic field."""
+
+    def __init__(self) -> None:
+        self._entry: tuple[str, dict[str, Any], SupportTriangulation] | None = None
+
+    def resolve(self, support: TextureSupportV1) -> SupportTriangulation:
+        # Hash the actual mask even if the caller reused a support instance or
+        # supplied a stale frame fingerprint. Metadata also includes all axes.
+        fingerprint = support.space_fingerprint()
+        metadata = support.to_dict()
+        previous = self._entry
+        if previous is not None and previous[0] == fingerprint and previous[1] == metadata:
+            return replace(previous[2], support=support)
+        self._entry = None
+        mesh = build_fdm_support_triangulation(support)
+        self._entry = (fingerprint, metadata, mesh)
+        return mesh
+
+
+def _triangulation_from_frame(
+    frame: TextureFrameV1, geometry: _FdmGeometryCache | None = None,
+) -> tuple[SupportTriangulation, NDArray[np.float64], NDArray[np.bool_] | None]:
     """Extract ``(triangulation, vertex_samples_world, active_vertex_mask)`` from an FDM or FEM frame."""
     sup = frame.support
     if sup.quality == "unsupported_geometry" or frame.magnetization is None:
@@ -68,7 +91,7 @@ def _triangulation_from_frame(frame: TextureFrameV1) -> tuple[SupportTriangulati
             raise UnsupportedGeometryError(
                 f"FDM magnetization shape {mag.shape} does not match (nv, nu, 3)={(nv, nu, 3)}"
             )
-        triang = build_fdm_support_triangulation(sup)
+        triang = geometry.resolve(sup) if geometry is not None else build_fdm_support_triangulation(sup)
         act_mask = sup.active_mask.ravel() if sup.active_mask is not None else None
         return triang, samples, act_mask
 
@@ -86,42 +109,7 @@ def _triangulation_from_frame(frame: TextureFrameV1) -> tuple[SupportTriangulati
             raise UnsupportedGeometryError(
                 f"FEM P1 cut magnetization shape {mag.shape} does not match ({len(verts_uv)}, 3)"
             )
-        qual, b_edges, raw_adj = qualify_support_topology(len(verts_uv), tris)
-        if not qual.is_manifold:
-            raise UnsupportedGeometryError("FEM P1 cut support is non-manifold")
-        corners = verts_uv[tris]
-        areas = 0.5 * np.abs(
-            (corners[:, 1, 0] - corners[:, 0, 0]) * (corners[:, 2, 1] - corners[:, 0, 1])
-            - (corners[:, 1, 1] - corners[:, 0, 1]) * (corners[:, 2, 0] - corners[:, 0, 0])
-        )
-        centroids = np.mean(corners, axis=1)
-        b_vert_set = set(int(x) for x in b_edges.ravel()) if b_edges.size > 0 else set()
-        b_tri_mask = np.array(
-            [
-                (int(tris[t, 0]) in b_vert_set)
-                or (int(tris[t, 1]) in b_vert_set)
-                or (int(tris[t, 2]) in b_vert_set)
-                for t in range(len(tris))
-            ],
-            dtype=bool,
-        )
-        tri_neighbors = tuple(
-            tuple((nb, (0, 0)) for nb in raw_adj[t]) for t in range(len(tris))
-        )
-        triang = SupportTriangulation(
-            support=sup,
-            vertices_uv_m=verts_uv,
-            vertices_xyz_m=verts_xyz,
-            triangles=tris,
-            triangle_corners_uv_m=corners,
-            triangle_areas_m2=areas,
-            triangle_centroids_uv_m=centroids,
-            triangle_neighbors=tri_neighbors,
-            boundary_triangle_mask=b_tri_mask,
-            boundary_edges=b_edges,
-            qualification=qual,
-            periodic_domain=PeriodicDomain2D.from_support(sup),
-        )
+        triang = build_fem_support_triangulation(sup, mag)
         return triang, mag, None
 
     raise UnsupportedGeometryError(f"Unsupported discretization: {sup.discretization!r}")
@@ -135,6 +123,15 @@ def _gather_unwrapped_basin_vertices(
     """Collect unique seam-unwrapped vertex positions and ``m_n`` values across a basin."""
     tris = triangulation.triangles[basin.basin_triangle_indices]  # (M, 3)
     corners = basin.unwrapped_basin_corners_uv_m  # (M, 3, 2)
+    # When each vertex has exactly one local coordinate, the quantized
+    # coordinate in the key cannot distinguish any copies of the same ID.
+    # Preserve first occurrence order, as in the general seam-aware path.
+    if not triangulation.periodic_domain.is_periodic:
+        flat_ids = tris.reshape(-1)
+        if np.array_equal(corners, triangulation.vertices_uv_m[tris]):
+            _, first = np.unique(flat_ids, return_index=True)
+            first.sort()
+            return corners.reshape(-1, 2)[first], unit_m_uvn[flat_ids[first], 2]
     seen: dict[tuple[int, int, int], int] = {}
     uv_list: list[tuple[float, float]] = []
     mn_list: list[float] = []
@@ -185,12 +182,35 @@ def _classify_skyrmion_helicity(helicity_rad: float | None) -> tuple[TextureClas
     return "skyrmion", (1 if helicity_rad > 0.0 else -1)
 
 
+def _qualify_core_candidates(candidates, config):
+    """Select finite-charge basins, with deterministic ties at the core limit."""
+    accepted, rejected = [], []
+    for basin, charge in candidates:
+        if charge is None or not math.isfinite(charge):
+            rejected.append((basin, charge))
+        elif basin.peak_abs_mn < config.min_core_abs_mn or abs(charge) < config.min_local_charge:
+            rejected.append((basin, charge))
+        else:
+            accepted.append((basin, charge))
+    if config.max_cores is not None and len(accepted) > config.max_cores:
+        accepted.sort(key=lambda item: (-abs(item[1]), item[0].peak_uv_m))
+        rejected.extend(accepted[config.max_cores:])
+        accepted = accepted[:config.max_cores]
+    return accepted, rejected
+
+
 def detect_textures(
     frame: TextureFrameV1,
     *,
     config: TextureConfigV1 | None = None,
 ) -> TextureFrameResultV1:
     """Detect, segment, and classify magnetic textures in a single planar/section ``TextureFrameV1``."""
+    return _detect_textures(frame, config=config, geometry=None)
+
+
+def _detect_textures(
+    frame: TextureFrameV1, *, config: TextureConfigV1 | None, geometry: _FdmGeometryCache | None,
+) -> TextureFrameResultV1:
     cfg = config if config is not None else TextureConfigV1()
 
     if "missing_frame" in frame.reason_codes or frame.quality == "missing_frame":
@@ -214,7 +234,7 @@ def detect_textures(
         )
 
     try:
-        triang, raw_samples, act_v_mask = _triangulation_from_frame(frame)
+        triang, raw_samples, act_v_mask = _triangulation_from_frame(frame, geometry)
     except UnsupportedGeometryError:
         codes = merge_reason_codes(frame.reason_codes, "unsupported_geometry")
         return TextureFrameResultV1(
@@ -312,12 +332,17 @@ def detect_textures(
     tris_all = triang.triangles
     v_mn = unit_uvn[:, 2]
 
-    # Measure every segmented basin
+    # Apply authored core limits before pairing and assigning track identities.
+    candidates, rejected = _qualify_core_candidates((
+        (basin, math.fsum(float(v) for v in charge_res.triangle_charges[basin.basin_triangle_indices]))
+        for basin in partition.basins
+    ), cfg)
+
+    # Measure every retained segmented basin.
     prelims: list[_PreliminaryCoreCandidate] = []
-    for basin in partition.basins:
+    for basin, q_loc in candidates:
         b_idx = basin.basin_triangle_indices
         b_dq = charge_res.triangle_charges[b_idx]
-        q_loc = math.fsum(float(v) for v in b_dq)
         b_under_res = bool(np.any(charge_res.triangle_under_resolved[b_idx]))
 
         # Signed charge moment center R_i = sum(dQ_k * r_k) / Q_i in seam-unwrapped frame
@@ -357,6 +382,7 @@ def detect_textures(
                 vertex_uv_m=unw_v_uv,
                 vertex_mn=unw_v_mn,
                 characteristic_h_m=h,
+                weight_power=cfg.vortex_weight_power,
             )
             probe_center = sub_center
             loop_r = max(2.2 * h, 1.5 * morph.equivalent_radius_m)
@@ -868,6 +894,12 @@ def detect_textures(
         *(d.reason_codes for d in final_detections if "ambiguous" in d.reason_codes or "under_resolved" in d.reason_codes),
     )
 
+    removed_q = math.fsum(q for _, q in rejected if q is not None and math.isfinite(q))
+    removed_area = math.fsum(
+        float(np.sum(triang.triangle_areas_m2[basin.basin_triangle_indices])) for basin, _ in rejected
+    )
+    q_assigned = None if partition.q_assigned is None else partition.q_assigned - removed_q
+    residual = None if partition.q_total is None or q_assigned is None else partition.q_total - q_assigned
     return TextureFrameResultV1(
         frame_id=frame.frame_id,
         sequence=frame.sequence,
@@ -876,11 +908,11 @@ def detect_textures(
         object_id=frame.support.object_id,
         scene_class=scene_cls,  # type: ignore[arg-type]
         q_total=partition.q_total,
-        q_assigned=partition.q_assigned,
-        q_unassigned_residual=partition.q_unassigned_residual,
+        q_assigned=q_assigned,
+        q_unassigned_residual=residual,
         total_area_m2=partition.total_area_m2,
-        assigned_area_m2=partition.assigned_area_m2,
-        unassigned_area_m2=partition.unassigned_area_m2,
+        assigned_area_m2=max(0.0, partition.assigned_area_m2 - removed_area),
+        unassigned_area_m2=partition.unassigned_area_m2 + removed_area,
         detections=final_detections,
         triangle_charges=charge_res.triangle_charges,
         energy_J=frame.energy_J,

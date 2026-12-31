@@ -2061,19 +2061,19 @@ def classify_topological_modes(
         )
 
     # Pair gyroscopic counter-rotating doublets (n_r, n_z, +|m|) <-> (n_r, n_z, -|m|)
-    plus_buckets: dict[tuple[int, int | None, int], list[ClassifiedTopologicalMode]] = {}
-    minus_buckets: dict[tuple[int, int | None, int], list[ClassifiedTopologicalMode]] = {}
+    plus_buckets: dict[tuple[int, int | None, int, str], list[ClassifiedTopologicalMode]] = {}
+    minus_buckets: dict[tuple[int, int | None, int, str], list[ClassifiedTopologicalMode]] = {}
     for rec in classified_modes:
         if rec.classification_status != "classified" or rec.m == 0 or rec.rotary_sense == "standing":
             continue
-        key = (rec.n_r, rec.n_z, abs(rec.m))
+        key = (rec.n_r, rec.n_z, abs(rec.m), rec.source_kind)
         if rec.m > 0:
             plus_buckets.setdefault(key, []).append(rec)
         else:
             minus_buckets.setdefault(key, []).append(rec)
 
     doublets: list[GyroscopicDoublet] = []
-    for key in sorted(set(plus_buckets.keys()) & set(minus_buckets.keys()), key=lambda k: (k[0], k[1] or -1, k[2])):
+    for key in sorted(set(plus_buckets.keys()) & set(minus_buckets.keys()), key=lambda k: (k[0], -1 if k[1] is None else k[1], k[2], k[3])):
         p_list = sorted(plus_buckets[key], key=lambda r: r.frequency_hz)
         m_list = sorted(minus_buckets[key], key=lambda r: r.frequency_hz)
         for p_rec, m_rec in zip(p_list, m_list):
@@ -2101,7 +2101,7 @@ def classify_topological_modes(
         "n_phi": cfg.n_phi,
         "projection": cfg.projection,
         "purity_threshold": cfg.purity_threshold,
-        "modes": [(m.mode_id, round(m.frequency_hz, 6)) for m in classified_modes],
+        "modes": [(m.mode_id, round(m.frequency_hz, 6), m.source_kind) for m in classified_modes],
     }
     cache_key = hashlib.sha256(
         json.dumps(cache_payload, sort_keys=True).encode("utf-8")

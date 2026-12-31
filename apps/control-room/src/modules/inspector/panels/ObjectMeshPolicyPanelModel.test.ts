@@ -540,11 +540,44 @@ describe("ObjectMeshPolicyPanelModel", () => {
           sweep_direction: "auto",
           sweep_face_meshing: "triangular",
           through_thickness_distribution: "fixed",
-          through_thickness_element_ratio: 1,
+          through_thickness_element_ratio: 2,
           through_thickness_elements: 3,
-          through_thickness_symmetric: false,
+          through_thickness_symmetric: true,
           topology: "prismatic",
           transition_policy: "pyramid_to_tetrahedra",
+        },
+      },
+    });
+
+    const hexResult = buildObjectMeshPolicyReplaceRequest(objectMeshPolicyDraft({
+      configText: "{}",
+      exactLayerCount: "false",
+      meshStrategy: "swept_hex",
+      order: "2",
+      present: true,
+      sweepFaceMeshing: "triangular",
+      throughThicknessDistribution: "exponential",
+      throughThicknessElementRatio: "1.5",
+      throughThicknessElements: "2",
+      throughThicknessSymmetric: "true",
+      topology: "tetrahedral",
+      transitionPolicy: "reject",
+    }));
+    expect(hexResult).toMatchObject({
+      request: {
+        config: {
+          element_family: "hex",
+          exact_layer_count: true,
+          mesh_strategy: "swept_hex",
+          order: 1,
+          sweep_direction: "auto",
+          sweep_face_meshing: "quadrilateral",
+          through_thickness_distribution: "exponential",
+          through_thickness_element_ratio: 1.5,
+          through_thickness_elements: 2,
+          through_thickness_symmetric: true,
+          topology: "hexahedral",
+          transition_policy: "pure_hex",
         },
       },
     });
@@ -1245,4 +1278,186 @@ it("drops legacy hmax, hmin, and growth_rate aliases when replacing maximum_elem
   expect(cfg).not.toHaveProperty("hmax");
   expect(cfg).not.toHaveProperty("hmin");
   expect(cfg).not.toHaveProperty("growth_rate");
+});
+
+describe("mixed topologies, swept_hex, P2, and boundary-layer validation (remediation)", () => {
+  it("unlocks swept_prism and swept_hex when capabilities advertise implemented status", () => {
+    const capabilities = resolveObjectMeshTopologyCapabilities({
+      mesh_capabilities: {
+        "mesh.topology.mixed_p1": { status: "implemented" },
+        "mesh.swept.prism": { status: "implemented" },
+        "mesh.transition.pyramid_tet": { status: "implemented" },
+        "mesh.exact_layer_count": {
+          status: "implemented",
+          supported_layer_counts: [1, 2, 3],
+        },
+        "mesh.swept.hex": {
+          status: "implemented",
+          supported_layer_counts: [1, 2, 3],
+        },
+      },
+    });
+
+    expect(capabilities.layeredPrism.enabled).toBe(true);
+    expect(capabilities.layeredPrism.supportedLayerCounts).toEqual([1, 2, 3]);
+    expect(capabilities.sweptHex.enabled).toBe(true);
+    expect(capabilities.sweptHex.supportedLayerCounts).toEqual([1, 2, 3]);
+  });
+
+  it("serializes supported mesh strategies and rejects quadratic connectivity", () => {
+    const thinFilm = buildObjectMeshPolicyReplaceRequest(
+      objectMeshPolicyDraft({
+        configText: "{}",
+        meshStrategy: "thin_film_tetrahedral",
+        present: true,
+        throughThicknessElements: "3",
+      }),
+    );
+    expect(thinFilm).toMatchObject({
+      request: {
+        config: {
+          mesh_strategy: "thin_film_tetrahedral",
+          through_thickness_elements: 3,
+        },
+      },
+    });
+    if ("request" in thinFilm && thinFilm.request.config) {
+      expect(thinFilm.request.config).not.toHaveProperty("topology");
+      expect(thinFilm.request.config).not.toHaveProperty("element_family");
+    }
+
+    const sweptPrism = buildObjectMeshPolicyReplaceRequest(
+      objectMeshPolicyDraft({
+        configText: "{}",
+        meshStrategy: "swept_prism",
+        present: true,
+        sweepDirection: "z",
+        throughThicknessDistribution: "exponential",
+        throughThicknessElementRatio: "1.5",
+        throughThicknessElements: "2",
+        throughThicknessSymmetric: "true",
+        transitionPolicy: "pure_prism",
+      }),
+    );
+    expect(sweptPrism).toMatchObject({
+      request: {
+        config: {
+          mesh_strategy: "swept_prism",
+          topology: "prismatic",
+          element_family: "prism",
+          sweep_direction: "z",
+          sweep_face_meshing: "triangular",
+          through_thickness_distribution: "fixed",
+          through_thickness_element_ratio: 1.5,
+          through_thickness_elements: 2,
+          through_thickness_symmetric: true,
+          transition_policy: "pure_prism",
+          exact_layer_count: true,
+          order: 1,
+        },
+      },
+    });
+
+    const sweptHex = buildObjectMeshPolicyReplaceRequest(
+      objectMeshPolicyDraft({
+        configText: "{}",
+        meshStrategy: "swept_hex",
+        present: true,
+        sweepDirection: "z",
+        throughThicknessDistribution: "linear",
+        throughThicknessElementRatio: "1.2",
+        throughThicknessElements: "2",
+        throughThicknessSymmetric: "false",
+        transitionPolicy: "pure_hex",
+      }),
+    );
+    expect(sweptHex).toMatchObject({
+      request: {
+        config: {
+          mesh_strategy: "swept_hex",
+          topology: "hexahedral",
+          element_family: "hex",
+          sweep_direction: "z",
+          sweep_face_meshing: "quadrilateral",
+          through_thickness_distribution: "linear",
+          through_thickness_element_ratio: 1.2,
+          through_thickness_elements: 2,
+          through_thickness_symmetric: false,
+          transition_policy: "pure_hex",
+          exact_layer_count: true,
+          order: 1,
+        },
+      },
+    });
+
+    const p2 = buildObjectMeshPolicyReplaceRequest(
+      objectMeshPolicyDraft({
+        configText: "{}",
+        meshStrategy: "free_tetrahedral",
+        order: "2",
+        present: true,
+      }),
+    );
+    expect(p2).toMatchObject({
+      error: expect.stringMatching(/connectivity order must be 1/i),
+    });
+  });
+
+  it("validates swept_hex against capability matrix", () => {
+    const unsupported = resolveObjectMeshTopologyCapabilities(null);
+    const hexDraft = objectMeshPolicyDraft({
+      configText: "{}",
+      meshStrategy: "swept_hex",
+      present: true,
+      throughThicknessElements: "2",
+    });
+    expect(validateObjectMeshTopologyCapabilities(hexDraft, unsupported)).toMatch(/swept hex/i);
+
+    const supported = resolveObjectMeshTopologyCapabilities({
+      mesh_capabilities: {
+        "mesh.swept.hex": {
+          status: "implemented",
+          supported_layer_counts: [1, 2, 3],
+        },
+      },
+    });
+    expect(validateObjectMeshTopologyCapabilities(hexDraft, supported)).toBeNull();
+  });
+
+  it("rejects the quadratic-connectivity optimizer for P1 meshes", () => {
+    const result = buildObjectMeshPolicyReplaceRequest(objectMeshPolicyDraft({
+      configText: "{}",
+      optimize: "HighOrder",
+      present: true,
+    }));
+    expect(result).toMatchObject({ error: expect.stringMatching(/HighOrder requires quadratic connectivity/i) });
+  });
+
+  it.each([
+    { boundaryLayerCount: "3" },
+    { boundaryLayerThickness: "4e-9" },
+  ])("requires both boundary-layer count and thickness: %s", (partial) => {
+    const result = buildObjectMeshPolicyReplaceRequest(objectMeshPolicyDraft({
+      configText: "{}",
+      present: true,
+      boundaryLayerTargetSurfaceTags: "1",
+      ...partial,
+    }));
+    expect(result).toMatchObject({ error: expect.stringMatching(/count and thickness/i) });
+  });
+
+  it("rejects boundaryLayerCount or boundaryLayerThickness without target tags or selectors", () => {
+    const missingTargets = buildObjectMeshPolicyReplaceRequest(
+      objectMeshPolicyDraft({
+        boundaryLayerCount: "3",
+        boundaryLayerThickness: "4e-9",
+        configText: "{}",
+        present: true,
+      }),
+    );
+    expect(missingTargets).toHaveProperty("error");
+    if ("error" in missingTargets) {
+      expect(missingTargets.error).toMatch(/target surface\/curve tag or selector/i);
+    }
+  });
 });

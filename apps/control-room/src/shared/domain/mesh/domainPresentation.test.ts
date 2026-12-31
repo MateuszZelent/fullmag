@@ -591,4 +591,35 @@ describe("domain presentation boundary", () => {
     expect(bounds!.max[1]).toBeCloseTo(150e-9, 12);
     expect(bounds!.max[2]).toBeCloseTo(47.5e-9, 12);
   });
+
+  it("treats universe domain presentation as current when validated_for_scene_revision matches sceneRevision after Study edits (MO-11a)", () => {
+    const presentation = buildUniverseDomainPolicyPresentation({
+      build: {
+        active_build: null,
+        last_build_error: null,
+        provenance: {
+          mesh_revision: 12,
+          requested_policy_revision: 4,
+          source_scene_revision: 25,
+        },
+        source_scene_revision: 25,
+      } as never,
+      buildStatus: "ready",
+      manifest: {
+        revision: 12,
+        source_scene_revision: 25,
+        validated_for_scene_revision: 28,
+      } as never,
+      manifestStatus: "ready",
+      policy: {
+        config: { mode: "auto" },
+        revision: 4,
+      } as never,
+      runtimeResolved: true,
+      sceneRevision: 28,
+    });
+
+    expect(presentation.realization.state).toBe("current");
+    expect(presentation.realization.sourceSceneRevision).toBe(25);
+  });
 });

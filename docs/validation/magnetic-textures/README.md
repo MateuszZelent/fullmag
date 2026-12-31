@@ -1,8 +1,48 @@
 # Macierz weryfikacji i kwalifikacji `Magnetic Textures` (`1080`–`1083`)
 
-- **Status wydania:** kontrakty fizyczne i mapy źródeł (`1080`–`1083`) zweryfikowane walidatorem; testy źródłowe Python/Rust/UI w gałęzi zadaniowej; **kwalifikacja zarządzanego runtime Docker CPU/GPU oraz testy przeglądarkowe WebGL/Chromium: `NOT VERIFIED`**
-- **Data aktualizacji:** 2026-12-25
-- **Gałąź zadaniowa:** `antigravity/vortex-skyrmion-analysis-20261225` (baza `d86d2f99127aa41e1b15c2b4da4125e72f31288c`)
+## Jak czytać wyniki z 29 grudnia 2026
+
+[Lista regresji po PR #970](regressions.md) łączy uwagi z konkretnymi testami.
+Wersję odniesienia określa commit `2b833fbe960431b266c999a7c2458287df30b684`.
+Do porównania pomiarów służą osobne zestawy danych i stron. Każda strona podaje
+warunki wykonania oraz granice wniosków.
+
+- [Dwa rdzenie podczas Solve i po odczycie Zarr](two-cores.md) obejmują
+  pełne pola z FDM CPU, osobną sesję z projektu i zapis do przenośnego ZIP.
+- [Ruch skyrmionu przez granicę okresową, sieci i wiry](arrays-and-replay.md)
+  pokazują zgodność 373 wspólnych pomiarów i koszt opóźnienia przy zapisie torów.
+- [Zbieżność dla pary rdzeni](convergence.md) porównuje cztery przebiegi
+  z różnymi rozmiarami komórek i krokami czasu.
+- [Cztery realizacje solvera](solver-lanes.md) zawierają pomiary monitorów
+  na FDM i FEM, porównanie pól z CPU i GPU oraz próbę przekrojów przez grubość.
+- [Odtworzenie w osobnym profilu](portable-profile.md) obejmuje zmianę lokalizacji,
+  wznowienie pomiaru i kontrolę wykrywania zmiany danych w zapisie.
+- [Przenoszenie źródła i wyniku](portable-analysis.md) opisuje dostęp do ZIP.
+- [Diagnostyka ruchu dwóch rdzeni](real-two-cores-domain-check.md) porównuje
+  pracę na współrzędnych obu obiektów i ich środka.
+- [Zbieżność i skalowanie obliczeń](numerics.md) obejmują syntetyczne pola,
+  siatki FDM i FEM oraz koszt analizy 1, 2, 100 i 1000 rdzeni.
+- [Falowód i ruch rdzenia w seriach W0–W5](waveguide-series-comparison.md) obejmują
+  obie strony wzbudzenia, trzy zestawy o różnych częstotliwościach lub amplitudach
+  i przykłady odrzucenia wyniku po zaniku tekstury albo nieudanej kalibracji.
+- [Pomiary spektroskopowe](real-mode-inputs.md) obejmują profil 7,5 GHz w W4,
+  porównanie całej macierzy bikoherencji i sześć symulacji do wyznaczenia
+  odpowiedzi na impulsy 1 mT i 0,5 mT w dwóch kierunkach.
+- [Podgląd i odtwarzanie w przeglądarce](browser.md) obejmują zmianę toru,
+  powrót do sceny, znaczniki 2D i 3D oraz pomiar pamięci po zmianie widoku.
+- [Kontrola prezentacji w PowerPoint](reports.md) obejmuje również przypadki,
+  w których poprawny ZIP nie otwierał się w programie do prezentacji.
+- [Pomiar kosztu monitora](live-performance.md) porównuje osobne uruchomienia
+  bez monitora, z podglądem oraz z zapisem torów.
+- [Parametry zadań](../../guides/magnetic-texture-worker-parameters.md)
+  opisują wybór źródła, pomiar sieci i porównania falowodów.
+- [Przewodnik po interfejsie](../../../public_docs/site/tutorials/track-magnetic-textures.md)
+  zawiera projekt bez wyników, skrypt symulacji i skrypt odczytu.
+
+Poniższa macierz zachowuje zakres i stan historyczny PR #970 z 25 grudnia.
+Nowe pomiary dotyczą konkretnych wykonań. Zgodność pól na jednej siatce
+nie przesądza o zbieżności solvera, a wynik dla FDM nie kwalifikuje FEM.
+
 - **Normatywne noty fizyczne:**
   - [1080 — Spektroskopia wzbudzeń vorteksów, skyrmionów i tekstur topologicznych](../../physics/1080-topological-spin-texture-excitation-spectroscopy.md)
   - [1081 — Detekcja, morfologia, przekroje FEM/FDM, śledzenie wielordzeniowe i dziennik zdarzeń](../../physics/1081-magnetic-texture-detection-and-tracking.md)

@@ -50,6 +50,7 @@ mod accepted_antenna_inspection_worker;
 use accepted_study_worker::accepted_solver_profile;
 mod accepted_study_worker;
 mod accepted_live_demand;
+mod accepted_texture_spool;
 mod accepted_run_performance;
 mod accepted_observation_spool;
 mod live_field_demand;
@@ -329,6 +330,7 @@ pub(crate) async fn current_live_realtime_state_from_snapshot(
             scene_revision: snapshot.scene_document.as_ref().map(|scene| scene.revision),
             script_revision: snapshot.script_revision,
             session_files_revision: snapshot.session_files_revision,
+            live_textures_revision: state.live_textures.current_revision(),
         },
     }
 }
@@ -342,6 +344,10 @@ fn current_live_mesh_resource_fetches(snapshot: &SessionStateResponse) -> Vec<St
         "/v2/sessions/current/meshing/meshes/shared-domain/manifest".to_string(),
         "/v2/sessions/current/meshing/meshes/shared-domain/topology".to_string(),
         "/v2/sessions/current/meshing/meshes/shared-domain/quality".to_string(),
+        "/v2/sessions/current/meshing/meshes/shared-domain/quality/data".to_string(),
+        "/v2/sessions/current/meshing/meshes/shared-domain/quality-gates".to_string(),
+        "/v2/sessions/current/meshing/meshes/shared-domain/report".to_string(),
+        "/v2/sessions/current/meshing/semantics".to_string(),
         "/v2/sessions/current/meshing/meshes/shared-domain/realized-size-fields".to_string(),
         "/v2/sessions/current/meshing/mesh/periodic_pairs.v1".to_string(),
     ];
@@ -378,6 +384,7 @@ fn current_live_realtime_changes(
     realtime_state: &CurrentLiveRealtimeState,
 ) -> Vec<RealtimeResourceChange> {
     let mut changes = vec![
+        crate::analysis::live_texture_realtime::texture_change(realtime_state.revisions.live_textures_revision),
         RealtimeResourceChange {
             resource: RealtimeResourceName::Display,
             revision: realtime_state.revisions.display_revision,
@@ -796,6 +803,9 @@ fn current_live_realtime_change_revision_changed(
         },
         RealtimeResourceName::SceneDocument => previous.scene_revision != Some(change.revision),
         RealtimeResourceName::PlanarMonitors => previous.scene_revision != Some(change.revision),
+        RealtimeResourceName::LiveTextures => previous.live_textures_revision != change.revision,
+        // Job changes carry independent per-job revisions and are published directly.
+        RealtimeResourceName::AnalysisTextureJobs => true,
         RealtimeResourceName::PlanarFields => match change.resource_id.as_deref() {
             Some("monitor") => previous.scene_revision != Some(change.revision),
             Some("mesh") => previous.mesh_revision != change.revision || domain_generation_changed,
@@ -843,7 +853,28 @@ mod realtime_change_tests {
             script_revision: 32,
             session_files_revision: 0,
             visualization_state_revision: 29,
+            live_textures_revision: 1,
         }
+    }
+
+    #[test]
+    fn realtime_texture_revision_is_reported_on_reconnect_only_when_changed() {
+        let previous = revisions();
+        let mut current = previous.clone();
+        current.live_textures_revision += 1;
+        let state = CurrentLiveRealtimeState {
+            session_id: "session-1".to_string(),
+            run_id: None,
+            revisions: current,
+            mesh_resource_fetches: Vec::new(),
+            runtime_active: false,
+            diagnostics_revision: 0,
+        };
+        let changes = current_live_realtime_changes_since(&state, Some(&previous));
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(changes[0].resource, RealtimeResourceName::LiveTextures));
+        assert_eq!(changes[0].revision, previous.live_textures_revision + 1);
+        assert!(current_live_realtime_changes_since(&state, Some(&state.revisions)).is_empty());
     }
 
     #[test]
@@ -883,6 +914,66 @@ mod realtime_change_tests {
         assert!(fetches.contains("/v2/sessions/current/model/scene"));
         assert!(fetches.contains("/v2/sessions/current/model/planar-monitors"));
         assert!(fetches.contains("/v2/sessions/current/visualization/state"));
+    }
+
+    #[test]
+    fn mo6b_mesh_resource_fetches_and_realtime_changes_include_quality_gates_report_semantics_and_quality_data() {
+        let request = serde_json::from_value(serde_json::json!({"session_id": "mo6b-test"})).unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let mut mesh = fullmag_ir::MeshIR::default();
+        mesh.mesh_name = "study_domain".into();
+        mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1e-8, 0.0, 0.0],
+            [0.0, 1e-8, 0.0],
+            [0.0, 0.0, 1e-8],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        mesh.element_markers = vec![1];
+        snapshot.fem_mesh = Some(
+            fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(&mesh, &[], &[], None)
+                .into(),
+        );
+
+        let mesh_fetches = current_live_mesh_resource_fetches(&snapshot);
+        for required in [
+            "/v2/sessions/current/meshing/meshes/shared-domain/quality-gates",
+            "/v2/sessions/current/meshing/meshes/shared-domain/report",
+            "/v2/sessions/current/meshing/semantics",
+            "/v2/sessions/current/meshing/meshes/shared-domain/quality/data",
+        ] {
+            assert!(
+                mesh_fetches.iter().any(|path| path == required),
+                "current_live_mesh_resource_fetches missing {required}: {mesh_fetches:?}"
+            );
+        }
+
+        let previous = revisions();
+        let mut current = previous.clone();
+        current.mesh_revision += 1;
+        let state = CurrentLiveRealtimeState {
+            session_id: "mo6b-test".to_string(),
+            run_id: None,
+            revisions: current,
+            mesh_resource_fetches: mesh_fetches,
+            runtime_active: false,
+            diagnostics_revision: 0,
+        };
+        let emitted = current_live_realtime_changes_since(&state, Some(&previous))
+            .into_iter()
+            .filter_map(|change| change.recommended_fetch)
+            .collect::<BTreeSet<_>>();
+        for required in [
+            "/v2/sessions/current/meshing/meshes/shared-domain/quality-gates",
+            "/v2/sessions/current/meshing/meshes/shared-domain/report",
+            "/v2/sessions/current/meshing/semantics",
+            "/v2/sessions/current/meshing/meshes/shared-domain/quality/data",
+        ] {
+            assert!(
+                emitted.contains(required),
+                "mesh_revision bump realtime changes missing {required}: {emitted:?}"
+            );
+        }
     }
 
     #[test]
@@ -5675,6 +5766,9 @@ fn current_live_frame_changes(
     next: &SessionStateResponse,
 ) -> Vec<RealtimeResourceChange> {
     let mut changes = current_live_realtime_changes_since(realtime_state, previous_revisions);
+    // Texture revisions have their own session-scoped listener, independent of
+    // solver frames. Avoid enqueuing a second notification in the lifecycle lane.
+    changes.retain(|change| !matches!(change.resource, RealtimeResourceName::LiveTextures));
     // Materializing a script can enable Compute without changing the command
     // ledger or the stage list. Notify the same resource that the toolbar reads.
     if previous.is_some_and(|prior| {
@@ -6414,7 +6508,6 @@ async fn serve_api() {
         request_scope_instance_id: router_v2::middleware::version::instance_id().to_string(),
         feature_flags,
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-        texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
         fdm_bloch_jobs: Default::default(),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
@@ -8606,13 +8699,14 @@ mod preparation_materialization_route_tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-        let temporary = std::env::temp_dir().join(format!(
-            "fullmag-api-public-preparation-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&temporary).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let temporary = directory.path();
         let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
-        Arc::get_mut(&mut state).unwrap().repo_root = temporary.clone();
+        // The helper writes its scene to the workspace before updating the
+        // session store. Both must be private even on a read-only checkout.
+        let fixture = Arc::get_mut(&mut state).unwrap();
+        fixture.repo_root = temporary.to_owned();
+        fixture.current_workspace_root = temporary.to_owned();
         set_active_preparation(&state, "prep-contract-test").await;
         if let Some(snapshot) = state.current_live_state.write().await.as_mut() {
             snapshot.scene_document = Some(scene_document_with_region_marker(7));
@@ -8651,17 +8745,17 @@ mod preparation_materialization_route_tests {
             .oneshot(request)
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let resource: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(resource["disposition"], "accepted");
         assert_eq!(resource["preparation_id"], "prep-contract-test");
         assert_eq!(resource["scene_revision"], 7);
         assert_eq!(resource["run_id"], "test-run");
         assert!(resource["receipt_sha256"].as_str().is_some());
-        std::fs::remove_dir_all(&temporary).unwrap();
     }
 }
 
@@ -10348,6 +10442,7 @@ where
         }
         snapshot.record_scene_history(scene_document.clone());
         snapshot.scene_document = Some(scene_document.clone());
+        crate::live_accepted_execution::clear_accepted_preparation_failure(snapshot);
         snapshot.region_realization_revisions =
             snapshot.region_realization_revisions.advance(region_impact);
 

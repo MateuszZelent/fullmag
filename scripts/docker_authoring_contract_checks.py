@@ -897,6 +897,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', '-p',
              'fullmag-runner', '--features', 'cuda', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
              'fdm::gpu::cuda::native::tests::native_fdm_periodic_truncated_demag_matches_cpu_reference_when_cuda_is_available',
+             'fdm::gpu::cuda::artifacts::tests::terminal_preview_resolves_regional_drive_without_native_observable',
              'fdm::gpu::cuda::native::tests::native_fdm_without_async_preview_pool_preserves_field_snapshots_when_cuda_is_available'),
         ),
         "gpu-temperature-contracts": (
@@ -917,6 +918,46 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         ),
         # Source-only tests keep native solver/runtime packages untouched.
         # Disable debug output and incremental duplication in this private target.
+        "magnetic-textures-contracts": tuple(
+            # The session fixtures own their temporary stores. Never resolve
+            # their accepted runs through the development service or its state.
+            ('/usr/bin/env', '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_STATE_ROOT',
+             '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', '-u', 'FULLMAG_RUNS_ROOT',
+             'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
+             'CARGO_INCREMENTAL=0',
+             'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', 'CARGO_PROFILE_BACKEND_DEV_OPT_LEVEL=0',
+             'CARGO_BUILD_JOBS=6', 'RUST_MIN_STACK=16777216',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', *target)
+            for target in (
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker',
+                 'texture', '--', '--test-threads=2'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api',
+                 'session_scope', '--', '--test-threads=2'),
+                # Exercise the same source discovery path and latency budget as bootstrap-rust.
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api',
+                 'router_v2::handlers::analysis::sessionless_data::tests::', '--', '--test-threads=1'),
+                ('-p', 'fullmag-runner', '--test', 'texture_monitor_stream', '--test', 'texture_support'),
+                ('-p', 'fullmag-runner', '--lib', '--', 'live_field_cadence::tests',
+                 'native_cuda_scalar_output_boundary_reduces_m_before_recording',
+                 'fdm_texture_layout_preserves_magnetic_owner_mask_and_periodicity',
+                 'stage_field_uses_current_fdm_layout_without_replacing_other_provenance',
+                 'fixed_step_endpoint_roundoff',
+                 'texture_initial_snapshot_requires_a_due_time_evolution_and_excludes_probes',
+                 'fully_frozen_time_evolution_still_publishes_the_initial_live_state',
+                 'llg_initial_texture_capture_does_not_require_display_fields', 'fixed_fem_clock_',
+                 'llg_texture_capture_uses_physical_time_and_synchronous_magnetization'),
+                ('-p', 'fullmag-application', '--lib', 'texture_monitor'),
+                ('-p', 'fullmag-session', '--lib', 'snapshot'),
+                ('-p', 'fullmag-authoring', '--lib', 'texture_monitors_survive_scene_and_builder_overrides'),
+                ('-p', 'fullmag-ir', '--lib', 'texture_monitor'),
+                ('-p', 'fullmag-plan', '--test', 'texture_monitor'),
+                ('-p', 'fullmag-plan', '--lib', '--', 'texture_stage_matches_only_its_verified_script_execution',
+                 'texture_probe_drives_the_certified_object_even_without_region_markers'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', '--',
+                 '--test-threads=2', 'topological_charge', 'skyrmion_trajectory', 'core_tracking',
+                 'asyncapi_document_matches_realtime_rust_schema_names'),
+            )
+        ),
         "live-observation-contracts": (
             ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', 'CARGO_INCREMENTAL=0',
              'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',

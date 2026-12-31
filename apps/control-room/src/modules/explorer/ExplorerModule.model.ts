@@ -28,6 +28,7 @@ export type ExplorerModelRuntimeStatus = {
         | "artifact_revision"
         | "artifacts_revision"
         | "domain_generation_id"
+        | "region_membership_revision"
         | "topology_revision"
       >
     >;
@@ -74,6 +75,8 @@ export function explorerModelRuntimeStatusEquals(
     previous.resources.mesh_build_revision ===
       next.resources.mesh_build_revision &&
     previous.resources.mesh_revision === next.resources.mesh_revision &&
+    previous.resources.region_membership_revision ===
+      next.resources.region_membership_revision &&
     previous.resources.stages_revision === next.resources.stages_revision &&
     previous.resources.topology_revision === next.resources.topology_revision
   );

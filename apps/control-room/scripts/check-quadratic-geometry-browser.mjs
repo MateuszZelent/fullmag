@@ -429,8 +429,9 @@ async function run(result) {
       await panel.getByText("Policy & Strategy", { exact: true }).first().click();
       await panel.getByRole("button", { name: "Build Shared-Domain Mesh", exact: true }).click();
       const footer = page.locator(".fm-mesh-build-confirm__footer");
+      const action = previous?.generation_id ? "Rebuild Mesh" : "Accept & Build";
       const ack = await submit({ path: commands, revision: current.revision },
-        footer.getByRole("button", { name: "Accept & Build", exact: true }));
+        footer.getByRole("button", { name: action, exact: true }));
       assert(ack.accepted && ack.command_id);
       while (budget() > 2_000) {
         const updated = await manifest();

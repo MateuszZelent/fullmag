@@ -11,6 +11,7 @@ use crate::error::ApiError;
 /// The value is intentionally the same opaque key used by the Control Room
 /// resource cache: `session=<id>&epoch=<scientific_epoch>&request_scope_epoch=<incarnation>`.
 pub(crate) const HEADER_NAME: &str = "x-fullmag-session-scope";
+pub(crate) const EMPTY_TEXTURE_SCOPE_HEADER: &str = "x-fullmag-empty-texture-scope";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExpectedSessionScope {
@@ -21,6 +22,7 @@ pub(crate) struct ExpectedSessionScope {
 
 tokio::task_local! {
     static EXPECTED_SESSION_SCOPE: Option<ExpectedSessionScope>;
+    static EXPECTED_EMPTY_TEXTURE_SCOPE: Option<String>;
 }
 
 /// Returns the expected scope attached to the current request task, if any.
@@ -34,11 +36,24 @@ pub(crate) fn current_expected_session_scope() -> Option<ExpectedSessionScope> {
         .flatten()
 }
 
+pub(crate) fn current_expected_empty_texture_scope() -> Option<String> {
+    EXPECTED_EMPTY_TEXTURE_SCOPE.try_with(Clone::clone).ok().flatten()
+}
+
 /// Capture from the request task before spawning its owned continuation.
 pub(crate) fn bind_current_session_scope<F: std::future::Future>(
     future: F,
 ) -> impl std::future::Future<Output = F::Output> {
-    EXPECTED_SESSION_SCOPE.scope(current_expected_session_scope(), future)
+    let session = current_expected_session_scope();
+    let empty = current_expected_empty_texture_scope();
+    async move {
+        EXPECTED_SESSION_SCOPE.scope(session, EXPECTED_EMPTY_TEXTURE_SCOPE.scope(empty, future)).await
+    }
+}
+
+fn accepts_empty_texture_scope(path: &str) -> bool {
+    ["/v2/analysis/textures", "/v2/analysis/reports/pptx"].iter().any(|prefix|
+        path == *prefix || path.strip_prefix(*prefix).is_some_and(|rest| rest.starts_with('/')))
 }
 
 /// Parse the canonical three-component current-session transport value.
@@ -111,7 +126,22 @@ pub(crate) async fn session_scope_middleware(req: Request, next: Next) -> Respon
         }
     };
 
-    EXPECTED_SESSION_SCOPE.scope(expected, next.run(req)).await
+    let empty_headers = req.headers().get_all(EMPTY_TEXTURE_SCOPE_HEADER);
+    let mut empty_values = empty_headers.iter();
+    let empty_scope = match empty_values.next() {
+        None => None,
+        Some(value) => {
+            if expected.is_some() || empty_values.next().is_some() || !accepts_empty_texture_scope(req.uri().path()) {
+                return ApiError::bad_request("invalid_empty_texture_scope").into_response();
+            }
+            match value.to_str() {
+                Ok(value) if !value.is_empty() && value.len() <= 160 => Some(value.to_owned()),
+                _ => return ApiError::bad_request("invalid_empty_texture_scope").into_response(),
+            }
+        }
+    };
+    EXPECTED_SESSION_SCOPE.scope(expected,
+        EXPECTED_EMPTY_TEXTURE_SCOPE.scope(empty_scope, next.run(req))).await
 }
 
 pub(crate) fn decode_canonical_component(value: &str) -> Option<String> {
@@ -210,6 +240,25 @@ mod tests {
         assert_eq!(target, Some(RequestedSessionTarget::Explicit("explicit".into())));
         assert_eq!(super::current_expected_session_scope(), None);
         assert_eq!(current_requested_session_target(), None);
+    }
+
+    #[tokio::test]
+    async fn owned_texture_task_retains_only_its_empty_workspace_fence() {
+        let captured = super::EXPECTED_EMPTY_TEXTURE_SCOPE.scope(Some("api:7".into()), async {
+            tokio::spawn(super::bind_current_session_scope(async {
+                (super::current_expected_session_scope(), super::current_expected_empty_texture_scope())
+            })).await.unwrap()
+        }).await;
+        assert_eq!(captured, (None, Some("api:7".into())));
+        assert_eq!(super::current_expected_empty_texture_scope(), None);
+    }
+
+    #[test]
+    fn empty_texture_scope_is_limited_to_texture_and_report_routes() {
+        assert!(super::accepts_empty_texture_scope("/v2/analysis/textures/jobs"));
+        assert!(super::accepts_empty_texture_scope("/v2/analysis/reports/pptx/report"));
+        assert!(!super::accepts_empty_texture_scope("/v2/analysis/textures-other"));
+        assert!(!super::accepts_empty_texture_scope("/v2/sessions/current"));
     }
 
     #[test]
