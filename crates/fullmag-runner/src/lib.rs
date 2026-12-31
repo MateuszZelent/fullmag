@@ -14571,6 +14571,23 @@ mod tests {
             resolved.engine,
             dispatch::DispatchEngine::Fem(dispatch::FemEngine::NativeGpu)
         );
+        // An `auto` coupled plan keeps the GPU too, so the report matches the run.
+        {
+            drop(_env);
+            let _auto = FemSelectionEnvGuard::pin(&[]);
+            let resolved = dispatch::apply_frequency_response_gpu_limits(
+                &problem,
+                response,
+                selected_fem_gpu_engine(None),
+            )
+            .expect("the limits of the magnetic solver do not apply to a coupled plan");
+            assert_eq!(
+                resolved.engine,
+                dispatch::DispatchEngine::Fem(dispatch::FemEngine::NativeGpu)
+            );
+            assert!(resolved.fallback.is_none());
+        }
+        let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", "gpu")]);
         response.include_mechanics = false;
 
         // The executor checks the limits of a plan that is bound to the GPU.
@@ -14590,6 +14607,22 @@ mod tests {
         response.requested_device = fullmag_ir::ExecutionDevice::Cpu;
         assert!(!resolve_fem_frequency_response_use_gpu(&problem, response)
             .expect("a plan bound to the CPU needs no probe"));
+    }
+
+    #[test]
+    fn exported_request_of_a_bound_frequency_response_ignores_the_environment() {
+        let (mut problem, mut plan) = auto_frequency_response_without_gpu_support();
+        problem.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Extended;
+        for (device, environment, expected) in [
+            (fullmag_ir::ExecutionDevice::Gpu, "cpu", "gpu"),
+            (fullmag_ir::ExecutionDevice::Cpu, "gpu", "cpu"),
+            (fullmag_ir::ExecutionDevice::Auto, "cpu", "cpu"),
+        ] {
+            topology_guard_frequency_plan_mut(&mut plan).requested_device = device;
+            let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", environment)]);
+            let request = artifacts::effective_execution_request(&problem, &plan);
+            assert_eq!(request.device, expected, "{device:?} {environment}");
+        }
     }
 
     #[test]

@@ -68,7 +68,9 @@ That split is intentional:
 - In `extended` and `hybrid` mode a live `FULLMAG_FEM_EXECUTION=cpu` or `auto` replaces that request, with a warning,
   unless the plan is bound to a device. A launcher that selects the CPU for a GPU script is an
   `execution_intent_conflict` error.
-- A FEM plan that is bound to a device keeps it. A later change of the environment does not move the run to another lane.
+- `FULLMAG_FEM_EXECUTION` ignores case and surrounding spaces. An empty value counts as not set, and an unknown value
+  is an error.
+- A FEM plan that is bound to a device keeps it. This includes a frequency response with an explicit device. A later change of the environment does not move the run to another lane.
 - Only `auto` may fall back from GPU to CPU. `FULLMAG_FEM_GPU_MIN_NODES` counts for `auto` only.
 - A fallback from GPU to CPU must preserve:
   - requested device intent,

@@ -66,7 +66,7 @@ use crate::solver_runtime::selection::all_in_gpu_fem_required;
 pub(crate) use crate::solver_runtime::selection::{
     all_in_gpu_fem_env_requested, effective_fem_device_request,
     effective_fem_device_request_for_plan, fem_device_requested_by_environment,
-    fem_gpu_execution_forced, reject_frozen_spins_cuda_execution,
+    fem_gpu_execution_forced, frequency_response_bound_device, reject_frozen_spins_cuda_execution,
     reject_frozen_spins_cuda_plan_execution, reject_frozen_spins_fem_execution,
     reject_frozen_spins_fem_plan_execution, resolve_fdm_engine,
     resolve_fdm_engine_for_plan_with_trail, resolve_fdm_engine_with_trail, runtime_device_override,
@@ -919,6 +919,7 @@ fn effective_fem_execution_policy(
     problem: &ProblemIR,
     requested_policy: &str,
 ) -> Result<(String, bool), RunError> {
+    crate::solver_runtime::selection::require_known_fem_environment()?;
     let env_override = fem_device_requested_by_environment();
     // Canonical live request: it maps the alias `cuda` to `gpu` and lets
     // FULLMAG_FEM_ALL_IN_GPU win over FULLMAG_FEM_EXECUTION.
@@ -1357,11 +1358,21 @@ fn resolve_fem_engine_with_registry(
     plan: Option<&FemPlanIR>,
     preview_enabled: bool,
 ) -> Result<DispatchEngineResolution, RunError> {
-    apply_runtime_gpu_index(problem, "fem");
     let requested_device = plan.map_or_else(
         || effective_fem_device_request(problem),
         |plan| effective_fem_device_request_for_plan(problem, plan),
     );
+    resolve_fem_device_with_registry(problem, registry, requested_device, plan, preview_enabled)
+}
+
+fn resolve_fem_device_with_registry(
+    problem: &ProblemIR,
+    registry: &RuntimeRegistry,
+    requested_device: String,
+    plan: Option<&FemPlanIR>,
+    preview_enabled: bool,
+) -> Result<DispatchEngineResolution, RunError> {
+    apply_runtime_gpu_index(problem, "fem");
     let (requested_device, _) = effective_fem_execution_policy(problem, &requested_device)?;
     let forced_device = requested_device != "auto";
     let fem_crossover_decision = plan
@@ -1654,6 +1665,11 @@ fn auto_frequency_response_cpu_fallback(
     if response.requested_device != fullmag_ir::ExecutionDevice::Auto {
         return Ok(None);
     }
+    // The reasons below are limits of the magnetic production solver. A plan with
+    // mechanics runs on the coupled solver, which checks its own limits.
+    if response.include_mechanics || response.mechanical_plan.is_some() {
+        return Ok(None);
+    }
     let Some(reason) =
         crate::frequency_response::production_gpu_frequency_response_rejection_reason(response)
     else {
@@ -1668,11 +1684,6 @@ fn auto_frequency_response_cpu_fallback(
             reason,
             format!("Auto FEM frequency response fell back from GPU to CPU: {reason}"),
         )));
-    }
-    // These are limits of the magnetic production solver. A plan with
-    // mechanics runs on the coupled solver, which checks its own limits.
-    if response.include_mechanics || response.mechanical_plan.is_some() {
-        return Ok(None);
     }
     Err(RunError {
         message: format!(
@@ -1808,10 +1819,13 @@ pub(crate) fn resolve_with_registry_for_plan(
                 }
             }
             BackendPlanIR::FemFrequencyResponse(response) => {
-                let resolved = resolve_fem_engine_with_registry(
+                let requested_device = frequency_response_bound_device(response)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| effective_fem_device_request(problem));
+                let resolved = resolve_fem_device_with_registry(
                     problem,
                     registry,
-                    explicit_selection,
+                    requested_device,
                     None,
                     false,
                 )?;
@@ -1928,7 +1942,13 @@ pub(crate) fn resolve_with_registry_for_plan(
                 resolve_fem_nonlinear_orbit_runtime(problem, None)
             }
             BackendPlanIR::FemFrequencyResponse(response) => {
-                let resolution = resolve_fem_engine_with_trail(problem)?;
+                let resolution = match frequency_response_bound_device(response) {
+                    Some(device) => {
+                        reject_frozen_spins_fem_execution(problem)?;
+                        resolve_fem_engine_with_effective_request(problem, device)?
+                    }
+                    None => resolve_fem_engine_with_trail(problem)?,
+                };
                 let resolved = DispatchEngineResolution {
                     engine: DispatchEngine::Fem(resolution.engine),
                     fallback: resolution.fallback,
@@ -8636,6 +8656,26 @@ mod tests {
                 assert!(resolution.fallback.is_none());
             }
         }
+    }
+
+    #[test]
+    fn fem_environment_value_is_normalized_or_refused() {
+        let problem = launched_fem_problem("gpu", "gpu", ExecutionMode::Extended);
+        let policy = || {
+            effective_fem_execution_policy(&problem, &effective_fem_device_request(&problem))
+        };
+        for (value, expected) in [
+            ("GPU", ("gpu", true)),
+            ("", ("gpu", false)),
+            (" cpu ", ("cpu", true)),
+        ] {
+            let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", value)]);
+            let (device, env_override) = policy().expect("a known value must resolve");
+            assert_eq!((device.as_str(), env_override), expected, "{value:?}");
+        }
+        let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", "gppu")]);
+        let error = policy().expect_err("an unknown value must stop the run");
+        assert!(error.message.contains("unsupported FULLMAG_FEM_EXECUTION=gppu"));
     }
 
     #[test]

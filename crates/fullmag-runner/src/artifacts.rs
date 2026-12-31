@@ -8,7 +8,7 @@ use crate::dispatch::{
     effective_fem_device_request, normalized_runtime_element_markers,
     requested_registry_device_for_fdm, runtime_device, runtime_precision,
 };
-use crate::solver_runtime::selection::fem_plan_bound_device;
+use crate::solver_runtime::selection::{fem_plan_bound_device, frequency_response_bound_device};
 use fullmag_ir::BackendPlanIR;
 use fullmag_quantities::fem_state_field::FemP1MagnetizationFieldSemantics;
 use sha2::{Digest, Sha256};
@@ -701,7 +701,7 @@ fn retained_field_execution_request(execution: &fullmag_ir::RequestedTransportEx
     }
 }
 
-fn effective_execution_request(
+pub(crate) fn effective_execution_request(
     problem: &fullmag_ir::ProblemIR,
     plan: &fullmag_ir::ExecutionPlanIR,
 ) -> ExecutionRequestProvenance {
@@ -737,11 +737,15 @@ fn effective_execution_request(
         | BackendPlanIR::FemWaveguideOrbit(_) => {
             let authored_device =
                 normalize_execution_device(runtime_device(problem).unwrap_or("auto"));
-            // A certified mixed topology binds its plan to one device. The
+            // A certified mixed topology binds its plan to one device, and so
+            // does a frequency response with an explicit device. The
             // environment that is live after the run does not change it.
             let bound_device = match &plan.backend_plan {
                 BackendPlanIR::Fem(fem) => {
                     fem_plan_bound_device(fem).filter(|device| *device != "auto")
+                }
+                BackendPlanIR::FemFrequencyResponse(response) => {
+                    frequency_response_bound_device(response)
                 }
                 _ => None,
             };
@@ -8964,7 +8968,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::solver_runtime::selection::FEM_SELECTION_ENV_LOCK;
+    use crate::solver_runtime::selection::FemSelectionEnvGuard;
 
     #[test]
     fn artifact_provenance_preserves_fem_gpu_execution_receipt_verbatim() {
@@ -11490,44 +11494,13 @@ mod tests {
     }
 
     fn with_fem_execution_policy<T>(policy: &str, action: impl FnOnce() -> T) -> T {
-        let _guard = FEM_SELECTION_ENV_LOCK
-            .lock()
-            .expect("lock final execution test environment");
-        let previous = std::env::var_os("FULLMAG_FEM_EXECUTION");
-        unsafe {
-            std::env::set_var("FULLMAG_FEM_EXECUTION", policy);
-        }
-        let result = action();
-        unsafe {
-            if let Some(previous) = previous {
-                std::env::set_var("FULLMAG_FEM_EXECUTION", previous);
-            } else {
-                std::env::remove_var("FULLMAG_FEM_EXECUTION");
-            }
-        }
-        result
+        let _env = FemSelectionEnvGuard::pin(&[("FULLMAG_FEM_EXECUTION", policy)]);
+        action()
     }
 
     fn without_fem_execution_policy<T>(action: impl FnOnce() -> T) -> T {
-        let _guard = FEM_SELECTION_ENV_LOCK
-            .lock()
-            .expect("lock final execution test environment");
-        let previous_execution = std::env::var_os("FULLMAG_FEM_EXECUTION");
-        let previous_all_in_gpu = std::env::var_os("FULLMAG_FEM_ALL_IN_GPU");
-        unsafe {
-            std::env::remove_var("FULLMAG_FEM_EXECUTION");
-            std::env::remove_var("FULLMAG_FEM_ALL_IN_GPU");
-        }
-        let result = action();
-        unsafe {
-            if let Some(previous) = previous_execution {
-                std::env::set_var("FULLMAG_FEM_EXECUTION", previous);
-            }
-            if let Some(previous) = previous_all_in_gpu {
-                std::env::set_var("FULLMAG_FEM_ALL_IN_GPU", previous);
-            }
-        }
-        result
+        let _env = FemSelectionEnvGuard::pin(&[]);
+        action()
     }
 
     fn fem_execution_problem(device: &str, mode: ExecutionMode) -> fullmag_ir::ProblemIR {
