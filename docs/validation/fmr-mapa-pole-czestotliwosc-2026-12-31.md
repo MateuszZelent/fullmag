@@ -78,10 +78,19 @@ przez MPI ani automatycznego wyboru innego modelu fizycznego.
 
 W kliencie `RemoteEngine` skorygowano sprawdzanie lokalnego adresu,
 obsługę nagłówków i odpowiedzi JSON oraz odczyt zaakceptowanej polityki
-sesji. Dla tworzonych przez ten interfejs rezerwacji PCSS klient sprawdza
-zakresy 10–128 CPU i 24–1024 GiB. Komunikację sprawdzono na lokalnym
-serwerze HTTP. Mechanizm rezerwacji i opóźnienia rzeczywistej kolejki
-Slurm wymagają osobnego pomiaru na PCSS.
+sesji. Dla pojedynczego wykonawcy bez MPI klient sprawdza zakresy
+10–128 CPU i 24–1024 GiB. Komunikację sprawdzono na lokalnym serwerze
+HTTP. Operacje na PCSS wymagają uwierzytelnionej sesji MicroLab.
+Nie rezerwowano zasobów klastra. Czas oczekiwania w kolejce Slurm
+i skalowanie na 2, 4 oraz 8 wykonawcach pozostają niezmierzone.
+
+W puli każdy wykonawca liczy niezależne zadanie na jednym hoście.
+Wykonawcy mogą działać na różnych węzłach. Tryb rozproszony MPI
+dla pojedynczego zadania nie jest obsługiwany w tej puli. Planista
+sprawdza to również przy wznowieniu, na podstawie zapisanej wersji
+zadania. Po restarcie niepotwierdzone zwolnienie wykonawcy wymaga
+sprawdzenia jego identyfikatora w MicroLabie. Zapisany status nie
+daje nowej instancji API prawa do anulowania tamtego zadania.
 
 ### Planowanie po pilotażu
 
@@ -352,6 +361,88 @@ różnice mocy względem maksimum całego wiersza wyniosły odpowiednio
 0,0000346% i 0%. Reszta układu liniowego nie daje bezpośrednio
 oszacowania względnego błędu mocy w słabym ogonie widma.
 
+Dla pierwszego pola powtórzono oba podziały z `solver_rtol=1e-5`.
+Każdy z czterech przebiegów ma ten sam skrót równowagi.
+Porównano także wszystkie 342 wektory w każdej parze. Tolerancję
+i resztę sprawdzono w każdej próbce. Przy ponawianiu zadań po konflikcie
+odczytu zachowano w jednym przypadku pierwsze 151 próbek, a w drugim
+ostatnie 225. Przeliczono wyłącznie pasmo z brakami, po jednym zadaniu
+w każdej z dwóch nowych generacji.
+
+| Tolerancja | Moc 151 + 150 przy 3,26 GHz w W/m³ | Moc 76 + 75 + 75 + 75 w W/m³ | Maks. różnica względem maksimum drugiego pasma |
+|---:|---:|---:|---:|
+| 10⁻³ | 4086,249 | 4052,189 | 0,52922% |
+| 10⁻⁵ | 4051,578 | 4051,667 | 0,001397% |
+
+Wzór Gilberta daje przy 3,26 GHz 4051,558 W/m³. Przy 10⁻⁵ oba
+pasma spełniły dodatkowy próg 0,2%. Największy błąd względem **lokalnej**
+wartości analitycznej spadł z 1,962% do najwyżej 0,00271% wśród obu
+podziałów. Dla tego modelu przy analizie słabego sygnału warto ustawić
+`solver_rtol=1e-5` w `study.stages.add_frequency_response`.
+Domyślna tolerancja solvera pozostała bez zmian.
+
+### Wpływ historii pola na niejednorodną próbkę
+
+W filmie z przykładu włączono stałe pole poprzeczne 1 mT.
+Przy bezpośrednim skoku z +30 do −30 mT sprawdzono wszystkie 121
+wektorów wejściowych drugiej relaksacji. Ich zgodność z poprzednim
+wynikiem była dokładna. PG-BB wyczerpał limit 50 000 kroków bez
+osiągnięcia progu 10⁻⁴ A/m. Całkowita energia spadła z 5,14079 × 10⁻¹⁹
+do 4,97969 × 10⁻¹⁹ J, lecz końcowy moment wyniósł 7807,19 A/m.
+Natywny zapis `converged=false`, `reason=max_steps` wykluczył wydanie
+certyfikatu. W podsumowaniu zadania w puli widniał jedynie ogólny błąd.
+Wszystkich pięciu następców miało zero prób. Dla planu +30, −30, +30 mT
+i 21 częstotliwości 1,65–2,05 GHz co 20 MHz zachowano pierwszy wiersz
+i 42 jawne braki w dwóch pozostałych.
+
+W osobnej próbie wprowadzono $B_x=0$ po drodze w obu kierunkach.
+To zmienia historię pola. Na pierwszym polu pośrednim limit 750 kroków
+okazał się niewystarczający. Moment wynosił jeszcze 0,224 A/m.
+Zwiększenie samego limitu do 4000 dało pięć zaakceptowanych równowag.
+Poniżej podano prostą średnią składowej $m_x$ po węzłach magnetycznych.
+Elementy filmu miały zadany maksymalny rozmiar 30 lub 23 nm.
+Maksymalny rozmiar elementu otoczenia wynosił w obu przypadkach 90 nm.
+
+| Wizyta | $B_x$ w mT | Kroki przy 30 nm | Średnia $m_x$ przy 30 nm | Kroki przy 23 nm | Średnia $m_x$ przy 23 nm |
+|---:|---:|---:|---:|---:|---:|
+| 0 | +30 | 72 | +0,99887 | 97 | +0,99879 |
+| 1 | 0 | 1313 | −0,01284 | 1199 | −0,00390 |
+| 2 | −30 | 117 | −0,99879 | 96 | −0,99876 |
+| 3 | 0 | 987 | −0,01284 | 1265 | −0,00390 |
+| 4 | +30 | 88 | +0,99887 | 108 | +0,99879 |
+
+Parametry można odtworzyć przez zastąpienie generatora osi w przykładzie listą
+`[0.030, 0.0, -0.030, 0.0, 0.030]` w T, wywołanie
+`study.b_ext(sw.Bx, 0.001, 0.0)` i podanie częstotliwości
+`[1e9, 1.65e9, 1.85e9, 2.05e9, 4e9]` w Hz. Ustawiono
+`solver_rtol=1e-4` i limit trzech częstotliwości w paśmie.
+Te pięć próbek służy do sprawdzania stanu przy nawrocie pola.
+Nie wystarcza do wyznaczania szerokości linii ani pola koercji.
+
+Dla siatki 30 nm porównano 121 wektorów, w tym 61 węzłów magnetycznych.
+Dla 23 nm było ich odpowiednio 170 i 102. Na obu siatkach zweryfikowano
+wszystkie cztery przejścia między polami, oddzielne certyfikaty pięciu
+wizyt oraz wszystkie dziesięć wejść RF. Dla 30 nm ponowiono jedno pasmo
+z dwiema brakującymi wartościami i zachowano 23 wcześniej zapisane.
+Dla 23 nm wszystkie 15 zadań zakończyło się po jednej próbie.
+Przy powrocie do +30 mT największa różnica mocy względem maksimum
+pierwszego wiersza wyniosła odpowiednio 5,93 × 10⁻¹⁰ i 3,32 × 10⁻¹⁰.
+
+**Amplituda zależy od siatki.** Przy 1,85 GHz zmiana 30 → 23 nm
+obniżyła moc przy +30 mT z 1,58509 do 1,44459 MW/m³ (8,86%),
+a przy −30 mT z 1,58349 do 1,43987 MW/m³ (9,07%). Faza zmieniła się
+o +0,211 i +0,212 rad. Brakuje potwierdzenia zbieżności amplitudy.
+Przy ustalonej częstotliwości przesunięcie rezonansu również zmienia moc.
+Potrzebne jest dalsze zagęszczanie siatki i próbek wokół linii.
+
+W początkowym teście z krokiem 10 MHz przy 30 mT bez składowej poprzecznej
+wybranie co drugiej próbki zmniejszało odczyt maksimum nawet o 8,20%,
+a co czwartej o 33,20%. Dla 29 mT było to 0,85% i 25,11%. Wartości
+zależą od przesunięcia pierwszej próbki. W modelu jednorodnym przy 50 mT
+FWHM wyznaczona ze wzoru dla kroków 10, 1 i 0,1 MHz wyniosła 57,846,
+57,147 i 57,143 MHz. Pomiar na przerzedzonej siatce FEM oraz zagęszczanie
+wzoru analitycznego to dwie różne kontrole.
+
 ### Kontrola w przeglądarce
 
 W zarządzanej próbie `43dced8fd94d497fbecd8670b3384f66` otwarto w Control
@@ -360,8 +451,8 @@ i 2,51 GHz na drugim polu pokazało wartości mocy zgodne z binarnym API
 po zaokrągleniu do czterech cyfr znaczących. Przekroje zawierały 301
 i 2 punkty. Wszystkie 602 komórki miały status poprawny. Tożsamość
 sesji i model pozostały bez zmian. Ten sam widoczny canvas zachował
-kontekst WebGL2 i niezerowy bufor rysowania. Test korzystał z bieżącego
-frontendu i API z wersji `07b96fee3f797009e28a4cad2ce6c31acd484545`.
+kontekst WebGL2 i niezerowy bufor rysowania. Test korzystał z interfejsu po korekcie
+odczytu pustego wektora falowego z Pythona i API z wersji `07b96fee3f797009e28a4cad2ce6c31acd484545`.
 Nie wysyłał zadań do obliczeń ani nie logował się do MicroLab.
 
 ### Sprawdzenie operatorów CPU i GPU
