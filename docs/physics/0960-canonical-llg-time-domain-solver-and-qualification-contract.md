@@ -698,6 +698,36 @@ fixed/adaptive combinations, unsupported integrators, dropped guards or
 tolerances, unsupported multilayer/hybrid adaptive execution, and forced
 device/precision lanes without the required capability.
 
+For LLG time evolution, the planner keeps `integrator="auto"` in ProblemIR.
+It resolves the method once, before the first step. FDM uses RK45. FEM CPU
+and GPU use RK23 only when all these conditions hold.
+
+- The step is adaptive, with `atol + rtol` (or `max_err`) of at least
+  $10^{-6}$. Exchange and demagnetization are active. Each Runge–Kutta
+  stage uses the field for its own magnetic state.
+- The material of every magnet has scalar Gilbert damping
+  $0 < \alpha \le 0.01$. No nodal field, parameter field or enabled region
+  overrides damping. Unused catalog materials do not count.
+- Each magnet declares an enabled absorbing layer on its own faces. The
+  layer must apply to the object without a region mask, and its maximum
+  damping must be above 0.01. This damping does not enter the bulk test.
+- The model has no thermal noise, spin torque, spin or charge transport,
+  tunnel barrier, external circuit, exchange bias, mechanics or
+  inter-object coupling. A microwave antenna field is allowed.
+
+Other FEM LLG time runs use RK45 for `auto`. An explicit method takes
+precedence. Relaxation, hysteresis and LLB keep their own rules. A pause
+or a change in the initial magnetization cannot change this decision.
+
+The cutoff is a planning choice. For a stability-limited trajectory, RK23
+can use fewer field solves per unit of physical time. When the error
+estimate limits the step, RK45 can take longer steps and finish sooner.
+The paired runs behind this rule used `max_err=1e-6`. Below that limit
+there is no measurement, so `auto` keeps RK45.
+Check both methods at the same tolerance on the same mesh. Compare field
+solves, retries, elapsed time and the observable of interest. For a free
+wall, compare the fitted frequency and decay time with the same fit window.
+
 Capability rows are separate for explicit fixed, explicit adaptive, and stiff
 time-domain integration, with backend, device, precision, supported guards,
 demag realization, validation scope, and status. A narrow fixture cannot
@@ -1141,6 +1171,8 @@ increment, while each relaxation must independently hold a strict certificate.
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `PausedLlg` | Zachowanie etapu i planu wraz z tożsamością właściwego solvera podczas pauzy. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `llg_pause_retains_thermal_stream_and_rejects_lost_runtime` | Odrzucenie wznowienia po utracie solvera i kontrola ziarna oraz przesunięcia. |
 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | Expose the public study-level solver authoring API. |
+| `crates/fullmag-plan/src/validate.rs` | `planned_study_controls` | Resolve the automatic time integrator and keep the request. |
+| `crates/fullmag-plan/src/tests.rs` | `fem_auto_uses_rk23_for_weakly_damped_waveguides` | Check the damping cutoff, absorber, backend, and explicit method. |
 | `backends/fem/tests/llg_rhs_contract.cpp` | `llg_rhs_uses_llg_gilbert_form_and_nodewise_damping` | Check the FEM LLG RHS convention and nodewise damping behavior. |
 | `backends/fem/tests/adaptive_dt_contract.cpp` | `adaptive_error_norm_uses_nodewise_vector_l2_scale` | Check the adaptive vector-error norm against nodewise golden expectations. |
 | `backends/fem/tests/adaptive_dt_contract.cpp` | `shared_golden_vectors_match_cpu_and_gpu_host_adapters` | Check shared adaptive-controller decisions across CPU and GPU host adapters. |

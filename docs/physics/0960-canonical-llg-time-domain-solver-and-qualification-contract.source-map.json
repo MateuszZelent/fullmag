@@ -402,6 +402,12 @@
       "responsibility": "Compute the maximum active-node scaled embedded vector error using the resolved tolerances."
     },
     {
+      "id": "auto-time-integrator",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "planned_study_controls",
+      "responsibility": "Resolve the automatic time integrator and keep the request."
+    },
+    {
       "id": "adaptive-decision",
       "path": "native/include/fullmag_adaptive_step_decision.hpp",
       "symbol": "decide",
@@ -481,6 +487,11 @@
       "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
       "symbol": "llg_pause_retains_thermal_stream_and_rejects_lost_runtime",
       "scope": "A thermal stage retains the resolved entropy seed and interval offset, and a missing runtime cannot be silently replaced."
+    },
+    {
+      "path": "crates/fullmag-plan/src/tests.rs",
+      "symbol": "fem_auto_uses_rk23_for_weakly_damped_waveguides",
+      "scope": "Check the damping cutoff, absorber, backend, and explicit method."
     },
     {
       "path": "backends/fem/tests/llg_rhs_contract.cpp",

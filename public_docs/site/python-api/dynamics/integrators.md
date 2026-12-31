@@ -12,7 +12,16 @@ owner: fullmag-public-docs
 (python-api-dynamics-integrators-problem-statement)=
 ## 1. Physical problem and overview
 
-Choose the time integrator with `LLG.integrator` or `study.solver(integrator=...)`. Heun, RK4 and ABM3 use fixed steps. RK23 and RK45 support adaptive steps. The coupled IMEX ARK2 scheme also supports adaptive stepping for transient M3 spin drift-diffusion. The planner selects a supported scheme for `"auto"`.
+Choose the time integrator with `LLG.integrator` or `study.solver(integrator=...)`. Heun, RK4 and ABM3 use fixed steps. RK23 and RK45 support adaptive steps. The coupled IMEX ARK2 scheme also supports adaptive stepping for transient M3 spin drift-diffusion.
+
+For LLG time evolution, `auto` normally selects RK45. On FEM CPU and GPU it selects RK23 when all these conditions hold.
+
+- The step is adaptive with an error limit (`max_err`, or `atol + rtol`) of at least $10^{-6}$. Exchange is active and the solver evaluates demagnetization at each distinct stage state.
+- The material of each magnet has scalar bulk damping $0 < \alpha \le 0.01$. No field or enabled region overrides damping.
+- Each magnet has an enabled face absorber in the object frame without a region mask, with `max_damping` above 0.01. The extra damping in that layer does not count towards the bulk limit.
+- The study has no thermal noise, spin torque, spin or charge transport, tunnel barrier, external circuit, exchange bias, mechanics or coupling between objects. A microwave antenna field is allowed.
+
+To keep RK45, set `integrator="rk45"` in the same `study.solver(...)` call. This rule leaves fixed steps, FDM, relaxation, hysteresis and LLB unchanged.
 
 (python-api-dynamics-integrators-governing-equations)=
 ## 2. Governing equations
@@ -190,3 +199,4 @@ study.stages.add_run(until=0.1e-9, stage_id="rk45_run").autosave(
 | Native FEM CPU | [`backends/fem/cpu/mfem/integrators/rk_explicit_step.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/integrators/rk_explicit_step.cpp#L126) | [`context_step_explicit_rk_mfem`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/integrators/rk_explicit_step.cpp#L126) | Native FEM CPU explicit RK step driver |
 | Native FEM GPU | [`backends/fem/gpu/cuda/integrators/rk/rk_step.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/integrators/rk/rk_step.cu#L24) | [`gpu_rk_device_resident_step`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/integrators/rk/rk_step.cu#L24) | Native FEM GPU device-resident RK step driver |
 | FDM CPU Engine | [`crates/fullmag-engine/src/fdm/cpu/state.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/state.rs#L29) | [`FdmCpuSolverCheckpointV1`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/state.rs#L29) | FDM CPU `abm3` multistep checkpoint contract |
+| Planner | [`crates/fullmag-plan/src/validate.rs`](https://github.com/MateuszZelent/fullmag/blob/3348e96d4b07de4b6587e3b6fa45aed6627bfee7/crates/fullmag-plan/src/validate.rs#L566) | [`planned_study_controls`](https://github.com/MateuszZelent/fullmag/blob/3348e96d4b07de4b6587e3b6fa45aed6627bfee7/crates/fullmag-plan/src/validate.rs#L566) | Resolve the automatic time integrator and keep the request. |

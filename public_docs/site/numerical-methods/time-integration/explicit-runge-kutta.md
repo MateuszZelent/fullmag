@@ -5,7 +5,7 @@ doc_kind: reference
 audience: user
 owner: fullmag-public-docs
 last_updated: 2026-11-26
-reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
+reviewed_revision: 3348e96d4b07de4b6587e3b6fa45aed6627bfee7
 source_of_truth: "LLG and AdaptiveTimestep validation, ProblemIR lowering, and explicit RK/ABM3 lane implementations"
 ---
 
@@ -227,7 +227,8 @@ study.stages.add_run(until=0.1e-9, stage_id="fixed_pulse")
 (numerical-methods-time-integration-explicit-runge-kutta-round-trip-and-failure-semantics)=
 ## Diagnostics and failure semantics
 
-- **Requested intent and resolved execution**: `ProblemIR` preserves the user's `requested intent` (`integrator="auto"` or explicit scheme; canonicalized from `dp54`/`bs23`/`rk32`), while the planner and execution receipt record the concrete `resolved execution` method and device lane.
+- Python normalizes aliases (`dp54`, `bs23`, `rk32`). `ProblemIR` keeps the requested intent, including `auto`. The run record gives the resolved execution method and device.
+- For LLG time evolution, `auto` selects RK45 by default. It selects RK23 for [adaptive FEM waveguides with weak bulk damping and face absorbers](../../python-api/dynamics/integrators.md). Compare both methods at the same tolerance and check the target observable. A lower cost per step does not guarantee a shorter run.
 - **Validation errors**: Combining `fixed_timestep` and `adaptive_timestep` simultaneously, or attaching `adaptive_timestep` to fixed-only integrators (`heun`, `rk4`, `abm3`), raises immediate `ValueError` validation errors in Python and planner rejection in Rust. Fixed-step execution with `rk23`/`rk45` is valid when `adaptive_timestep` is unset.
 - **Unsupported combinations**: Requesting `abm3` on native FEM GPU or `coupled_imex_ark2` without a transient spin-transport module is rejected fail-closed before solver startup.
 - **Atomic stage failure (`LLG-TD-ATOMIC-V1`)**: Non-finite stage fields or RHS evaluations immediately abort the attempted step and restore the pre-attempt magnetization and effective-field snapshot (`rk_step_transaction.hpp`).
@@ -272,3 +273,4 @@ study.stages.add_run(until=0.1e-9, stage_id="fixed_pulse")
 | FDM Engine | [`crates/fullmag-engine/src/fdm/cpu/integrators.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/integrators.rs#L4322) | [`abm3_step_soa_state_buf`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/integrators.rs#L4322) | FDM CPU SoA `abm3` predictor–corrector step |
 | FDM Engine | [`crates/fullmag-engine/src/fdm/cpu/state.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/state.rs#L29) | [`FdmCpuSolverCheckpointV1`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fdm/cpu/state.rs#L29) | FDM CPU multistep (`abm3`) checkpoint state representation |
 | FDM Runner | [`crates/fullmag-runner/src/lib.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/lib.rs#L7288) | [`resume_reference_fdm_from_abm3_checkpoint`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/lib.rs#L7288) | Resumes FDM CPU `abm3` execution from a saved multistep checkpoint |
+| Planner | [`crates/fullmag-plan/src/validate.rs`](https://github.com/MateuszZelent/fullmag/blob/3348e96d4b07de4b6587e3b6fa45aed6627bfee7/crates/fullmag-plan/src/validate.rs#L566) | [`planned_study_controls`](https://github.com/MateuszZelent/fullmag/blob/3348e96d4b07de4b6587e3b6fa45aed6627bfee7/crates/fullmag-plan/src/validate.rs#L566) | Resolve the automatic time integrator and keep the request. |

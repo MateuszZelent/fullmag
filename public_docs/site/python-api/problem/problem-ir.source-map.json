@@ -1,6 +1,6 @@
 {
   "document": {
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
+    "reviewed_revision": "3348e96d4b07de4b6587e3b6fa45aed6627bfee7",
     "path": "public_docs/site/python-api/problem/problem-ir.md"
   },
   "backend_matrix": [
@@ -28,6 +28,12 @@
   "equations": [],
   "symbols": [],
   "sources": [
+    {
+      "id": "auto-time-integrator",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "planned_study_controls",
+      "responsibility": "Resolve the automatic time integrator and keep the request."
+    },
     {
       "id": "owner",
       "path": "packages/fullmag-py/src/fullmag/model/problem.py",
