@@ -13,6 +13,7 @@ interface Selection {
   projects: Catalog["projects"];
   partitions: NonNullable<Catalog["partitions"]>;
   mpiLimit?: number;
+  mpiBoxEnabled?: boolean;
   error?: string;
 }
 
@@ -40,7 +41,8 @@ export function useEngineProjects(handle: string | null) {
       if (!partitions.length) {
         throw new Error("No PCSS image has passed Compute Engine verification yet. You can still use Local.");
       }
-      setSelection({ handle, generation, projects: reply.projects, partitions, mpiLimit: reply.cpu_mpi_max_nodes });
+      setSelection({ handle, generation, projects: reply.projects, partitions, mpiLimit: reply.cpu_mpi_max_nodes,
+        mpiBoxEnabled: reply.cpu_mpi_box_solve_enabled });
     }).catch(error => {
       if (signal.aborted) return;
       setSelection({ handle, generation, projects: [], partitions: [],
@@ -54,6 +56,7 @@ export function useEngineProjects(handle: string | null) {
     projects: current?.projects ?? [],
     partitions: current?.partitions ?? [],
     mpiLimit: current?.mpiLimit,
+    mpiBoxEnabled: current?.mpiBoxEnabled,
     error: current?.error,
     retry: () => setGeneration(n => n + 1),
   };
@@ -61,15 +64,18 @@ export function useEngineProjects(handle: string | null) {
 
 /** Sizing has no reservation side effects. A Box capability cannot qualify a complete study. */
 export function useStudyMpiPlan(handle: string | null, data: PcssEngineDefaults, mode: RemoteTarget,
-  limit: number | undefined, eligible: boolean) {
+  catalog: Pick<Selection, "mpiLimit" | "mpiBoxEnabled">, eligible: boolean) {
   const { api } = useKernel();
   const { cpu_mpi: mpi, partition, project_id, memory_gb, num_cpus } = data;
   const [result, setResult] = useState<{ handle: string; key: string; message: string }>();
-  const key = JSON.stringify([mode, project_id, partition, mpi, memory_gb, num_cpus, limit]);
-  const unavailable = !limit ? "MicroLab has not enabled CPU MPI reservations on this account."
-    : mpi && mpi.nodes > limit ? `This account allows up to ${limit} nodes.` : null;
+  const { mpiLimit: limit, mpiBoxEnabled } = catalog;
+  const key = JSON.stringify([mode, project_id, partition, mpi, memory_gb, num_cpus, limit, mpiBoxEnabled]);
+  const reason = mpiBoxEnabled === false ? "The MicroLab CPU MPI Solve gateway is disabled."
+    : !limit ? "MicroLab has not enabled CPU MPI reservations on this account."
+    : mpi && mpi.nodes > limit ? `This account allows up to ${limit} nodes.`
+    : "MicroLab has not qualified MPI for full studies.";
   useEffect(() => {
-    if (!eligible || !handle || !project_id || !mpi || unavailable || partition === "proxima") return;
+    if (!eligible || !handle || !project_id || !mpi || partition === "proxima" || limit === undefined) return;
     const controller = new AbortController();
     const { signal } = controller;
     const save = (message: string) => {
@@ -81,20 +87,25 @@ export function useStudyMpiPlan(handle: string | null, data: PcssEngineDefaults,
         threads_per_rank: num_cpus / mpi.ranks_per_node, memory_mib_per_node: memory_gb * 1024 },
     }, signal).then(reply => {
       if (reply.operation !== "plan_cpu_mpi" || reply.project_id !== project_id || reply.mode !== mode
+        || reply.can_submit !== false || reply.reasons.length !== 1 || reply.reasons[0] !== "MPI_RUNTIME_UNQUALIFIED"
+        || reply.allocation.schema !== "fullmag.microlab.cpu_mpi.v1"
         || reply.partition !== partition || reply.max_workers !== 1 || reply.allocation.nodes !== mpi.nodes
         || reply.allocation.ranks_per_node !== mpi.ranks_per_node || reply.allocation.fabric !== mpi.fabric
         || reply.allocation.threads_per_rank !== num_cpus / mpi.ranks_per_node
         || reply.allocation.memory_mib_per_node !== memory_gb * 1024
         || reply.budget.solver_cpus !== mpi.nodes * num_cpus
         || reply.budget.allocated_cpus !== mpi.nodes * (num_cpus + 4)
+        || reply.budget.allocated_cpus_per_node !== num_cpus + 4
+        || reply.budget.slurm_cpus_per_task !== (num_cpus + 4) / mpi.ranks_per_node
         || reply.budget.concurrent_nodes !== mpi.nodes || reply.budget.ranks !== mpi.nodes * mpi.ranks_per_node
         || reply.budget.memory_mib !== mpi.nodes * memory_gb * 1024)
         throw new Error("Unconfirmed MPI plan");
-      save(`${reply.budget.solver_cpus} solver CPUs · ${reply.budget.allocated_cpus} allocated CPUs · ${reply.budget.memory_mib / 1024} GiB total. MicroLab has not qualified MPI for full studies. No nodes reserved.`);
+      save(`${reply.budget.solver_cpus} solver CPUs · ${reply.budget.allocated_cpus} allocated CPUs · ${reply.budget.memory_mib / 1024} GiB total. ${reason} No nodes reserved.`);
     }).catch(() => save("MicroLab could not confirm the requested MPI allocation. No nodes reserved."));
     return () => controller.abort();
-  }, [api.microLab, handle, key, eligible, mode, project_id, partition, mpi, memory_gb, num_cpus, unavailable]);
+  }, [api.microLab, handle, key, eligible, mode, project_id, partition, mpi, memory_gb, num_cpus, limit, reason]);
   if (!eligible || !mpi) return null;
-  return unavailable ?? (result?.handle === handle && result.key === key
-    ? result.message : "Checking CPU MPI resources with MicroLab…");
+  if (limit === undefined) return reason;
+  return result?.handle === handle && result.key === key
+    ? result.message : "Checking CPU MPI resources with MicroLab…";
 }
