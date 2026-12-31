@@ -104,9 +104,9 @@ class CpuMpiGateTests(unittest.TestCase):
             with patch.dict(gate.os.environ, env, clear=True), patch.object(
                     gate, "run_case", side_effect=lambda path, name, _: calls.append((path, name))):
                 gate.main()
-                self.assertEqual(len(set(calls)), 63)
+                self.assertEqual(len(set(calls)), 71)
                 for lane in ("fdm", "fem"):
-                    for ranks in range(1, 5):
+                    for ranks in (1, 2, 3, 4, 5, 6, 10, 15):
                         self.assertIn((fem / "cpu-mpi", f"cpu_mpi_solve_{lane}_{ranks}"), calls)
                 self.assertIn((fem / "cpu-mpi", "cpu_mpi_rejects_singleton_world"), calls)
                 self.assertIn((fem / "cpu-mpi/backends/fem", "fem_mpi_air_only_rank"), calls)

@@ -5,7 +5,7 @@
 #include <sys/resource.h>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
+#include <string_view>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -14,6 +14,21 @@
 
 namespace {
 using namespace fullmag::mpi::solve;
+
+constexpr std::uint32_t max_ranks = 15;
+
+constexpr std::uint32_t rank_count(std::string_view text) {
+    if (text.empty() || text.size() > 2 || text.front() == '0') return 0;
+    std::uint32_t n = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return 0;
+        n = n * 10 + static_cast<unsigned>(c - '0');
+    }
+    return n <= max_ranks ? n : 0;
+}
+static_assert(rank_count("5") == 5 && rank_count("10") == 10 && rank_count("15") == 15);
+static_assert(!rank_count("05") && !rank_count("+5") && !rank_count("0") &&
+              !rank_count("5x") && !rank_count("16") && !rank_count("100"));
 
 void check(MPI_Comm comm, int code) {
     if (code != MPI_SUCCESS) {
@@ -107,8 +122,8 @@ bool run(MPI_Comm comm, int rank, int size) {
     if (!fullmag::mpi::all_ok(comm, out.samples.size() == static_cast<std::size_t>(input.steps)
         && std::isfinite(out.seconds) && out.seconds > 0 && write_field(rank, out)
         && getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss > 0)) return false;
-    std::array<long, 6> rss{};
-    std::array<double, 6> seconds{};
+    std::array<long, max_ranks> rss{};
+    std::array<double, max_ranks> seconds{};
     check(comm, MPI_Gather(&usage.ru_maxrss, 1, MPI_LONG, rss.data(), 1, MPI_LONG, 0, comm));
     check(comm, MPI_Gather(&out.seconds, 1, MPI_DOUBLE, seconds.data(), 1, MPI_DOUBLE, 0, comm));
     return fullmag::mpi::all_ok(comm, rank != 0 || write_summary(size, out, seconds.data(), rss.data()));
@@ -116,8 +131,9 @@ bool run(MPI_Comm comm, int rank, int size) {
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 2 || std::strlen(argv[1]) != 1 || argv[1][0] < '1' || argv[1][0] > '6') return 2;
-    const fullmag_cpu_mpi_desc_v1 descriptor{1, static_cast<std::uint32_t>(argv[1][0] - '0')};
+    const auto expected = argc == 2 ? rank_count(argv[1]) : 0;
+    if (!expected) return 2;
+    const fullmag_cpu_mpi_desc_v1 descriptor{1, expected};
     fullmag_cpu_mpi_handle handle{};
     fullmag_cpu_mpi_info_v1 info{};
     if (fullmag_cpu_mpi_open_v1(&descriptor, &handle, &info) != FULLMAG_MPI_OK) return 3;
