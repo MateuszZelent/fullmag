@@ -26,6 +26,7 @@
               {# role="main" required by built-in JavaScript search to show a page preview on the result page #}
               <main id="main" role="main">{% block body %}{% endblock %}</main>
 
+              {% include "partials/tutorial_forum_callout.html" %}
               {% include "partials/article_nav.html" %}
               {% include "partials/article_footer.html" %}
             </article>

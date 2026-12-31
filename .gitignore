@@ -18,6 +18,8 @@ apps/desktop/src-tauri/gen/
 !.agents/**/*.md
 !.github/**/*.md
 !testlab/**/*.md
+!forum/*.md
+!forum/**/*.md
 *.zip
 *.patch
 !patches/**/*.patch
@@ -211,6 +213,7 @@ public_docs/site/_templates/partials/*
 !public_docs/site/_templates/partials/product_header.html
 !public_docs/site/_templates/partials/product_footer.html
 !public_docs/site/_templates/partials/product_breadcrumb.html
+!public_docs/site/_templates/partials/tutorial_forum_callout.html
 .worktrees_old/
 
 # Local Windows build/cache outputs; keep these outside the repository.

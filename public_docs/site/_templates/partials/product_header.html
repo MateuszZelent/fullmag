@@ -9,6 +9,7 @@
     | replace("@@AUTHORS_CURRENT@@", "false")
     | replace("@@DOCS_LINK@@", pathto('index'))
     | replace("@@DOCS_CURRENT@@", "page" if pagename == "index" else "location")
+    | replace("@@FORUM_NAV@@", fullmag_forum_nav | default(""))
     | safe
   }}
   <div class="fm-doc-toolbar">

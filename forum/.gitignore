@@ -1,0 +1,5 @@
+.env
+*.env.local
+app.yml
+ssl.crt
+ssl.key

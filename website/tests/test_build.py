@@ -12,7 +12,7 @@ import unittest
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build import ASSETS, CURRENT_DOCS, DOCS, LEGACY_DOCS, ROOT, build
+from build import ASSETS, CURRENT_DOCS, CURRENT_FORUM, DOCS, FORUM_MANIFEST, LEGACY_DOCS, ROOT, build
 
 
 class SiteLinks(HTMLParser):
@@ -150,6 +150,130 @@ class WebsiteBuildTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build(output, CURRENT_DOCS)
             self.assertEqual((output / "keep.txt").read_text(), "keep")
+
+    def test_hidden_forum_state_omits_forum_links_and_unresolved_tokens(self) -> None:
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "site"
+            build(output, CURRENT_DOCS, forum_state="hidden")
+            for name in ("index.html", "authors.html", "privacy.html", "404.html"):
+                page = (output / name).read_text(encoding="utf-8")
+                self.assertNotIn("@@", page, name)
+                self.assertNotIn(CURRENT_FORUM, page, name)
+            self.assertNotIn('id="community"', (output / "index.html").read_text(encoding="utf-8"))
+            self.assertNotIn('id="forum"', (output / "privacy.html").read_text(encoding="utf-8"))
+
+    def test_live_forum_state_links_manifest_categories_and_orcid_privacy_notice(self) -> None:
+        manifest = json.loads(FORUM_MANIFEST.read_text(encoding="utf-8"))
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "site"
+            build(output, CURRENT_DOCS, forum_state="live")
+            home_html = (output / "index.html").read_text(encoding="utf-8")
+            authors_html = (output / "authors.html").read_text(encoding="utf-8")
+            privacy_html = (output / "privacy.html").read_text(encoding="utf-8")
+            not_found_html = (output / "404.html").read_text(encoding="utf-8")
+
+            for name, content in (
+                ("index.html", home_html),
+                ("authors.html", authors_html),
+                ("privacy.html", privacy_html),
+                ("404.html", not_found_html),
+            ):
+                self.assertNotIn("@@", content, name)
+                self.assertIn(f'href="{CURRENT_FORUM}/"', content, name)
+
+            home_parsed = SiteLinks()
+            home_parsed.feed(home_html)
+            self.assertIn("community", home_parsed.ids)
+            self.assertIn("privacy.html#forum", home_parsed.links)
+            self.assertIn("ORCID-only researcher sign-in", home_html)
+
+            by_slug = {entry["slug"]: entry for entry in manifest["categories"]}
+            home_text = unescape(home_html)
+            for slug in ("tutorials", "questions", "ideas", "showcase"):
+                self.assertIn(f"{CURRENT_FORUM}/c/{slug}", home_parsed.links)
+                self.assertIn(by_slug[slug]["name"], home_text)
+
+            legal = SiteLinks()
+            legal.feed(privacy_html)
+            self.assertIn("forum", legal.ids)
+            self.assertIn("https://info.orcid.org/privacy-policy/", legal.links)
+            self.assertIn("_forum_session", privacy_html)
+            self.assertIn("ORCID OpenID Connect", privacy_html)
+
+    def test_rejects_unsupported_forum_state_or_origin(self) -> None:
+        with TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                build(Path(directory) / "bad-state", CURRENT_DOCS, forum_state="staging")
+            with self.assertRaises(ValueError):
+                build(
+                    Path(directory) / "bad-url",
+                    CURRENT_DOCS,
+                    forum_state="live",
+                    forum_url="https://evil.example",
+                )
+
+    def test_sphinx_header_and_conf_match_website_forum_contract(self) -> None:
+        from build import _render_forum_nav
+
+        for template_rel in (
+            "public_docs/site/_templates/partials/product_header.html",
+            "public_docs/site/_templates/changes/versionchanges.html",
+        ):
+            text = (ROOT / template_rel).read_text(encoding="utf-8")
+            self.assertIn("@@FORUM_NAV@@", text, template_rel)
+
+        callout = (
+            ROOT / "public_docs/site/_templates/partials/tutorial_forum_callout.html"
+        ).read_text(encoding="utf-8")
+        self.assertIn("fullmag_forum_url", callout)
+        self.assertIn("/c/tutorials", callout)
+        self.assertIn("/c/questions", callout)
+
+        conf_path = ROOT / "public_docs/site/conf.py"
+        hidden_probe = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                f"import os, runpy; os.environ.pop('FULLMAG_FORUM_URL', None); "
+                f"ns = runpy.run_path({str(conf_path)!r}); "
+                "print(ns['html_context']['fullmag_forum_url'] + '|' + ns['html_context']['fullmag_forum_nav'])",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(hidden_probe.stdout.strip(), "|")
+
+        live_probe = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                f"import json, os, runpy; os.environ['FULLMAG_FORUM_URL'] = {CURRENT_FORUM!r}; "
+                f"ns = runpy.run_path({str(conf_path)!r}); "
+                "print(json.dumps(ns['html_context']))",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        ctx = json.loads(live_probe.stdout)
+        self.assertEqual(ctx["fullmag_forum_url"], CURRENT_FORUM)
+        self.assertEqual(ctx["fullmag_forum_nav"], _render_forum_nav(CURRENT_FORUM))
+
+        bad_probe = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                f"import os, runpy; os.environ['FULLMAG_FORUM_URL'] = 'https://evil.example'; "
+                f"runpy.run_path({str(conf_path)!r})",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad_probe.returncode, 0)
 
 
 if __name__ == "__main__":

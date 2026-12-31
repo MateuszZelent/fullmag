@@ -1,0 +1,125 @@
+{
+  "schema": "fullmag.forum.manifest.v1",
+  "hostname": "forum.fullmag.mzelent.pl",
+  "url": "https://forum.fullmag.mzelent.pl",
+  "website_url": "https://fullmag.mzelent.pl",
+  "docs_url": "https://docs.fullmag.mzelent.pl",
+  "privacy_url": "https://fullmag.mzelent.pl/privacy#forum",
+  "tos_url": "https://fullmag.mzelent.pl/privacy#website-terms",
+  "shared_theme_cookie": "__Secure-fullmag-theme",
+  "shared_cookie_domain": "fullmag.mzelent.pl",
+  "orcid": {
+    "provider_name": "oidc",
+    "production_discovery_url": "https://orcid.org/.well-known/openid-configuration",
+    "sandbox_discovery_url": "https://sandbox.orcid.org/.well-known/openid-configuration",
+    "production_profile_base_url": "https://orcid.org/",
+    "sandbox_profile_base_url": "https://sandbox.orcid.org/",
+    "callback_path": "/auth/oidc/callback",
+    "authorize_scope": "openid",
+    "token_scope": "",
+    "match_by_email": false,
+    "allow_association_change": false,
+    "overrides_email": false,
+    "user_field_name": "ORCID iD"
+  },
+  "auth_policy": {
+    "login_required": false,
+    "allow_new_registrations": true,
+    "enable_local_logins": false,
+    "enable_local_logins_via_email": false,
+    "must_approve_users": false
+  },
+  "plugins": {
+    "core": [
+      "discourse-openid-connect",
+      "discourse-math",
+      "discourse-solved",
+      "discourse-ai"
+    ],
+    "official": [
+      {
+        "name": "docker_manager",
+        "repo": "https://github.com/discourse/docker_manager.git"
+      }
+    ],
+    "local": [
+      {
+        "name": "discourse-fullmag-orcid",
+        "path": "forum/plugins/discourse-fullmag-orcid"
+      }
+    ]
+  },
+  "categories": [
+    {
+      "slug": "announcements",
+      "name": "Announcements",
+      "color": "104DCA",
+      "text_color": "FFFFFF",
+      "position": 1,
+      "description": "Official FullMag releases, validation updates, workshops, and infrastructure notices from the maintainers (staff create topics; ORCID-authenticated researchers may reply).",
+      "permissions": {
+        "staff": 1,
+        "everyone": 2
+      },
+      "allow_accepted_answers": false,
+      "require_topic_approval_env": null,
+      "topic_template": ""
+    },
+    {
+      "slug": "tutorials",
+      "name": "Tutorials & Workflows",
+      "color": "0E7490",
+      "text_color": "FFFFFF",
+      "position": 2,
+      "description": "Step-by-step micromagnetic tutorials, reproducible Python scripts, Control Room workflows, and discussion of official documentation tutorials.",
+      "permissions": {
+        "everyone": 1
+      },
+      "allow_accepted_answers": false,
+      "require_topic_approval_env": "REQUIRE_TUTORIAL_APPROVAL",
+      "topic_template": "## Goal & physical system\nBriefly describe the magnetic system, geometry, and physical observable.\n\n## Environment\n- FullMag version / commit:\n- Engine & device (`fdm`/`fem`, `cpu`/`gpu`, precision):\n\n## Script or workflow steps\n```python\nimport fullmag as fm\n```\n\n## Expected output & references\nDescribe expected spectra, switching curves, or benchmark values, and link any DOI / paper."
+    },
+    {
+      "slug": "questions",
+      "name": "Questions & Problems",
+      "color": "B45309",
+      "text_color": "FFFFFF",
+      "position": 3,
+      "description": "Get help with solver setup, meshing, convergence, GPU execution, Python DSL scripts, and Control Room troubleshooting.",
+      "permissions": {
+        "everyone": 1
+      },
+      "allow_accepted_answers": true,
+      "require_topic_approval_env": null,
+      "topic_template": "## Environment\n- FullMag version / commit:\n- OS / Docker / HPC environment:\n- Engine & device (`fdm`/`fem`, `cpu`/`gpu`):\n\n## Minimal reproducible script\n```python\nimport fullmag as fm\n```\n\n## Observed vs. expected behavior\nPaste relevant error messages, solver diagnostics, or convergence plots."
+    },
+    {
+      "slug": "ideas",
+      "name": "Ideas & Roadmap",
+      "color": "4F46E5",
+      "text_color": "FFFFFF",
+      "position": 4,
+      "description": "Propose new micromagnetic interactions, numerical algorithms, Python DSL ergonomics, Control Room features, and validation benchmarks.",
+      "permissions": {
+        "everyone": 1
+      },
+      "allow_accepted_answers": false,
+      "require_topic_approval_env": null,
+      "topic_template": "## Motivation\nWhat research workflow or physical problem does this proposal address?\n\n## Proposed design or equations\nInclude equations (LaTeX supported via `$...$` / `$$...$$`), references, or desired Python API.\n\n## Validation idea\nHow should the feature be verified against theory or reference solvers?"
+    },
+    {
+      "slug": "showcase",
+      "name": "Showcase & Publications",
+      "color": "15803D",
+      "text_color": "FFFFFF",
+      "position": 5,
+      "description": "Share peer-reviewed papers, preprints, benchmarks, figures, and open datasets created with FullMag.",
+      "permissions": {
+        "everyone": 1
+      },
+      "allow_accepted_answers": false,
+      "require_topic_approval_env": null,
+      "topic_template": "## Publication / project\n- Title:\n- DOI / arXiv / Zenodo link:\n\n## Summary of simulations\nDescribe the micromagnetic model, solver backend, and key scientific takeaways."
+    }
+  ]
+}
