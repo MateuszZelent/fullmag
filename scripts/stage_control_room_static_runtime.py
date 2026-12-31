@@ -10,6 +10,8 @@ RUNTIME_FILES = (
     "dev-server.mjs",
     "scripts/dev-server-public-origin.mjs",
     "scripts/resolve-pnpm-invocation.mjs",
+    "scripts/bundle-docs.mjs",
+    "scripts/dev-source-mirror.mjs",
 )
 
 EXPORT_ENTRYPOINTS = ("index.html", "workspace/index.html")
