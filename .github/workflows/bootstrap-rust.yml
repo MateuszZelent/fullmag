@@ -71,6 +71,11 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::tests::only_explicit_cpu_mpi_status_not_found_gets_reservation_code -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::solve::tests::validates_solve_and_status_identity_and_result -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::solve::tests::rejects_invalid_models_and_unknown_fields -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::solve::tests::solve_status_accepts_only_supported_node_and_rank_pairs -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::tests::all_modes_accept_only_supported_layouts_and_exact_budgets -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::derives_all_supported_layouts_and_blocks_legacy_targets -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::authored_distributed_study_cannot_run_as_a_single_process_or_lose_its_budget -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::invalid_persisted_preferences_fail_closed -- --exact
 
       - name: Verify MicroLab saved login and explicit removal across local instances
         run: |
