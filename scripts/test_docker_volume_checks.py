@@ -375,14 +375,19 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         backend = {'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
                    'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
                               for path in ('/build', '/opt/fullmag/control')]}
-        control = mock.MagicMock(project='selected', volume='control')
-        receipt = {}
+        control = mock.MagicMock(project='selected', volume='control', namespace='')
+        receipt = {'attempt': 'a' * 32}
         control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
         with mock.patch.object(authoring.codegen, '_running_service', return_value=('backend', backend)), \
                 mock.patch.object(authoring, '_source_hashes', return_value={}), \
                 mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
-                mock.patch.object(authoring, 'docker_capture', side_effect=results), mock.patch('builtins.print'):
+                mock.patch.object(authoring, 'docker_capture', side_effect=results) as capture, mock.patch('builtins.print'):
             self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), expected)
+        if scope == 'microlab-runner-contracts' and sys.platform.startswith('linux'):
+            self.assertEqual(receipt['host_observer'], authoring.microlab_observer())
+            args = capture.call_args.args
+            self.assertEqual(args[args.index(authoring.CHECK_SCRIPT) + 1:],
+                             ('--microlab-attempt', receipt['attempt'], *receipt['commands'][0]))
         self.assertEqual(package.call_args_list, [mock.call('backend', Path('.'), include_fem=True)] * (2 if native else 0))
         self.assertEqual(receipt['exit_code'], expected)
         self.assertEqual(receipt['runtime_qualification'], 'NOT VERIFIED')

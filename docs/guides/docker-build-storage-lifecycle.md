@@ -336,6 +336,27 @@ pierwotnego właściciela ponów test.
 just docker-dev-control-checks "$PWD" microlab-runner-contracts
 ```
 
+### Przerwanie procesu obserwującego test API MicroLaba
+
+Jeśli proces na hoście zakończył się, a `receipt.json` nadal wskazuje
+`running`, najpierw sprawdź pole `host_observer`. Procedura dotyczy
+`microlab-runner-contracts` w Linux lub WSL na tym samym jądrze co backend,
+w pierwotnej przestrzeni PID i przy niezmienionych źródłach. Obie usługi
+muszą być zdrowe, a pierwotny właściciel musi trzymać blokadę. Obowiązują też
+warunki bezczynności opisane powyżej.
+
+```bash
+just docker-dev-reconcile-interrupted-observer "$PWD" "$attempt" "$receipt_sha256" "$helper_id" "$backend_id"
+# Po sprawdzeniu planu i identyfikatorów tej samej próby
+just docker-dev-reconcile-interrupted-observer "$PWD" "$attempt" "$receipt_sha256" "$helper_id" "$backend_id" true "$plan_sha256"
+```
+
+Brak danych obserwatora, niedostępne `pidfd_open` lub zajęty ponownie PID
+blokują zamknięcie. Zachowaj wtedy oryginalne pliki i blokadę do diagnozy.
+Spóźnione polecenie sprawdza aktualność próby pod blokadą backendu przed
+startem testu. Zamknięcie zapisuje `failed-confirmed` i nieznany wynik
+polecenia. Po zwolnieniu blokady przez właściciela powtórz test osobno.
+
 ### Osierocony marker `active` przy zamykaniu worktree
 
 Każda operacja na wolumenie `fullmag-build-control-*` zapisuje plik

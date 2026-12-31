@@ -13,6 +13,7 @@ export interface InspectorHostContextValue {
   descriptor: InspectorDescriptor;
   /** Only the selection outlet owns the workspace's tab and section address. */
   navigation?: ReturnType<typeof workspaceNavigation>;
+  scrollScopeKey?: string | null;
   focusDisabled: boolean;
   onFocus: () => void;
   onSelectBreadcrumb: (selection: InspectorHostBreadcrumbSelection) => void;
