@@ -138,6 +138,27 @@ zespolonej podatności oraz największy błąd mocy muszą być mniejsze niż
 | 50 mT | 1,43 GHz | 2,76324 | 57,846 |
 | 80 mT | 2,26 GHz | 2,77118 | 91,095 |
 
+### Kontrola w dziedzinie czasu
+
+W układzie o osi trzeciej wzdłuż pola równowagi składowa pierwsza
+odpowiada polaryzacji RF. Dla $w=m_1+i m_2$ po jednostkowym impulsie pola
+równanie i warunek początkowy mają postać
+
+$$
+\dot{w} = \frac{\gamma_0 H_0(i-\alpha)}{1+\alpha^2} w,\qquad
+w(0^+) = \frac{\gamma_0(\alpha-i)}{1+\alpha^2}.
+$$
+
+Wartość początkowa jest odpowiedzią na jednostkę całki pola po czasie,
+w (A·s/m)⁻¹. Transformatę $M_s\,\mathrm{Re}(w)$ liczymy ze znakiem
+ujemnym w wykładniku. Przebieg 100 ns daje co 10 MHz dokładnie próbki
+używane w mapie. Wykorzystujemy metodę RK4 i całkowanie trapezami.
+Po zmianie kroku z 2 do 1 ps błąd zespolonej podatności względem wzoru
+analitycznego powinien zmaleć i osiągnąć mniej niż $5\cdot10^{-6}$
+maksimum jej modułu. Dla mapy FEM względem przebiegu czasowego obowiązuje
+ten sam próg 0,5% co przy porównaniu ze wzorem. Jest to kontrola modelu
+jednorodnego. Nie obejmuje ewolucji czasowej siatki FEM z odmagnesowaniem.
+
 ### Odrębne wykonania FEM CPU z polem odmagnesowującym
 
 Dla przykładu z filmem 100 × 100 × 10 nm przygotowałem osobne sesje

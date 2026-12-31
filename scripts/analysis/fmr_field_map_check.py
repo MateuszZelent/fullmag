@@ -38,6 +38,26 @@ def reference(bx, hz):
     return chi, -0.5 * MU0 * omega * chi.imag
 
 
+def impulse_spectrum(bx, dt):
+    """Integrate the transverse unit impulse in time with a fixed RK4 step."""
+    import numpy as np
+
+    duration = 100e-9
+    n = round(duration / dt)
+    require(n > 800 and math.isclose(n * dt, duration, rel_tol=1e-12), "Invalid FFT grid")
+    field = math.hypot(bx, 0.010) / MU0
+    impulse = GAMMA0 * (ALPHA - 1j) / (1 + ALPHA**2)
+    z = -field * impulse * dt
+    # For dw/dt = lambda*w the RK4 update is a scalar multiplication.
+    states = np.full(n + 1, 1 + z + z**2 / 2 + z**3 / 6 + z**4 / 24, dtype=complex)
+    states[0] = impulse
+    response = np.multiply.accumulate(states).real * MS
+    # Half-weight both endpoints. At each DFT bin the final phasor equals 1.
+    response[0] = (response[0] + response[-1]) / 2
+    bins = np.fft.rfft(response[:-1]) * dt
+    return [complex(bins[round(f * duration)]) for f in FREQUENCIES]
+
+
 def width_hz(power):
     """Piecewise-linear half-maximum crossings bracketing the sampled peak."""
     peak = max(range(len(power)), key=power.__getitem__)
@@ -129,6 +149,10 @@ def verify(path):
                 "Excessive residual")
         chi = list(map(complex, data["susceptibility_re"], data["susceptibility_im"]))
         measured = measure(bx, chi, data["absorbed_power_density"])
+        impulse = impulse_spectrum(bx, 1e-12)
+        time_error = max(abs(a - b) for a, b in zip(chi, impulse)) / max(map(abs, impulse))
+        require(time_error < 0.005, f"Time-domain susceptibility mismatch: {time_error}")
+        measured["max_chi_error_over_time_domain_peak"] = time_error
         measured["max_relative_residual"] = max(data["relative_residual_l2_norm"])
         rows.append(measured)
     require(len(seen_states) == ROWS, "Changing field direction must change equilibrium")

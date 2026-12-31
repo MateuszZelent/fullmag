@@ -24,6 +24,21 @@ class MacrospinComparison(unittest.TestCase):
             self.assertLess(abs(report["peak_hz"] - GAMMA0 * field / math.tau), 1e7)
             self.assertTrue(all(p > 0 for p in power))
 
+    def test_time_domain_impulse_converges_with_the_correct_phase(self):
+        from fmr_field_map_check import impulse_spectrum
+
+        for bx in FIELDS:
+            frequency = [reference(bx, f)[0] for f in FREQUENCIES]
+            peak = max(map(abs, frequency))
+            errors = []
+            for step in (2e-12, 1e-12):
+                time = impulse_spectrum(bx, step)
+                self.assertEqual(len(time), len(frequency))
+                errors.append(max(abs(a - b) for a, b in zip(time, frequency)) / peak)
+                self.assertLess(time[max(range(len(time)), key=lambda j: abs(time[j]))].imag, 0)
+            self.assertLess(errors[1], errors[0])
+            self.assertLess(errors[1], 5e-6)
+
     def test_incomplete_band_pair_rejected(self):
         with self.assertRaisesRegex(ValueError, "301 samples"):
             measure(FIELDS[0], [1j] * 300, [1] * 300)
