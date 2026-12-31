@@ -1032,6 +1032,8 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     texture_files = tuple(sorted(str(f.relative_to(selected / 'apps/control-room'))
                                  for f in module.rglob('*') if f.suffix in ('.tsx', '.ts', '.json')))
     texture_files += ('src/kernel/resources/textureResources.ts', 'src/kernel/resources/textureResources.test.ts',
+                      'src/kernel/resources/ResourceInvalidationController.ts',
+                      'src/kernel/resources/ResourceInvalidationController.test.ts',
                       'src/kernel/realtime/RealtimeInvalidationBridge.ts', 'src/kernel/realtime/RealtimeInvalidationBridge.test.ts',
                       'src/kernel/api/ControlRoomApi.ts', 'src/kernel/api/apiTypes.ts',
                       'src/shared/domain/analysis/textureOverlay.ts', 'src/kernel/resources/useSessionStatus.ts',
@@ -1076,6 +1078,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                                   '--pool=threads', '--maxWorkers=1')),
         ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
                     'src/modules/analysis-magnetic-textures', 'src/kernel/resources/textureResources.test.ts',
+                    'src/kernel/resources/ResourceInvalidationController.test.ts',
                     'src/kernel/realtime/RealtimeInvalidationBridge.test.ts',
                     'src/shared/domain/analysis/textureOverlay', 'src/kernel/resources/useSessionStatus',
                     'src/shared/domain/analysis/textureSpatialGeometry.test.ts',

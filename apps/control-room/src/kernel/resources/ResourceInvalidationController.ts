@@ -17,11 +17,20 @@ export class ResourceInvalidationController {
     { revision: ResourceRevision; order: number }
   >();
   private readonly listeners = new Map<ResourceKey, Set<ResourceListener>>();
+  // All revisions, including session replay and prefix updates, advance sequence
+  // before notifying readers. Keep at most one snapshot per subscribed key.
+  private readonly snapshots = new Map<
+    ResourceKey,
+    { sequence: number; revision: ResourceRevision | null }
+  >();
   private sequence = 0;
 
   constructor(private readonly bus: EventBus<KernelEventMap>) {}
 
   getRevision(resourceKey: ResourceKey): ResourceRevision | null {
+    const snapshot = this.snapshots.get(resourceKey);
+    if (snapshot?.sequence === this.sequence) return snapshot.revision;
+
     let revision = this.revisions.get(resourceKey) ?? null;
     let revisionOrder = this.revisionOrders.get(resourceKey) ?? -1;
     const sessionKey = sessionResourceReplayKey(resourceKey);
@@ -51,6 +60,9 @@ export class ResourceInvalidationController {
         revision = selected.revision;
         revisionOrder = selected.order;
       }
+    }
+    if (this.listeners.has(resourceKey)) {
+      this.snapshots.set(resourceKey, { sequence: this.sequence, revision });
     }
     return revision;
   }
@@ -153,6 +165,7 @@ export class ResourceInvalidationController {
       listeners.delete(listener);
       if (listeners.size === 0) {
         this.listeners.delete(resourceKey);
+        this.snapshots.delete(resourceKey);
       }
     };
   }
@@ -164,6 +177,7 @@ export class ResourceInvalidationController {
     this.prefixRevisionOrders.clear();
     this.sessionResourceRevisions.clear();
     this.listeners.clear();
+    this.snapshots.clear();
     this.sequence = 0;
   }
 }
