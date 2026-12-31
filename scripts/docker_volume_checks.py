@@ -249,6 +249,9 @@ IMPORT_FILES = (
     'src/kernel/persistence/ProjectDocumentController.test.ts',
     'src/modules/start/StartScreen.tsx',
     'src/modules/start/model/scriptProject.ts',
+    'src/modules/start/model/desktopReturn.ts',
+    'src/modules/start/model/useWorkspaceScripts.ts',
+    'src/modules/start/model/useWorkspaceScripts.test.tsx',
     'src/modules/start/model/pythonImport.ts',
     'src/modules/start/model/pythonImport.test.ts',
     'src/modules/start/model/importFormats.ts',
@@ -272,6 +275,7 @@ IMPORT_FILES = (
     'next.config.test.ts',
 )
 IMPORT_TESTS = (
+    'src/modules/start/model/useWorkspaceScripts.test.tsx',
     'src/kernel/persistence/ScriptProjectActivation.test.ts',
     'src/kernel/persistence/ProjectDocumentController.test.ts',
     'src/modules/start/model/pythonImport.test.ts',
