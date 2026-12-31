@@ -252,6 +252,24 @@ class CloseTests(unittest.TestCase):
         self.close()
         self.assertEqual(self.removed, ["b" * 64, "a" * 64])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux session mount")
+    def test_release_probe_uses_pinned_readonly_bind_after_container_is_gone(self):
+        import docker_group_close as close
+        backend = deepcopy(self.pair["backend"])
+        backend["Mounts"] = [{"Type": "bind", "Destination": "/state",
+                              "Source": "/verified/state", "RW": True}]
+        digest = "d" * 64
+        result = mock.Mock(returncode=0, stdout=(digest + "\n").encode())
+        with mock.patch("docker_engine_inventory.current_engine", return_value=mock.Mock(engine="podman")), \
+                mock.patch("docker_engine_inventory.inspect_consumers", side_effect=AssertionError("detached")), \
+                mock.patch("docker_volume_preowner_drained._python_helper_args", return_value=["--entrypoint"]), \
+                mock.patch("docker_build_control.bounded_capture", return_value=result) as capture:
+            close._released_session(self.control, backend, digest)
+            self.assertIn("type=bind,src=/verified/state,dst=/state,readonly", capture.call_args.args[0])
+            result.stdout = b"changed\n"
+            with self.assertRaises(retirement.CacheRetirementError):
+                close._released_session(self.control, backend, digest)
+
     def test_only_exact_failed_successor_can_follow_a_verified_idle_drain(self):
         from docker_group_close import _diagnostic_successor
         verified = self.records["development/verified.json"]

@@ -74,7 +74,7 @@ def _released_session(control, backend, expected):
     """Observe the stopped store read-only, including its existing native locks."""
     import shlex
     import docker_volume_preowner_drained as base
-    from docker_volume_linux_supervision_stop import readonly_mount
+    from docker_volume_capture_failure_reconcile import _mount_arg
     from docker_build_control import bounded_capture
 
     _require(re.fullmatch("[a-f0-9]{64}", expected), "Missing released writer pin")
@@ -109,7 +109,12 @@ with regular(root/'WRITER.owner.json') as f:
 """
     command = base._python_helper_args(control, "python3 -I -B -c " + shlex.quote(code), backend["Image"])
     offset = command.index("--entrypoint")
-    command[offset:offset] = ["--mount", readonly_mount(backend, "/state")]
+    # After the durable detach intent the container may already be gone.
+    # Only the verified host bind is admissible here, never a named volume
+    # whose subpath would require reinspection of a live container.
+    mount = _mount_arg(backend, "/state")
+    _require(mount.startswith("type=bind,"), "A session bind is required")
+    command[offset:offset] = ["--mount", mount]
     result = bounded_capture(command, data=b"", timeout=60, maximum=4096)
     _require(result.returncode == 0 and result.stdout == (expected + "\n").encode(),
              "Session release, emptiness or native locks not confirmed")
