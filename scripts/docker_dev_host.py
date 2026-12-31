@@ -8,6 +8,7 @@ from pathlib import Path
 import posixpath
 import re
 import shutil
+import stat
 import sys
 
 import fullmag_storage as storage
@@ -225,6 +226,25 @@ def validate_linux_mounts(paths):
                     f"{root} ({root_stat.st_dev}, {root_stat.st_ino}). "
                     f"Stop containers using it and unmount the stale alias or restart Docker Desktop."
                 )
+
+
+def matches_wsl_checkout_alias(source, daemon_source):
+    """Prove a Desktop alias names this registered directory in the current WSL distro."""
+    if os.name != "posix" or not isinstance(daemon_source, str) or not isinstance(source, str):
+        return False
+    match = _DESKTOP_WSL_BIND_ALIAS_RE.fullmatch(daemon_source)
+    root = _current_wsl_alias_root()
+    if (match is None or root is None or match[1] != root.name
+            or match[2] != hashlib.sha256(os.fsencode(source)).hexdigest()):
+        return False
+    try:
+        checkout = _absolute_unlinked_path(source, "registered checkout")
+        alias = _absolute_unlinked_path(root / match[2], "Docker Desktop checkout alias")
+        expected, observed = os.lstat(checkout), os.lstat(alias)
+    except (OSError, ValueError):
+        return False
+    return (stat.S_ISDIR(expected.st_mode) and stat.S_ISDIR(observed.st_mode)
+            and os.path.samestat(expected, observed))
 
 
 def validate_daemon_bind_aliases(

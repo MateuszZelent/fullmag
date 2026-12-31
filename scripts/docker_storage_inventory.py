@@ -149,6 +149,19 @@ def _matches_source(mount, root, subpath):
                  or (mount.get("Source") == root and mount.get("SubPath") == subpath)))
 
 
+def _checkout_matches(mount, source):
+    if mount.get("Type") != "bind" or mount.get("RW") is not False:
+        return False
+    if mount.get("Source") == source:
+        return True
+    from docker_dev_host import matches_wsl_checkout_alias
+    from docker_engine_inventory import current_engine
+
+    binding = current_engine()
+    return bool(binding and binding.engine == "docker" and binding.windows_desktop_id
+                and matches_wsl_checkout_alias(source, mount.get("Source")))
+
+
 def reader(doc, identities, name, mountpoint, role):
     """Match the registered source, exact control, package alias and complete volume view."""
     labels = doc["Config"]["Labels"]
@@ -163,8 +176,7 @@ def reader(doc, identities, name, mountpoint, role):
     target = TARGETS[role]
     mount, checkout, control = (mounts.get(path, {}) for path in (target, "/opt/fullmag/source", CONTROL))
     subpath = {"cargo": shared.CARGO_HOME_DIRECTORY, "pnpm": shared.PNPM_STORE_DIRECTORY}.get(role, "")
-    if (len(mounts) != len(doc["Mounts"]) or checkout.get("Type") != "bind"
-            or checkout.get("Source") != source["source_root"] or checkout.get("RW") is not False
+    if (len(mounts) != len(doc["Mounts"]) or not _checkout_matches(checkout, source["source_root"])
             or control.get("Name") != control_volume_name(project) or control.get("Type") != "volume"
             or mount.get("Type") != "volume" or mount.get("Name") != name
             or not _matches_source(mount, mountpoint, subpath)
