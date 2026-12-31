@@ -116,7 +116,8 @@ export function proofFromManifest(manifest) {
   const execution = JSON.stringify([requested,resolved,device,p.requested_analysis_device ?? null]);
   const scope = JSON.stringify({dataset:source.dataset_id ?? null,stage:source.stage_id ?? null,study:null});
   return {kind:"active_session",sha256:source.portable_content_sha256,discretization:p.discretization,
-    scopeSha256:sha(scope),execution:sha(execution)};
+    // textureSourceProof hashes the canonical JSON of the execution string.
+    scopeSha256:sha(scope),execution:sha(JSON.stringify(execution))};
 }
 
 function validProof(p) {

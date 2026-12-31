@@ -76,7 +76,9 @@ test("reconstructs the exact qualified proof from the wire manifest", () => {
   const p = proofFromManifest(manifest);
   assert.equal(p.sha256,"a".repeat(64));
   assert.equal(p.discretization,"fdm");
-  assert.match(p.scopeSha256,/^[a-f0-9]{64}$/);
+  // Same active-session example as textureAnalysisHistory.test.ts.
+  assert.equal(p.scopeSha256,"86709cbad3aeabc9aba5821d1f3e6a1757dc66f35e692d35171dc2d4fc9092ca");
+  assert.equal(p.execution,"18d4ae02a8b54476f7989c4489d07bc678070689854ecc51a1a62cea6c671fc9");
   assert.equal(proofFromManifest({...manifest,source:{...manifest.source,source_kind:"saved_run"}}),null);
   assert.equal(proofFromManifest({...manifest,provenance:{...manifest.provenance,
     resolved_execution:{...lane,device:"unknown"}}}),null);

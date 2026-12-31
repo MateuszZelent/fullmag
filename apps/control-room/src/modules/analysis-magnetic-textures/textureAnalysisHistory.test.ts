@@ -17,6 +17,19 @@ function wire(hash = "a".repeat(64), disc = "fdm") {
       resolved_analysis_device:"cpu",discretization:disc,field_revision:"2",mesh_revision:null}};
 }
 describe("source-bound texture recipes", () => {
+  it("binds the selected session with the same execution evidence as the browser review", () => {
+    const lane = {backend:"fdm",device:"cpu",precision:"f64",mode:"native",lossy_fallback_used:false};
+    const input = wire();
+    const manifest = normalizeTextureResultManifestWire({...input,
+      source:{...input.source, stage_id:null, dataset_id:null},
+      provenance:{...input.provenance, requested_execution:lane, resolved_execution:lane,
+        requested_analysis_device:"cpu", resolved_analysis_device:"cpu"}});
+    expect(textureSourceProof(manifest)).toMatchObject({
+      scopeSha256:"86709cbad3aeabc9aba5821d1f3e6a1757dc66f35e692d35171dc2d4fc9092ca",
+      execution:"18d4ae02a8b54476f7989c4489d07bc678070689854ecc51a1a62cea6c671fc9",
+    });
+  });
+
   it("propagates the physical fingerprint and accepts FDM without a mesh revision", () => {
     const manifest = normalizeTextureResultManifestWire(wire());
     expect(manifest.provenance.mesh_revision).toBeNull();
