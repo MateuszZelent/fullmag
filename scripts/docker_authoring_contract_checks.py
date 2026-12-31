@@ -670,6 +670,23 @@ def _relaxation_contracts_passed(output):
     ))
 
 
+STORAGE_TESTS = {
+    'fullmag-session': ('docker_desktop_storage::fem_library_tests::', (
+        'loaded_executable_mapping_matches_its_open_file',
+        'restore_crash_and_gc_during_hash_require_a_stable_final_read',
+        'no_retry_for_replaced_path_permission_change_tampering_or_remap',
+        'initial_size_hash_mapping_and_execution_mode_must_match',
+    )),
+    'fullmag-api': ('development_accepted_restore::terminal_observation::tests::', (
+        'private_input_rejects_unknown_and_incomplete_controls',
+        'process_receipt_allows_only_supported_optional_annotation_shapes',
+        'historical_terminal_observation_annotation_accepts_producer_cas_bindings',
+        'historical_compute_terminal_observation_annotation_accepts_producer_cas_bindings',
+        'historical_terminal_observation_annotation_rejects_partial_tampered_and_foreign_pins',
+    )),
+}
+
+
 def _check_timeout(scope, command):
     if scope == 'woodpile-relaxation-contracts':
         return 2 * 60 * 60
@@ -681,7 +698,7 @@ def _check_timeout(scope, command):
         return 4 * 600 + 120
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
-    if (scope in ('static-field-probes', 'microlab-runner-contracts',
+    if (scope in ('static-field-probes', 'microlab-runner-contracts', 'storage-integrity',
                   'woodpile-rust-contracts', 'woodpile-ledger-contracts',
                   'woodpile-quadratic-geometry-rust') and '/root/.cargo/bin/cargo' in command):
         return 2 * 60 * 60
@@ -960,6 +977,11 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
             ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', 'CARGO_INCREMENTAL=0',
              'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', '/root/.cargo/bin/cargo', 'test', '--locked',
              '--profile', 'backend-dev', '-p', 'fullmag-session', '--lib', 'fem_library_tests::'),
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG',
+             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'CARGO_INCREMENTAL=0',
+             'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', '/root/.cargo/bin/cargo', 'test', '--locked',
+             '--profile', 'backend-dev', '-j1', '-p', 'fullmag-api', '--bin', 'fullmag-api',
+             'development_accepted_restore::terminal_observation::tests::', '--', '--test-threads=1'),
         ),
         "accepted-runtime-ownership-contracts": tuple(
             # These tests allocate private native SessionStores under TMPDIR.
@@ -1161,6 +1183,12 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
                 harness_error = 'Selected Rust test harness did not execute tests'
                 break
+            if scope == 'storage-integrity' and '/root/.cargo/bin/cargo' in command:
+                prefix, names = STORAGE_TESTS[command[command.index('-p') + 1]]
+                passed = set(output.splitlines())
+                if any(f'test {prefix}{name} ... ok' not in passed for name in names):
+                    harness_error = 'Required storage integrity regressions did not all execute and pass'
+                    break
             if scope == 'woodpile-relaxation-contracts' and not _relaxation_contracts_passed(output):
                 harness_error = 'All native relaxation and magnetic space contracts must complete'
                 break

@@ -503,6 +503,22 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         self.assertEqual(authoring._check_timeout(scope, ('/usr/bin/env', 'python3')), 1800)
         self.assertEqual(authoring._check_timeout('authoring-contracts', command), 1800)
 
+    def test_storage_integrity_rejects_filtered_out_or_ignored_required_tests(self):
+        python = subprocess.CompletedProcess([], 0, b'', b'Ran 1 test in 1.0s\nOK\n')
+        unrelated = subprocess.CompletedProcess([], 0, b'running 1 test\ntest unrelated ... ok\n'
+                                               b'test result: ok. 1 passed; 0 failed; 0 ignored;\n', b'')
+        receipt = self._check_authoring_scope('storage-integrity', [python, unrelated, unrelated], 1, native=False)
+        self.assertIn('storage', receipt['error'])
+        self.assertIn('terminal_observation::tests::', ' '.join(receipt['commands'][-1]))
+
+    def test_storage_integrity_only_extends_the_budget_for_cold_cargo_checks(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = 'storage-integrity'
+        cargo = ('/usr/bin/env', '/root/.cargo/bin/cargo', 'test', '--bin', 'fullmag-api')
+        self.assertEqual(authoring._check_timeout(scope, cargo), 7200)
+        self.assertEqual(authoring._check_timeout(scope, ('/usr/bin/env', 'python3')), 1800)
+
     def test_static_probe_cold_compile_budget_only_applies_to_its_cargo_commands(self):
         import docker_authoring_contract_checks as authoring
 
