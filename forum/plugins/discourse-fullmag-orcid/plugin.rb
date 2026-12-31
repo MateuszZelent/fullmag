@@ -31,13 +31,14 @@ after_initialize do
           description: "Verified ORCID researcher identifier populated automatically on ORCID sign-in.",
           field_type: "text",
           editable: false,
+          show_on_signup: false,
           show_on_profile: true,
           show_on_user_card: true,
           searchable: true
         )
-      elsif field.editable || !field.show_on_profile || !field.show_on_user_card
-        # Keep the existing field read-only and visible in both locations.
-        field.update!(editable: false, show_on_profile: true, show_on_user_card: true)
+      elsif field.editable || field.show_on_signup || !field.show_on_profile || !field.show_on_user_card
+        # Keep the field read-only, hidden at signup, and visible on profiles and cards.
+        field.update!(editable: false, show_on_signup: false, show_on_profile: true, show_on_user_card: true)
       end
       field
     end
@@ -68,16 +69,13 @@ after_initialize do
       )
       return nil unless associated
 
-      orcid_id = Identifier.extract(
-        associated.provider_uid.to_s,
-        allow_sandbox: sandbox_mode?
-      )
-      if orcid_id.nil? && associated.info.is_a?(Hash)
-        orcid_id = Identifier.extract(
-          associated.info["sub"].to_s,
-          allow_sandbox: sandbox_mode?
-        )
-      end
+      # Discourse stores the validated OIDC token claims in the association's extra data.
+      # Old associations may have been created with a different OIDC issuer.
+      claims = associated.extra["id_token_info"] if associated.extra.is_a?(Hash)
+      return nil unless claims.is_a?(Hash) && claims["iss"] == issuer &&
+        claims["sub"] == associated.provider_uid
+
+      orcid_id = Identifier.extract(claims["sub"], allow_sandbox: sandbox_mode?)
       return nil unless orcid_id
 
       field = ensure_user_field!
