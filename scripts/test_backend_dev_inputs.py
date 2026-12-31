@@ -238,6 +238,11 @@ class ShadowTests(unittest.TestCase):
         store = self.root / "shared"
         store.mkdir()
         events = []
+        def publish(output, *, recovering, previous):
+            self.assertEqual(output, self.package)
+            self.assertTrue(recovering)
+            self.assertEqual(previous, b"existing bound runtime evidence\n")
+            events.append("publish")
         def comparison(*args):
             events.append("compare")
             raise OSError("no space")
@@ -247,7 +252,7 @@ class ShadowTests(unittest.TestCase):
               patch.object(backend, "_toolchain_identity", return_value=("image", self.toolchain)),
               patch.object(backend, "_backend_cache_receipt"),
               patch.object(backend, "_prepare_locked", side_effect=AssertionError("unexpected build")),
-              patch.object(backend, "_publish_runtime_provenance", side_effect=lambda *a: events.append("publish")),
+              patch.object(backend, "_publish_runtime_provenance", autospec=True, side_effect=publish),
               patch.object(backend, "_serve", side_effect=lambda *a: events.append("serve") or 0),
               patch.object(shadow, "record", side_effect=comparison)):
             result = backend.main(["start", "--output", str(self.package), "--build-root", str(self.root / "build")])
