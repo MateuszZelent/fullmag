@@ -1357,6 +1357,22 @@ export const SIMULATION_COMMAND_FAILURE_PATH = openApiV2Path(
   "/v2/sessions/current/simulation/commands/{command_id}/failure",
 );
 
+export const SIMULATION_CERTIFIED_RELAX_IMPORT_PATH = openApiV2Path(
+  "/v2/sessions/current/simulation/certified-relax-handoffs/import",
+);
+
+export const SIMULATION_COMMAND_CERTIFIED_RELAX_HANDOFF_PATH = openApiV2Path(
+  "/v2/sessions/current/simulation/commands/{command_id}/certified-relax-handoff",
+);
+
+export const SIMULATION_COMMAND_CERTIFIED_RELAX_REFERENCE_PATH = openApiV2Path(
+  "/v2/sessions/current/simulation/commands/{command_id}/certified-relax-reference",
+);
+
+export const SIMULATION_COMMAND_FMR_BAND_PATH = openApiV2Path(
+  "/v2/sessions/current/simulation/commands/{command_id}/fmr-band",
+);
+
 export const SIMULATION_OBJECT_METRICS_PATH = openApiV2Path(
   "/v2/sessions/current/simulation/objects/{object_id}/metrics",
 );

@@ -152,6 +152,21 @@ pub struct AcceptedFemRelaxExactArtifacts {
 }
 
 impl FemRelaxationProducerProvenance {
+    /// Require the actual consumer build to use the producer's source snapshot.
+    /// The consumer identity comes from the running binary, never the handoff.
+    pub fn validate_current_build_snapshot(&self) -> Result<(), RunError> {
+        validate_producer_build_identity(&self.producer_build_identity)?;
+        if self.cross_build_policy != "same_source_snapshot_required" {
+            return Err(RunError {
+                message: "fem_relaxation_producer_provenance_invalid: unknown cross_build_policy".into(),
+            });
+        }
+        validate_matching_relax_build_snapshots(
+            &self.producer_build_identity.source_snapshot_sha256,
+            fullmag_build_info::identity().source_snapshot_sha256,
+        )
+    }
+
     /// Validate a producer sidecar against the exact payload bytes and the
     /// target relaxation identity.  This is the only sidecar entry point used
     /// by the verified handoff; a matching node count alone is insufficient.
@@ -354,6 +369,26 @@ pub(crate) fn certified_source_mesh_topology_sha256(
     Ok(crate::types::fem_mesh_topology_fingerprint(
         &crate::types::FemMeshPayload::from(source_plan),
     ))
+}
+
+fn validate_matching_relax_build_snapshots(producer: &str, consumer: &str) -> Result<(), RunError> {
+    // An unconfigured build reports "unknown"; reject placeholders even if both
+    // sides report the same value. An all-zero digest is not a source identity.
+    if !is_strict_source_snapshot_sha256(producer)
+        || !is_strict_source_snapshot_sha256(consumer)
+        || producer.bytes().all(|byte| byte == b'0')
+        || consumer.bytes().all(|byte| byte == b'0')
+    {
+        return Err(RunError {
+            message: "fem_relaxation_producer_build_snapshot_missing_or_invalid".into(),
+        });
+    }
+    if producer != consumer {
+        return Err(RunError {
+            message: "fem_relaxation_producer_build_snapshot_mismatch".into(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_producer_build_identity(
@@ -2934,6 +2969,31 @@ mod producer_provenance_tests {
         assert_ne!(framed_sha256(namespace, original), framed_sha256(namespace, &mutated));
         assert_ne!(framed_sha256(namespace, original), framed_sha256("other", original));
         assert_ne!(framed_sha256(namespace, original), framed_sha256(namespace, b"{"));
+    }
+
+    #[test]
+    fn relax_producer_requires_the_same_real_source_snapshot() {
+        let producer = format!("{:x}", Sha256::digest(b"source snapshot A"));
+        let other = format!("{:x}", Sha256::digest(b"source snapshot B"));
+        assert!(validate_matching_relax_build_snapshots(&producer, &producer).is_ok());
+        assert!(validate_matching_relax_build_snapshots(&producer, &other).is_err());
+        for invalid in ["", "unknown", &"0".repeat(64), &producer.to_uppercase()] {
+            assert!(validate_matching_relax_build_snapshots(invalid, invalid).is_err());
+            assert!(validate_matching_relax_build_snapshots(&producer, invalid).is_err());
+            assert!(validate_matching_relax_build_snapshots(invalid, &producer).is_err());
+        }
+    }
+
+    #[test]
+    fn relax_build_snapshot_uses_the_running_binary_identity() {
+        let current = fullmag_build_info::identity().source_snapshot_sha256;
+        let other = format!("{:x}", Sha256::digest(b"deliberately different source snapshot"));
+        assert!(validate_matching_relax_build_snapshots(&other, current).is_err());
+        if is_strict_source_snapshot_sha256(current) && !current.bytes().all(|byte| byte == b'0') {
+            assert!(validate_matching_relax_build_snapshots(current, current).is_ok());
+        } else {
+            assert!(validate_matching_relax_build_snapshots(current, current).is_err());
+        }
     }
 
     #[test]

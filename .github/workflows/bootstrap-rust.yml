@@ -457,6 +457,7 @@ jobs:
         run: |
           cargo test --locked -p fullmag-runner --test physics_validation frequency_domain::
           cargo test --locked -p fullmag-runner --lib frequency_response::accepted_
+          cargo test --locked -p fullmag-runner --lib fem::eigen_equilibrium_contract::producer_provenance_tests::
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib frequency_response::p2_tests::p2_accepted_response_requires_a_provided_state_even_with_all_coefficients -- --exact
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_frequency_response_worker::tests::
 
@@ -1086,6 +1087,9 @@ jobs:
         run: |
           cargo test --locked -p fullmag-authoring --test sweep_loop_contract --no-fail-fast
           cargo test --locked -p fullmag-plan --test sweep_dag_lowering --no-fail-fast
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::pools::tests::pool_retention_waits_for_publication_and_confirmed_worker_release -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::study_dag_orchestrator::tests::sweep_reservations_enforce_capacity_and_release_on_drop -- --exact
+          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::study_dag_orchestrator::tests::fmr_
           cargo test --locked -p fullmag-runner --test parametric_mode_tracking --no-fail-fast
           cargo test --locked -p fullmag-api --test parametric_cube_routes --test microlab_study_dag_orchestrator --no-fail-fast
 

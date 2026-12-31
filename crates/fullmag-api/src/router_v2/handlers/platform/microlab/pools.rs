@@ -1018,6 +1018,9 @@ struct PoolInner {
     pause_requested: bool,
     cancel_requested: bool,
     stop_claiming: bool,
+    publication_complete: bool,
+    checkpoint_receipts_reconcilable: bool,
+    release_receipts_synced: bool,
 }
 
 impl PoolInner {
@@ -1273,6 +1276,15 @@ impl PoolManager {
                 .then_with(|| b.pool_id.cmp(&a.pool_id))
         });
         Ok(ListPoolsResponse { pools: summaries })
+    }
+
+    // A missing entry was retired through prune_finished_pools, the only removal path.
+    // A poisoned registry or an owner mismatch must never authorize retirement.
+    pub(super) fn can_prune_sweep_pool(&self, pool_id: &str, owner_id: i64) -> bool {
+        let Ok(map) = self.pools.lock() else { return false; };
+        let Some(entry) = map.get(pool_id) else { return true; };
+        let Ok(guard) = entry.inner.lock() else { return false; };
+        guard.owner_id == owner_id && pool_entry_prunable(entry, &guard)
     }
 
     pub fn get_pool_direct(
@@ -1692,6 +1704,9 @@ impl PoolManager {
                 pause_requested: false,
                 cancel_requested: false,
                 stop_claiming: false,
+                publication_complete: false,
+                checkpoint_receipts_reconcilable: false,
+                release_receipts_synced: false,
             }),
             shared_files: Arc::new(shared_files),
             shard_specs: Arc::new(shard_specs),
@@ -1813,12 +1828,17 @@ impl PoolManager {
         if let Some(uid) = owner_to_invalidate {
             self.invalidate_owner_history(uid);
         }
+        let mut checkpoint_published = entry.fmr_map.is_none();
         if let Some(fmr) = &entry.fmr_map {
             let detail = entry.inner.lock().ok().map(|guard| guard.detail());
             if let Some(detail) = detail {
                 if fmr.finish(&detail).is_err() {
                     tracing::error!(pool_id = %pool_id_for_hook, "FMR checkpoint failed. Reconcile this pool before resubmission.");
                 } else {
+                    checkpoint_published = true;
+                    if let Ok(mut guard) = entry.inner.lock() {
+                        guard.checkpoint_receipts_reconcilable = checkpoint_can_reconcile(&detail);
+                    }
                     // A concurrent cancellation may have confirmed release while
                     // the terminal checkpoint was being written.
                     sync_fmr_release_receipts(&entry);
@@ -1826,6 +1846,11 @@ impl PoolManager {
             }
         }
         entry.driver.finish_pool(&pool_id_for_hook).await;
+        if checkpoint_published {
+            if let Ok(mut guard) = entry.inner.lock() {
+                guard.publication_complete = true;
+            }
+        }
     }
 
     async fn run_worker_slot(&self, entry: Arc<PoolEntry>, slot: usize) {
@@ -1843,10 +1868,15 @@ impl PoolManager {
             requested_device,
             output_dir,
         ) = {
-            let Ok(guard) = entry.inner.lock() else {
+            let Ok(mut guard) = entry.inner.lock() else {
                 return;
             };
             if guard.cancel_requested || guard.stop_claiming {
+                // No enqueue was attempted for this slot. A concurrent cancellation
+                // can otherwise leave the slot in "cancelling" forever.
+                if let Some(worker) = guard.workers.get_mut(slot) {
+                    worker.status = "cancelled".into();
+                }
                 return;
             }
             (
@@ -1888,7 +1918,7 @@ impl PoolManager {
             Err(err) => {
                 if let Ok(mut guard) = entry.inner.lock() {
                     if let Some(w) = guard.workers.get_mut(slot) {
-                        if entry.fmr_map.is_some() && err.unresolved.is_some() {
+                        if err.unresolved.is_some() {
                             w.status = "submission_unconfirmed".into();
                             w.last_error = Some(format!(
                                 "Submission {request_id} is unconfirmed. Reconcile the original reservation before retrying."
@@ -2275,7 +2305,7 @@ impl PoolManager {
         self.invalidate_owner_history(owner);
         match released {
             Ok(()) => self.mark_worker_finished(
-                entry, slot, if entry.fmr_map.is_some() && status == "failed" { "released" } else { status }, error,
+                entry, slot, if status == "failed" { "released" } else { status }, error,
             ),
             Err(reason) => {
                 let message = format!("Task #{task} release unconfirmed: {reason}. {}",error.unwrap_or_default());
@@ -3660,23 +3690,35 @@ fn propagate_blocked_dependencies(
 }
 
 pub(super) fn mark_worker_cancelling(worker: &mut PoolWorkerStatus, local: bool, tasks: &mut Vec<u64>) {
-    // An unconfirmed submission has no task ID that can be cancelled.
-    if worker.status == "submission_unconfirmed" { return; }
+    // Never re-cancel released tasks or invent an allocation for a rejected enqueue.
+    if matches!(worker.status.as_str(), "released" | "cancelled" | "submission_unconfirmed")
+        || (worker.status == "failed" && worker.task_id.is_none())
+    {
+        return;
+    }
     // Local workers finish their shard cleanup before their session is released.
     if let Some(task) = worker.task_id.filter(|_| !local) {
         tasks.push(task);
     }
-    if !matches!(worker.status.as_str(), "released" | "cancelled") {
-        worker.status = "cancelling".into();
-    }
+    worker.status = "cancelling".into();
 }
 
 fn sync_fmr_release_receipts(entry: &PoolEntry) {
     let Some(map) = &entry.fmr_map else { return; };
     if !map.is_finalized() { return; }
     let Some(detail) = entry.inner.lock().ok().map(|guard| guard.detail()) else { return; };
-    if let Err(error) = map.sync_confirmed_releases(&detail) {
-        tracing::warn!(pool_id = %detail.pool_id, %error, "FMR release receipt synchronization failed");
+    match map.sync_confirmed_releases(&detail) {
+        Ok(()) if pool_releases_confirmed(&detail) => {
+            if let Ok(mut guard) = entry.inner.lock() {
+                if guard.checkpoint_receipts_reconcilable {
+                    guard.release_receipts_synced = true;
+                }
+            }
+        }
+        Ok(()) => {}
+        Err(error) => {
+            tracing::warn!(pool_id = %detail.pool_id, %error, "FMR release receipt synchronization failed");
+        }
     }
 }
 
@@ -3916,15 +3958,57 @@ fn has_running_shards(inner: &PoolInner) -> bool {
     inner.shards.iter().any(|s| s.status == ShardStatus::Running)
 }
 
+pub(super) fn pool_releases_confirmed(detail: &MicroLabPoolDetail) -> bool {
+    detail.status.is_terminal()
+        && detail.shards.iter().all(|shard| shard.status.is_terminal())
+        && detail.workers.iter().all(|worker| match worker.status.as_str() {
+            "released" | "cancelled" => true,
+            "failed" => worker.task_id.is_none(),
+            _ => false,
+        })
+}
+
+// The journal can update release_unconfirmed receipts after publication.
+fn checkpoint_can_reconcile(detail: &MicroLabPoolDetail) -> bool {
+    detail.status.is_terminal()
+        && detail.shards.iter().all(|shard| shard.status.is_terminal())
+        && detail.workers.iter().all(|worker| match worker.status.as_str() {
+            "released" | "cancelled" => true,
+            "release_unconfirmed" => worker.task_id.is_some(),
+            "failed" => worker.task_id.is_none(),
+            _ => false,
+        })
+}
+
+fn pool_retention_ready(publication_complete: bool, detail: &MicroLabPoolDetail) -> bool {
+    publication_complete && pool_releases_confirmed(detail)
+}
+
+fn pool_entry_prunable(entry: &PoolEntry, guard: &PoolInner) -> bool {
+    // Terminal status can precede worker joins, local cleanup and publication.
+    if !guard.publication_complete || !guard.status.is_terminal() {
+        return false;
+    }
+    let detail = guard.detail();
+    if !pool_retention_ready(guard.publication_complete, &detail) {
+        return false;
+    }
+    // Never take a journal write lock while holding the pool registry lock.
+    // The publication path records successful receipt synchronization.
+    if let Some(map) = &entry.fmr_map {
+        if !map.is_finalized() || !guard.release_receipts_synced {
+            return false;
+        }
+    }
+    true
+}
+
 fn prune_finished_pools(map: &mut HashMap<String, Arc<PoolEntry>>) {
     let mut terminal_ids: Vec<(u64, String)> = map
         .iter()
         .filter_map(|(id, entry)| {
             let guard = entry.inner.lock().ok()?;
-            guard
-                .status
-                .is_terminal()
-                .then_some((guard.updated_at_ms, id.clone()))
+            pool_entry_prunable(entry, &guard).then_some((guard.updated_at_ms, id.clone()))
         })
         .collect();
     terminal_ids.sort_by_key(|(ts, _)| *ts);
@@ -4252,6 +4336,47 @@ mod tests {
 
     const TEST_CLI_TOKEN: &str = "A_valid_cli_token-123";
     const TEST_USER_ID: i64 = 17;
+
+    #[test]
+    fn pool_retention_waits_for_publication_and_confirmed_worker_release() {
+        let mut detail: MicroLabPoolDetail = serde_json::from_value(serde_json::json!({
+            "pool_id":"p","name":"test","status":"cancelled","project_id":44,
+            "partition":"proxima-cpu","requested_device":"cpu","failure_policy":"continue_independent",
+            "max_workers":1,"num_cpus":10,"memory_gb":24,"time_limit":"01:00:00",
+            "total_tasks":0,"completed_tasks":0,"running_tasks":0,"failed_tasks":0,
+            "queued_tasks":0,"output_directory":"/results","shards":[],
+            "workers":[{"slot":0,"task_id":17,"status":"released"}],
+            "created_at_ms":1,"updated_at_ms":2
+        })).unwrap();
+        assert!(pool_retention_ready(true, &detail));
+        assert!(checkpoint_can_reconcile(&detail));
+        assert!(!pool_retention_ready(false, &detail));
+        for status in ["running", "cancelling", "release_unconfirmed", "submission_unconfirmed", "failed"] {
+            detail.workers[0].status = status.into();
+            assert!(!pool_retention_ready(true, &detail), "{status}");
+        }
+        detail.workers[0].status = "release_unconfirmed".into();
+        assert!(checkpoint_can_reconcile(&detail));
+        detail.workers[0].status = "cancelling".into();
+        assert!(!checkpoint_can_reconcile(&detail));
+        detail.workers[0].status = "failed".into();
+        detail.workers[0].task_id = None;
+        assert!(pool_retention_ready(true, &detail)); // Failed before acquiring a task.
+        let mut tasks = Vec::new();
+        mark_worker_cancelling(&mut detail.workers[0], false, &mut tasks);
+        assert!(tasks.is_empty());
+        assert!(pool_retention_ready(true, &detail));
+        detail.workers[0].task_id = Some(17);
+        detail.workers[0].status = "released".into();
+        mark_worker_cancelling(&mut detail.workers[0], false, &mut tasks);
+        assert!(tasks.is_empty());
+        detail.workers[0].task_id = None;
+        detail.workers[0].status = "submission_unconfirmed".into();
+        assert!(!pool_retention_ready(true, &detail));
+        detail.workers[0].status = "cancelled".into();
+        detail.status = PoolStatus::Running;
+        assert!(!pool_retention_ready(true, &detail));
+    }
 
     #[test]
     fn pcss_resource_minimum_accepts_the_boundary_and_rejects_smaller_requests() {
@@ -5394,6 +5519,9 @@ mod tests {
                 pause_requested: false,
                 cancel_requested: false,
                 stop_claiming: false,
+                publication_complete: false,
+                checkpoint_receipts_reconcilable: false,
+                release_receipts_synced: false,
             }),
             shared_files: Arc::new(Vec::new()),
             shard_specs: Arc::new(Vec::new()),

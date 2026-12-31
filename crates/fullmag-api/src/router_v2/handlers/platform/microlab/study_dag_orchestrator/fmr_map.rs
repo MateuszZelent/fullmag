@@ -430,13 +430,17 @@ impl FmrMap {
                 || band.generation_id.is_empty()
                 || !digest(&band.source_content_sha256)
                 || !digest(&band.equilibrium_sha256)
+                || row.bands.values().next().is_some_and(|(_, previous)| {
+                    previous.resolved_execution.get("response_parameters")
+                        != band.resolved_execution.get("response_parameters")
+                })
                 || row.handoff.as_deref() != Some(band.handoff_sha256.trim_start_matches("sha256:"))
                 || row
                     .equilibrium
                     .as_ref()
                     .is_some_and(|id| id != &band.equilibrium_sha256)
             {
-                return Err("FMR band does not match the visit, producer or equilibrium".into());
+                return Err("FMR band does not match the visit, producer, response parameters or equilibrium".into());
             }
             for (i, p) in band.points.iter().enumerate() {
                 let j = slot.first + i;

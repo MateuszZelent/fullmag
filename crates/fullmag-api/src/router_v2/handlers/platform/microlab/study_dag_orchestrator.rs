@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
 };
 
 use axum::{
@@ -27,7 +27,7 @@ use fullmag_authoring::{
     SweepLoopNode, SweepStatePolicy,
 };
 use fullmag_plan::sweep_invalidation::{
-    expand_sweep_execution_dag, expand_sweep_execution_dag_with_frequency_band_limit,
+    expand_sweep_execution_dag_for_pool,
     slice_sweep_frequency_band, ExpandedSweepCase, ExpandedSweepDag, MAX_SWEEP_FREQUENCY_BAND_SIZE,
     SweepDagStageNode,
     PURE_CONTINUATION_CLAMPING_REASON,
@@ -682,7 +682,8 @@ pub fn compile_adaptive_refinement_tasks(
     }
 
     // 2. Validate sweep_node and enforce single-axis (1D) adaptive bisection contract.
-    let dag = expand_sweep_execution_dag(sweep_node).map_err(|err| sweep_invalid(err.to_string()))?;
+    let dag = expand_sweep_execution_dag_for_pool(sweep_node, None, MAX_POOL_TASKS, false)
+        .map_err(|err| sweep_invalid(err.to_string()))?;
     if leaf_sweep_node(sweep_node).id != sweep_node.id {
         return Err(sweep_invalid(format!(
             "Adaptive bisection refinement requires a single 1D SweepLoopNode; nested sweep '{}' is not supported.",
@@ -2467,8 +2468,9 @@ fn build_plan_and_dag<'a>(
     let sweep_node = find_active_sweep_node(scene, req.sweep_node_id.as_deref())?;
 
     // 3. Expand the deterministic execution DAG (also classifies invalidation scope).
-    let dag = expand_sweep_execution_dag_with_frequency_band_limit(sweep_node, fmr_band_limit(req)?)
-        .map_err(|err| sweep_invalid(err.to_string()))?;
+    let dag = expand_sweep_execution_dag_for_pool(
+        sweep_node, fmr_band_limit(req)?, MAX_POOL_TASKS, req.pilot_only,
+    ).map_err(|err| sweep_invalid(err.to_string()))?;
     let invalidation_scope = dag.invalidation_scope;
     let state_policy = SweepStatePolicyKind::from(&dag.state_policy);
 
@@ -3017,6 +3019,14 @@ fn render_shard_script(
     lines.join("\n") + "\n"
 }
 
+struct SweepRunReservation<'a>(&'a AtomicUsize);
+
+impl Drop for SweepRunReservation<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct StudySweepRunRecord {
     owner_id: i64,
     recovered: Option<MicroLabPoolDetail>,
@@ -3037,6 +3047,7 @@ fn fmr_attempt_output_dir(base: &Path) -> PathBuf {
 pub struct StudyDagOrchestrator {
     pool_manager: Arc<PoolManager>,
     runs: Mutex<HashMap<String, StudySweepRunRecord>>,
+    pending_runs: AtomicUsize,
     persistent: bool,
 }
 
@@ -3045,6 +3056,23 @@ impl StudyDagOrchestrator {
         let mut orchestrator = Self::new(pool_manager);
         orchestrator.persistent = true;
         orchestrator
+    }
+
+    fn reserve_run(&self) -> Result<SweepRunReservation<'_>, ApiError> {
+        let mut runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
+        let pending = self.pending_runs.load(Ordering::Relaxed);
+        if runs.len().saturating_add(pending) >= MAX_SWEEP_RUN_RECORDS {
+            prune_old_sweep_records(&mut runs, &self.pool_manager);
+        }
+        if runs.len().saturating_add(pending) >= MAX_SWEEP_RUN_RECORDS {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "microlab_study_sweep_capacity_reached",
+                "Too many MicroLab study sweep runs are currently retained.",
+            ));
+        }
+        self.pending_runs.fetch_add(1, Ordering::Relaxed);
+        Ok(SweepRunReservation(&self.pending_runs))
     }
 
     fn journal_path(&self) -> Result<Option<PathBuf>, ApiError> {
@@ -3076,8 +3104,8 @@ impl StudyDagOrchestrator {
             recovered: Some(detail),
             last_shard_events: Arc::new(Mutex::default()),
         };
+        let _reservation = self.reserve_run()?;
         let mut runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
-        if runs.len() >= MAX_SWEEP_RUN_RECORDS { prune_old_sweep_records(&mut runs, &self.pool_manager); }
         runs.entry(pool_id.into()).or_insert(record);
         Ok(())
     }
@@ -3104,6 +3132,7 @@ impl StudyDagOrchestrator {
         Self {
             pool_manager,
             runs: Mutex::default(),
+            pending_runs: AtomicUsize::new(0),
             persistent: false,
         }
     }
@@ -3164,6 +3193,7 @@ impl StudyDagOrchestrator {
             }
         });
 
+        let _reservation = self.reserve_run()?;
         if let Some(map) = &fmr_map {
             map.set_registration(self.journal_path()?.as_deref(), &req, &plan, &pool_req)?;
         }
@@ -3196,9 +3226,6 @@ impl StudyDagOrchestrator {
         };
         {
             let mut runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
-            if runs.len() >= MAX_SWEEP_RUN_RECORDS {
-                prune_old_sweep_records(&mut runs, &self.pool_manager);
-            }
             runs.insert(pool_id.clone(), record);
         }
 
@@ -3559,6 +3586,7 @@ impl StudyDagOrchestrator {
         updated_req.time_limit = time_limit;
         updated_req.max_workers = requested_workers;
         updated_req.retry_case_ids = Some(retry_cases_seen.into_iter().collect());
+        let _reservation = self.reserve_run()?;
         if let Some(map) = &fmr_map {
             map.set_registration(self.journal_path()?.as_deref(), &updated_req, &retry_plan, &retry_pool_req)?;
         }
@@ -3591,9 +3619,6 @@ impl StudyDagOrchestrator {
         };
         {
             let mut runs = self.runs.lock().map_err(|_| sweep_registry_unavailable())?;
-            if runs.len() >= MAX_SWEEP_RUN_RECORDS {
-                prune_old_sweep_records(&mut runs, &self.pool_manager);
-            }
             runs.insert(new_pool_id.clone(), new_record);
         }
 
@@ -3618,13 +3643,7 @@ impl StudyDagOrchestrator {
 }
 
 fn fmr_retry_releases_confirmed(detail: &MicroLabPoolDetail) -> bool {
-    detail.status.is_terminal()
-        && detail.shards.iter().all(|shard| shard.status.is_terminal())
-        && detail.workers.iter().all(|worker| match worker.status.as_str() {
-            "released" | "cancelled" => true,
-            "failed" => worker.task_id.is_none(),
-            _ => false,
-        })
+    super::pools::pool_releases_confirmed(detail)
 }
 
 fn task_case_id(task: &PoolTaskSpec) -> &str {
@@ -3640,11 +3659,13 @@ fn prune_old_sweep_records(
     let mut candidates: Vec<(u64, String)> = runs
         .iter()
         .filter_map(|(id, record)| {
-            let terminal = pool_manager
-                .get_pool_direct(id, record.owner_id)
-                .map(|d| d.status.is_terminal())
-                .unwrap_or(true);
-            terminal.then_some((record.created_at_ms, id.clone()))
+            let prunable = if let Some(detail) = &record.recovered {
+                fmr_retry_releases_confirmed(detail)
+                    && record.fmr_map.as_ref().is_some_and(|map| map.is_finalized())
+            } else {
+                pool_manager.can_prune_sweep_pool(id, record.owner_id)
+            };
+            prunable.then_some((record.created_at_ms, id.clone()))
         })
         .collect();
     candidates.sort_by_key(|(ts, _)| *ts);
@@ -4325,6 +4346,28 @@ mod tests {
     }
 
     #[test]
+    fn sweep_reservations_enforce_capacity_and_release_on_drop() {
+        let driver = Arc::new(SingleWorkerMockDriver {
+            url: String::new(),
+            bearer: String::new(),
+            next_tid: AtomicU64::new(0),
+            client: reqwest::Client::new(),
+        });
+        let manager = Arc::new(PoolManager::with_driver_and_policy(
+            driver, PoolFsPolicy::for_tests(Vec::new()), PoolTimingConfig::default(),
+        ));
+        let orchestrator = StudyDagOrchestrator::new(manager);
+        let mut reservations: Vec<_> = (0..MAX_SWEEP_RUN_RECORDS)
+            .map(|_| orchestrator.reserve_run().unwrap())
+            .collect();
+        assert!(orchestrator.reserve_run().is_err());
+        reservations.pop();
+        assert!(orchestrator.reserve_run().is_ok());
+        drop(reservations);
+        assert!(orchestrator.reserve_run().is_ok());
+    }
+
+    #[test]
     fn fmr_retry_requires_terminal_shards_and_confirmed_worker_release() {
         let mut detail: MicroLabPoolDetail = serde_json::from_value(serde_json::json!({
             "pool_id":"p","name":"test","status":"cancelled","project_id":44,
@@ -4419,7 +4462,14 @@ mod tests {
                 command_id:format!("cmd-{index}"), stage_id:"rf".into(), case_index:row,
                 generation_id:"gen-1".into(), source_content_sha256:"d".repeat(64),
                 equilibrium_sha256:equilibrium.repeat(64), handoff_sha256:sha256_hex(&[row as u8]),
-                resolved_execution:serde_json::json!({"resolved_device":"cpu"}), points,
+                resolved_execution: serde_json::json!({
+                    "resolved_device": "cpu",
+                    "response_parameters": {
+                        "bias_a_per_m": [1000.0 * (row + 1) as f64, 50.0, 0.0],
+                        "alpha": 0.02, "gamma0_m_per_a_s": 2.211e5,
+                        "excitation": {"field_au_per_m": [0.0, 0.0, 1.0], "phase_rad": 0.0},
+                    },
+                }), points,
             };
             store(&task.shard_id, "fmr_band.json", serde_json::to_vec(&band).unwrap())
         };
@@ -4442,6 +4492,21 @@ mod tests {
         assert_eq!(&partial_mask[..151], vec![0_u8;151]);
         assert!(partial_mask[151..].iter().all(|&v| v == 1));
         assert!(publish(&map, 1, write_band(1, "b")).is_err());
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(dir.join(&map.directory).join("manifest/0.json")).unwrap()
+        ).unwrap();
+        let response = &manifest["bands"][0]["resolved_execution"]["response_parameters"];
+        assert_eq!(response["bias_a_per_m"], serde_json::json!([1000.0, 50.0, 0.0]));
+        assert_eq!(response["excitation"]["field_au_per_m"][2], 1.0);
+        // Equal equilibrium and frequency coordinates do not imply equal RF drive.
+        write_band(1, "a");
+        let shard = &pool.tasks[1].shard_id;
+        let mut wrong: FmrBand = serde_json::from_slice(
+            &fs::read(shard_output_dir(dir, shard).join("fmr_band.json")).unwrap()
+        ).unwrap();
+        wrong.resolved_execution["response_parameters"]["excitation"]["phase_rad"] = 0.5.into();
+        let file = store(shard, "fmr_band.json", serde_json::to_vec(&wrong).unwrap());
+        assert!(publish(&map, 1, file).is_err());
         let mut tampered = write_band(1, "a");
         tampered.sha256 = Some("0".repeat(64));
         assert!(publish(&map, 1, tampered).is_err());
@@ -4503,6 +4568,21 @@ mod tests {
         field.payload.insert("h_ext_a_per_m_expr".into(), serde_json::json!(["$sw.B_ext_x", 1.0, 0.0]));
         sweep.children.insert(1, StudyPipelineNode::Primitive(field));
         assert!(plan_study_sweep_dag(&scene, &req).is_err());
+    }
+
+    #[test]
+    fn fmr_pilot_expands_only_the_first_field_but_retains_full_axis_size() {
+        let (scene, mut req) = field_map_fixture();
+        req.pilot_only = true;
+        req.fmr_max_band_size = Some(1);
+        let (preview, _, dag, selected) = build_plan_and_dag(&scene, &req).unwrap();
+        assert_eq!(preview.total_cases, 2);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(dag.cases.len(), 2);
+        assert_eq!(dag.dag_nodes.len(), 302);
+        assert_eq!(preview.fmr_frequency_bands.len(), 301);
+        assert_eq!(preview.total_dag_shards, 302);
+        assert!(dag.dag_nodes.iter().all(|node| node.case_index == 0));
     }
 
     #[test]
