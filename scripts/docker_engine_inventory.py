@@ -6,6 +6,7 @@ creates a resource, starts a container or changes the current context.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -190,13 +191,21 @@ def resolve_engine(main_checkout=None) -> EngineBinding:
         main = Path(main_checkout or main_checkout_root()).resolve(strict=True)
         engine, endpoint, prefix, socket = _route(main)
         user = getpass.getuser() if _windows() else str(os.getuid())
-        version = _json([*prefix, "version", "--format", "{{json .Server}}"])
+        version_args = [*prefix, "version", "--format", "{{json .Server}}"]
+        if engine == "podman":
+            # Both reads use the endpoint pinned above. Always join them and
+            # validate the socket again below before returning a binding.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                observed = pool.submit(_json, ["podman", "--remote", "--url", endpoint, "info", "--format", "json"])
+                version = _json(version_args)
+                info = observed.result()
+        else:
+            version = _json(version_args)
         components = version["Components"]
         podman = [c["Version"] for c in components if c["Name"] == "Podman Engine"]
         if engine == "podman":
             if len(podman) != 1 or _version(podman[0]) < (6, 1):
                 raise EngineError("Rootless Podman 6.1+ is required for volume subpaths")
-            info = _json(["podman", "--remote", "--url", endpoint, "info", "--format", "json"])
             if info["host"]["security"]["rootless"] is not True:
                 raise EngineError("Only rootless Podman is supported")
             store = _podman_store(info["store"]["graphRoot"]).removeprefix("podman-v1-")

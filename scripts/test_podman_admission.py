@@ -91,6 +91,26 @@ class AdmissionPolicyTests(AdmissionFixture):
 
 @unittest.skipUnless(os.name == "posix", "Podman journal reservations require POSIX ownership and flock")
 class AdmissionTests(AdmissionFixture):
+    def test_two_parallel_graph_reads_reject_a_changed_store_before_any_volume_operation(self):
+        import threading
+        primary = self.root / "primary.sock"
+        self.binding.endpoint = "unix://" + str(self.root / "other.sock")
+        barrier = threading.Barrier(2, timeout=3)
+
+        def read(endpoint):
+            barrier.wait()
+            return ["podman"], self.root, ("0" if endpoint == self.binding.endpoint else "1") * 64
+
+        with patch.object(admission, "storage_dotenv", return_value={}), \
+                patch.object(admission, "podman_socket", return_value=primary), \
+                patch.object(admission, "_socket_identity", return_value=(1, 2)), \
+                patch.object(admission, "_store", side_effect=read) as lookup, \
+                patch.object(admission, "_capture", side_effect=AssertionError):
+            with self.assertRaisesRegex(disk.BudgetError, "outside the coordinator"):
+                admission.metadata_volume(self.binding, "disk-budget", create=True)
+            self.assertCountEqual([c.args[0] for c in lookup.call_args_list],
+                                  ["unix://" + str(primary), self.binding.endpoint])
+
     def test_interrupted_verification_must_match_live_reservation_revision(self):
         op = self.start(phase="verification")
         receipt = op["receipt"]

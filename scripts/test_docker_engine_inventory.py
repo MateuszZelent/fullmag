@@ -89,6 +89,27 @@ class EngineFixture(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Rootless Podman and WSL use Linux UID and socket paths")
 class EngineInventoryTests(EngineFixture):
+    def test_parallel_podman_reads_still_reject_a_socket_replacement(self):
+        import threading
+        original = engine.resolve_engine(self.repo)
+        for replace in (False, True):
+            barrier = threading.Barrier(2, timeout=3)
+
+            def observe(argv):
+                result = self.fixture(argv)
+                if "version" in argv or "info" in argv:
+                    barrier.wait()
+                    if replace and "version" in argv:
+                        self.fixture.socket = (123, 457)
+                return result
+
+            with patch.object(engine, "_capture", side_effect=observe):
+                if replace:
+                    with self.assertRaises(engine.EngineError):
+                        original.recheck()
+                else:
+                    original.recheck()
+
     def test_probe_create_failure_does_not_remove_a_foreign_stopped_service(self):
         import qualify_podman_storage as qa
         image = "sha256:" + "a" * 64

@@ -5,6 +5,7 @@ user or build files. No engine request or Windows process runs under the lock.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import lru_cache
 import hashlib
@@ -113,9 +114,14 @@ def metadata_volume(binding, role, *, create):
     socket = podman_socket(storage_dotenv(binding.main_checkout))
     pinned = _socket_identity(socket, podman=True)
     endpoint = "unix://" + str(socket)
-    argv, graph, store_id = _store(endpoint)
-    _, selected, selected_id = ((argv, graph, store_id) if endpoint == binding.endpoint
-                                else _store(binding.endpoint))
+    if endpoint == binding.endpoint:
+        argv, graph, store_id = _store(endpoint)
+        selected, selected_id = graph, store_id
+    else:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            other = pool.submit(_store, binding.endpoint)
+            argv, graph, store_id = _store(endpoint)
+            _, selected, selected_id = other.result()
     _require(binding.store_sha256 == selected_id and graph.stat().st_dev == selected.stat().st_dev,
              "Podman graph outside the coordinator domain")
     filesystem = _capture(["findmnt", "-rn", "-o", "UUID", "--target", str(graph)]).strip()
