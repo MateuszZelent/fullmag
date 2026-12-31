@@ -421,8 +421,11 @@ def _resume_gc(root, lock, preview):
 
 
 class Store:
-    def __init__(self, root=ROOT, *, existing_only=False):
+    def __init__(self, root=ROOT, *, existing_only=False, reference_index=True):
         self.root = Path(root)
+        if type(reference_index) is not bool:
+            raise StoreError("reference index mode must be explicit")
+        self.reference_index = reference_index
         safe_path(self.root, directory=True)
         for name in ("artifacts", "locks", "staging"):
             if existing_only:
@@ -466,7 +469,7 @@ class Store:
         with locked(lock, timeout=0, existing_only=preview):
             if any((self.root / "staging").iterdir()):
                 raise StoreError("unclaimed staging data retained for recovery")
-            if bounded and not preview:
+            if bounded and self.reference_index and not preview:
                 for path in (index.parent, index):
                     mkdir(path)
         with locked(lock, exclusive=False, timeout=0, existing_only=preview):
@@ -476,7 +479,7 @@ class Store:
             reference_bytes = 0
             reference_count = 0
             sources = [self.root / "artifacts"]
-            if bounded and (not preview or index in before):
+            if bounded and self.reference_index and (not preview or index in before):
                 sources.append(index)
             for source in sources:
                 for path in sorted(source.iterdir()):
@@ -518,7 +521,7 @@ class Store:
                     raise StoreBusy("package disappeared before eviction")
                 # Keep the original sealed directory only while every inode is
                 # already shared. No new links, copies or access to group roots.
-                if (bounded and pinned and reference_count < MAX_REFERENCES
+                if (bounded and self.reference_index and pinned and reference_count < MAX_REFERENCES
                         and reference_bytes + size <= MAX_REFERENCE_BYTES
                         and not (index / key).exists()):
                     retired = index / key
@@ -596,6 +599,8 @@ class Entry:
             if not _publisher(manifest):
                 raise StoreError("missing exact publisher evidence")
             return manifest
+        if not self.store.reference_index:
+            return None
         reference = Entry(self.store, self.key, self.identity)
         reference.path = _index(self.store.root) / self.key
         manifest = reference.read()

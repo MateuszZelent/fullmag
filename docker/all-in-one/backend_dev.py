@@ -6237,7 +6237,7 @@ def _prepare_with_shared_package(
     identity = _shared_package_identity(Path(args.manifest), toolchain, architectures,
         **({"required_native_contracts": required_contracts} if required_contracts else {}))
     try:
-        store = shared.Store(Path(configured))
+        store = shared.Store(Path(configured), reference_index=_package_references())
         alias = store.private_alias(PACKAGE_ROOT, output, os.environ.get("FULLMAG_SHARED_BACKEND_GROUP", ""))
         _log_phase("shared-package", "waiting", key=shared.key_for(identity))
         with store.claim(identity) as entry:
@@ -7453,6 +7453,13 @@ def _serve(extra: list[str]) -> int:
     return 0
 
 
+def _package_references() -> bool:
+    value = os.environ.get("FULLMAG_DEV_PACKAGE_REFERENCES", "0")
+    if value not in ("0", "1"):
+        _fail("invalid shared package reference mode")
+    return value == "1"
+
+
 def _shared_gc_preview() -> bool:
     value = os.environ.get("FULLMAG_DEV_SHARED_GC_PREVIEW", "0")
     if value not in ("0", "1"):
@@ -7462,6 +7469,7 @@ def _shared_gc_preview() -> bool:
 
 def _maintain_packages(args) -> int:
     """Explicit maintenance: preserve current/direct rollback, never gate startup."""
+    references = _package_references()
     preview = _shared_gc_preview()
     if preview and not os.environ.get("FULLMAG_SHARED_BACKEND_STORE"):
         _fail("shared GC preview requires a managed package store")
@@ -7495,7 +7503,9 @@ def _maintain_packages(args) -> int:
             if configured != str(shared.ROOT):
                 _fail("shared package maintenance requires the fixed managed volume")
             try:
-                shared_result = shared.Store(Path(configured), existing_only=preview).collect(
+                shared_result = shared.Store(
+                    Path(configured), existing_only=preview, reference_index=references
+                ).collect(
                     max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes,
                     bounded=True, preview=preview)
             except shared.StoreBusy as error:
@@ -7506,6 +7516,7 @@ def _maintain_packages(args) -> int:
         print(json.dumps({"schema": "fullmag.package-maintenance.v1",
                   "state": "deferred-busy" if deferred else "succeeded",
                   "current_receipt_sha256": current, "local_rechecked": not retry_shared,
+                  "package_references": references,
                   "retained": ["current", "direct-rollback"], "shared_cache": shared_result,
                   "compiler_cache": compiler_result}, sort_keys=True))
     return 75 if deferred else 0
@@ -7537,6 +7548,7 @@ def _parser() -> argparse.ArgumentParser:
     # argument for older Compose metadata; it is never the restart source of
     # truth.  Archive ``prepare``/``build`` keep their required manifest.
     start.add_argument("--preview-shared-gc", action="store_true")
+    start.add_argument("--package-references", action="store_true")
     start.add_argument("--manifest", type=Path)
     start.add_argument("--source-root", default=Path("/opt/fullmag/source"), type=Path)
     start.add_argument(
@@ -7576,6 +7588,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.operation == "start":
             if extra:
                 parser.error(f"unexpected arguments for start: {' '.join(extra)}")
+            if args.package_references != _package_references():
+                _fail("shared package references must match the pinned backend environment")
             if args.preview_shared_gc != _shared_gc_preview():
                 _fail("shared GC preview must match the pinned backend environment")
             return _start(args)

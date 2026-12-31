@@ -150,6 +150,32 @@ class SharedStoreTests(unittest.TestCase):
             self.assertEqual((restored / "bin/worker").read_bytes(), b"binary")
             self.assertEqual((candidate / "bin/worker").stat().st_nlink, 2)
 
+    def test_disabling_reference_index_preserves_v1_limits_and_existing_proofs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            a, b = {"source": "a"}, {"source": "b"}
+            for identity in (a, b):
+                group = root / identity["source"]
+                with store.claim(identity) as entry:
+                    receipt = payload(group)
+                    receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                                 "inputs": identity, "reuse": "publisher"}
+                    entry.publish(group, receipt)
+            self.assertEqual(store.collect(max_entries=1, bounded=True)["indexed"], [shared.key_for(a)])
+            legacy = shared.Store(root, reference_index=False)
+            with legacy.claim(a) as entry:
+                self.assertIsNone(entry.lookup_exact())
+            with legacy.claim(b) as entry:
+                self.assertIsNotNone(entry.lookup_exact())
+            result = legacy.collect(max_entries=0, bounded=True)
+            self.assertEqual(result["evicted"], [shared.key_for(b)])
+            self.assertEqual(result["indexed"], [])
+            with store.claim(a) as entry:
+                self.assertIsNotNone(entry.lookup_exact())
+            for name in ("a", "b"):
+                self.assertEqual((root / name / "bin/worker").read_bytes(), b"binary")
+
     def test_managed_eviction_preserves_exact_lookup_without_copy_or_group_access(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -1234,6 +1234,8 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
         parse_include_untracked_json,
         retained_shared_gc_preview,
         shared_gc_preview,
+        retained_package_references,
+        package_references,
         restart_idle,
         resume,
     )
@@ -1252,12 +1254,19 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
         _qualify_running_runtime(group)
     retained_preview = retained_shared_gc_preview(group.document)
     requested_preview = shared_gc_preview(retained_preview)
+    retained_references = retained_package_references(group.document)
+    requested_references = package_references(retained_references)
     if mode != "busy-unhealthy-backend":
         try:
             _build_inputs_match(group)
         except BuildInputDrift:
             _recreate_after_drift(group, args, drain=group.backend_running)
             return
+    if requested_references != retained_references:
+        if mode == "busy-unhealthy-backend":
+            raise DockerDevUpError("Cannot change package references on an unhealthy backend")
+        _recreate_after_drift(group, args, drain=group.backend_running)
+        return
     if requested_preview != retained_preview:
         if mode == "busy-unhealthy-backend":
             raise DockerDevUpError("Cannot change shared GC preview on an unhealthy backend")

@@ -211,7 +211,12 @@ def recover_ready(b, output, control_root, build_root):
             b._fail("ready shared candidate marker inventory differs")
         alias = store.private_alias(output, candidate, b.os.environ.get("FULLMAG_SHARED_BACKEND_GROUP", ""))
         try:
-            with store.claim(inputs) as entry:
+            # Keep old proofs readable for consumers. A recovered producer must
+            # also be visible to the next start with its configured read mode.
+            publisher_store = store
+            if (binding.get("reuse") == "publisher" and not b._package_references()):
+                publisher_store = shared.Store(Path(configured), existing_only=True, reference_index=False)
+            with publisher_store.claim(inputs) as entry:
                 import backend_package_aliases
                 backend_package_aliases.transact(b, output, build_root, candidate, receipt, recover=True)
                 b._assert_direct_candidate_inventory(candidate, records, include_receipt=True)

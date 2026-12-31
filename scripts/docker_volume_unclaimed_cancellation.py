@@ -1527,6 +1527,7 @@ def _resume_cancel_unclaimed(args, selected, layout, identity, helper_image, con
         "source_checkout_kind": identity["checkout_kind"],
         "gpu_access_requested": policy, "device_access": device_access,
         "gpu_preflight": "PASS" if device_access == "gpu" else "NOT_REQUIRED",
+        **volume_dev._recovery_cache_inputs(args, document),
         **operator_probe_record, "unclaimed_cancellation": dict(maintenance),
         **({'prepared_unclaimed_quarantine': before['prepared_unclaimed_quarantine']}
            if 'prepared_unclaimed_quarantine' in before else {}),
@@ -1973,6 +1974,7 @@ def _resume_native_cancellation_failure(args, selected, layout, identity, helper
         "source_checkout_kind": identity["checkout_kind"],
         "gpu_access_requested": policy, "device_access": device_access,
         "gpu_preflight": "PASS" if device_access == "gpu" else "NOT_REQUIRED",
+        **volume_dev._recovery_cache_inputs(args, document),
         **operator_probe_record, "unclaimed_cancellation": dict(maintenance),
         **({'prepared_unclaimed_quarantine': before['prepared_unclaimed_quarantine']}
            if 'prepared_unclaimed_quarantine' in before else {}),
@@ -2453,6 +2455,7 @@ def cancel_unclaimed(args) -> dict[str, Any]:
         "gpu_access_requested": policy,
         "device_access": device_access,
         "gpu_preflight": "PASS" if device_access == "gpu" else "NOT_REQUIRED",
+        **volume_dev._recovery_cache_inputs(args, document),
         **operator_probe_record,
         "unclaimed_cancellation": maintenance,
         **({'prepared_unclaimed_quarantine': prepared_quarantine} if prepared_quarantine is not None else {}),

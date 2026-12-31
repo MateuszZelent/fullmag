@@ -34,6 +34,7 @@ import docker_saved_authoring_generated as generated_authoring
 
 INCLUDE_UNTRACKED_ENV = "FULLMAG_DEV_INCLUDE_UNTRACKED"
 SHARED_PREVIEW_ENV = "FULLMAG_DEV_SHARED_GC_PREVIEW"
+PACKAGE_REFERENCES_ENV = "FULLMAG_DEV_PACKAGE_REFERENCES"
 _MAX_INCLUDE_UNTRACKED_FILES = 10000
 _MAX_INCLUDE_UNTRACKED_BYTES = 64 * 1024
 _CONTROL_NAMESPACE = re.compile(r"^namespaces/[0-9a-f]{32}$")
@@ -619,7 +620,7 @@ def _validate_existing_operation_inputs(receipt, expected):
     required = (
         "source_root", "image_id", "source_project_id", "source_worktree_id",
         "source_checkout_kind", "gpu_access_requested", "device_access",
-        "gpu_preflight", "operator_probe_environment_schema", "shared_gc_preview",
+        "gpu_preflight", "operator_probe_environment_schema", "shared_gc_preview", "package_references",
         "operator_probe_environment", "operator_probe_environment_sha256",
     )
     for key in required:
@@ -2345,6 +2346,36 @@ def _retained_prepared_fresh_contracts(previous, document, admission):
     return actual
 
 
+def package_references(retained=False):
+    mode = os.environ.get(PACKAGE_REFERENCES_ENV, "1" if retained else "0")
+    if mode not in ("0", "1"):
+        raise BuildControlError("Shared package reference mode must be 0 or 1")
+    return mode == "1"
+
+
+def retained_package_references(document):
+    service = document.get("services", {}).get("backend", {})
+    flag = service.get("environment", {}).get(PACKAGE_REFERENCES_ENV)
+    command = service.get("command", [])
+    if (flag not in (None, "1") or not isinstance(command, list)
+            or command.count("--package-references") != int(flag == "1")):
+        raise BuildControlError("Retained package references differ from the start command")
+    return flag == "1"
+
+
+def _pin_package_references(backend, requested):
+    command = backend.get("command", [])
+    environment = backend.get("environment", {})
+    if PACKAGE_REFERENCES_ENV in environment or "--package-references" in command:
+        raise BuildControlError("Ambiguous shared package references in rendered Compose")
+    if requested:
+        if (not isinstance(command, list) or not command or command[0] != "start"
+                or environment.get("FULLMAG_AUTO_CACHE_MAINTENANCE") != "1"):
+            raise BuildControlError("Package references require managed backend maintenance")
+        environment[PACKAGE_REFERENCES_ENV] = "1"
+        backend["command"] = command + ["--package-references"]
+
+
 def shared_gc_preview(retained=False):
     mode = os.environ.get(SHARED_PREVIEW_ENV, "1" if retained else "0")
     if mode not in ("0", "1"):
@@ -2359,6 +2390,23 @@ def retained_shared_gc_preview(document):
     if flag not in (None, "1") or (flag == "1") != ("--preview-shared-gc" in command):
         raise BuildControlError("Retained shared GC preview differs from the start command")
     return flag == "1"
+
+
+def _cache_mode_inputs(preview, references):
+    return {
+        **({"shared_gc_preview": True} if preview else {}),
+        **({"package_references": True} if references else {}),
+    }
+
+
+def _recovery_cache_inputs(args, document):
+    """Pin retained or explicitly requested modes before removing any service."""
+    args.retained_shared_preview = retained_shared_gc_preview(document)
+    args.retained_package_references = retained_package_references(document)
+    return _cache_mode_inputs(
+        shared_gc_preview(args.retained_shared_preview),
+        package_references(args.retained_package_references),
+    )
 
 
 def _pin_shared_gc_preview(backend, requested):
@@ -2432,6 +2480,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
     provided_operation = operation
     native_contracts = _native_contracts(getattr(args, "native_contract", None))
     preview = shared_gc_preview(getattr(args, "retained_shared_preview", False))
+    references = package_references(getattr(args, "retained_package_references", False))
     if retained_device_access is not None and retained_device_access not in ("cpu", "gpu"):
         raise BuildControlError("Retained device access must be cpu or gpu")
     retained_helper_source_binding = (
@@ -2666,7 +2715,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
     operation_inputs = {"source_root": str(selected), "image_id": image,
         **({'prepared_cancelled_fresh_admission': prepared_recovery_constraints} if prepared_recovery_constraints is not None else {}),
         **({"native_contracts": list(native_contracts)} if native_contracts else {}),
-        **({"shared_gc_preview": True} if preview else {}),
+        **_cache_mode_inputs(preview, references),
         "source_project_id": identity["project_id"],
         "source_worktree_id": identity["worktree_id"],
         "source_checkout_kind": identity["checkout_kind"],
@@ -3027,6 +3076,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                 backend["gpus"] = [{"count": "all"}]
         _pin_native_contract_command(backend, native_contracts)
         _pin_shared_gc_preview(backend, preview)
+        _pin_package_references(backend, references)
         service_source_groups = (
             (backend, _source_supplementary_groups(selected, git_common)),
             (frontend, _source_supplementary_groups(selected)),
@@ -8842,6 +8892,9 @@ def _retained_operation(
     else:
         retained_contracts = _retained_prepared_fresh_contracts(previous, document, prepared_fresh_archive)
     if not stop_after_drain and not retire_only:
+        args.retained_package_references = retained_package_references(document)
+        if not recreate_services and package_references(args.retained_package_references) != args.retained_package_references:
+            raise BuildControlError("Changing shared package references requires managed service recreation")
         args.retained_shared_preview = retained_shared_gc_preview(document)
         if not recreate_services and shared_gc_preview(args.retained_shared_preview) != args.retained_shared_preview:
             raise BuildControlError("Changing shared GC preview requires managed service recreation")

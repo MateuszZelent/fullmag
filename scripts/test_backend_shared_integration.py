@@ -101,6 +101,21 @@ class SharedBackendIntegrationTests(unittest.TestCase):
                 self.assertEqual((candidate / "bin/fullmag-api").stat().st_ino, (producer / "bin/fullmag-api").stat().st_ino)
                 self.assertEqual((candidate / "backend-build-receipt.json").stat().st_nlink, 1)
                 backend._validate_candidate_marker(candidate, package, build_root, state="ready")
+                # The same sealed payload may be found outside artifacts only
+                # by an opted-in reader. No change of the immutable key.
+                self.assertEqual(store.collect(max_entries=0, bounded=True)["indexed"], [shared.key_for(identity)])
+                trial = Path(tempfile.mkdtemp(prefix=".backend-package-candidate-",
+                                               dir=control / backend.PACKAGE_CANDIDATES_DIRNAME))
+                backend._write_candidate_marker(trial, package, build_root, state="building")
+                with patch.dict(os.environ, {"FULLMAG_DEV_PACKAGE_REFERENCES": "0"}), \
+                        self.assertRaisesRegex(AssertionError, "must not compile"):
+                    backend._prepare_with_shared_package(argparse.Namespace(manifest=manifest_path), build_root,
+                                                         trial, 2, toolchain, trial)
+                with patch.dict(os.environ, {"FULLMAG_DEV_PACKAGE_REFERENCES": "1"}):
+                    result = backend._prepare_with_shared_package(argparse.Namespace(manifest=manifest_path), build_root,
+                                                                  trial, 2, toolchain, trial)
+                self.assertEqual(result, 0)
+                self.assertTrue((trial / "bin/fullmag-api").samefile(producer / "bin/fullmag-api"))
 
     def test_shared_key_changes_with_compiled_commit_cuda_and_compiler_flags(self):
         fixture = fixtures.BackendPackageTests()

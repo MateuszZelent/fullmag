@@ -142,6 +142,31 @@ ma limit 16 wpisów i 64 GiB logicznych danych. Po zaniku ostatniego
 zewnętrznego dowiązania kolejne GC ponownie ocenia wpis. Ilość miejsca
 odzyskanego po zmianie nazwy lub usunięciu jednego linku może wynosić zero.
 
+### Dodatkowy indeks odwołań do pakietów
+
+**Nowa grupa domyślnie używa tylko `artifacts` do wyszukiwania pakietów.**
+Jej worker zachowuje limit 8 wpisów i 64 GiB oraz nie dodaje ani nie wycofuje
+wpisów z `maintenance-v1/references`. Zmiana trybu jednej grupy nie usuwa
+wcześniejszych dowodów. Odzyskanie przerwanej operacji może odczytać istniejący
+dowód producenta lub dokończyć dokładnie tę operację według jej dziennika.
+Nie zmienia to kryteriów zgodności pakietu.
+
+Podczas kwalifikacji w izolowanej grupie ustawienie zmiennej procesu
+`FULLMAG_DEV_PACKAGE_REFERENCES=1` przy `just docker-dev` pozwala workerowi
+obsługiwać dodatkowy indeks. W tym trybie po chybieniu w `artifacts`
+backend sprawdza dowód producenta pod tym samym kluczem, listę plików,
+skróty i zgodność z bieżącymi wejściami. Wymaga zgodności ustawienia
+z argumentem startowym `--package-references`. Obraz bez obsługi tego
+argumentu odmawia startu. Stan dodatni zapisuje się w wejściach próby
+jako `package_references=true`. Wynik utrzymania zawiera pole
+`package_references` również przy wartości `false`.
+
+Zmiana trybu wymaga zarządzanego odtworzenia usług danej grupy.
+Brak zmiennej dla istniejącej grupy zachowuje przypięte ustawienie.
+Jawne `0` wybiera powrót do wyszukiwania w `artifacts`. Ustawienie
+`FULLMAG_DEV_SHARED_GC_PREVIEW=1` pozostaje niezależne. Ogranicza
+zmiany wykonywane przez wspólny GC. Nie włącza dodatkowego indeksu.
+
 ### Próba automatycznej retencji bez odpinania wspólnych pakietów
 
 Na współdzielonym hoście podczas kwalifikacji można podać zmienną procesu

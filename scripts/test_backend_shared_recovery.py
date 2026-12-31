@@ -189,6 +189,7 @@ class SharedRecoveryTests(unittest.TestCase):
     def test_ready_publisher_and_cache_hit_recover_without_make_attempt(self):
         import backend_shared_recovery as recovery
         for operation, evicted in (("direct-compose-build", False), ("direct-compose-build", True),
+                                   ("direct-compose-build", "indexed"),
                                    ("direct-compose-cache-reuse", False), ("direct-compose-cache-reuse", True)):
             with self.subTest(operation=operation, evicted=evicted), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -226,11 +227,12 @@ class SharedRecoveryTests(unittest.TestCase):
                 with store.claim(identity) as entry:
                     entry.publish(candidate, producer)
                 if evicted:
-                    store.collect(max_entries=0)
+                    store.collect(max_entries=0, bounded=evicted == "indexed")
                 # New worktree content must not strand a valid old ready payload.
                 fixture._live_manifest(root, commit="b" * 40, capture_id="new-source")
                 with patch.object(shared, "ROOT", store_root), patch.object(backend, "BACKEND_CONTROL_ROOT", archive), \
-                        patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(store_root), "FULLMAG_SHARED_BACKEND_GROUP": group}):
+                        patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(store_root), "FULLMAG_SHARED_BACKEND_GROUP": group,
+                                                "FULLMAG_DEV_PACKAGE_REFERENCES": "0"}):
                     if evicted and operation == "direct-compose-cache-reuse":
                         with self.assertRaisesRegex(backend.BackendBuildError, "publisher"):
                             recovery.recover_ready(backend, package, control, build)
