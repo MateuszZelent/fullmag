@@ -189,6 +189,8 @@ def test_three_magnon_bicoherence_phase_locked_vs_random_phase_and_common_drive_
         t,
         sig_locked,
         config=cfg,
+        drive_frequencies_hz=[fp],
+        axisymmetric_symmetry_verified=True,
         mode_m_by_frequency_hz={f1: +3, f2: -3, fp: 0},
     )
     res_random = compute_three_magnon_bicoherence(
@@ -207,8 +209,9 @@ def test_three_magnon_bicoherence_phase_locked_vs_random_phase_and_common_drive_
     assert b2_locked > 0.90
     assert b2_random < 0.15
 
-    # Phase-locked 3MS channel (0 -> +3 + -3) is detected and selection-rule confirmed!
-    confirmed = [ch for ch in res_locked.detected_channels if ch.confirmed_3ms]
+    # Scalar phase locking and declared indices alone cannot confirm spatial modes.
+    assert not any(ch.confirmed_3ms for ch in res_locked.detected_channels)
+    confirmed = [ch for ch in res_locked.detected_channels if ch.channel_kind == "phase_coupled_candidate"]
     assert any(
         abs(ch.f_pump_hz - fp) < 0.5 * df
         and {round(ch.f_1_hz, 1), round(ch.f_2_hz, 1)} == {round(f1, 1), round(f2, 1)}
@@ -293,7 +296,7 @@ def test_three_magnon_bicoherence_phase_locked_vs_random_phase_and_common_drive_
         for ch in res_sideband.detected_channels
     )
 
-    # Case C: genuine spontaneous 3MS pumped ONLY at fp = f1 + f2 (neither daughter in H_drive) stays confirmed!
+    # Pump-only data still require spatial evidence for confirmation.
     pump_only_drive = np.cos(2.0 * math.pi * fp * t)
     res_spont_with_pump = compute_three_magnon_bicoherence(
         t,
@@ -301,9 +304,10 @@ def test_three_magnon_bicoherence_phase_locked_vs_random_phase_and_common_drive_
         drive_signal=pump_only_drive,
         drive_frequencies_hz=[fp],
         config=cfg,
+        axisymmetric_symmetry_verified=True,
         mode_m_by_frequency_hz={f1: +3, f2: -3, fp: 0},
     )
-    assert any(ch.confirmed_3ms for ch in res_spont_with_pump.detected_channels)
+    assert not any(ch.confirmed_3ms for ch in res_spont_with_pump.detected_channels)
 
 
 # ── 5. Certified Floquet Stability Integration (0844 / 0853) ─────────────────

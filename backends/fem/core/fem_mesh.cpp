@@ -1468,8 +1468,13 @@ bool validate_supported_physics_topology(
             plan.mesh.cell_types);
     const std::string mfem_device =
         plan.mfem_device_string != nullptr ? plan.mfem_device_string : "";
+    // Compose selects this exact MFEM/libCEED CUDA configuration. It is an
+    // explicit CUDA realization, so apply the same scope restrictions as
+    // the native "cuda" spelling. Do not admit arbitrary device strings.
+    const bool explicit_cuda_device =
+        mfem_device == "cuda" || mfem_device == "ceed-cuda:/gpu/cuda/shared";
     const bool explicit_cpu_or_cuda_device =
-        mfem_device == "cpu" || mfem_device == "cuda";
+        mfem_device == "cpu" || explicit_cuda_device;
     const bool has_dmi =
         plan.has_interfacial_dmi != 0 || plan.has_bulk_dmi != 0 ||
         ctx.dmi.rotated_interfacial_enabled || plan.dind_field_len != 0u ||
@@ -1490,7 +1495,7 @@ bool validate_supported_physics_topology(
         (has_material_interface_facets || pure_prism_mtj_split_body_only) &&
         plan.enable_exchange != 0 &&
         (plan.ms_element_field_len == 0u ||
-         !(mfem_device == "cuda" && plan.use_consistent_mass != 0));
+         !(explicit_cuda_device && plan.use_consistent_mass != 0));
     const bool elementwise_fields_ok =
         (plan.ms_element_field_len == 0u && plan.a_element_field_len == 0u) ||
         certified_dg0_allowed;
@@ -1501,7 +1506,7 @@ bool validate_supported_physics_topology(
         !precession_disabled &&
         plan.thermal_seed != 0u &&
         std::isfinite(plan.temperature) && plan.temperature > 0.0 &&
-        !(mfem_device == "cuda" && plan.adaptive_config != nullptr);
+        !(explicit_cuda_device && plan.adaptive_config != nullptr);
     const bool thermal_ok =
         (plan.temperature == 0.0) || certified_v3_thermal_allowed;
     const bool no_other_extended_physics =

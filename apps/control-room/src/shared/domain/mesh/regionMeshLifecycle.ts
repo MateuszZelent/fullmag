@@ -49,15 +49,38 @@ function hasActiveBuild(build: MeshActiveBuildResource | null | undefined): bool
   });
 }
 
+const CERTIFIED_CURRENT_REALIZATIONS = new Set([
+  "conformal",
+  "realized",
+  "projected",
+]);
+
+function normalizedRealization(
+  membership: MeshRegionMembershipResource | null | undefined,
+): string | null {
+  return typeof membership?.realization === "string"
+    ? membership.realization.trim().toLowerCase()
+    : null;
+}
+
+function normalizedFreshness(
+  membership: MeshRegionMembershipResource | null | undefined,
+): string | null {
+  return typeof membership?.freshness === "string"
+    ? membership.freshness.trim().toLowerCase()
+    : null;
+}
+
 function hasCertifiedMembership(
   membership: MeshRegionMembershipResource | null | undefined,
 ): boolean {
+  const freshness = normalizedFreshness(membership);
+  const realization = normalizedRealization(membership);
   return Boolean(
     membership &&
-      typeof membership.freshness === "string" &&
-      membership.freshness.toLowerCase() === "current" &&
-      typeof membership.realization === "string" &&
-      membership.realization.toLowerCase() === "conformal" &&
+      freshness === "current" &&
+      realization !== null &&
+      CERTIFIED_CURRENT_REALIZATIONS.has(realization) &&
       nonEmptyString(membership.mesh_generation_id) &&
       nonEmptyString(membership.topology_fingerprint),
   );
@@ -109,10 +132,14 @@ export function resolveRegionMeshLifecycle(
     };
   }
   if (hasCertifiedMembership(membership)) {
+    const realization = normalizedRealization(membership);
     return {
       generationId,
       membershipRevision,
-      reason: "Certified conformal mesh membership is current.",
+      reason:
+        realization === "projected"
+          ? "Regional mesh sizing is current (projected membership)."
+          : "Certified conformal mesh membership is current.",
       status: "current",
       topologyFingerprint,
     };
@@ -126,12 +153,18 @@ export function resolveRegionMeshLifecycle(
       topologyFingerprint: null,
     };
   }
+  const realization = normalizedRealization(membership);
+  const freshness = normalizedFreshness(membership);
+  const isAnalyticPreview =
+    realization === "analytic_preview" || freshness === "preview";
   return {
     generationId,
     membershipRevision,
-    reason: membership
-      ? "Realized region membership is stale or lacks a certified conformal identity."
-      : "No realized mesh membership is available for this region.",
+    reason: isAnalyticPreview
+      ? "Analytic preview only; build the shared-domain mesh to realize regional sizing."
+      : membership
+        ? "Realized region membership is stale or lacks a certified conformal identity."
+        : "No realized mesh membership is available for this region.",
     status: "stale",
     topologyFingerprint,
   };

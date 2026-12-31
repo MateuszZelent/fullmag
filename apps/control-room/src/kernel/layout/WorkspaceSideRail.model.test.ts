@@ -225,4 +225,67 @@ describe("WorkspaceSideRail.model Live Charts contextual zones", () => {
     expect(computeNextVerticalToolbarIndex(2, 3, "ArrowDown")).toBe(0);
     expect(computeNextVerticalToolbarIndex(0, 3, "ArrowUp")).toBe(2);
   });
+
+  it("pins Analyze Left Rail Zone 2 to EXACTLY 2 fixed Mauve icons (Analyze Tree & Add Analysis) while preserving global Zone 1 & Zone 3", () => {
+    const analyzeLeft = buildLeftRailZones({
+      isAnalyze: true,
+      sessionMode: "live-session",
+      explorerTabs: EXPLORER_TABS,
+      activeExplorerTab: "model",
+      leftDrawerView: "analyze-tree",
+      activeAnalyzeModuleId: "analysis.dispersion",
+      visibleAnalyzeManifests: ANALYZE_MANIFESTS,
+      sessionErrorCount: 1,
+    });
+
+    expect(analyzeLeft.zone1.map((i) => i.id)).toEqual(["model"]);
+    expect(analyzeLeft.zone2).toEqual([
+      {
+        id: "analyze-tree",
+        label: "Analyze Tree",
+        active: true,
+        disabled: false,
+        disabledReason: null,
+        tone: "mauve",
+        kind: "analyze-drawer",
+        drawerView: "analyze-tree",
+      },
+      {
+        id: "analyze-catalog",
+        label: "Add Analysis",
+        active: false,
+        disabled: false,
+        disabledReason: null,
+        tone: "mauve",
+        kind: "analyze-drawer",
+        drawerView: "analyze-catalog",
+      },
+    ]);
+    expect(analyzeLeft.zone3.map((i) => i.id)).toEqual(["jobs", "diagnostics", "errors"]);
+    expect(analyzeLeft.zone3[2]?.errorCount).toBe(1);
+    expect(analyzeLeft.showAnalyzeAddPopover).toBe(false);
+
+    // Right rail in Analyze leads Zone 2 with Mauve unified Analyze Inspector
+    const analyzeRight = buildRightRailZones({
+      isAnalyze: true,
+      sessionMode: "live-session",
+      inspectorContext: "selection",
+      rightAnalyzeToolActive: true,
+      inspectorTabs: [],
+      activeInspectorTab: null,
+      stagedDirtyCount: 0,
+      analyzeRightToolPanels: [],
+      activeAnalyzeRightToolId: null,
+      activeAnalysisSource: null,
+      activeDatasetKinds: [],
+      spatialVisualMode: "2d",
+    });
+    expect(analyzeRight.zone1.map((i) => i.id)).toEqual(["selection"]);
+    expect(analyzeRight.zone2.map((i) => i.label)).toEqual([
+      "Analyze Inspector",
+      "2D Visualization",
+    ]);
+    expect(analyzeRight.zone2.every((i) => i.tone === "mauve")).toBe(true);
+    expect(analyzeRight.zone2[0]?.active).toBe(true);
+  });
 });

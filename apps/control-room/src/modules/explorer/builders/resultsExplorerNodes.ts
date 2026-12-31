@@ -52,6 +52,7 @@ import type { ExplorerNode, ExplorerNodeKind } from "../explorerTypes";
 import { resourceHasDisplayableData } from "@/kernel/resources/resourceState";
 
 export interface PhysicsFirstResultProducts {
+  dispersionRelation?: boolean;
   coupling?: boolean;
   frequencyPoints?: boolean;
   modeBranches?: boolean;
@@ -129,7 +130,7 @@ export interface PhysicsFirstResultResourceInput {
   branches?: ResultResourceLike | null;
   currentRun?: { revision: number | string; run_id: string } | null;
   datasets?: readonly AnalysisResultDatasetSummaryResource[] | null;
-  dispersion?: (ResultResourceLike & { path_metadata?: unknown; text?: string | null }) | null;
+  dispersion?: (ResultManifestLike & { path_metadata?: unknown; text?: string | null }) | null;
   fieldCatalog?: { quantities?: ReadonlyArray<{ id: string; label?: string; unit?: string }> } | null;
   manifest?: { result_manifest?: ResultManifestLike | null } | null;
   observationFrames?: PostprocessingCatalogSnapshot<ObservationFrameListResource>;
@@ -611,6 +612,12 @@ export function physicsFirstResultsSnapshotFromResources(
           ...(frequencyContext.classification?.fmrQualified
             ? { coupling: true }
             : {}),
+          // A modal f(k) table can be published without eigenvector or branch artifacts.
+          ...(boundaryContext === "floquet_periodic" && kSampling &&
+              ready(input.dispersion) && input.dispersion?.text?.trim() &&
+              (!input.dispersion.run_id || input.dispersion.run_id === runId) &&
+              (!input.dispersion.stage_id || input.dispersion.stage_id === stageId)
+            ? { dispersionRelation: true } : {}),
           modeBranches: ready(input.branches),
           modeShapes: ready(input.spectrum),
           spectrum: ready(input.spectrum),
@@ -947,7 +954,7 @@ function kResolvedStage(
   ];
 
   if (entry.studyProduct === "modal_eigen") {
-    if (entry.products.spectrum || entry.products.modeBranches) {
+    if (entry.products.dispersionRelation || entry.products.spectrum || entry.products.modeBranches) {
       children.push(
         leaf(stageId, "dispersion", "results.dispersion.modal.relation", classification.resultLabel, entry),
       );
@@ -1021,7 +1028,7 @@ export function withPinnedAnalysisDefinitions(
         (definition) =>
           definition.module_id === moduleId &&
           definition.node_kind === `${moduleId}.mode_visualization` &&
-          definition.data_ref.run_id === resultsRoot.analysisRunId,
+          definition.data_ref?.run_id === resultsRoot.analysisRunId,
       );
       if (owned.length === 0) return family;
       const groupId = `${family.id}:pinned`;
@@ -1058,20 +1065,26 @@ export function withPinnedAnalysisDefinitions(
       const pinned = owned.map((definition): ExplorerNode => {
         const id = `${groupId}:${key(definition.definition_id)}`;
         const dataRef = definition.data_ref;
-        const baseIdentity: ModeVisualizationOwnerIdentity = {
-          moduleId,
-          runId: dataRef.run_id,
-          datasetId: dataRef.dataset_id,
-          datasetRevision: dataRef.dataset_revision,
-          fieldId: dataRef.field_id ?? null,
-        };
-        const candidates = dataRef.field_id
-          ? publishedByBaseOwner.get(modeVisualizationBaseOwnerKey(baseIdentity)) ?? []
+        const baseIdentity: ModeVisualizationOwnerIdentity | null = dataRef
+          ? {
+              moduleId,
+              runId: dataRef.run_id,
+              datasetId: dataRef.dataset_id,
+              datasetRevision: dataRef.dataset_revision,
+              fieldId: dataRef.field_id ?? null,
+            }
+          : null;
+        const candidates =
+          baseIdentity && dataRef?.field_id
+            ? publishedByBaseOwner.get(modeVisualizationBaseOwnerKey(baseIdentity)) ?? []
+            : [];
+        const matching = dataRef
+          ? candidates.filter(
+              ({ identity }) =>
+                (dataRef.sample_id == null || dataRef.sample_id === identity.sampleId) &&
+                (dataRef.item_id == null || dataRef.item_id === identity.itemId),
+            )
           : [];
-        const matching = candidates.filter(({ identity }) =>
-          (dataRef.sample_id == null || dataRef.sample_id === identity.sampleId) &&
-          (dataRef.item_id == null || dataRef.item_id === identity.itemId),
-        );
         // Legacy definitions without optional IDs remain usable when their
         // mandatory identity resolves to exactly one published mode.
         const published = matching.length === 1 ? matching[0].node : undefined;
@@ -1156,7 +1169,7 @@ export function withCatalogAnalysisFamilies(
     const references = definitions.filter(
       (definition) =>
         definition.node_kind === "analysis.dispersion.reference" &&
-        definition.data_ref.run_id === resultsRoot.analysisRunId,
+        definition.data_ref?.run_id === resultsRoot.analysisRunId,
     );
     if (
       (runDatasets.length > 1 || references.length > 0) &&

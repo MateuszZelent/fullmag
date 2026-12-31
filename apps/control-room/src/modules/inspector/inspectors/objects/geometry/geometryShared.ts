@@ -301,7 +301,9 @@ export function normalizePrimitiveKind(raw: string | null | undefined): Canonica
     case "polygon":
       return "PolygonExtrusion";
     case "importedmesh":
+    case "importedgeometry":
     case "importedsolid":
+    case "importedsurface":
     case "mesh":
       return "ImportedMesh";
     default:

@@ -29,6 +29,7 @@
     }
   ],
   "equations": [
+    {"id": "eq-1083-waveguide-map-window-power", "symbols": ["dm_i", "m_c", "M_wg", "u_j", "t_i", "t_eq", "P_k", "N_w", "w_n", "g_k", "dt_wg", "f_k", "idx_j", "idx_i", "idx_n", "idx_k"], "sources": ["src-wg-map", "src-wg-map-fem", "src-wg-map-sidecar", "src-wg-map-test"]},
     {
       "id": "eq-1083-curvilinear-frenet-coordinates",
       "symbols": ["R_c", "t_time", "Gamma_wg", "s_arc", "u_off", "n_hat_wg", "v_par", "t_hat_wg", "kappa_wg", "v_perp", "d_edge", "x_bnd", "dOmega_wg", "r_eq"],
@@ -42,7 +43,7 @@
     {
       "id": "eq-1083-multiplane-directional-wave-decomposition",
       "symbols": ["dm_vec", "r_vec", "t_time", "m_vec", "m_0", "y_tilde_a", "s_p", "omega_ang", "a_plus", "k_a", "s_ref", "a_minus", "P_sw_pm", "v_ga", "Z_a"],
-      "sources": ["src-p1-probe", "src-py-decomp-waves"]
+      "sources": ["src-p1-probe", "src-py-decomp-waves", "src-empty-dispersion", "src-probe-phase", "src-reverse-dispersion", "src-reverse-model", "src-paired-response", "src-track-coverage", "src-w4-fields", "src-port-analysis"]
     },
     {
       "id": "eq-1083-scattering-matrix-and-power-balance",
@@ -52,10 +53,26 @@
     {
       "id": "eq-1083-comoving-backaction-and-sidebands",
       "symbols": ["xi_rel", "r_vec", "R_c", "t_time", "dm_def", "m_vec", "m_rigid", "dv_par", "v_par_W4", "v_par_W2", "omega_out_l", "omega_in", "l_sb", "Omega_mod"],
-      "sources": ["src-core-energy", "src-skyrmion", "src-py-w0w5", "src-py-comoving", "src-api-submit-job"]
+      "sources": ["src-core-energy", "src-skyrmion", "src-py-w0w5", "src-py-control-probes", "src-py-comoving", "src-api-submit-job"]
     }
   ],
   "symbols": [
+    {"id": "dm_i", "latex": "$d_i$", "meaning": "Średnia poprzeczna składowej zaburzenia w próbce czasu", "si_unit": "$1$"},
+    {"id": "m_c", "latex": "$m_c$", "meaning": "Wybrana kartezjańska składowa jednostkowej magnetyzacji", "si_unit": "$1$"},
+    {"id": "M_wg", "latex": "$M$", "meaning": "Liczba równomiernych punktów próbkowania przekroju", "si_unit": "$1$"},
+    {"id": "u_j", "latex": "$u_j$", "meaning": "Położenie poprzeczne punktu przekroju o indeksie $j$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "t_i", "latex": "$t_i$", "meaning": "Czas fizyczny próbki o indeksie $i$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "t_eq", "latex": "$t_{\\mathrm{eq}}$", "meaning": "Czas jawnie wybranego pomiaru równowagi", "si_unit": "$\\mathrm{s}$"},
+    {"id": "P_k", "latex": "$P_k$", "meaning": "Jednostronna moc średniokwadratowa w prążku widma", "si_unit": "$1$"},
+    {"id": "N_w", "latex": "$N$", "meaning": "Liczba próbek w oknie czasowym", "si_unit": "$1$"},
+    {"id": "w_n", "latex": "$w_n$", "meaning": "Waga symetrycznego okna Hann dla próbki $n$", "si_unit": "$1$"},
+    {"id": "g_k", "latex": "$g_k$", "meaning": "Czynnik widma jednostronnego dla prążka $k$", "si_unit": "$1$"},
+    {"id": "dt_wg", "latex": "$\\Delta t$", "meaning": "Odstęp czasu równomiernie próbkowanego sygnału", "si_unit": "$\\mathrm{s}$"},
+    {"id": "f_k", "latex": "$f_k$", "meaning": "Częstotliwość prążka o indeksie $k$", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "idx_j", "latex": "$j$", "meaning": "Indeks punktu przekroju od zera", "si_unit": "$1$"},
+    {"id": "idx_i", "latex": "$i$", "meaning": "Indeks początku okna lub próbki czasu", "si_unit": "$1$"},
+    {"id": "idx_n", "latex": "$n$", "meaning": "Indeks próbki w oknie od zera", "si_unit": "$1$"},
+    {"id": "idx_k", "latex": "$k$", "meaning": "Indeks prążka widma od zera", "si_unit": "$1$"},
     {"id": "R_c", "latex": "$\\mathbf{R}_c$", "meaning": "Chwilowe położenie środka rdzenia tekstury w płaszczyźnie toru", "si_unit": "$\\mathrm{m}$"},
     {"id": "t_time", "latex": "$t$", "meaning": "Czas fizyczny symulacji", "si_unit": "$\\mathrm{s}$"},
     {"id": "Gamma_wg", "latex": "$\\boldsymbol{\\Gamma}_{\\mathrm{wg}}$", "meaning": "Krzywa gładkiej osi centralnej falowodu", "si_unit": "$\\mathrm{m}$"},
@@ -120,6 +137,10 @@
     {"id": "Omega_mod", "latex": "$\\Omega_{\\mathrm{mod}}$", "meaning": "Częstotliwość kątowa wewnętrznej modulacji lub żyrotropii tekstury", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"}
   ],
   "sources": [
+    {"id": "src-wg-map", "path": "packages/fullmag-py/src/fullmag/analysis/textures/waveguide_map.py", "symbol": "measure_waveguide_map", "responsibility": "Próbkowanie przekrojów, odejmowanie równowagi i widmo Hann z maską."},
+    {"id": "src-wg-map-fem", "path": "packages/fullmag-py/src/fullmag/analysis/textures/waveguide_map.py", "symbol": "_fem_geometry", "responsibility": "Interpolacja barycentryczna na istniejącym przekroju P1."},
+    {"id": "src-wg-map-sidecar", "path": "crates/fullmag-api/src/analysis/texture_binary_sidecar.rs", "symbol": "take_sidecar_blocks", "responsibility": "Walidacja rozmiaru, sum kontrolnych i kodowanie bloków FMTB."},
+    {"id": "src-wg-map-test", "path": "packages/fullmag-py/tests/test_texture_waveguide_map.py", "symbol": "test_measured_delta_and_window_power", "responsibility": "Test amplitudy, osi czasu i normalizacji mocy."},
     {"id": "src-hall-gls", "path": "crates/fullmag-api/src/analysis/skyrmion_trajectory.rs", "symbol": "analyze_skyrmion_hall_angle_v1", "responsibility": "Kwalifikowany estymator GLS kata Halla skyrmion_hall_angle.v1 z kontrola krawedzi i kowariancji."},
     {"id": "src-p1-probe", "path": "crates/fullmag-runner/src/spin_wave_sampling.rs", "symbol": "build_p1_x_cross_section_operator", "responsibility": "Dokladny operator calkowania przekrojow poprzecznych x=const na siatce Tet4 P1."},
     {"id": "src-core-energy", "path": "packages/fullmag-py/src/fullmag/analysis/spatial_fft.py", "symbol": "compute_core_local_energy", "responsibility": "Ruchoma apertura lokalnej energii rdzenia E_core(t)."},
@@ -127,12 +148,32 @@
     {"id": "src-py-transport", "path": "packages/fullmag-py/src/fullmag/analysis/textures/transport.py", "symbol": "project_trajectory_to_waveguide", "responsibility": "Rzut krzywoliniowy Freneta (s, u), kinematyka lukowa (1 - kappa*u)*ds/dt i przeswit brzegowy.", "evidence_status": "implemented"},
     {"id": "src-py-decomp-waves", "path": "packages/fullmag-py/src/fullmag/analysis/textures/scattering.py", "symbol": "decompose_directional_waves", "responsibility": "Wieloplaszczyznowy rozklad kierunkowy +-k_a ze znakiem strumienia energii i kontrola uwarunkowania.", "evidence_status": "implemented"},
     {"id": "src-py-scattering", "path": "packages/fullmag-py/src/fullmag/analysis/textures/scattering.py", "symbol": "analyze_waveguide_scattering", "responsibility": "Macierz rozpraszania T_ba, R_ba, przesuniecie fazy, opoznienie grupowe i bilans mocy.", "evidence_status": "implemented"},
+    {"id": "src-empty-dispersion", "path": "scripts/analysis/measure_magnetic_waveguide_dispersion.py", "symbol": "fit_dispersion", "responsibility": "Dopasowanie propagacji i składowej wstecznej z dwóch niezależnych pól pustego toru.", "evidence_status": "implemented"},
+    {"id": "src-probe-phase", "path": "scripts/analysis/verify_magnetic_waveguide_series.py", "symbol": "phase_direction_measurement", "responsibility": "Pomiar opóźnienia fazowego w paśmie wymuszenia i kontrola niejednoznaczności przestrzennej.", "evidence_status": "implemented"},
+    {"id": "src-reverse-dispersion", "path": "scripts/analysis/measure_magnetic_waveguide_reverse_dispersion.py", "symbol": "compare_directional_reports", "responsibility": "Porównanie limitu liczby falowej z dwóch niezależnych kierunków w pobliżu zadanej częstotliwości.", "evidence_status": "implemented"},
+    {"id": "src-reverse-model", "path": "scripts/analysis/prepare_magnetic_waveguide_reverse_dispersion.py", "symbol": "render_reverse", "responsibility": "Niezależny model impulsu i tła od strony -x.", "evidence_status": "implemented"},
+    {"id": "src-port-analysis", "path": "scripts/analysis/measure_magnetic_waveguide_ports.py", "symbol": "analyze", "responsibility": "Warunkowa separacja amplitud portowych z kontrolą prześwitu, reszt i czułości na dyspersję.", "evidence_status": "implemented"},
+    {"id": "src-port-tests", "path": "scripts/test_magnetic_waveguide_ports.py", "symbol": "class PortTests", "responsibility": "Regresje separacji i odrzucania niewiarygodnych pomiarów portowych.", "evidence_status": "implemented"},
+    {"id": "src-paired-response", "path": "scripts/analysis/verify_magnetic_waveguide_series.py", "symbol": "paired_harmonic_response", "responsibility": "Iloraz odpowiedzi lokalnych po odjęciu kontroli na wspólnych przekrojach i w rozłącznych oknach.", "evidence_status": "implemented"},
+    {"id": "src-track-coverage", "path": "scripts/analysis/verify_magnetic_waveguide_series.py", "symbol": "texture_track_coverage", "responsibility": "Niezależna kontrola czasu toru W2 oraz obecności i położenia rdzenia w seriach W3, W4 i W5."},
+    {"id": "src-w4-fields", "path": "scripts/analysis/verify_magnetic_waveguide_modes.py", "symbol": "independent_fields", "responsibility": "Porównanie bloków mapy i fazorów z niezależnym odczytem pól W4."},
+    {"id": "src-py-control-probes", "path": "packages/fullmag-py/src/fullmag/analysis/textures/worker.py", "symbol": "_protocol_from_sources", "responsibility": "Dobór sondy wejściowej i zweryfikowanych źródeł W1/W0 dla W4/W5 oraz zgodne osie czasu i geometrii.", "evidence_status": "implemented"},
     {"id": "src-py-w0w5", "path": "packages/fullmag-py/src/fullmag/analysis/textures/backaction.py", "symbol": "align_waveguide_control_protocol", "responsibility": "Wyrownanie przyczynowego protokolu W0-W5 wzgledem czasu dotarcia pakietu fali spinowej.", "evidence_status": "implemented"},
     {"id": "src-py-comoving", "path": "packages/fullmag-py/src/fullmag/analysis/textures/backaction.py", "symbol": "decompose_comoving_core_field", "responsibility": "Dekompozycja deformacji w ukladzie wspolporuszajacym sie bez pozornego breathing.", "evidence_status": "implemented"},
     {"id": "src-api-submit-job", "path": "crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs", "symbol": "submit_texture_analysis_job", "responsibility": "Endpoint OpenAPI v2 asynchronicznych zadan analizy falowodu i tekstur (/v2/analysis/textures/jobs).", "evidence_status": "implemented"}
   ],
   "public_api": {
     "parameters": [
+    {"python": "`parameters.waveguide_map.s_range_m`", "type": "`list[float]`", "default": "`required`", "si_unit": "$\\mathrm{m}$", "validation": "Dwie skończone rosnące wartości", "meaning": "Zakres osi falowodu", "backend_support": "FDM/FEM CPU/GPU (postprocess CPU)", "problem_ir": "`postprocess_only:waveguide_map.s_range_m`"},
+    {"python": "`parameters.waveguide_map.s_samples`", "type": "`int`", "default": "`128`", "si_unit": "$1$", "validation": "Liczba całkowita od 2 do 2048", "meaning": "Liczba pozycji wzdłuż osi", "backend_support": "FDM/FEM CPU/GPU (postprocess CPU)", "problem_ir": "`postprocess_only:waveguide_map.s_samples`"},
+    {"python": "`parameters.waveguide_map.transverse_samples`", "type": "`int`", "default": "`16`", "si_unit": "$1$", "validation": "Liczba całkowita od 2 do 256", "meaning": "Liczba punktów przekroju", "backend_support": "FDM/FEM CPU/GPU (postprocess CPU)", "problem_ir": "`postprocess_only:waveguide_map.transverse_samples`"},
+    {"python": "`parameters.waveguide_map.component`", "type": "`str`", "default": "`z`", "si_unit": "$1$", "validation": "Jedno z x, y, z", "meaning": "Składowa jednostkowej magnetyzacji", "backend_support": "FDM/FEM CPU/GPU (postprocess CPU)", "problem_ir": "`postprocess_only:waveguide_map.component`"},
+    {"python": "`parameters.waveguide_map.start_index`", "type": "`int`", "default": "`0`", "si_unit": "$1$", "validation": "Nieujemny indeks istniejącej próbki", "meaning": "Początek przedziału źródła", "backend_support": "FDM/FEM CPU/GPU (postprocess CPU)", "problem_ir": "`postprocess_only:waveguide_map.start_index`"},
+    {"python": "`parameters.waveguide_map.sample_count`", "type": "`int`", "default": "`min(256, dostępne)`", "si_unit": "$1$", "validation": "Od 4 do 4096 i w zakresie źródła", "meaning": "Liczba próbek czasu", "backend_support": "FDM/FEM CPU/GPU (postprocess CPU)", "problem_ir": "`postprocess_only:waveguide_map.sample_count`"},
+    {"python": "`parameters.waveguide_map.equilibrium_frame_index`", "type": "`int`", "default": "`required`", "si_unit": "$1$", "validation": "Indeks w wybranym przedziale", "meaning": "Indeks zmierzonej równowagi", "backend_support": "FDM/FEM CPU/GPU (postprocess CPU)", "problem_ir": "`postprocess_only:waveguide_map.equilibrium_frame_index`"},
+    {"python": "`parameters.waveguide_map.window_samples`", "type": "`int`", "default": "`min(64, sample_count)`", "si_unit": "$1$", "validation": "Od 4 do sample_count", "meaning": "Długość okna Hann", "backend_support": "FDM/FEM CPU/GPU (postprocess CPU)", "problem_ir": "`postprocess_only:waveguide_map.window_samples`"},
+    {"python": "`parameters.waveguide_map.hop_samples`", "type": "`int`", "default": "`window_samples // 2`", "si_unit": "$1$", "validation": "Od 1 do window_samples", "meaning": "Krok okna czasowego", "backend_support": "FDM/FEM CPU/GPU (postprocess CPU)", "problem_ir": "`postprocess_only:waveguide_map.hop_samples`"},
+    {"python": "`parameters.waveguide_map.propagation_direction`", "type": "`Optional[int]`", "default": "`None`", "si_unit": "$1$", "validation": "None, -1 lub +1", "meaning": "Jawna deklaracja kierunku propagacji", "backend_support": "FDM/FEM CPU/GPU (postprocess CPU)", "problem_ir": "`postprocess_only:waveguide_map.propagation_direction`"},
       {
         "python": "`RegionalFieldDrive.amplitude_B_T`",
         "type": "`float`",

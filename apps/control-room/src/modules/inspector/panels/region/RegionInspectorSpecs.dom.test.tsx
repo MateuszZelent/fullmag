@@ -1572,11 +1572,15 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
       ref: null,
     };
     mounted = mountWave4TestElement(<ObjectRegionMeshInspectorPanel selection={meshSel} />);
-    const row = findElement(mounted.host, (el) => el.getAttribute("data-row") === "order");
-    expect(row?.textContent).toContain("Connectivity order");
-    expect(row?.textContent).toContain("Study → Execution");
-    const input = findElement(row!, (el) => el.tagName === "INPUT");
-    expect(input?.hasAttribute("disabled")).toBe(true);
+    const row = findElement(mounted.host, (el) => el.getAttribute("data-row") === "order", "connectivity row");
+    expect(row.textContent).toContain("Connectivity order");
+    expect(row.textContent).toContain("Study → Execution");
+    const option = findElement(
+      row, (el) => el.tagName === "BUTTON" && el.getAttribute("role") === "radio" && el.getAttribute("data-value") === "1",
+      "linear connectivity option",
+    );
+    expect(option.getAttribute("aria-checked")).toBe("true");
+    expect(option.hasAttribute("disabled")).toBe(true);
     expect(mocks.patchObjectRegion).not.toHaveBeenCalled();
   });
 

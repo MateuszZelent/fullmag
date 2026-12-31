@@ -274,6 +274,9 @@ def export_builder_draft(
         "field_drives": [drive.to_ir() for drive in base_problem.field_drives],
         "mask_field_drives": [antenna.to_ir() for antenna in base_problem.mask_field_drives],
         "planar_monitors": [monitor.to_ir() for monitor in base_problem.monitors],
+        "texture_monitors": copy.deepcopy(
+            (base_problem.runtime_metadata or {}).get("texture_monitors") or []
+        ),
         "spin_torques": [
             _export_spin_torque_entry(module) for module in base_problem.spin_torques
         ],
@@ -386,6 +389,15 @@ def export_builder_draft(
     )
     if fem_domain_mesh is not None:
         draft["fem_domain_mesh"] = fem_domain_mesh
+        from fullmag.meshing._curved_operations import has_shell_profile
+
+        if has_shell_profile(_normalize_mapping(base_problem.runtime_metadata.get("mesh_workflow"))):
+            # The pinned load is the sole source declaration for a generated
+            # shell. Replaying domain_mesh as well would request a foreign import.
+            draft.pop("shared_domain_mesh_source", None)
+            for key in ("domain_mesh_mode", "domain_mesh_source", "domain_region_markers",
+                        "domain_object_region_markers"):
+                draft["mesh"].pop(key, None)
     fdm_draft = _export_fdm(base_problem)
     if fdm_draft is not None:
         draft["fdm"] = fdm_draft

@@ -954,3 +954,13 @@ fn rkky_refine(p: &mut ProblemIR, t: f64, _gap: f64, nz: u32) {
 
 #[path = "rkky_ab/fdm_physics.rs"]
 mod fdm_physics;
+
+#[cfg(feature = "cuda")]
+#[path = "rkky_ab/dynamics_parity.rs"]
+mod rkky_dynamics_parity;
+
+#[cfg(feature = "cuda")]
+#[test]
+fn rkky_ab_fdm_cpu_cuda_llg_parity() {
+    rkky_dynamics_parity::qualify(rkky_fixture, false);
+}

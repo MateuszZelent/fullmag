@@ -667,7 +667,7 @@ void cpu_run_dispersion(const fullmag_pp_dispersion_req_v1 &req,
         const double cos_t = std::cos(theta);
         const double sin_t = std::sin(theta);
         const bool pure_x = (ny == 1) || (std::abs(sin_t) < 1.0e-5);
-        const bool pure_y = !pure_x && (nx > 1 && ny > 1 && std::abs(cos_t) < 1.0e-5);
+        const bool pure_y = !pure_x && (ny > 1 && std::abs(cos_t) < 1.0e-5);
 
         if (pure_x || pure_y) {
             const size_t n_prop = pure_x ? nx : ny;
@@ -688,11 +688,31 @@ void cpu_run_dispersion(const fullmag_pp_dispersion_req_v1 &req,
             const int64_t half_k = static_cast<int64_t>(nk / 2);
 
             const bool incoherent_orth = (req.orth_avg_mode == FULLMAG_PP_ORTH_INCOHERENT_POWER);
-            const size_t n_lines = incoherent_orth ? (nz * n_orth_xy) : 1;
-            const double inv_lines = 1.0 / static_cast<double>(std::max<size_t>(1, n_lines));
+            std::vector<size_t> active_lines;
+            if (incoherent_orth) {
+                const size_t total_lines = nz * n_orth_xy;
+                active_lines.reserve(total_lines);
+                for (size_t line = 0; line < total_lines; ++line) {
+                    const size_t iz_sel = line / n_orth_xy;
+                    const size_t io_sel = line % n_orth_xy;
+                    bool has_active = false;
+                    for (size_t ip = 0; ip < n_prop; ++ip) {
+                        const size_t ix = pure_x ? ip : io_sel;
+                        const size_t iy = pure_x ? io_sel : ip;
+                        if (active[(iz_sel * ny + iy) * nx + ix]) {
+                            has_active = true;
+                            break;
+                        }
+                    }
+                    if (has_active) active_lines.push_back(line);
+                }
+            } else {
+                active_lines.push_back(0);
+            }
+            const double inv_lines = 1.0 / static_cast<double>(std::max<size_t>(1, active_lines.size()));
 
             for (size_t ch = 0; ch < n_eff_ch; ++ch) {
-                for (size_t line = 0; line < n_lines; ++line) {
+                for (size_t line : active_lines) {
                     const size_t iz_sel = incoherent_orth ? (line / n_orth_xy) : 0;
                     const size_t io_sel = incoherent_orth ? (line % n_orth_xy) : 0;
                     // Spatial FFT per timestep -> k_ts[ik * nt + t]
@@ -827,11 +847,28 @@ void cpu_run_dispersion(const fullmag_pp_dispersion_req_v1 &req,
         const int64_t hy = static_cast<int64_t>(nky / 2);
         std::vector<double> heat(n_freq * nk, 0.0);
         const bool incoherent_z = (req.orth_avg_mode == FULLMAG_PP_ORTH_INCOHERENT_POWER && nz > 1);
-        const size_t z_passes = incoherent_z ? nz : 1;
-        const double inv_zp = 1.0 / static_cast<double>(z_passes);
+        std::vector<size_t> active_z_planes;
+        if (incoherent_z) {
+            active_z_planes.reserve(nz);
+            for (size_t iz = 0; iz < nz; ++iz) {
+                bool has_active = false;
+                for (size_t iy = 0; iy < ny && !has_active; ++iy) {
+                    for (size_t ix = 0; ix < nx; ++ix) {
+                        if (active[(iz * ny + iy) * nx + ix]) {
+                            has_active = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_active) active_z_planes.push_back(iz);
+            }
+        } else {
+            active_z_planes.push_back(0);
+        }
+        const double inv_zp = 1.0 / static_cast<double>(std::max<size_t>(1, active_z_planes.size()));
 
         for (size_t ch = 0; ch < n_eff_ch; ++ch) {
-            for (size_t zp = 0; zp < z_passes; ++zp) {
+            for (size_t zp : active_z_planes) {
                 std::vector<Complex> k_ts(nk * nt, Complex(0.0, 0.0));
 #if defined(FULLMAG_POSTPROCESS_HAS_OPENMP) && FULLMAG_POSTPROCESS_HAS_OPENMP
 #pragma omp parallel
@@ -952,11 +989,28 @@ void cpu_run_dispersion(const fullmag_pp_dispersion_req_v1 &req,
 
     std::vector<double> cube(n_kcells * n_freq, 0.0);
     const bool incoherent_z = (req.orth_avg_mode == FULLMAG_PP_ORTH_INCOHERENT_POWER && nz > 1);
-    const size_t z_passes = incoherent_z ? nz : 1;
-    const double inv_zp = 1.0 / static_cast<double>(z_passes);
+    std::vector<size_t> active_z_planes;
+    if (incoherent_z) {
+        active_z_planes.reserve(nz);
+        for (size_t iz = 0; iz < nz; ++iz) {
+            bool has_active = false;
+            for (size_t iy = 0; iy < ny && !has_active; ++iy) {
+                for (size_t ix = 0; ix < nx; ++ix) {
+                    if (active[(iz * ny + iy) * nx + ix]) {
+                        has_active = true;
+                        break;
+                    }
+                }
+            }
+            if (has_active) active_z_planes.push_back(iz);
+        }
+    } else {
+        active_z_planes.push_back(0);
+    }
+    const double inv_zp = 1.0 / static_cast<double>(std::max<size_t>(1, active_z_planes.size()));
 
     for (size_t ch = 0; ch < n_eff_ch; ++ch) {
-        for (size_t zp = 0; zp < z_passes; ++zp) {
+        for (size_t zp : active_z_planes) {
             std::vector<Complex> k_vol(n_kcells * nt, Complex(0.0, 0.0));
 #if defined(FULLMAG_POSTPROCESS_HAS_OPENMP) && FULLMAG_POSTPROCESS_HAS_OPENMP
 #pragma omp parallel
@@ -1359,7 +1413,7 @@ FULLMAG_PP_API fullmag_pp_status_t fullmag_pp_resolve_effective_dims(
     if (dim_mode == 1) {
         const double theta = axis_angle_deg * (kPi / 180.0);
         const bool pure_x = (eg.ny_eff == 1) || (std::abs(std::sin(theta)) < 1.0e-5);
-        const bool pure_y = !pure_x && (eg.nx_eff > 1 && eg.ny_eff > 1 && std::abs(std::cos(theta)) < 1.0e-5);
+        const bool pure_y = !pure_x && (eg.ny_eff > 1 && std::abs(std::cos(theta)) < 1.0e-5);
         if (pure_x) nk1 = eg.nx_eff * k_zp;
         else if (pure_y) nk1 = eg.ny_eff * k_zp;
         else nk1 = std::max(eg.nx_eff, eg.ny_eff) * k_zp;
@@ -1472,6 +1526,10 @@ FULLMAG_PP_API fullmag_pp_status_t fullmag_pp_temporal_fft(
         set_err(err_buf, err_buf_len, err);
         return FULLMAG_PP_ERR_INVALID_ARG;
     }
+    if (req->active_mask && count_effective_active_cells(req->grid, eg, req->active_mask) == 0) {
+        set_err(err_buf, err_buf_len, "active_mask contains zero active cells after resampling");
+        return FULLMAG_PP_ERR_INVALID_ARG;
+    }
     bool is_transverse = false;
     const auto channels = resolve_component_channels(req->pre.component_mask, req->grid.nc, is_transverse);
     double e1[3] = {0.0, 0.0, 0.0}, e2[3] = {0.0, 0.0, 0.0};
@@ -1562,6 +1620,10 @@ FULLMAG_PP_API fullmag_pp_status_t fullmag_pp_dispersion(
     std::string err;
     if (!resolve_effective_grid(req->grid, req->pre, eg, err)) {
         set_err(err_buf, err_buf_len, err);
+        return FULLMAG_PP_ERR_INVALID_ARG;
+    }
+    if (req->active_mask && count_effective_active_cells(req->grid, eg, req->active_mask) == 0) {
+        set_err(err_buf, err_buf_len, "active_mask contains zero active cells after resampling");
         return FULLMAG_PP_ERR_INVALID_ARG;
     }
     bool is_transverse = false;

@@ -643,7 +643,7 @@ describe("FooterTelemetry", () => {
       );
       const byId = Object.fromEntries(model.metrics.map((metric) => [metric.id, metric]));
 
-      expect(byId["active-solver"]?.value).toBe("Unknown");
+      expect(byId["active-solver"]?.value).toBe("Resolving");
       expect(byId["active-solver"]?.detail).toContain("Runtime solver provenance unavailable");
       expect(byId.time?.value).toBe(expectedTime);
       expect(byId.time?.unit).toBe(expectedUnit);
@@ -1452,6 +1452,100 @@ describe("FooterTelemetry", () => {
     );
   });
 
+  it("keeps terminal frequency stages authoritative while the progress resource catches up", () => {
+    const progress: FrequencyDomainSweepProgressResource = {
+      complete: false,
+      completed_frequency_points: 0,
+      partial_artifacts_available: false,
+      schema_version: "frequency_domain_sweep_progress.v1",
+      state: "running",
+      status: "ready",
+      total_frequency_points: 0,
+      written_frequency_point_artifacts: 0,
+    };
+    const result = {
+      session_id: status.session.session_id,
+      run_id: status.run!.run_id,
+      stage_id: "rf",
+      status: "ready",
+      payload: {
+        complete: true,
+        point_count: 1,
+        points: [{ frequency_hz: 14.263e9 }],
+      },
+    };
+    const renderStage = (state: string, sweep: unknown, update = progress) =>
+      buildFooterTelemetryModel(
+        currentStatus, null, null, null,
+        {
+          completed_stage_indexes: state === "completed" ? [0] : [],
+          request_scope_epoch: status.session.request_scope_epoch,
+          revision: 23,
+          run_id: status.run!.run_id,
+          runtime_state: "awaiting_command",
+          session_epoch: status.session.session_epoch,
+          session_id: status.session.session_id,
+          stage_statuses: [state],
+          stages: [{
+            converged: false, index: 0, kind: "frequency_response",
+            label: "Stage 2", stage_id: "rf", status: state,
+            progress_percent: 42, progress_label: "solving frequency point",
+            progress_detail: "frequency point 2/3; completed=1; f=2.000000 GHz; GMRES iteration=4",
+          }],
+          total_stages: 1,
+        },
+        update, sweep, null, { telemetryView: "eigensolve" },
+      );
+
+    const completed = renderStage("completed", result);
+    expect(completed.frequencyDomainProgress).toMatchObject({
+      state: "completed", percent: 100, pointLabel: "point 1/1", frequencyLabel: "14.263 GHz",
+    });
+    expect(completed.metrics.map((metric) => metric.value).join(" ")).not.toMatch(/waiting|running|pending|solving|GMRES/i);
+    const sweep = renderStage("completed", {
+      ...result,
+      payload: {
+        complete: true, point_count: 3,
+        points: [{ frequency_hz: 4e9 }, { frequency_hz: 2e9 }, { frequency_hz: 3e9 }],
+      },
+    });
+    expect(sweep.frequencyDomainProgress).toMatchObject({
+      solutionLabel: "solution 3/3", frequencyLabel: null, rangeLabel: "2.000-4.000 GHz",
+    });
+    const previous = {
+      ...progress, complete: true, state: "completed", completed_frequency_points: 4,
+      total_frequency_points: 4, current_frequency_hz: 5e9, written_frequency_point_artifacts: 4,
+    };
+    const delayed = renderStage("completed", result, previous);
+    expect(delayed.frequencyDomainProgress).toMatchObject({
+      solutionLabel: "solution 1/1", frequencyLabel: "14.263 GHz", phaseLabel: null,
+    });
+    expect(renderStage("completed", null, previous).frequencyDomainProgress?.frequencyLabel).toBeNull();
+
+    for (const other of [
+      null, { ...result, run_id: "previous" }, { ...result, stage_id: "other" },
+      { ...result, session_id: "other" }, { ...result, status: "missing" },
+      { ...result, payload: { ...result.payload, complete: false } },
+      { ...result, payload: { ...result.payload, point_count: 2 } },
+    ]) {
+      const strip = renderStage("completed", other).frequencyDomainProgress;
+      expect(strip).toMatchObject({ state: "completed", percent: 100, pointLabel: null, frequencyLabel: null });
+      expect(strip?.detail).not.toMatch(/waiting|running|pending|14\.263/i);
+    }
+    for (const state of ["failed", "cancelled"]) {
+      const model = renderStage(state, result, {
+        ...progress, state: "interrupted", completed_frequency_points: 1, total_frequency_points: 3,
+      });
+      const strip = model.frequencyDomainProgress;
+      expect(model.metrics.map((metric) => metric.value).join(" ")).not.toMatch(/solving|42%|GMRES/);
+      expect(strip).toMatchObject({
+        state, percent: null, pointLabel: "1/3 completed", frequencyLabel: null, solverLabel: null,
+      });
+      expect(strip?.detail).toContain("1/3 completed");
+      expect(strip?.detail).not.toMatch(/waiting|running|pending|14\.263/i);
+    }
+  });
+
   it("uses durable progress range and demag mode when stage detail and sweep are absent", () => {
     const telemetryStatus = selectFooterTelemetryStatus({
       data: status,
@@ -2183,5 +2277,132 @@ describe("FooterTelemetry", () => {
     expect(byId["avg-my"]?.value).toBe("0.990781");
     expect(byId["avg-mz"]?.value).toBe("0.047242");
     expect(byId["avg-mx"]?.subdetail).toBe("Last accepted stage observation");
+  });
+
+  it("displays realized solver name on a completed run instead of a dash (B5-5d)", () => {
+    const completedStatus = selectFooterTelemetryStatus({
+      data: {
+        ...status,
+        run: {
+          ...status.run!,
+          resolved_device: "gpu",
+          run_id: "run-completed-1",
+          solver_steps: 42,
+        },
+        solver: {
+          ...status.solver,
+          relaxation_algorithm: "projected_gradient_bb",
+          state: "completed",
+        },
+      },
+      error: null,
+      refetch: () => {},
+      revision: 1,
+      status: "ready",
+    });
+    const model = buildFooterTelemetryModel(completedStatus, null);
+    const byId = Object.fromEntries(model.metrics.map((metric) => [metric.id, metric]));
+    expect(byId["active-solver"]?.value).toBe("BB");
+    expect(byId["active-solver"]?.detail).toContain("Barzilai–Borwein");
+  });
+
+  it("uses stageExecution runtime_state=completed fallback solver label instead of a dash when solver algorithm is absent (H8)", () => {
+    const completedStatus = selectFooterTelemetryStatus({
+      data: {
+        ...status,
+        run: {
+          ...status.run!,
+          resolved_device: "gpu",
+          run_id: "run-stage-completed-1",
+          solver_steps: 25,
+        },
+        solver: {
+          ...status.solver,
+          relaxation_algorithm: undefined,
+          state: "idle",
+        },
+      },
+      error: null,
+      refetch: () => {},
+      revision: 1,
+      status: "ready",
+    });
+    const stageExecution = {
+      active_stage_index: null,
+      request_scope_epoch: completedStatus!.requestScopeEpoch,
+      run_id: "run-stage-completed-1",
+      runtime_state: "completed",
+      session_epoch: completedStatus!.sessionEpoch,
+      session_id: completedStatus!.sessionId,
+      stages: [
+        {
+          index: 0,
+          kind: "relax",
+          stage_id: "stage-0",
+          status: "completed",
+        },
+      ],
+    } as unknown as StageExecutionResource;
+
+    const model = buildFooterTelemetryModel(
+      completedStatus,
+      null,
+      null,
+      null,
+      stageExecution,
+    );
+    const byId = Object.fromEntries(model.metrics.map((metric) => [metric.id, metric]));
+    expect(byId["active-solver"]?.value).toBe("Relax · GPU");
+    expect(byId["active-solver"]?.value).not.toBe("—");
+  });
+
+  it("displays completed relax solver when both status.solver.state and stageExecution.runtime_state return to awaiting_command (H8)", () => {
+    const awaitingStatus = selectFooterTelemetryStatus({
+      data: {
+        ...status,
+        run: {
+          ...status.run!,
+          resolved_device: "gpu",
+          run_id: "run-awaiting-1",
+          solver_steps: 42,
+        },
+        solver: {
+          ...status.solver,
+          relaxation_algorithm: undefined,
+          state: "awaiting_command",
+        },
+      },
+      error: null,
+      refetch: () => {},
+      revision: 1,
+      status: "ready",
+    });
+    const stageExecution = {
+      active_stage_index: null,
+      request_scope_epoch: awaitingStatus!.requestScopeEpoch,
+      run_id: "run-awaiting-1",
+      runtime_state: "awaiting_command",
+      session_epoch: awaitingStatus!.sessionEpoch,
+      session_id: awaitingStatus!.sessionId,
+      stages: [
+        {
+          index: 0,
+          kind: "relax",
+          stage_id: "stage-0",
+          status: "completed",
+        },
+      ],
+    } as unknown as StageExecutionResource;
+
+    const model = buildFooterTelemetryModel(
+      awaitingStatus,
+      null,
+      null,
+      null,
+      stageExecution,
+    );
+    const byId = Object.fromEntries(model.metrics.map((metric) => [metric.id, metric]));
+    expect(byId["active-solver"]?.value).toBe("Relax · GPU");
+    expect(byId["active-solver"]?.value).not.toBe("—");
   });
 });

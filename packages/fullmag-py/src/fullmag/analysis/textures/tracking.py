@@ -9,7 +9,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .detectors import detect_textures
+from .detectors import _detect_textures, _FdmGeometryCache
 from .events import (
     classify_unmatched_appearances,
     distance_to_material_edge_m,
@@ -213,6 +213,7 @@ class TextureTracker:
     ) -> None:
         self.config = config if config is not None else TextureConfigV1()
         self.analysis_id = analysis_id
+        self._geometry = _FdmGeometryCache()
 
     def initial_state(self, *, analysis_id: str | None = None) -> TextureTrackerState:
         return TextureTrackerState(
@@ -231,7 +232,7 @@ class TextureTracker:
             raise ValueError(
                 "Cannot compute physical trajectory velocities from synthetic 'assumed_1ps' timestamps"
             )
-        frame_result = detect_textures(frame, config=curr_state.config)
+        frame_result = _detect_textures(frame, config=curr_state.config, geometry=self._geometry)
         return self.step_detections(
             frame_result,
             curr_state,
@@ -525,6 +526,16 @@ class TextureTracker:
         trk_adj: list[list[int]] = [[] for _ in range(n_trk)]
         det_adj: list[list[int]] = [[] for _ in range(n_det)]
 
+        # For a nonperiodic plane, a coordinate outside both the position and
+        # prediction gates proves that this pair cannot be an edge. Use an
+        # upper bound on the pair's radius so the exact gate below remains
+        # authoritative. Periodic pairs must still check half-period ambiguity.
+        use_bounds = (not pdom.is_periodic and n_trk * n_det >= 64
+                      and all(d.radius_m is None or math.isfinite(d.radius_m)
+                              for d in identifiable_dets))
+        max_det_radius = (max((d.radius_m or 0.0 for d in identifiable_dets), default=0.0)
+                          if use_bounds else 0.0)
+
         for i, trk in enumerate(active_tracks_in):
             dt_i = (
                 (t_curr - trk.last_time_s)
@@ -535,10 +546,33 @@ class TextureTracker:
                 )
                 else None
             )
+            bound = None
+            if use_bounds and (trk.last_radius_m is None or math.isfinite(trk.last_radius_m)):
+                radius_bound = max(trk.last_radius_m or 0.0, max_det_radius, 4.0 * h)
+                if dt_i is not None and dt_i > 0.0:
+                    gate_bound = (cfg.max_jump_m if cfg.max_jump_m is not None
+                                  else max(cfg.max_speed_m_s * dt_i, 4.0 * radius_bound))
+                    if trk.last_velocity_m_s is not None and trk.missed_frames == 0 and not space_changed:
+                        pred_x = trk.last_velocity_m_s[0] * dt_i
+                        pred_y = trk.last_velocity_m_s[1] * dt_i
+                    else:
+                        pred_x, pred_y = 0.0, 0.0
+                else:
+                    gate_bound = cfg.max_jump_m if cfg.max_jump_m is not None else 5.0 * radius_bound
+                    pred_x, pred_y = 0.0, 0.0
+                bound = (gate_bound, pred_x, pred_y)
+
             for j, det in enumerate(identifiable_dets):
                 assert det.center_m is not None
                 if det.object_id != trk.object_id:
                     continue
+                if bound is not None:
+                    gate_bound, pred_x, pred_y = bound
+                    dx = det.center_m[0] - trk.last_wrapped_m[0]
+                    dy = det.center_m[1] - trk.last_wrapped_m[1]
+                    if ((abs(dx) > gate_bound or abs(dy) > gate_bound)
+                            and (abs(dx - pred_x) > gate_bound or abs(dy - pred_y) > gate_bound)):
+                        continue
 
                 disp = pdom.minimum_image_displacement(trk.last_wrapped_m, det.center_m)
                 if disp.is_half_period_ambiguous:

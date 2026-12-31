@@ -716,6 +716,23 @@ def _probe_helper_absence(helper_name: str) -> str | None:
     recovery receipt both noisy and difficult to authenticate.  Any error
     other than Docker's exact not-found response fails closed.
     """
+    from docker_engine_inventory import current_engine
+    binding = current_engine()
+    if binding is not None and binding.engine == "podman":
+        # Generic inspect may try to parse a missing container ID as an
+        # image reference. Use container-only status and the full peer list.
+        import podman_admission
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", helper_name):
+            raise _fail("Invalid Podman helper name")
+        binding.recheck()
+        exists = bounded_capture(binding.native_argv("container", "exists", helper_name), timeout=90)
+        if exists.returncode == 0:
+            return None
+        if (exists.returncode != 1 or exists.stdout or exists.stderr
+                or helper_name in podman_admission._helpers(binding)):
+            raise _fail("Podman helper absence could not be authenticated")
+        binding.recheck()
+        return _absence_digest(helper_name)
     inspected = docker_capture("inspect", helper_name, timeout=90, allow_failure=True)
     if inspected.returncode == 0:
         return None
@@ -737,6 +754,10 @@ def _probe_helper_absence(helper_name: str) -> str | None:
                    if line.strip()]
     if identifiers:
         raise _fail("Original activation helper name is occupied by another container")
+    return _absence_digest(helper_name)
+
+
+def _absence_digest(helper_name: str) -> str:
     probe = {
         "schema": "fullmag.docker-helper-absence-probe.v1",
         "state": "absent",

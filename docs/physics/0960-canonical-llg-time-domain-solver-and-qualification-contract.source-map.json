@@ -7,13 +7,13 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "source_mapped_not_production_qualified",
-      "reason": "Explicit LLG and adaptive sources/tests are mapped; the qualification registry remains unvalidated, and the stiff tangent-plane lane is planned."
+      "reason": "Mapped explicit LLG and adaptive tests. Registry evidence is tied to exact inputs and a bounded scope. The stiff tangent-plane lane is planned."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "source_mapped_not_production_qualified",
-      "reason": "Explicit LLG and adaptive sources/tests are mapped; the qualification registry remains unvalidated, and the stiff tangent-plane lane is planned."
+      "reason": "Mapped explicit LLG and adaptive tests. Registry evidence is tied to exact inputs and a bounded scope. The stiff tangent-plane lane is planned."
     },
     {
       "solver": "FDM",
@@ -31,55 +31,127 @@
   "equations": [
     {
       "id": "eq-canonical-llg-rhs",
-      "symbols": ["m", "gamma-0", "alpha", "H-effective", "tau-nc"],
-      "sources": ["fem-cpu-rhs", "fem-gpu-rhs"]
+      "symbols": [
+        "m",
+        "gamma-0",
+        "alpha",
+        "H-effective",
+        "tau-nc"
+      ],
+      "sources": [
+        "fem-cpu-rhs",
+        "fem-gpu-rhs"
+      ]
     },
     {
       "id": "eq-effective-field-variational",
-      "symbols": ["H-effective", "mu-0", "Ms", "E", "m"],
-      "sources": ["fem-cpu-effective-field", "fem-gpu-effective-field"]
+      "symbols": [
+        "H-effective",
+        "mu-0",
+        "Ms",
+        "E",
+        "m"
+      ],
+      "sources": [
+        "fem-cpu-effective-field",
+        "fem-gpu-effective-field"
+      ]
     },
     {
       "id": "eq-autonomous-energy-dissipation",
-      "symbols": ["alpha", "gamma-0", "mu-0", "Ms", "H-effective", "E", "dV"],
-      "sources": ["dissipation-requirement"],
+      "symbols": [
+        "alpha",
+        "gamma-0",
+        "mu-0",
+        "Ms",
+        "H-effective",
+        "E",
+        "dV"
+      ],
+      "sources": [
+        "dissipation-requirement"
+      ],
       "evidence_status": "planned_contract"
     },
     {
       "id": "eq-adaptive-timestep-bounds",
-      "symbols": ["dt-min", "dt-initial", "dt-max"],
-      "sources": ["adaptive-ir", "adaptive-validation", "python-policy-test"]
+      "symbols": [
+        "dt-min",
+        "dt-initial",
+        "dt-max"
+      ],
+      "sources": [
+        "adaptive-ir",
+        "adaptive-validation",
+        "python-policy-test"
+      ]
     },
     {
       "id": "eq-maximum-vector-error",
-      "symbols": ["eta-i", "m-i-hi", "m-i-lo", "max-err", "eta"],
-      "sources": ["adaptive-norm"]
+      "symbols": [
+        "eta-i",
+        "m-i-hi",
+        "m-i-lo",
+        "max-err",
+        "eta"
+      ],
+      "sources": [
+        "adaptive-norm"
+      ]
     },
     {
       "id": "eq-advanced-vector-error",
-      "symbols": ["eta-i", "e-i", "m-i-n", "m-i-hi", "atol", "rtol"],
-      "sources": ["adaptive-norm"]
+      "symbols": [
+        "eta-i",
+        "e-i",
+        "m-i-n",
+        "m-i-hi",
+        "atol",
+        "rtol"
+      ],
+      "sources": [
+        "adaptive-norm"
+      ]
     },
     {
       "id": "eq-adaptive-controller-startup",
-      "symbols": ["r", "s", "eta-n", "q"],
-      "sources": ["adaptive-decision"]
+      "symbols": [
+        "r",
+        "s",
+        "eta-n",
+        "q"
+      ],
+      "sources": [
+        "adaptive-decision"
+      ]
     },
     {
       "id": "eq-adaptive-controller-pi",
-      "symbols": ["r", "s", "eta-n", "eta-previous", "q"],
-      "sources": ["adaptive-decision"]
+      "symbols": [
+        "r",
+        "s",
+        "eta-n",
+        "eta-previous",
+        "q"
+      ],
+      "sources": [
+        "adaptive-decision"
+      ]
     },
     {
       "id": "eq-tangent-plane-weak-form",
       "symbols": [],
-      "sources": ["tangent-plane-requirement"],
+      "sources": [
+        "tangent-plane-requirement"
+      ],
       "evidence_status": "planned_contract"
     },
     {
       "id": "eq-tangent-plane-retraction",
       "symbols": [],
-      "sources": ["tangent-plane-requirement"],
+      "sources": [
+        "tangent-plane-requirement"
+      ],
       "evidence_status": "planned_contract"
     }
   ],
@@ -246,6 +318,12 @@
   },
   "sources": [
     {
+      "id": "paused-llg-session",
+      "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
+      "symbol": "PausedLlg",
+      "responsibility": "Keep the original dynamic stage, solver plan and stochastic seed bound to the paused in-process runtime."
+    },
+    {
       "id": "fem-cpu-rhs",
       "path": "backends/fem/cpu/mfem/integrators/rk_stage_rhs.cpp",
       "symbol": "evaluate_rk_stage_rhs",
@@ -268,6 +346,54 @@
       "path": "backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu",
       "symbol": "gpu_rk_compute_effective_field_for_magnetization",
       "responsibility": "Assemble the FEM GPU effective field for an RK magnetization state."
+    },
+    {
+      "id": "fem-fixed-clock",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_fixed_event_dt",
+      "responsibility": "Reconstruct the physical time grid for fixed FEM steps."
+    },
+    {
+      "id": "fem-terminal-sample",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "next_deadline",
+      "responsibility": "Use the same rounded stage end for table and field deadlines."
+    },
+    {
+      "id": "fem-drive-time",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "coalesce_native_fem_events",
+      "responsibility": "Keep drive edges exact. Use the latest tick when two output clocks coincide."
+    },
+    {
+      "id": "fem-physical-end",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_event_end",
+      "responsibility": "Use the last physical edge within two ULPs before the end. Exclude output ticks."
+    },
+    {
+      "id": "fem-adaptive-events",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_physical_event_dt_with_terminal",
+      "responsibility": "Keep adaptive steps within bounds at output times, drive edges and the stage end."
+    },
+    {
+      "id": "fem-interactive-events",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "native_interactive_fem_dt",
+      "responsibility": "Use the same physical time grid and step limits in interactive FEM runs."
+    },
+    {
+      "id": "fem-paused-waveform-origin",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "waveform_origin",
+      "responsibility": "Keep the original FEM drive clock when a live stage resumes."
+    },
+    {
+      "id": "fem-output-step",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_next_dt",
+      "responsibility": "Retain the proposal after an accepted output cut without a retry."
     },
     {
       "id": "adaptive-norm",
@@ -322,6 +448,41 @@
   ],
   "tests": [
     {
+      "path": "crates/fullmag-runner/tests/rkky_ab/dynamics_parity.rs",
+      "symbol": "fn qualify",
+      "scope": "Fixed-step dynamics of a coupled pair versus a zero-coupling control on both devices."
+    },
+    {
+      "path": "scripts/test_validate_llg_rk45_algebra_bundle.py",
+      "symbol": "test_rehashed_measurement_cannot_acquire_a_new_build_identity",
+      "scope": "A rehashed RK45 measurement from a dirty or different build cannot be promoted."
+    },
+    {
+      "path": "scripts/test_validate_llg_rk45_algebra_bundle.py",
+      "symbol": "test_real_source_tableaus_and_order_conditions",
+      "scope": "Check the actual Dormand-Prince coefficients and exact order conditions."
+    },
+    {
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fem_keeps_the_stage_local_pulse_edge",
+      "scope": "Check the pulse edge before and after a pause, the explicit origin and the next stage."
+    },
+    {
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fem_resume_after_rejected_proposal",
+      "scope": "Compare FEM CPU and GPU resumption with an uninterrupted RK45 trajectory after a rejection."
+    },
+    {
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fdm_resume_after_rejected_proposal",
+      "scope": "Compare FDM CPU and CUDA resumption with an uninterrupted RK45 trajectory after a rejection."
+    },
+    {
+      "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
+      "symbol": "llg_pause_retains_thermal_stream_and_rejects_lost_runtime",
+      "scope": "A thermal stage retains the resolved entropy seed and interval offset, and a missing runtime cannot be silently replaced."
+    },
+    {
       "path": "backends/fem/tests/llg_rhs_contract.cpp",
       "symbol": "llg_rhs_uses_llg_gilbert_form_and_nodewise_damping",
       "scope": "FEM native LLG RHS convention and damping."
@@ -332,6 +493,56 @@
       "scope": "Nodewise normalized embedded-error calculation."
     },
     {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "fixed_fem_clock_hits_output_ticks_without_roundoff_steps",
+      "scope": "Fixed FEM steps at zero and nonzero stage origins."
+    },
+    {
+      "path": "crates/fullmag-runner/src/table_autosave.rs",
+      "symbol": "fem_terminal_tick_uses_the_absolute_end_after_a_pause",
+      "scope": "Apply the terminal rounding bound on the absolute stage clock after a pause."
+    },
+    {
+      "path": "crates/fullmag-runner/src/table_autosave.rs",
+      "symbol": "fem_terminal_tick_uses_the_stage_end_once",
+      "scope": "Keep one table row and field at 70 ps. Preserve a distinct tick three ULPs earlier."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_preserves_a_drive_just_before_the_stage_end",
+      "scope": "Use the in-stage drive time at a rounded stage end and keep a positive first step."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "adaptive_fem_respects_the_final_boundary_at_the_upper_step_limit",
+      "scope": "Both solvers split a rounded final interval if possible. RK45 can take the remaining short step."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_targets_the_last_tick_of_each_output_group",
+      "scope": "Check paired sample periods and a sequence of ticks that spans more than two ULPs."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_keeps_exact_pulse_edges_at_rounded_output_ticks",
+      "scope": "Check the time of each pulse edge and keep the last output at the stage end."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "adaptive_fem_reaches_drive_edge_beyond_rounded_maximum",
+      "scope": "Use two bounded steps when the upper limit would miss the drive edge by one ULP."
+    },
+    {
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "adaptive_interactive_fem_respects_interior_ticks_and_stage_bounds",
+      "scope": "Check nearby sample times and the last RK23 and RK45 intervals without interior samples."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "adaptive_fem_resumes_only_after_an_accepted_output_cut",
+      "scope": "Output cuts, controller reductions, retries, drive edges and stage ends."
+    },
+    {
       "path": "backends/fem/tests/adaptive_dt_contract.cpp",
       "symbol": "shared_golden_vectors_match_cpu_and_gpu_host_adapters",
       "scope": "Backend-neutral adaptive controller golden vectors across CPU and GPU host adapters."
@@ -340,6 +551,16 @@
       "path": "packages/fullmag-py/tests/test_llg_solver_contract.py",
       "symbol": "test_adaptive_policy_preserves_omitted_initial",
       "scope": "Lossless preservation of omitted adaptive initial timestep intent."
+    },
+    {
+      "path": "crates/fullmag-runner/src/fem/relax/llg_overdamped.rs",
+      "symbol": "fixed_fem_clock_lands_on_physical_events_without_a_roundoff_step",
+      "scope": "Check fixed-grid event landing and the terminal step count."
+    },
+    {
+      "path": "crates/fullmag-runner/src/fem/relax/llg_overdamped.rs",
+      "symbol": "fixed_fem_clock_keeps_real_partial_steps_and_rejects_stalled_clock",
+      "scope": "Preserve real partial steps and reject a step that cannot advance the native clock."
     }
   ]
 }

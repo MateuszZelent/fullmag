@@ -12,6 +12,65 @@ interface DesktopWindow {
   readonly run: (action: WindowAction) => void;
 }
 
+let desktopWindowRevealed = false;
+let desktopWindowRevealPromise: Promise<void> | null = null;
+
+function topLevelTauriInvoke() {
+  if (typeof window === "undefined" || window.top !== window) return null;
+  return tauriInvoke() ?? null;
+}
+
+/**
+ * Forward Control Room startup milestones to the standalone Tauri desktop
+ * splash window. Safe no-op outside a top-level Tauri webview or after reveal.
+ */
+export async function notifyDesktopStartupStage(
+  stage: string,
+  progress?: number,
+  label?: string,
+): Promise<void> {
+  if (desktopWindowRevealed) return;
+  const invoke = topLevelTauriInvoke();
+  if (!invoke) return;
+  const payload: Record<string, unknown> = {
+    action: "startup_stage",
+    stage,
+  };
+  if (progress !== undefined) payload.progress = progress;
+  if (label !== undefined) payload.label = label;
+  try {
+    await invoke("desktop_window", payload);
+  } catch {
+    // Older desktop hosts and external URL windows ignore startup_stage.
+  }
+}
+
+/**
+ * Ask the Tauri host to reveal the hidden `"main"` window and dismiss the
+ * native splash window. Idempotent one-shot guard in JS; safe no-op outside
+ * a top-level Tauri webview.
+ */
+export async function revealDesktopWindow(): Promise<void> {
+  if (desktopWindowRevealPromise) return desktopWindowRevealPromise;
+  const invoke = topLevelTauriInvoke();
+  if (!invoke) return;
+  desktopWindowRevealed = true;
+  desktopWindowRevealPromise = (async () => {
+    try {
+      await invoke("desktop_window", { action: "reveal" });
+    } catch {
+      // Older desktop hosts and external URL windows are already visible.
+    }
+  })();
+  return desktopWindowRevealPromise;
+}
+
+/** Reset module-level one-shot reveal guard between unit tests. */
+export function resetDesktopStartupHandoffForTests(): void {
+  desktopWindowRevealed = false;
+  desktopWindowRevealPromise = null;
+}
+
 function trackWindowState(sync: () => void) {
   let resizeTimer: number | undefined;
   const resize = () => {

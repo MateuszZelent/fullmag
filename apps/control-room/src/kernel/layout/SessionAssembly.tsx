@@ -8,6 +8,7 @@ import { homeAppearance, useHomeAppearance, type MotionPreference } from "./home
 import { homeView } from "./homeView";
 import { isEmbeddedInstanceTab } from "./instanceTabs";
 import { assemblyPlayer, presentAssembly } from "./sessionAssembly";
+import { isDesktopSplashHosted } from "./startupSplashBridge";
 
 const AssemblyHud = memo(function AssemblyHud({ startup }: { readonly startup: boolean }) {
   return (
@@ -55,7 +56,7 @@ export function AssemblyModel({
   }, []);
 
   useEffect(() => {
-    if (startup && isEmbeddedInstanceTab()) {
+    if (startup && (isEmbeddedInstanceTab() || isDesktopSplashHosted())) {
       onAssemblyChange?.(true);
       return;
     }

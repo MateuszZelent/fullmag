@@ -730,6 +730,7 @@
 }
 
 .fm-session-files__list-wrap {
+  container-type: inline-size;
   flex: 1 1 auto;
   min-block-size: 0;
   overflow-y: auto;
@@ -797,6 +798,19 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
+}
+
+/* Keep long mesh extensions clear of the file size and action buttons. */
+@container (max-width: 390px) {
+  .fm-session-files__row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--fm-space-1);
+  }
+
+  .fm-session-files__row-meta {
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
 }
 
 /* ── Upload queue & collision resolution prompt ──────────────────────────── */

@@ -21,12 +21,17 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fullmag.client import resolve_url
 from fullmag.client._transport import HttpTransport, is_loopback_host, normalize_base_url
 from fullmag.client.errors import ApiError, FullmagConnectionError
+from fullmag.model.compute_resources import (
+    ComputeResources, ComputeTarget, CpuResources, DistributedResources, MemoryReservation,
+)
 
+from .microlab_cpu_mpi import _canonical, _valid_topology
 from .microlab_pool import (
     CPU_ONLY_PARTITIONS,
     MICROLAB_CLI_TOKEN_ENV,
@@ -402,6 +407,7 @@ class MicroLabRemoteEngine:
     device: str = "auto"
     num_cpus: int = 8
     memory_gb: int = 32
+    cpu_mpi: Optional[Mapping[str, Any]] = None
     reserved_duration: int | str = "04:00:00"
     idle_auto_release_minutes: int = 60
     pool_max_workers: int = 4
@@ -457,6 +463,11 @@ class MicroLabRemoteEngine:
             raise ValueError("memory_gb must be between 1 and 1024.")
         if self.pool_max_workers > 32:
             raise ValueError("pool_max_workers must be between 1 and 32.")
+        if self.cpu_mpi is not None:
+            if not isinstance(self.cpu_mpi, Mapping):
+                raise ValueError("cpu_mpi must be an object.")
+            self.cpu_mpi = dict(self.cpu_mpi)
+            self.cpu_mpi_allocation()
         self.reserved_duration_minutes = parse_reserved_duration_minutes(self.reserved_duration)
         self.per_compute_time_limit = _validate_time_limit(self.per_compute_time_limit)
         if tuple(map(int, self.per_compute_time_limit.split(":"))) > (168, 0, 0):
@@ -464,9 +475,59 @@ class MicroLabRemoteEngine:
         if self.idle_auto_release_minutes < 0 or self.idle_auto_release_minutes > MAX_RESERVED_MINUTES:
             raise ValueError("idle_auto_release_minutes must be between 0 and 10080 (7 days).")
 
+    def cpu_mpi_allocation(self) -> Optional[dict[str, Any]]:
+        """Derive the MicroLab allocation from CPU solver cores per node."""
+        mpi = self.cpu_mpi
+        if mpi is None:
+            return None
+        if (not isinstance(mpi, Mapping) or set(mpi) != {"nodes", "ranks_per_node", "fabric"}
+                or not _valid_topology(mpi["nodes"], mpi["ranks_per_node"])
+                or mpi["fabric"] != "infiniband_required"):
+            raise ValueError("cpu_mpi requires 1–15 nodes and one rank per node; two ranks are supported only on 2 or 3 nodes.")
+        if self.device != "cpu" or self.partition not in CPU_ONLY_PARTITIONS:
+            raise ExecutionLaneViolationError("CPU MPI requires device='cpu' and a CPU partition.")
+        r = mpi["ranks_per_node"]
+        if (type(self.num_cpus) is not int or not 6 <= self.num_cpus <= 124
+                or self.num_cpus % r or type(self.memory_gb) is not int
+                or not 24 <= self.memory_gb <= 1024):
+            raise ValueError("CPU MPI requires 6–124 solver CPUs per node divisible by ranks_per_node, plus 4 service CPUs, and 24–1024 GiB per node.")
+        return dict(schema="fullmag.microlab.cpu_mpi.v1", fabric=mpi["fabric"],
+                    nodes=mpi["nodes"], ranks_per_node=r, threads_per_rank=self.num_cpus // r,
+                    memory_mib_per_node=self.memory_gb * 1024)
+
+    def cpu_mpi_resources(self, *, pool_id: str) -> ComputeResources:
+        """Build the portable Study request for this allocation, without submitting work.
+
+        The pool ID is an explicit compute target, never a project or a reservation ID.
+        Study RAM is the total across all ranks. Service CPUs are outside the solver budget.
+        """
+        allocation = self.cpu_mpi_allocation()
+        if allocation is None:
+            raise ValueError("Configure cpu_mpi before creating distributed study resources.")
+        nodes = allocation["nodes"]
+        ranks = allocation["ranks_per_node"]
+        threads = allocation["threads_per_rank"]
+        return ComputeResources(
+            target=ComputeTarget(kind="pool", id=pool_id),
+            cpu=CpuResources(threads=threads),
+            parallelism=DistributedResources(
+                ranks=nodes * ranks, ranks_per_node=ranks, threads_per_rank=threads,
+            ),
+            ram=MemoryReservation(reservation_bytes=nodes * allocation["memory_mib_per_node"] * 1024**2),
+        )
+
+    def _require_legacy_worker(self) -> None:
+        if self.cpu_mpi_allocation() is not None:
+            raise MicroLabPoolError(
+                "This Remote Engine worker does not support CPU MPI. Select a single-node policy "
+                "or use an explicitly supported CPU MPI workflow.")
+
     def __enter__(self) -> "MicroLabRemoteEngine":
+        if self.auto_reserve:
+            self._require_legacy_worker()
         base_url = normalize_base_url(resolve_url(self.local_api_url))
-        if not is_loopback_host(base_url):
+        parsed = urlsplit(base_url)
+        if not is_loopback_host(parsed.hostname) or parsed.username is not None or parsed.password is not None:
             raise MicroLabDisabledError(
                 "MicroLabRemoteEngine must target a local loopback Fullmag host."
             )
@@ -475,11 +536,18 @@ class MicroLabRemoteEngine:
             token=self.local_api_token,
             timeout=self.request_timeout_s,
         )
-        self._resolved_handle = self._authenticate()
-        self.sync_policy()
-        if self.auto_reserve:
-            self.reserve()
-        return self
+        try:
+            self._resolved_handle = self._authenticate()
+            self.sync_policy()
+            if self.auto_reserve:
+                self.reserve()
+            return self
+        except BaseException:
+            self._transport.close()
+            self._transport = None
+            self._resolved_handle = None
+            self._synced_policy = None
+            raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         try:
@@ -491,6 +559,8 @@ class MicroLabRemoteEngine:
             if self._transport is not None:
                 self._transport.close()
                 self._transport = None
+            self._resolved_handle = None
+            self._synced_policy = None
 
     def _require_transport(self) -> HttpTransport:
         if self._transport is None:
@@ -509,50 +579,51 @@ class MicroLabRemoteEngine:
         explicit = self.session_handle or os.environ.get(MICROLAB_SESSION_ENV)
         if explicit:
             return explicit.strip()
-        cli_tok = self.cli_token or os.environ.get(MICROLAB_CLI_TOKEN_ENV)
-        if cli_tok:
-            try:
-                resp = transport.request(
-                    "POST",
-                    "/v2/platform/microlab/session",
-                    json_body={"cli_token": cli_tok.strip()},
-                )
-                return str(resp["session_handle"])
-            except (ApiError, FullmagConnectionError) as err:
-                raise MicroLabAuthenticationError(f"MicroLab CLI login failed: {err}") from err
+        cli_tok = (self.cli_token or os.environ.get(MICROLAB_CLI_TOKEN_ENV) or "").strip()
+        origin = urlsplit(transport.base_url)
         try:
-            resp = transport.request(
-                "POST",
-                "/v2/platform/microlab/session",
-                json_body={"device_login": True},
+            response = transport.request(
+                "POST", "/v2/platform/microlab/session",
+                json_body={"cli_token": cli_tok} if cli_tok else {"device_login": True},
+                headers=None if cli_tok else {
+                    "Origin": f"{origin.scheme}://{origin.netloc}",
+                    "Sec-Fetch-Site": "same-origin",
+                },
             )
-            if isinstance(resp, dict) and resp.get("session_handle"):
-                return str(resp["session_handle"])
-        except (ApiError, FullmagConnectionError):
-            pass
-        raise MicroLabAuthenticationError(
-            "No signed-in MicroLab session on the local Fullmag host. Sign in via Control Room "
-            "or pass session_handle / cli_token."
-        )
+            payload = response.json()
+        except (ApiError, FullmagConnectionError, ValueError) as err:
+            raise MicroLabAuthenticationError("MicroLab authentication failed.") from err
+        handle = payload.get("session_handle") if isinstance(payload, dict) else None
+        if not isinstance(handle, str) or not handle.strip():
+            raise MicroLabAuthenticationError(
+                "No signed-in MicroLab session on the local Fullmag host. Sign in via Control Room "
+                "or pass session_handle / cli_token."
+            )
+        return handle.strip()
+
+    def _request_json(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        response = self._require_transport().request(method, path, **kwargs)
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise MicroLabPoolError("Remote Engine expected a JSON object.")
+        return payload
 
     def catalog(self) -> dict[str, Any]:
         """Fetch the server's canonical 19-stage ComputeStageRoutingCatalog."""
-        return dict(
-            self._require_transport().request("GET", "/v2/platform/microlab/remote-engine/catalog")
-        )
+        return self._request_json("GET", "/v2/platform/microlab/remote-engine/catalog")
 
     def state(self) -> dict[str, Any]:
         """Fetch current Remote Engine coordinator state, reservations, runs, and cache stats."""
-        return dict(
-            self._require_transport().request(
-                "GET",
-                "/v2/platform/microlab/remote-engine/state",
-                extra_headers=self._headers(),
-            )
+        return self._request_json(
+            "GET",
+            "/v2/platform/microlab/remote-engine/state",
+            headers=self._headers(),
         )
 
     def sync_policy(self) -> dict[str, Any]:
         """Persist ``self.routing`` and PCSS defaults to the local HybridEngineCoordinator."""
+        self._synced_policy = None
+        self.cpu_mpi_allocation()
         payload = {
             **self.routing.to_dict(),
             "pcss_defaults": {
@@ -561,6 +632,7 @@ class MicroLabRemoteEngine:
                 "requested_device": self.device,
                 "num_cpus": self.num_cpus,
                 "memory_gb": self.memory_gb,
+                **({"cpu_mpi": dict(self.cpu_mpi)} if self.cpu_mpi is not None else {}),
                 "reserved_duration_minutes": self.reserved_duration_minutes,
                 "idle_auto_release_minutes": self.idle_auto_release_minutes,
                 "pool_max_workers": self.pool_max_workers,
@@ -575,18 +647,32 @@ class MicroLabRemoteEngine:
                 ),
             },
         }
-        if self.routing.stage_overrides and self.workspace_project_id:
+        if self.workspace_project_id:
             payload["stage_override_session_id"] = self.workspace_project_id
-        response = dict(
-            self._require_transport().request(
-                "PUT",
-                "/v2/platform/microlab/remote-engine/policy",
-                json_body=payload,
-                extra_headers=self._headers(),
-            )
+        response = self._request_json(
+            "PUT",
+            "/v2/platform/microlab/remote-engine/policy",
+            json_body=payload,
+            headers=self._headers(),
         )
 
-        self._synced_policy = deepcopy(response["policy"])
+        policy = response.get("policy")
+        if self.workspace_project_id:
+            scoped = response.get("session_policies")
+            policy = scoped.get(self.workspace_project_id) if isinstance(scoped, dict) else None
+            if not isinstance(policy, dict) or policy.get("stage_override_session_id") != self.workspace_project_id:
+                raise MicroLabPoolError("Missing or incompatible Compute Engine session policy.")
+        if not isinstance(policy, dict):
+            raise MicroLabPoolError("Missing Compute Engine policy.")
+        if self.cpu_mpi_allocation() is not None:
+            defaults = policy.get("pcss_defaults")
+            expected = payload["pcss_defaults"]
+            if not isinstance(defaults, dict) or any(
+                _canonical(defaults.get(k)) != _canonical(expected.get(k))
+                for k in ("project_id", "cpu_mpi", "partition", "requested_device", "num_cpus", "memory_gb")
+            ):
+                raise MicroLabPoolError("MicroLab returned an incompatible CPU MPI policy.")
+        self._synced_policy = deepcopy(policy)
         return response
 
     def reserve(
@@ -598,6 +684,7 @@ class MicroLabRemoteEngine:
         request_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Allocate a persistent warm PCSS Reserved Engine (`30 min – 7 days`)."""
+        self._require_legacy_worker()
         pid = project_id if project_id is not None else self.project_id
         if pid is None:
             raise ValueError("project_id is required to allocate a PCSS Reserved Engine.")
@@ -619,13 +706,11 @@ class MicroLabRemoteEngine:
         }
         if self.workspace_project_id:
             body["workspace_project_id"] = self.workspace_project_id
-        lease = dict(
-            self._require_transport().request(
-                "POST",
-                "/v2/platform/microlab/remote-engine/reservations",
-                json_body=body,
-                extra_headers=self._headers(),
-            )
+        lease = self._request_json(
+            "POST",
+            "/v2/platform/microlab/remote-engine/reservations",
+            json_body=body,
+            headers=self._headers(),
         )
         self._active_reservation = lease
         return lease
@@ -633,38 +718,33 @@ class MicroLabRemoteEngine:
     def attach_reservation(
         self, reservation_id: str, *, workspace_project_id: Optional[str] = None
     ) -> dict[str, Any]:
+        self._require_legacy_worker()
         body: dict[str, Any] = {"action": "attach"}
         if workspace_project_id:
             body["workspace_project_id"] = workspace_project_id
-        lease = dict(
-            self._require_transport().request(
-                "POST",
-                f"/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
-                json_body=body,
-                extra_headers=self._headers(),
-            )
+        lease = self._request_json(
+            "POST",
+            f"/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
+            json_body=body,
+            headers=self._headers(),
         )
         self._active_reservation = lease
         return lease
 
     def detach_reservation(self, reservation_id: str) -> dict[str, Any]:
-        return dict(
-            self._require_transport().request(
-                "POST",
-                f"/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
-                json_body={"action": "detach"},
-                extra_headers=self._headers(),
-            )
+        return self._request_json(
+            "POST",
+            f"/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
+            json_body={"action": "detach"},
+            headers=self._headers(),
         )
 
     def release_reservation(self, reservation_id: str) -> dict[str, Any]:
-        lease = dict(
-            self._require_transport().request(
-                "POST",
-                f"/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
-                json_body={"action": "release"},
-                extra_headers=self._headers(),
-            )
+        lease = self._request_json(
+            "POST",
+            f"/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
+            json_body={"action": "release"},
+            headers=self._headers(),
         )
         if self._active_reservation and self._active_reservation.get("reservation_id") == reservation_id:
             self._active_reservation = None
@@ -677,6 +757,7 @@ class MicroLabRemoteEngine:
         reservation_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Compute deterministic multi-stage routing, handoffs, transfer estimates, and preflight."""
+        allocation = self.cpu_mpi_allocation()
         body: dict[str, Any] = {"stages": [dict(s) for s in stages]}
         if self.workspace_project_id:
             body["workspace_project_id"] = self.workspace_project_id
@@ -685,14 +766,15 @@ class MicroLabRemoteEngine:
         )
         if rid:
             body["reservation_id"] = rid
-        return dict(
-            self._require_transport().request(
-                "POST",
-                "/v2/platform/microlab/remote-engine/plan",
-                json_body=body,
-                extra_headers=self._headers(),
-            )
+        response = self._request_json(
+            "POST",
+            "/v2/platform/microlab/remote-engine/plan",
+            json_body=body,
+            headers=self._headers(),
         )
+        if allocation is not None and _canonical(response.get("cpu_mpi_allocation")) != _canonical(allocation):
+            raise MicroLabPoolError("MicroLab returned an incompatible CPU MPI allocation.")
+        return response
 
     def run_current_study(
         self,
@@ -710,6 +792,8 @@ class MicroLabRemoteEngine:
         """
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("A session_id is required.")
+        if self.workspace_project_id and self.workspace_project_id != session_id:
+            raise ValueError("The study session must match the configured workspace_project_id.")
         if type(scene_revision) is not int or scene_revision < 0:
             raise ValueError("scene_revision must be a non-negative integer.")
         if self._synced_policy is None:
@@ -729,13 +813,11 @@ class MicroLabRemoteEngine:
         )
         if rid:
             body["reservation_id"] = rid
-        return dict(
-            self._require_transport().request(
-                "POST",
-                "/v2/platform/microlab/remote-engine/runs",
-                json_body=body,
-                extra_headers=self._headers(),
-            )
+        return self._request_json(
+            "POST",
+            "/v2/platform/microlab/remote-engine/runs",
+            json_body=body,
+            headers=self._headers(),
         )
 
     def run_hybrid(
@@ -748,6 +830,12 @@ class MicroLabRemoteEngine:
         transfer_mode: Optional[str] = None,
     ) -> dict[str, Any]:
         """Submit explicit PCSS scripts. For mixed routing use run_current_study()."""
+        if self.cpu_mpi_allocation() is not None:
+            for stage in stages:
+                target = stage.get("target_override") or self.routing.resolve(
+                    str(stage.get("stage_kind", "")), str(stage.get("stage_id", "")))
+                if target != "local":
+                    self._require_legacy_worker()
         if transfer_mode is not None and transfer_mode not in VALID_TRANSFER_MODES:
             raise ValueError("Temporary workers require a complete local result copy.")
         body: dict[str, Any] = {
@@ -767,42 +855,34 @@ class MicroLabRemoteEngine:
         )
         if rid:
             body["reservation_id"] = rid
-        return dict(
-            self._require_transport().request(
-                "POST",
-                "/v2/platform/microlab/remote-engine/runs",
-                json_body=body,
-                extra_headers=self._headers(),
-            )
+        return self._request_json(
+            "POST",
+            "/v2/platform/microlab/remote-engine/runs",
+            json_body=body,
+            headers=self._headers(),
         )
 
     def get_run(self, run_id: str) -> dict[str, Any]:
-        return dict(
-            self._require_transport().request(
-                "GET",
-                f"/v2/platform/microlab/remote-engine/runs/{run_id}",
-                extra_headers=self._headers(),
-            )
+        return self._request_json(
+            "GET",
+            f"/v2/platform/microlab/remote-engine/runs/{run_id}",
+            headers=self._headers(),
         )
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
-        return dict(
-            self._require_transport().request(
-                "POST",
-                f"/v2/platform/microlab/remote-engine/runs/{run_id}/control",
-                json_body={"action": "cancel"},
-                extra_headers=self._headers(),
-            )
+        return self._request_json(
+            "POST",
+            f"/v2/platform/microlab/remote-engine/runs/{run_id}/control",
+            json_body={"action": "cancel"},
+            headers=self._headers(),
         )
 
     def resume_run(self, run_id: str) -> dict[str, Any]:
-        return dict(
-            self._require_transport().request(
-                "POST",
-                f"/v2/platform/microlab/remote-engine/runs/{run_id}/control",
-                json_body={"action": "resume_from_failed_stage"},
-                extra_headers=self._headers(),
-            )
+        return self._request_json(
+            "POST",
+            f"/v2/platform/microlab/remote-engine/runs/{run_id}/control",
+            json_body={"action": "resume_from_failed_stage"},
+            headers=self._headers(),
         )
 
 

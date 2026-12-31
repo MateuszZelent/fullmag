@@ -75,6 +75,7 @@ import { MicroLabAuthCard } from "./MicroLabAuthCard";
 import { MicroLabRunnerPanel } from "./MicroLabRunnerPanel";
 import { activity, formatRelativeAge, type Workload } from "./microLabActivity";
 import { MicroLabJobs, useCopyFolder } from "./MicroLabJobs";
+import { MicroLabCpuMpi } from "./MicroLabCpuMpi";
 import { MicroLabLaunchForm, type MicroLabLaunchDraft } from "./MicroLabLaunchForm";
 import { MicroLabPoolLaunchForm } from "./MicroLabPoolLaunchForm";
 import {
@@ -617,6 +618,9 @@ function ComputeHub({
     <div className="fm-ml fm-ml-hub" ref={hubRef}>
       <header className="fm-prefs-head">
         <h1>MicroLab</h1>
+        {catalog?.cpu_mpi_max_nodes != null && (
+          <MicroLabCpuMpi key={account.user_id} queue={queue} catalog={catalog} user={account.user_id} />
+        )}
         {catalog?.enabled !== false && (
           <div className="fm-ml-strip__launch">
             <Button

@@ -20,6 +20,7 @@ import {
 import {
   groupBlochDispersionBands,
   type NativeBlochDispersionPayload,
+  type BlochDispersionModePoint,
 } from "@/shared/domain/analysis/blochDispersionLoader";
 import { escapeHtml } from "@/shared/analysis-charts/scientificChartFormatting";
 import { formatBlochWavevector } from "@/shared/domain/analysis/eigenWavevector";
@@ -41,6 +42,11 @@ export interface BlochDispersionBandCardProps {
   readonly payload: NativeBlochDispersionPayload;
   readonly material?: DispersionMaterialConfig;
   readonly physicsRegime?: DispersionRegime;
+  /** A derived dataset resolves its own field rather than using a native run. */
+  readonly fieldSelection?: {
+    readonly selected: BlochDispersionModePoint | null;
+    readonly open: (mode: BlochDispersionModePoint) => void;
+  };
 }
 
 /**
@@ -53,10 +59,14 @@ export function BlochDispersionBandCard({
   payload,
   material,
   physicsRegime = "dipolar_saddle",
+  fieldSelection,
 }: BlochDispersionBandCardProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
   const showOverlay = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
-  const selectedBlochMode = useDispersionSelector((s) => s.selectedBlochMode);
+  const nativeSelection = useDispersionSelector((s) => s.selectedBlochMode);
+  const selectedBlochMode = fieldSelection ? fieldSelection.selected : nativeSelection;
+  const singleSample = payload.samples.length === 1;
+  const isFdm = payload.modes[0]?.discretization === "fdm";
 
   const branches = useMemo(() => groupBlochDispersionBands(payload.modes), [payload.modes]);
 
@@ -106,6 +116,9 @@ export function BlochDispersionBandCard({
   }, [material, payload.samples, physicsRegime, showOverlay]);
 
   const waypointMarks = useMemo(() => {
+    if (isFdm && !singleSample) {
+      return payload.samples.filter((s) => s.label).map((s) => ({ xAxis: s.kCoordRadPerUm, name: s.label }));
+    }
     if (payload.isCollinear) return [];
     const marks: { readonly xAxis: number; readonly name: string }[] = [];
     for (let i = 0; i < payload.samples.length; i++) {
@@ -131,7 +144,7 @@ export function BlochDispersionBandCard({
       }
     }
     return marks;
-  }, [payload.isCollinear, payload.samples]);
+  }, [isFdm, payload.isCollinear, payload.samples, singleSample]);
 
   const optionBuilder = useCallback(
     (palette: ResolvedChartThemePalette): EChartsOption => {
@@ -172,7 +185,7 @@ export function BlochDispersionBandCard({
             if (!m) return null;
             const isSel = m.id === selectedId;
             return {
-              value: [m.kCoordRadPerUm, m.frequencyGHz],
+              value: [singleSample ? m.modeIndex + 1 : m.kCoordRadPerUm, m.frequencyGHz],
               modeId: m.id,
               symbolSize: isSel ? 12 : 7,
               itemStyle: {
@@ -201,6 +214,7 @@ export function BlochDispersionBandCard({
       }
 
       const legendCount = branches.length + (analyticReferencePoints.length >= 2 ? 1 : 0);
+      const showLegend = !fieldSelection && legendCount > 1 && legendCount <= 8;
 
       return {
         animation: false,
@@ -228,7 +242,7 @@ export function BlochDispersionBandCard({
           },
         },
         legend:
-          legendCount > 1 && legendCount <= 8
+          showLegend
             ? {
                 top: 2,
                 right: 12,
@@ -240,13 +254,14 @@ export function BlochDispersionBandCard({
         grid: {
           left: 56,
           right: 20,
-          top: legendCount > 1 && legendCount <= 8 ? 34 : (waypointMarks.length > 0 ? 28 : 20),
+          top: (showLegend ? 34 : 12) + (waypointMarks.length > 0 ? 19 : 6),
           bottom: 42,
         },
         xAxis: {
           type: "value",
           scale: true,
           name: payload.axisLabel,
+          ...(singleSample ? { minInterval: 1, min: 0, max: payload.modes.length + 1 } : {}),
           nameLocation: "middle",
           nameGap: 26,
           nameTextStyle: { color: palette.textMuted, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
@@ -267,7 +282,7 @@ export function BlochDispersionBandCard({
         series,
       };
     },
-    [activeMode?.id, analyticReferencePoints, branches, payload, waypointMarks],
+    [activeMode?.id, analyticReferencePoints, branches, fieldSelection, payload, singleSample, waypointMarks],
   );
 
   const handlePointSelect = useCallback(
@@ -278,10 +293,14 @@ export function BlochDispersionBandCard({
         ? branch.modes.find((point) => point.sampleIndex === sampleIndex)
         : branch?.modes[params.dataIndex];
       if (!mode) return;
+      if (fieldSelection) {
+        fieldSelection.open(mode);
+        return;
+      }
       dispersionModuleStore.setSelectedBlochMode(mode);
       syncBlochModeFieldSelection(mode, analysisContext);
     },
-    [analysisContext, branches, payload.samples],
+    [analysisContext, branches, fieldSelection, payload.samples],
   );
 
   const activeKFull = activeMode
@@ -311,11 +330,13 @@ export function BlochDispersionBandCard({
             flexWrap: "wrap",
           }}
         >
-          <h3>Dispersion Relation f(k)</h3>
-          <Badge variant="accent">SIMULATED FEM BLOCH</Badge>
+          <h3>{singleSample ? "Eigenfrequencies at Γ" : "Dispersion Relation f(k)"}</h3>
+          <Badge variant="accent">{isFdm ? "FDM Bloch" : "SIMULATED FEM BLOCH"}</Badge>
           <Badge variant="secondary">{payload.modes.length} modes</Badge>
           <Badge variant="secondary">
-            Bloch / Floquet KPath — {payload.samples.length} k-points
+            {isFdm
+              ? payload.samples.filter((sample) => sample.label).map((sample) => sample.label).join(" – ")
+              : `Bloch / Floquet KPath — ${payload.samples.length} k-points`}
           </Badge>
         </div>
       </header>
@@ -329,7 +350,7 @@ export function BlochDispersionBandCard({
         />
       </div>
 
-      {activeMode ? (
+      {activeMode && !fieldSelection ? (
         <div
           data-slot="bloch-mode-action-bar"
           style={{
@@ -436,15 +457,24 @@ export function BlochDispersionBandCard({
         className="fm-analysis-plots__physical-context"
         style={{ fontVariantNumeric: "tabular-nums", justifyContent: "space-between" }}
       >
-        <span>
-          {payload.branchTracking === "tracked" ? "Tracked branches" : "Tracked branch IDs"}: <strong>{payload.branchCount}</strong>
-          {payload.branchTracking && payload.branchTracking !== "tracked" ? " · untracked points are not connected" : ""} · {payload.axisLabel} ∈ [
-          {formatScientificNumber(payload.kMinRadPerUm, 1)},{" "}
-          {formatScientificNumber(payload.kMaxRadPerUm, 1)}] · f ∈ [
-          {formatScientificNumber(payload.fMinGHz, 2)},{" "}
-          {formatScientificNumber(payload.fMaxGHz, 2)}] GHz
-        </span>
-        <span>{payload.branchTracking === "tracked" ? "Click any (k, f) Bloch mode to inspect its propagating 2D/3D spatial profile" : "Click an isolated (k, f) point; no physical branch tracking is recorded"}</span>
+        {fieldSelection ? (
+          <>
+            <span>{singleSample ? "Γ · k = 0" : `${payload.branchCount} tracked branches · ${payload.samples.length} k-points`}</span>
+            <span>Select a point to view its amplitude or phase.</span>
+          </>
+        ) : (
+          <>
+            <span>
+              {payload.branchTracking === "tracked" ? "Tracked branches" : "Tracked branch IDs"}: <strong>{payload.branchCount}</strong>
+              {payload.branchTracking && payload.branchTracking !== "tracked" ? " · untracked points are not connected" : ""} · {payload.axisLabel} ∈ [
+              {formatScientificNumber(payload.kMinRadPerUm, 1)},{" "}
+              {formatScientificNumber(payload.kMaxRadPerUm, 1)}] · f ∈ [
+              {formatScientificNumber(payload.fMinGHz, 2)},{" "}
+              {formatScientificNumber(payload.fMaxGHz, 2)}] GHz
+            </span>
+            <span>{payload.branchTracking === "tracked" ? "Click any (k, f) Bloch mode to inspect its propagating 2D/3D spatial profile" : "Click an isolated (k, f) point; no physical branch tracking is recorded"}</span>
+          </>
+        )}
       </footer>
     </section>
   );

@@ -45,6 +45,10 @@ export interface SpecInspectorHostProps<TDraft extends object> {
       patchDraft: (partial: Partial<TDraft>) => void;
     },
   ) => void;
+  onControllerReady?: (controller: {
+    acknowledgeCommitted: () => void;
+    requestApply: () => Promise<boolean>;
+  }) => void;
   className?: string;
 }
 
@@ -70,6 +74,7 @@ export function SpecInspectorHost<TDraft extends object>({
   onDraftDirtyChange,
   applyRef,
   onAfterFieldChange,
+  onControllerReady,
   className,
 }: SpecInspectorHostProps<TDraft>): ReactNode {
   const kernel = useKernel();
@@ -80,6 +85,12 @@ export function SpecInspectorHost<TDraft extends object>({
     serverFieldErrors,
     options,
   );
+  useLayoutEffect(() => {
+    onControllerReady?.({
+      acknowledgeCommitted: controller.acknowledgeCommitted,
+      requestApply: controller.requestApply,
+    });
+  }, [controller.acknowledgeCommitted, controller.requestApply, onControllerReady]);
   const [pinned, setPinned] = useState(false);
   const [codePreview, setCodePreview] = useState<CodePreviewModalState | null>(null);
   const seededTargetRef = useRef<string | null>(null);

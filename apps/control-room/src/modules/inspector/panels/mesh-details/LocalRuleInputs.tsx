@@ -47,16 +47,17 @@ export function Scalar({ label, value, update, length = true, optional = false }
     <label className="block min-w-0 space-y-1">
       <span>{label}{length ? " (nm)" : ""}</span>
       <NumericDraftInput
+        aria-label={label + (length ? " (nm)" : "")}
         allowEmpty={optional}
         placeholder={optional ? "Auto" : undefined}
         value={value == null ? null : Number((value / unit).toPrecision(12))}
-        onCommit={(v) => update(v === null ? undefined : v * unit)}
+        onCommit={(v) => update(v === null ? undefined : length ? v / 1e9 : v)}
       />
     </label>
   );
 }
 
-function Vector({ label, value, update, length = true }: {
+export function Vector({ label, value, update, length = true }: {
   label: string;
   value: MeshVector;
   update: (v: MeshVector) => void;
@@ -74,7 +75,7 @@ function Vector({ label, value, update, length = true }: {
             onCommit={(v) => {
               if (v == null) return;
               const next: MeshVector = [...value];
-              next[i] = v * (length ? 1e-9 : 1);
+              next[i] = length ? v / 1e9 : v;
               update(next);
             }}
           />

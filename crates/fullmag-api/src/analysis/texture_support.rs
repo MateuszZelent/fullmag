@@ -13,6 +13,74 @@ use fullmag_runner::texture_support::{
 };
 use fullmag_runner::FemMeshPayload;
 
+/// Convert local UV periodicity into world axes. The axes can be exchanged
+/// when the normal is flipped. A crop never changes the lattice period.
+pub(crate) fn texture_periodic_axes(
+    u: [f64; 3],
+    v: [f64; 3],
+    periodic: [bool; 2],
+) -> [bool; 3] {
+    std::array::from_fn(|i| (periodic[0] && u[i].abs() > 0.5) || (periodic[1] && v[i].abs() > 0.5))
+}
+
+pub(crate) fn texture_periodic_bounds(
+    support: &serde_json::Value,
+) -> Option<[f64; 4]> {
+    if support["discretization"] != "fdm" {
+        return None;
+    }
+    let periodic: [bool; 2] = serde_json::from_value(support["periodic_axes"].clone()).ok()?;
+    if !periodic.iter().any(|enabled| *enabled) {
+        return None;
+    }
+    let origin: [f64; 3] = serde_json::from_value(support["origin_m"].clone()).ok()?;
+    let shape: [u64; 2] = serde_json::from_value(support["grid_shape_uv"].clone()).ok()?;
+    let spacing: [f64; 2] = serde_json::from_value(support["cell_size_uv_m"].clone()).ok()?;
+    let mut bounds = [0.0; 4];
+    for (i, key) in ["u_axis", "v_axis"].into_iter().enumerate() {
+        let axis: [f64; 3] = serde_json::from_value(support[key].clone()).ok()?;
+        let width = shape[i] as f64 * spacing[i];
+        if !width.is_finite() || width <= 0.0 {
+            return None;
+        }
+        if periodic[i] {
+            let period: [f64; 2] =
+                serde_json::from_value(support["period_vectors_uv_m"][i].clone()).ok()?;
+            if period[1 - i] != 0.0 || (period[i].abs() - width).abs() > 1e-10 * width {
+                // Skew lattices must use the recorded image shifts.
+                return None;
+            }
+        }
+        let start = axis.into_iter().zip(origin).map(|(a, x)| a * x).sum::<f64>();
+        bounds[2 * i] = start;
+        bounds[2 * i + 1] = start + width;
+    }
+    Some(bounds)
+}
+
+#[cfg(test)]
+mod texture_monitor_projection_tests {
+    use super::*;
+
+    #[test]
+    fn texture_monitor_periods_use_oriented_full_grid_and_reject_skew_bounds() {
+        let mut support = serde_json::json!({
+            "discretization": "fdm", "origin_m": [-4.0, -6.0, 0.0],
+            "u_axis": [0.0, 1.0, 0.0], "v_axis": [1.0, 0.0, 0.0],
+            "grid_shape_uv": [12, 4], "cell_size_uv_m": [1.0, 2.0],
+            "periodic_axes": [true, false], "period_vectors_uv_m": [[12.0, 0.0], null],
+            "roi_bounds_uv_m": [-1.0, 1.0, -1.0, 1.0],
+        });
+        assert_eq!(texture_periodic_bounds(&support), Some([-6.0, 6.0, -4.0, 4.0]));
+        assert_eq!(
+            texture_periodic_axes([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [true, false]),
+            [false, true, false],
+        );
+        support["period_vectors_uv_m"][0][1] = serde_json::json!(0.1);
+        assert!(texture_periodic_bounds(&support).is_none());
+    }
+}
+
 pub fn resolve_oriented_plane(
     requested: TextureSupportPlaneV2,
     grid_or_bounds: Option<[f64; 3]>,
@@ -175,6 +243,11 @@ pub fn extract_verified_fdm_object_support(
         normal: extracted.normal,
         discretization: "fdm".to_string(),
         method_id: "fdm_four_corner_plaquette.v1".to_string(),
+        origin_m: Some(origin_m),
+        cell_size_m: Some([extracted.u_axis, extracted.v_axis].map(|axis| {
+            axis.into_iter().zip(cell_size_m).map(|(a, d)| (a * d).abs()).sum()
+        })),
+        periodic_bounds_uv_m: None,
         periodic_axes,
         roi_bounds_m: request.roi_bounds_m,
     };
@@ -279,6 +352,9 @@ pub fn extract_verified_fem_object_support(
         normal: extracted.normal,
         discretization: "fem_tet4_p1".to_string(),
         method_id: "fem_tet4_p1_barycentric_plane_cut.v1".to_string(),
+        origin_m: None,
+        cell_size_m: None,
+        periodic_bounds_uv_m: None,
         periodic_axes,
         roi_bounds_m: request.roi_bounds_m,
     };

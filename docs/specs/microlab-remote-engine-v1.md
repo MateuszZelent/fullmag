@@ -9,7 +9,7 @@ pojawiają się po włączeniu MicroLaba w ustawieniach. Do zajęcia zasobów tr
 się zalogować i samodzielnie wybrać projekt. Pole wyszukiwania obsługuje
 filtrowanie klawiaturą.
 
-W oknie **Simulation → Compute Engine** wybierz miejsce obliczeń.
+W oknie **Study → Compute Engine** wybierz miejsce obliczeń.
 
 - **Local** uruchamia zwykłe obliczenie interaktywne na tym komputerze.
 - **PCSS** przekazuje całe aktywne badanie do jednego procesu Fullmaga.
@@ -17,8 +17,9 @@ W oknie **Simulation → Compute Engine** wybierz miejsce obliczeń.
   dotyczy identyfikatorów etapów tej sesji. Zmiana sesji nie przenosi
   przypisania do innego modelu o podobnych nazwach.
 
-**Apply** zapisuje konfigurację. **Compute** i **F5** uruchamiają tę samą
-komendę. Fullmag odczytuje identyfikator sesji, rewizję sceny i zapisane
+**Apply** zapisuje konfigurację. Przycisk **Compute** i pozycja **Study → Compute Study**
+wywołują tę samą komendę. F5 odświeża stronę.
+Fullmag przy zgłoszeniu odczytuje identyfikator sesji, rewizję sceny i zapisane
 ustawienia. Przy zmianie sceny lub ustawień w trakcie zgłaszania trzeba
 odświeżyć wybór. Jedno zgłoszenie ma jeden UUID, również przy ponowieniu
 po utracie odpowiedzi. Stan kolejki, wyniki, błąd oraz dostępne działania
@@ -43,6 +44,273 @@ Przy `auto` manifest zachowuje preferencję i faktyczne urządzenie.
 | **On demand** | Po Compute, gdy wykonanie dochodzi do części zdalnej | Po odbiorze i potwierdzeniu wyników Fullmag zwalnia przydział. |
 | **Keep reserved** | Po **Apply & reserve** | Użytkownik może zwolnić rezerwację, ustawić limit bezczynności lub poczekać na limit Slurma. |
 | **Shared runner** | Po **Reserve runner** w HOME. Wybór w symulacji używa tego samego przydziału. | Ręczne **Drain & release**, limit bezczynności lub czasu zadania. |
+
+### Planowanie obliczenia CPU na 1–15 węzłach
+
+W zwykłym Compute Engine można zaplanować zasoby dla całego badania.
+Parametr `pcss_defaults.cpu_mpi` zawiera `nodes`, `ranks_per_node`
+i `fabric="infiniband_required"`. Przy włączonym MPI `num_cpus` oznacza
+liczbę CPU symulacji na węzeł, a `memory_gb` pamięć jednego węzła w GiB.
+Przykładowo 5 węzłów z 6 CPU i 24 GiB daje 30 CPU symulacji, 50 CPU
+przydziału i 120 GiB. Bez pola `cpu_mpi` pozostaje dotychczasowe znaczenie
+parametrów. Jeden węzeł z włączonym MPI to jawny pomiar odniesienia.
+
+Wszystkie liczby węzłów od 1 do 15 dopuszczają jeden proces na węzeł.
+Dla 2 i 3 węzłów można też wybrać po dwa procesy. Limit konta może być niższy.
+Podział CPU przez liczbę procesów na węzeł musi być całkowity.
+
+Zwykły Remote Solver sprawdza zgodność planu z MicroLabem przed przydziałem.
+Obecna brama Box nie potrafi wykonać pełnego badania ani zwrócić kompletu
+artefaktów. Dla tej konfiguracji plan zawiera blokadę. Wznowienie badania,
+dołączenie do rezerwacji i ponowne użycie istniejącego wykonawcy podlegają tej
+samej kontroli. Samo ustawienie liczby węzłów nie uprawnia do powielenia
+skryptu na każdym z nich ani do uruchomienia badania na jednym węźle.
+
+`engine.cpu_mpi_resources(pool_id=...)` zwraca standardowe
+`fm.ComputeResources` dla `study.resources(...)`. Przygotowanie żądania
+działa lokalnie i nie wymaga logowania. Identyfikator puli musi wskazywać
+konkretny cel wykonania. Nie jest numerem projektu ani zadania Slurma.
+
+```python
+engine = fm.remote_engine(
+    device="cpu", partition="standard", num_cpus=6, memory_gb=24,
+    cpu_mpi={"nodes": 5, "ranks_per_node": 1, "fabric": "infiniband_required"},
+)
+study.resources(engine.cpu_mpi_resources(pool_id="example-cpu-pool"))
+```
+
+W `ProblemIR` wątki dotyczą pojedynczego procesu, a rezerwacja pamięci
+całego zadania. Geometria, siatka, materiały, integrator i kolejność etapów
+pozostają częścią badania. Przed eksportem zdalnym Fullmag odrzuca m.in.
+żądanie rozproszone bez planu MPI, konflikt z GPU, niezgodną liczbę procesów
+i przekroczenie dostępnej pamięci. Zgodność żądania z zasobami nie oznacza,
+że wykonawca obsługuje potrzebne operatory.
+
+Plik wskazany w `study.objects.mesh.defaults(source=...)` pozostaje częścią
+modelu przy eksporcie oraz ponownym wczytaniu. W Shared Runnerze klient
+odczytuje siatkę z katalogu modelu, sprawdza ograniczenia transferu
+i zastępuje ścieżkę lokalną nazwą powiązaną ze skrótem przesyłanej zawartości.
+Wymaga to również obsługi tego pola w MicroLabie. Zdalny tryb wysyłający
+sam skrypt odrzuca takie badanie przed wysłaniem. Zmiana liczby procesów
+nie upoważnia do ponownego wygenerowania siatki.
+
+Funkcja `fm.plan_microlab_cpu_mpi` pozwala policzyć zasoby przed rezerwacją.
+Wymaga uruchomionego lokalnego API Fullmaga, sesji MicroLaba w zmiennej
+`FULLMAG_MICROLAB_SESSION` albo w argumencie `session_handle` oraz wersji obu
+aplikacji obsługującej `plan_cpu_mpi`. Poniższy przykład dotyczy osobistego
+Shared Runnera. Identyfikator puli jest przykładowy. Planowanie nie zajmuje
+żadnych węzłów i nie nadaje uprawnień do korzystania z puli.
+
+```python
+import fullmag as fm
+
+resources = fm.ComputeResources(
+    target=fm.ComputeTarget(kind="pool", id="example-cpu-pool"),
+    cpu=fm.CpuResources(threads=8),
+    parallelism=fm.DistributedResources(ranks=4, ranks_per_node=2, threads_per_rank=8),
+)
+plan = fm.plan_microlab_cpu_mpi(
+    resources, mode="pcss_runner", partition="standard", memory_mib_per_node=65536,
+)
+print(plan["budget"], plan["can_submit"], plan["reasons"])
+```
+
+Dla trzech węzłów należy podać `ranks=6`. Przy dwóch procesach na węzeł
+i ośmiu wątkach na proces solver potrzebuje odpowiednio 32 lub 48 CPU.
+Wersja v1 rezerwuje ponadto 4 CPU na każdym węźle na obsługę zadania.
+Wynik to 40 lub 60 CPU oraz 128 lub 192 GiB pamięci. Rozłożenie procesów
+i odseparowanie CPU obsługi trzeba potwierdzić na klastrze.
+
+Lokalne `POST /v2/platform/microlab/queue` przekazuje polecenie planowania
+`plan_cpu_mpi` na `POST /api/v1/tasks/fullmag`. Klient i API sprawdzają
+identyczność topologii, trybu, partycji, projektu i budżetu. Zobacz dokładne
+pary żądanie–odpowiedź dla [dwóch węzłów](fixtures/microlab/cpu_mpi_2x2.json)
+oraz [trzech węzłów](fixtures/microlab/cpu_mpi_3x2.json).
+Pole `allocation_sha256` to SHA-256 samego obiektu `allocation` w UTF-8
+z kluczami posortowanymi alfabetycznie, bez dodatkowych odstępów i końcowego
+znaku nowej linii. Wszystkie wartości tekstowe v1 należą do zamkniętego
+zbioru ASCII. Skrót służy wyłącznie do porównania kształtu przydziału.
+
+| Tryb | Zakres wyliczenia |
+|---|---|
+| `pcss_runner` | Jeden Shared Runner. Tylko dla rezerwacji osobistej można pominąć `project_id`. |
+| `pcss_reserved`, `pcss_per_compute` | Jeden przydział stały lub na żądanie. |
+| `headless`, `remote-controlled`, `remote` | Jeden skrypt, jedna sesja zdalna albo jeden kontener WebUI. |
+| `pool` | Jeden solver na pracownika. `concurrent_nodes` uwzględnia wszystkich pracowników. |
+
+Dozwolone są `standard` i `proxima-cpu`, jeden proces na węzeł (dwa tylko
+przy 2 lub 3 węzłach) oraz całe
+GiB w polu `memory_mib_per_node`. Serwer ogranicza węzeł do 10–128 CPU
+i 24–1024 GiB, dla WebUI do 48 CPU i 700 GiB. To limity formularza.
+Dostępność rdzeni, pamięci i transport MPI wymagają potwierdzenia dla
+konkretnego przydziału. [Próby PCSS z 30.12.2026](https://github.com/MateuszZelent/containers_admin2/blob/01200648dfb6aeeb51fe5e4bd4a98e3dafb5226e/docs/pcss-cpu-mpi-qualification-20261230.md)
+potwierdziły InfiniBand RDMA w sondzie z bibliotekami HPC-X na obu partycjach.
+Jedna próba na `proxima-cpu` przekroczyła limit czasu. Wyniki sondy nie
+wystarczają do włączenia produkcyjnego Solve.
+Liczba niezależnych pracowników ma zakres 1–32 wyłącznie w trybie `pool`.
+
+Planowanie zwraca `can_submit=false` i `MPI_RUNTIME_UNQUALIFIED`. Sama
+rezerwacja obejmuje zasoby klastra. Uruchomienie produkcyjnego Solve wymaga
+osobnego potwierdzenia zgodności obrazu, sieci, operatorów i metody całkowania.
+Przy braku obsługi klient nie ponawia obliczenia na jednym węźle.
+Dla zwykłych zadań pole `allocation` pozostaje pominięte.
+
+### Rezerwacja węzłów CPU w MicroLabie
+
+W widoku **MicroLab → CPU nodes** wybierz tryb, projekt, partycję i liczbę
+węzłów. **Reserve** zajmuje zasoby i obciąża limity konta. Jeden przydział to
+jedno zadanie Slurma. Pula rezerwuje osobne zadanie na każdego wykonawcę.
+Usługa nie uruchamia w nich automatycznie serwera WWW ani obliczeń. Limit
+`cpu_mpi_max_nodes=0` blokuje nowe rezerwacje i umożliwia zwolnienie poprzednich.
+Starszy serwer bez tego pola nie wyświetla przycisku rezerwacji.
+
+Poniższy przykład kontynuuje wcześniejsze planowanie, rezerwuje węzły na
+maksymalnie 10 minut i zwalnia je po sprawdzeniu stanu. Zachowaj UUID przed
+wysłaniem żądania. Ponowienie wymaga tego samego identyfikatora i parametrów.
+
+```python
+from uuid import uuid4
+
+request_id = str(uuid4())
+print(request_id, flush=True)
+reservation = fm.reserve_microlab_cpu_mpi(plan, request_id=request_id, duration_minutes=10)
+current = fm.microlab_cpu_mpi_status(request_id)
+for worker in current["reservations"]:
+    print(worker["status"], worker["control_host"], worker["allocated_hosts"])
+    fm.release_microlab_cpu_mpi(request_id, reservation=worker)
+```
+
+Klient korzysta z tego samego lokalnego API kolejki dla `reserve_cpu_mpi`,
+`status_cpu_mpi` i `release_cpu_mpi`. [Przykładowa odpowiedź](fixtures/microlab/cpu_mpi_reservation.json)
+pokazuje zadanie, identyfikator próby i numer Slurma. Zmiana któregokolwiek
+z tych pól uniemożliwia zwolnienie przydziału na podstawie starej odpowiedzi.
+Odczytaj bieżący stan przed kolejną próbą. Po anulowaniu sprawdź każdy wpis
+aż do potwierdzenia zakończenia.
+
+Zamknięcie okna pozostawia zadanie aktywne. **Resume a reservation** pokazuje
+identyfikatory konta zwrócone w polu `cpu_mpi_open_requests`. Można też
+wprowadzić znany UUID w **Find a previous request**. Widoczne okno sprawdza
+stan aktywnego przydziału co 30 sekund i po powrocie na kartę.
+`placement_unconfirmed` oznacza brak pełnego potwierdzenia listy węzłów.
+Po `submission_unknown` sprawdź ten sam przydział, zanim zgłosisz kolejne
+żądanie. Niepewnego wyniku nie należy traktować jako zwolnienia zasobów.
+Po utracie odpowiedzi na **Release** następne zwolnienie wymaga udanego
+odczytu stanu. Jeżeli rezerwacja nie została potwierdzona, samo HTTP 404
+nie wystarczy do rozpoczęcia nowego żądania. Dla brakującego UUID odpowiedź
+na `status_cpu_mpi` zawiera kod `microlab_mpi_reservation_not_found`.
+
+W środowisku testowym z Playwright można sprawdzić formularz względem
+działającej grupy DEV. Podaj w `CONTROL_ROOM_URL` lokalny adres jej strony
+`http://127.0.0.1:<port>/workspace` i wykonaj
+`node apps/control-room/scripts/check-microlab-cpu-mpi-browser.mjs`.
+Próba używa nowego profilu przeglądarki i symuluje odpowiedzi MicroLaba.
+Sprawdza wybór partycji, liczbę węzłów, zakres projektu oraz zwolnienie
+przydziału w 14 kombinacjach. Dla każdej przechodzi także przez import modelu,
+potwierdzenie Solve i odczyt stanu FDM oraz FEM. Nie składa zadań na PCSS.
+
+### Solve CPU MPI na zarezerwowanych węzłach
+
+Osobna operacja `solve_cpu_mpi` uruchamia ograniczone badanie RK4 na istniejącej
+rezerwacji. Plan i rezerwacja zachowują `can_submit=false`. Ogólne
+kierowanie dowolnych etapów Fullmaga na MPI pozostaje niedostępne. Serwer
+sprawdza właściciela, identyfikator zadania, próbę i numer Slurma. Klient
+przesyła wyłącznie parametry modelu. Brama odrzuca skrypty, ścieżki i polecenia.
+
+Obsługiwany jest jeden osiowy `Box`, jeden jednorodny materiał, jednorodna
+magnetyzacja początkowa, wymiana, stałe pole Zeemana i opcjonalne odmagnesowanie.
+Wymagane są LLG, `rk4`, stały krok, CPU i podwójna precyzja. Liczbę kroków podaje
+się jawnie. Brak dodatkowych etapów, wyjść pól, ograniczeń, anizotropii,
+prądów, sprzężeń i własnych siatek. `StudyBuilder` bez zadeklarowanych etapów
+może mieć ręczny obszar dokładnie pokrywający pudełko, bez marginesów.
+Eksport wyznacza wektor jednostkowy z kierunku `texture.uniform` tak samo
+jak lokalny model. Przykładowo kierunek `(3, 4, 0)` daje `m0 = (0.6, 0.8, 0)`.
+Zerowy kierunek jest niedozwolony. Liczba wątków i wykonawców wynika z
+rezerwacji. Eksport odrzuca jawne `cpu_threads` oraz niestandardowe
+`parallel_execution` w modelu.
+SDK sprawdza możliwość podziału siatki przed wysłaniem zlecenia. Z pełną
+odpowiedzią rezerwacji sprawdza dokładną liczbę rang. Jeżeli zna tylko liczbę
+hostów, odrzuca model, gdy nie pasuje żaden obsługiwany podział.
+MicroLab sprawdza możliwość podziału przed wywołaniem bramy. Dla FDM musi
+istnieć podział liczby rang na iloczyn `px * py` z `px <= nx` i `py <= ny`.
+Oś Z pozostaje lokalna. Dla FEM liczba rang nie może przekraczać liczby
+komórek magnetycznych. Warunki te sprawdza też panel przed potwierdzeniem.
+
+W widoku CPU nodes przy aktywnej rezerwacji i włączonej bramie panel
+może przekazać model JSON do ograniczonej operacji Solve. Eksport korzysta z
+tego samego sprawdzania modelu co SDK. Zawiera wyłącznie model, bez
+identyfikatorów żądania, rezerwacji i Solve, ścieżek oraz poleceń. Poniższy
+przykład uruchom z katalogu głównego repozytorium i wybierz własny plik wynikowy.
+
+~~~python
+from pathlib import Path
+
+import fullmag as fm
+from examples.microlab_cpu_mpi_box import box_problem
+
+model_json = fm.export_microlab_cpu_mpi_problem(box_problem("fdm"), engine="fdm", steps=10)
+Path("box.json").write_text(model_json, encoding="utf-8")
+~~~
+
+FDM używa jawnej komórki `FDM.cell` i rozproszonego FFTW dla demag. Dla FEM
+`FEM.maximum_element_size` w tym trybie wyznacza dokładną, jednakową długość
+krawędzi komórki regularnej siatki. Każda komórka ma sześć tetraedrów liniowych.
+Demag FEM używa jednej warstwy powietrza i warunku Dirichleta. Rozmiary pudełka
+muszą być całkowitymi wielokrotnościami komórek. Nie można przekazać pliku
+siatki. Dla FDM należy użyć `Demag()`, dla FEM
+`Demag(model="airbox", variant="dirichlet")`. Pole `Zeeman.B` jest w teslach
+i jest przeliczane na `H` w A/m przez `mu0 = 4*pi*1e-7`. Dodatnia stała
+żyromagnetyczna jest podana w m/(A s); precesja jest włączona.
+
+Limity: 1–512 komórek na oś, maksymalnie 1 048 576 komórek FDM lub 131 072
+FEM, 1–100 000 kroków, odstęp 1e-12–1e-3 m, krok czasu 1e-21–1e-9 s,
+`0 < Ms <= 1e8` A/m, `0 <= A <= 1e-6` J/m, `0 <= alpha <= 10`,
+`0 < gamma0 <= 1e9` m/(A s), każda składowa pola do 1e9 A/m. Norma `m0`
+musi różnić się od 1 najwyżej o 1e-10. Limity nie gwarantują stabilności
+numerycznej. Dobierz krok do modelu.
+
+Po rezerwacji pobierz aktualnego wykonawcę i zapisz UUID obliczenia przed
+wysłaniem. [Przykładowy skrypt](../../examples/microlab_cpu_mpi_box.py) tworzy
+kanoniczny `Problem` dla obu metod. Przed wywołaniem ustaw
+`FULLMAG_MICROLAB_SESSION` i uruchom lokalne API.
+
+```bash
+python examples/microlab_cpu_mpi_box.py submit REQUEST_ID TASK_ID SOLVE_ID --engine fdm --reservation-snapshot reservation.json
+python examples/microlab_cpu_mpi_box.py status REQUEST_ID TASK_ID SOLVE_ID --reservation-snapshot reservation.json
+# Dla osobnego obliczenia wybierz nowy SOLVE_ID i --engine fem.
+```
+
+Można też przekazać `reservation=worker` i `confirmed_reservation=confirmed`
+do `fm.solve_microlab_cpu_mpi` oraz `fm.microlab_cpu_mpi_solve_status`.
+`confirmed` jest pełną odpowiedzią `microlab_cpu_mpi_status` zapisaną podczas
+pracy wykonawcy z potwierdzonymi hostami. SDK sprawdza identyfikator żądania,
+zadanie, próbę, numer Slurma, przydział oraz dokładną liczbę węzłów i rang
+wynikającą ze specyfikacji. Po zakończeniu rezerwacji bieżący wykonawca może
+nie mieć hostów. Do odczytu stanu Solve można użyć zapisanego wykonawcy i
+pełnej odpowiedzi, także po wygaśnięciu przydziału. Zachowaj plik w zaufanej
+lokalizacji wraz z identyfikatorem Solve. Nowe obliczenie wymaga potwierdzonych
+hostów i stanu `RUNNING`. Dotychczasowe wywołanie ze zweryfikowanym aktywnym
+wykonawcą pozostaje dostępne. Bez pełnej odpowiedzi SDK sprawdza dopuszczalny
+zakres rang, ponieważ sam wpis wykonawcy nie zawiera liczby rang na węzeł.
+Sam pośrednik HTTP w Fullmagu sprawdza tożsamość zlecenia i dopuszczalność
+pary `nodes`, `ranks`. Komunikat Solve nie zawiera topologii rezerwacji,
+więc porównanie wyniku z konkretnym przydziałem wykonują SDK i panel
+na podstawie zachowanego potwierdzenia.
+Po utracie odpowiedzi najpierw sprawdź stan tego samego `solve_id`.
+Jeżeli ręczne sprawdzenie nie rozstrzyga stanu i nadal masz uprawnienia,
+`Retry same solve` ponawia wyłącznie potwierdzone wcześniej żądanie z tym samym
+identyfikatorem i modelem. Karta przeglądarki zachowuje identyfikatory
+w `sessionStorage`, a pełny model do czasu potwierdzenia. Do weryfikacji
+kolejnych odpowiedzi zachowuje metodę, liczbę kroków, krok czasu oraz liczbę
+węzłów i rang. Weryfikacja działa także po zamknięciu i ponownym otwarciu okna.
+Panel blokuje zwolnienie węzłów dla danej próby, gdy wynik Solve pozostaje
+niepotwierdzony lub trwa obliczenie. Użyj **Check solve**, aby odczytać wynik.
+Odpowiedź zawiera stan
+`running`, `succeeded` lub `failed`. Tylko `succeeded` zawiera podsumowanie
+liczby kroków, czasu fizycznego i obliczeń, maksymalnego RSS wykonawcy,
+całkowitej energii, średniej magnetyzacji i maksymalnego błędu normy.
+Wersja v1 zwraca podsumowanie, bez map pól i checkpointów. Wykonanie wymaga
+zgodnego obrazu i kwalifikacji konkretnego przydziału. Samo planowanie lub
+rezerwacja nie potwierdza wykonania solvera.
 
 ### Wybór solvera na wspólnym węźle
 
@@ -84,7 +352,7 @@ lub sekwencji etapów. Obowiązuje również walidacja konkretnego modelu.
    Identyfikator Slurma pojawi się
    po wysłaniu zadania na klaster. Po utracie odpowiedzi ponów zapisane
    zgłoszenie z tym samym UUID.
-2. Otwórz lokalną symulację A. W **Simulation → Compute Engine** wybierz
+2. Otwórz lokalną symulację A. W **Study → Compute Engine** wybierz
    **PCSS → Shared runner** i odpowiedni przydział. **Apply** przypisze go
    tylko do A. Powtórz wybór w symulacji B. Obie sesje mają osobne identyfikatory
    i własne katalogi wyników.
@@ -118,6 +386,40 @@ z obsługą protokołu runnera v2. Dostępne metody i precyzje zależą od
 kwalifikacji obrazu wskazanego przez MicroLab. Sama obecność partycji w
 katalogu nie wystarcza do rezerwacji. Gdy usługa runnerów jest wyłączona,
 Fullmag pokazuje przyczynę i nie zamawia zastępczego zadania.
+
+Dla nowych zgłoszeń Shared Runnera Fullmag pomija w przesyłanej geometrii
+`Woodpile` domyślne `shell_thickness=0`. Pełne pręty zachowują kształt,
+również jako składniki różnicy brył. Dodatnia grubość pozostaje w zgłoszeniu
+i wymaga zgodnej wersji walidatora oraz agenta MicroLaba. Skrypt, zapisany
+projekt i wejście używane przy wznowieniu wcześniejszej próby zachowują
+oryginalne wartości.
+
+Jeżeli MicroLab zwraca błąd HTTP z treścią powyżej 64 KiB, klient odrzuca
+treść i zachowuje status HTTP. Przy zgłaszaniu etapu kody 400, 413 i 422
+oznaczają odmowę przyjęcia. Brak odpowiedzi albo nieczytelne potwierdzenie
+sukcesu nadal wymagają sprawdzenia zadania przed kolejnym Compute.
+
+Podczas obliczeń (`running`) Fullmag sprawdza stan przyjętego zadania co 12 s.
+Po utracie połączenia lub błędzie HTTP 408, 429 albo 5xx bez szczegółowego
+kodu runnera ponawia wyłącznie odczyt. Czeka kolejno 5, 10, 20, 40 i 60 s,
+przy łącznym limicie 180 s na odczyt z powtórzeniami. Jeśli zadanie z
+potwierdzeniem jeszcze nie pojawiło się w kolejce, sprawdza je ponownie po
+2, 4 i 6 s. Stop przerywa oczekiwanie. Błąd logowania, niezgodność danych
+zadania lub nieczytelna odpowiedź przerywają odczyt bez ponowień.
+
+**Status unconfirmed** oznacza, że zadanie lub odbiór wyników nadal wymaga
+potwierdzenia. Wybierz **Resume**, aby sprawdzić to samo zgłoszenie.
+**Stop unconfirmed** wymaga sprawdzenia zatrzymania przez **Retry stop**.
+W obu przypadkach nowe Compute pozostaje zablokowane. **Run failed** oznacza
+błąd bez oczekującego potwierdzenia. Licznik w Compute Engine pokazuje liczbę
+ukończonych odcinków. Relaksacja i odpowiedź częstotliwościowa mogą tworzyć
+jeden odcinek. Samo 0/1 nie wskazuje etapu obliczeń.
+
+Jeśli w trakcie pracy panel dostanie anonimowy stan z zablokowaną sesją
+i nadal ma lokalny identyfikator logowania, ukrywa dane konta i sprawdza
+stan jeszcze dwukrotnie co 15 s. Wylogowanie przerywa sprawdzanie.
+Po potwierdzonym błędzie na runnerze bez oczekujących wyników panel
+nie proponuje wznowienia ani zatrzymania zakończonego zadania.
 
 W trybie **Hybrid** pierwszy odcinek kontynuacji musi trafić na wybrany
 runner. Etapy zdalne korzystają z jednego przydziału. Wejście stanowi

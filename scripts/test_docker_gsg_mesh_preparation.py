@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import docker_gsg_mesh_preparation as preparation
 from docker_build_control import BuildControlError, canonical
+from docker_gsg_mesh_preparation import file_pin as actual_file_pin
 
 
 class Control:
@@ -32,6 +33,29 @@ class Control:
 
 
 class JunctionPreparationTests(unittest.TestCase):
+    def test_guest_output_cannot_escape_through_an_intermediate_directory(self):
+        nested = self.root/"foreign"/("a"*32)
+        nested.mkdir(parents=True)
+        path = nested/"request.json"
+        raw = canonical({"operation_id":nested.name, "level":"50",
+                         "schema":"fullmag.gsg-junction-preparation.v1"})
+        path.write_bytes(raw)
+        with patch.object(preparation, "OUTPUTS", str(self.root)), \
+                patch.object(preparation, "sync_directories"), \
+                self.assertRaisesRegex(BuildControlError, "escaped operation"):
+            preparation.guest(str(path), preparation.digest(raw))
+        self.assertEqual(list(nested.iterdir()), [path])
+
+    def test_prepared_request_readback_rejects_replaced_compact_mesh(self):
+        data = {"request.compact.json": b'{"a":1}', "request.pretty.json": b'{ "a": 1 }'}
+        for name, raw in data.items():
+            (self.root/name).write_bytes(raw)
+        expected = {name: preparation.digest(raw) for name, raw in data.items()}
+        self.assertEqual(preparation.verify_prepared_requests(self.root, expected), expected)
+        (self.root/"request.compact.json").write_bytes(b"changed")
+        with self.assertRaisesRegex(BuildControlError, "request.*changed"):
+            preparation.verify_prepared_requests(self.root, expected)
+
     def test_missing_guest_input_publishes_terminal_refusal_before_any_child(self):
         output = self.root / ("a"*32); output.mkdir()
         request = {"operation_id": output.name, "level": "50",
@@ -78,6 +102,8 @@ class JunctionPreparationTests(unittest.TestCase):
         common = {name: "b"*64 for name in (preparation.PROJECT, preparation.PROFILE, preparation.RESOURCES)}
         frozen = {str(input_root/name): pin for name, pin in preparation.RETAINED_FINE_FILES.items()}
         def pin(path, maximum, **kwargs):
+            if Path(path).parent == output:
+                return actual_file_pin(path, maximum, **kwargs)
             name = str(path)
             sha = "e"*64 if name == receipt else "f"*64 if name == preparation.CLI else frozen.get(name, common.get(name, "d"*64))
             return {"sha256": sha, "bytes": 1}
@@ -679,6 +705,7 @@ print(json.dumps({'selected':selected,'child':json.loads(child.stdout)}))
 
 
     def test_retained_host_receipt_does_not_claim_old_input_validation(self):
+        requests = {"request.pretty.json":"1"*64, "request.compact.json":"2"*64}
         def prepared(*args, **kwargs):
             control = Control.instance
             root = preparation.OUTPUTS + "/" + "a"*32
@@ -689,9 +716,23 @@ print(json.dumps({'selected':selected,'child':json.loads(child.stdout)}))
                 "schema": "fullmag.gsg-junction-preparation-result.v1",
                 "request_sha256": preparation.digest(control.files[root + "/request.json"]),
                 "child_reaped": True, "new_solve": False, "exit_code": 0,
+                "pretty_request_sha256": requests["request.pretty.json"],
+                "compact_request_sha256": requests["request.compact.json"],
+                "retained_request_sha256": requests,
                 "status": "PREPARED INPUT ONLY / NOT VERIFIED"})
             return argparse.Namespace(returncode=0)
         self.assertEqual(self.host_run(prepared, level=preparation.RETAINED_LEVEL), 0)
+        control = Control.instance
+        root = preparation.OUTPUTS + "/" + "a"*32
+        pins = control.operation_value["receipt"]["retained_control_sha256"]
+        for name in ("request.json", "controller.py", "result.json"):
+            path = root + "/" + name
+            self.assertEqual(pins[path], preparation.digest(control.files[path]))
+        for name, sha in requests.items():
+            self.assertEqual(pins[root + "/" + name], sha)
+        requests["../other"] = "3"*64
+        with self.assertRaisesRegex(BuildControlError, "prepared request"):
+            self.host_run(prepared, level=preparation.RETAINED_LEVEL)
 
     def retained_inventory(self):
         rows = [{"relative_path": "source/" + name, "role": "source", "sha256": pin,
@@ -823,6 +864,8 @@ print(json.dumps({'selected':selected,'child':json.loads(child.stdout)}))
         common = {name: "b"*64 for name in (preparation.PROJECT, preparation.PROFILE, preparation.RESOURCES)}
         frozen = {str(input_root/name): pin for name, pin in preparation.RETAINED_FILES.items()}
         def pin(path, maximum, **kwargs):
+            if Path(path).parent == output:
+                return actual_file_pin(path, maximum, **kwargs)
             name = str(path)
             sha = "e"*64 if name == receipt else "f"*64 if name == preparation.CLI else frozen.get(name, common.get(name, "d"*64))
             return {"sha256": sha, "bytes": 1}

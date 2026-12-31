@@ -63,3 +63,23 @@ export function inspectorVisualizationMutationTarget(patch) {
   )) return "Object";
   return null;
 }
+
+// CameraRegistryController persists a complete camera snapshot after its idle
+// interval. Accept only that exact payload while preparing a guard scenario.
+export function isInspectorCameraPersistencePatch(patch) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch) ||
+    Object.keys(patch).length !== 1 || !patch.camera ||
+    typeof patch.camera !== "object" || Array.isArray(patch.camera)) return false;
+  const camera = patch.camera;
+  const keys = ["fov_degrees", "orthographic_scale", "position", "projection", "target", "up"];
+  if (Object.keys(camera).length !== keys.length ||
+    !keys.every((key) => Object.hasOwn(camera, key))) return false;
+  const vector = (value) => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
+  return Number.isFinite(camera.fov_degrees) && camera.fov_degrees > 0 && camera.fov_degrees < 180 &&
+    (camera.orthographic_scale === null ||
+      (Number.isFinite(camera.orthographic_scale) && camera.orthographic_scale > 0)) &&
+    ["perspective", "orthographic"].includes(camera.projection) &&
+    vector(camera.position) && vector(camera.target) && vector(camera.up) &&
+    camera.up.some((value) => value !== 0) &&
+    camera.position.some((value, index) => value !== camera.target[index]);
+}

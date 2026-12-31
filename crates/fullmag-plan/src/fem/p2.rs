@@ -141,13 +141,13 @@ fn validate_lagrange_request(problem: &ProblemIR) -> Result<(), PlanError> {
         }
         StudyIR::FrequencyResponse {
             equilibrium: EquilibriumSourceIR::RelaxedInitialState,
-            frequencies_hz, excitation, damping_policy: fullmag_ir::EigenDampingPolicyIR::Include,
+            excitation, damping_policy: fullmag_ir::EigenDampingPolicyIR::Include,
             solver_policy: Some(policy), ..
         } if policy.method == Some(fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32) => {
-            if frequencies_hz.values_hz.len() != 1 || excitation.spatial_profile.is_some()
+            if excitation.spatial_profile.is_some()
                 || excitation.phase_rad != 0.0 || excitation.field_au_per_m.iter().all(|&v| v == 0.0)
             {
-                return Err(reject("lagrange_direct_fp32 requires one frequency and a uniform nonzero RF drive at zero phase"));
+                return Err(reject("lagrange_direct_fp32 requires a uniform nonzero RF drive at zero phase"));
             }
         }
         _ => return Err(reject(

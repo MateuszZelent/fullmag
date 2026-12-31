@@ -16,7 +16,8 @@ struct SttWorkspace;
 void compose_rk_rhs_from_fields(
     Context &ctx, const std::vector<double> &m_state,
     const std::vector<double> &h_eff, double evaluation_time_s,
-    SttWorkspace &stt_workspace, std::vector<double> &out_k, double &max_rhs);
+    SttWorkspace &stt_workspace, std::vector<double> &out_k, double &max_rhs,
+    bool incoming = false);
 
 /*
  * Evaluate one explicit Runge-Kutta RHS stage for the native FEM LLG solver.

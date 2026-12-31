@@ -993,6 +993,7 @@
   z-index: var(--fm-z-floating);
   max-height: 280px;
   min-width: var(--fm-panel-section-min-width);
+  max-width: min(360px, calc(100vw - 24px));
   overflow: clip;
   border-radius: var(--fm-radius-section);
   border: 1px solid var(--fm-glass-line);
@@ -1023,6 +1024,7 @@
 
 .fm-select-content--popper {
   min-width: var(--radix-select-trigger-width);
+  max-width: min(max(var(--radix-select-trigger-width, 320px), 320px), calc(100vw - 24px));
 }
 
 .fm-select-viewport {
@@ -1046,9 +1048,12 @@
   position: relative;
   display: flex;
   width: 100%;
+  min-width: 0;
   cursor: pointer;
   user-select: none;
-  align-items: center;
+  align-items: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
   border-radius: var(--fm-radius-segment);
   padding:
     calc(var(--fm-space-1) * 1.5) var(--fm-space-2)

@@ -16,8 +16,12 @@ import { PanelRightClose } from "lucide-react";
 
 import {
   ANALYZE_MODULE_REGISTRY,
+  ANALYZE_NODE_INSPECTOR_TOOL_ID,
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
   buildDerivedDatasetOwnerKey,
+  selectActiveInstance,
+  spectrumViewInput,
+  useAnalyzeWorkspaceSelector,
   useAnalysisContextSelector,
   useDerivedDatasetRegistry,
   type AnalyzeModuleId,
@@ -30,12 +34,15 @@ import {
   useAnalyzeShellState,
 } from "@/kernel/layout/analyzeShellState";
 import { useLayoutSelector } from "@/kernel/layout/useLayout";
+import { workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
 import { isAnalyzeViewportModule } from "@/kernel/layout/ViewportTabHost.model";
 import {
   useWorkspaceContentScope,
   useWorkspaceSessionMode,
 } from "@/kernel/layout/WorkspaceContentScope";
 import { WorkspaceRenderProfiler } from "@/kernel/performance/reactRenderProfiler";
+import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
+import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import { EMPTY_SELECTION, type Selection } from "@/kernel/selection/selectionTypes";
 import {
   selectionSnapshotEquals,
@@ -49,9 +56,7 @@ import {
   Viewport3DExportPanelOutlet,
   Viewport3DInspectorOutlet,
   setViewport3DInspectorContext,
-  useViewport3DExportVisited,
-  useViewport3DInspectorContext,
-  useViewport3DInspectorVisited,
+  useViewport3DInspectorDestination,
 } from "@/modules/viewport-3d/public";
 import { Button } from "@/shared/ui/Button";
 import { DropdownMenuItem } from "@/shared/ui/DropdownMenu";
@@ -76,12 +81,14 @@ import {
   publishInspectorTabs,
 } from "./InspectorTabState";
 import { LiveChartsStudioInspector } from "./inspectors/visualizations/LiveChartsStudioInspector";
+import { AnalyzeStudioInspector } from "./inspectors/results/analyze-studio/AnalyzeStudioInspector";
 import {
   InspectorHostProvider,
   type InspectorHostBreadcrumbSelection,
   type InspectorHostContextValue,
 } from "./template/InspectorHostContext";
 import { AnalyzeSpatialVisualizationInspector } from "./visualization/AnalyzeSpatialVisualizationInspector";
+import { useRightInspectorNavigation } from "./useRightInspectorNavigation";
 
 function PendingFormBridge() {
   const { pendingForms } = useKernel();
@@ -122,9 +129,14 @@ export default function InspectorModule() {
 
 function TopLevelGuardedInspector() {
   const kernel = useKernel();
-  const liveContext = useViewport3DInspectorContext();
-  const viewVisited = useViewport3DInspectorVisited();
-  const exportVisited = useViewport3DExportVisited();
+  const navigation = workspaceNavigation(kernel);
+  const readRestoreId = () => {
+    const state = navigation.getSnapshot();
+    return state.restore ? null : state.restoreId;
+  };
+  const restoreId = useSyncExternalStore(navigation.subscribe, readRestoreId, readRestoreId);
+  const destination = useViewport3DInspectorDestination();
+  const { context: liveContext, visited: viewVisited, exportVisited } = destination;
   const activeViewportId = useLayoutSelector(
     (layout) => layout.activeViewportMainModuleId,
   );
@@ -161,12 +173,21 @@ function TopLevelGuardedInspector() {
   // previously active analytical chart inspector when returning to Solo Charts.
   const prevSpatialModeRef = useRef<"2d" | "3d" | null>(null);
   const prevNonSpatialToolByModuleRef = useRef<Record<string, string | null>>({});
+  const lastSpatialRestore = useRef(0);
   useEffect(() => {
+    if (restoreId === null || navigation.getSnapshot().restore) return;
+    // The rail applies the linked module and surface in a layout effect. Let
+    // its selectors catch up before consuming the restore for this render.
+    const active = kernel.analysisContext?.get();
+    if (isAnalyze && active && (active.activeModuleId !== analyzeModuleId ||
+        active.viewSurface !== analyzeViewSurface || active.splitMode !== analyzeSplitMode)) return;
     const prev = prevSpatialModeRef.current;
     prevSpatialModeRef.current = spatialVisualMode;
-    const currentToolId =
-      kernel.analysisContext?.get().activeRightToolIdByModule[analyzeModuleId] ?? null;
+    const restoring = restoreId !== 0 && restoreId !== lastSpatialRestore.current;
+    lastSpatialRestore.current = restoreId;
+    const currentToolId = active?.activeRightToolIdByModule[analyzeModuleId] ?? null;
 
+    if (restoring && navigation.getSnapshot().panels.tool) return;
     if (spatialVisualMode && prev !== spatialVisualMode) {
       if (currentToolId && currentToolId !== ANALYZE_SPATIAL_INSPECTOR_TOOL_ID) {
         prevNonSpatialToolByModuleRef.current[analyzeModuleId] = currentToolId;
@@ -175,7 +196,7 @@ function TopLevelGuardedInspector() {
         analyzeModuleId,
         ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
       );
-      analyzeShellState.setRightAnalyzeToolActive(true);
+      if (!restoring) analyzeShellState.setRightAnalyzeToolActive(true);
     } else if (
       prev !== null &&
       spatialVisualMode === null &&
@@ -192,7 +213,8 @@ function TopLevelGuardedInspector() {
         kernel.analysisContext?.setActiveRightToolId(analyzeModuleId, restored);
       }
     }
-  }, [analyzeModuleId, isAnalyze, kernel.analysisContext, spatialVisualMode]);
+  }, [analyzeModuleId, analyzeSplitMode, analyzeViewSurface, isAnalyze, kernel.analysisContext, navigation,
+    restoreId, spatialVisualMode]);
   const dirtyFieldCount = useStagedDirtyFieldCount();
   useLayoutEffect(() => {
     publishInspectorStagedDirtyCount(dirtyFieldCount);
@@ -221,10 +243,10 @@ function TopLevelGuardedInspector() {
   const cadRequest = effectiveSelection.kind === "object.mesh" &&
     effectiveSelection.ref?.type === "scene-object" ? effectiveSelection.ref.cadRequest : undefined;
   useEffect(() => {
-    if (!cadRequest) return;
+    if (!cadRequest || navigation.getSnapshot().restore) return;
     kernel.visualization.clearSavedFieldPresentation();
     restoreSelectionTab();
-  }, [cadRequest, kernel.visualization, restoreSelectionTab]);
+  }, [cadRequest, kernel.visualization, navigation, restoreSelectionTab]);
 
   const effectiveContext: InspectorContextMode =
     isAnalyze && rightAnalyzeToolActive
@@ -234,6 +256,8 @@ function TopLevelGuardedInspector() {
         : liveContext;
 
   const handleContextChange = useCallback((next: InspectorContextMode) => {
+    const pending = navigation.getSnapshot().restore;
+    if (pending) navigation.cancelRestore(pending.id);
     if (next === "analyze-tool") {
       liveChartsUiStore.setRightToolActive(false);
       analyzeShellState.setRightAnalyzeToolActive(true);
@@ -247,9 +271,19 @@ function TopLevelGuardedInspector() {
     analyzeShellState.setRightAnalyzeToolActive(false);
     liveChartsUiStore.setRightToolActive(false);
     setViewport3DInspectorContext(next);
-  }, []);
+  }, [navigation]);
 
   const hasViewport3D = Boolean(kernel.modules.get("viewport-3d"));
+  useRightInspectorNavigation({
+    navigation,
+    restoreId,
+    destination,
+    context: effectiveContext,
+    select: handleContextChange,
+    isAnalyze,
+    isLiveCharts,
+    canShowViewportTools: hasViewport3D && sessionMode === "live-session",
+  });
 
   return (
     <InspectorDirtySelectionGuard
@@ -439,6 +473,14 @@ export function AnalyzeRightToolOutlet() {
     );
   }, [activeSource, datasetKinds, loadedPlugin]);
 
+  const linkedSpectrum = useAnalyzeWorkspaceSelector(
+    (state) => Boolean(spectrumViewInput(selectActiveInstance(state))),
+    { store: kernel.analyzeWorkspace },
+  );
+  const showingNodeInspector =
+    linkedSpectrum || activeToolId === ANALYZE_NODE_INSPECTOR_TOOL_ID ||
+    (activeToolId === null && spatialVisualMode === null);
+
   const showingSpatialInspector =
     spatialVisualMode !== null &&
     (activeToolId === ANALYZE_SPATIAL_INSPECTOR_TOOL_ID || activeToolId === null);
@@ -453,21 +495,29 @@ export function AnalyzeRightToolOutlet() {
   return (
     <section
       aria-label={
-        showingSpatialInspector
-          ? `${spatialVisualMode === "3d" ? "3D" : "2D"} Visualization Analyze tool`
-          : activePanel
-            ? `${activePanel.label} Analyze tool`
-            : "Analyze tool inspector"
+        showingNodeInspector
+          ? "Analyze Studio Inspector"
+          : showingSpatialInspector
+            ? `${spatialVisualMode === "3d" ? "3D" : "2D"} Visualization Analyze tool`
+            : activePanel
+              ? `${activePanel.label} Analyze tool`
+              : "Analyze tool inspector"
       }
       className="fm-inspector-view fm-analyze-left-drawer"
       data-analyze-module-id={activeModuleId}
       data-analyze-right-tool-id={
-        showingSpatialInspector
-          ? ANALYZE_SPATIAL_INSPECTOR_TOOL_ID
-          : (activePanel?.id ?? "none")
+        showingNodeInspector
+          ? ANALYZE_NODE_INSPECTOR_TOOL_ID
+          : showingSpatialInspector
+            ? ANALYZE_SPATIAL_INSPECTOR_TOOL_ID
+            : (activePanel?.id ?? "none")
       }
     >
-      {showingSpatialInspector && spatialVisualMode ? (
+      {showingNodeInspector ? (
+        <AnalyzeRightToolBoundary panelKey="analyze-studio-node-inspector">
+          <AnalyzeStudioInspector workspaceStore={kernel.analyzeWorkspace} />
+        </AnalyzeRightToolBoundary>
+      ) : showingSpatialInspector && spatialVisualMode ? (
         <AnalyzeRightToolBoundary
           panelKey={`${activeModuleId}:${ANALYZE_SPATIAL_INSPECTOR_TOOL_ID}:${spatialVisualMode}`}
         >
@@ -541,6 +591,7 @@ class LiveChartsRightToolBoundary extends Component<
 }
 
 export function LiveChartsRightToolOutlet() {
+  const navigation = workspaceNavigation(useKernel());
   const rightTool = useLiveChartsUiSelector((s) => s.rightTool);
   const selectedPaneId = useLiveChartsUiSelector((s) => s.selectedPaneId);
 
@@ -551,7 +602,7 @@ export function LiveChartsRightToolOutlet() {
       data-live-charts-right-tool={rightTool}
     >
       <LiveChartsRightToolBoundary panelKey={`${rightTool}:${selectedPaneId}`}>
-        <LiveChartsStudioInspector />
+        <LiveChartsStudioInspector navigation={navigation.charts} />
       </LiveChartsRightToolBoundary>
     </section>
   );
@@ -602,6 +653,7 @@ function SelectionInspectorOutlet({
 }) {
   const kernel = useKernel();
   const chrome = usePanelChromeControls();
+  const scrollScopeKey = sessionRequestScopeKey(useSessionResourceIdentity());
 
   useLayoutEffect(() => {
     publishInspectorTabs([]);
@@ -664,6 +716,8 @@ function SelectionInspectorOutlet({
   const hostValue = useMemo<InspectorHostContextValue>(
     () => ({
       descriptor,
+      navigation: workspaceNavigation(kernel),
+      scrollScopeKey: nonLiveMode || projectOnly ? null : scrollScopeKey,
       focusDisabled: projectOnly || nonLiveMode,
       onFocus: handleFocus,
       onSelectBreadcrumb: handleSelectBreadcrumb,
@@ -674,8 +728,10 @@ function SelectionInspectorOutlet({
       handleFocus,
       handleSelectBreadcrumb,
       handleToggleVisibility,
+      kernel,
       nonLiveMode,
       projectOnly,
+      scrollScopeKey,
     ],
   );
 

@@ -96,7 +96,7 @@ describe("Modular Results Ribbon tab & re-enabled Study->Analyze commands", () =
     expect(actions.every((a) => !a.preview)).toBe(true);
     expect(actions.map((a) => a.label)).toEqual([
       "Open in Analyze",
-      "Postprocess .zarr / .h5",
+      "Add Analysis",
       "Open Folder / Batch",
       "Compare Runs",
       "Mode A vs B",
@@ -187,7 +187,7 @@ describe("Modular Results Ribbon tab & re-enabled Study->Analyze commands", () =
     expect(layout.get().activeViewportMainModuleId).toBe(ANALYZE_VIEWPORT_MODULE_ID);
 
     await registry.execute(RIBBON_RESULTS_OPEN_POSTPROCESS_COMMAND, ctx);
-    expect(analysisContextStore.get().activeModuleId).toBe("analysis.postprocess");
+    expect(analysisContextStore.get().activeModuleId).toBe("analysis.fft-spectrum");
 
     await registry.execute(RIBBON_RESULTS_OPEN_FOLDER_BATCH_COMMAND, ctx);
     expect(analysisContextStore.get().activeModuleId).toBe("analysis.runs");
@@ -414,7 +414,7 @@ describe("Modular Results Ribbon tab & re-enabled Study->Analyze commands", () =
 
       const ribbonRes = await registry.execute(RIBBON_RESULTS_OPEN_ANALYZE_COMMAND, ctx);
       expect(ribbonRes.status).toBe("completed");
-      expect(analysisContextStore.get().activeModuleId).toBe("analysis.postprocess");
+      expect(analysisContextStore.get().activeModuleId).toBe("analysis.fft-spectrum");
 
       const beforeStudy = observed.length;
       const studyRes = await registry.execute("study.open-dynamics-workbench", ctx);

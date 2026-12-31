@@ -7,7 +7,7 @@ export function matchIdleRunner(
   runners: readonly RunnerSummary[], request: PcssEngineDefaults, scene: unknown,
   updatedAt: number | null, now: number,
 ): RunnerSummary | undefined {
-  if (!updatedAt || now - updatedAt > 30_000 || now < updatedAt ||
+  if (request.cpu_mpi || !updatedAt || now - updatedAt > 30_000 || now < updatedAt ||
       !Number.isSafeInteger(request.num_cpus) || request.num_cpus <= 0 ||
       !Number.isSafeInteger(request.memory_gb) || request.memory_gb <= 0 ||
       !/^\d{1,3}:[0-5]\d:[0-5]\d$/.test(request.per_compute_time_limit)) return;

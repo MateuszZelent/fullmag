@@ -55,6 +55,8 @@
       ],
       "sources": [
         "cpu-poisson-solve",
+        "cpu-periodic-solve",
+        "cpu-periodic-warm-test",
         "gpu-poisson-validation"
       ]
     }
@@ -199,6 +201,18 @@
       "path": "crates/fullmag-runner/src/native_fem.rs",
       "symbol": "unresolved_gpu_demag_policy_prefers_amg_preconditioner_for_pgbb",
       "responsibility": "Tests the omitted strict GPU policy for projected-gradient BB."
+    },
+    {
+      "id": "cpu-periodic-solve",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_periodic.cpp",
+      "symbol": "solve_demag_periodic_poisson_reduced",
+      "responsibility": "Checks the reduced Euclidean residual and shares the iteration budget across the bounded warm and cold attempts."
+    },
+    {
+      "id": "cpu-periodic-warm-test",
+      "path": "backends/fem/tests/demag_poisson_contract.cpp",
+      "symbol": "periodic_demag_reuses_warm_start_and_resets_after_failure",
+      "responsibility": "Exercises reuse, a large load decrease and rollback of a rejected periodic solution."
     },
     {
       "id": "cpu-poisson-solve",

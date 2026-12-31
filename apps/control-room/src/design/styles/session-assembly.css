@@ -344,8 +344,11 @@ dialog.fm-assembly::backdrop {
   opacity: 0;
   pointer-events: none;
 }
-.fm-assembly[data-startup-act="morph"],
-.fm-assembly[data-startup-act="logo"] {
+[data-theme="light"] .fm-assembly__logo {
+  background-image: url("/brand/fullmag-logo-mark-light.svg");
+}
+:root:not([data-theme="light"]) .fm-assembly[data-startup-act="morph"],
+:root:not([data-theme="light"]) .fm-assembly[data-startup-act="logo"] {
   --fm-text-primary: #eef4ff;
   --fm-text-secondary: #b4c5e2;
   --fm-accent: #8ab8ff;
@@ -353,6 +356,20 @@ dialog.fm-assembly::backdrop {
   --fm-bg-app: #080d1a;
   background: radial-gradient(ellipse at 38% 42%, #0ea5e919, transparent 54%),
     radial-gradient(ellipse at 62% 42%, #d946ef18, transparent 54%), #080d1a;
+}
+[data-theme="light"] .fm-assembly[data-startup-act="morph"],
+[data-theme="light"] .fm-assembly[data-startup-act="logo"] {
+  background: radial-gradient(
+      ellipse at 38% 42%,
+      color-mix(in srgb, var(--fm-info) 13%, transparent),
+      transparent 54%
+    ),
+    radial-gradient(
+      ellipse at 62% 42%,
+      color-mix(in srgb, var(--fm-stale) 11%, transparent),
+      transparent 54%
+    ),
+    var(--fm-bg-app);
 }
 .fm-assembly[data-startup-act="morph"] .fm-assembly__stage,
 .fm-assembly[data-startup-act="logo"] .fm-assembly__stage { background-image: none; }
@@ -366,5 +383,13 @@ dialog.fm-assembly::backdrop {
 .fm-assembly[data-motion-active] .fm-assembly__stage canvas { transition: opacity 420ms ease-out; }
 .fm-assembly[data-startup-act="logo"] .fm-assembly__controls button:not([data-assembly-action="play-anyway"]) { display: none; }
 @media (forced-colors: active) {
-  .fm-assembly[data-startup-act="morph"], .fm-assembly[data-startup-act="logo"] { background: Canvas; color: CanvasText; --fm-text-primary: CanvasText; --fm-text-secondary: CanvasText; }
+  :root:not([data-theme="light"]) .fm-assembly[data-startup-act="morph"],
+  :root:not([data-theme="light"]) .fm-assembly[data-startup-act="logo"],
+  [data-theme="light"] .fm-assembly[data-startup-act="morph"],
+  [data-theme="light"] .fm-assembly[data-startup-act="logo"] {
+    background: Canvas;
+    color: CanvasText;
+    --fm-text-primary: CanvasText;
+    --fm-text-secondary: CanvasText;
+  }
 }

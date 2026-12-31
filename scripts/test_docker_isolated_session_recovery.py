@@ -268,7 +268,7 @@ class StoppedProofIntegrationTests(unittest.TestCase):
             fd=os.open(store,os.O_RDONLY);stack.callback(os.close,fd)
             patch(recovery,'hold_source_writer',return_value=nullcontext(fd))
             fence=mock.Mock();patch(recovery,'hold_managed_workspace_database',return_value=nullcontext(fence))
-            patch(recovery,'snapshot_control_workspace',return_value={'source':{},'copied':{}})
+            patch(recovery,'snapshot_control_workspace',return_value={'source':{'present':True,'tree':{'total_bytes':10}},'copied':{}})
             patch(recovery,'snapshot_tree',return_value={'total_bytes':0})
             patch(recovery.shutil,'disk_usage',return_value=SimpleNamespace(free=10**12))
             patch(recovery.storage,'git',return_value='c'*40)
@@ -295,6 +295,7 @@ class StoppedProofIntegrationTests(unittest.TestCase):
             payload=json.loads(commit.call_args.kwargs['data'])
             for path,raw in proof_pins.items():self.assertEqual(payload['pins'][path],recovery.digest(raw))
             operation_inputs=control.operation.call_args.args[1]
+            self.assertEqual(operation_inputs['copy_bytes'], 10)
             self.assertEqual(operation_inputs['stopped_predecessor_proof'],{
                 'path':args.stopped_predecessor_proof,'sha256':args.stopped_predecessor_proof_sha256})
             self.assertIn('docker_isolated_stopped_predecessor.py',operation_inputs['executor']['script_sha256'])

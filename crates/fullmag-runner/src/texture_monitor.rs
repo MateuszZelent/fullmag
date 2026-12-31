@@ -119,6 +119,7 @@ pub enum TextureObserveOutcome {
 pub enum TextureObserverError {
     OwnershipMismatch { expected: String, actual: String },
     InvalidEverySeconds,
+    InvalidSourceTime,
     ForcedGpuUnsupported,
     OpenChunkNotReadable { chunk_id: String },
     SupportExtraction(support::TextureSupportError),
@@ -131,6 +132,7 @@ impl std::fmt::Display for TextureObserverError {
                 write!(f, "texture observer ownership mismatch: expected {expected}, got {actual}")
             }
             Self::InvalidEverySeconds => write!(f, "texture observer requires finite positive every_s"),
+            Self::InvalidSourceTime => write!(f, "texture observer requires a finite, nonnegative, advancing physical clock"),
             Self::ForcedGpuUnsupported => {
                 write!(f, "texture observer analysis_device='gpu' is unsupported in v1")
             }
@@ -201,6 +203,7 @@ pub struct TextureMonitorObserver {
     committed_chunks: BTreeMap<String, TextureCommittedChunkReceipt>,
     committed_durable_sequences: BTreeSet<u64>,
     dropped_preview_count: u64,
+    delivered_preview_count: u64,
     rejected_step_count: u64,
     gaps: Vec<TextureStreamGap>,
 }
@@ -231,6 +234,7 @@ impl TextureMonitorObserver {
             committed_chunks: BTreeMap::new(),
             committed_durable_sequences: BTreeSet::new(),
             dropped_preview_count: 0,
+            delivered_preview_count: 0,
             rejected_step_count: 0,
             gaps: Vec::new(),
         })
@@ -356,12 +360,18 @@ impl TextureMonitorObserver {
         }
 
         let every_s = self.config.monitor.every_s;
-        if source_time_s + TEXTURE_SCHEDULE_TIME_TOLERANCE_S < self.next_due_time_s {
+        if !source_time_s.is_finite() || source_time_s < 0.0
+            || self.last_sampled_time_s.is_some_and(|last| source_time_s < last)
+        {
+            return Err(TextureObserverError::InvalidSourceTime);
+        }
+        let tolerance = TEXTURE_SCHEDULE_TIME_TOLERANCE_S.min(every_s * 1.0e-6);
+        if source_time_s + tolerance < self.next_due_time_s {
             return Ok(TextureObserveOutcome::NotDue);
         }
         if self
             .last_sampled_time_s
-            .is_some_and(|last| (source_time_s - last).abs() <= TEXTURE_SCHEDULE_TIME_TOLERANCE_S)
+            .is_some_and(|last| (source_time_s - last).abs() <= tolerance)
         {
             return Ok(TextureObserveOutcome::NotDue);
         }
@@ -369,9 +379,15 @@ impl TextureMonitorObserver {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         self.last_sampled_time_s = Some(source_time_s);
-        while self.next_due_time_s <= source_time_s + TEXTURE_SCHEDULE_TIME_TOLERANCE_S {
-            self.next_due_time_s += every_s;
-        }
+        // A solver may jump across many sampling periods. Advance directly
+        // to the next grid point without iterating over missed periods.
+        let periods = ((source_time_s + tolerance - self.next_due_time_s) / every_s).floor().max(0.0) + 1.0;
+        let next_due = self.next_due_time_s + periods * every_s;
+        self.next_due_time_s = if next_due.is_finite() && next_due > source_time_s + tolerance {
+            next_due
+        } else {
+            f64::INFINITY
+        };
         self.planned_sequences.push((sequence, source_time_s));
 
         if let TextureObserverHealth::Faulted { reason } = &self.health {
@@ -494,6 +510,9 @@ impl TextureMonitorObserver {
     pub fn pop_next_queued_frame(&mut self) -> Option<TextureFrameCapture> {
         let frame = self.queued_frames.pop_front()?;
         self.queued_bytes = self.queued_bytes.saturating_sub(frame.payload_bytes);
+        if self.config.monitor.storage_policy == TextureStoragePolicyIR::Preview {
+            self.delivered_preview_count += 1;
+        }
         Some(frame)
     }
 
@@ -556,8 +575,8 @@ impl TextureMonitorObserver {
         let (recorded_sample_count, missing_durable_sequences, is_complete) =
             match self.config.monitor.storage_policy {
                 TextureStoragePolicyIR::Preview => {
-                    let count = self.queued_frames.len() as u64;
-                    let complete = self.dropped_preview_count == 0 && self.gaps.is_empty();
+                    let count = self.delivered_preview_count;
+                    let complete = count == planned_sample_count && self.dropped_preview_count == 0 && self.gaps.is_empty();
                     (count, Vec::new(), complete)
                 }
                 TextureStoragePolicyIR::Tracks => {

@@ -323,7 +323,7 @@ fn validate_historical_terminal_observation_annotation(
     Ok(())
 }
 
-fn validate_native_process_receipt_fields(process: &Value) -> Result<()> {
+fn validate_native_process_receipt_fields(process: &Value, old_api: &str) -> Result<()> {
     let mut expected = [
         "schema", "state", "api_pid", "api_exit_code", "accepted_store",
         "bootstrap", "qualification", "service_owner", "terminal_service_owner",
@@ -343,6 +343,15 @@ fn validate_native_process_receipt_fields(process: &Value) -> Result<()> {
             ]);
         }
         _ => bail!("historical recovery annotations are incomplete"),
+    }
+    // Older drained receipts omit this identity. If recorded it must bind the preflight.
+    if process.get("api_instance_id").is_some() {
+        equal(process, "api_instance_id", old_api)?;
+        validate_api_instance_id(old_api, "historical process API")?;
+        if old_api == "00000000-0000-0000-0000-000000000000" {
+            bail!("historical process API identity is nil");
+        }
+        expected.insert("api_instance_id".to_string());
     }
     if process.get("terminal_observation").is_some() {
         expected.insert("terminal_observation".to_string());
@@ -533,7 +542,7 @@ fn restore(
         _ => bail!("historical recovery annotations are incomplete"),
     }
     let historical_terminal_observation = process.get("terminal_observation");
-    validate_native_process_receipt_fields(process)?;
+    validate_native_process_receipt_fields(process, old_api)?;
     equal(process, "schema", "fullmag.docker-process-tree.v1")?;
     equal(process, "state", "drained")?;
     equal(process, "accepted_store", "/state/runs/docker-all/session-store")?;
@@ -994,27 +1003,38 @@ mod tests {
             "service_owner": {},
             "terminal_service_owner": {},
         });
-        assert!(validate_native_process_receipt_fields(&base).is_ok());
+        assert!(validate_native_process_receipt_fields(&base, HISTORICAL_API_ID).is_ok());
+        let mut identified = base.clone();
+        identified["api_instance_id"] = json!(HISTORICAL_API_ID);
+        assert!(validate_native_process_receipt_fields(&identified, HISTORICAL_API_ID).is_ok());
+        let other_id = "12345678-1234-4234-8234-123456789abd";
+        assert!(validate_native_process_receipt_fields(&identified, other_id).is_err());
+        for id in ["00000000-0000-0000-0000-000000000000", "invalid", "12345678-1234-4234-8234-123456789ABC"] {
+            identified["api_instance_id"] = json!(id);
+            assert!(validate_native_process_receipt_fields(&identified, id).is_err());
+        }
+        identified["api_instance_id"] = Value::Null;
+        assert!(validate_native_process_receipt_fields(&identified, HISTORICAL_API_ID).is_err());
 
         let mut annotation_only = base.clone();
         annotation_only["terminal_observation"] = json!({});
-        assert!(validate_native_process_receipt_fields(&annotation_only).is_ok());
+        assert!(validate_native_process_receipt_fields(&annotation_only, HISTORICAL_API_ID).is_ok());
 
         let mut with_recovery = base.clone();
         with_recovery["container_recovery"] = json!({});
         with_recovery["container_recovery_authorization"] = json!({});
-        assert!(validate_native_process_receipt_fields(&with_recovery).is_ok());
+        assert!(validate_native_process_receipt_fields(&with_recovery, HISTORICAL_API_ID).is_ok());
 
         with_recovery["terminal_observation"] = json!({});
-        assert!(validate_native_process_receipt_fields(&with_recovery).is_ok());
+        assert!(validate_native_process_receipt_fields(&with_recovery, HISTORICAL_API_ID).is_ok());
 
         let mut partial_recovery = base.clone();
         partial_recovery["container_recovery"] = json!({});
-        assert!(validate_native_process_receipt_fields(&partial_recovery).is_err());
+        assert!(validate_native_process_receipt_fields(&partial_recovery, HISTORICAL_API_ID).is_err());
 
         let mut unknown = base;
         unknown["unrecognized"] = json!(true);
-        assert!(validate_native_process_receipt_fields(&unknown).is_err());
+        assert!(validate_native_process_receipt_fields(&unknown, HISTORICAL_API_ID).is_err());
     }
 
     #[test]

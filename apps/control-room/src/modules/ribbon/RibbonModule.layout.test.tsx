@@ -9,6 +9,8 @@ import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { LayoutController } from "@/kernel/layout/LayoutController";
+import { workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
+import { readWorkspaceLocation } from "@/kernel/layout/workspaceLocation";
 import {
   findElement,
   findElements,
@@ -584,6 +586,20 @@ describe("RibbonModule layout-driven active actions", () => {
       expect(contextTab.getAttribute("data-contextual")).toBe("true");
       expect(contextTab.getAttribute("aria-selected")).toBe("true");
       expect(contextTab.textContent?.trim()).toBe("FMR & Resonance");
+      const nav = workspaceNavigation(kernel);
+      await act(async () => { resultsTab.click(); });
+      expect(contextTab.getAttribute("aria-selected")).toBe("false");
+      const moduleId = nav.getSnapshot().ribbonBaseFor;
+      expect(moduleId).toBeTruthy();
+      await act(async () => { contextTab.click(); });
+      expect(nav.getSnapshot().ribbonBaseFor).toBeNull();
+      expect(contextTab.getAttribute("aria-selected")).toBe("true");
+      const target = readWorkspaceLocation("/session/A~disk/analyze", "?context=results&ribbonBaseFor=" + moduleId);
+      await act(async () => {
+        nav.restore("A", target);
+        nav.finishExplorer(nav.getSnapshot().restore!.id, target.explorer);
+      });
+      expect(resultsTab.getAttribute("aria-selected")).toBe("true");
     } finally {
       analysisContextStore.reset();
       await act(async () => root.unmount());

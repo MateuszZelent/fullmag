@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { MeshObjectConfigResource } from "@/kernel/api/apiTypes";
+import { shellExtent, shellZones } from "@/shared/domain/mesh/woodpileShell";
 
 import {
   buildObjectMeshPolicyReplaceRequest,
@@ -11,6 +12,7 @@ import {
   draftKeyForObjectMeshPolicyResource,
   formatObjectMeshPolicyConfig,
   objectMeshPolicyDraftDirty,
+  objectMeshPolicyJsonError,
   updateObjectMeshPolicyDraft,
   resolveObjectMeshTopologyCapabilities,
   validateObjectMeshTopologyCapabilities,
@@ -26,6 +28,68 @@ function objectMeshPolicyDraft(
 }
 
 describe("ObjectMeshPolicyPanelModel", () => {
+  const shell = {
+    kind: "woodpile_shell",
+    params: {
+      cap_start: 1.9e-6, cap_maximum_element_size: 78e-9, transition_distance: 160e-9,
+      grading_half_size: [2155e-9, 2155e-9, 1616e-9], interface_tolerance: 4e-9,
+    },
+  };
+  const sizes = { minimum_element_size: "2.5e-8", maximum_element_size: "1e-7" };
+  it.each([
+    [{ splits: 0, outside_xy: 2e-6 }, "splits"],
+    [{ splits: 1.5, outside_xy: 2e-6 }, "splits"],
+    [{ splits: 1, outside_xy: 0 }, "outside_xy"],
+    [{ splits: 1, bounds: [[2, 0, 0], [1, 0, 0]] }, "bounds"],
+    [{ splits: 1, outside_xy: 2e-6, bounds: [[0, 0, 0], [1, 0, 0]] }, "exactly one"],
+    [{ splits: 1, outside_xy: 2e-6, priority_ramp: [2, 1] }, "priority_ramp"],
+    [{ splits: 1, outside_xy: 2e-6, new_option: 1 }, "new_option"],
+  ])("rejects an invalid shell region in the same JSON and Apply path (%j)", (params, error) => {
+    const configText = JSON.stringify({ ...sizes, operations: [shell, { kind: "refine_region", params }] });
+    const draft = objectMeshPolicyDraft({ present: true, configText });
+    expect(buildObjectMeshPolicyReplaceRequest(draft)).toMatchObject({ error: expect.stringContaining(error) });
+  });
+
+  it("reads transformed layers in a Difference and clips the preview to the actual extents", () => {
+    const rod = { geometry_kind: "Woodpile", geometry_params: {
+      layers: 1, rods_per_layer: 1, radius: 155e-9, half_height: 380e-9, pitch: 1e-6, length: 2e-6,
+    } };
+    const stack = { geometry_kind: "Union", geometry_params: {
+      a: { geometry_kind: "Translate", geometry_params: { base: rod, by: [2e-6, 0, 0] } },
+      b: { geometry_kind: "Transform", geometry_params: { child: rod, translation: [2e-6, 0, 350e-9],
+        rotation_quat: [0, 0, Math.SQRT1_2, Math.SQRT1_2] } },
+    } };
+    const box = shellExtent({ geometry_kind: "Difference", geometry_params: { base: stack, tool: stack } });
+    expect(box).toBeTruthy();
+    const zones = shellZones({ profile: { ...shell.params, grading_half_size: [3e-6, 1e-6, 1e-6] },
+      regions: [{ outside_xy: 2e-6, splits: 2 }] }, box!, 1);
+    expect(zones.boxes).toHaveLength(1);
+    expect(zones.boxes[0].center[0]).toBeCloseTo(2.5e-6, 15);
+    expect(zones.boxes[0].center[2]).toBeCloseTo(175e-9, 15);
+    expect(zones.boxes[0].size[0]).toBeCloseTo(1e-6, 15);
+  });
+
+  it("preserves a shell override on an inherited policy without injecting mesh defaults", () => {
+    const configText = JSON.stringify({ ...sizes, mode: "custom", operations: [shell] });
+    const draft = objectMeshPolicyDraft({ present: true, configText });
+    expect(JSON.parse(draft.configText)).toEqual(JSON.parse(configText));
+    expect(buildObjectMeshPolicyReplaceRequest(draft)).toMatchObject({ request: { config: JSON.parse(configText) } });
+  });
+
+  it("guards shell limits, shape and sequence without intercepting legacy operations", () => {
+    const issue = (operations: unknown[], options = {}) =>
+      objectMeshPolicyJsonError(JSON.stringify({ ...sizes, operations, ...options }));
+    expect(issue([{ kind: "refine" }])).toBeNull();
+    expect(issue([shell])).toBeNull();
+    expect(issue([shell, shell])).toContain("refine_region");
+    expect(issue([{ kind: "refine_region" }])).toContain("woodpile_shell");
+    expect(issue([{ ...shell, enabled: false }])).toContain("enabled");
+    expect(issue([{ ...shell, params: { ...shell.params, grading_half_size: [1, 2] } }])).toContain("grading_half_size");
+    expect(issue([shell], { maximum_element_size: "4e-8" })).toContain("cap_maximum_element_size");
+    expect(issue([shell], { size_fields: [{ kind: "Box" }] })).toContain("size_fields");
+    expect(issue([shell], { growth_rate: "", size_fields: [], build_requested: false })).toBeNull();
+  });
+
   it("enables exact layered prism only when every canonical capability is executable", () => {
     const enabled = resolveObjectMeshTopologyCapabilities({
       mesh_capabilities: {
@@ -476,11 +540,44 @@ describe("ObjectMeshPolicyPanelModel", () => {
           sweep_direction: "auto",
           sweep_face_meshing: "triangular",
           through_thickness_distribution: "fixed",
-          through_thickness_element_ratio: 1,
+          through_thickness_element_ratio: 2,
           through_thickness_elements: 3,
-          through_thickness_symmetric: false,
+          through_thickness_symmetric: true,
           topology: "prismatic",
           transition_policy: "pyramid_to_tetrahedra",
+        },
+      },
+    });
+
+    const hexResult = buildObjectMeshPolicyReplaceRequest(objectMeshPolicyDraft({
+      configText: "{}",
+      exactLayerCount: "false",
+      meshStrategy: "swept_hex",
+      order: "2",
+      present: true,
+      sweepFaceMeshing: "triangular",
+      throughThicknessDistribution: "exponential",
+      throughThicknessElementRatio: "1.5",
+      throughThicknessElements: "2",
+      throughThicknessSymmetric: "true",
+      topology: "tetrahedral",
+      transitionPolicy: "reject",
+    }));
+    expect(hexResult).toMatchObject({
+      request: {
+        config: {
+          element_family: "hex",
+          exact_layer_count: true,
+          mesh_strategy: "swept_hex",
+          order: 1,
+          sweep_direction: "auto",
+          sweep_face_meshing: "quadrilateral",
+          through_thickness_distribution: "exponential",
+          through_thickness_element_ratio: 1.5,
+          through_thickness_elements: 2,
+          through_thickness_symmetric: true,
+          topology: "hexahedral",
+          transition_policy: "pure_hex",
         },
       },
     });
@@ -1181,4 +1278,186 @@ it("drops legacy hmax, hmin, and growth_rate aliases when replacing maximum_elem
   expect(cfg).not.toHaveProperty("hmax");
   expect(cfg).not.toHaveProperty("hmin");
   expect(cfg).not.toHaveProperty("growth_rate");
+});
+
+describe("mixed topologies, swept_hex, P2, and boundary-layer validation (remediation)", () => {
+  it("unlocks swept_prism and swept_hex when capabilities advertise implemented status", () => {
+    const capabilities = resolveObjectMeshTopologyCapabilities({
+      mesh_capabilities: {
+        "mesh.topology.mixed_p1": { status: "implemented" },
+        "mesh.swept.prism": { status: "implemented" },
+        "mesh.transition.pyramid_tet": { status: "implemented" },
+        "mesh.exact_layer_count": {
+          status: "implemented",
+          supported_layer_counts: [1, 2, 3],
+        },
+        "mesh.swept.hex": {
+          status: "implemented",
+          supported_layer_counts: [1, 2, 3],
+        },
+      },
+    });
+
+    expect(capabilities.layeredPrism.enabled).toBe(true);
+    expect(capabilities.layeredPrism.supportedLayerCounts).toEqual([1, 2, 3]);
+    expect(capabilities.sweptHex.enabled).toBe(true);
+    expect(capabilities.sweptHex.supportedLayerCounts).toEqual([1, 2, 3]);
+  });
+
+  it("serializes supported mesh strategies and rejects quadratic connectivity", () => {
+    const thinFilm = buildObjectMeshPolicyReplaceRequest(
+      objectMeshPolicyDraft({
+        configText: "{}",
+        meshStrategy: "thin_film_tetrahedral",
+        present: true,
+        throughThicknessElements: "3",
+      }),
+    );
+    expect(thinFilm).toMatchObject({
+      request: {
+        config: {
+          mesh_strategy: "thin_film_tetrahedral",
+          through_thickness_elements: 3,
+        },
+      },
+    });
+    if ("request" in thinFilm && thinFilm.request.config) {
+      expect(thinFilm.request.config).not.toHaveProperty("topology");
+      expect(thinFilm.request.config).not.toHaveProperty("element_family");
+    }
+
+    const sweptPrism = buildObjectMeshPolicyReplaceRequest(
+      objectMeshPolicyDraft({
+        configText: "{}",
+        meshStrategy: "swept_prism",
+        present: true,
+        sweepDirection: "z",
+        throughThicknessDistribution: "exponential",
+        throughThicknessElementRatio: "1.5",
+        throughThicknessElements: "2",
+        throughThicknessSymmetric: "true",
+        transitionPolicy: "pure_prism",
+      }),
+    );
+    expect(sweptPrism).toMatchObject({
+      request: {
+        config: {
+          mesh_strategy: "swept_prism",
+          topology: "prismatic",
+          element_family: "prism",
+          sweep_direction: "z",
+          sweep_face_meshing: "triangular",
+          through_thickness_distribution: "fixed",
+          through_thickness_element_ratio: 1.5,
+          through_thickness_elements: 2,
+          through_thickness_symmetric: true,
+          transition_policy: "pure_prism",
+          exact_layer_count: true,
+          order: 1,
+        },
+      },
+    });
+
+    const sweptHex = buildObjectMeshPolicyReplaceRequest(
+      objectMeshPolicyDraft({
+        configText: "{}",
+        meshStrategy: "swept_hex",
+        present: true,
+        sweepDirection: "z",
+        throughThicknessDistribution: "linear",
+        throughThicknessElementRatio: "1.2",
+        throughThicknessElements: "2",
+        throughThicknessSymmetric: "false",
+        transitionPolicy: "pure_hex",
+      }),
+    );
+    expect(sweptHex).toMatchObject({
+      request: {
+        config: {
+          mesh_strategy: "swept_hex",
+          topology: "hexahedral",
+          element_family: "hex",
+          sweep_direction: "z",
+          sweep_face_meshing: "quadrilateral",
+          through_thickness_distribution: "linear",
+          through_thickness_element_ratio: 1.2,
+          through_thickness_elements: 2,
+          through_thickness_symmetric: false,
+          transition_policy: "pure_hex",
+          exact_layer_count: true,
+          order: 1,
+        },
+      },
+    });
+
+    const p2 = buildObjectMeshPolicyReplaceRequest(
+      objectMeshPolicyDraft({
+        configText: "{}",
+        meshStrategy: "free_tetrahedral",
+        order: "2",
+        present: true,
+      }),
+    );
+    expect(p2).toMatchObject({
+      error: expect.stringMatching(/connectivity order must be 1/i),
+    });
+  });
+
+  it("validates swept_hex against capability matrix", () => {
+    const unsupported = resolveObjectMeshTopologyCapabilities(null);
+    const hexDraft = objectMeshPolicyDraft({
+      configText: "{}",
+      meshStrategy: "swept_hex",
+      present: true,
+      throughThicknessElements: "2",
+    });
+    expect(validateObjectMeshTopologyCapabilities(hexDraft, unsupported)).toMatch(/swept hex/i);
+
+    const supported = resolveObjectMeshTopologyCapabilities({
+      mesh_capabilities: {
+        "mesh.swept.hex": {
+          status: "implemented",
+          supported_layer_counts: [1, 2, 3],
+        },
+      },
+    });
+    expect(validateObjectMeshTopologyCapabilities(hexDraft, supported)).toBeNull();
+  });
+
+  it("rejects the quadratic-connectivity optimizer for P1 meshes", () => {
+    const result = buildObjectMeshPolicyReplaceRequest(objectMeshPolicyDraft({
+      configText: "{}",
+      optimize: "HighOrder",
+      present: true,
+    }));
+    expect(result).toMatchObject({ error: expect.stringMatching(/HighOrder requires quadratic connectivity/i) });
+  });
+
+  it.each([
+    { boundaryLayerCount: "3" },
+    { boundaryLayerThickness: "4e-9" },
+  ])("requires both boundary-layer count and thickness: %s", (partial) => {
+    const result = buildObjectMeshPolicyReplaceRequest(objectMeshPolicyDraft({
+      configText: "{}",
+      present: true,
+      boundaryLayerTargetSurfaceTags: "1",
+      ...partial,
+    }));
+    expect(result).toMatchObject({ error: expect.stringMatching(/count and thickness/i) });
+  });
+
+  it("rejects boundaryLayerCount or boundaryLayerThickness without target tags or selectors", () => {
+    const missingTargets = buildObjectMeshPolicyReplaceRequest(
+      objectMeshPolicyDraft({
+        boundaryLayerCount: "3",
+        boundaryLayerThickness: "4e-9",
+        configText: "{}",
+        present: true,
+      }),
+    );
+    expect(missingTargets).toHaveProperty("error");
+    if ("error" in missingTargets) {
+      expect(missingTargets.error).toMatch(/target surface\/curve tag or selector/i);
+    }
+  });
 });

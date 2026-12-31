@@ -29,7 +29,7 @@ type ResizablePanelGroupProps = Omit<
   panelIds?: readonly string[];
 };
 
-function readStoredPanelLayout(
+export function readStoredPanelLayout(
   autoSaveId: string | undefined,
   panelCount: number | undefined,
   targetPanelIds?: readonly string[],

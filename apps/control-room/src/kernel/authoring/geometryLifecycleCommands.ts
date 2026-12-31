@@ -94,7 +94,9 @@ export const primitiveDraftOverlayStore = new PrimitiveDraftOverlayStore();
 export interface MeshCommandTerminalOptions {
   baseMeshRevision?: number | null;
   allowSameMeshRevision?: boolean;
+  confirmSameMeshRevision?: (detail: CommandDetailResource, revision: number) => Promise<boolean>;
   pollDelaysMs?: readonly number[];
+  isCurrentSessionScope?: () => boolean;
   requestOptions?: RequestOptions;
 }
 
@@ -110,7 +112,12 @@ export type MeshCommandTerminalResult = {
   | {
       detail: CommandDetailResource;
       observation?: never;
-      status: "completed" | "failed" | "cancelled";
+      status: "completed" | "failed";
+    }
+  | {
+      detail: CommandDetailResource | null;
+      observation?: never;
+      status: "cancelled";
     }
   | {
       detail: CommandDetailResource | null;
@@ -136,7 +143,24 @@ const DEFAULT_MESH_COMMAND_POLL_DELAYS_MS: readonly number[] = [
 ];
 
 function commandStatus(detail: CommandDetailResource): string {
-  return (detail.status || detail.completion_status || "").toLowerCase();
+  const lifecycle = detail.status?.toLowerCase();
+  const outcome = detail.completion_status?.toLowerCase();
+  // A cancelled mesh build is a completed command with a cancelled outcome.
+  if (lifecycle === "completed" && (outcome === "cancelled" || outcome === "failed")) return outcome;
+  return lifecycle || outcome || "";
+}
+
+function waitForMeshPoll(delay: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, delay);
+    signal?.addEventListener("abort", finish, { once: true });
+  });
 }
 
 function publishedMeshRevision(
@@ -167,32 +191,54 @@ export async function awaitMeshCommandTerminal(
   commandId: string,
   options: MeshCommandTerminalOptions = {},
 ): Promise<MeshCommandTerminalResult> {
-  const delays = options.pollDelaysMs ?? DEFAULT_MESH_COMMAND_POLL_DELAYS_MS;
+  const schedule = (options.pollDelaysMs ?? DEFAULT_MESH_COMMAND_POLL_DELAYS_MS).values();
   let lastDetail: CommandDetailResource | null = null;
 
-  for (const delay of delays) {
-    if (delay > 0) {
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, delay);
-      });
-    }
-
+  // A long build can outlive the initial polling schedule. Only a live,
+  // session-owned observer may continue. Explicit budgets (including a
+  // single reconciliation read) and disconnected observations stay finite.
+  for (;;) {
+    const scheduled = schedule.next();
+    if (scheduled.done && (
+      options.pollDelaysMs !== undefined ||
+      !options.isCurrentSessionScope ||
+      !lastDetail ||
+      !["queued", "accepted", "dispatched", "running"].includes(commandStatus(lastDetail))
+    )) break;
+    const delay = scheduled.done ? 10_000 : scheduled.value;
+    const signal = options.requestOptions?.signal;
+    if (delay > 0) await waitForMeshPoll(delay, signal);
+    if (signal?.aborted || options.isCurrentSessionScope?.() === false) break;
     let detail: CommandDetailResource;
     try {
       detail = options.requestOptions
         ? await api.detail(commandId, options.requestOptions)
         : await api.detail(commandId);
     } catch (error) {
+      const statusCode =
+        error && typeof error === "object" && "status" in error
+          ? (error as { status?: unknown }).status
+          : null;
+      if (statusCode === 404) {
+        return {
+          commandId,
+          detail: lastDetail,
+          message: "Mesh command is no longer available. Its outcome is unconfirmed; check command history before starting another build.",
+          observation: "publication-unconfirmed",
+          status: "pending",
+        };
+      }
       return {
         commandId,
         detail: lastDetail,
         message: error instanceof Error
-          ? `Mesh command observation disconnected: ${error.message}. The build outcome is unknown.`
-          : "Mesh command observation disconnected. The build outcome is unknown.",
+          ? `Mesh command observation disconnected: ${error.message}. The build outcome has not been confirmed yet.`
+          : "Mesh command observation disconnected. The build outcome has not been confirmed yet.",
         observation: "disconnected",
         status: "pending",
       };
     }
+    if (signal?.aborted || options.isCurrentSessionScope?.() === false) break;
     if (detail.command_id !== commandId) {
       return {
         commandId,
@@ -227,7 +273,8 @@ export async function awaitMeshCommandTerminal(
     if (
       meshRevision == null ||
       (baseMeshRevision != null && (meshRevision < baseMeshRevision ||
-        (meshRevision === baseMeshRevision && !options.allowSameMeshRevision)))
+        (meshRevision === baseMeshRevision && !options.allowSameMeshRevision &&
+          !(await options.confirmSameMeshRevision?.(detail, meshRevision)))))
     ) {
       return {
         commandId,
@@ -238,6 +285,7 @@ export async function awaitMeshCommandTerminal(
         status: "pending",
       };
     }
+    if (signal?.aborted || options.isCurrentSessionScope?.() === false) break;
     return { commandId, detail, status: "completed" };
   }
 

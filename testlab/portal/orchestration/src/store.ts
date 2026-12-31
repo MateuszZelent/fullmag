@@ -18,6 +18,8 @@ import { DatabaseSync } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import {
+  DEFAULT_ARTIFACT_INDEX_BYTES,
+  DEFAULT_ARTIFACT_INDEX_ENTRIES,
   expectedEntrypointForMode,
   hasEnergyRatioAssertion,
   hasOracleParityAssertions,
@@ -21721,6 +21723,12 @@ export class TestLabStore {
 
       const jobId = String(candidate.job_id);
       const lane = String(candidate.lane) as ProvisionJobLane;
+      // Requests queued by a previous hub release may still be pending.
+      // Refuse them atomically before an older worker can acquire a lease.
+      if (lane === "cleanup" && String(mapProvisionJobRow(candidate).payload?.action ?? "").trim() === "cleanup_build_cache") {
+        this.cancelProvisionJob(jobId, "CLEANUP_BLOCKED", "Retencją pakietów zarządza launcher Fullmaga.");
+        return null;
+      }
       const now = nowIso();
       const ttlS = explicitTtlS ?? defaultProvisionLeaseTtlSeconds(lane);
       const leaseExpiresAt = new Date(Date.parse(now) + ttlS * 1000).toISOString();
@@ -22489,11 +22497,11 @@ export class TestLabStore {
     const maxBuiltVersions =
       typeof raw.max_built_versions === "number" && Number.isFinite(raw.max_built_versions)
         ? Math.max(1, Math.min(32, Math.trunc(raw.max_built_versions)))
-        : 3;
+        : DEFAULT_ARTIFACT_INDEX_ENTRIES;
     const maxBuiltBytes =
       typeof raw.max_built_bytes === "number" && Number.isFinite(raw.max_built_bytes) && raw.max_built_bytes >= 0
         ? Math.trunc(raw.max_built_bytes)
-        : 24 * 1024 ** 3;
+        : DEFAULT_ARTIFACT_INDEX_BYTES;
     const freeDiskBytes =
       typeof raw.free_disk_bytes === "number" && Number.isFinite(raw.free_disk_bytes) && raw.free_disk_bytes >= 0
         ? Math.trunc(raw.free_disk_bytes)

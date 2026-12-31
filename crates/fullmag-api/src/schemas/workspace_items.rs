@@ -201,12 +201,14 @@ pub enum WorkspaceRootsSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WorkspaceRoots {
+    pub revision: String,
     pub roots: Vec<WorkspaceRoot>,
     pub source: WorkspaceRootsSource,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct WorkspaceRootsRequest {
+    pub expected_revision: String,
     pub roots: Vec<WorkspaceRoot>,
 }
 

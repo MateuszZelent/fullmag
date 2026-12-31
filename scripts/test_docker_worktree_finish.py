@@ -18,7 +18,7 @@ import fullmag_storage as storage
 
 
 class WorktreeFinishTests(unittest.TestCase):
-    def _namespace_helper(self, root, operation, *, fault=None):
+    def _namespace_helper(self, root, operation, *, fault=None, preflight=False):
         image = 'sha256:' + 'd' * 64
         project = 'fullmag-worktree-sample'
         volume = finish.shared.shared_volume_names('project')[finish.shared.PACKAGE_ROLE]
@@ -36,8 +36,11 @@ class WorktreeFinishTests(unittest.TestCase):
         (checkout / 'backend_shared_store.py').write_text('VALID = True\n')
         (checkout / 'backend_group_retirement.py').write_text(
             'from backend_shared_store import VALID\n'
-            'def retire(root, keys, volume, archive):\n'
-            '    assert VALID\n'
+            'SCHEMA = "fullmag.shared-group-retirement.v2"\n'
+            'class GroupPreflightBusy(Exception): pass\n'
+            'class GroupPreflightRejected(Exception): pass\n'
+            'def retire(root, keys, volume, archive, *, plan_sha256):\n'
+            '    assert VALID and plan_sha256 == "9" * 64\n'
             '    (archive / "called").touch()\n'
             '    return {"state":"succeeded","unit_keys":keys}\n'
         )
@@ -48,11 +51,16 @@ class WorktreeFinishTests(unittest.TestCase):
             (packaged / 'backend_shared_store.py').write_text('raise AssertionError("imported stale helper")')
         if fault == 'missing':
             (packaged / 'backend_group_retirement.py').unlink()
-        if fault in ('late', 'late-78'):
+        operation["receipt"] = {"inputs": {"plan_sha256": "9" * 64}}
+        if fault in ('late', 'late-78', 'busy', 'candidate'):
             for directory in (packaged, checkout):
                 with (directory / 'backend_group_retirement.py').open('a') as source:
                     error = 'SystemExit(78)' if fault == 'late-78' else 'PermissionError("inside retirement")'
-                    source.write('def retire(*args): raise ' + error + '\n')
+                    if fault == "busy":
+                        error = "GroupPreflightBusy()"
+                    if fault == "candidate":
+                        error = "GroupPreflightRejected()"
+                    source.write('def retire(*args, **kwargs): raise ' + error + '\n')
 
         def launch(args, **kwargs):
             self.assertNotIn('--volume', args)
@@ -65,10 +73,14 @@ class WorktreeFinishTests(unittest.TestCase):
             index = command.index('-c') + 1
             command[index] = command[index].replace('/opt/fullmag', packaged.as_posix()).replace(
                 '/control/cache-retirement/group-intents', (root / 'intents').as_posix())
-            self.assertIn((root / 'intents').as_posix(), command[index])
-            # Reproduce Windows text translation on every test runner. The refusal
+            if preflight:
+                self.assertNotIn((root / 'intents').as_posix(), command[index])
+                self.assertNotIn("--mount", args)
+            else:
+                self.assertIn((root / 'intents').as_posix(), command[index])
+            # Reproduce Windows text translation on every test runner. The helper
             # handshake is a byte protocol, including its single LF terminator.
-            if fault in ('missing', 'mismatch'):
+            if preflight or fault in ('missing', 'mismatch'):
                 command[index] = "import sys; sys.stdout.reconfigure(newline='\\r\\n')\n" + command[index]
             return subprocess.run([sys.executable, *command[1:]], capture_output=True, check=False)
 
@@ -82,9 +94,29 @@ class WorktreeFinishTests(unittest.TestCase):
         with patch.object(finish, 'docker_capture', side_effect=observed), \
                 patch.object(finish, 'BuildControl', return_value=guest) as probe, \
                 patch.object(finish, 'bounded_capture', side_effect=launch):
+            if preflight:
+                import docker_cache_retirement as retirement
+                with patch.object(retirement, "current_engine", return_value=SimpleNamespace(
+                        recheck=lambda: None, to_record=lambda: {})):
+                    retirement._bind_plan(operation, current)
+                return operation
             result = finish._retire_groups(current, root, 'project', ['a' * 64], operation)
             probe.assert_called_once_with(current.identity, image)
             return result
+
+    def test_preflight_validates_installed_modules_without_storage_before_binding_plan(self):
+        for fault in ("missing", "mismatch", None):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                plan = dict(source_root=folder, namespaces_pending=True)
+                if fault:
+                    with self.assertRaisesRegex(control.BuildControlError, "preflight"):
+                        self._namespace_helper(root, plan, fault=fault, preflight=True)
+                    self.assertNotIn("retirement_helper", plan)
+                else:
+                    self._namespace_helper(root, plan, preflight=True)
+                    self.assertEqual(plan["retirement_helper"]["image_id"], "sha256:" + 64 * "d")
+                self.assertFalse((root / "intents").exists())
 
     def test_namespace_uses_matching_image_modules_without_mounting_checkout(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -108,6 +140,29 @@ class WorktreeFinishTests(unittest.TestCase):
                 self.assertEqual(isinstance(raised.exception, control.ControlOutcomeUnknown), late)
                 self.assertEqual(operation['daemon_pending'], late)
                 self.assertEqual((root / 'intents').exists(), late)
+
+    def test_candidate_refusal_ends_the_helper_without_unknown_outcome(self):
+        with tempfile.TemporaryDirectory() as folder:
+            operation = {"daemon_pending": True}
+            with self.assertRaisesRegex(control.BuildControlError, "preflight rejected"):
+                self._namespace_helper(Path(folder), operation, fault="candidate")
+            self.assertFalse(operation["daemon_pending"])
+            result = operation["receipt"]["group_preflight"]
+            self.assertEqual(result["reason"], "inventory-rejected")
+            self.assertEqual(result["plan_sha256"], "9" * 64)
+            self.assertEqual(list((Path(folder) / "intents").iterdir()), [])
+
+    def test_guest_lock_refusal_is_a_structured_confirmed_preflight_result(self):
+        with tempfile.TemporaryDirectory() as folder:
+            operation = {"daemon_pending": True}
+            with self.assertRaisesRegex(control.BuildControlError, "busy"):
+                self._namespace_helper(Path(folder), operation, fault="busy")
+            self.assertFalse(operation["daemon_pending"])
+            result = operation["receipt"]["group_preflight"]
+            self.assertEqual(result["reason"], "store-busy")
+            self.assertEqual(result["plan_sha256"], "9" * 64)
+            self.assertEqual(len(result["helper_source_sha256"]), 2)
+            self.assertEqual(list((Path(folder) / "intents").iterdir()), [])
 
     def registry(self, root):
         index = root / 'index'
@@ -165,14 +220,55 @@ class WorktreeFinishTests(unittest.TestCase):
         with patch.object(finish, 'compose_project_identity', return_value=identity), \
                 patch.object(finish, 'toolchain_configuration', side_effect=AssertionError('legacy has no Compose')), \
                 patch.object(finish, '_exact_local_image_id', return_value=True, create=True), \
+                patch.object(finish, '_prune_worktree_images', return_value=[]), \
                 patch.object(finish, 'BuildControl', return_value=instance) as create, \
                 patch('docker_backend_volume_cache._safe_project_id', return_value='project'), \
-                patch('docker_cache_retirement.retire', return_value={'state': 'succeeded'}) as retire:
+                patch('docker_cache_retirement.retire', return_value={
+                    'state': 'succeeded', 'control_preservation': {
+                        'state': 'control_preserved', 'reason': 'control-and-ledger-require-independent-archive',
+                        'pin': {'control_volume': 'control'}, 'allocated_bytes': 456}}) as retire:
             result = finish.finish({}, 'task', 'owner', helper_image=image)
         create.assert_called_once_with(identity, image)
         self.assertEqual(retire.call_args.args[:4], (instance, {}, 'task', 'owner'))
         self.assertEqual(result['state'], 'succeeded')
         self.assertEqual(result['control_helper_image'], image)
+        self.assertTrue(result['control_preserved'])
+        self.assertFalse(result['retired_control_volume_removed'])
+        self.assertEqual(result['control_preservation']['allocated_bytes'], 456)
+
+    def test_preplan_resume_reaches_reconciliation_on_the_existing_control_only(self):
+        from unittest.mock import Mock
+        import docker_cache_retirement as retirement
+
+        identity = {"checkout_kind": "worktree", "source_root": "/existing"}
+        instance = Mock(project="fullmag-worktree-task", volume="control")
+        instance.read.return_value = None
+        resume = "1" * 32 + "@" + "2" * 64
+        with patch.object(finish, "compose_project_identity", return_value=identity), \
+                patch.object(finish, "control_helper_image", return_value="image"), \
+                patch.object(finish, "BuildControl", return_value=instance), \
+                patch.object(finish, "current_engine", return_value=Mock()), \
+                patch("bootstrap_docker_toolchain.control_volume_name", return_value="control"), \
+                patch.object(finish, "docker_capture", return_value=SimpleNamespace(stdout=b"control\n")), \
+                patch("docker_backend_volume_cache._safe_project_id", return_value="project"), \
+                patch.object(retirement, "retire", side_effect=retirement.CacheRetirementError("proof needed")) as check:
+            with self.assertRaisesRegex(retirement.CacheRetirementError, "proof needed"):
+                finish.finish({}, "task", "owner", resume=resume)
+        instance.prepare.assert_called_once_with(minimum_free_bytes=control.MIN_FREE_CONTROL_BYTES, existing_only=True)
+        self.assertEqual(check.call_args.kwargs["resume"], resume)
+
+    def test_recovery_never_creates_or_initializes_a_control_volume(self):
+        test = SimpleNamespace(volume="control", shared_labels={},
+                               space=lambda: {"available_bytes": control.MIN_FREE_CONTROL_BYTES})
+        for present in (False, True):
+            with self.subTest(present=present), patch.object(control, "docker_capture") as capture, \
+                    patch.object(control, "bounded_capture", side_effect=AssertionError("unexpected chmod")):
+                capture.return_value = SimpleNamespace(returncode=0 if present else 1,
+                    stdout=json.dumps([{"Name": "control", "Driver": "local"}]).encode())
+                with nullcontext() if present else self.assertRaises(control.BuildControlError):
+                    control.BuildControl.prepare(test, minimum_free_bytes=control.MIN_FREE_CONTROL_BYTES,
+                                                 existing_only=True)
+                capture.assert_called_once_with("volume", "inspect", "control", allow_failure=True)
 
     def test_explicit_helper_must_be_installed_immutable_image_before_prepare(self):
         for image, installed in [('latest', True), ('sha256:' + 'a' * 64, False)]:
@@ -233,8 +329,49 @@ class WorktreeFinishTests(unittest.TestCase):
             result = finish.finish({'worktree_id': 'frontend-only'}, 'task', 'owner')
         self.assertEqual(result['state'], 'succeeded')
         self.assertEqual(result['mode'], 'no-docker-state')
+        self.assertFalse(result['control_preserved'])
+        self.assertFalse(result['retired_control_volume_removed'])
+        self.assertEqual(result["control_preservation"]["state"], "absent")
+        self.assertEqual(result["control_preservation"]["allocated_bytes"], 0)
         self.assertEqual(result['compose_project'], 'fullmag-worktree-frontend-only')
         self.assertIsNone(result['receipt'])
+
+    def test_close_empty_group_also_reports_empty_detachment(self):
+        identity = {"checkout_kind": "worktree", "project_name": "fullmag-worktree-new",
+                    "worktree_id": "new", "source_root": "/worktrees/new"}
+        with patch.object(finish, "compose_project_identity", return_value=identity), \
+                patch.object(finish, "docker_capture", return_value=SimpleNamespace(stdout=b"")), \
+                patch.object(finish, "BuildControl") as create:
+            result = finish.finish({}, "task", "owner", close_stopped=True)
+        create.assert_not_called()
+        self.assertEqual(result["container_cleanup"], {
+            "compose_project": identity["project_name"], "removed_container_ids": [],
+            "removed_containers": [], "stopped_containers": [],
+        })
+
+    def test_no_docker_state_recognizes_non_compose_helper_labels(self):
+        identity = {"checkout_kind": "worktree", "project_name": "fullmag-worktree-new",
+                    "worktree_id": "new", "source_root": "/worktrees/new"}
+        for label in ("org.fullmag.compose.project=fullmag-worktree-new", "org.fullmag.source.worktree-id=new"):
+            def probe(*args):
+                found = args[:2] == ("ps", "-a") and "label=" + label in args
+                return SimpleNamespace(stdout=b"retained-helper\n" if found else b"")
+
+            with self.subTest(label=label), patch.object(finish, "docker_capture", side_effect=probe):
+                self.assertFalse(finish._has_no_docker_state(identity, {}, strict=True))
+
+    def test_no_docker_state_requires_independent_namespace_proof_before_prepare(self):
+        identity = {"checkout_kind": "worktree", "project_name": "fullmag-worktree-new",
+                    "worktree_id": "new", "source_root": "/worktrees/new"}
+        def probe(*args):
+            volumes = args[:2] == ("volume", "ls") and "--filter" not in args
+            return SimpleNamespace(stdout=b"fullmag-shared-packages-v1-abc\n" if volumes else b"")
+        with patch.object(finish, "compose_project_identity", return_value=identity), \
+                patch.object(finish, "docker_capture", side_effect=probe), \
+                patch.object(finish, "BuildControl") as create:
+            with self.assertRaisesRegex(control.BuildControlError, "namespace"):
+                finish.finish({}, "task", "owner")
+        create.assert_not_called()
 
     def test_no_docker_state_fails_closed_when_control_volume_or_probe_error_exists(self):
         identity = {
@@ -254,29 +391,16 @@ class WorktreeFinishTests(unittest.TestCase):
         with patch.object(finish, 'docker_capture', side_effect=has_vol_capture):
             self.assertFalse(finish._has_no_docker_state(identity, {'worktree_id': 'has-vol'}))
 
-    def test_prune_worktree_images_only_removes_exact_worktree_tags(self):
-        calls = []
-
-        def fake_capture(*args, **kwargs):
-            calls.append(args)
-            if args[:2] == ('image', 'ls'):
-                return SimpleNamespace(stdout=(
-                    'fullmag/fullmag-worktree-demo-base:sha-111\n'
-                    'fullmag/fullmag-worktree-demo-dev:latest\n'
-                    'fullmag/fullmag-worktree-other-base:sha-222\n'
-                    'fullmag/development-dev:inputs-333\n'
-                ))
-            return SimpleNamespace(stdout='')
-
-        with patch.object(finish, 'docker_capture', side_effect=fake_capture):
-            removed = finish._prune_worktree_images('fullmag-worktree-demo')
-            self.assertEqual(removed, [
-                'fullmag/fullmag-worktree-demo-base:sha-111',
-                'fullmag/fullmag-worktree-demo-dev:latest',
-            ])
-            self.assertEqual(finish._prune_worktree_images('fullmag-master'), [])
-        rm_calls = [c for c in calls if c[:2] == ('image', 'rm')]
-        self.assertEqual(len(rm_calls), 2)
+    def test_prune_worktree_images_refuses_prefix_lookalikes_and_unqualified_tags(self):
+        image = "a" * 64
+        listing = ("fullmag/fullmag-worktree-demo-base:sha-111\n"
+                   "fullmag/fullmag-worktree-demo-dev:latest\n"
+                   "fullmag/fullmag-worktree-demo-other-base:sha-" + image + "\n"
+                   "fullmag/development-dev:inputs-333\n")
+        with patch.object(finish, "docker_capture", return_value=SimpleNamespace(stdout=listing)) as capture:
+            self.assertEqual(finish._private_image_references("fullmag-worktree-demo"), [])
+        self.assertEqual(capture.call_count, 1)
+        self.assertEqual(capture.call_args.args[:2], ("image", "ls"))
 
     def test_cli_cleanup_ephemera_flag_validation(self):
         arguments = ['finish', '--task-id', 'task', '--owner', 'owner', '--purpose', 'finished',
@@ -295,13 +419,32 @@ class WorktreeFinishTests(unittest.TestCase):
                 self.assertEqual(storage.main(bad), 2)
                 resolve.assert_not_called()
 
-    def test_guest_maintenance_propagates_success_and_failure(self):
+    @patch.object(maintenance, "uuid4", return_value=SimpleNamespace(hex="a"*32))
+    def test_guest_partial_results_and_busy_exit_are_never_success(self, nonce):
+        for code, partial in ((0, True), (75, False), (75, True)):
+            proof = {"schema": "fullmag.package-maintenance.v1", "state": "succeeded",
+                     "shared_cache": {"state": "deferred-busy"}}
+            process = SimpleNamespace(stdout=io.BytesIO((json.dumps(proof).encode() if partial else b"busy") +
+                                                 ("\nFULLMAG_QA_EXIT=" + "a"*32 + f":{code}\n").encode()),
+                                      wait=lambda:code)
+            operation = {"receipt": {}, "logger": SimpleNamespace(stdin=io.BytesIO())}
+            with patch.object(maintenance, "docker_argv", return_value=["docker", "exec"]), \
+                    patch.object(maintenance.subprocess, "Popen", return_value=process):
+                result = maintenance.run_guest_maintenance(operation, "a"*64)
+            self.assertEqual(result["state"], "deferred-busy")
+            self.assertEqual(operation["receipt"]["exit_code"], 75)
+            self.assertFalse(operation["daemon_pending"])
+
+    @patch.object(maintenance, "uuid4", return_value=SimpleNamespace(hex="a"*32))
+    def test_guest_maintenance_propagates_success_and_failure(self, nonce):
         proof = {'schema':'fullmag.package-maintenance.v1', 'state':'succeeded', 'retained':['current','direct-rollback']}
         for code in (0, 1):
             with self.subTest(code=code):
-                process = SimpleNamespace(stdout=io.BytesIO(json.dumps(proof).encode()+b'\n'), wait=lambda:code)
+                process = SimpleNamespace(stdout=io.BytesIO(json.dumps(proof).encode() +
+                                                     ("\nFULLMAG_QA_EXIT=" + "a"*32 + f":{code}\n").encode()), wait=lambda:code)
                 operation = {'receipt':{}, 'logger':SimpleNamespace(stdin=io.BytesIO()), 'daemon_pending':False}
-                with patch.object(maintenance.subprocess, 'Popen', return_value=process):
+                with patch('docker_dev_host.container_settings', return_value={"FULLMAG_CONTAINER_ENGINE": "docker"}), \
+                        patch.object(maintenance.subprocess, 'Popen', return_value=process):
                     if code:
                         with self.assertRaises(control.BuildControlError):
                             maintenance.run_guest_maintenance(operation, 'a'*64)

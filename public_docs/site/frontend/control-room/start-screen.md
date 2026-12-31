@@ -59,10 +59,25 @@ From a local workspace, open **Home → Settings → Integrations** and turn
 on **Enable MicroLab**. Choose **Generate token in MicroLab**, paste the
 CLI token into the account form and select **Sign in**.
 
-Open **MicroLab** to see your active **Interactive sessions** and **Tasks**.
-The lists show status and job identifiers. This view is read-only.
-Reloading the tab signs you out. To connect directly to a FullMag server,
-use the separate **Remote backend** tile.
+On a private computer, select **Remember encrypted token on this trusted host**
+to save the login. When the Windows profile is connected, local FullMag
+instances for the same Windows user share this login. Without that connection,
+the local backend uses its own store.
+
+- **Sign out** keeps the saved login. Select **Resume with saved host token**
+  to use it again. With automatic sign-in enabled, FullMag can also restore
+  access when you reopen the page unless you explicitly signed out.
+- To sign in temporarily, clear **Remember encrypted token on this trusted host**.
+  If a login is already saved, choose **Forget saved host token** first.
+  **Keep access** cancels the change. **Forget token** removes the saved
+  login for every local instance using that profile. It leaves running
+  PCSS jobs and the token issued by MicroLab intact.
+- To replace the saved login, leave the option selected and sign in with
+  the new token. If another window changed the profile, check the saved
+  login before trying again.
+
+Open **MicroLab** to see your **Interactive sessions** and **Tasks**.
+To connect directly to a FullMag server, use the separate **Remote backend** tile.
 
 ## Open a saved result
 
@@ -83,6 +98,13 @@ See {doc}`../visualization/charts-and-playback` for the analysis tools.
 - **Continue** offers recovery when a compatible checkpoint is available.
 - **Recent work** lists projects, scripts and saved results.
 - **Other instances on this computer** lists other local FullMag services.
+
+Use the expand button on an active simulation to inspect its 3D preview.
+Home shows a captured viewport image when one is available for that
+geometry. Otherwise, for a built FEM mesh, Home frames the material
+surfaces and includes curved edge points. The exterior of the surrounding
+air stays out of that view. Open the workspace and use **Mesh View** to
+inspect individual elements or check the air mesh.
 
 ```{image} /_static/images/ui/start-screen-recent-sessions.png
 :alt: Start Screen active simulations, recent projects and scripts, and sibling Control Room instances on the host
@@ -118,6 +140,7 @@ Check **Active simulations** to find the connected session. Follow
 | Problem/template/import launch tiles | `apps/control-room/src/modules/start/home/LaunchTiles.tsx` | `LaunchTiles` |
 | Checkpoint recovery card | `apps/control-room/src/modules/start/home/ContinueCard.tsx` | `ContinueCard` |
 | Open sessions in current instance | `apps/control-room/src/modules/start/home/ActiveSessions.tsx` | `ActiveSessions` |
+| FEM preview before a viewport capture | `crates/fullmag-api/src/router_v2/handlers/sessions/thumbnail_render/fem.rs` | `render` |
 | Sibling instance discovery list | `apps/control-room/src/modules/start/home/OtherInstances.tsx` | `OtherInstances` |
 | Template script preview & project creation | `apps/control-room/src/modules/start/inspector/TemplateDetails.tsx` | `TemplateDetails` |
 | Tab routing & `?port=` resolution | `apps/control-room/src/kernel/layout/tabRoutes.ts` | `parseTabRoute`, `formatTabRoute` |

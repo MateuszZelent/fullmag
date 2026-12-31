@@ -260,7 +260,7 @@
     {
       "id": "source-fdm-gpu-budget",
       "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
-      "symbol": "mechanical_batch_limit",
+      "symbol": "adaptive_batch_limit",
       "responsibility": "Bound the number of advances before an observation or a terminal transaction."
     },
     {
@@ -338,7 +338,7 @@
     {
       "id": "source-fdm-cpu-interior",
       "path": "crates/fullmag-engine/src/fdm/cpu/integrators.rs",
-      "symbol": "rk45_interior_time",
+      "symbol": "interior_field_time",
       "responsibility": "Select the value inside the RK45 interval when a fractional stage rounds to an edge."
     },
     {

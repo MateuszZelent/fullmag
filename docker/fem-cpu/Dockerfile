@@ -318,6 +318,9 @@ RUN apt-get update && \
 # Pinned Intel oneMKL development package (amd64 only; arm64 stays a clean no-op).
 # Fullmag links strictly against the GNU OpenMP threading layer (libmkl_gnu_thread.so
 # + libgomp.so) and intentionally keeps Intel's OpenMP runtime directory out of ld.so.conf.d.
+# Jammy's APT interprets extra empty lines in the Intel index as an empty
+# package. Verify the signed indexes first, collapse repeated separators in
+# those lists only, then let install parse the unchanged package fields.
 ARG FULLMAG_ONEMKL_DEBIAN_VERSION="2025.0.1-14"
 ENV FULLMAG_ONEMKL_DEBIAN_VERSION=${FULLMAG_ONEMKL_DEBIAN_VERSION}
 ENV MKLROOT=/opt/intel/oneapi/mkl/latest
@@ -332,8 +335,12 @@ RUN set -eu; \
       printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/oneapi-archive-keyring.asc] https://apt.repos.intel.com/oneapi all main\n' \
         > /tmp/fullmag-oneapi.list; \
       apt-get -o Dir::Etc::sourcelist=/tmp/fullmag-oneapi.list -o Dir::Etc::sourceparts=- \
+        -o Acquire::GzipIndexes=false -o pkgCacheFile::Generate=false \
         -o APT::Update::Error-Mode=any update; \
+      perl -0777 -i -pe 's/\n{3,}/\n\n/g' \
+        /var/lib/apt/lists/apt.repos.intel.com_oneapi_dists_all_main_binary-*_Packages; \
       apt-get -o Dir::Etc::sourcelist=/tmp/fullmag-oneapi.list -o Dir::Etc::sourceparts=- \
+        -o Acquire::GzipIndexes=false \
         install -y --no-install-recommends "intel-oneapi-mkl-devel=${FULLMAG_ONEMKL_DEBIAN_VERSION}"; \
       rm -rf /tmp/fullmag-oneapi.list /var/lib/apt/lists/*; \
       test -r "${MKLROOT}/include/mkl_pardiso.h"; \
@@ -353,5 +360,8 @@ RUN set -eu; \
 
 WORKDIR /workspace
 RUN git config --global --add safe.directory /workspace
+
+# Scope BLAS reductions to a single thread during curved P2 mesh correction.
+RUN pip3 install --no-cache-dir threadpoolctl==3.6.0
 
 CMD ["sleep", "infinity"]

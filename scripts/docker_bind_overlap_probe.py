@@ -1250,6 +1250,28 @@ def prove_foreign_alias_disjoint(control, backend, container, alias, reference_r
     return proof
 
 
+class ForeignConsumerDisappeared(BuildControlError):
+    """A full-ID inspect reported absence. The caller must independently verify it."""
+
+    def __init__(self, identifier):
+        self.identifier = identifier
+        super().__init__("Foreign container disappeared during inspection: " + identifier)
+
+
+def missing_inspect_ids(error):
+    """Recognize only Docker's exact missing-object diagnostics, including bulk inspect."""
+    result = set()
+    for line in str(error).splitlines():
+        match = re.fullmatch(
+            r"(?:error(?: response from daemon)?:\s*)?no such (?:object|container):\s*([0-9a-f]{64})",
+            line.strip(), re.IGNORECASE,
+        )
+        if not match:
+            return set()
+        result.add(match.group(1))
+    return result
+
+
 def _inspect_exact_container(identifier, label):
     try:
         observed = docker_capture("inspect", identifier, timeout=60)
@@ -1257,6 +1279,9 @@ def _inspect_exact_container(identifier, label):
                                object_pairs_hook=_reject_duplicate_keys)
     except (BuildControlError, OSError, subprocess.SubprocessError, UnicodeDecodeError,
             json.JSONDecodeError, ValueError, TypeError, AttributeError) as error:
+        if (label == "worktree foreign consumer" and isinstance(error, BuildControlError)
+                and missing_inspect_ids(error) == {identifier}):
+            raise ForeignConsumerDisappeared(identifier) from error
         raise BuildControlError(label + " could not be re-inspected") from error
     if (not isinstance(documents, list) or len(documents) != 1
             or not isinstance(documents[0], Mapping) or documents[0].get("Id") != identifier):
