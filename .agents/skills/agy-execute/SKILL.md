@@ -26,13 +26,13 @@ printf '%s\n' "$plan" | python3 -IB "$helper" plan feature-1 --model neon --proj
 printf '%s\n' "$followup" | python3 -IB "$helper" discuss feature-1
 ```
 
-2. Po 2–3 rundach zapisz lokalnie identyfikator ostatecznego planu. Pokaż użytkownikowi ten plan, ryzyka, testy i rozstrzygnięte uwagi. **Zapytaj, czy wdrożyć, i czekaj na wyraźną zgodę.** Pierwotne zlecenie, cisza i odpowiedź agy jej nie zastępują. Przy zmianie planu w tym samym zakresie ponów `propose` i uzyskaj zgodę na nową wersję.
+2. Po 2–3 rundach dodaj do ostatecznego planu kolejne kroki w formacie `- [ ] Tytuł`, po jednym od początku wiersza. Tytuły muszą być różne i niepuste. Zapisz lokalnie identyfikator planu. Pokaż użytkownikowi ten sam plan z krokami, ryzykami, testami i rozstrzygniętymi uwagami. **Zapytaj, czy wdrożyć, i czekaj na wyraźną zgodę.** Pierwotne zlecenie, cisza i odpowiedź agy jej nie zastępują. Przy zmianie planu w tym samym zakresie ponów `propose` i uzyskaj zgodę na nową wersję.
 
 ```bash
 printf '%s\n' "$final_plan" | python3 -IB "$helper" propose feature-1
 ```
 
-3. Dopiero po zgodzie ułóż i pokaż kolejkę wdrożenia. Podaj po jednym różnym tytule na wiersz, bez pustych wierszy. Użyj `workflow.plan_id` zaakceptowanej wersji. `--user-approved` to potwierdzenie Codexa, skrypt nie odczytuje czatu.
+3. Dopiero po zgodzie ułóż i pokaż kolejkę wdrożenia. Przepisz tytuły z planu w tej samej kolejności, po jednym na wiersz, bez prefiksów `- [ ] ` i pustych wierszy. Zmiana tytułu, liczby lub kolejności kroków wymaga nowej propozycji i zgody. Użyj `workflow.plan_id` zaakceptowanej wersji. `--user-approved` to potwierdzenie Codexa, skrypt nie odczytuje czatu.
 
 ```bash
 printf '%s\n' "$checklist" | python3 -IB "$helper" approve feature-1 --user-approved --plan-id "$plan_id"

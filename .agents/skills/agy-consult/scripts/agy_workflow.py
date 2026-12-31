@@ -79,16 +79,21 @@ def decide(args, state, text):
     if args.command == "propose":
         if phase not in ("planning", "awaiting_approval") or flow["rounds"] < 2:
             raise PhaseError("Finish two or three planning rounds before presenting a plan.")
+        # Bind the ordered titles while the plan is still awaiting the user's decision.
+        items = [line.removeprefix("- [ ]").strip() for line in text.splitlines()
+                 if line == "- [ ]" or line.startswith("- [ ] ")]
+        if not items or not all(items) or len(set(items)) != len(items):
+            raise PhaseError("Include distinct nonempty steps in the plan as '- [ ] Title' lines.")
         binding = f"{state['conversation_id']}\0{state['turns']}\0{text}"
-        return {**flow, "phase": "awaiting_approval", "plan_id": digest(binding)}
+        return {**flow, "phase": "awaiting_approval", "plan_id": digest(binding),
+                "checklist": [digest(item) for item in items]}
     if args.command == "approve":
         if phase != "awaiting_approval" or not args.user_approved or args.plan_id != flow["plan_id"]:
             raise PhaseError("Wait for explicit user approval of this exact plan.")
-        items = [line.strip() for line in text.splitlines()]
-        if not items or not all(items) or len(set(items)) != len(items):
-            raise PhaseError("Provide one distinct, nonempty assignment per checklist line.")
-        return {**flow, "phase": "executing", "step": 1, "total": len(items),
-                "checklist": [digest(item) for item in items]}
+        items = [digest(line.strip()) for line in text.splitlines()]
+        if not items or items != flow.get("checklist"):
+            raise PhaseError("Use the exact step titles from the proposed plan in their original order.")
+        return {**flow, "phase": "executing", "step": 1, "total": len(items)}
     if (args.command != "verify" or phase != "verifying" or args.step != flow["step"]
             or args.turn != state["turns"]):
         raise PhaseError("Review the current step and the exact proposal turn before proceeding.")

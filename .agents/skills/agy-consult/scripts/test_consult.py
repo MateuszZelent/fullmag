@@ -849,9 +849,27 @@ class Consult(unittest.TestCase):
     def approve_plan(self, checklist="Implement one thing"):
         self.begin_plan()
         self.invoke("discuss", "flow", "--send")
-        p = self.invoke("propose", "flow", question="Local plan")
+        plan = "Local plan\n" + "\n".join(f"- [ ] {title}" for title in checklist.splitlines())
+        p = self.invoke("propose", "flow", question=plan)
         return self.invoke("approve", "flow", "--plan-id", p["workflow"]["plan_id"],
                            "--user-approved", question=checklist)
+
+    def test_approval_keeps_the_ordered_steps_from_the_plan(self):
+        self.begin_plan()
+        self.invoke("discuss", "flow", "--send")
+        for plan in ("No steps", "- [ ] First\n- [ ] First", "- [ ] First\n- [ ]"):
+            self.invoke("propose", "flow", question=plan, ok=False)
+        plan = "Display empty data\n\n- [ ] First\n- [ ] Second"
+        proposed = self.invoke("propose", "flow", question=plan)["workflow"]
+        self.assertNotIn("checklist", proposed)
+        approve = ("approve", "flow", "--user-approved", "--plan-id", proposed["plan_id"])
+        for changed in ("Other\nSecond", "Second\nFirst", "First", "First\nSecond\nThird"):
+            with self.subTest(checklist=changed):
+                self.invoke(*approve, question=changed, ok=False)
+                self.assertEqual(self.invoke("status", "flow")["workflow"], proposed)
+        accepted = self.invoke(*approve, question="First\nSecond")["workflow"]
+        self.assertEqual((accepted["phase"], accepted["total"]), ("executing", 2))
+        self.assertEqual(len(self.calls()), 2)
 
     def test_planning_rounds_and_explicit_approval_cannot_be_skipped(self):
         first = self.begin_plan()
@@ -868,15 +886,15 @@ class Consult(unittest.TestCase):
             self.assertEqual(approved["workflow"]["rounds"], turn)
             self.assertEqual(approved["conversation_id"], first["conversation_id"])
         self.invoke("discuss", "flow", "--send", ok=False)
-        p = self.invoke("propose", "flow", question="Plan 1")
+        p = self.invoke("propose", "flow", question="Plan 1\n- [ ] First")
         self.assertEqual(p["workflow"]["phase"], "awaiting_approval")
         self.invoke("execute", "flow", "--step", "1", "--send", ok=False)
         self.invoke("discuss", "flow", "--send", ok=False)
         old_id = p["workflow"]["plan_id"]
-        new_id = self.invoke("propose", "flow", question="Plan 2")["workflow"]["plan_id"]
+        new_id = self.invoke("propose", "flow", question="Plan 2\n- [ ] First")["workflow"]["plan_id"]
         self.assertNotEqual(old_id, new_id)
-        self.invoke("approve", "flow", "--plan-id", new_id, ok=False)
-        self.invoke("approve", "flow", "--user-approved", "--plan-id", old_id, ok=False)
+        self.invoke("approve", "flow", "--plan-id", new_id, question="First", ok=False)
+        self.invoke("approve", "flow", "--user-approved", "--plan-id", old_id, question="First", ok=False)
         self.invoke("approve", "flow", "--user-approved", "--plan-id", new_id,
                     question="First\n\nSecond", ok=False)
         self.assertEqual(len(self.calls()), 3)

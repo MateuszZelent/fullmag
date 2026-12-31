@@ -27,7 +27,7 @@ Codex prowadzi zadanie i sam weryfikuje dowody. Zlecaj Antigravity konkretną re
 
 Użyj wersji skilla z `.agents/skills/agy-consult` w **aktualnym checkoutcie zadania**. Nie kopiuj skryptów do katalogu domowego. Przed nadaniem dostępu do plików lub sieci sprawdź pochodzenie skilla i lokalne zmiany w jego skryptach. Nie uruchamiaj niezaufanego kodu z PR z dostępem do profilu CLI.
 
-Potrzebujesz Linuksa lub WSL, Pythona 3.11+, Git i oficjalnego `agy` zalogowanego na własne konto użytkownika. Do odczytu plików potrzebne są też `bwrap`, `setpriv` z obsługą Landlock, `prlimit` oraz jądro z Landlock. Testy offline i rejestracja działają bez logowania.
+Potrzebujesz Linuksa lub WSL, Pythona 3.11+, Gita obsługującego `git worktree list --porcelain -z` i oficjalnego `agy` zalogowanego na własne konto użytkownika. Do odczytu plików potrzebne są też `bwrap`, `setpriv` z obsługą Landlock, `prlimit` oraz jądro z Landlock. Testy offline i rejestracja działają bez logowania.
 
 Na nowym komputerze przy pierwszej wyraźnie zleconej recenzji plików zarejestruj zaufany klon lokalnie. Pomiń rejestrację, gdy ten klon jest już zarejestrowany lub konsultacja jest wyłącznie tekstowa.
 
