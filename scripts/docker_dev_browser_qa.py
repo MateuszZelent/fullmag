@@ -158,6 +158,68 @@ STUDY_STAGE_TEXTURE_SOURCES = {
     "initial_state_model": "apps/control-room/src/kernel/runtime/studyStageInitialState.ts",
     "api_client": "apps/control-room/src/kernel/api/ControlRoomApi.ts",
 }
+FMR_FIXTURE = "examples/validation/fem_fmr_sweep_smoke.py"
+FMR_FIXTURE_TARGET = "/opt/fullmag/fmr-sweep-fixture.py"
+FMR_POOL_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _fmr_browser_pins(selected: Path) -> dict[str, str]:
+    paths = {"runner": "apps/control-room/scripts/docker-dev-browser-qa.mjs", "fixture": FMR_FIXTURE}
+    try:
+        return {key: hashlib.sha256((selected / path).read_bytes()).hexdigest() for key, path in paths.items()}
+    except OSError as error:
+        raise BuildControlError("FMR browser proof sources are unavailable") from error
+
+
+def _validate_fmr_browser_inputs(pool_id, pins) -> None:
+    if (not isinstance(pool_id, str) or not FMR_POOL_ID_RE.fullmatch(pool_id)
+            or not isinstance(pins, Mapping) or set(pins) != {"runner", "fixture"}
+            or any(not isinstance(value, str) or not SHA256_RE.fullmatch(value) for value in pins.values())):
+        raise BuildControlError("FMR browser proof requires a canonical pool UUID and source hashes")
+
+
+def _validate_fmr_reconciliation(inputs, selected: Path, scenario: str) -> tuple[str | None, Mapping[str, str] | None]:
+    pool_id = inputs.get("fmr_pool_id")
+    pins = inputs.get("fmr_source_sha256")
+    if scenario == "fmr-map":
+        _validate_fmr_browser_inputs(pool_id, pins)
+        if (_fmr_browser_pins(selected) != pins or inputs.get("canvas_only") is not True
+                or inputs.get("prepare_viewport_fixture") is not False
+                or inputs.get("expect_live_field") is not None or inputs.get("expect_airbox_vectors") is not False
+                or any(inputs.get(key, False) is not False for key in
+                       ("expect_fem_airbox_vectors", "expect_terminal_telemetry", "expect_run_performance",
+                        "expect_ambiguous_compute_fields", "expect_planar_airbox", "expect_fdm_cell_physics"))):
+            raise BuildControlError("FMR browser reconciliation sources or scope differ")
+    elif pool_id is not None or pins is not None:
+        raise BuildControlError("Unrequested FMR browser reconciliation pins")
+    return pool_id, pins
+
+
+def _validate_fmr_browser_proof(payload, pool_id, pins) -> None:
+    _validate_fmr_browser_inputs(pool_id, pins)
+    proof = payload.get("fmr_map_observation")
+    hashes = payload.get("harness_source_sha256")
+    if (not isinstance(proof, Mapping) or not isinstance(hashes, Mapping)
+            or hashes.get("algorithm") != "sha256" or hashes.get("unchanged") is not True
+            or hashes.get("runner_before") != pins["runner"] or hashes.get("runner_after") != pins["runner"]
+            or hashes.get("fixture_before") != pins["fixture"] or hashes.get("fixture_after") != pins["fixture"]
+            or proof.get("pool_id") != pool_id or proof.get("local") is not True
+            or proof.get("scene_name") != "fem_fmr_sweep_smoke" or proof.get("session_script_sha256") != pins["fixture"]
+            or proof.get("session_before") != payload.get("session")
+            or proof.get("session_after") != payload.get("session")
+            or proof.get("canvas_stable") is not True or proof.get("model_unchanged") is not True
+            or proof.get("rows") != 2 or proof.get("cols") != 301 or proof.get("verified_cells") != 602
+            or proof.get("cuts") != ["Frequency cut at selected field", "Field cut at selected frequency"]
+            or proof.get("selected") != [{"row": 1, "col": 150, "hz": 2500000000},
+                                         {"row": 1, "col": 151, "hz": 2510000000}]):
+        raise BuildControlError("FMR browser map evidence differs from the admitted pool or UI proof")
+    bands = proof.get("bands")
+    if bands != [[0, 151, 1000000000, 2500000000], [151, 301, 2510000000, 4000000000]]:
+        raise BuildControlError("FMR browser plan did not prove the 151 + 150 frequency bands")
+    if not isinstance(proof.get("map_sha256"), str) or not SHA256_RE.fullmatch(proof["map_sha256"]):
+        raise BuildControlError("FMR browser map digest is missing")
+
+
 SAVED_PLAYBACK_RESULT_SCHEMA = "fullmag.docker-dev-saved-playback-result.v1"
 OPERATION_SCHEMA = "fullmag.docker-dev-browser-qa.v1"
 BROWSER_IMAGE_RE = re.compile(
@@ -1836,7 +1898,20 @@ def _compose_document(
     magnetic_object_id: str | None = None,
     magnetic_zarr: str | None = None,
     magnetic_review_config=None,
+    fmr_pool_id: str | None = None,
+    fmr_source_sha256: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
+    if fmr_pool_id is not None:
+        _validate_fmr_browser_inputs(fmr_pool_id, fmr_source_sha256)
+        if (canvas_only is not True or prepare_viewport_fixture or expect_live_field is not None
+                or expect_airbox_vectors is not None or expect_fem_airbox_vectors or expect_terminal_telemetry
+                or expect_run_performance or expect_planar_airbox or expect_ambiguous_compute_fields
+                or airbox_inspector or saved_playback_item_id is not None or woodpile or quadratic_geometry
+                or inspector_ack or study_stage_rerun is not None or expect_fdm_cell_physics
+                or magnetic_review_config is not None or magnetic_object_id is not None):
+            raise BuildControlError("FMR browser QA requires standalone --canvas-only")
+    elif fmr_source_sha256 is not None:
+        raise BuildControlError("Unrequested FMR browser source pins")
     if magnetic_review_config is not None:
         _review_mode_exclusive(prepare_viewport_fixture=prepare_viewport_fixture, canvas_only=canvas_only,
             expect_live_field=expect_live_field, expect_airbox_vectors=expect_airbox_vectors,
@@ -2087,6 +2162,10 @@ def _compose_document(
         environment.update(magnetic)
     if prepare_viewport_fixture:
         environment["CONTROL_ROOM_PREPARE_VIEWPORT_FIXTURE"] = "1"
+    if fmr_pool_id is not None:
+        environment["CONTROL_ROOM_BROWSER_QA_SCENARIO"] = "fmr-map"
+        environment["CONTROL_ROOM_FMR_POOL_ID"] = fmr_pool_id
+        environment["CONTROL_ROOM_FMR_FIXTURE_SHA256"] = fmr_source_sha256["fixture"]
     if canvas_only is not None:
         environment["CONTROL_ROOM_BROWSER_QA_CANVAS_ONLY"] = "1" if canvas_only else "0"
     if expect_airbox_vectors is not None:
@@ -2115,6 +2194,10 @@ def _compose_document(
             "bind": {"create_host_path": False},
         },
     ]
+    if fmr_pool_id is not None:
+        browser_volumes.append({"type": "bind", "source": str(selected / FMR_FIXTURE),
+                                "target": FMR_FIXTURE_TARGET, "read_only": True,
+                                "bind": {"create_host_path": False}})
     if magnetic_review_config is not None:
         browser_volumes.append({"type": "bind", "source": str(magnetic_review_config["path"]),
             "target": MAGNETIC_REVIEW_CONFIG_TARGET, "read_only": True, "bind": {"create_host_path": False}})
@@ -2243,7 +2326,18 @@ def _validate_browser_helper(
     magnetic_object_id: str | None = None,
     magnetic_zarr: str | None = None,
     magnetic_review_config=None,
+    fmr_pool_id: str | None = None,
+    fmr_source_sha256: Mapping[str, str] | None = None,
 ) -> None:
+    if fmr_pool_id is not None:
+        try:
+            _validate_fmr_browser_inputs(fmr_pool_id, fmr_source_sha256)
+        except BuildControlError as error:
+            raise ControlOutcomeUnknown(str(error)) from error
+        if canvas_only is not True or _fmr_browser_pins(selected) != fmr_source_sha256:
+            raise ControlOutcomeUnknown("FMR browser helper scope or sources differ")
+    elif fmr_source_sha256 is not None:
+        raise ControlOutcomeUnknown("Unrequested FMR browser source pins")
     if type(expect_fdm_cell_physics) is not bool:
         raise ControlOutcomeUnknown("FDM cell physics helper expectation must be boolean")
     if type(private_group_storage) is not bool:
@@ -2275,6 +2369,16 @@ def _validate_browser_helper(
     if not isinstance(raw_environment, list) or any(not isinstance(entry, str) for entry in raw_environment):
         raise ControlOutcomeUnknown("Browser helper runtime environment is malformed")
     environment = set(raw_environment)
+    for prefix, expected in (
+        ("CONTROL_ROOM_FMR_POOL_ID=", f"CONTROL_ROOM_FMR_POOL_ID={fmr_pool_id}" if fmr_pool_id else None),
+        ("CONTROL_ROOM_FMR_FIXTURE_SHA256=", f"CONTROL_ROOM_FMR_FIXTURE_SHA256={fmr_source_sha256['fixture']}" if fmr_pool_id else None),
+        ("CONTROL_ROOM_BROWSER_QA_SCENARIO=fmr-map", "CONTROL_ROOM_BROWSER_QA_SCENARIO=fmr-map" if fmr_pool_id else None),
+    ):
+        entries = [entry for entry in raw_environment if entry.startswith(prefix)]
+        if entries != ([expected] if expected else []):
+            raise ControlOutcomeUnknown("Browser helper FMR scenario identity differs")
+    if fmr_pool_id and config.get("Cmd") != ["node", "/state/development/workspace/apps/control-room/scripts/docker-dev-browser-qa.mjs"]:
+        raise ControlOutcomeUnknown("FMR browser helper command differs")
     if {
         "PLAYWRIGHT_BROWSERS_PATH=/ms-playwright",
         "CONTROL_ROOM_URL=http://frontend:8080",
@@ -2552,6 +2656,8 @@ def _validate_browser_helper(
         "/state/development",
         "/state/development/workspace/apps/control-room/scripts",
     }
+    if fmr_pool_id is not None:
+        expected.add(FMR_FIXTURE_TARGET)
     if study_stage_rerun is not None:
         expected.update({STUDY_STAGE_RERUN_SRC_TARGET, STUDY_STAGE_RERUN_FIXTURE_TARGET})
     if magnetic_review_config is not None:
@@ -2573,7 +2679,8 @@ def _validate_browser_helper(
         except BuildControlError as error:
             raise ControlOutcomeUnknown(str(error)) from error
         host_mounts = host.get("Mounts")
-        expected_mount_count = (4 if study_stage_rerun is not None else 2) + (1 if magnetic_review_config is not None else 0)
+        expected_mount_count = ((4 if study_stage_rerun is not None else 2)
+                                + (1 if magnetic_review_config is not None else 0) + (1 if fmr_pool_id else 0))
         if not isinstance(host_mounts, list) or len(host_mounts) != expected_mount_count:
             raise ControlOutcomeUnknown("Browser helper has a missing or unknown configured mount")
         host_binds = [mount for mount in host_mounts if isinstance(mount, Mapping)
@@ -2593,6 +2700,15 @@ def _validate_browser_helper(
                     resolved_binds[0].get("Source"), selected / "apps/control-room/scripts"
                 )):
             raise ControlOutcomeUnknown("Browser helper resolved script mount is not the selected readonly bind")
+    if fmr_pool_id is not None:
+        configured = [m for m in host.get("Mounts") or [] if isinstance(m, Mapping) and m.get("Target") == FMR_FIXTURE_TARGET]
+        resolved = [m for m in mounts if isinstance(m, Mapping) and m.get("Destination") == FMR_FIXTURE_TARGET]
+        if (len(configured) != 1 or len(resolved) != 1 or configured[0].get("Type") != "bind"
+                or configured[0].get("ReadOnly") is not True or resolved[0].get("Type") != "bind"
+                or resolved[0].get("RW") is not False
+                or not _source_mount_matches_selected(configured[0].get("Source"), selected / FMR_FIXTURE)
+                or not _source_mount_matches_selected(resolved[0].get("Source"), selected / FMR_FIXTURE)):
+            raise ControlOutcomeUnknown("FMR browser fixture is not the selected readonly bind")
     if magnetic_review_config is not None:
         host_binds = [m for m in host.get("Mounts") or [] if isinstance(m, Mapping) and m.get("Target") == MAGNETIC_REVIEW_CONFIG_TARGET]
         resolved = [m for m in mounts if isinstance(m, Mapping) and m.get("Destination") == MAGNETIC_REVIEW_CONFIG_TARGET]
@@ -7120,6 +7236,14 @@ def _run(
     receipt_inputs = (operation.get("receipt") or {}).get("inputs", {})
     if not isinstance(receipt_inputs, Mapping):
         raise BuildControlError("Browser QA operation inputs are malformed")
+    fmr_pool_id = receipt_inputs.get("fmr_pool_id")
+    fmr_source_sha256 = receipt_inputs.get("fmr_source_sha256")
+    if fmr_pool_id is not None:
+        _validate_fmr_browser_inputs(fmr_pool_id, fmr_source_sha256)
+        if _fmr_browser_pins(selected) != fmr_source_sha256:
+            raise BuildControlError("FMR browser sources changed before launch")
+    elif fmr_source_sha256 is not None:
+        raise BuildControlError("Unexpected FMR browser source pins")
     magnetic_object_id = receipt_inputs.get("magnetic_object_id")
     magnetic_zarr = receipt_inputs.get("magnetic_zarr")
     expect_fdm_cell_physics = receipt_inputs.get("expect_fdm_cell_physics", False)
@@ -7220,7 +7344,8 @@ def _run(
         magnetic_review_config=magnetic_review_config,
         source_script_sha256=source_script_sha256,
         expect_planar_airbox=expect_planar_airbox,
-        private_group_storage=private_group_storage)
+        private_group_storage=private_group_storage, fmr_pool_id=fmr_pool_id,
+        fmr_source_sha256=fmr_source_sha256)
     if observed["Config"].get("Cmd") != document["services"]["browser-qa"]["command"]:
         raise ControlOutcomeUnknown("Browser helper command differs from the admitted Compose harness")
     operation["receipt"]["browser_container_id"] = observed["Id"]
@@ -7275,6 +7400,12 @@ def _run(
                 planar_field_evidence_sha256=planar_field_evidence_sha256,
                 fdm_cell_physics_harness_sha256=fdm_cell_physics_harness_sha256,
                 expect_fdm_cell_physics=expect_fdm_cell_physics)
+            if fmr_pool_id is not None:
+                if _fmr_browser_pins(selected) != fmr_source_sha256:
+                    raise BuildControlError("FMR browser sources changed during QA")
+                _validate_fmr_browser_proof(payload, fmr_pool_id, fmr_source_sha256)
+            elif "fmr_map_observation" in payload:
+                raise BuildControlError("Unrequested FMR browser observation")
             _check_magnetic_observation(payload, magnetic_object_id, magnetic_zarr)
             if (magnetic_object_id is not None and
                     _run_performance_harness_sha256(selected) != receipt_inputs["magnetic_harness_sha256"]):
@@ -7528,8 +7659,9 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     elif (getattr(args, "prepare_magnetic_texture_review", None) is not None or "magnetic_review_config_sha256" in inputs
           or "magnetic_review_source_sha256" in inputs):
         raise BuildControlError("Unexpected magnetic review reconciliation inputs")
-    if scenario not in {"magnetic-review-prepare", "standard", "magnetic-textures", "airbox-inspector", "saved-playback", "planar-airbox", "inspector-ack", "woodpile", "quadratic-geometry", "study-stage-rerun"}:
+    if scenario not in {"magnetic-review-prepare", "standard", "magnetic-textures", "airbox-inspector", "saved-playback", "planar-airbox", "inspector-ack", "woodpile", "quadratic-geometry", "study-stage-rerun", "fmr-map"}:
         raise BuildControlError("QA reconciliation scenario is unsupported")
+    fmr_pool_id, fmr_source_sha256 = _validate_fmr_reconciliation(inputs, selected, scenario)
     woodpile = scenario == "woodpile"
     quadratic_geometry = scenario == "quadratic-geometry"
     geometry_sources = inputs.get("quadratic_geometry_source_sha256")
@@ -7918,7 +8050,8 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         source_script_sha256=source_script_sha256,
         expect_planar_airbox=expect_planar_airbox_input,
         magnetic_review_config=magnetic_review_config,
-        private_group_storage=private_group_storage)
+        private_group_storage=private_group_storage, fmr_pool_id=fmr_pool_id,
+        fmr_source_sha256=fmr_source_sha256)
     service = document["services"]["browser-qa"]
     if (observed["Config"].get("Cmd") != service["command"]
             or observed["Config"].get("Entrypoint") != image["Config"].get("Entrypoint")):
@@ -8010,6 +8143,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run only the visible canvas, session, Home round trip, and browser transport proof",
     )
+    parser.add_argument("--fmr-pool-id", help="Inspect one completed local FMR pool (requires --canvas-only)")
     parser.add_argument(
         "--expect-live-field",
         help="Require the named live quantity to be visibly data-ready (canvas-only scope)",
@@ -8118,6 +8252,19 @@ def main(argv: list[str] | None = None) -> int:
                 or args.saved_playback_item_id is not None or args.study_stage_rerun is not None
                 or args.expect_fdm_cell_physics or args.magnetic_object_id is not None or args.magnetic_zarr is not None):
             raise BuildControlError("--prepare-magnetic-texture-review excludes other browser scenarios")
+    if args.fmr_pool_id is not None:
+        if not FMR_POOL_ID_RE.fullmatch(args.fmr_pool_id):
+            raise BuildControlError("--fmr-pool-id requires a canonical lowercase UUID")
+        if (not args.canvas_only or args.prepare_viewport_fixture or args.expect_live_field is not None
+                or args.expect_airbox_vectors or args.expect_fem_airbox_vectors or args.expect_ambiguous_compute_fields
+                or args.expect_terminal_telemetry or args.expect_run_performance or args.expect_planar_airbox
+                or args.airbox_inspector or args.inspector_ack or args.woodpile or args.quadratic_geometry
+                or args.saved_playback_item_id is not None or args.study_stage_rerun is not None
+                or args.expect_fdm_cell_physics or args.prepare_magnetic_texture_review is not None
+                or args.magnetic_object_id is not None or args.magnetic_zarr is not None or args.resume_fdm_grid_attempt):
+            raise BuildControlError("--fmr-pool-id requires standalone --canvas-only")
+        if args.reconcile_attempt:
+            raise BuildControlError("FMR reconciliation uses the retained pool and source pins")
     mesh_scenario = args.woodpile or args.quadratic_geometry
     if mesh_scenario and (
         (args.woodpile and args.quadratic_geometry) or args.reconcile_attempt or args.reconcile_prestart
@@ -8325,6 +8472,7 @@ def main(argv: list[str] | None = None) -> int:
     magnetic_review_config = (_read_magnetic_review_config(args.prepare_magnetic_texture_review)
                               if args.prepare_magnetic_texture_review is not None else None)
     magnetic_review_sources = _magnetic_review_pins(selected) if magnetic_review_config is not None else None
+    fmr_source_sha256 = _fmr_browser_pins(selected) if args.fmr_pool_id is not None else None
     document = _compose_document(
         selected,
         identity,
@@ -8363,6 +8511,7 @@ def main(argv: list[str] | None = None) -> int:
         control=control,
         private_group_storage=private_group_storage,
         magnetic_review_config=magnetic_review_config,
+        fmr_pool_id=args.fmr_pool_id, fmr_source_sha256=fmr_source_sha256,
     )
     source_commit = (current.get("source_commit") or (current.get("inputs") or {}).get("source_commit"))
     inputs = {
@@ -8397,7 +8546,8 @@ def main(argv: list[str] | None = None) -> int:
         "expect_ambiguous_compute_fields": args.expect_ambiguous_compute_fields,
         "expect_planar_airbox": args.expect_planar_airbox,
         "scenario": (
-            "magnetic-review-prepare" if magnetic_review_config is not None
+            "fmr-map" if args.fmr_pool_id is not None
+            else "magnetic-review-prepare" if magnetic_review_config is not None
             else "study-stage-rerun" if args.study_stage_rerun is not None
             else "saved-playback" if args.saved_playback_item_id is not None
             else "woodpile" if args.woodpile
@@ -8410,6 +8560,8 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "airbox_inspector_script_sha256": airbox_inspector_script_sha256,
     }
+    if args.fmr_pool_id is not None:
+        inputs.update(fmr_pool_id=args.fmr_pool_id, fmr_source_sha256=fmr_source_sha256)
     if magnetic_review_config is not None:
         inputs.update(magnetic_review_config_sha256=magnetic_review_config["sha256"],
                       magnetic_review_source_sha256=magnetic_review_sources)

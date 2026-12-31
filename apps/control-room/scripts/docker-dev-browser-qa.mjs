@@ -52,6 +52,9 @@ const expectAirboxVectors = expectAirboxVectorsSetting === "1";
 const expectFemAirboxVectorsSetting = process.env.CONTROL_ROOM_BROWSER_QA_EXPECT_FEM_AIRBOX_VECTORS;
 const expectFemAirboxVectors = expectFemAirboxVectorsSetting === "1";
 const scenarioSetting = process.env.CONTROL_ROOM_BROWSER_QA_SCENARIO ?? "standard";
+const fmrPoolId = process.env.CONTROL_ROOM_FMR_POOL_ID;
+const fmrFixtureHash = process.env.CONTROL_ROOM_FMR_FIXTURE_SHA256;
+const fmrFixturePath = "/opt/fullmag/fmr-sweep-fixture.py";
 const expectAmbiguousComputeFieldsSetting =
   process.env.CONTROL_ROOM_BROWSER_QA_EXPECT_AMBIGUOUS_COMPUTE_FIELDS ?? "0";
 const expectAmbiguousComputeFields = expectAmbiguousComputeFieldsSetting === "1";
@@ -178,6 +181,7 @@ const readHarnessSourceHashes = async () => {
     fixture_data: await sha256File(fixtureDataPath),
     camera_helper: await sha256File(cameraSourcePath),
   };
+  if (scenarioSetting === "fmr-map") hashes.fmr_fixture = await sha256File(fmrFixturePath);
   if (expectTerminalTelemetry) {
     hashes.terminal_telemetry_helper = await sha256File(terminalTelemetrySourcePath);
   }
@@ -381,6 +385,117 @@ const selectSessionTab = async (page, session) => {
 };
 
 // Exercise the real texture subscription, spatial viewport and a source-bound replay.
+// Read only: planning and the explicit Resume action never submit a pool.
+async function proveFmrMap(page, session, origin) {
+  const get = async (path) => {
+    const response = await page.request.get(origin + path, { timeout });
+    if (!response.ok()) throw new Error("FMR read failed: " + path + " HTTP " + response.status());
+    return response;
+  };
+  const readScriptPin = async () => {
+    const current = await (await get("/v2/sessions/current")).json();
+    if (current.current !== true || current.session_id !== session.session_id || current.script?.sha256 !== fmrFixtureHash) {
+      throw new Error("The current session is not bound to the pinned FMR smoke script");
+    }
+    return current.script.sha256;
+  };
+  const scriptHash = await readScriptPin();
+  const scenePath = "/v2/sessions/current/model/scene";
+  const sceneBefore = await (await get(scenePath)).json();
+  if (sceneBefore.scene?.name !== "fem_fmr_sweep_smoke") throw new Error("Open the FMR sweep smoke session first");
+  const runPath = "/v2/platform/microlab/study-sweeps/runs/" + fmrPoolId;
+  const run = await (await get(runPath)).json();
+  if (run.pool_id !== fmrPoolId || run.pool?.project_id !== 0 || run.pool?.status !== "completed" ||
+      run.pool?.completed_tasks !== run.pool?.total_tasks || run.plan?.requested_device !== "cpu" ||
+      run.plan?.total_cases !== 2 || !run.plan?.sweep_node_id) {
+    throw new Error("FMR pool must be the completed local CPU sweep for this session");
+  }
+  const bytes = await (await get(runPath + "/fmr-map")).body();
+  if (bytes.length < 16 || bytes.toString("ascii", 0, 8) !== "FMFMR001") throw new Error("Invalid FMR map header");
+  const rows = bytes.readUInt32LE(8), cols = bytes.readUInt32LE(12);
+  if (rows !== 2 || cols !== 301 || bytes.length !== 16 + 8 * (rows + cols + rows * cols) + rows * cols) {
+    throw new Error("Expected a complete 2 × 301 FMR map");
+  }
+  const field = [bytes.readDoubleLE(16), bytes.readDoubleLE(24)];
+  const hz = Array.from({ length: cols }, (_, i) => bytes.readDoubleLE(16 + 8 * (rows + i)));
+  const maskOffset = 16 + 8 * (rows + cols + rows * cols);
+  for (let i = 0; i < rows * cols; i++) {
+    if (bytes[maskOffset + i] !== 1 || !Number.isFinite(bytes.readDoubleLE(16 + 8 * (rows + cols + i)))) {
+      throw new Error("FMR map contains an unverified cell");
+    }
+  }
+  const mu0 = 4 * Math.PI * 1e-7;
+  if (field.some(f => !Number.isFinite(f)) || Math.abs(field[0] * mu0 - 0.05) > 1e-8 || Math.abs(field[1] * mu0 - 0.08) > 1e-8 ||
+      hz.some((f, i) => f !== 1e9 + i * 1e7)) throw new Error("FMR map axes differ from the smoke fixture");
+  const chip = page.locator('[data-action="open-compute-engine"]').first();
+  await chip.click({ timeout });
+  const modal = page.getByRole("dialog", { name: "Compute Engine" });
+  await modal.waitFor({ timeout });
+  const section = modal.locator('section[aria-label="Parametric Study Sweep"]');
+  await section.waitFor({ timeout });
+  const planWait = page.waitForResponse(response => {
+    if (new URL(response.url()).pathname !== "/v2/platform/microlab/study-sweeps/plan" ||
+        response.request().method() !== "POST") return false;
+    const body = response.request().postDataJSON();
+    return body?.local === true && body?.requested_device === "cpu" && body?.fmr_max_band_size === 151;
+  }, { timeout });
+  await section.getByLabel("Sweep execution location").selectOption("local");
+  await section.getByRole("radio", { name: "CPU", exact: true }).check();
+  await section.getByLabel("Maximum frequencies per band").fill("151");
+  const planResponse = await planWait;
+  if (!planResponse.ok()) throw new Error("FMR plan validation failed");
+  const plan = await planResponse.json();
+  if (plan.sweep_node_id !== run.plan.sweep_node_id) throw new Error("FMR pool belongs to another sweep");
+  const bands = (plan.fmr_frequency_bands ?? []).map(b =>
+    [b.start_index, b.end_index_exclusive, b.first_hz, b.last_hz]);
+  if (JSON.stringify(bands) !== JSON.stringify([[0,151,1e9,2.5e9],[151,301,2.51e9,4e9]])) {
+    throw new Error("FMR plan did not produce the expected 151 + 150 bands");
+  }
+  await section.getByText(/Band 1–151 of 301/).waitFor({ timeout });
+  await section.getByText(/Band 152–301 of 301/).waitFor({ timeout });
+  await section.getByPlaceholder("Pool ID").fill(fmrPoolId);
+  await section.getByRole("button", { name: "Resume", exact: true }).click({ timeout });
+  const map = modal.getByRole("region", { name: "FMR field frequency map" });
+  await map.waitFor({ timeout });
+  await map.getByText(/W\/m³/).first().waitFor({ timeout });
+  const fieldSlider = map.getByLabel("Field sample");
+  const frequencySlider = map.getByLabel("Frequency sample");
+  await fieldSlider.fill("1");
+  const selected = [];
+  for (const col of [150, 151]) {
+    await frequencySlider.fill(String(col));
+    const expected = col === 150 ? "2.500" : "2.510";
+    await map.getByText(new RegExp("Frequency " + expected.replace(".", "[.]") + " GHz")).waitFor({ timeout });
+    const status = await map.getByRole("status").innerText();
+    if (!status.includes("verified") || !status.includes("W/m³") ||
+        await fieldSlider.inputValue() !== "1" || await frequencySlider.inputValue() !== String(col)) {
+      throw new Error("FMR selected sample did not show a verified power density");
+    }
+    selected.push({ row: 1, col, hz: hz[col] });
+  }
+  const cuts = ["Frequency cut at selected field", "Field cut at selected frequency"];
+  for (const name of cuts) {
+    const chart = map.getByRole("img", { name });
+    await chart.waitFor({ timeout });
+    const path = await chart.locator("path").last().getAttribute("d");
+    if (!path?.includes("M")) throw new Error("FMR slice is empty: " + name);
+  }
+  await modal.getByRole("button", { name: "Close Compute Engine" }).click();
+  await modal.waitFor({ state: "hidden", timeout });
+  const sceneAfter = await (await get(scenePath)).json();
+  if (await readScriptPin() !== scriptHash) throw new Error("FMR session script changed");
+  const sessionAfter = await sessionIdentity(page);
+  if (JSON.stringify(sceneBefore) !== JSON.stringify(sceneAfter) || JSON.stringify(session) !== JSON.stringify(sessionAfter)) {
+    throw new Error("FMR browser QA changed the session or model");
+  }
+  return {
+    pool_id: fmrPoolId, local: true, scene_name: sceneBefore.scene.name, session_script_sha256: scriptHash,
+    session_before: session, session_after: sessionAfter, model_unchanged: true,
+    canvas_stable: false, rows, cols, verified_cells: rows * cols, bands, selected, cuts,
+    map_sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+}
+
 async function runMagneticTexturesBrowserQa(page, session) {
   const objectId = process.env.CONTROL_ROOM_BROWSER_QA_MAGNETIC_OBJECT_ID;
   const sourcePath = process.env.CONTROL_ROOM_BROWSER_QA_MAGNETIC_ZARR ||
@@ -2763,6 +2878,14 @@ const main = async () => {
   if (canvasOnly && process.env.CONTROL_ROOM_PREPARE_VIEWPORT_FIXTURE === "1") {
     throw new Error("Canvas-only browser QA cannot prepare a viewport fixture");
   }
+  if (scenarioSetting === "fmr-map" && (!canvasOnly || expectedLiveField || expectAirboxVectors ||
+      expectFemAirboxVectors || expectAmbiguousComputeFields || expectTerminalTelemetry || expectRunPerformance ||
+      expectPlanarAirbox || expectFdmCellPhysics || process.env.CONTROL_ROOM_PREPARE_VIEWPORT_FIXTURE === "1" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(fmrPoolId ?? "") ||
+      !/^[0-9a-f]{64}$/.test(fmrFixtureHash ?? ""))) {
+    throw new Error("FMR QA requires a standalone canvas-only pool and fixture pin");
+  }
+  if (scenarioSetting !== "fmr-map" && (fmrPoolId || fmrFixtureHash)) throw new Error("Unrequested FMR pins");
   if (!publicUrl) throw new Error("CONTROL_ROOM_PUBLIC_URL is required");
   if (playwrightPackage.version !== expectedVersion || expectedVersion !== pinnedPlaywrightVersion) {
     throw new Error(`Playwright package ${playwrightPackage.version} does not match ${expectedVersion}`);
@@ -2771,6 +2894,9 @@ const main = async () => {
     throw new Error("Pinned Playwright utilsBundle does not expose PNG.sync.read");
   }
   const sourceHashesBefore = await readHarnessSourceHashes();
+  if (scenarioSetting === "fmr-map" && sourceHashesBefore.fmr_fixture !== fmrFixtureHash) {
+    throw new Error("FMR fixture source pin differs");
+  }
   let browser = null;
   let page = null;
   let loopbackProxy = null;
@@ -2793,6 +2919,29 @@ const main = async () => {
     page = await context.newPage();
     page.setDefaultTimeout(timeout);
     installFieldTransportLifecycleObserver(page);
+    let fmrSessionId = null;
+    if (scenarioSetting === "fmr-map") {
+      // The isolated browser may not use any MicroLab credentials or dispatch
+      // any compute. The sole admitted POST is the local, read-only plan.
+      await page.route("**/v2/**", async route => {
+        const request = route.request(), url = new URL(request.url()), method = request.method();
+        if (url.origin !== loopbackProxy.origin) throw new Error("Unexpected FMR API origin");
+        if (["GET", "HEAD", "OPTIONS"].includes(method)) return route.continue();
+        if (method === "POST" && url.pathname === "/v2/platform/microlab/session" &&
+            request.postDataJSON()?.device_login === true) return route.fulfill({ status: 204 });
+        if (method === "POST" && url.pathname === "/v2/platform/microlab/study-sweeps/plan") {
+          const body = request.postDataJSON();
+          if (fmrSessionId && body?.session_id === fmrSessionId && body.local === true && body.project_id === 0 &&
+              !request.headers()["x-fullmag-microlab-session"]) return route.continue();
+        }
+        // Presentation acknowledgements are not model edits or execution.
+        if (method === "POST" && url.pathname === "/v2/sessions/current/visualization/client-acks") {
+          return route.fulfill({ status: 204 });
+        }
+        if (blockedMutations.length < 16) blockedMutations.push({ method, path: url.pathname });
+        return route.abort("blockedbyclient");
+      });
+    }
     if (expectFemAirboxVectors || expectPlanarAirbox) {
       await page.route("**/v2/**", async (route) => {
         const request = route.request();
@@ -2962,6 +3111,7 @@ const main = async () => {
     }
     await page.locator("#fm-main-content.fm-workspace-body").waitFor({ state: "visible", timeout });
     const sessionBefore = await sessionIdentity(page);
+    if (scenarioSetting === "fmr-map") fmrSessionId = sessionBefore.session_id;
     if (scenarioSetting === "magnetic-textures") magneticSessionId = sessionBefore.session_id;
     const femRunIdentityBefore = expectFemAirboxVectors ? await activeFemRunIdentity(page) : null;
     if (femRunIdentityBefore && (
@@ -3170,6 +3320,17 @@ const main = async () => {
         throw error;
       }
     }
+    const fmrCanvasHandle = scenarioSetting === "fmr-map"
+      ? await page.locator(".fm-viewport-3d canvas").first().elementHandle() : null;
+    let fmrMapObservation = null;
+    if (scenarioSetting === "fmr-map") {
+      if (!fmrCanvasHandle) throw new Error("FMR QA could not retain the WebGL canvas");
+      fmrMapObservation = await proveFmrMap(page, sessionBefore, loopbackProxy.origin);
+      fmrMapObservation.canvas_stable = await fmrCanvasHandle.evaluate(canvas =>
+        canvas === document.querySelector(".fm-viewport-3d canvas") && document.contains(canvas));
+      await assertCanvas(page, "after FMR inspection");
+      if (!fmrMapObservation.canvas_stable || blockedMutations.length) throw new Error("FMR QA changed the canvas or attempted a mutation");
+    }
     const canvasHandle = await page.locator(".fm-viewport-3d canvas").first().elementHandle();
     if (!canvasHandle) throw new Error("before Home: could not retain the workspace canvas element");
 
@@ -3314,6 +3475,7 @@ const main = async () => {
         },
         canvas_screenshot: await captureCanvasScreenshot(page, after),
       } : {}),
+      ...(fmrMapObservation ? { fmr_map_observation: fmrMapObservation } : {}),
       ...(magneticTexturesObservation ? {magnetic_textures_observation:magneticTexturesObservation} : {}),
       ...(expectPlanarAirbox ? { planar_airbox_observation: planarAirboxObservation } : {}),
       ...(expectFemAirboxVectors ? { fem_airbox_observation: femAirboxObservation } : {}),
@@ -3376,6 +3538,9 @@ const main = async () => {
         algorithm: "sha256",
         runner_before: sourceHashesBefore.runner,
         runner_after: sourceHashesAfter.runner,
+        ...(scenarioSetting === "fmr-map" ? {
+          fixture_before: sourceHashesBefore.fmr_fixture, fixture_after: sourceHashesAfter.fmr_fixture,
+        } : {}),
         appearance_helper_before: sourceHashesBefore.appearance_helper,
         appearance_helper_after: sourceHashesAfter.appearance_helper,
         loopback_proxy_before: sourceHashesBefore.loopback_proxy,
