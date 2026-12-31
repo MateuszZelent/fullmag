@@ -32,7 +32,6 @@ class WatchTests(unittest.TestCase):
                 watch.run(Mock(), Mock())
             metadata.assert_not_called()
 
-    @unittest.skipUnless(os.name == "posix", "Podman journal uses O_NOFOLLOW and POSIX ownership")
     def test_change_balances_owners_and_hardlinks_but_never_invents_legacy_history(self):
         def sample(logical, physical, duplicate, owners):
             return dict(name="private", classification="active", measurement=dict(
@@ -52,7 +51,13 @@ class WatchTests(unittest.TestCase):
         self.assertIsNone(watch.package_change(left, dict(right, quality="unstable")))
         self.assertIsNone(watch.package_change(left, dict(right, allocated_unique_bytes=0)))
         self.assertNotIn("private", str(change))
+        self.assertEqual(change["attribution"], "resolved-groups")
+        partial = watch.package_change(dict(left, unresolved=1), right)
+        self.assertEqual(partial["attribution"], "namespace-only")
+        self.assertNotIn("by_owner", partial)
+        self.assertEqual(sum(partial["by_namespace"].values()), 32)
 
+    @unittest.skipUnless(os.name == "posix", "Podman journal uses O_NOFOLLOW and POSIX ownership")
     def test_duplicate_slot_and_replaced_path_are_not_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

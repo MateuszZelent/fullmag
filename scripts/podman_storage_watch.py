@@ -101,6 +101,13 @@ def package_change(before, after):
     old, new = left["by_owner"], right["by_owner"]
     delta["by_owner"] = {k: new.get(k, 0) - old.get(k, 0) for k in old.keys() | new.keys()
                          if old.get(k, 0) != new.get(k, 0)}
+    # A stable namespace inventory can include legacy groups of unknown ownership.
+    # Preserve the block delta without asserting who is responsible for it.
+    if before.get("unresolved") == after.get("unresolved") == 0:
+        delta["attribution"] = "resolved-groups"
+    else:
+        delta["attribution"] = "namespace-only"
+        delta["by_namespace"] = delta.pop("by_owner")
     delta["cache_added"] = sorted(right["cache"].keys() - left["cache"].keys())
     delta["cache_removed"] = sorted(left["cache"].keys() - right["cache"].keys())
     return delta
