@@ -119,6 +119,30 @@ class ReadbackTests(unittest.TestCase):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
         self.assertEqual(verify_response(root)["values"], 10)
+        metadata = arr / ".zarray"
+        spec = json.loads(metadata.read_bytes())
+        spec["shape"][0] = spec["chunks"][0] = 2
+        metadata.write_text(json.dumps(spec))
+        dest.write_bytes(data * 2)
+        (arr / "0.0.0").write_bytes(data * 2)
+        with self.assertRaisesRegex(ValueError, "node counts"):
+            verify_response(root)
+        spec["shape"][0] = spec["chunks"][0] = 1
+        metadata.write_text(json.dumps(spec))
+        (arr / "0.0.0").write_bytes(data)
         dest.write_bytes(b"!" * len(data))
         with self.assertRaises(ValueError):
             verify_response(root)
+
+    def test_large_finite_vector_stream_is_not_a_json_document(self):
+        from podman_storage_readback import vector_digest
+        path = self.artifacts / "vector.bin"
+        size = 9 * 1024**2
+        with path.open("wb") as stream:
+            stream.truncate(size)
+        self.assertEqual(vector_digest(path, size), hashlib.sha256(bytes(size)).hexdigest())
+        with path.open("r+b") as stream:
+            stream.seek(size - 8)
+            stream.write(bytes.fromhex("000000000000f87f"))
+        with self.assertRaisesRegex(ValueError, "Nonfinite"):
+            vector_digest(path, size)

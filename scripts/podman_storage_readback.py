@@ -56,25 +56,41 @@ def inventory(root):
     return rows
 
 
-def file_hash(path, expected):
+def file_hash(path, expected, *, vector=False):
     _directory(path.parent)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
-                (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                == expected[1:], "Output changed before readback")
+        def matches(info):
+            return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                         info.st_mtime_ns, info.st_ctime_ns) == expected[1:])
+
+        require(matches(os.fstat(fd)), "Output changed before readback")
         hasher = hashlib.sha256()
-        left = info.st_size
-        while left:
-            block = os.read(fd, min(left, 1024**2))
-            require(block, "Short read")
-            hasher.update(block)
-            left -= len(block)
-        require(not os.read(fd, 1), "Output grew during readback")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            left = expected[4]
+            while left:
+                count = min(left, 1024**2)
+                block = stream.read(count)
+                require(len(block) == count, "Short read")
+                if vector:
+                    require(all(math.isfinite(x) for x, in struct.iter_unpack("<d", block)),
+                            "Nonfinite response data")
+                hasher.update(block)
+                left -= count
+            require(not stream.read(1) and matches(os.fstat(fd)) and matches(path.lstat()),
+                    "Output changed during readback")
         return hasher.hexdigest()
     finally:
         os.close(fd)
+
+
+def vector_digest(path, size):
+    info = path.lstat()
+    require(size == info.st_size and 0 < size <= 1024**3 and size % 8 == 0,
+            "Response byte count differs from the declared array")
+    return file_hash(path, (True, info.st_dev, info.st_ino, info.st_mode, size,
+                            info.st_mtime_ns, info.st_ctime_ns), vector=True)
 
 
 def verify_response(root):
@@ -89,6 +105,7 @@ def verify_response(root):
         count += 1
     require(count, "No scalar samples")
     values = 0
+    nodes = None
     for name, width, raw in (("vector_xyz_complex", 3, "vector_xyz.bin"),
                              ("vector_tangent_complex", 2, "vector.bin")):
         arr = root / "response/field_payloads.zarr/frequency_0000" / name
@@ -99,11 +116,13 @@ def verify_response(root):
                 and spec.get("order") == "C" and spec.get("dtype") == "<f8" and spec.get("zarr_format") == 2
                 and spec.get("compressor") is None and spec.get("filters") is None
                 and spec.get("dimension_separator", ".") == ".", "Invalid complex response array")
-        chunk = _raw(arr / "0.0.0")
-        require(len(chunk) == math.prod(shape) * 8
-                and all(math.isfinite(x) for x, in struct.iter_unpack("<d", chunk))
-                and _raw(root / "response/field_payloads/frequency_0000" / raw) == chunk,
-                "Nonfinite or mismatched response data")
+        if nodes is None:
+            nodes = shape[0]
+        require(nodes == shape[0], "XYZ and tangent node counts differ")
+        size = math.prod(shape) * 8
+        binary = root / "response/field_payloads/frequency_0000" / raw
+        require(vector_digest(arr / "0.0.0", size) == vector_digest(binary, size),
+                "Mismatched response data")
         values += math.prod(shape)
     return dict(scalar_samples=count, values=values)
 
