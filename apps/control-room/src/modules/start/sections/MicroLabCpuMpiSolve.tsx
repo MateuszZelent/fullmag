@@ -7,6 +7,7 @@ import {
 } from "@/kernel/resources/microLabQueue";
 import { checkedSolve, matchesSolve, type SolveExpectation } from "@/kernel/resources/microLabCpuMpiSolve";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { validCpuMpiTopology } from "@/kernel/resources/cpuMpiTopology";
 import { Button } from "@/shared/ui/Button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/shared/ui/Dialog";
 import { Input } from "@/shared/ui/Input";
@@ -129,7 +130,8 @@ export function MicroLabCpuMpiSolve({ queue, user, selection, allocation, close,
   const fileVersion = useRef(0);
   const terminal = record?.reply?.state === "succeeded" || record?.reply?.state === "failed";
   const ranks = allocation?.ranks;
-  const canSubmit = ranks !== undefined && [2, 3, 4, 6].includes(ranks);
+  const canSubmit = ranks !== undefined && allocation !== undefined && Number.isInteger(ranks)
+    && validCpuMpiTopology(allocation.nodes, ranks / allocation.nodes);
   const fits = model && canSubmit && fitsPartition(model, ranks);
   const mayStart = canSubmit && !solveId && (!record || terminal);
   const mayRetry = canSubmit && !solveId && checkedWithoutConfirmation && !record?.reply && !!record?.model

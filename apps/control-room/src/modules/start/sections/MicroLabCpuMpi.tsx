@@ -12,6 +12,7 @@ import {
 import { Input } from "@/shared/ui/Input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 import { safeRandomUuid } from "@/shared/utils/safeRandomUuid";
+import { MAX_CPU_MPI_NODES, maxRanksPerNode, validCpuMpiTopology } from "@/kernel/resources/cpuMpiTopology";
 
 import type { Catalog } from "./microLabActivity";
 import {
@@ -265,7 +266,7 @@ function Sizing({ queue, catalog, reserve }: Pick<Props, "queue" | "catalog"> & 
   const minThreads = ranks === 2 ? 3 : 6;
   const maxRam = mode === "remote" ? 700 : 1024;
   const valid = [ranks, threads, ram, spec.max_workers].every(Number.isInteger)
-    && (ranks === 1 || ranks === 2) && threads >= minThreads && threads <= maxThreads
+    && validCpuMpiTopology(nodes, ranks) && threads >= minThreads && threads <= maxThreads
     && ram >= 24 && ram <= maxRam && (mode !== "pool" || (workers >= 1 && workers <= 32));
   useEffect(() => {
     if (!inScope || !valid || limit === 0) return;
@@ -317,14 +318,18 @@ function Sizing({ queue, catalog, reserve }: Pick<Props, "queue" | "catalog"> & 
             </div>
           </div>
           <div className="fm-ml-field">Nodes per worker
-            <div className="fm-ml-sheet-modes fm-ml-cpu-options" role="group" aria-label="Nodes per worker">
-              {[2, 3].map(n => <Button key={n} type="button" variant="ghost" aria-pressed={nodes === n}
-                onClick={() => setNodes(n)}>{n} nodes</Button>)}
-            </div>
+            <select aria-label="Nodes per worker" value={nodes} onChange={event => {
+              const n = Number(event.target.value);
+              setNodes(n);
+              setRanks(old => Math.min(old, maxRanksPerNode(n)));
+            }}>
+              {Array.from({ length: MAX_CPU_MPI_NODES }, (_, i) =>
+                <option key={i} value={i + 1}>{i + 1} {i ? "nodes" : "node"}</option>)}
+            </select>
           </div>
         </div>
         <div className="fm-ml-resources fm-ml-cpu-resources">
-          <NumberField label="Ranks per node" value={ranks} change={setRanks} max={2} />
+          <NumberField label="Ranks per node" value={ranks} change={setRanks} max={maxRanksPerNode(nodes)} />
           <NumberField label="Threads per rank" value={threads} change={setThreads} min={minThreads} max={maxThreads} />
           <NumberField label="GiB per node" value={ram} change={setRam} min={24} max={maxRam} />
           <NumberField label="Minutes" value={minutes} change={setMinutes} max={10080} />
@@ -334,11 +339,11 @@ function Sizing({ queue, catalog, reserve }: Pick<Props, "queue" | "catalog"> & 
       <footer>
         <p role="status">{!limit ? "New CPU reservations are disabled on this server."
           : !inScope ? "Select a project to check the allocation."
-          : !valid ? "Use 1 or 2 ranks, " + minThreads + "–" + maxThreads + " threads per rank and 24–" + maxRam + " GiB per node."
+          : !valid ? "Use " + (maxRanksPerNode(nodes) === 1 ? "one rank" : "1 or 2 ranks") + ", " + minThreads + "–" + maxThreads + " threads per rank and 24–" + maxRam + " GiB per node."
           : !budget ? check?.spec === spec ? "Cannot confirm this allocation. Check resources and access." : "Checking resources…"
           : count > limit ? "Requested " + count + " nodes. Account limit " + limit + "."
           : [budget.ranks + " ranks", budget.solver_cpus + " solver CPUs", budget.allocated_cpus + " allocated CPUs per worker"].join(" · ")}</p>
-        <Button type="submit" variant="primary" disabled={!enabled}>Reserve {count || nodes} nodes</Button>
+        <Button type="submit" variant="primary" disabled={!enabled}>Reserve {count || nodes} {(count || nodes) === 1 ? "node" : "nodes"}</Button>
       </footer>
       <details className="fm-ml-history">
         <summary>Find a previous request</summary>

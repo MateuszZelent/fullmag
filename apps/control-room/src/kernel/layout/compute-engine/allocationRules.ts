@@ -1,10 +1,61 @@
 import type { PcssEngineDefaults, ReservedEngineLease } from "@/kernel/api/apiTypes";
+import { validCpuMpiTopology } from "@/kernel/resources/cpuMpiTopology";
 
 import { type RemoteTarget, validateGpuPartitionChoice } from "./computeEngineModel";
 import type { useEngineProjects } from "./useEngineProjects";
 import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 
 type Projects = ReturnType<typeof useEngineProjects>;
+
+function fields(raw: unknown): Record<string, unknown> {
+  return raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+}
+
+function studyResources(scene: unknown) {
+  const root = fields(scene);
+  const study = fields(root.study ?? fields(root.scene).study ?? root);
+  const resources = fields(study.compute_resources);
+  const layout = fields(resources.parallelism);
+  const ram = fields(resources.ram).reservation_bytes;
+  const { ranks, ranks_per_node: perNode, threads_per_rank: threads } = layout;
+  const nodes = typeof ranks === "number" && typeof perNode === "number" ? ranks / perNode : NaN;
+  const gpu = study.requested_device === "gpu" || resources.gpu != null || Number(layout.gpus_per_rank ?? 0) > 0;
+  const distributed = layout.kind === "distributed";
+  const valid = distributed && !gpu && resources.schema_version === "compute_resources.v1"
+    && fields(resources.target).kind === "pool" && typeof perNode === "number"
+    && validCpuMpiTopology(nodes, perNode) && typeof threads === "number" && Number.isInteger(threads)
+    && threads * perNode >= 6 && threads * perNode <= 124;
+  const memory = typeof ram === "number" ? Math.ceil(ram / nodes / 1024 ** 3) : 0;
+  return { study, gpu, distributed, memory, layout: valid
+    ? { nodes, ranks_per_node: perNode, threads_per_rank: threads } : null };
+}
+
+/** Import an authored topology on the first move to PCSS. Keep explicit overrides visible. */
+export function withStudyMpiDefaults(scene: unknown, p: PcssEngineDefaults): PcssEngineDefaults {
+  const { layout, memory } = studyResources(scene);
+  if (!layout || p.cpu_mpi) return p;
+  return {
+    ...p, requested_device: "cpu", partition: p.partition === "proxima" ? "standard" : p.partition,
+    num_cpus: layout.ranks_per_node * layout.threads_per_rank,
+    memory_gb: Math.max(PCSS_MINIMUM_MEMORY_GB, memory || p.memory_gb),
+    cpu_mpi: { nodes: layout.nodes, ranks_per_node: layout.ranks_per_node, fabric: "infiniband_required" },
+  };
+}
+
+export function studyMpiProblem(scene: unknown, p: PcssEngineDefaults): string | null {
+  const { study, gpu, distributed, layout, memory } = studyResources(scene);
+  const mpi = p.cpu_mpi;
+  if (!mpi) return distributed ? "This study requires distributed execution. Select a matching MPI allocation." : null;
+  if (gpu) return "This study requires a GPU. CPU MPI cannot run it.";
+  if (study.compute_resources != null && !layout) return "The study's resource request is incompatible with CPU MPI.";
+  if (layout && (layout.nodes !== mpi.nodes || layout.ranks_per_node !== mpi.ranks_per_node
+      || layout.threads_per_rank * mpi.ranks_per_node !== p.num_cpus))
+    return `This study requires ${layout.nodes} nodes, ${layout.ranks_per_node} ranks per node and ${layout.threads_per_rank} threads per rank.`;
+  if (memory > p.memory_gb) return `This study needs at least ${memory} GiB of memory per node.`;
+  if (study.requested_cpu_threads != null && study.requested_cpu_threads !== p.num_cpus / mpi.ranks_per_node)
+    return "The simulation's CPU thread count must match the MPI threads per rank.";
+  return null;
+}
 
 export function allocationProblem(
   data: PcssEngineDefaults, target: RemoteTarget, catalog: Projects,
@@ -28,10 +79,19 @@ export function allocationProblem(
   if (!Number.isInteger(data.memory_gb) || data.memory_gb < 1 || data.memory_gb > 1024) {
     return "Choose 1 to 1024 GB of memory.";
   }
-  if (!hasMatchingReservation && data.num_cpus < PCSS_MINIMUM_NUM_CPUS) {
+  const mpi = data.cpu_mpi;
+  if (mpi) {
+    if (data.requested_device !== "cpu" || data.partition === "proxima" || mpi.fabric !== "infiniband_required")
+      return "CPU MPI needs a CPU partition and InfiniBand.";
+    if (!validCpuMpiTopology(mpi.nodes, mpi.ranks_per_node))
+      return "Select 1–15 nodes. Two ranks per node are available on 2 or 3 nodes.";
+    if (data.num_cpus < 6 || data.num_cpus > 124 || data.num_cpus % mpi.ranks_per_node)
+      return "Choose 6–124 solver CPUs per node, divided evenly between ranks.";
+  }
+  if (!mpi && !hasMatchingReservation && data.num_cpus < PCSS_MINIMUM_NUM_CPUS) {
     return `New PCSS allocations require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores.`;
   }
-  if (!hasMatchingReservation && data.memory_gb < PCSS_MINIMUM_MEMORY_GB) {
+  if ((mpi || !hasMatchingReservation) && data.memory_gb < PCSS_MINIMUM_MEMORY_GB) {
     return `New PCSS allocations require at least ${PCSS_MINIMUM_MEMORY_GB} GB RAM.`;
   }
   if (target === "pcss_reserved") {
@@ -53,7 +113,7 @@ export function allocationProblem(
 export function matchesAllocation(
   lease: ReservedEngineLease, defaults: PcssEngineDefaults, receivedAt: number, sessionId?: string,
 ) {
-  return !["failed", "released"].includes(lease.status) &&
+  return !defaults.cpu_mpi && !["failed", "released"].includes(lease.status) &&
     lease.project_id === defaults.project_id && lease.partition === defaults.partition &&
     lease.requested_device === defaults.requested_device &&
     lease.num_cpus === defaults.num_cpus && lease.memory_gb === defaults.memory_gb &&

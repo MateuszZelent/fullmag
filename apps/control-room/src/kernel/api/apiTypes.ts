@@ -2266,6 +2266,11 @@ export interface ComputeStageRoutingCatalog {
 }
 
 export interface PcssEngineDefaults {
+  readonly cpu_mpi?: {
+    readonly nodes: number;
+    readonly ranks_per_node: number;
+    readonly fabric: "infiniband_required";
+  };
   readonly project_id?: number;
   readonly partition: MicroLabPoolPartition;
   readonly requested_device: MicroLabRequestedDevice;
@@ -2489,6 +2494,11 @@ export interface PlannedStageNode {
 }
 
 export interface HybridExecutionPlan {
+  readonly cpu_mpi_allocation?: NonNullable<PcssEngineDefaults["cpu_mpi"]> & {
+    readonly schema: "fullmag.microlab.cpu_mpi.v1";
+    readonly threads_per_rank: number;
+    readonly memory_mib_per_node: number;
+  };
   readonly ready: boolean;
   readonly blockers: readonly string[];
   readonly warnings: readonly string[];

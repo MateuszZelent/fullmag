@@ -201,4 +201,22 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn placement_requires_every_distinct_host_for_large_allocations() {
+        let hosts: Vec<String> = (1..=15).map(|i| format!("node{i:02}")).collect();
+        let value = json!({"task_id": 17, "attempt_id": "attempt_1", "slurm_job_id": "1234",
+            "status": "RUNNING", "control_host": hosts[0], "allocated_hosts": hosts});
+        let task: super::Task = serde_json::from_value(value.clone()).unwrap();
+        assert!(task.valid(15));
+        assert!(!task.valid(10));
+        let mut duplicate = value.clone();
+        duplicate["allocated_hosts"][14] = json!("node01.example");
+        let task: super::Task = serde_json::from_value(duplicate).unwrap();
+        assert!(!task.valid(15));
+        let mut missing = value;
+        missing["allocated_hosts"].as_array_mut().unwrap().pop();
+        let task: super::Task = serde_json::from_value(missing).unwrap();
+        assert!(!task.valid(15));
+    }
 }

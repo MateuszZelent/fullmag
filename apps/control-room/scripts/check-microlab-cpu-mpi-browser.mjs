@@ -74,7 +74,7 @@ try {
       requests.set(id, {
         ...data, can_submit: false, allocation_sha256: "b".repeat(64),
         reservations: [{ task_id: task, attempt_id: "attempt" + task, slurm_job_id: String(3000 + task),
-          status: "RUNNING", allocated_hosts: ["n1", "n2", "n3"].slice(0, data.spec.allocation.nodes), control_host: "n1" }],
+          status: "RUNNING", allocated_hosts: Array.from({ length: data.spec.allocation.nodes }, (_, i) => "n" + (i + 1)), control_host: "n1" }],
       });
       return reply(requests.get(id));
     }
@@ -130,14 +130,14 @@ try {
   await button("CPU nodes").click();
 
   for (const [label, mode] of modes) {
-    for (const nodes of [2, 3]) {
+    for (const nodes of [2, 3, 5]) {
       const task = 100 + requests.size;
       const partition = nodes === 2 ? "standard" : "proxima-cpu";
       if (mode !== "pcss_runner") {
         await select("Launch mode", label);
         await select("Project", "Thin films");
       }
-      await button(nodes + " nodes").click();
+      await page.getByRole("combobox", { name: "Nodes per worker" }).selectOption(String(nodes));
       await button(partition).click();
       assert.equal(requests.size, task - 100, "Planning must not reserve nodes");
       await button("Reserve " + nodes + " nodes").click();
@@ -166,16 +166,17 @@ try {
       await button("Release #" + task).click();
       await page.getByText("#" + task + " · CANCELLED", { exact: true }).waitFor();
       const { spec } = [...requests.values()].at(-1);
+      assert.equal(spec.allocation.ranks_per_node, nodes === 5 ? 1 : 2);
       assert.deepEqual([spec.mode, spec.allocation.nodes, spec.partition, spec.project_id],
         [mode, nodes, partition, mode === "pcss_runner" ? null : 12]);
       await button("New request").click();
     }
   }
-  assert.equal(solves.size, 28);
-  assert.equal(requests.size, 14);
+  assert.equal(solves.size, 42);
+  assert.equal(requests.size, 21);
   assert.equal(released.size, requests.size);
   assert.deepEqual(errors, []);
-  console.log("MicroLab CPU MPI: 14 reservations, 28 Solve and status checks, 14 releases passed (simulated queue).");
+  console.log("MicroLab CPU MPI: 21 reservations, 42 Solve and status checks, 21 releases passed (simulated queue).");
 } finally {
   await browser.close();
 }

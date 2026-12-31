@@ -1,5 +1,6 @@
 //! Restricted CPU MPI solve. The reservation and solve identities are always explicit.
 use super::reservations::{valid_attempt, valid_id, valid_job};
+use super::valid_rank_count;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -187,8 +188,7 @@ impl Receipt {
     }
     fn valid(&self) -> bool {
         self.identity().valid()
-            && (2..=3).contains(&self.nodes)
-            && (self.ranks == self.nodes || self.ranks == self.nodes * 2)
+            && valid_rank_count(self.nodes, self.ranks)
             && ((self.state == State::Succeeded) == self.summary.is_some())
             && self.summary.as_ref().is_none_or(|s| {
                 (1..=100_000).contains(&s.steps)
@@ -299,5 +299,32 @@ mod tests {
         let mut missing = reply();
         missing.as_object_mut().unwrap().remove("summary");
         assert!(serde_json::from_value::<Reply>(missing).is_err());
+    }
+
+    #[test]
+    fn solve_status_accepts_only_supported_node_and_rank_pairs() {
+        for (nodes, ranks, valid) in [
+            (1, 1, true),
+            (2, 2, true),
+            (2, 4, true),
+            (3, 3, true),
+            (3, 6, true),
+            (5, 5, true),
+            (10, 10, true),
+            (15, 15, true),
+            (1, 2, false),
+            (4, 4, false),
+            (5, 10, false),
+            (10, 20, false),
+            (15, 30, false),
+            (10, 9, false),
+            (0, 0, false),
+        ] {
+            let mut value = reply();
+            value["nodes"] = json!(nodes);
+            value["ranks"] = json!(ranks);
+            let receipt: super::Receipt = serde_json::from_value(value).unwrap();
+            assert_eq!(receipt.valid(), valid, "{nodes} nodes, {ranks} ranks");
+        }
     }
 }

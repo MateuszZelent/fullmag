@@ -16,7 +16,7 @@ import {
 } from "@/shared/ui/Dialog";
 
 import { ComputeActivity, Reservations } from "./ComputeActivity";
-import { allocationProblem, matchesAllocation } from "./allocationRules";
+import { allocationProblem, matchesAllocation, studyMpiProblem, withStudyMpiDefaults } from "./allocationRules";
 import { matchIdleRunner } from "./matchIdleRunner";
 import { ComputeAllocation } from "./ComputeAllocation";
 import {
@@ -25,7 +25,7 @@ import {
   type ActiveStudySweepSummary, type ComputeMode, type RemoteTarget, type StudyDagStageItem,
 } from "./computeEngineModel";
 import { StudySweepPoolSection } from "./StudySweepPoolSection";
-import { useEngineProjects } from "./useEngineProjects";
+import { useEngineProjects, useStudyMpiPlan } from "./useEngineProjects";
 
 export interface ComputeEngineDialogProps {
   readonly open: boolean;
@@ -166,7 +166,7 @@ function useRoutingDraft(
   const input = draft?.policy ?? forSession(source, sessionId);
   const [clock, setClock] = useState(Date.now);
   const matching = draft?.target === "pcss_runner" && draft.mode !== "local" &&
-    !input.runner_id && !input.continue_run_id && !runners.error;
+    !input.pcss_defaults.cpu_mpi && !input.runner_id && !input.continue_run_id && !runners.error;
   useEffect(() => {
     if (!matching) return;
     const timer = window.setInterval(() => setClock(Date.now()), 5000);
@@ -194,7 +194,9 @@ function useRoutingDraft(
   function route(nextMode: ComputeMode, nextTarget = target, selected?: ReadonlySet<string>) {
     const next = setStudyRouting(input, nextMode, nextTarget, stages, sessionId, selected);
     // Never submit unfinished, now hidden PCSS inputs when switching back to Local.
-    edit(nextMode === "local" ? { ...next, pcss_defaults: source.pcss_defaults } : next, nextMode, nextTarget);
+    const defaults = nextMode === "local" ? source.pcss_defaults
+      : mode === "local" ? withStudyMpiDefaults(scene, next.pcss_defaults) : next.pcss_defaults;
+    edit({ ...next, pcss_defaults: defaults }, nextMode, nextTarget);
   }
 
   function change(patch: Partial<PcssEngineDefaults>, nextTarget = target) {
@@ -253,6 +255,7 @@ function routingProblem(
     return "Assign at least one stage to each engine.";
   }
   if (mode !== "local" && target === "pcss_runner") {
+    if (policy.pcss_defaults.cpu_mpi) return "This runner does not advertise MPI study execution. Select an MPI-capable engine or turn off distribution.";
     if (!sessionId) return "Open a Fullmag session before attaching a shared runner.";
     if (routing.targets.some(item => item !== "local" && item !== "pcss_runner")) {
       return "Choose one shared runner for every PCSS stage in this study.";
@@ -295,9 +298,12 @@ function useComputeConfiguration(
   const connected = routing.mode !== "local" && signedIn;
   const needsProjectCatalog = (connected && routing.target !== "pcss_runner") || (activeSweep !== null && signedIn);
   const catalog = useEngineProjects(open && needsProjectCatalog ? engine.sessionHandle : null);
-  return computeFormState({
+  const config = computeFormState({
     engine, routing, signedIn, stages, activeSweep, sessionId, catalog, runnerResource, accountLocked, scene: scene.data,
   });
+  const mpiIssue = useStudyMpiPlan(engine.sessionHandle, routing.policy.pcss_defaults, routing.target,
+    catalog.mpiLimit, open && connected && routing.target !== "pcss_runner" && !config.issue);
+  return mpiIssue ? { ...config, issue: mpiIssue, mayApply: false, reserve: false } : config;
 }
 
 function computeFormState({ engine, routing, signedIn, stages, activeSweep, sessionId, catalog, runnerResource, accountLocked, scene }: {
@@ -332,7 +338,8 @@ function computeFormState({ engine, routing, signedIn, stages, activeSweep, sess
     ? "This session is attached to a shared runner under a different or signed-out MicroLab account. Reconnect that account in HOME → Settings before computing."
     : stale
     ? "The study, account or settings changed. Close this draft and review the current settings."
-    : routingProblem(routing, split, stages.length, remote && signedIn ? catalog : null,
+    : (remote && signedIn ? studyMpiProblem(scene, p) : null)
+      ?? routingProblem(routing, split, stages.length, remote && signedIn ? catalog : null,
       runnerLoading, runnerResource.error, runnerChoices, selectedRunner, continuationRuns, sessionId,
       Boolean(matchingLease))
       ?? (remote && target === "pcss_runner" && selectedRunner ? runnerStudyProblem(scene, selectedRunner) : null);

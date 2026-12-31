@@ -122,6 +122,7 @@ fn segments(
         ));
     }
     let mut frozen = scene.clone();
+    policy.check_study_resources(scene)?;
     frozen.study.wait_for_solve = Some(false);
     frozen.study.interactive_session_requested = Some(false);
     // Only the assigned worker may choose scratch/output paths.

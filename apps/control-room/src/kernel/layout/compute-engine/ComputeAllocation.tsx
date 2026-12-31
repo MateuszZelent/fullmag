@@ -4,6 +4,7 @@ import { Clock3, Cpu, Gpu, HardDrive, Repeat2, Zap } from "lucide-react";
 import { useId } from "react";
 
 import type { PcssEngineDefaults } from "@/kernel/api/apiTypes";
+import { MAX_CPU_MPI_NODES, maxRanksPerNode } from "@/kernel/resources/cpuMpiTopology";
 import { describeRunnerPartition, runnerImageIdentity, type RunnerSummary } from "@/kernel/api/microLabRunners";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
 import { RunnerCapabilityGroups } from "@/shared/compute/RunnerCapabilityGroups";
@@ -64,6 +65,7 @@ export function ComputeAllocation({
   const shared = target === "pcss_runner";
   const automatic = shared && !selectedRunnerId;
   const gpu = data.partition === "proxima";
+  const mpi = data.cpu_mpi;
   const options = RESERVED_DURATION_PRESETS;
   const selectedImage = selectedRunner
     ? runnerImageIdentity({ release: selectedRunner.release, sif_sha256: selectedRunner.sif_sha256 })
@@ -84,7 +86,8 @@ export function ComputeAllocation({
             {gpu ? <Gpu size={15} aria-hidden /> : <Cpu size={15} aria-hidden />}
             <select value={data.partition} onChange={event => {
               const partition = event.target.value as PcssEngineDefaults["partition"];
-              change({ partition, requested_device: partition === "proxima" ? "gpu" : "cpu" });
+              change({ partition, requested_device: partition === "proxima" ? "gpu" : "cpu",
+                ...(partition === "proxima" && mpi ? { cpu_mpi: undefined } : {}) });
             }}>
               <option disabled={!catalog.partitions.includes("standard")} value="standard">CPU · standard</option>
               <option disabled={!catalog.partitions.includes("proxima-cpu")} value="proxima-cpu">CPU · proxima-cpu</option>
@@ -189,12 +192,38 @@ export function ComputeAllocation({
           )}
         </div>
       )}
+      {(!gpu && !shared || mpi) && <fieldset className="fm-ce__field">
+        <legend>CPU distribution</legend>
+        <label>
+          <input type="checkbox" checked={!!mpi} onChange={event => change(event.target.checked
+            ? { requested_device: "cpu", cpu_mpi: { nodes: 2, ranks_per_node: 1, fabric: "infiniband_required" } }
+            : { cpu_mpi: undefined })} /> MPI over InfiniBand
+        </label>
+        {mpi && <div className="fm-ce__grid">
+          <label className="fm-ce__field">Nodes
+            <select value={mpi.nodes} onChange={event => {
+              const nodes = Number(event.target.value);
+              change({ cpu_mpi: { ...mpi, nodes, ranks_per_node: Math.min(mpi.ranks_per_node, maxRanksPerNode(nodes)) } });
+            }}>
+              {Array.from({ length: MAX_CPU_MPI_NODES }, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}
+            </select>
+          </label>
+          <label className="fm-ce__field">MPI ranks per node
+            <select value={mpi.ranks_per_node} disabled={maxRanksPerNode(mpi.nodes) === 1}
+              onChange={e => change({ cpu_mpi: { ...mpi, ranks_per_node: Number(e.target.value) } })}>
+              <option value={1}>1</option>
+              {maxRanksPerNode(mpi.nodes) === 2 && <option value={2}>2</option>}
+            </select>
+          </label>
+          <p>MicroLab reserves four additional CPU cores per node for services.</p>
+        </div>}
+      </fieldset>}
       {(!shared || automatic) && <div className="fm-ce__grid fm-ce__resources">
-        <label className="fm-ce__field">CPU cores
-          <input type="number" min={hasMatchingReservation ? Math.min(data.num_cpus, PCSS_MINIMUM_NUM_CPUS) : PCSS_MINIMUM_NUM_CPUS} max={128} required value={data.num_cpus || ""}
+        <label className="fm-ce__field">{mpi ? "Solver CPUs per node" : "CPU cores"}
+          <input type="number" min={mpi ? 6 : hasMatchingReservation ? Math.min(data.num_cpus, PCSS_MINIMUM_NUM_CPUS) : PCSS_MINIMUM_NUM_CPUS} max={mpi ? 124 : 128} required value={data.num_cpus || ""}
             onChange={e => change({ num_cpus: e.currentTarget.valueAsNumber })} />
         </label>
-        <label className="fm-ce__field">Memory (GB)
+        <label className="fm-ce__field">{mpi ? "Memory per node (GiB)" : "Memory (GB)"}
           <input type="number" min={hasMatchingReservation ? Math.min(data.memory_gb, PCSS_MINIMUM_MEMORY_GB) : PCSS_MINIMUM_MEMORY_GB} max={1024} required value={data.memory_gb || ""}
             onChange={e => change({ memory_gb: e.currentTarget.valueAsNumber })} />
         </label>

@@ -45,7 +45,46 @@ Przy `auto` manifest zachowuje preferencję i faktyczne urządzenie.
 | **Keep reserved** | Po **Apply & reserve** | Użytkownik może zwolnić rezerwację, ustawić limit bezczynności lub poczekać na limit Slurma. |
 | **Shared runner** | Po **Reserve runner** w HOME. Wybór w symulacji używa tego samego przydziału. | Ręczne **Drain & release**, limit bezczynności lub czasu zadania. |
 
-### Planowanie jednego obliczenia CPU na dwóch lub trzech węzłach
+### Planowanie obliczenia CPU na 1–15 węzłach
+
+W zwykłym Compute Engine można zaplanować zasoby dla całego badania.
+Parametr `pcss_defaults.cpu_mpi` zawiera `nodes`, `ranks_per_node`
+i `fabric="infiniband_required"`. Przy włączonym MPI `num_cpus` oznacza
+liczbę CPU symulacji na węzeł, a `memory_gb` pamięć jednego węzła w GiB.
+Przykładowo 5 węzłów z 6 CPU i 24 GiB daje 30 CPU symulacji, 50 CPU
+przydziału i 120 GiB. Bez pola `cpu_mpi` pozostaje dotychczasowe znaczenie
+parametrów. Jeden węzeł z włączonym MPI to jawny pomiar odniesienia.
+
+Wszystkie liczby węzłów od 1 do 15 dopuszczają jeden proces na węzeł.
+Dla 2 i 3 węzłów można też wybrać po dwa procesy. Limit konta może być niższy.
+Podział CPU przez liczbę procesów na węzeł musi być całkowity.
+
+Zwykły Remote Solver sprawdza zgodność planu z MicroLabem przed przydziałem.
+Obecna brama Box nie potrafi wykonać pełnego badania ani zwrócić kompletu
+artefaktów. Dla tej konfiguracji plan zawiera blokadę. Wznowienie badania,
+dołączenie do rezerwacji i ponowne użycie istniejącego wykonawcy podlegają tej
+samej kontroli. Samo ustawienie liczby węzłów nie uprawnia do powielenia
+skryptu na każdym z nich ani do uruchomienia badania na jednym węźle.
+
+`engine.cpu_mpi_resources(pool_id=...)` zwraca standardowe
+`fm.ComputeResources` dla `study.resources(...)`. Przygotowanie żądania
+działa lokalnie i nie wymaga logowania. Identyfikator puli musi wskazywać
+konkretny cel wykonania. Nie jest numerem projektu ani zadania Slurma.
+
+```python
+engine = fm.remote_engine(
+    device="cpu", partition="standard", num_cpus=6, memory_gb=24,
+    cpu_mpi={"nodes": 5, "ranks_per_node": 1, "fabric": "infiniband_required"},
+)
+study.resources(engine.cpu_mpi_resources(pool_id="example-cpu-pool"))
+```
+
+W `ProblemIR` wątki dotyczą pojedynczego procesu, a rezerwacja pamięci
+całego zadania. Geometria, siatka, materiały, integrator i kolejność etapów
+pozostają częścią badania. Przed eksportem zdalnym Fullmag odrzuca m.in.
+żądanie rozproszone bez planu MPI, konflikt z GPU, niezgodną liczbę procesów
+i przekroczenie dostępnej pamięci. Zgodność żądania z zasobami nie oznacza,
+że wykonawca obsługuje potrzebne operatory.
 
 Funkcja `fm.plan_microlab_cpu_mpi` pozwala policzyć zasoby przed rezerwacją.
 Wymaga uruchomionego lokalnego API Fullmaga, sesji MicroLaba w zmiennej
@@ -91,7 +130,8 @@ zbioru ASCII. Skrót służy wyłącznie do porównania kształtu przydziału.
 | `headless`, `remote-controlled`, `remote` | Jeden skrypt, jedna sesja zdalna albo jeden kontener WebUI. |
 | `pool` | Jeden solver na pracownika. `concurrent_nodes` uwzględnia wszystkich pracowników. |
 
-Dozwolone są `standard` i `proxima-cpu`, 1 lub 2 procesy na węzeł oraz całe
+Dozwolone są `standard` i `proxima-cpu`, jeden proces na węzeł (dwa tylko
+przy 2 lub 3 węzłach) oraz całe
 GiB w polu `memory_mib_per_node`. Serwer ogranicza węzeł do 10–128 CPU
 i 24–1024 GiB, dla WebUI do 48 CPU i 700 GiB. To limity formularza.
 Dostępność rdzeni, pamięci i transport MPI wymagają potwierdzenia dla
