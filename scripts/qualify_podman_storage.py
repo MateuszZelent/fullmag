@@ -35,6 +35,17 @@ def verify_reader_pair(old, new, previous, current):
             "cross-version qualification requires two distinct images and package readers")
 
 
+def testlab_scanner():
+    """Use the provisioner's source verbatim, without a second copy of the scanner."""
+    path = ROOT / "testlab/adapters/fullmag-provisioner/build-inventory.mjs"
+    start, end = "const SCAN_ARTIFACTS_PY = [\n", '\n].join("\\n");'
+    raw = path.read_text(encoding="utf-8")
+    require(raw.count(start) == 1 and end in raw.split(start)[1], "unknown TestLab scanner format")
+    lines = json.loads("[" + raw.split(start)[1].split(end)[0].rstrip().removesuffix(",") + "]")
+    require(lines and all(isinstance(line, str) for line in lines), "invalid TestLab scanner")
+    return "\n".join(lines)
+
+
 def verified_store(binding, expected):
     primary = "unix://" + str(podman_socket(storage_dotenv(binding.main_checkout)))
     require(binding.engine == "podman" and binding.endpoint != primary and binding.store_sha256 == expected,
@@ -92,6 +103,9 @@ class Fixture:
         return launch(self.binding, *args, **kw)
 
     def inspect(self, kind, key):
+        if kind == "container" and re.fullmatch(r"[a-f0-9]{64}", key):
+            row, = inspect_consumers(self.binding, [key]).documents
+            return row
         rows = json.loads(self.call(kind, "inspect", key))
         require(len(rows) == 1, "ambiguous inspection")
         return rows[0]
@@ -105,19 +119,29 @@ class Fixture:
         self.volumes.append((name, row))
 
     def verify(self, i, *, running=True):
+        return self.verify_document(i, self.inspect("container", self.members[i]["id"]), running=running)
+
+    def verify_document(self, i, row, *, running):
         item = self.members[i]
-        row = self.inspect("container", item["id"])
         require(row["Id"] == item["id"] and row["Config"]["Labels"][OWNER] == self.nonce
                 and row["Config"]["Labels"]["com.docker.compose.project"] == item["name"]
+                and row["Config"]["Labels"].get("com.docker.compose.service") == "probe"
+                and row.get("HostConfig", {}).get("ReadonlyRootfs") is True
                 and all(row["Config"]["Labels"].get(k) == v
                         for k, v in fixture_labels(item["name"], self.nonce, i).items())
                 and row["Image"].removeprefix("sha256:") == item["image"].removeprefix("sha256:")
                 and row["State"]["Running"] is running and row["State"]["StartedAt"] == item["start"],
                 "probe identity changed")
         mounts = {m["Destination"]: m for m in row["Mounts"]}
-        require(mounts["/qa"]["Source"] == str(ROOT) and not mounts["/qa"]["RW"]
-                and mounts["/pool"]["Name"] == self.base + "-pool"
-                and mounts["/scratch"]["Name"] == item["name"] + "-scratch", "mount drift")
+        require(len(row["Mounts"]) == 3 and set(mounts) == {"/qa", "/pool", "/scratch"}
+                and mounts["/qa"]["Type"] == "bind" and mounts["/qa"]["Source"] == str(ROOT)
+                and mounts["/qa"]["RW"] is False, "probe bind or mount inventory changed")
+        roots = {name: doc["Mountpoint"] for name, doc in self.volumes}
+        for target, name in (("/pool", self.base + "-pool"), ("/scratch", item["name"] + "-scratch")):
+            mount = mounts[target]
+            require(mount["Type"] == "volume" and mount.get("Name") == name
+                    and mount.get("Source") == roots[name] and mount["RW"] is True
+                    and mount.get("SubPath") == "", "probe volume drift")
         return row
 
     def start(self, i, image):
@@ -290,7 +314,10 @@ class Fixture:
         members = [by_id[self.members[i]["id"]] for i in range(3)]
         require(not any(retirement._group_match(r, actual) for r in members), "probe shadows real DEV")
         helper, foreign, stopped = members
-        check(helper, {helper["Id"]})
+        for i, row in enumerate(members):
+            self.verify_document(i, row, running=i != 2)
+        self.ping(0)
+        check(helper, {self.members[0]["id"]})
         for row in members:
             rejected(lambda: check(row, set()))
         mounts = [m for m in stopped["Mounts"] if m["Type"] == "volume"]
@@ -303,6 +330,99 @@ class Fixture:
         wrong["volumes"][self.members[2]["name"] + "-scratch"]["name"] = self.members[1]["name"] + "-scratch"
         rejected(lambda: _compare(stopped, stopped, wrong, "backend"))
         return dict(running=2, stopped=1, foreign=foreign["Id"], helper=helper["Id"], drift_rejected=True)
+
+    def helper_roles(self):
+        """Exercise the actual initializer and TestLab inventory payloads on fresh volumes."""
+        import hashlib
+        import docker_backend_volume_cache as cache
+        import docker_cache_retirement as retirement
+        import docker_shared_build_storage as shared
+
+        key = hashlib.sha256(self.base.encode()).hexdigest()
+        descriptors = shared.volume_descriptors(self.nonce)
+        names = {role: self.base + "-role-" + role for role in descriptors}
+        for name in names.values():
+            self.volume(name)
+        roots = {name: doc["Mountpoint"] for name, doc in self.volumes}
+        package = names[shared.PACKAGE_ROLE]
+        target = dict(name=package, mountpoint=roots[package])
+        identity = dict(worktree_id=self.base, project_id=self.nonce, compose_project=self.base)
+        report = {}
+        for role in ("initializer", "inventory-scan"):
+            init = role == "initializer"
+            labels = {OWNER: self.nonce}
+            env = {"NVIDIA_VISIBLE_DEVICES": "void"}
+            if init:
+                labels.update(shared.initializer_labels(self.nonce, key))
+                env.update(shared.initializer_environment(key))
+                source = shared.INITIALIZER_SCRIPT
+            else:
+                labels["com.fullmag.valid-provisioner.helper"] = role
+                source = testlab_scanner()
+            name = self.base + "-" + role
+            volumes = list(names) if init else [shared.PACKAGE_ROLE]
+            spec = {"name": name, "services": {"probe": {
+                "container_name": name, "image": self.image, "pull_policy": "never",
+                "entrypoint": ["/bin/bash", "-euc"] if init else ["/usr/local/bin/python3", "-B", "-c"],
+                "command": [source.replace("$", "$$")], "user": "0:0" if init else "65532:65532",
+                "network_mode": "none", "healthcheck": {"disable": True}, "read_only": True,
+                "cap_drop": ["ALL"], "cap_add": ["CHOWN", "DAC_OVERRIDE", "FOWNER"] if init else [],
+                "security_opt": ["no-new-privileges:true"], "pids_limit": 64, "mem_limit": "256m",
+                "labels": labels, "environment": env,
+                "volumes": [dict(type="volume", source=r, target=descriptors[r]["target"],
+                                 read_only=not init, volume={"nocopy": True}) for r in volumes]}},
+                    "volumes": {r: {"external": True, "name": names[r]} for r in volumes}}
+            self.call("compose", "--project-name", name, "-f", "-", "create", "--no-build",
+                      "--pull", "never", data=json.dumps(spec).encode())
+            cid = self.inspect("container", name)["Id"]
+
+            def inspect_role():
+                row, = inspect_consumers(self.binding, [cid]).documents
+                actual = row["Config"]["Labels"]
+                require(row["Id"] == cid and row["Image"].removeprefix("sha256:") == self.image[7:]
+                        and row["State"]["Running"] is False
+                        and actual.get("com.docker.compose.project") == name
+                        and actual.get("com.docker.compose.service") == "probe"
+                        and all(actual.get(k) == v for k, v in labels.items()), "role helper identity changed")
+                expected = {(names[r], roots[names[r]], descriptors[r]["target"], init, "") for r in volumes}
+                observed = {(m.get("Name"), m.get("Source"), m["Destination"], m["RW"], m.get("SubPath"))
+                            for m in row["Mounts"] if m["Type"] == "volume"}
+                require(len(row["Mounts"]) == len(expected) and observed == expected, "role mounts changed")
+                return row
+
+            row = inspect_role()
+            try:
+                require(row["HostConfig"].get("ReadonlyRootfs") is True
+                        and row["Config"]["User"] == spec["services"]["probe"]["user"]
+                        and row["Config"]["Cmd"] == [source], "role command or user mismatch")
+                output = self.call("start", "-a", cid, timeout=60)
+                row = inspect_role()
+                require(row["State"]["ExitCode"] == 0, "helper failed")
+                if init:
+                    shared.validate_initializer_receipt(output, key)
+                    cache._assert_shared_package_mounts(
+                        row, row["Config"], row["Config"]["Labels"], row["Mounts"],
+                        dict(project_id=self.nonce, volume_names={cache.PACKAGE_VOLUME_ROLE: package}),
+                        roots[package])
+                else:
+                    require(json.loads(output) == {"packages": []}, "unexpected TestLab scan result")
+                # Neither role owns the retirement lease, even with correct labels and exit status.
+                try:
+                    retirement._check_consumers([row], identity, [], target, {key}, set())
+                except retirement.CacheRetirementError as error:
+                    require("Unknown shared package consumer" in str(error), "unexpected role rejection")
+                else:
+                    raise RuntimeError("unleased helper bypassed retirement")
+                report[role] = dict(id=cid, blocked_while_attached=True,
+                                    payload_sha256=hashlib.sha256(source.encode()).hexdigest())
+            finally:
+                inspect_role()
+                self.call("rm", cid)
+            rows = inspect_consumers(self.binding, retry_vanished=True).documents
+            require(all(r["Id"] != cid for r in rows), "helper still attached")
+            retirement._check_consumers(rows, identity, [], target, {key}, set())
+            report[role]["unblocked_after_detach"] = True
+        return report
 
     def exercise(self):
         self.volume(self.base + "-pool")
@@ -356,6 +476,7 @@ class Fixture:
                     if any(m.get("Name") == self.base + "-pool" for m in d["Mounts"])}
         require(attached == {m["id"]: i != 2 for i, m in self.members.items()}, "lost stopped consumer")
         self.report["T07"] = self.verify_consumers(docs)
+        self.report["T07"]["roles"] = self.helper_roles()
         for i in (0, 1):
             self.verify(i)
             self.ping(i)
@@ -382,6 +503,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--cycles", action="store_true")
     modes.add_argument("--contracts-only", action="store_true")
+    modes.add_argument("--helper-roles", action="store_true")
     modes.add_argument("--fault-matrix", action="store_true")
     args = parser.parse_args()
     require(args.old_image != args.image, "old and new image IDs must differ")
@@ -401,6 +523,9 @@ def main():
             admission.recheck(op)
             if args.cycles:
                 ok = fixture.cycles()
+            elif args.helper_roles:
+                fixture.report["T07"] = fixture.helper_roles()
+                ok = True
             elif args.fault_matrix:
                 fixture.volume(fixture.base + "-pool")
                 rows = fixture.standalone(0, "fault-matrix", fixture.image)

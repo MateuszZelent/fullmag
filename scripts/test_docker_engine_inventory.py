@@ -89,6 +89,45 @@ class EngineFixture(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Rootless Podman and WSL use Linux UID and socket paths")
 class EngineInventoryTests(EngineFixture):
+    def test_probe_authority_requires_full_identity_and_exact_mounts(self):
+        import qualify_podman_storage as qa
+        image = "sha256:" + "a" * 64
+        with engine.engine_scope(self.repo) as pin:
+            probe = qa.Fixture(pin, image, None)
+        name = probe.base + "-0"
+        probe.members[0] = dict(id=ID, name=name, start="pinned", image=image)
+        mounts = [dict(Type="bind", Destination="/qa", Source=str(qa.ROOT), RW=False)]
+        for target, volume in (("/pool", probe.base + "-pool"), ("/scratch", name + "-scratch")):
+            probe.volumes.append((volume, {"Mountpoint": ROOT + volume}))
+            mounts.append(dict(Type="volume", Name=volume, Destination=target,
+                               Source=ROOT + volume, RW=True, SubPath=""))
+        labels = {qa.OWNER: probe.nonce, **qa.fixture_labels(name, probe.nonce, 0),
+                  "com.docker.compose.project": name, "com.docker.compose.service": "probe"}
+        row = dict(Id=ID, Config=dict(Labels=labels), State=dict(Running=True, StartedAt="pinned"),
+                   Image=image, Mounts=mounts, HostConfig=dict(ReadonlyRootfs=True))
+        with patch.object(probe, "inspect", return_value=row):
+            self.assertEqual(probe.verify(0), row)
+        for key, value in (("Source", "/elsewhere"), ("RW", False), ("SubPath", "group")):
+            wrong = deepcopy(row)
+            wrong["Mounts"][1][key] = value
+            with self.subTest(key=key), patch.object(probe, "inspect", return_value=wrong):
+                with self.assertRaises(RuntimeError):
+                    probe.verify(0)
+        for mutation in ("extra", "duplicated", "service", "writable", "missing-subpath"):
+            wrong = deepcopy(row)
+            if mutation in ("extra", "duplicated"):
+                wrong["Mounts"].append(dict(wrong["Mounts"][0], Destination=(
+                    "/extra" if mutation == "extra" else "/qa")))
+            elif mutation == "service":
+                wrong["Config"]["Labels"]["com.docker.compose.service"] = "stranger"
+            elif mutation == "missing-subpath":
+                del wrong["Mounts"][2]["SubPath"]
+            else:
+                wrong["HostConfig"]["ReadonlyRootfs"] = False
+            with self.subTest(mutation=mutation), patch.object(probe, "inspect", return_value=wrong):
+                with self.assertRaises(RuntimeError):
+                    probe.verify(0)
+
     def test_interoperability_needs_distinct_images_and_reader_hashes(self):
         from qualify_podman_storage import verify_reader_pair
         old, new = "sha256:" + "1" * 64, "sha256:" + "2" * 64
