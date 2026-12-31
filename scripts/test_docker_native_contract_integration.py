@@ -121,10 +121,21 @@ class NativeContractIntegrationTests(unittest.TestCase):
             snapshot = "a" * 64
             (cpu / "CMakeCache.txt").write_text(f"FULLMAG_FEM_SOURCE_SNAPSHOT_SHA256:STRING={snapshot}\n")
             (cpu / "cpu_mpi_runtime_contract").write_bytes(b"runtime")
+            solve = cpu / "fullmag_cpu_mpi_solve"
+            solve.write_bytes(b"solve")
             exchange = cpu / "backends/fem/fem_mpi_exchange_contract"
             exchange.write_bytes(b"exchange")
             first = native_contracts._cpu_mpi_fem_inputs(root, snapshot)
             self.assertTrue(native_contracts._valid_cpu_mpi_fem_inputs(first))
+            incomplete = dict(first)
+            del incomplete["solve_binary_sha256"]
+            self.assertFalse(native_contracts._valid_cpu_mpi_fem_inputs(incomplete))
+            solve.write_bytes(b"changed")
+            self.assertNotEqual(first, native_contracts._cpu_mpi_fem_inputs(root, snapshot))
+            solve.unlink()
+            with self.assertRaises(native_contracts.NativeContractError):
+                native_contracts._cpu_mpi_fem_inputs(root, snapshot)
+            solve.write_bytes(b"solve")
             exchange.write_bytes(b"changed")
             self.assertNotEqual(first, native_contracts._cpu_mpi_fem_inputs(root, snapshot))
             with self.assertRaises(native_contracts.NativeContractError):
