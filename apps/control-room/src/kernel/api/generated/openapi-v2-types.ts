@@ -37754,6 +37754,47 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    duration_minutes: number;
+                    /** @enum {string} */
+                    operation: "reserve_cpu_mpi";
+                    /** Format: uuid */
+                    request_id: string;
+                    spec: {
+                        allocation: {
+                            /** @enum {string} */
+                            fabric: "infiniband_required";
+                            memory_mib_per_node: number;
+                            nodes: number;
+                            ranks_per_node: number;
+                            /** @enum {string} */
+                            schema: "fullmag.microlab.cpu_mpi.v1";
+                            threads_per_rank: number;
+                        };
+                        /** @description One except for independent workers in pool mode. */
+                        max_workers?: number;
+                        /** @enum {string} */
+                        mode: "pcss_runner" | "pcss_per_compute" | "pcss_reserved" | "headless" | "remote-controlled" | "remote" | "pool";
+                        /** @enum {integer} */
+                        num_gpus?: 0;
+                        /** @enum {string} */
+                        partition: "standard" | "proxima-cpu";
+                        /** @description Only a personal Shared Runner can omit the project. */
+                        project_id?: number | null;
+                    };
+                } | {
+                    /** @enum {string} */
+                    operation: "status_cpu_mpi";
+                    /** Format: uuid */
+                    request_id: string;
+                } | {
+                    expected_attempt_id: string;
+                    expected_slurm_job_id: string | null;
+                    /** @enum {string} */
+                    operation: "release_cpu_mpi";
+                    /** Format: uuid */
+                    request_id: string;
+                    task_id: number;
+                } | {
                     allocation: {
                         /** @enum {string} */
                         fabric: "infiniband_required";
@@ -37838,6 +37879,45 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        allocation_sha256: string;
+                        /** @enum {boolean} */
+                        can_submit: false;
+                        duration_minutes: number;
+                        /** @enum {string} */
+                        operation: "reserve_cpu_mpi" | "status_cpu_mpi" | "release_cpu_mpi";
+                        /** Format: uuid */
+                        request_id: string;
+                        reservations: {
+                            allocated_hosts: string[];
+                            attempt_id: string;
+                            control_host: string | null;
+                            slurm_job_id: string | null;
+                            status: string;
+                            task_id: number;
+                        }[];
+                        spec: {
+                            allocation: {
+                                /** @enum {string} */
+                                fabric: "infiniband_required";
+                                memory_mib_per_node: number;
+                                nodes: number;
+                                ranks_per_node: number;
+                                /** @enum {string} */
+                                schema: "fullmag.microlab.cpu_mpi.v1";
+                                threads_per_rank: number;
+                            };
+                            /** @description One except for independent workers in pool mode. */
+                            max_workers?: number;
+                            /** @enum {string} */
+                            mode: "pcss_runner" | "pcss_per_compute" | "pcss_reserved" | "headless" | "remote-controlled" | "remote" | "pool";
+                            /** @enum {integer} */
+                            num_gpus?: 0;
+                            /** @enum {string} */
+                            partition: "standard" | "proxima-cpu";
+                            /** @description Only a personal Shared Runner can omit the project. */
+                            project_id?: number | null;
+                        };
+                    } | {
                         allocation: {
                             /** @enum {string} */
                             fabric: "infiniband_required";
@@ -37893,6 +37973,10 @@ export interface operations {
                             temporary_engine?: boolean;
                             time_limit: string;
                         }[];
+                        /** @description Per-owner node ceiling for explicit CPU reservations. Zero disables new requests. */
+                        cpu_mpi_max_nodes?: number;
+                        /** @description Open CPU MPI reservation requests owned by the current account, newest first. */
+                        cpu_mpi_open_requests?: string[];
                         enabled: boolean;
                         /** @enum {string} */
                         operation: "catalog";

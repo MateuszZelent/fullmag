@@ -1530,6 +1530,14 @@
   border: 1px solid var(--fm-border-subtle);
 }
 
+.fm-ml-sheet-modes.fm-ml-cpu-options {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.fm-ml-resources.fm-ml-cpu-resources {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
+}
+
 .fm-ml-sheet-modes button[aria-pressed="true"] {
   background: var(--fm-raised-bg);
   color: var(--fm-accent-text);

@@ -693,4 +693,12 @@ RUN git config --global --add safe.directory /workspace
 # Scope BLAS reductions to a single thread during curved P2 mesh correction.
 RUN python3 -m pip install --no-cache-dir threadpoolctl==3.6.0
 
+# The CPU MPI contract links the double-precision distributed FFTW interface.
+# Keep this layer after the cached CUDA/MFEM toolchain.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libfftw3-dev libfftw3-mpi-dev && \
+    rm -rf /var/lib/apt/lists/* && \
+    test -r /usr/include/fftw3-mpi.h && \
+    python3 -c 'import json,subprocess,sys; from pathlib import Path; p=Path(sys.argv[1]); value=json.loads(p.read_text()); value["actual"].setdefault("system_packages", {}).update({name:subprocess.check_output(["dpkg-query","-W","-f=${Version}",name],text=True).strip() for name in ("libfftw3-dev","libfftw3-mpi-dev","libfftw3-double3","libfftw3-mpi3")}); p.write_text(json.dumps(value,indent=2,sort_keys=True)+chr(10))' "${INSTALL_PREFIX}/share/fullmag/dependency-versions.json"
+
 CMD ["sleep", "infinity"]
