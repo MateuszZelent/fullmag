@@ -104,6 +104,11 @@ export function WorkspaceBootstrapGate() {
 
   return (
     <div className="fm-startup-root">
+      {/* The native splash may already be closed on reload or after its timeout.
+          Keep a server-rendered status available until the application loads. */}
+      {!AppRoot && !splash.error && (
+        <p className="fm-desktop-startup-status" role="status">Loading Control Room…</p>
+      )}
       {splash.visible && !bypassInlineSplash && (
         <SessionAssembly
           target={splash.target}
@@ -115,7 +120,7 @@ export function WorkspaceBootstrapGate() {
         />
       )}
       <div className="fm-startup-app" inert={(splash.visible && !bypassInlineSplash) || undefined}>
-        {AppRoot ? <AppRoot /> : bypassInlineSplash ? (
+        {AppRoot ? <AppRoot /> : (embedded || (desktopSplash && splash.error)) ? (
           <div
             className="grid h-full place-content-center gap-3 p-8 text-center"
             role={splash.error ? "alert" : "status"}
