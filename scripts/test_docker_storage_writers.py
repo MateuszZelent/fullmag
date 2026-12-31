@@ -143,16 +143,21 @@ class WriterSourceTests(unittest.TestCase):
             for path in (ROOT / relative).rglob("*"):
                 if not (path.suffix in {".py", ".ps1", ".sh", ".mjs", ".rs"} or path.name.startswith("Dockerfile")):
                     continue
-                if path.name.startswith("test_") or "tests" in path.parts or path.name == "docker_storage_writers.py":
+                # test_*.sh scripts can be launchers that write to a real target.
+                if ((path.name.startswith("test_") and path.suffix != ".sh")
+                        or "tests" in path.parts or path.name == "docker_storage_writers.py"):
                     continue
                 source = path.read_text(encoding="utf-8")
-                if re.search(r"CARGO_TARGET_(DIR|ROOT)|--target-dir|/test-target\b|cargo-targets/", source):
+                if re.search(r"CARGO_TARGET_(DIR|ROOT)|PODMAN_DESKTOP_CONTAINER_TARGET_DIR|--target-dir|/test-target\b|cargo-targets/", source):
                     self.assertIn(path.relative_to(ROOT).as_posix(), writers.TARGET_SOURCES)
                     if path.name == "cargo_target_guard.rs":
                         source = source.replace("CARGO_TARGET_DIR=/path/outside/worktree cargo ...", "")
                     self.assertFalse(writers.unknown_cargo_targets(source), str(path))
         self.assertFalse(writers.unknown_cargo_targets((ROOT / "justfile").read_text(encoding="utf-8")))
+        self.assertFalse(writers.unknown_cargo_targets(
+            'PODMAN_DESKTOP_CONTAINER_TARGET_DIR="/opt/fullmag-podman/cargo-target"'))
         for source in ("CARGO_TARGET_DIR=/build/test-target", "cargo test --target-dir /build/rogue",
+                       'PODMAN_DESKTOP_CONTAINER_TARGET_DIR="/workspace/target"',
                        "env['CARGO_TARGET_DIR'] = '/build/new'", "foo='/workspace/.fullmag-build/cargo-targets/extra'"):
             with self.subTest(source=source):
                 self.assertTrue(writers.unknown_cargo_targets(source))

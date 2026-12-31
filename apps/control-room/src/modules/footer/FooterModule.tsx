@@ -126,7 +126,6 @@ function FooterModuleContent({ kernel }: ModuleProps) {
   );
   const dockExpanded = useBottomDockExpanded();
   const tabList = useRef<HTMLDivElement>(null);
-  const previousTab = useRef(activeTab);
   const [telemetryNavigationHost, setTelemetryNavigationHost] = useState<HTMLDivElement | null>(null);
   const [telemetryStatusHost, setTelemetryStatusHost] = useState<HTMLDivElement | null>(null);
   const [sceneSnapshot, setSceneSnapshot] = useState<SceneResource | null>(null);
@@ -254,14 +253,6 @@ function FooterModuleContent({ kernel }: ModuleProps) {
     });
   }, [kernel.bus, kernel.layout]);
 
-  // Any request for a dock tab (tab click, status bar, command, antenna
-  // auto-open) unfolds a collapsed dock, like picking a ribbon tab.
-  useEffect(() => {
-    if (previousTab.current === activeTab) return;
-    previousTab.current = activeTab;
-    setBottomDockExpanded(true);
-  }, [activeTab]);
-
   useEffect(() => {
     const selected = tabList.current?.querySelector<HTMLElement>('[aria-selected="true"]');
     if (selected && tabList.current) revealFooterTab(tabList.current, selected);
@@ -332,7 +323,7 @@ function FooterModuleContent({ kernel }: ModuleProps) {
           className="fm-footer__tabs"
           aria-label="Bottom diagnostics"
           onClick={(event) => {
-            // The open tab of a folded dock unfolds it (other tabs do via activeTab).
+            // Re-selecting the active tab does not fire onValueChange.
             if (!dockExpanded && event.target instanceof Element && event.target.closest('[role="tab"]')) {
               setBottomDockExpanded(true);
             }

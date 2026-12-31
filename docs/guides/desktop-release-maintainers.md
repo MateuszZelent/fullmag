@@ -119,6 +119,74 @@ potwierdza ją na GitHub. **Check now** zawsze ponawia sprawdzenie.
 Przełącznik **Check automatically** zapisuje `desktop.updates.automatic` w lokalnej
 bazie workspace. Pobranie wymaga kliknięcia i odbywa się w przeglądarce systemowej.
 
+## Lokalne budowanie, testy i diagnostyka GUI w Linuksie przez Podman
+
+To osobna ścieżka przygotowania lokalnej paczki desktopowej na Linuksie
+i WSL. Do codziennego developmentu Fullmaga służy grupa Compose wybranego
+checkoutu. Do wydania publicznego służy workflow opisany niżej.
+
+Skrypty wymagają Basha, Pythona 3, narzędzi GNU i Podmana na tym samym hoście
+co źródła. Domyślne tagi obrazów zawierają skrót `docker/linux-desktop/Dockerfile`.
+Etap `builder` dostarcza Node 24.18.0, pnpm 10.8.1 i Rust stable. Etap
+`gui-diag` dodaje środowisko X11 i narzędzia do zrzutów ekranu.
+
+- Źródła są tylko do odczytu. W kontenerze powstają schematy ACL Tauri
+  i robocza kopia Control Room. Każdy eksport trafia do nowego podkatalogu
+  `run.*` we wskazanym `--output-dir`. Skrypt wypisuje dokładną ścieżkę.
+  Katalog wyjściowy musi być rozłączny z drzewem źródeł.
+- Podman przechowuje zależności w `fullmag-podman-desktop-cargo-v2`
+  i `fullmag-podman-desktop-pnpm-v2`. Każdy checkout ma własny
+  `fullmag-podman-desktop-target-v2-<id>`. Blokada trwa do końca eksportu.
+  Wolumeny muszą mieć etykietę `org.fullmag.desktop.cache` właściwą dla ich
+  roli. Skrypty nie przejmują starszych wolumenów bez etykiety.
+- Lokalny socket można wskazać przez `FULLMAG_PODMAN_URL=unix:///ścieżka`
+  lub `FULLMAG_PODMAN_SOCKET`. Gdy tych zmiennych nie ustawiono,
+  `FULLMAG_PODMAN_MODE=local` wybiera lokalny silnik. Domyślnie skrypt
+  sprawdza jeszcze socket z `.env` głównego checkoutu i `CONTAINER_HOST`.
+  Adres innego hosta lub brak skonfigurowanego gniazda przerywa operację.
+
+| Polecenie `just` | Skrypt | Przeznaczenie |
+|---|---|---|
+| `just build-desktop-linux-podman` | `scripts/build_desktop_linux_podman.sh` | Buduje `fullmag-ui` (oraz opcjonalny statyczny eksport Control Room; szybki build Rust: `--profile debug --skip-frontend`) i eksportuje artefakty poza repozytorium (`--output-dir`). |
+| `just test-desktop-linux-podman` | `scripts/test_desktop_linux_podman.sh` | Uruchamia `check_linux_desktop_deps.sh`, `scripts/test_cargo_target_guard.py` oraz testy jednostkowe Rust `fullmag-desktop` (`fullmag-ui`). |
+| `just diag-desktop-linux-podman [url] [flagi]` | `scripts/test_desktop_linux_podman.sh --gui-diag` | Uruchamia zbudowane `fullmag-ui` w etapie `gui-diag` pod `Xvfb` + `Fluxbox` + `dbus-run-session`, mierzy czas mapowania okna, geometrię X11, logi WebKitGTK/EGL oraz opcjonalne zrzuty PNG (`--screenshots`, `--disable-dmabuf`, `--software-gl`, `--output-dir`). Akceptuje zarówno flagi (`--dry-run`), jak i goły adres `http(s)://...`. |
+| `just build-installer-linux-podman` | `scripts/build_installer_linux_podman.sh` | Buduje minimalną lokalną paczkę linuksową (`.tar.zst` i samowypakowujący instalator `makeself` `.run` bez osadzonego Pythona ani `release-manifest.json` z CI) poza drzewem źródeł (`--output-dir`). |
+
+Paczka domyślna zawiera `fullmag-ui`, `fullmag-api`, `fullmag`, statyczny
+Control Room i manifest silnika referencyjnego FDM CPU. Wymaga systemowych
+bibliotek GTK i WebKitGTK. Nie zawiera środowiska Pythona dla symulacji,
+usług zarządzanych ani solverów natywnych i GPU. Warianty `--ui-only`
+i `--skip-frontend` służą do diagnostyki z działającym Control Room.
+Przed ich uruchomieniem ustaw `FULLMAG_UI_URL`. Wymóg ten zapisuje się
+w polu `external_ui_required` w `share/version.json`.
+
+Instalator `.run` wymaga Pythona 3. Wskaż nowy, bezwzględny katalog w swoim
+profilu z prawem zapisu. Aplikacja używa w nim `.fullmag` na stan lokalny.
+Skrypt `uninstall.sh` sprawdza katalog i sumy kontrolne plików z instalacji.
+Zostawia pliki dodane lub zmienione, w tym zapisane sesje.
+
+Przykładowe polecenia
+
+```sh
+# Testy jednostkowe Rust fullmag-desktop (z --dry-run do podglądu komend Podmana)
+scripts/test_desktop_linux_podman.sh --dry-run
+scripts/test_desktop_linux_podman.sh
+
+# Szybki build debug samego fullmag-ui z eksportem poza repo (domyślnie ~/.cache/fullmag/desktop-podman/<slug>/run.*)
+scripts/build_desktop_linux_podman.sh --profile debug --skip-frontend --output-dir "$HOME/.cache/fullmag/desktop-podman/ui-out"
+
+# Diagnostyka startu GUI przeciwko lokalnemu Control Room DEV ze zrzutami ekranu
+scripts/test_desktop_linux_podman.sh --skip-rust-tests --gui-diag \
+  --ui-url http://127.0.0.1:3297/workspace/ --disable-dmabuf --screenshots \
+  --output-dir "$HOME/.cache/fullmag/desktop-podman/gui-diag"
+```
+
+Lista wolumenów używanych przez skrypty paczki desktopowej
+
+```sh
+podman volume ls --filter name=fullmag-podman-desktop-
+```
+
 ## Publikacja
 
 W formularzu Actions sprawdź ustawienie `publish` przed każdym startem.

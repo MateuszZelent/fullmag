@@ -201,6 +201,8 @@ scripts/verify_session_persistence.py scripts/verify_project_entrypoint_runtime.
 scripts/verify_spin_transport_authoring_parameter_parity.py scripts/ci/run_fem_positive_mass_contract.py
 scripts/ci/run_quadratic_response.py scripts/run_mtj_qualification.py
 scripts/fullmag_storage.py
+scripts/build_desktop_linux_podman.sh scripts/build_installer_linux_podman.sh
+scripts/test_desktop_linux_podman.sh scripts/podman_desktop_common.sh
 scripts/docker_claimed_runtime_checks.py scripts/docker_authoring_contract_checks.py
 scripts/docker_qa_target.py scripts/check_analyze_models.py
 scripts/export_fem_gpu_runtime.sh scripts/windows/run_fullmag_docker.ps1 scripts/make_storage_shell.sh
@@ -224,6 +226,7 @@ _TARGET_PATHS = frozenset({
     "/workspace/.fullmag-build/cargo-targets/$TargetKey/mesh-tests",
     "/tmp/fullmag-zfn2-build/cargo-targets/spin-transport-parity",
     "/build/verification/authoring-contracts/target",
+    "/opt/fullmag-podman/cargo-target",
     "/workspace/target/frozen-spins-fem-gpu",
     ".fullmag/codex-target",
 })
@@ -233,7 +236,7 @@ def unknown_cargo_targets(source):
     """Find new explicit paths, including shell commands embedded in Python."""
     unknown = set(re.findall(r"cargo-targets/([\w.$\{-]+)", source)) - _TARGET_NAMES
     for target in re.findall(
-            r"""(?:CARGO_TARGET_DIR["']?\]?\s*(?:=|:)\s*|--target-dir(?:\s+|=))["']?([./][\w.$/-]*)""",
+            r"""(?:(?:CARGO_TARGET_DIR|PODMAN_DESKTOP_CONTAINER_TARGET_DIR)["']?\]?\s*(?:=|:)\s*|--target-dir(?:\s+|=))["']?([./][\w.$/-]*)""",
             source):
         if target not in _TARGET_PATHS:
             unknown.add(target)

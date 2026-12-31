@@ -8,9 +8,20 @@
 # recipe body in the same process environment.
 set -euo pipefail
 
-if [ "$#" -ne 1 ]; then
+if [ "$#" -lt 1 ]; then
   echo "[fullmag just] expected the recipe body as the only shell argument" >&2
   exit 2
+fi
+
+podman_desktop_positional=0
+if [ "$#" -ge 2 ]; then
+  podman_desktop_body='^\./scripts/(build_desktop_linux_podman|test_desktop_linux_podman|build_installer_linux_podman)\.sh --source-root "[^"]+"( --gui-diag)? "\$@"$'
+  if [[ "$1" =~ ${podman_desktop_body} ]]; then
+    podman_desktop_positional=1
+  else
+    echo "[fullmag just] expected the recipe body as the only shell argument" >&2
+    exit 2
+  fi
 fi
 
 is_windows_shell() {
@@ -83,6 +94,28 @@ if is_windows_shell && command -v cygpath >/dev/null 2>&1; then
   if [[ "${bash_path}" == /* ]]; then
     bash_executable="$(cygpath -w "${bash_path}")"
   fi
+fi
+
+# Podman Linux desktop recipes mount the checkout read-only and keep Cargo/pnpm
+# caches in dedicated Podman named volumes. Skip prepare-links --compat so
+# `<repo>/target` and `<repo>/.fullmag` symlinks are never created in the tree.
+if [ "${podman_desktop_positional}" -eq 1 ]; then
+  podman_desktop_pattern='^\./scripts/(build_desktop_linux_podman|test_desktop_linux_podman|build_installer_linux_podman)\.sh --source-root "([^"]+)"( --gui-diag)? "\$@"$'
+  if [[ ! "${recipe}" =~ ${podman_desktop_pattern} ]]; then
+    echo "[fullmag just] invalid Podman desktop recipe" >&2
+    exit 2
+  fi
+  podman_script="${script_dir}/${BASH_REMATCH[1]}.sh"
+  podman_gui_flag="${BASH_REMATCH[3]:-}"
+  "${python_cmd}" -B "${resolver}" resolve --repo-root "${repo_root}" --profile desktop-podman >/dev/null
+  podman_exec_args=("${bash_executable}" "${podman_script}" --source-root "${repo_root}")
+  if [ -n "${podman_gui_flag}" ]; then
+    podman_exec_args+=(--gui-diag)
+  fi
+  if [ "$#" -gt 2 ]; then
+    podman_exec_args+=("${@:3}")
+  fi
+  exec "${podman_exec_args[@]}"
 fi
 
 # A remote dispatch needs no local build lock or compatibility links.

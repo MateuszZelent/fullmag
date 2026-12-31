@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import {
   act,
   type ComponentProps,
@@ -36,6 +37,7 @@ import {
 } from "../resources/ResourceRuntimeStore";
 import type { ResourceResult } from "../resources/resourceTypes";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
+import { SelectionController } from "../selection/SelectionController";
 import type { KernelApi } from "../types";
 import { LayoutController } from "./LayoutController";
 import { SimulationPreparationLog } from "./SimulationPreparationLog";
@@ -920,6 +922,14 @@ describe("mounted simulation preparation UI", () => {
         </KernelContext.Provider>,
       );
     });
+    // Exercise the transition from the mounted default tab even with a cold lazy import.
+    await settleMountedModule();
+    expect(findElement(
+      container,
+      (element) => element.getAttribute("aria-label") === "Telemetry" &&
+        element.getAttribute("aria-selected") === "true",
+      "Selected Telemetry tab",
+    )).toBeTruthy();
     expect(
       findElements(
         container,
@@ -1419,7 +1429,11 @@ function makeKernel({
           ],
         })),
       },
-      simulation: { preparation: loadPreparation },
+      data: { scalars: { window: async () => null } },
+      simulation: {
+        preparation: loadPreparation,
+        solver: { status: async () => null },
+      },
     },
     bus,
     commandDiagnostics: new CommandDiagnosticsController(),
@@ -1431,6 +1445,7 @@ function makeKernel({
     modules,
     realtimeConnection,
     resources,
+    selection: new SelectionController(bus),
   } as unknown as KernelApi;
   return { bus, kernel, layout, realtimeConnection, resources };
 }
