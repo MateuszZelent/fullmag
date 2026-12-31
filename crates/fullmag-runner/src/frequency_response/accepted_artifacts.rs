@@ -135,7 +135,14 @@ pub fn frequency_response_equilibrium_verified(plan: &FemFrequencyResponsePlanIR
         return plan.supports_accepted_equilibrium() && plan.mapped_uniform_handoff_sha256.is_some()
             && super::mapped_uniform_handoff_sha256(plan).ok() == plan.mapped_uniform_handoff_sha256;
     }
-    matches!(
+    let certified_relax = matches!(plan.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided)
+        && plan.equilibrium_provenance.as_ref().is_some_and(|provenance| {
+            provenance.accepted
+                && provenance.schema_version == "fem_frequency_domain_equilibrium_provenance.v1"
+                && provenance.source_kind == "accepted_fem_relax_stage_handoff"
+                && provenance.acceptance_gate == "relax_converged"
+        });
+    certified_relax || matches!(
         plan.equilibrium,
         fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
     ) && plan

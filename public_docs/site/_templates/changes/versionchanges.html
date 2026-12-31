@@ -39,7 +39,7 @@
 </head>
 <body id="top">
   {% set product_header %}{% include "header.html" %}{% endset %}
-  {{ product_header | replace("@@HOME@@", "https://fullmag.mzelent.pl/") | replace("@@BRAND_LOGO@@", "../_static/fullmag-favicon.svg") | replace("@@AUTHORS_URL@@", "https://fullmag.mzelent.pl/authors") | replace("@@AUTHORS_CURRENT@@", "false") | replace("@@DOCS_LINK@@", "../index.html") | replace("@@DOCS_CURRENT@@", "location") | safe }}
+  {{ product_header | replace("@@HOME@@", "https://fullmag.mzelent.pl/") | replace("@@BRAND_LOGO@@", "../_static/fullmag-favicon.svg") | replace("@@AUTHORS_URL@@", "https://fullmag.mzelent.pl/authors") | replace("@@AUTHORS_CURRENT@@", "false") | replace("@@DOCS_LINK@@", "../index.html") | replace("@@DOCS_CURRENT@@", "location") | replace("@@FORUM_NAV@@", fullmag_forum_nav | default("")) | safe }}
   <main id="main" class="version-changes-main">
     <a href="../index.html">Documentation ↗</a>
     <h1>Changes in {{ version|e }}</h1>

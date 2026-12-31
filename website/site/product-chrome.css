@@ -56,7 +56,7 @@
 }
 .fm-product-header .header-inner {
   min-height: 80px;
-  gap: clamp(14px, 1.65vw, 30px);
+  gap: clamp(14px, 1.5vw, 24px);
 }
 .fm-product-header .brand {
   font-size: 26px;
@@ -91,7 +91,7 @@
 }
 .fm-product-header #navigation {
   margin-inline: auto;
-  gap: clamp(13px, 1.6vw, 32px);
+  gap: clamp(13px, 1.1vw, 20px);
 }
 .fm-product-header #navigation,
 .fm-product-header .source-link {
@@ -198,10 +198,26 @@
     display: none;
   }
   .fm-product-header .header-inner {
-    gap: 14px;
+    gap: 13px;
   }
   .fm-product-header #navigation {
-    gap: 12px;
+    gap: 11px;
+  }
+}
+@media (min-width: 1261px) and (max-width: 1400px) {
+  :root {
+    --product-gutter: 4vw;
+  }
+  .fm-product-header .header-inner {
+    gap: 11px;
+  }
+  .fm-product-header #navigation {
+    gap: 10px;
+    font-size: 0.84rem;
+  }
+  .fm-product-header .button.small {
+    padding: 8px 13px;
+    gap: 8px;
   }
 }
 @media (max-width: 1260px) {

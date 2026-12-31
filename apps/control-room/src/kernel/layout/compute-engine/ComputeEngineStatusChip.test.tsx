@@ -3,11 +3,17 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 
+import { buildAddStudyPipelineSweepMergePatch } from "@/shared/domain/study/sweepLoopPipelinePatch";
+
 import { ComputeEngineStatusChip } from "./ComputeEngineStatusChip";
 import { createDefaultRemoteEnginePolicy, setStudyRouting } from "./computeEngineModel";
 
 const active = vi.hoisted(() => ({ sessionId: "A", locked: [] as string[], stage: "", recovery: "" }));
-vi.mock("@/kernel/remote/microLabModule", () => ({ useMicroLabEnabled: () => true }));
+const view = vi.hoisted(() => ({ enabled: true, scene: {} as Record<string, unknown> }));
+vi.mock("@/kernel/remote/microLabModule", () => ({ useMicroLabEnabled: () => view.enabled }));
+vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
+  useSceneResource: () => ({ data: view.scene }),
+}));
 vi.mock("@/kernel/runtime/useRuntimeContext", () => ({ useIsRemoteBackend: () => false }));
 vi.mock("@/kernel/resources/useSessionStatus", () => ({ useSessionResourceIdentity: () => active }));
 vi.mock("@/kernel/resources/useRemoteEngine", () => ({
@@ -24,6 +30,30 @@ vi.mock("@/kernel/resources/useRemoteEngine", () => ({
     };
   },
 }));
+
+it("opens the local sweep without enabling MicroLab and stays hidden for ordinary studies", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const onOpen = vi.fn();
+  const refresh = () => act(async () => root.render(<ComputeEngineStatusChip onOpen={onOpen} />));
+  try {
+    view.enabled = false;
+    await refresh();
+    expect(host.querySelector("button")).toBeNull();
+    const preset = buildAddStudyPipelineSweepMergePatch(14, { study: { stages: [] } }, "fmr");
+    view.scene = { revision: 14, study: preset.request.merge_patch.study };
+    await refresh();
+    const button = host.querySelector<HTMLButtonElement>('[data-action="open-compute-engine"]');
+    expect(button?.textContent).toContain("Local sweep");
+    await act(async () => button!.click());
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  } finally {
+    view.enabled = true;
+    view.scene = {};
+    await act(async () => root.unmount());
+  }
+});
 
 it("labels only the active study's runner and distinguishes a locked account", async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

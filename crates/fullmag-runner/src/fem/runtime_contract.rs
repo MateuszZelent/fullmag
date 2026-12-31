@@ -340,12 +340,8 @@ mod tests {
         RelaxationAlgorithmIR, RelaxationControlIR, ResolvedFemDemagIR,
     };
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
 
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
+    use crate::solver_runtime::selection::FEM_SELECTION_ENV_LOCK;
 
     fn tiny_fem_plan() -> FemPlanIR {
         FemPlanIR {
@@ -779,7 +775,7 @@ mod tests {
 
     #[test]
     fn all_in_gpu_request_rejects_non_strict_runtime_contracts() {
-        let _guard = env_lock().lock().expect("env mutex");
+        let _guard = FEM_SELECTION_ENV_LOCK.lock().expect("env mutex");
         unsafe {
             std::env::set_var("FULLMAG_FEM_ALL_IN_GPU", "1");
             std::env::remove_var("FULLMAG_FEM_EXECUTION");
@@ -851,7 +847,7 @@ mod tests {
 
     #[test]
     fn all_in_gpu_request_accepts_device_fem_bem_demag() {
-        let _guard = env_lock().lock().expect("env mutex");
+        let _guard = FEM_SELECTION_ENV_LOCK.lock().expect("env mutex");
         unsafe {
             std::env::set_var("FULLMAG_FEM_ALL_IN_GPU", "1");
             std::env::remove_var("FULLMAG_FEM_EXECUTION");

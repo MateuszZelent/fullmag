@@ -17336,6 +17336,146 @@
         ],
         "type": "string"
       },
+      "FmrBand": {
+        "properties": {
+          "case_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "command_id": {
+            "type": "string"
+          },
+          "equilibrium_sha256": {
+            "type": "string"
+          },
+          "generation_id": {
+            "type": "string"
+          },
+          "handoff_sha256": {
+            "type": "string"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/FmrPoint"
+            },
+            "type": "array"
+          },
+          "resolved_execution": {},
+          "run_id": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "source_content_sha256": {
+            "type": "string"
+          },
+          "stage_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "case_index",
+          "run_id",
+          "command_id",
+          "stage_id",
+          "generation_id",
+          "source_content_sha256",
+          "equilibrium_sha256",
+          "handoff_sha256",
+          "resolved_execution",
+          "points"
+        ],
+        "type": "object"
+      },
+      "FmrFrequencyBandPreview": {
+        "description": "Index ranges are half open. Frequencies are the original samples in SI.",
+        "properties": {
+          "end_index_exclusive": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "first_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "last_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "start_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start_index",
+          "end_index_exclusive",
+          "total_count",
+          "first_hz",
+          "last_hz"
+        ],
+        "type": "object"
+      },
+      "FmrPoint": {
+        "properties": {
+          "absorbed_power_density": {
+            "format": "double",
+            "type": "number"
+          },
+          "absorption_provenance": {},
+          "converged": {
+            "type": "boolean"
+          },
+          "frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "frequency_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "physical_power_density": {
+            "type": "boolean"
+          },
+          "relative_residual_l2_norm": {
+            "format": "double",
+            "type": "number"
+          },
+          "solver_relative_tolerance": {
+            "format": "double",
+            "type": "number"
+          },
+          "susceptibility_im": {
+            "format": "double",
+            "type": "number"
+          },
+          "susceptibility_provenance": {},
+          "susceptibility_re": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "frequency_index",
+          "frequency_hz",
+          "absorbed_power_density",
+          "physical_power_density",
+          "susceptibility_re",
+          "susceptibility_im",
+          "susceptibility_provenance",
+          "absorption_provenance",
+          "relative_residual_l2_norm",
+          "solver_relative_tolerance",
+          "converged"
+        ],
+        "type": "object"
+      },
       "FolderScanMember": {
         "properties": {
           "discretization": {
@@ -22106,6 +22246,34 @@
           "mode_plus_id",
           "mode_minus_id",
           "splitting_hz"
+        ],
+        "type": "object"
+      },
+      "HandoffPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "payload_base64": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "payload_base64"
+        ],
+        "type": "object"
+      },
+      "HandoffPin": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_id": {
+            "type": "string"
+          },
+          "content_sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifact_id",
+          "content_sha256"
         ],
         "type": "object"
       },
@@ -55349,6 +55517,13 @@
               "null"
             ]
           },
+          "portable_fem_relax_handoff_ready": {
+            "description": "Present on workers supporting portable FEM Relax handoffs.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "requested_execution": {
             "$ref": "#/components/schemas/SessionExecutionResource"
           }
@@ -65371,6 +65546,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "fmr_frequency_bands": {
+            "items": {
+              "$ref": "#/components/schemas/FmrFrequencyBandPreview"
+            },
+            "type": "array"
+          },
           "invalidation_scope": {
             "$ref": "#/components/schemas/SweepInvalidationScope"
           },
@@ -65433,6 +65614,13 @@
       },
       "StudySweepDagRunResponse": {
         "properties": {
+          "fmr_map_directory": {
+            "description": "Relative to pool.output_directory. Each attempt owns its own map.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pilot_sizing": {
             "oneOf": [
               {
@@ -65483,6 +65671,23 @@
       "SubmitStudySweepDagRequest": {
         "additionalProperties": false,
         "properties": {
+          "fmr_max_band_size": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "fmr_mesh_nodes": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "local": {
+            "type": "boolean"
+          },
           "max_workers": {
             "minimum": 0,
             "type": "integer"
@@ -89500,6 +89705,155 @@
           }
         },
         "summary": "Inspect live progress, worker pool status, and Pilot (#0) sizing recommendations for a Study Sweep DAG run",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/study-sweeps/runs/{pool_id}/cancel": {
+      "post": {
+        "operationId": "platform_post_platform_microlab_study_sweeps_runs_pool_id_cancel",
+        "parameters": [
+          {
+            "description": "Required for PCSS runs. Omit for local runs.",
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "pool_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudySweepDagRunResponse"
+                }
+              }
+            },
+            "description": "Current Study Sweep state after requesting cancellation"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Authentication required",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Study Sweep run not found"
+          },
+          "503": {
+            "description": "Study Sweep service unavailable"
+          }
+        },
+        "summary": "Cancel a Study Sweep run and release its workers",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/study-sweeps/runs/{pool_id}/fmr-map": {
+      "get": {
+        "operationId": "platform_get_platform_microlab_study_sweeps_runs_pool_id_fmr_map",
+        "parameters": [
+          {
+            "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "pool_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "FMFMR001, little-endian u32 rows and columns, float64 field [A/m] and frequency [Hz] axes, float64 row-major power [W/m^3] and byte mask (0 missing, 1 verified, 2 unconverged)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or rejected credentials",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Local deployment required or MicroLab module disabled"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Study sweep run not found"
+          }
+        },
+        "summary": "Read a field-resolved FMR power map with per-sample validity",
         "tags": [
           "platform"
         ]
@@ -119712,6 +120066,63 @@
         ]
       }
     },
+    "/v2/sessions/current/simulation/certified-relax-handoffs/import": {
+      "post": {
+        "operationId": "sessions_post_sessions_current_simulation_certified_relax_handoffs_import",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HandoffPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HandoffPin"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v2/sessions/current/simulation/commands": {
       "get": {
         "operationId": "simulation_get_sessions_current_simulation_commands",
@@ -119870,6 +120281,116 @@
         ]
       }
     },
+    "/v2/sessions/current/simulation/commands/{command_id}/certified-relax-handoff": {
+      "get": {
+        "operationId": "sessions_get_sessions_current_simulation_commands_command_id_certified_relax_handoff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "command_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HandoffPayload"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/current/simulation/commands/{command_id}/certified-relax-reference": {
+      "get": {
+        "operationId": "sessions_get_sessions_current_simulation_commands_command_id_certified_relax_reference",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "command_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HandoffPin"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v2/sessions/current/simulation/commands/{command_id}/failure": {
       "post": {
         "operationId": "simulation_post_sessions_current_simulation_commands_command_id_failure",
@@ -119933,6 +120454,61 @@
         },
         "tags": [
           "simulation"
+        ]
+      }
+    },
+    "/v2/sessions/current/simulation/commands/{command_id}/fmr-band": {
+      "get": {
+        "operationId": "sessions_get_sessions_current_simulation_commands_command_id_fmr_band",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "command_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FmrBand"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "sessions"
         ]
       }
     },
@@ -155248,6 +155824,72 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/simulation/certified-relax-handoffs/import": {
+      "post": {
+        "operationId": "sessions_post_sessions_session_id_simulation_certified_relax_handoffs_import",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HandoffPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HandoffPin"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/simulation/commands": {
       "get": {
         "operationId": "simulation_get_sessions_session_id_simulation_commands",
@@ -155433,6 +156075,134 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/simulation/commands/{command_id}/certified-relax-handoff": {
+      "get": {
+        "operationId": "sessions_get_sessions_session_id_simulation_commands_command_id_certified_relax_handoff",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "command_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HandoffPayload"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/simulation/commands/{command_id}/certified-relax-reference": {
+      "get": {
+        "operationId": "sessions_get_sessions_session_id_simulation_commands_command_id_certified_relax_reference",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "command_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HandoffPin"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/simulation/commands/{command_id}/failure": {
       "post": {
         "operationId": "simulation_post_sessions_session_id_simulation_commands_command_id_failure",
@@ -155505,6 +156275,70 @@
         },
         "tags": [
           "simulation"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/simulation/commands/{command_id}/fmr-band": {
+      "get": {
+        "operationId": "sessions_get_sessions_session_id_simulation_commands_command_id_fmr_band",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "command_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FmrBand"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "sessions"
         ]
       }
     },

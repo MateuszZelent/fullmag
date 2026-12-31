@@ -181,15 +181,18 @@ struct FemSelectionEnvSnapshot {
 
 impl FemSelectionEnvSnapshot {
     fn capture() -> Self {
-        Self {
-            execution: std::env::var("FULLMAG_FEM_EXECUTION").ok(),
-            all_in_gpu: std::env::var("FULLMAG_FEM_ALL_IN_GPU").ok(),
-        }
+        Self::from_sources(
+            std::env::var("FULLMAG_FEM_EXECUTION").ok().as_deref(),
+            std::env::var("FULLMAG_FEM_ALL_IN_GPU").ok().as_deref(),
+        )
     }
 
     fn from_sources(execution: Option<&str>, all_in_gpu: Option<&str>) -> Self {
         Self {
-            execution: execution.map(str::to_string),
+            // Wrappers can pass an empty value for an unset variable.
+            execution: execution
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty()),
             all_in_gpu: all_in_gpu.map(str::to_string),
         }
     }
@@ -197,6 +200,29 @@ impl FemSelectionEnvSnapshot {
     fn all_in_gpu_requested(&self) -> bool {
         matches!(self.execution.as_deref(), Some("all_in_gpu"))
             || env_flag_enabled(self.all_in_gpu.as_deref())
+    }
+}
+
+/// Refuse a `FULLMAG_FEM_EXECUTION` value that names no FEM device.
+pub(crate) fn require_known_fem_environment() -> Result<(), RunError> {
+    match FemSelectionEnvSnapshot::capture().execution.as_deref() {
+        None | Some("auto" | "cpu" | "gpu" | "cuda" | "all_in_gpu") => Ok(()),
+        Some(other) => Err(RunError {
+            message: format!(
+                "unsupported FULLMAG_FEM_EXECUTION={other}; expected auto, cpu, gpu, cuda, or all_in_gpu"
+            ),
+        }),
+    }
+}
+
+/// Device of a FEM frequency response, if its plan is bound to one.
+pub(crate) fn frequency_response_bound_device(
+    response: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Option<&'static str> {
+    match response.requested_device {
+        ExecutionDevice::Cpu => Some("cpu"),
+        ExecutionDevice::Gpu => Some("gpu"),
+        ExecutionDevice::Auto => None,
     }
 }
 
@@ -236,6 +262,18 @@ pub(crate) fn effective_fem_device_request_from_metadata(problem: &ProblemIR) ->
     )
 }
 
+/// Device that a certified mixed topology binds to its plan, if any.
+pub(crate) fn fem_plan_bound_device(plan: &FemPlanIR) -> Option<&'static str> {
+    plan.mesh_build_report
+        .as_ref()
+        .and_then(|report| report.mixed_topology_provenance.as_ref())
+        .map(|provenance| match provenance.requested_device {
+            ExecutionDevice::Cpu => "cpu",
+            ExecutionDevice::Gpu => "gpu",
+            ExecutionDevice::Auto => "auto",
+        })
+}
+
 pub(crate) fn effective_fem_device_request_for_plan(
     problem: &ProblemIR,
     plan: &FemPlanIR,
@@ -244,14 +282,8 @@ pub(crate) fn effective_fem_device_request_for_plan(
         let requested = effective_fem_device_request(problem);
         return if requested == "auto" { "cpu".into() } else { requested };
     }
-    plan.mesh_build_report
-        .as_ref()
-        .and_then(|report| report.mixed_topology_provenance.as_ref())
-        .map(|provenance| match provenance.requested_device {
-            ExecutionDevice::Cpu => "cpu".to_string(),
-            ExecutionDevice::Gpu => "gpu".to_string(),
-            ExecutionDevice::Auto => "auto".to_string(),
-        })
+    fem_plan_bound_device(plan)
+        .map(str::to_string)
         .unwrap_or_else(|| effective_fem_device_request(problem))
 }
 
@@ -599,10 +631,14 @@ pub(crate) fn runtime_fem_order(problem: &ProblemIR) -> u32 {
 
 pub(crate) fn fem_gpu_execution_forced() -> bool {
     let snapshot = FemSelectionEnvSnapshot::capture();
-    matches!(
-        snapshot.execution.as_deref(),
-        Some("gpu") | Some("all_in_gpu")
-    )
+    snapshot.all_in_gpu_requested()
+        || matches!(snapshot.execution.as_deref(), Some("gpu" | "cuda"))
+}
+
+/// Whether the environment carries a FEM device request.
+pub(crate) fn fem_device_requested_by_environment() -> bool {
+    let snapshot = FemSelectionEnvSnapshot::capture();
+    snapshot.execution.is_some() || snapshot.all_in_gpu_requested()
 }
 
 fn env_flag_enabled(value: Option<&str>) -> bool {
@@ -1034,6 +1070,61 @@ pub(crate) fn resolve_and_bind_problem_gpu(
     })
 }
 
+/// One lock for every test that changes a FEM selection variable. All tests of
+/// this crate share one process environment, so a lock per module is not enough.
+#[cfg(test)]
+pub(crate) static FEM_SELECTION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Pins the FEM selection environment for one test and restores the previous
+/// values when the test ends, also after a failed assertion.
+#[cfg(test)]
+pub(crate) struct FemSelectionEnvGuard {
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl FemSelectionEnvGuard {
+    /// Sets the listed variables and removes every other one.
+    pub(crate) fn pin(values: &[(&str, &str)]) -> Self {
+        let lock = FEM_SELECTION_ENV_LOCK.lock().expect("env mutex");
+        let previous: Vec<_> = [
+            "FULLMAG_FEM_EXECUTION",
+            "FULLMAG_FEM_ALL_IN_GPU",
+            "FULLMAG_FEM_GPU_MIN_NODES",
+        ]
+        .into_iter()
+        .map(|key| (key, std::env::var_os(key)))
+        .collect();
+        for (key, _) in &previous {
+            unsafe {
+                match values.iter().find(|(name, _)| name == key) {
+                    Some((_, value)) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for FemSelectionEnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in &self.previous {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1196,6 +1287,24 @@ mod tests {
         );
         assert_eq!(snapshot.execution.as_deref(), Some("cpu"));
         assert_eq!(snapshot.all_in_gpu.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn fem_environment_value_is_trimmed_and_an_empty_one_is_not_a_request() {
+        for (value, expected) in [
+            ("GPU", Some("gpu")),
+            (" cuda ", Some("cuda")),
+            ("", None),
+            ("  ", None),
+        ] {
+            let snapshot = FemSelectionEnvSnapshot::from_sources(Some(value), None);
+            assert_eq!(snapshot.execution.as_deref(), expected, "{value:?}");
+            assert_eq!(
+                effective_fem_device_request_from_snapshot(Some("gpu"), None, &snapshot),
+                "gpu",
+                "{value:?}"
+            );
+        }
     }
 
     #[test]

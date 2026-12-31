@@ -695,6 +695,11 @@ pub(crate) fn validate_supported_relax_source(plan: &FemPlanIR) -> Result<(), Ru
             "source relaxation plan contains rotated DMI physics outside the certified conservative micromagnetic scope",
         ));
     }
+    if plan.llb.is_some() {
+        return Err(unsupported_source_identity(
+            "source relaxation plan contains the LLB longitudinal field, which the equilibrium signatures do not include",
+        ));
+    }
     if plan.anisotropy_axis_field.is_some()
         || ((plan.ms_element_field.is_some() || plan.a_element_field.is_some())
             && plan.mtj_interfaces.is_none()

@@ -3,6 +3,7 @@
 use crate::error::ApiError;
 use crate::session::current_artifact_dir;
 use crate::types::*;
+use fullmag_runner::SOLVER_STAGING_PREFIX;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +15,13 @@ pub(crate) fn collect_artifacts(
 ) -> Result<(), ApiError> {
     for entry in std::fs::read_dir(current)? {
         let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(SOLVER_STAGING_PREFIX)
+        {
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
             if path.extension().and_then(|ext| ext.to_str()) == Some("zarr") {
@@ -235,6 +243,12 @@ pub(crate) fn try_resolve_artifact_path(
     raw: &str,
 ) -> Result<Option<PathBuf>, ApiError> {
     let relative = sanitize_artifact_relative_path(raw)?;
+    if relative
+        .iter()
+        .any(|name| name.to_string_lossy().starts_with(SOLVER_STAGING_PREFIX))
+    {
+        return Ok(None);
+    }
     let artifact_path = artifact_dir.join(relative);
     if artifact_path.exists() && artifact_path.is_file() {
         Ok(Some(artifact_path))
@@ -378,4 +392,27 @@ pub(crate) fn parse_eigen_dispersion_csv(
         });
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solver_staging_files_are_not_published_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let private = format!("{SOLVER_STAGING_PREFIX}123456");
+        std::fs::create_dir(root.path().join(&private)).unwrap();
+        let partial = format!("{private}/trace.part");
+        std::fs::write(root.path().join(&partial), b"partial").unwrap();
+        std::fs::write(root.path().join("solver_steps.csv"), b"completed").unwrap();
+        let mut files = Vec::new();
+        collect_artifacts(root.path(), root.path(), &mut files).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "solver_steps.csv");
+        assert!(try_resolve_artifact_path(root.path(), &partial)
+            .unwrap()
+            .is_none());
+        assert!(resolve_artifact_path(root.path(), "solver_steps.csv").is_ok());
+    }
 }

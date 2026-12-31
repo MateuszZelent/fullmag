@@ -227,6 +227,7 @@ pub async fn list_session_files(
             let name = path.file_name().and_then(OsStr::to_str).map(str::to_string)
                 .ok_or_else(incomplete)?;
             if name == INTERNAL_SESSION_META_DIR
+                || name.starts_with(fullmag_runner::SOLVER_STAGING_PREFIX)
                 || (name.starts_with(".fullmag-upload-") && name.ends_with(".part"))
             {
                 continue;

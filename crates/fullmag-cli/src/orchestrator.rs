@@ -3107,6 +3107,9 @@ fn needs_modal_relaxation_certificate(fem: &fullmag_ir::FemPlanIR, next_is_drive
     if fem.is_p2_magnetization() || (fem.mesh.quadratic_geometry.is_some() && next_is_driven_rf) {
         return false;
     }
+    if fem.llb.is_some() {
+        return false;
+    }
     // A mapped DG0 producer outside modal scope publishes only the
     // unavailability record. Never build an eigen handoff in its absence.
     let mapped_dg0 = fem.mesh.quadratic_geometry.is_some()
@@ -11388,6 +11391,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     let mut headless_has_physical_predecessor = false;
     let stage_count = stages.len();
     let mut aggregated_steps = Vec::<fullmag_runner::StepStats>::new();
+    let mut omitted_rhs_evals = 0u64;
     let mut step_offset = 0u64;
     let mut time_offset = initial_script_time(&stages)?;
     let mut published_antenna_outputs = std::collections::BTreeMap::new();
@@ -13572,6 +13576,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         {
             bail!("spectral analysis stages are not checkpoint-only execution stages");
         }
+        let mut omitted = fullmag_runner::OmittedStepCounts::default();
         let stage_execution_result = if let Some(source_directory) =
             floquet_source_directory.as_deref()
         {
@@ -13613,7 +13618,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             })
         } else if use_live_callback {
             if supports_dynamic_live_preview(&execution_plan.backend_plan) {
-                fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root_and_frozen_stage_context(
+                fullmag_runner::run_scripted_stage_with_live_preview(
                     &stage.ir,
                     &execution_plan,
                     stage_fem_mesh_asset.as_ref().map(|asset| &asset.identity),
@@ -13629,6 +13634,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         context,
                         headless_frozen_continuation.as_ref().and_then(|source| source.source_plan.as_ref()),
                     )),
+                    &mut omitted,
                     &mut on_step,
                 )
             } else {
@@ -13966,6 +13972,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 headless_frozen_continuation = None;
             }
         }
+        omitted_rhs_evals += omitted.rhs_evals;
         let offset_steps = offset_step_stats(&stage_result.steps, step_offset, runner_time_offset);
         let completed_step = offset_steps.last().map(|last| last.step);
         if let Some(last) = offset_steps.last() {
@@ -14336,7 +14343,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 stage_count,
                 stage.entrypoint_kind,
                 stage_status,
-                stage_result.steps.len(),
+                stage_result.steps.len() + omitted.steps,
                 final_step.map(|s| s.step).unwrap_or(0),
                 final_step.map(|s| s.time).unwrap_or(0.0),
                 final_step.map(|s| s.max_torque_T).unwrap_or(0.0),
@@ -16596,7 +16603,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             .last()
             .map(|step| step.relaxation_preconditioner_cache_misses),
         rhs_evals: aggregated_steps.last().map(|step| step.rhs_evals),
-        total_rhs_evals: cumulative_rhs_evals(&aggregated_steps),
+        total_rhs_evals: cumulative_rhs_evals(&aggregated_steps) + omitted_rhs_evals,
         demag_solves: aggregated_steps.last().map(|step| step.demag_solves),
         eigen_mode_count,
         eigen_lowest_frequency_hz,
@@ -17095,6 +17102,30 @@ mod tests {
             !production.contains("_ => ContinuationSource::Fdm"),
             "wildcard source classification aliases FEM eigen/frequency and unsupported backends to FDM"
         );
+    }
+
+    #[test]
+    fn fem_llb_endpoint_has_no_llg_modal_certificate() {
+        let BackendPlanIR::Fem(mut fem) = tiny_fem_plan() else { unreachable!() };
+        fullmag_runner::validate_fem_relaxation_producer_source_scope(&fem).unwrap();
+        assert!(super::needs_modal_relaxation_certificate(&fem, false));
+
+        fem.llb = Some(fullmag_ir::ResolvedLlbPlanIR {
+            temperature_k: 50.0,
+            spin_s: 1.5,
+            lambda_damp: 0.02,
+            mu_at: 2.78e-23,
+            stochastic: false,
+            thermal_seed: None,
+            m_reg: 1.0e-12,
+            curie_temperature_k: 560.0,
+            curie_temperature_field: None,
+        });
+        let reason = fullmag_runner::validate_fem_relaxation_producer_source_scope(&fem)
+            .unwrap_err();
+        assert!(reason.message.contains("LLB longitudinal field"));
+        assert!(!super::needs_modal_relaxation_certificate(&fem, false));
+        assert!(!super::needs_modal_relaxation_certificate(&fem, true));
     }
 
     #[test]

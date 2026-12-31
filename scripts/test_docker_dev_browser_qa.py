@@ -6320,5 +6320,84 @@ class MagneticReviewPreparationTests(unittest.TestCase):
                     parse({**payload, **change})
 
 
+class FmrBrowserContractTests(unittest.TestCase):
+    def setUp(self):
+        self.qa = _load_qa_module()
+        self.pool = "12345678-1234-1234-1234-123456789abc"
+        self.pins = {"runner": "a" * 64, "fixture": "b" * 64}
+        self.identity = {
+            "project_name": "fullmag-worktree-fixture", "network_name": "fullmag-worktree-fixture_fullmag",
+            "project_id": "fullmag", "worktree_id": "fixture", "checkout_kind": "worktree", "source_root": str(ROOT),
+        }
+
+    def compose(self, **options):
+        return self.qa._compose_document(ROOT, self.identity, self.qa.DEFAULT_BROWSER_IMAGE,
+                                         "fullmag-frontend-state", 3199, 180, **options)["services"]["browser-qa"]
+
+    def test_opt_in_compose_is_readonly_and_pinned(self):
+        service = self.compose(canvas_only=True, fmr_pool_id=self.pool, fmr_source_sha256=self.pins)
+        self.assertEqual(service["environment"]["CONTROL_ROOM_BROWSER_QA_SCENARIO"], "fmr-map")
+        self.assertEqual(service["environment"]["CONTROL_ROOM_FMR_POOL_ID"], self.pool)
+        self.assertEqual(service["environment"]["CONTROL_ROOM_FMR_FIXTURE_SHA256"], self.pins["fixture"])
+        mounts = [m for m in service["volumes"] if m.get("target") == self.qa.FMR_FIXTURE_TARGET]
+        self.assertEqual(len(mounts), 1)
+        self.assertTrue(mounts[0]["read_only"])
+        self.assertEqual(mounts[0]["source"], str(ROOT / self.qa.FMR_FIXTURE))
+        self.assertNotIn("ports", service)
+        self.assertEqual(service["command"], self.compose(canvas_only=True)["command"])
+        default = self.compose(canvas_only=True)
+        self.assertNotIn("CONTROL_ROOM_FMR_POOL_ID", default["environment"])
+        self.assertFalse(any(m.get("target") == self.qa.FMR_FIXTURE_TARGET for m in default["volumes"]))
+
+    def test_rejects_mixed_scope_and_unpinned_identity(self):
+        for options in (
+            {"canvas_only": False, "fmr_pool_id": self.pool, "fmr_source_sha256": self.pins},
+            {"canvas_only": True, "fmr_pool_id": "not-a-uuid", "fmr_source_sha256": self.pins},
+            {"canvas_only": True, "fmr_pool_id": self.pool, "fmr_source_sha256": {"runner": "a" * 64}},
+            {"canvas_only": True, "fmr_pool_id": self.pool, "fmr_source_sha256": self.pins, "expect_live_field": "m"},
+            {"canvas_only": True, "fmr_source_sha256": self.pins},
+        ):
+            with self.subTest(options=options), self.assertRaises(self.qa.BuildControlError):
+                self.compose(**options)
+
+    def test_reconciliation_requires_original_pool_sources_and_scope(self):
+        pins = self.qa._fmr_browser_pins(ROOT)
+        inputs = {"fmr_pool_id": self.pool, "fmr_source_sha256": pins, "canvas_only": True,
+                  "prepare_viewport_fixture": False, "expect_live_field": None, "expect_airbox_vectors": False}
+        self.assertEqual(self.qa._validate_fmr_reconciliation(inputs, ROOT, "fmr-map"), (self.pool, pins))
+        for changed in ({"fmr_pool_id": "bad"}, {"fmr_source_sha256": self.pins}, {"canvas_only": False},
+                        {"expect_run_performance": True}):
+            with self.subTest(changed=changed), self.assertRaises(self.qa.BuildControlError):
+                self.qa._validate_fmr_reconciliation({**inputs, **changed}, ROOT, "fmr-map")
+        with self.assertRaises(self.qa.BuildControlError):
+            self.qa._validate_fmr_reconciliation(inputs, ROOT, "standard")
+
+    def test_proof_rejects_wrong_pool_source_or_missing_ui_evidence(self):
+        session = {"session_id": "s", "session_epoch": "e", "request_scope_epoch": "r"}
+        proof = {
+            "pool_id": self.pool, "local": True, "scene_name": "fem_fmr_sweep_smoke", "session_script_sha256": self.pins["fixture"],
+            "session_before": session, "session_after": session, "canvas_stable": True, "model_unchanged": True,
+            "rows": 2, "cols": 301, "verified_cells": 602, "map_sha256": "c" * 64,
+            "cuts": ["Frequency cut at selected field", "Field cut at selected frequency"],
+            "bands": [[0, 151, 1000000000, 2500000000], [151, 301, 2510000000, 4000000000]],
+            "selected": [{"row": 1, "col": 150, "hz": 2500000000}, {"row": 1, "col": 151, "hz": 2510000000}],
+        }
+        payload = {"session": session, "fmr_map_observation": proof, "harness_source_sha256": {
+            "algorithm": "sha256", "unchanged": True, "runner_before": self.pins["runner"],
+            "runner_after": self.pins["runner"], "fixture_before": self.pins["fixture"], "fixture_after": self.pins["fixture"],
+        }}
+        self.qa._validate_fmr_browser_proof(payload, self.pool, self.pins)
+        for key, value in (("pool_id", "other"), ("canvas_stable", False), ("rows", 1), ("selected", []),
+                           ("bands", []), ("cuts", []), ("session_after", {}), ("map_sha256", "")):
+            bad = deepcopy(payload)
+            bad["fmr_map_observation"][key] = value
+            with self.subTest(key=key), self.assertRaises(self.qa.BuildControlError):
+                self.qa._validate_fmr_browser_proof(bad, self.pool, self.pins)
+        bad = deepcopy(payload)
+        bad["harness_source_sha256"]["runner_after"] = "d" * 64
+        with self.assertRaises(self.qa.BuildControlError):
+            self.qa._validate_fmr_browser_proof(bad, self.pool, self.pins)
+
+
 if __name__ == "__main__":
     unittest.main()

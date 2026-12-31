@@ -1,0 +1,622 @@
+// Self-hosted licensed Inter variable font matching website/ and public_docs/
+@font-face {
+  font-family: "Inter";
+  src: url($inter-variable) format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+  --heading-font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+  --product-gutter: clamp(22px, 6.1vw, 112px);
+  --fm-product-header-height: 80px;
+}
+
+body {
+  font-family: var(--font-family);
+  background: var(--fm-surface);
+  color: var(--fm-ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+// ============================================================================
+// Shared FullMag product header (visual parity with website/site/product-chrome.css)
+// ============================================================================
+.fm-product-shell,
+.fm-product-header .shell {
+  width: min(1440px, 100% - var(--product-gutter) * 2);
+  margin-inline: auto;
+}
+
+.fm-product-header {
+  position: relative;
+  z-index: 1001;
+  color: var(--fm-ink);
+  background: var(--fm-header);
+  backdrop-filter: blur(20px);
+  border-bottom: 1px solid var(--fm-header-line);
+  font: 16px/1.55 var(--font-family);
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  a {
+    text-decoration: none;
+    color: inherit;
+  }
+
+  button {
+    appearance: none;
+    padding: 0;
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: 0;
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 3px solid #2582fa;
+    outline-offset: 4px;
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  .header-inner,
+  .brand,
+  #fm-forum-navigation,
+  .button,
+  .source-link {
+    display: flex;
+    align-items: center;
+  }
+
+  .header-inner {
+    min-height: var(--fm-product-header-height);
+    gap: clamp(14px, 1.5vw, 24px);
+  }
+
+  .brand {
+    font-size: 26px;
+    letter-spacing: -0.055em;
+    font-weight: 690;
+    gap: 11px;
+    white-space: nowrap;
+  }
+
+  .icon {
+    fill: none;
+    stroke: currentColor;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-width: 1.8;
+    display: inline-block;
+    flex: none;
+    width: 1.13em;
+    height: 1.13em;
+    vertical-align: -0.17em;
+  }
+
+  .up {
+    width: 0.9em;
+    height: 0.9em;
+    stroke-width: 2;
+  }
+
+  #fm-forum-navigation {
+    margin-inline: auto;
+    gap: clamp(13px, 1.1vw, 20px);
+  }
+
+  #fm-forum-navigation,
+  .source-link {
+    font-size: clamp(0.875rem, 1vw, 0.98rem);
+    font-weight: 525;
+    letter-spacing: -0.02em;
+  }
+
+  #fm-forum-navigation a,
+  .source-link {
+    white-space: nowrap;
+  }
+
+  .source-link {
+    gap: 7px;
+
+    .icon {
+      width: 21px;
+      height: 21px;
+    }
+  }
+
+  .menu-toggle,
+  .mobile-start {
+    display: none;
+  }
+
+  .theme-toggle {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 42px;
+    height: 42px;
+    border-radius: 10px;
+    color: var(--fm-text);
+    border: 1px solid var(--fm-line);
+    background: var(--fm-glass);
+
+    .icon {
+      width: 20px;
+      height: 20px;
+    }
+
+    &:hover {
+      color: var(--fm-blue);
+      background: var(--fm-controls-hover);
+    }
+  }
+
+  #fm-forum-navigation a[aria-current="page"] {
+    color: var(--fm-blue);
+    text-decoration: underline;
+    text-underline-offset: 0.45em;
+    text-decoration-thickness: 2px;
+  }
+
+  #fm-forum-navigation a:hover,
+  .source-link:hover {
+    color: var(--fm-blue);
+  }
+
+  .button.small {
+    display: inline-flex;
+    justify-content: center;
+    gap: 12px;
+    min-height: 42px;
+    padding: 8px 17px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    letter-spacing: -0.025em;
+    font-size: 0.9rem;
+    font-weight: 590;
+    background: var(--fm-action);
+    color: #ffffff;
+    white-space: nowrap;
+    box-shadow:
+      0 2px 3px #00256b10,
+      inset 0 1px #ffffff20;
+    transition: background 0.16s;
+
+    &:hover {
+      background: var(--fm-action-hover);
+      color: #ffffff;
+    }
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+.brand-mark {
+  display: inline-block;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 24%;
+  background: url($fullmag-logo) center / cover no-repeat;
+}
+
+.brand-mark--sm {
+  width: 34px;
+  height: 34px;
+}
+
+@media (max-width: 1600px) {
+  .fm-product-header {
+    .source-link span {
+      display: none;
+    }
+
+    .header-inner {
+      gap: 13px;
+    }
+
+    #fm-forum-navigation {
+      gap: 11px;
+    }
+  }
+}
+
+@media (min-width: 1261px) and (max-width: 1400px) {
+  :root {
+    --product-gutter: 4vw;
+  }
+
+  .fm-product-header {
+    .header-inner {
+      gap: 11px;
+    }
+
+    #fm-forum-navigation {
+      gap: 10px;
+      font-size: 0.84rem;
+    }
+
+    .button.small {
+      padding: 8px 13px;
+      gap: 8px;
+    }
+  }
+}
+
+@media (max-width: 1260px) {
+  :root {
+    --fm-product-header-height: 68px;
+  }
+
+  .fm-product-header {
+    .brand {
+      margin-right: auto;
+      font-size: 24px;
+    }
+
+    .menu-toggle {
+      display: grid;
+      place-items: center;
+      order: 4;
+      min-height: 44px;
+      min-width: 36px;
+      font-size: 21px;
+    }
+
+    .menu-toggle[aria-expanded="false"] .close-icon,
+    .menu-toggle[aria-expanded="true"] .menu-icon {
+      display: none;
+    }
+
+    #fm-forum-navigation {
+      display: none;
+      position: absolute;
+      top: 100%;
+      inset-inline: 0;
+      padding: 18px var(--product-gutter) 26px;
+      background: var(--fm-surface);
+      border-block: 1px solid var(--fm-line);
+      box-shadow: 0 14px 18px #1231520d;
+      font-size: 16px;
+      max-height: calc(100dvh - 70px);
+      overflow: auto;
+
+      &[data-open] {
+        display: grid;
+        gap: 0;
+      }
+
+      a {
+        padding-block: 12px;
+      }
+    }
+  }
+}
+
+@media (max-width: 1180px) {
+  :root {
+    --product-gutter: 4vw;
+  }
+}
+
+@media (max-width: 800px) {
+  :root {
+    --product-gutter: 6vw;
+  }
+}
+
+@media (max-width: 560px) {
+  :root {
+    --fm-product-header-height: 62px;
+  }
+
+  .fm-product-header {
+    .header-inner {
+      gap: 10px;
+    }
+
+    .source-link {
+      display: none;
+    }
+
+    .theme-toggle {
+      width: 38px;
+      height: 38px;
+    }
+
+    .brand {
+      font-size: 22px;
+      gap: 8px;
+    }
+
+    .brand-mark {
+      width: 32px;
+      height: 32px;
+    }
+
+    .button.small {
+      font-size: 0.8rem;
+      padding: 8px 12px;
+      min-height: 37px;
+      gap: 7px;
+    }
+  }
+}
+
+@media (max-width: 370px) {
+  .fm-product-header {
+    .button.small {
+      display: none;
+    }
+
+    .mobile-start {
+      display: block;
+    }
+  }
+}
+
+// ============================================================================
+// Discourse forum shell — styled as the second-tier toolbar & reading surface
+// (parallels docs.fullmag.mzelent.pl .fm-doc-toolbar & .fm-doc-article)
+// ============================================================================
+.d-header {
+  background: var(--fm-mist);
+  border-bottom: 1px solid var(--fm-line);
+  box-shadow: none;
+}
+
+.d-header .title .text {
+  font-weight: 640;
+  letter-spacing: -0.025em;
+  color: var(--fm-ink);
+}
+
+// Buttons matching website/site/styles.css
+.btn {
+  border-radius: 9px;
+  font-weight: 560;
+  letter-spacing: -0.015em;
+}
+
+.btn-primary {
+  background: var(--fm-action);
+  color: #ffffff;
+  border: 1px solid transparent;
+  box-shadow:
+    0 2px 3px #00256b10,
+    inset 0 1px #ffffff20;
+
+  &:hover,
+  &:focus-visible {
+    background: var(--fm-action-hover);
+    color: #ffffff;
+  }
+}
+
+.btn-default {
+  background: var(--fm-glass);
+  border: 1px solid var(--fm-secondary-line);
+  color: var(--fm-ink);
+
+  &:hover,
+  &:focus-visible {
+    background: var(--fm-controls-hover);
+    border-color: var(--fm-blue);
+    color: var(--fm-blue);
+  }
+}
+
+// Category boxes & cards matching .community-card / .fm-doc-home-card
+.category-boxes .category-box,
+.category-boxes-with-topics .category-box {
+  border: 1px solid var(--fm-line);
+  border-radius: 14px;
+  background: var(--fm-surface);
+  transition: border-color 0.16s ease, background 0.16s ease;
+
+  &:hover {
+    border-color: var(--fm-blue);
+    background: var(--fm-mist);
+  }
+}
+
+.category-boxes .category-box-inner {
+  border: 0;
+}
+
+.category-boxes h3,
+.category-list .category-name,
+#topic-title h1 {
+  letter-spacing: -0.03em;
+  font-weight: 640;
+  color: var(--fm-ink);
+}
+
+// Topic lists & scientific tables matching public_docs/site/_static/fullmag-public.css
+.topic-list {
+  font-variant-numeric: tabular-nums;
+
+  thead th {
+    color: var(--fm-text);
+    font-size: 0.85rem;
+    font-weight: 600;
+    border-bottom: 1px solid var(--fm-line);
+  }
+
+  tbody tr.topic-list-item {
+    border-bottom: 1px solid var(--fm-line);
+
+    &:hover {
+      background: var(--fm-mist);
+    }
+  }
+}
+
+.navigation-container .nav-pills > li > a {
+  border-radius: 8px;
+  font-weight: 540;
+
+  &.active {
+    background: var(--fm-action);
+    color: #ffffff;
+  }
+}
+
+// Scientific post body: code blocks, inline code, equations, and tables
+.cooked {
+  color: var(--fm-ink);
+  line-height: 1.7;
+
+  a {
+    color: var(--fm-blue);
+    text-underline-offset: 0.18em;
+  }
+
+  p code,
+  li code {
+    border-radius: 4px;
+    color: var(--fm-blue);
+    background: var(--fm-mist);
+    padding: 0.12em 0.34em;
+    font-size: 0.88em;
+  }
+
+  pre {
+    border: 1px solid var(--fm-line);
+    border-radius: 10px;
+    background: var(--fm-mist);
+
+    code {
+      font-size: 0.86rem;
+      line-height: 1.6;
+    }
+  }
+
+  .math-container,
+  .katex-display {
+    margin-block: 1.1rem 1.3rem;
+    padding: 0.75rem 1rem;
+    background: color-mix(in srgb, var(--fm-mist) 65%, var(--fm-surface));
+    border: 1px solid var(--fm-line);
+    border-radius: 9px;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .md-table {
+    border: 1px solid var(--fm-line);
+    border-radius: 10px;
+    overflow-x: auto;
+
+    table {
+      font-variant-numeric: tabular-nums;
+      margin: 0;
+    }
+
+    thead th {
+      background: var(--fm-mist);
+      color: var(--fm-ink);
+      font-weight: 620;
+    }
+  }
+}
+
+// ============================================================================
+// Shared FullMag footer (parity with public_docs/site/_templates/partials/product_footer.html)
+// ============================================================================
+.fm-doc-footer {
+  margin-top: 48px;
+  background: var(--fm-footer-bg);
+  border-top: 1px solid var(--fm-line);
+  color: var(--fm-text);
+  font-size: 0.84rem;
+  line-height: 1.6;
+
+  a {
+    color: var(--fm-text);
+    text-decoration: none;
+
+    &:hover,
+    &:focus-visible {
+      color: var(--fm-blue);
+      text-decoration: underline;
+      text-underline-offset: 0.2em;
+    }
+  }
+}
+
+.fm-doc-footer__inner {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 28px 48px;
+  padding-block: 36px 26px;
+
+  p {
+    margin: 10px 0 0;
+    max-width: 48ch;
+  }
+}
+
+.fm-doc-footer__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fm-ink) !important;
+  font-size: 1.35rem;
+  font-weight: 690;
+  letter-spacing: -0.05em;
+}
+
+.fm-doc-footer__links {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, auto));
+  align-content: start;
+  gap: 10px 26px;
+}
+
+.fm-doc-footer__meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px 24px;
+  padding-block: 16px 24px;
+  border-top: 1px solid var(--fm-line);
+  font-size: 0.78rem;
+}
+
+@media (max-width: 800px) {
+  .fm-doc-footer__inner {
+    grid-template-columns: 1fr;
+  }
+
+  .fm-doc-footer__links {
+    grid-template-columns: repeat(2, minmax(0, auto));
+  }
+}
+
+@media (forced-colors: active) {
+  .fm-product-header .button.small,
+  .fm-product-header .theme-toggle,
+  .category-boxes .category-box {
+    border: 1px solid ButtonText;
+  }
+}

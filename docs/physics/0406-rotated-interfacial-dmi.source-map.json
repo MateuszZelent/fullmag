@@ -56,7 +56,7 @@
     },
     {
       "id": "python-rewrite",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/stages.py",
       "symbol": "_validate_energy_terms",
       "responsibility": "Keep material DMI in canonical script export and fail closed for unsupported spatial/mixed channels.",
       "evidence_status": "implemented_source_test"
@@ -78,7 +78,7 @@
     {
       "id": "fem-planner",
       "path": "crates/fullmag-plan/src/fem.rs",
-      "symbol": "estimate_fem_exchange_stiffness",
+      "symbol": "rotated_dmi_exchange_stiffness_error",
       "responsibility": "Resolve local exchange stiffness from nodal/element material A for the rDMI natural boundary.",
       "evidence_status": "implemented_source_test"
     },

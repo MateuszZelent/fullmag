@@ -36,7 +36,27 @@ from datetime import datetime, timezone
 build_time = os.environ.get("FULLMAG_DOCS_BUILD_TIME")
 if not build_time:
     build_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-html_context = {"fem_docs_build_time": build_time}
+
+ALLOWED_FORUM_URL = "https://forum.fullmag.mzelent.pl"
+forum_url = os.environ.get("FULLMAG_FORUM_URL", "").strip().rstrip("/")
+if forum_url and forum_url != ALLOWED_FORUM_URL:
+    raise ValueError(f"Unsupported FullMag forum origin: {forum_url}")
+
+forum_nav = (
+    f'\n          <a href="{forum_url}/"\n'
+    '            >Forum\n'
+    '            <svg class="icon up" aria-hidden="true">\n'
+    '              <use href="#icon-up"></use></svg\n'
+    '          ></a>'
+    if forum_url
+    else ""
+)
+
+html_context = {
+    "fem_docs_build_time": build_time,
+    "fullmag_forum_url": forum_url,
+    "fullmag_forum_nav": forum_nav,
+}
 exclude_patterns = ["_build", "internal", "generated", "README.md", "**/PAGE_TEMPLATE.md"]
 source_suffix = {".md": "markdown", ".rst": "restructuredtext"}
 

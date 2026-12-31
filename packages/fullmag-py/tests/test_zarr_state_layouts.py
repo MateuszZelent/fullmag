@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import io
 import json
+import shutil
 import textwrap
 from pathlib import Path
 from typing import Any
@@ -382,6 +383,103 @@ def test_fullmag_stage_autosave_store_loads_its_last_state(
     np.testing.assert_array_equal(np.asarray(field.values), expected)
     assert tuple(field.grid_shape) == (2, 2, 1)
     assert tuple(field.grid_spacing) == (1e-9, 2e-9, 3e-9)
+
+
+def _write_stage_m(root: Any, name: str, final: list[float]) -> None:
+    array = _create_array(root, name, data=np.array([[0.0, 0.0, 1.0], final]), chunks=(1, 3))
+    array.attrs.update({
+        "dimension_order": ["sample", "value"],
+        "component_count": 3,
+        "component_order": "xyz",
+        "storage_layout": "soa_component_major",
+    })
+
+
+@pytest.mark.parametrize("zip_store", [False, True])
+@pytest.mark.parametrize("shared_folder", [False, True])
+def test_whole_run_uses_the_final_stage_frame_index(
+    tmp_path: Path, zip_store: bool, shared_folder: bool
+) -> None:
+    path = tmp_path / "run.zarr"
+    root = _open_mumax3_group(path, mode="w")
+    root.attrs["schema_version"] = "fullmag.project_results.v1"
+    first = "artifacts/relax.zarr/stages/stage_0000_relax/fields/m"
+    last = "drive.zarr/stages/stage_0000_drive/fields/m"
+    _write_stage_m(root, first, [1.0, 0.0, 0.0])
+    _write_stage_m(root, f"artifacts/{last}", [0.0, 1.0, 0.0])
+    frame = {
+        "index": 0, "step": 1, "time_s": 0.0, "stage_id": "drive",
+        "quantity_ids": ["m", "H_eff"] if shared_folder else ["m"],
+        "path": last.removesuffix("/m") if shared_folder else last,
+    }
+    (path / "artifacts/frames.json").write_text(json.dumps({
+        "schema": "fullmag.frames_index.v1", "truncated": False, "frames": [frame],
+    }))
+    if zip_store:
+        path = Path(shutil.make_archive(str(path), "zip", path))
+    assert load_magnetization(path).values == [(0.0, 1.0, 0.0)]
+    assert load_field_state(path).dataset == f"artifacts/{last}"
+    initial = load_magnetization(path, sample=0)
+    assert initial.dataset == f"artifacts/{last}"
+    assert initial.values == [(0.0, 0.0, 1.0)]
+    assert load_magnetization(path, dataset=first).values == [(1.0, 0.0, 0.0)]
+    if not zip_store:
+        assert load_magnetization(path / first).values == [(1.0, 0.0, 0.0)]
+
+
+@pytest.mark.parametrize("frame_path", [".", "fields/m"])
+@pytest.mark.parametrize(("stage_id", "expected"), [
+    ("drive", (0.0, 1.0, 0.0)), ("repeat", None), ("missing", None), (None, None),
+])
+def test_frame_without_an_array_path_uses_a_unique_stage_id(
+    tmp_path: Path, frame_path: str, stage_id: str | None, expected: tuple[float, ...] | None
+) -> None:
+    path = tmp_path / "run.zarr"
+    root = _open_mumax3_group(path, mode="w")
+    _write_stage_m(root, "artifacts/a.zarr/stages/stage_0000_repeat/fields/m", [1.0, 0.0, 0.0])
+    _write_stage_m(root, "artifacts/b.zarr/stages/stage_0000_drive/fields/m", [0.0, 1.0, 0.0])
+    _write_stage_m(root, "artifacts/c.zarr/stages/stage_0000_repeat/fields/m", [0.0, 0.0, -1.0])
+    frame = {"quantity_ids": ["m", "torque_stt"], "path": frame_path, "stage_id": stage_id}
+    (path / "artifacts/frames.json").write_text(json.dumps({
+        "schema": "fullmag.frames_index.v1", "frames": [frame],
+    }))
+    if expected is None:
+        with pytest.raises(ValueError, match="dataset="):
+            load_magnetization(path)
+    else:
+        assert load_magnetization(path).values == [expected]
+
+
+def test_one_autosave_target_orders_stages_by_numeric_index(tmp_path: Path) -> None:
+    path = tmp_path / "main.zarr"
+    root = _open_mumax3_group(path, mode="w")
+    _write_stage_m(root, "stages/stage_9999_relax/fields/m", [1.0, 0.0, 0.0])
+    _write_stage_m(root, "stages/stage_10000_drive/fields/m", [0.0, 1.0, 0.0])
+    assert load_magnetization(path).values == [(0.0, 1.0, 0.0)]
+
+
+@pytest.mark.parametrize("index", [
+    None,
+    "{",
+    json.dumps({"schema": "fullmag.frames_index.v1", "frames": [
+        {"quantity_ids": ["m"], "path": "missing.zarr/stages/stage_0001_run/fields/m"},
+    ]}),
+])
+def test_separate_targets_without_a_matching_frame_need_a_dataset(
+    tmp_path: Path, index: str | None
+) -> None:
+    path = tmp_path / "run.zarr"
+    root = _open_mumax3_group(path, mode="w")
+    first = "artifacts/relax.zarr/stages/stage_0001_relax/fields/m"
+    _write_stage_m(root, first, [1.0, 0.0, 0.0])
+    _write_stage_m(root, "artifacts/drive.zarr/stages/stage_0000_drive/fields/m", [0.0, 1.0, 0.0])
+    if index is not None:
+        (path / "artifacts/frames.json").write_text(index)
+    with pytest.raises(ValueError, match="dataset=") as error:
+        load_magnetization(path)
+    assert first in str(error.value)
+    assert "artifacts/drive.zarr/stages/stage_0000_drive/fields/m" in str(error.value)
+    assert load_magnetization(path, dataset=first).values == [(1.0, 0.0, 0.0)]
 
 
 def test_fullmag_stage_autosave_array_is_rejected_not_guessed(tmp_path: Path) -> None:

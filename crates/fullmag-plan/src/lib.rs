@@ -32,6 +32,7 @@ mod execution_profile_guard;
 mod fdm;
 mod fem;
 pub mod fem_bdmm;
+mod fem_step_limit;
 mod geometry;
 mod iec_spacer;
 mod iec_spatial;

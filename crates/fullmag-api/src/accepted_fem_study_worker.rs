@@ -102,9 +102,11 @@ pub(crate) fn prepare_accepted_fem_execution(
     };
     validate_fem_preparation(&preparation, fem)?;
 
-    let execution_plan =
-        crate::accepted_study_worker::materialize_resolved_study_inputs(store, accepted_step)
-            .context("materialize accepted FEM CAS inputs for the runner")?;
+    let execution_plan = match crate::accepted_relax_equilibrium::materialize_fmr_map_handoff(store, accepted_step)? {
+        Some(plan) => plan,
+        None => crate::accepted_study_worker::materialize_resolved_study_inputs(store, accepted_step)
+            .context("materialize accepted FEM CAS inputs for the runner")?,
+    };
     if accepted.run.specification.parameters.get(crate::accepted_solver_profile::PARAMETER).is_some() {
         crate::accepted_solver_profile::validate_fem_profile_plan(&accepted_step.problem, &execution_plan)
             .context("validate the actual preparation-resolved profiling plan before native dispatch")?;
@@ -543,9 +545,11 @@ pub(crate) fn accepted_state_ref_from_attempt_snapshot(
             // dispatch, without trusting the m_initial file of this attempt.
             let resolved;
             let plan = if probe.is_none() && state.step == 0 {
-                resolved = crate::accepted_study_worker::materialize_resolved_study_inputs(
-                    store, accepted_step,
-                ).context("resolve stationary Relax input during recovery")?;
+                resolved = match crate::accepted_relax_equilibrium::materialize_fmr_map_handoff(store, accepted_step)? {
+                    Some(plan) => plan,
+                    None => crate::accepted_study_worker::materialize_resolved_study_inputs(store, accepted_step)
+                        .context("resolve stationary Relax input during recovery")?,
+                };
                 &resolved
             } else {
                 &accepted_step.execution_plan

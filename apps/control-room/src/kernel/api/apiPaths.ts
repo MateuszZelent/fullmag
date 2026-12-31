@@ -104,6 +104,14 @@ export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_DETAIL_PATH = openApiV2Path(
   "/v2/platform/microlab/study-sweeps/runs/{pool_id}",
 );
 
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_FMR_MAP_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/runs/{pool_id}/fmr-map",
+);
+
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_CANCEL_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/runs/{pool_id}/cancel",
+);
+
 export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_RETRY_PATH = openApiV2Path(
   "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry",
 );
@@ -1347,6 +1355,22 @@ export const SIMULATION_COMMAND_DETAIL_PATH = openApiV2Path(
 
 export const SIMULATION_COMMAND_FAILURE_PATH = openApiV2Path(
   "/v2/sessions/current/simulation/commands/{command_id}/failure",
+);
+
+export const SIMULATION_CERTIFIED_RELAX_IMPORT_PATH = openApiV2Path(
+  "/v2/sessions/current/simulation/certified-relax-handoffs/import",
+);
+
+export const SIMULATION_COMMAND_CERTIFIED_RELAX_HANDOFF_PATH = openApiV2Path(
+  "/v2/sessions/current/simulation/commands/{command_id}/certified-relax-handoff",
+);
+
+export const SIMULATION_COMMAND_CERTIFIED_RELAX_REFERENCE_PATH = openApiV2Path(
+  "/v2/sessions/current/simulation/commands/{command_id}/certified-relax-reference",
+);
+
+export const SIMULATION_COMMAND_FMR_BAND_PATH = openApiV2Path(
+  "/v2/sessions/current/simulation/commands/{command_id}/fmr-band",
 );
 
 export const SIMULATION_OBJECT_METRICS_PATH = openApiV2Path(

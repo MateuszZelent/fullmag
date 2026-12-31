@@ -508,6 +508,9 @@ async fn create_session_detached(
                 requested_execution: execution.clone(),
                 effective_execution: execution,
                 fallback: None,
+                portable_fem_relax_handoff_ready: Some(
+                    crate::accepted_relax_equilibrium::portable_handoff_ready(),
+                ),
             },
             scene_document: ScratchSceneDocumentResource {
                 schema_version: "0.3".to_string(),

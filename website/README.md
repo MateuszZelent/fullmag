@@ -6,7 +6,7 @@ The product tour uses three Control Room captures from [one periodic film study]
 
 The homepage and Authors page share `header.html`, `footer.html` and `site/navigation.js`. Public Sphinx pages render the same `header.html` and use `site/theme.css`, `site/product-chrome.css`, `site/product-navigation.js`, and the same Inter font and project icon. Documentation-specific layouts and styles live in `public_docs/site/_templates` and `public_docs/site/_static/fullmag-public.css`; the Control Room iframe retains its application palette. The adapted Clarity templates use the [MIT community license](../public_docs/site/_static/LICENSE-Clarity-MIT.txt) and retain the theme attribution. The author order and affiliations follow [the Zenodo record](../.zenodo.json), and roles follow the [acknowledgements](../public_docs/site/acknowledgements/index.md). The citation and download both use [CITATION.bib](../CITATION.bib). Keep the project DOI for all versions separate from the DOI of a specific release.
 
-The website uses a light and dark palette in `site/theme.css`. Both public domains use the same [theme preference script](../public_docs/site/_static/fullmag-theme-preference.js). On HTTPS at `fullmag.mzelent.pl` and `docs.fullmag.mzelent.pl`, an explicit light/dark choice or a return to the system preference is shared via a first-party Secure, SameSite=Lax cookie scoped to `fullmag.mzelent.pl`. Existing local choices migrate on the first visit if there is no shared preference yet. Previews and offline documentation continue to use local storage. Embedded documentation follows Control Room. The canvas redraws its layer labels and shadows when the theme changes.
+The website uses a light and dark palette in `site/theme.css`. Public subdomains share the same [theme preference script](../public_docs/site/_static/fullmag-theme-preference.js). On HTTPS at `fullmag.mzelent.pl`, `docs.fullmag.mzelent.pl`, and `forum.fullmag.mzelent.pl`, an explicit light/dark choice or a return to the system preference is shared via a first-party Secure, SameSite=Lax cookie scoped to `fullmag.mzelent.pl`. Existing local choices migrate on the first visit if there is no shared preference yet. Previews and offline documentation continue to use local storage. Embedded documentation follows Control Room. The canvas redraws its layer labels and shadows when the theme changes.
 
 ## Preview and verification
 
@@ -14,6 +14,8 @@ From the repository root:
 
 ```sh
 python -B website/build.py --output /tmp/fullmag-website-preview
+# Or preview with live Discourse forum links, homepage community section, and ORCID privacy notice:
+python -B website/build.py --output /tmp/fullmag-website-preview-live --forum-state live
 python -m http.server 4180 --bind 127.0.0.1 --directory /tmp/fullmag-website-preview
 ```
 
@@ -48,3 +50,12 @@ The cutover must be coordinated with the DNS zone and GitHub Pages settings beca
 7. After validation, change the compatibility rules to status `301` in `site/_redirects` and deploy again. Keep the compatibility routes indefinitely.
 
 If a cutover fails before permanent redirects, restore the previous GitHub Pages domain and DNS record, and revert only the deployment-specific URL changes. The website preview and its code remain independently deployable. Neither the workflow nor the static build changes DNS records.
+
+## Community forum cutover (`forum.fullmag.mzelent.pl`)
+
+By default, `website/build.py` builds with `--forum-state hidden` so production deploys never expose broken links to `https://forum.fullmag.mzelent.pl/` before the self-hosted Discourse instance is online.
+
+1. Deploy and verify Discourse with ORCID-only OpenID Connect using [the forum deployment runbook](../forum/README.md). Confirm `https://forum.fullmag.mzelent.pl/srv/status` returns `ok`.
+2. Set the GitHub repository variable `FULLMAG_FORUM_URL` to `https://forum.fullmag.mzelent.pl`.
+3. Run the **Public website** workflow on `master` with `deploy=true` and `forum_state=auto` (or `live`). The workflow verifies `https://forum.fullmag.mzelent.pl/srv/status`, packages the site with `--forum-state live`, and deploys the static assets to Cloudflare Workers.
+4. Trigger **Public documentation** to publish the matching header, footer, and tutorial callout links on `docs.fullmag.mzelent.pl`.

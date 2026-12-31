@@ -139,6 +139,26 @@
       ]
     },
     {
+      "id": "eq-fem-exchange-rate",
+      "symbols": ["H-exchange-i", "mu-0", "W-i", "K-ij", "m", "A", "phi-i", "Omega-m", "dV", "omega-ex", "gamma-0", "rho", "Ms"],
+      "sources": ["step-limit-exchange"]
+    },
+    {
+      "id": "eq-fem-exchange-rate-bound",
+      "symbols": ["rho", "W-i", "K-ij", "v-i"],
+      "sources": ["step-limit-exchange"]
+    },
+    {
+      "id": "eq-fixed-step-rate-estimate",
+      "symbols": ["omega", "omega-ex", "gamma-0", "H-external", "Ms", "K-sigma", "mu-0"],
+      "sources": ["step-limit-wave"]
+    },
+    {
+      "id": "eq-explicit-step-stability",
+      "symbols": ["R", "z", "omega", "dt", "alpha"],
+      "sources": ["step-limit-check"]
+    },
+    {
       "id": "eq-tangent-plane-weak-form",
       "symbols": [],
       "sources": [
@@ -311,6 +331,96 @@
       "latex": "q",
       "meaning": "embedded estimator order",
       "si_unit": "1"
+    },
+    {
+      "id": "dt",
+      "latex": "dt",
+      "meaning": "timestep",
+      "si_unit": "s"
+    },
+    {
+      "id": "Omega-m",
+      "latex": "\\Omega_m",
+      "meaning": "magnetic material domain of integration",
+      "si_unit": "m^3"
+    },
+    {
+      "id": "A",
+      "latex": "A",
+      "meaning": "exchange stiffness",
+      "si_unit": "J/m"
+    },
+    {
+      "id": "phi-i",
+      "latex": "\\varphi_i",
+      "meaning": "first-order shape function of node $i$",
+      "si_unit": "1"
+    },
+    {
+      "id": "H-exchange-i",
+      "latex": "H_{\\mathrm{ex},i}",
+      "meaning": "exchange field at node $i$",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "K-ij",
+      "latex": "K_{ij}",
+      "meaning": "exchange stiffness matrix",
+      "si_unit": "J"
+    },
+    {
+      "id": "W-i",
+      "latex": "W_i",
+      "meaning": "magnetic moment of node $i$",
+      "si_unit": "A m^2"
+    },
+    {
+      "id": "rho",
+      "latex": "\\rho",
+      "meaning": "spectral radius of a matrix, here `W^-1 K`",
+      "si_unit": "T"
+    },
+    {
+      "id": "v-i",
+      "latex": "v_i",
+      "meaning": "positive weight of node $i$",
+      "si_unit": "1"
+    },
+    {
+      "id": "omega-ex",
+      "latex": "\\omega_\\mathrm{ex}",
+      "meaning": "largest angular rate of a wave with exchange alone",
+      "si_unit": "1/s"
+    },
+    {
+      "id": "omega",
+      "latex": "\\omega",
+      "meaning": "estimated angular rate of the fastest linear wave",
+      "si_unit": "1/s"
+    },
+    {
+      "id": "H-external",
+      "latex": "H_\\mathrm{ext}",
+      "meaning": "uniform applied field",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "K-sigma",
+      "latex": "K_\\Sigma",
+      "meaning": "sum of the absolute anisotropy constants, with $K_{u2}$ counted twice",
+      "si_unit": "J/m^3"
+    },
+    {
+      "id": "R",
+      "latex": "R",
+      "meaning": "amplification polynomial of the solver",
+      "si_unit": "1"
+    },
+    {
+      "id": "z",
+      "latex": "z",
+      "meaning": "complex rate of a wave times the step",
+      "si_unit": "1"
     }
   ],
   "public_api": {
@@ -426,6 +536,12 @@
       "responsibility": "Compute the maximum active-node scaled embedded vector error using the resolved tolerances."
     },
     {
+      "id": "auto-time-integrator",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "planned_study_controls",
+      "responsibility": "Resolve the automatic time integrator and keep the request."
+    },
+    {
       "id": "adaptive-decision",
       "path": "native/include/fullmag_adaptive_step_decision.hpp",
       "symbol": "decide",
@@ -442,6 +558,24 @@
       "path": "crates/fullmag-ir/src/validation.rs",
       "symbol": "validate_adaptive_timestep",
       "responsibility": "Validate adaptive bounds, tolerances, integrator choice, and execution requirements."
+    },
+    {
+      "id": "step-limit-check",
+      "path": "crates/fullmag-plan/src/fem_step_limit.rs",
+      "symbol": "check_fixed_step",
+      "responsibility": "Compare every fixed LLG step of a FEM plan with the stability limit of the selected solver, then refuse it in strict mode or warn."
+    },
+    {
+      "id": "step-limit-wave",
+      "path": "crates/fullmag-plan/src/fem_step_limit.rs",
+      "symbol": "fastest_wave",
+      "responsibility": "Estimate the largest angular rate from exchange, applied field, demagnetizing field and anisotropy."
+    },
+    {
+      "id": "step-limit-exchange",
+      "path": "crates/fullmag-plan/src/fem_step_limit.rs",
+      "symbol": "field_bound",
+      "responsibility": "Compute the upper bound of the largest exchange eigenvalue on the resolved mesh."
     },
     {
       "id": "python-builder",
@@ -537,6 +671,11 @@
       "scope": "A thermal stage retains the resolved entropy seed and interval offset, and a missing runtime cannot be silently replaced."
     },
     {
+      "path": "crates/fullmag-plan/src/tests.rs",
+      "symbol": "fem_auto_uses_rk23_for_weakly_damped_waveguides",
+      "scope": "Check the damping cutoff, absorber, backend, and explicit method."
+    },
+    {
       "path": "backends/fem/tests/llg_rhs_contract.cpp",
       "symbol": "llg_rhs_uses_llg_gilbert_form_and_nodewise_damping",
       "scope": "FEM native LLG RHS convention and damping."
@@ -600,6 +739,16 @@
       "path": "backends/fem/tests/adaptive_dt_contract.cpp",
       "symbol": "shared_golden_vectors_match_cpu_and_gpu_host_adapters",
       "scope": "Backend-neutral adaptive controller golden vectors across CPU and GPU host adapters."
+    },
+    {
+      "path": "crates/fullmag-plan/src/fem_step_limit.rs",
+      "symbol": "exchange_bound_matches_the_exact_eigenvalues",
+      "scope": "Exchange bound against exact eigenvalues of small tetrahedral and prism meshes."
+    },
+    {
+      "path": "crates/fullmag-plan/src/fem_step_limit.rs",
+      "symbol": "heun_and_rk45_limits_match_the_exact_roots",
+      "scope": "Damping-dependent stability limits of Heun and RK45."
     },
     {
       "path": "packages/fullmag-py/tests/test_llg_solver_contract.py",

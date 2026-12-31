@@ -24,6 +24,87 @@ use std::path::Path;
 const DEFAULT_CASE_ID: &str = "default";
 const SOURCE_STAGE_KIND: &str = "relaxation";
 
+#[cfg(all(test, feature = "fem-native"))]
+mod native_fmr_map_tests {
+    include!("accepted_fmr_map_native_tests.rs");
+}
+const PORTABLE_MAGIC: &[u8; 8] = b"FMRELH01";
+const PORTABLE_TAG_BYTES: usize = 32;
+const PORTABLE_KEY_ENV: &str = fullmag_runtime_control::process_environment::FEM_RELAX_HANDOFF_KEY_ENV;
+
+/// Report configuration availability without disclosing any key material.
+pub(crate) fn portable_handoff_ready() -> bool {
+    portable_key().is_ok()
+}
+
+fn portable_key() -> Result<Vec<u8>> {
+    let key = std::env::var(PORTABLE_KEY_ENV)
+        .context("portable FEM Relax handoff requires a configured trusted key")?
+        .into_bytes();
+    if key.len() < 32 {
+        bail!("portable FEM Relax handoff key must contain at least 32 bytes");
+    }
+    Ok(key)
+}
+
+fn seal_portable_handoff(bytes: &[u8], key: &[u8]) -> Result<Vec<u8>> {
+    if key.len() < 32 || bytes.len() > FEM_RELAX_STAGE_HANDOFF_MAX_BYTES {
+        bail!("invalid portable FEM Relax handoff key or size");
+    }
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut context = ring::hmac::Context::with_key(&key);
+    context.update(PORTABLE_MAGIC);
+    context.update(bytes);
+    let tag = context.sign();
+    let mut envelope = Vec::with_capacity(PORTABLE_MAGIC.len() + PORTABLE_TAG_BYTES + bytes.len());
+    envelope.extend_from_slice(PORTABLE_MAGIC);
+    envelope.extend_from_slice(tag.as_ref());
+    envelope.extend_from_slice(bytes);
+    Ok(envelope)
+}
+
+fn open_portable_handoff<'a>(envelope: &'a [u8], key: &[u8]) -> Result<&'a [u8]> {
+    let header = PORTABLE_MAGIC.len() + PORTABLE_TAG_BYTES;
+    if key.len() < 32 || envelope.len() <= header
+        || envelope.len() - header > FEM_RELAX_STAGE_HANDOFF_MAX_BYTES
+        || !envelope.starts_with(PORTABLE_MAGIC)
+    {
+        bail!("invalid portable FEM Relax handoff envelope");
+    }
+    let tag = &envelope[PORTABLE_MAGIC.len()..header];
+    let bytes = &envelope[header..];
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    // The domain separator is authenticated together with the exact codec bytes.
+    let mut authenticated = Vec::with_capacity(PORTABLE_MAGIC.len() + bytes.len());
+    authenticated.extend_from_slice(PORTABLE_MAGIC);
+    authenticated.extend_from_slice(bytes);
+    ring::hmac::verify(&key, &authenticated, tag)
+        .map_err(|_| anyhow::anyhow!("portable FEM Relax handoff authentication failed"))?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn portable_envelope_rejects_tampering_and_wrong_keys() {
+        let key = [7_u8; 32];
+        let encoded = seal_portable_handoff(b"verified handoff", &key).unwrap();
+        assert_eq!(open_portable_handoff(&encoded, &key).unwrap(), b"verified handoff");
+        assert!(open_portable_handoff(&encoded, &[8_u8; 32]).is_err());
+        let mut modified = encoded;
+        *modified.last_mut().unwrap() ^= 1;
+        assert!(open_portable_handoff(&modified, &key).is_err());
+        assert!(seal_portable_handoff(b"verified handoff", b"short").is_err());
+    }
+
+    #[test]
+    fn raw_handoffs_are_not_portable_envelopes() {
+        assert!(open_portable_handoff(b"FMMRHL01untrusted", &[7_u8; 32]).is_err());
+    }
+}
+
 /// A completed Relax run that exhausted its budget cannot supply an equilibrium
 /// for a modal step. Repeating the same accepted input cannot extend that budget.
 #[derive(Debug)]
@@ -86,6 +167,52 @@ fn bounded_json<T: Serialize>(value: &T, maximum: usize, label: &str) -> Result<
     serde_json::to_writer(&mut writer, value)
         .with_context(|| format!("serialize bounded Relax {label}"))?;
     Ok(writer.bytes)
+}
+
+/// Bound the handoff and terminal state before admission. The native producer
+/// snapshot embeds the serialized FEM plan as an escaped JSON string, and the
+/// handoff also carries the execution plan and two full field bundles.
+fn handoff_budget_from_sizes(plan_bytes: u64, nodes: u64) -> Result<(u64, u64)> {
+    let handoff = plan_bytes.checked_mul(8)
+        .and_then(|n| nodes.checked_mul(4096).and_then(|vectors| n.checked_add(vectors)))
+        .and_then(|n| n.checked_add(64 << 10))
+        .context("FEM Relax handoff byte estimate overflow")?;
+    let memory = handoff.checked_mul(8).context("FEM Relax handoff RAM estimate overflow")?;
+    // collect_handoff first reserves final_state from the same output budget.
+    let storage = handoff.checked_mul(2).context("FEM Relax handoff storage estimate overflow")?;
+    Ok((memory, storage))
+}
+
+pub(crate) fn handoff_minimum_resources(plan: &ExecutionPlanIR) -> Result<(u64, u64)> {
+    struct CountBytes(u64);
+    impl Write for CountBytes {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_add(bytes.len() as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "plan size overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let fem = source_fem_plan(plan)?;
+    let mut count = CountBytes(0);
+    serde_json::to_writer(&mut count, plan).context("count serialized FEM Relax plan bytes")?;
+    handoff_budget_from_sizes(count.0, u64::try_from(fem.mesh.nodes.len())?)
+}
+
+#[cfg(test)]
+mod fmr_map_handoff_budget_tests {
+    use super::handoff_budget_from_sizes;
+
+    #[test]
+    fn fmr_map_handoff_budget_covers_plan_fields_and_terminal_state() {
+        let (memory, storage) = handoff_budget_from_sizes(1000, 100).unwrap();
+        assert!(memory / 8 >= 1000 * 8 + 100 * 4096);
+        assert!(storage / 2 >= memory / 8);
+        assert!(handoff_budget_from_sizes(2000, 100).unwrap().0 > memory);
+        assert!(handoff_budget_from_sizes(1000, 200).unwrap().1 > storage);
+        assert!(handoff_budget_from_sizes(u64::MAX, 1).is_err());
+        assert!(handoff_budget_from_sizes(1, u64::MAX).is_err());
+    }
 }
 
 fn read_member(root: &Path, path: &str, used: &mut usize, maximum: usize) -> Result<Vec<u8>> {
@@ -397,72 +524,123 @@ fn validate_started_source_owner(
     expected_static_pbc_execution_engine_for_lease_kind(&claim.lease.kind)
 }
 
-/// Resolve only the explicit accepted StepOutput pinned by modal preparation.
-/// The exact producer task, attempt, epoch, resource, artifact bytes, and lane
-/// evidence are rechecked before constructing a verified runner handoff.
-pub(crate) fn prepare_modal_handoff(
+/// Recompute the native endpoint certificate after a trusted source has been
+/// authenticated. Authentication never replaces physical replay.
+fn replay_portable_handoff(
+    bundle: &FemRelaxStageHandoff,
+) -> Result<(AcceptedFemRelaxStageHandoff, Vec<[f64; 3]>)> {
+    if bundle.source_run_id != bundle.producer.run_id
+        || bundle.source_stage_id != bundle.producer.step_id
+        || bundle.source_stage_kind != SOURCE_STAGE_KIND
+        || bundle.producer.task_id != fullmag_session::task_id_for_study_step(
+            &bundle.source_run_id, &bundle.source_stage_id,
+        )?
+    {
+        bail!("portable FEM Relax producer identity is inconsistent");
+    }
+    let source_plan: ExecutionPlanIR =
+        decode_canonical_json(&bundle.prepared_execution_plan_json, "prepared Relax plan")?;
+    let source_fem = source_fem_plan(&source_plan)?;
+    if source_plan.common.requested_backend != BackendTarget::Fem
+        || source_plan.common.resolved_backend != BackendTarget::Fem
+        || source_plan.common.execution_mode != ExecutionMode::Strict
+        || source_fem.fe_order != 1
+    {
+        bail!("portable FEM Relax is outside the strict P1 source scope");
+    }
+    fullmag_runner::validate_fem_relaxation_producer_source_scope(source_fem)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let completion: StageCompletionIR =
+        decode_canonical_json(&bundle.relax_completion_json, "Relax completion")?;
+    let m0: Vec<[f64; 3]> = decode_canonical_json(&bundle.equilibrium_m0_json, "equilibrium M0")?;
+    let accepted_fields: CertifiedFemEquilibriumFields =
+        serde_json::from_slice(&bundle.accepted_fields_json).context("decode exact accepted FEM fields")?;
+    let certified_fields: CertifiedFemEquilibriumFields =
+        serde_json::from_slice(&bundle.certified_fields_json).context("decode exact certified FEM fields")?;
+    let linearization_certificate: RecomputedFemLinearizationCertificateV1 =
+        serde_json::from_slice(&bundle.linearization_certificate_json)
+            .context("decode exact recomputed FEM linearization certificate")?;
+    let producer_provenance: FemRelaxationProducerProvenance =
+        serde_json::from_slice(&bundle.producer_provenance_json)
+            .context("decode exact FEM Relax producer provenance")?;
+    producer_provenance.validate_current_build_snapshot()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .context("validate FEM Relax producer source snapshot against the running build")?;
+    let exact_artifacts = AcceptedFemRelaxExactArtifacts {
+        accepted_fields_json: bundle.accepted_fields_json.clone(),
+        certified_fields_json: bundle.certified_fields_json.clone(),
+        recomputed_certificate_json: bundle.linearization_certificate_json.clone(),
+    };
+    let source_mesh = fullmag_runner::FemMeshPayload::from(source_fem);
+    let handoff = AcceptedFemRelaxStageHandoff::from_completed_relax_verified_with_exact_artifacts_and_provenance(
+        bundle.source_run_id.as_str(),
+        bundle.source_stage_id.as_str(),
+        bundle.source_stage_kind.as_str(),
+        true,
+        source_fem,
+        &source_mesh,
+        &completion,
+        m0.clone(),
+        accepted_fields,
+        certified_fields,
+        linearization_certificate,
+        exact_artifacts,
+        producer_provenance,
+        bundle.producer_provenance_json.clone(),
+    )
+    .map_err(|error| anyhow::anyhow!(error.to_string()))
+    .context("replay exact accepted FEM Relax artifacts and producer provenance")?;
+    let periodic = !source_fem.mesh.periodic_node_pairs.is_empty();
+    match (&bundle.lane_evidence_json, periodic) {
+        (None, false) => {}
+        (Some(bytes), true) => {
+            let valid = ["fem_cpu_native", "fem_native_gpu"].iter().any(|engine| {
+                fullmag_runner::decode_and_validate_fem_static_pbc_lane_attestation_v1(
+                    bytes, source_fem, engine, "double",
+                ).is_ok()
+            });
+            if !valid {
+                bail!("portable FEM Relax has invalid native periodic lane evidence");
+            }
+        }
+        _ => bail!("portable FEM Relax periodic lane evidence does not match the mesh"),
+    }
+    Ok((handoff, m0))
+}
+
+
+enum PublishedHandoffUse {
+    NewExecution,
+    HistoricalPublication,
+}
+
+/// Replay an exact published Relax handoff against the source run's durable
+/// catalog, Started receipt, canonical plan and native certificates.
+fn verify_published_handoff(
     store: &SessionStore,
     accepted: &AcceptedStudySnapshot,
-    step: &AcceptedWorkerStep,
-    target: &ExecutionPlanIR,
-) -> Result<(ExecutionPlanIR, AcceptedFemRelaxStageHandoff)> {
-    let ports: Vec<_> = step
-        .study_inputs
-        .iter()
-        .filter(|port| port.port_id == FEM_RELAX_STAGE_HANDOFF_PORT_ID)
-        .collect();
-    let [port] = ports.as_slice() else {
-        bail!("accepted FEM modal solve requires exactly one explicit Relax handoff input");
-    };
-    if !port.required || port.data_kind != StudyPortDataKind::Artifact {
-        bail!("accepted FEM modal Relax handoff input must be a required Artifact");
-    }
-    let StudyInputSource::StepOutput {
-        step_id: source_step_id,
-        port: source_port,
-        case_id,
-    } = &port.source
-    else {
-        bail!("accepted FEM modal Relax handoff must be an explicit StepOutput");
-    };
-    if source_port != FEM_RELAX_STAGE_HANDOFF_PORT_ID || case_id != DEFAULT_CASE_ID {
-        bail!("accepted FEM modal Relax StepOutput port or case differs from the fixed contract");
-    }
-    let current_run_id = step.claim.run_id.as_str();
-    if accepted.run.specification.run_id.as_str() != current_run_id {
-        bail!("accepted FEM modal task and snapshot run identities differ");
-    }
-    let source_stage = accepted
-        .study
-        .steps
-        .iter()
-        .find(|candidate| candidate.step_id == *source_step_id)
-        .context("accepted Relax StepOutput source stage is missing")?;
+    source_step_id: &str,
+    artifact: &fullmag_application::ResolvedStudyArtifact,
+    maximum: usize,
+    usage: PublishedHandoffUse,
+) -> Result<(AcceptedFemRelaxStageHandoff, Vec<[f64; 3]>)> {
+    let current_run_id = accepted.run.specification.run_id.as_str();
+    let source_stage = accepted.study.steps.iter()
+        .find(|candidate| candidate.step_id == source_step_id)
+        .context("accepted FEM Relax source stage is missing")?;
     if !matches!(&source_stage.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
         || !source_stage.outputs.iter().any(|output| {
             output.port_id == FEM_RELAX_STAGE_HANDOFF_PORT_ID
                 && output.data_kind == StudyPortDataKind::Artifact
         })
-    {
-        bail!("accepted FEM modal handoff source is not a declared Relax Artifact output");
-    }
-    let source_task_id = fullmag_session::task_id_for_study_step(current_run_id, source_step_id)?;
-    let resolved = step
-        .resolved_input
-        .inputs
-        .get(&port.port_id)
-        .context("accepted FEM modal handoff input was not resolved")?;
-    resolved.validate().map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let artifact = resolved
-        .study_artifact
-        .as_ref()
-        .context("accepted FEM modal handoff input has no typed artifact reference")?;
-    if artifact.data_kind != "artifact"
+        || artifact.data_kind != "artifact"
         || artifact.codec_id != FEM_RELAX_STAGE_HANDOFF_CODEC_ID
         || artifact.codec_version != FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION
+        || maximum == 0
     {
-        bail!("accepted FEM modal handoff artifact codec differs from the declared contract");
+        bail!("accepted FEM Relax source is not the required typed handoff");
     }
+    let source_task_id = fullmag_session::task_id_for_study_step(current_run_id, source_step_id)?;
     let run_catalog = store
         .read_run_catalog(current_run_id)?
         .context("accepted FEM Relax source run catalog is missing")?;
@@ -499,6 +677,7 @@ pub(crate) fn prepare_modal_handoff(
         .next()
         .context("accepted FEM Relax handoff is absent from the source artifact catalog")?;
     if artifact_entries.next().is_some()
+        || !source_task.artifact_ids.contains(&entry.artifact_id)
         || entry.task_id != source_task_id
         || entry.attempt_id != source_attempt
         || entry.ownership_epoch != source_epoch
@@ -514,9 +693,9 @@ pub(crate) fn prepare_modal_handoff(
         .study_output
         .as_ref()
         .context("accepted FEM Relax artifact has no typed StudyOutput lineage")?;
-    if lineage.step_id != *source_step_id
-        || lineage.port_id != *source_port
-        || lineage.case_id != *case_id
+    if lineage.step_id != source_step_id
+        || lineage.port_id != FEM_RELAX_STAGE_HANDOFF_PORT_ID
+        || lineage.case_id != DEFAULT_CASE_ID
     {
         bail!("accepted FEM Relax artifact lineage differs from the exact declared StepOutput");
     }
@@ -524,16 +703,9 @@ pub(crate) fn prepare_modal_handoff(
     if source_preparation
         .accepted_run_source
         .as_ref()
-        .is_none_or(|source| source.step_id != *source_step_id || source.run_id.as_str() != current_run_id)
+        .is_none_or(|source| source.step_id != source_step_id || source.run_id.as_str() != current_run_id)
     {
         bail!("accepted FEM Relax preparation receipt is not bound to its source Run/step");
-    }
-    let maximum = usize::try_from(step.claim.lease.budget.storage_bytes)
-        .unwrap_or(usize::MAX)
-        .min(usize::try_from(step.claim.lease.budget.memory_bytes / 8).unwrap_or(usize::MAX))
-        .min(FEM_RELAX_STAGE_HANDOFF_MAX_BYTES);
-    if maximum == 0 {
-        bail!("accepted FEM modal task has no byte budget for its Relax handoff");
     }
     let bytes = store
         .cas()
@@ -547,7 +719,7 @@ pub(crate) fn prepare_modal_handoff(
         .context("decode exact accepted FEM Relax handoff")?;
     if bundle.source_run_id != current_run_id
         || bundle.source_run_id != bundle.producer.run_id
-        || bundle.source_stage_id != *source_step_id
+        || bundle.source_stage_id != source_step_id
         || bundle.source_stage_id != bundle.producer.step_id
         || bundle.source_stage_kind != SOURCE_STAGE_KIND
         || bundle.producer.task_id != source_task_id
@@ -601,6 +773,13 @@ pub(crate) fn prepare_modal_handoff(
     let producer_provenance: FemRelaxationProducerProvenance =
         serde_json::from_slice(&bundle.producer_provenance_json)
             .context("decode exact FEM Relax producer provenance")?;
+    // Only re-publication of an existing result is independent of the
+    // reader's build. All new solves must match before the solver starts.
+    if matches!(usage, PublishedHandoffUse::NewExecution) {
+        producer_provenance.validate_current_build_snapshot()
+            .map_err(|error| anyhow::anyhow!(error.to_string()))
+            .context("validate FEM Relax producer source snapshot against the running build")?;
+    }
     let exact_artifacts = AcceptedFemRelaxExactArtifacts {
         accepted_fields_json: bundle.accepted_fields_json.clone(),
         certified_fields_json: bundle.certified_fields_json.clone(),
@@ -641,17 +820,268 @@ pub(crate) fn prepare_modal_handoff(
         (Some(_), false) => bail!("nonperiodic Relax handoff cannot carry static PBC lane evidence"),
         (None, true) => bail!("periodic Relax handoff is missing native FemStaticPbcLane evidence"),
     }
+    let _ = PreparationBinding::from_receipt(&source_preparation)
+        .context("validate exact accepted FEM Relax preparation binding")?;
+    Ok((handoff, m0))
+}
+
+
+/// Find the unique successful source output and replay it before exposing a
+/// reference. Local consumers can pin this object without a transport key.
+pub(crate) fn published_relax_handoff_reference(
+    store: &SessionStore,
+    run_id: &fullmag_application::RunId,
+    project_id: &fullmag_application::ProjectId,
+    step_id: &str,
+) -> Result<fullmag_application::ResolvedStudyArtifact> {
+    let accepted = fullmag_runtime_control::load_accepted_study_snapshot(store, run_id, project_id)?;
+    let catalog = store.read_artifact_catalog(run_id.as_str())?
+        .context("accepted FEM Relax artifact catalog is missing")?;
+    let mut entries = catalog.entries.iter().filter(|entry| {
+        entry.study_output.as_ref().is_some_and(|lineage| {
+            lineage.step_id == step_id && lineage.port_id == FEM_RELAX_STAGE_HANDOFF_PORT_ID
+                && lineage.case_id == DEFAULT_CASE_ID
+        })
+    });
+    let entry = entries.next().context("accepted FEM Relax handoff is not published")?;
+    if entries.next().is_some() {
+        bail!("accepted FEM Relax handoff is ambiguous");
+    }
+    let artifact = fullmag_application::ResolvedStudyArtifact {
+        artifact_id: entry.artifact_id.clone(),
+        object_ref: entry.object_ref.clone().context("accepted FEM Relax handoff has no CAS object")?,
+        data_kind: "artifact".into(),
+        codec_id: FEM_RELAX_STAGE_HANDOFF_CODEC_ID.into(),
+        codec_version: FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION.into(),
+    };
+    verify_published_handoff(
+        store, &accepted, step_id, &artifact, FEM_RELAX_STAGE_HANDOFF_MAX_BYTES,
+        PublishedHandoffUse::NewExecution,
+    )?;
+    Ok(artifact)
+}
+
+/// Export only a replayed, successful source attempt. The portable signature
+/// is optional for local use and mandatory when crossing independent stores.
+pub(crate) fn export_certified_relax_handoff(
+    store: &SessionStore,
+    run_id: &fullmag_application::RunId,
+    project_id: &fullmag_application::ProjectId,
+    step_id: &str,
+) -> Result<Vec<u8>> {
+    let key = portable_key()?;
+    let artifact = published_relax_handoff_reference(store, run_id, project_id, step_id)?;
+    let bytes = store.cas().get_bounded(&artifact.object_ref, FEM_RELAX_STAGE_HANDOFF_MAX_BYTES as u64)?
+        .context("verified FEM Relax handoff is missing")?;
+    seal_portable_handoff(&bytes, &key)
+}
+
+/// Admit a portable handoff only after checking the configured authority and
+/// replaying all native endpoint certificates. Arbitrary uploaded JSON cannot
+/// establish a Relax producer.
+pub(crate) fn import_certified_relax_handoff(
+    store: &SessionStore,
+    envelope: &[u8],
+) -> Result<fullmag_application::ResolvedStudyArtifact> {
+    let key = portable_key()?;
+    let bytes = open_portable_handoff(envelope, &key)?;
+    let bundle = decode_fem_relax_stage_handoff(bytes, FEM_RELAX_STAGE_HANDOFF_MAX_BYTES)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    replay_portable_handoff(&bundle)?;
+    let object_ref = store.cas().put(envelope)?;
+    Ok(fullmag_application::ResolvedStudyArtifact {
+        artifact_id: format!("fem-relax-{}", object_ref.strip_prefix("sha256:").unwrap_or(&object_ref)),
+        object_ref,
+        data_kind: "artifact".into(),
+        codec_id: FEM_RELAX_STAGE_HANDOFF_CODEC_ID.into(),
+        codec_version: FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION.into(),
+    })
+}
+
+/// Resolve the explicitly pinned map input. Raw objects are accepted only
+/// when this store can independently prove their successful source attempt.
+pub(crate) fn materialize_fmr_map_handoff(
+    store: &SessionStore,
+    step: &AcceptedWorkerStep,
+) -> Result<Option<ExecutionPlanIR>> {
+    let Some(map) = step.problem.problem_meta.runtime_metadata.get("fmr_map") else {
+        return Ok(None);
+    };
+    if map.get("relax_handoff").is_some_and(serde_json::Value::is_null) {
+        return Ok(None);
+    }
+    let ports: Vec<_> = step.study_inputs.iter()
+        .filter(|port| port.port_id == FEM_RELAX_STAGE_HANDOFF_PORT_ID)
+        .collect();
+    let [port] = ports.as_slice() else {
+        bail!("FMR map requires exactly one explicit Relax handoff input");
+    };
+    let StudyInputSource::PinnedArtifact { artifact_id, content_sha256 } = &port.source else {
+        bail!("FMR map requires a pinned Relax handoff");
+    };
+    if !port.required || port.data_kind != StudyPortDataKind::Artifact || step.initial_state_overlay.is_some() {
+        bail!("FMR map Relax handoff must be a required, unmodified Artifact");
+    }
+    let declared = map.get("relax_handoff").context("FMR map has no handoff declaration")?;
+    if declared.get("kind").and_then(serde_json::Value::as_str) != Some("pinned_artifact")
+        || declared.get("artifact_id").and_then(serde_json::Value::as_str) != Some(artifact_id)
+        || declared.get("content_sha256").and_then(serde_json::Value::as_str) != Some(content_sha256)
+    {
+        bail!("FMR map handoff differs from its authored pin");
+    }
+    let input = step.resolved_input.inputs.get(FEM_RELAX_STAGE_HANDOFF_PORT_ID)
+        .context("FMR map handoff was not resolved")?;
+    input.validate().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let artifact = input.study_artifact.as_ref().context("FMR map handoff has no typed artifact")?;
+    if artifact.artifact_id != *artifact_id || artifact.object_ref != *content_sha256
+        || artifact.data_kind != "artifact" || artifact.codec_id != FEM_RELAX_STAGE_HANDOFF_CODEC_ID
+        || artifact.codec_version != FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION
+    {
+        bail!("FMR map handoff differs from the accepted Artifact binding");
+    }
+    let maximum = usize::try_from(step.claim.lease.budget.storage_bytes).unwrap_or(usize::MAX)
+        .min(usize::try_from(step.claim.lease.budget.memory_bytes / 8).unwrap_or(usize::MAX))
+        .min(FEM_RELAX_STAGE_HANDOFF_MAX_BYTES);
+    let bytes = store.cas().get_bounded(&artifact.object_ref, (maximum as u64).saturating_add(40))?
+        .context("FMR map handoff CAS object is missing")?;
+    if fullmag_application::study_artifact_content_sha256(&bytes) != artifact.object_ref {
+        bail!("FMR map handoff CAS digest mismatch");
+    }
+    let portable = bytes.starts_with(PORTABLE_MAGIC);
+    let payload = if portable {
+        let key = portable_key()?;
+        open_portable_handoff(&bytes, &key)?
+    } else {
+        &bytes
+    };
+    let bundle = decode_fem_relax_stage_handoff(payload, maximum)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let (handoff, m0) = if portable {
+        replay_portable_handoff(&bundle)?
+    } else {
+        let run_id = fullmag_application::RunId::parse(&bundle.source_run_id)?;
+        let intent = store.read_run_intent(run_id.as_str())?.context("local Relax source run is missing")?;
+        let specification: fullmag_application::RunSpecification =
+            serde_json::from_value(intent.specification).context("decode local Relax source specification")?;
+        let accepted = fullmag_runtime_control::load_accepted_study_snapshot(
+            store, &run_id, &specification.snapshot.project_id,
+        )?;
+        verify_published_handoff(
+            store, &accepted, &bundle.source_stage_id, artifact, maximum, PublishedHandoffUse::NewExecution,
+        )?
+    };
+    let stage = map.get("stage").and_then(serde_json::Value::as_str)
+        .context("FMR map has no stage kind")?;
+    match (stage, &step.execution_plan.backend_plan) {
+        ("rf", BackendPlanIR::FemFrequencyResponse(_)) => {
+            let plan = fullmag_runner::materialize_accepted_fem_frequency_response_relax_handoff(
+                &step.execution_plan, &handoff, &m0,
+            ).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            Ok(Some(plan))
+        }
+        ("relax", BackendPlanIR::Fem(target)) if target.fe_order == 1 && target.relaxation.is_some() => {
+            let source: ExecutionPlanIR = decode_canonical_json(&bundle.prepared_execution_plan_json, "prepared Relax plan")?;
+            let source_fem = source_fem_plan(&source)?;
+            fullmag_runner::validate_fem_relax_seed_compatibility(source_fem, target)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            let source_layout = fullmag_runner::study_magnetization_layout_for_plan(&source)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            let bound = fullmag_runner::materialize_study_magnetization_input(&step.execution_plan, &source_layout, &m0)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            Ok(Some(bound))
+        }
+        _ => bail!("FMR map handoff is not bound to a supported P1 Relax or RF stage"),
+    }
+}
+
+/// Resolve only the explicit accepted StepOutput pinned by modal preparation.
+/// The exact producer task, attempt, epoch, resource, artifact bytes, and lane
+/// evidence are rechecked before constructing a verified runner handoff.
+pub(crate) fn prepare_modal_handoff(
+    store: &SessionStore,
+    accepted: &AcceptedStudySnapshot,
+    step: &AcceptedWorkerStep,
+    target: &ExecutionPlanIR,
+) -> Result<(ExecutionPlanIR, AcceptedFemRelaxStageHandoff)> {
+    verify_modal_handoff(store, accepted, step, target, PublishedHandoffUse::NewExecution)
+}
+
+/// Verify an already computed immutable modal generation. The original solver
+/// diagnostics must reference this exact handoff. Never return an executable
+/// plan to the recovery path.
+pub(crate) fn recover_modal_handoff(
+    store: &SessionStore,
+    accepted: &AcceptedStudySnapshot,
+    step: &AcceptedWorkerStep,
+    target: &ExecutionPlanIR,
+) -> Result<AcceptedFemRelaxStageHandoff> {
+    let (_, handoff) = verify_modal_handoff(
+        store, accepted, step, target, PublishedHandoffUse::HistoricalPublication,
+    )?;
+    Ok(handoff)
+}
+
+fn verify_modal_handoff(
+    store: &SessionStore,
+    accepted: &AcceptedStudySnapshot,
+    step: &AcceptedWorkerStep,
+    target: &ExecutionPlanIR,
+    usage: PublishedHandoffUse,
+) -> Result<(ExecutionPlanIR, AcceptedFemRelaxStageHandoff)> {
+    let ports: Vec<_> = step.study_inputs.iter()
+        .filter(|port| port.port_id == FEM_RELAX_STAGE_HANDOFF_PORT_ID).collect();
+    let [port] = ports.as_slice() else {
+        bail!("accepted FEM modal solve requires exactly one explicit Relax handoff input");
+    };
+    let StudyInputSource::StepOutput { step_id, port: source_port, case_id } = &port.source else {
+        bail!("accepted FEM modal Relax handoff must be an explicit StepOutput");
+    };
+    if !port.required || port.data_kind != StudyPortDataKind::Artifact
+        || source_port != FEM_RELAX_STAGE_HANDOFF_PORT_ID || case_id != DEFAULT_CASE_ID
+        || accepted.run.specification.run_id != step.claim.run_id
+    {
+        bail!("accepted FEM modal Relax handoff differs from its fixed source contract");
+    }
+    let resolved = step.resolved_input.inputs.get(&port.port_id)
+        .context("accepted FEM modal handoff input was not resolved")?;
+    resolved.validate().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let artifact = resolved.study_artifact.as_ref()
+        .context("accepted FEM modal handoff input has no typed artifact reference")?;
+    let maximum = usize::try_from(step.claim.lease.budget.storage_bytes).unwrap_or(usize::MAX)
+        .min(usize::try_from(step.claim.lease.budget.memory_bytes / 8).unwrap_or(usize::MAX))
+        .min(FEM_RELAX_STAGE_HANDOFF_MAX_BYTES);
+    let (handoff, m0) = verify_published_handoff(
+        store, accepted, step_id, artifact, maximum, usage,
+    )?;
     let plan = fullmag_runner::materialize_accepted_fem_eigen_relax_handoff(target, &handoff, &m0)
         .map_err(|error| anyhow::anyhow!(error.to_string()))
         .context("bind the modal plan to its verified Relax equilibrium")?;
-    let _ = PreparationBinding::from_receipt(&source_preparation)
-        .context("validate exact accepted FEM Relax preparation binding")?;
     Ok((plan, handoff))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_modal_equilibrium_requires_a_matching_build_for_field_map_reuse() {
+        use crate::accepted_study_worker::recovered_modal_publication::tests::setup_failed_modal_attempt;
+
+        let fixture = setup_failed_modal_attempt(false);
+        let intent = fixture.store.read_run_intent(&fixture.run_id).unwrap().unwrap();
+        let spec: fullmag_application::RunSpecification =
+            serde_json::from_value(intent.specification).unwrap();
+        let reference = published_relax_handoff_reference(
+            &fixture.store, &spec.run_id, &spec.snapshot.project_id, "relax",
+        );
+        // This fixture was produced by the historical modal build.
+        if fullmag_build_info::identity().source_snapshot_sha256 == "a".repeat(64) {
+            assert!(reference.is_ok());
+        } else {
+            let error = reference.err().expect("a new FMR solve needs its own build identity");
+            assert!(format!("{error:#}").contains("fem_relaxation_producer_build_snapshot_"));
+        }
+    }
 
     #[test]
     fn only_a_completed_unconverged_budget_stop_is_a_terminal_handoff_error() {

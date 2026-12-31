@@ -456,7 +456,14 @@ i zapisuje go w polu `image` receiptu. Starsze obrazy nie wymagają zmiany tagu.
    kontener lub `target` wymagający zgody wstrzymuje procedurę. Przy przerwaniu
    sprawdź [marker active](docker-build-storage-lifecycle.md#osierocony-marker-active-przy-zamykaniu-worktree).
    Dla worktree bez zasobów silnika ścieżka `no-docker-state` nie tworzy
-   wolumenu. Dla pozostałych sprawdź wynik `resources_retired`,
+   wolumenu. Jeżeli istnieje współdzielony magazyn pakietów projektu,
+   kontrola korzysta z uruchomionego backendu, aby sprawdzić jego spis.
+   Docker Desktop może pokazywać inną ścieżkę niż WSL. Spis rozpoznaje
+   wtedy katalog bieżącej dystrybucji po identyfikatorze ścieżki, urządzeniu
+   i numerze i-węzła. Odrzuca dowiązania i katalogi z prawem zapisu w kontenerze.
+   Sam odczyt spisu nie zezwala na usuwanie pakietów. Brak potwierdzenia
+   pochodzenia starszej grupy nadal wstrzymuje zamknięcie.
+   Dla pozostałych sprawdź wynik `resources_retired`,
    `control_preservation` i `retired_control_volume_removed` oddzielnie.
    Po wycofaniu cache root control i ledger pozostają chronione z powodu
    braku niezależnie zweryfikowanego archiwum. Użytkownik zachowuje również

@@ -1,9 +1,9 @@
-type ComputeEngineDialogListener = (message?: string) => void;
+type ComputeEngineDialogListener = (message?: string, sweepId?: string) => void;
 
 const listeners = new Set<ComputeEngineDialogListener>();
 
-export function requestComputeEngineDialogOpen(message?: string): void {
-  for (const listener of [...listeners]) listener(message);
+export function requestComputeEngineDialogOpen(message?: string, sweepId?: string): void {
+  for (const listener of [...listeners]) listener(message, sweepId);
 }
 
 export function subscribeComputeEngineDialogOpenRequest(

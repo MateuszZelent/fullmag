@@ -160,7 +160,13 @@ pub(crate) fn emit_initial_state_warnings(
         &execution_plan.backend_plan,
         &resolved_runtime,
     )?;
-    for warning in diagnostic.warnings {
+    let planned = execution_plan
+        .provenance
+        .notes
+        .iter()
+        .filter_map(|note| note.strip_prefix(fullmag_ir::ProvenancePlanIR::WARNING))
+        .map(str::to_string);
+    for warning in planned.chain(diagnostic.warnings) {
         eprintln!("fullmag diagnostic warning: {}", warning);
         if let Some(workspace) = live_workspace {
             workspace.push_log("warning", warning);

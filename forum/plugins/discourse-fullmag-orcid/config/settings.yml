@@ -1,0 +1,7 @@
+plugins:
+  fullmag_orcid_enabled:
+    default: true
+    client: true
+  fullmag_orcid_sandbox_mode:
+    default: false
+    client: false

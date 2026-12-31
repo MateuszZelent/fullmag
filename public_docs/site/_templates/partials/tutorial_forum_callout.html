@@ -1,0 +1,12 @@
+{% if fullmag_forum_url and pagename and pagename.startswith('tutorials/') and pagename != 'tutorials/index' %}
+<aside class="fm-doc-forum-callout" aria-label="Community discussion">
+  <div class="fm-doc-forum-callout__copy">
+    <strong>Questions, variations or feedback on this tutorial?</strong>
+    <p>Discuss this workflow with other micromagnetics researchers on the FullMag community forum (public to read, ORCID sign-in to post).</p>
+  </div>
+  <div class="fm-doc-forum-callout__actions">
+    <a class="fm-doc-forum-callout__link" href="{{ fullmag_forum_url }}/c/tutorials">Discuss in Tutorials ↗</a>
+    <a class="fm-doc-forum-callout__secondary" href="{{ fullmag_forum_url }}/c/questions">Ask in Questions &amp; Problems ↗</a>
+  </div>
+</aside>
+{% endif %}

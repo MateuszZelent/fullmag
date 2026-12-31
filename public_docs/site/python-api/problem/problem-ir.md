@@ -227,7 +227,7 @@ structure (with `problem_meta.runtime_metadata.model_builder` omitted here for b
 | Check | What to look for |
 |---|---|
 | Requested intent | `ProblemIR` stores the model and requested solver settings, including `auto`. |
-| Resolved execution | The plan gives the concrete engine and device. Check the run record to confirm what ran. |
+| Resolved execution | The plan gives the engine and device. For LLG time evolution with `study.dynamics.integrator="auto"`, check `execution_provenance.requested_integrator` and `execution_provenance.resolved_integrator` in `metadata.json` for the [planned RK23 or RK45 method](../dynamics/integrators.md). |
 | Validation errors | Check the input type, dimensions and units at the reported path. |
 | Unsupported combinations | A valid JSON document can still request physics unavailable on the chosen device. |
 
@@ -275,3 +275,4 @@ Frontend source owner: `apps/control-room/src/modules/inspector/panels/StudyInsp
 | Claim | Path | Stable symbol | Responsibility | Evidence |
 |---|---|---|---|---|
 | Constructor, validation, lowering | [`packages/fullmag-py/src/fullmag/model/problem.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/problem.py#L2733) | [`class Problem`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/problem.py#L2733) | Canonical Python API behavior | Ownership and API contract tests |
+| Planner | [`crates/fullmag-plan/src/validate.rs`](https://github.com/MateuszZelent/fullmag/blob/3348e96d4b07de4b6587e3b6fa45aed6627bfee7/crates/fullmag-plan/src/validate.rs#L566) | [`planned_study_controls`](https://github.com/MateuszZelent/fullmag/blob/3348e96d4b07de4b6587e3b6fa45aed6627bfee7/crates/fullmag-plan/src/validate.rs#L566) | Resolve the automatic time integrator and keep the request. | Planner tests |

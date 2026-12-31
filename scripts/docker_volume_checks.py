@@ -1121,6 +1121,52 @@ MATERIAL_FULL_COMMANDS = (
 )
 
 
+FMR_TESTS = (
+    'src/kernel/api/openapiV2GeneratedContract.test.ts',
+    'src/kernel/layout/compute-engine/ComputeEngineDialog.test.tsx',
+    'src/kernel/layout/compute-engine/ComputeEngineStatusChip.test.tsx',
+    'src/kernel/layout/compute-engine/FmrMapView.test.tsx',
+    'src/modules/inspector/inspectors/study/stages/sweepLoopFmrSnippet.test.ts',
+    'src/kernel/api/codecs/fmrMapCodec.test.ts',
+    'src/shared/domain/study/sweepLoopPipelinePatch.test.ts',
+    'src/kernel/layout/compute-engine/ComputeEngineDialog.sweepPool.test.tsx',
+    'src/kernel/layout/compute-engine/computeEngineModel.test.ts',
+    'src/kernel/api/ControlRoomApi.microLab.test.ts',
+)
+FMR_FILES = (
+    'src/kernel/layout/compute-engine/ComputeEngineStatusChip.tsx',
+    'src/kernel/layout/AppMenuBar.tsx',
+    'src/kernel/layout/compute-engine/computeEngineDialogRequest.ts',
+    'src/modules/inspector/inspectors/study/stages/SweepLoopStageSpec.tsx',
+    'src/modules/inspector/inspectors/study/stages/sweepLoopStageDraft.ts',
+    'src/kernel/api/ControlRoomApi.ts',
+    'src/kernel/api/apiPaths.ts',
+    'src/kernel/api/apiTypes.ts',
+    'src/kernel/api/binaryDecodePayload.ts',
+    'src/kernel/api/codecs/fmrMapCodec.ts',
+    'src/kernel/layout/compute-engine/ComputeEngineDialog.tsx',
+    'src/kernel/layout/compute-engine/FmrMapView.tsx',
+    'src/kernel/layout/compute-engine/StudySweepPoolSection.tsx',
+    'src/kernel/layout/compute-engine/computeEngineModel.ts',
+    'src/kernel/resources/useRemoteEngine.ts',
+    'src/kernel/resources/useStudySweepFmrMapResource.ts',
+    'src/kernel/runtime/studyRuntimeCommandContributions.ts',
+    'src/modules/inspector/inspectors/study/StudyStagesSpec.tsx',
+    'src/modules/inspector/inspectors/study/stages/FrequencyResponseStageSpec.tsx',
+    'src/modules/inspector/inspectors/study/stages/spectralStageModels.ts',
+    'src/modules/inspector/inspectors/study/stages/spectralStageShared.tsx',
+    'src/shared/domain/study/sweepLoopPipelinePatch.ts',
+    *FMR_TESTS,
+)
+FMR_COMMANDS = (
+    *FRONTEND_COMMANDS[:2],
+    ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
+                *FMR_TESTS, '--pool=threads', '--maxWorkers=1')),
+    ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint',
+                *FMR_FILES, '--max-warnings=0')),
+    ('api-hygiene', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:api-hygiene')),
+)
+
 MICROLAB_PROFILE_TESTS = (
     'src/kernel/layout/compute-engine/ComputeEngineDialog.test.tsx',
     'src/kernel/layout/compute-engine/allocationRules.test.ts',
@@ -1375,7 +1421,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                     *texture_history_tests, *texture_overlay_tests, '--pool=threads', '--maxWorkers=1')),
         ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint',
                     *(name for name in texture_files if not name.endswith('.json')), '--max-warnings=0')))
-    if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
+    if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-fmr', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
         raise BuildControlError('Unknown frontend verification scope')
     source_files, commands = {
         'frontend-woodpile': (WOODPILE_FILES, WOODPILE_COMMANDS),
@@ -1383,6 +1429,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         'frontend-materials': (MATERIAL_FILES, MATERIAL_COMMANDS),
         'frontend-materials-full': (MATERIAL_FILES, MATERIAL_FULL_COMMANDS),
         'frontend-microlab-profile': (MICROLAB_PROFILE_FILES, MICROLAB_PROFILE_COMMANDS),
+        'frontend-fmr': (FMR_FILES, FMR_COMMANDS),
         'frontend-stl': (STL_FILES, STL_COMMANDS),
         'frontend-import': (IMPORT_FILES, FRONTEND_COMMANDS),
         'frontend-magnetic-textures': ((*texture_files, *texture_tests, *texture_overlay_tests), texture_commands),
@@ -1438,7 +1485,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
             # Telemetry source checks need the healthy frontend; the pinned backend
             # may still be compiling in its persistent service. This proves no runtime.
             health = document.get('State', {}).get('Health', {}).get('Status')
-            compiling = name == 'backend' and scope in ('frontend-woodpile', 'frontend-magnetic-textures') and health == 'starting'
+            compiling = name == 'backend' and scope in ('frontend-woodpile', 'frontend-magnetic-textures', 'frontend-fmr') and health == 'starting'
             requires_health = name == 'frontend' or scope not in (
                 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-materials')
             if requires_health and not compiling and health != 'healthy':
@@ -1605,7 +1652,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
 
 @managed_engine
 def main():
-    from docker_authoring_contract_checks import FEM_LAGRANGE_CPU_SCOPE, WOODPILE_COMMANDS as woodpile_backend_checks
+    from docker_authoring_contract_checks import FEM_LAGRANGE_CPU_SCOPE, FMR_OPERATOR_SCOPE, WOODPILE_COMMANDS as woodpile_backend_checks
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-root', type=Path, required=True)
@@ -1613,7 +1660,7 @@ def main():
     parser.add_argument('--offline', action='store_true', help='Run interpreted checks in a private group helper when backend is stopped')
     parser.add_argument('--initial-attempt', help='Pinned pre-service development attempt for offline checks')
     parser.add_argument('--modules', nargs='+', help='Explicit unittest modules (offline mode only)')
-    parser.add_argument('--scope', choices=(*STORAGE_CHECKS, *woodpile_backend_checks, FEM_LAGRANGE_CPU_SCOPE, 'frontend-woodpile', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'storage-integrity', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'), default='all')
+    parser.add_argument('--scope', choices=(*STORAGE_CHECKS, *woodpile_backend_checks, FEM_LAGRANGE_CPU_SCOPE, FMR_OPERATOR_SCOPE, 'frontend-woodpile', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'fmr-sweep-contracts', 'fmr-native-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'storage-integrity', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-fmr', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'), default='all')
     args = parser.parse_args()
     if args.initial_attempt is not None and not args.offline:
         raise BuildControlError('--initial-attempt requires --offline')
@@ -1635,7 +1682,7 @@ def main():
     configured = toolchain_configuration(selected, identity)
     helper = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper)
-    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
+    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-fmr', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
         # This is the operational worktree registry lock held by close. The
         # independent backend operation lease remains available for compilation.
         from docker_build_control import _startup_gate, _worktree_writer
@@ -1645,7 +1692,7 @@ def main():
             control.prepare()
             return frontend_import_checks(control, selected, identity, scope=args.scope)
     control.prepare()
-    if args.scope in (*woodpile_backend_checks, FEM_LAGRANGE_CPU_SCOPE, 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'storage-integrity', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
+    if args.scope in (*woodpile_backend_checks, FEM_LAGRANGE_CPU_SCOPE, FMR_OPERATOR_SCOPE, 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'fmr-sweep-contracts', 'fmr-native-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'storage-integrity', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
         from docker_authoring_contract_checks import run
         return run(control, selected, identity, scope=args.scope, layout=layout)
     return _run_interpreted(control, selected, identity, args, oracle_dependency)

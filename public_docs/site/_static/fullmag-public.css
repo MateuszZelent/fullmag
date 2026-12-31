@@ -856,3 +856,63 @@ html:not([data-fullmag-embedded])
     padding: 17px;
   }
 }
+
+/* Static tutorial forum discussion callout (hidden in embedded Control Room docs). */
+html[data-fullmag-embedded] .fm-doc-forum-callout {
+  display: none;
+}
+.fm-doc-forum-callout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 24px;
+  margin-block: 28px 20px;
+  padding: 18px 20px;
+  border: 1px solid var(--fm-docs-border-subtle);
+  border-radius: 12px;
+  background: var(--fm-docs-bg-surface);
+}
+.fm-doc-forum-callout__copy {
+  max-width: 58ch;
+}
+.fm-doc-forum-callout__copy strong {
+  display: block;
+  color: var(--fm-docs-text-primary);
+  font-size: 0.98rem;
+  font-weight: 620;
+}
+.fm-doc-forum-callout__copy p {
+  margin: 6px 0 0;
+  color: var(--fm-docs-text-secondary);
+  font-size: 0.88rem;
+  line-height: 1.55;
+}
+.fm-doc-forum-callout__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+}
+.fm-doc-forum-callout__link {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 14px;
+  border-radius: 9px;
+  background: var(--action);
+  color: #fff !important;
+  font-size: 0.86rem;
+  font-weight: 590;
+  text-decoration: none !important;
+}
+.fm-doc-forum-callout__link:hover {
+  background: var(--action-hover);
+  color: #fff !important;
+}
+.fm-doc-forum-callout__secondary {
+  color: var(--fm-docs-accent-text);
+  font-size: 0.86rem;
+  font-weight: 560;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}

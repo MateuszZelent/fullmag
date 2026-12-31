@@ -47,6 +47,56 @@ film.m = fm.texture.uniform(1, 0, 0)
 
 
 class StudySweepLoopRoundTripTests(unittest.TestCase):
+    def test_field_map_example_keeps_per_visit_pin_before_stage_snapshot(self) -> None:
+        example = Path(__file__).resolve().parents[3] / "examples/fem_fmr_field_map.py"
+        scene = build_scene_document_from_builder(export_builder_draft(_load(example.read_text())))
+        sweep = scene["study"]["study_pipeline"]["nodes"][0]
+        self.assertEqual(sweep["state_policy"]["kind"], "pipelined_continuation")
+        grid = [1e9 + j * 10e6 for j in range(301)]
+        previous = None
+        for row, field_t in enumerate((0.030, 0.029)):
+            self.assertAlmostEqual(sweep["axes"][0]["values_si"][row] * MU_0, field_t)
+            current = {
+                "kind": "pinned_artifact", "artifact_id": f"relax-{row}",
+                "content_sha256": ("ab"[row]) * 64,
+            }
+            received = []
+            for stage_kind, frequencies in (("relax", None), ("rf", grid[:151]), ("rf", grid[151:])):
+                case = copy.deepcopy(scene)
+                study = case["study"]
+                study["external_field"] = [field_t, 0, 0]
+                study["stages"] = []
+                stage = copy.deepcopy(sweep["children"][1 if stage_kind == "relax" else 2])
+                study["study_pipeline"] = {"version": "study_pipeline.v1", "nodes": [stage]}
+                if frequencies is not None:
+                    stage["payload"]["frequency_values_hz"] = frequencies
+                    stage["payload"]["frequency_equilibrium_source"] = "provided"
+                    stage["payload"].pop("frequency_equilibrium_artifact", None)
+                pin = previous if stage_kind == "relax" else current
+                metadata = {"stage": stage_kind, "relax_handoff": pin}
+                source = render_scene_document_as_script(case, include_authored_stages=True)
+                self.assertRegex(source, r"study\.build_(?:domain_)?mesh\(\)")
+                wrapper = (
+                    "import fullmag as _fm\n"
+                    f"_fm.runtime_metadata('fmr_map', {metadata!r})\n"
+                    f"exec(compile({source!r}, 'shard_scene.py', 'exec'), globals())"
+                )
+                captured = _load(wrapper)
+                self.assertEqual(captured.study_pipeline_document()["version"], "study_pipeline.v1")
+                (loaded_stage,) = captured.stages
+                ir = loaded_stage.to_ir(
+                    requested_backend="fem", execution_mode="strict", execution_precision="double",
+                    include_geometry_assets=False, script_source=wrapper,
+                )
+                self.assertEqual(ir["problem_meta"]["runtime_metadata"]["fmr_map"], metadata)
+                zeeman = next(t for t in ir["energy_terms"] if t["kind"] == "zeeman")
+                self.assertEqual(zeeman["B"], [field_t, 0, 0])
+                if frequencies is not None:
+                    self.assertEqual(ir["study"]["equilibrium"], {"kind": "provided"})
+                    received.extend(ir["study"]["frequencies_hz"]["values_hz"])
+            self.assertEqual(received, grid)
+            previous = current
+
     def test_descending_field_sweep_preserves_declared_order_and_si_precision_across_roundtrip(
         self,
     ) -> None:

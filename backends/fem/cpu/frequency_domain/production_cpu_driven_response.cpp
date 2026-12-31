@@ -942,6 +942,13 @@ FrequencyDomainStatus solve_frequency_gmres(
     if (status != FrequencyDomainStatus::ok) {
         return status;
     }
+    // At a new frequency the previous solution can be much worse than
+    // zero. Use the actual residual already computed above to choose the seed.
+    if (frequency_index > 0 && std::isfinite(residual_l2) && residual_l2 >= rhs_l2) {
+        std::fill(x.begin(), x.end(), 0.0);
+        std::copy(rhs.begin(), rhs.end(), residual.begin());
+        residual_l2 = rhs_l2;
+    }
     initial_residual_l2_norm = residual_l2;
     relative_residual_l2 = residual_l2 / rhs_l2;
     initial_relative_residual_l2_norm = relative_residual_l2;
@@ -1422,7 +1429,7 @@ FrequencyDomainStatus solve_production_cpu_driven_response_impl(
         problem.right_preconditioner_probe_disable_relative_threshold :
         0.0;
     copy_preconditioner_name(out_result->krylov_preconditioner, problem);
-    out_result->max_iterations_for_frequency = problem.max_iterations;
+    out_result->max_iterations_for_frequency = 0;
     out_result->restart_iterations_for_frequency = std::max<std::uint64_t>(
         1,
         std::min(problem.restart_iterations, problem.max_iterations));

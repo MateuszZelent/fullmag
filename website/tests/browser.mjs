@@ -249,6 +249,23 @@ try {
   const hpcProtocol = page.locator(".evidence-hpc summary");
   await hpcProtocol.click();
   assert.ok(await page.locator(".evidence-hpc ol").isVisible());
+  const expectedForumState = process.env.FULLMAG_EXPECT_FORUM_STATE || "";
+  const communitySection = page.locator("#community");
+  const forumNavLink = page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Forum" });
+  const hasCommunity = (await communitySection.count()) > 0;
+  if (expectedForumState === "live") {
+    assert.ok(hasCommunity, "Expected #community section in live forum preview");
+  } else if (expectedForumState === "hidden") {
+    assert.equal(hasCommunity, false, "Did not expect #community section in hidden forum preview");
+  }
+  if (hasCommunity) {
+    await communitySection.scrollIntoViewIfNeeded();
+    assert.ok(await communitySection.isVisible());
+    assert.equal(await communitySection.locator(".community-card").count(), 4);
+    assert.equal(await forumNavLink.getAttribute("href"), "https://forum.fullmag.mzelent.pl/");
+  } else {
+    assert.equal(await forumNavLink.count(), 0);
+  }
   assert.deepEqual(errors, []);
   const autoplay = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
@@ -590,7 +607,7 @@ try {
   await narrowDark.locator("#field").scrollIntoViewIfNeeded();
   await narrowDark.waitForFunction(() => phase > 0.1);
   assert.equal(await background(narrowDark), "rgb(13, 21, 35)");
-  for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1261, 1440, 1451, 1601, 1920]) {
+  for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1261, 1401, 1440, 1451, 1600, 1601, 1700, 1920, 2200]) {
     await narrowDark.setViewportSize({ width, height: 900 });
     await assertMobileHeroControls(narrowDark);
     assert.ok(
@@ -614,6 +631,15 @@ try {
   const privacy = await browser.newPage({ viewport: { width: 390, height: 844 }, colorScheme: "dark" });
   await privacy.goto(base + "/privacy.html");
   assert.ok(await privacy.getByRole("heading", { name: "Privacy, cookies & website terms" }).isVisible());
+  const hasForumPrivacy = (await privacy.locator("#forum").count()) > 0;
+  if (expectedForumState === "live") {
+    assert.ok(hasForumPrivacy, "Expected #forum privacy section in live forum preview");
+  } else if (expectedForumState === "hidden") {
+    assert.equal(hasForumPrivacy, false, "Did not expect #forum privacy section in hidden forum preview");
+  }
+  if (hasForumPrivacy) {
+    assert.ok(await privacy.getByRole("heading", { name: "2a. Community forum & ORCID sign-in" }).isVisible());
+  }
   assert.equal(await getCookie(privacy, introCookie), undefined);
   await selectCookieChoice(privacy, "Accept all");
   assert.equal(await getCookie(privacy, introCookie), undefined, "consent alone doesn't mark an intro shown");

@@ -20,6 +20,7 @@ import os
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -405,7 +406,7 @@ class MicroLabRemoteEngine:
     project_id: Optional[int] = None
     partition: Optional[str] = None
     device: str = "auto"
-    num_cpus: int = 8
+    num_cpus: int = 10
     memory_gb: int = 32
     cpu_mpi: Optional[Mapping[str, Any]] = None
     reserved_duration: int | str = "04:00:00"
@@ -457,10 +458,10 @@ class MicroLabRemoteEngine:
         _validate_positive_int("num_cpus", self.num_cpus)
         _validate_positive_int("memory_gb", self.memory_gb)
         _validate_positive_int("pool_max_workers", self.pool_max_workers)
-        if not 4 <= self.num_cpus <= 128:
-            raise ValueError("num_cpus must be between 4 and 128.")
-        if self.memory_gb > 1024:
-            raise ValueError("memory_gb must be between 1 and 1024.")
+        if self.cpu_mpi is None and not 10 <= self.num_cpus <= 128:
+            raise ValueError("num_cpus must be between 10 and 128 for PCSS reservations.")
+        if not 24 <= self.memory_gb <= 1024:
+            raise ValueError("memory_gb must be between 24 and 1024 for PCSS reservations.")
         if self.pool_max_workers > 32:
             raise ValueError("pool_max_workers must be between 1 and 32.")
         if self.cpu_mpi is not None:
@@ -535,6 +536,7 @@ class MicroLabRemoteEngine:
             base_url=base_url,
             token=self.local_api_token,
             timeout=self.request_timeout_s,
+            retry_budget_s=min(self.request_timeout_s, 5.0),
         )
         try:
             self._resolved_handle = self._authenticate()
@@ -576,9 +578,9 @@ class MicroLabRemoteEngine:
 
     def _authenticate(self) -> str:
         transport = self._require_transport()
-        explicit = self.session_handle or os.environ.get(MICROLAB_SESSION_ENV)
+        explicit = (self.session_handle or os.environ.get(MICROLAB_SESSION_ENV) or "").strip()
         if explicit:
-            return explicit.strip()
+            return explicit
         cli_tok = (self.cli_token or os.environ.get(MICROLAB_CLI_TOKEN_ENV) or "").strip()
         origin = urlsplit(transport.base_url)
         try:
@@ -674,6 +676,25 @@ class MicroLabRemoteEngine:
                 raise MicroLabPoolError("MicroLab returned an incompatible CPU MPI policy.")
         self._synced_policy = deepcopy(policy)
         return response
+
+    def compute(
+        self, problem: Any, *, engine: str, steps: int, result: str, checkpoint: str | Path,
+        timeout_s: float = 900, poll_interval_s: float = 5, reconcile: bool = False,
+    ) -> dict[str, Any]:
+        """Run or resume an on-demand CPU MPI time evolution through MicroLab.
+
+        The current worker supports only the strict FEM/FDM RK4 box contract.
+        Set result="summary" explicitly. No field archive or Zarr is returned.
+        Use a new private checkpoint directory for each independent run. After
+        a timeout, call again with the same directory and unchanged problem.
+        The wait limit bounds polling, not the Slurm allocation or an in-flight
+        HTTP call. Default recovery only queries status. After inspecting the
+        queue, reconcile=True permits replaying the same request IDs against
+        MicroLab's idempotency checks if delivery could not be confirmed.
+        """
+        from .remote_engine_mpi import compute
+
+        return compute(self, problem, engine, steps, result, Path(checkpoint), timeout_s, poll_interval_s, reconcile)
 
     def reserve(
         self,

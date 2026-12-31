@@ -61,7 +61,17 @@ That split is intentional:
 ## Fallback policy
 
 - `FULLMAG_FEM_EXECUTION=cpu` selects the CPU lane.
-- `FULLMAG_FEM_EXECUTION=gpu` selects the GPU lane and fails or falls back according to runtime policy.
+- `FULLMAG_FEM_EXECUTION=gpu` (or `cuda`, `all_in_gpu`) selects the GPU lane or fails. It never falls back to the CPU.
+- The effective device request decides. An effective GPU request runs on the GPU or stops with an error, in every
+  execution mode (ADR 0021).
+- In `strict` mode the GPU request of a FEM script wins over the environment and the launcher.
+- In `extended` and `hybrid` mode a live `FULLMAG_FEM_EXECUTION=cpu` or `auto` replaces that request, with a warning,
+  unless the plan is bound to a device. A launcher that selects the CPU for a GPU script is an
+  `execution_intent_conflict` error.
+- `FULLMAG_FEM_EXECUTION` ignores case and surrounding spaces. An empty value counts as not set, and an unknown value
+  is an error.
+- A FEM plan that is bound to a device keeps it. This includes a frequency response with an explicit device. A later change of the environment does not move the run to another lane.
+- Only `auto` may fall back from GPU to CPU. `FULLMAG_FEM_GPU_MIN_NODES` counts for `auto` only.
 - A fallback from GPU to CPU must preserve:
   - requested device intent,
   - resolved engine id,

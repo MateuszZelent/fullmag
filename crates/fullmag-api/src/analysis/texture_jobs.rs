@@ -2716,6 +2716,7 @@ pub(crate) fn execute_supervised_python_script(
     }
 
     let mut cmd = ProcessCommand::new(resolve_python_executable());
+    crate::compute_operator_env::remove_local_compute_operator_token(&mut cmd);
     cmd.arg("-B").arg("-c").arg(script_code);
     cmd.args(extra_args)
         .env("OPENBLAS_NUM_THREADS", "1")

@@ -4066,6 +4066,7 @@ const char *gmres_stop_reason(
 std::string gmres_stop_reason_json(
     const MfemDrivenResponseValidationResult &result,
     bool complete,
+    std::uint64_t iteration_limit,
     char error_message[128])
 {
     std::string json;
@@ -4080,8 +4081,8 @@ std::string gmres_stop_reason_json(
                 complete,
                 result.stagnation_detected,
                 result.residual_consistency_degraded,
-                result.total_iteration_count,
-                result.max_iterations_for_frequency),
+                result.max_iterations_for_frequency,
+                iteration_limit),
             result.stagnation_detected ? "true" : "false",
             static_cast<unsigned long long>(result.stagnation_iteration),
             result.stagnation_relative_residual_ratio)) {
@@ -7725,7 +7726,8 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
     const std::string gmres_history_json =
         gmres_relative_residual_history_json(validation_result, error_message);
     const std::string gmres_stop_json =
-        gmres_stop_reason_json(validation_result, complete, error_message);
+        gmres_stop_reason_json(validation_result, complete,
+                               production_frequency_response_max_iterations(request), error_message);
     const std::string coupled_block_norms_json =
         coupled_block_norms_diagnostics_json(validation_result, error_message);
     const std::string demag_tangent_linearity_json =
@@ -12577,8 +12579,8 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
                 false,
                 production_result.stagnation_detected,
                 production_result.residual_consistency_degraded,
-                production_result.total_iteration_count,
-                production_result.max_iterations_for_frequency),
+                production_result.max_iterations_for_frequency,
+                solver_max_iterations),
             production_result.stagnation_detected ? "true" : "false",
             static_cast<unsigned long long>(production_result.stagnation_iteration),
             production_result.stagnation_relative_residual_ratio,

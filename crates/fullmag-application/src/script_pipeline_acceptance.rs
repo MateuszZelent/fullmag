@@ -485,6 +485,88 @@ pub fn bind_scene_study_physical_state_flow(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FmrMapContract {
+    stage: String,
+    relax_handoff: Option<StudyInputSource>,
+}
+
+fn parse_fmr_map_contract(value: &Value) -> Result<FmrMapContract> {
+    if !value.as_object().is_some_and(|object| object.contains_key("relax_handoff")) {
+        bail!("FMR map requires an explicit Relax handoff declaration");
+    }
+    let contract: FmrMapContract = serde_json::from_value(value.clone())
+        .context("decode FMR map contract")?;
+    if !matches!(contract.stage.as_str(), "relax" | "rf")
+        || contract.relax_handoff.as_ref().is_some_and(|source| !matches!(source, StudyInputSource::PinnedArtifact { .. }))
+        || (contract.stage == "rf" && contract.relax_handoff.is_none())
+    {
+        bail!("FMR map requires a Relax stage or a driven response with a pinned Relax handoff");
+    }
+    Ok(contract)
+}
+
+/// Attach the opt-in P1 field-map handoff to the ordinary accepted study.
+/// The immutable ProblemIR carries the same declaration used during replay.
+pub fn bind_fmr_map_handoff_contract(
+    study: &mut StudyPlan,
+    inputs: &[crate::StudyStepExecutionInput],
+) -> Result<()> {
+    let mut bound = false;
+    for step in study.steps.iter_mut().filter(|step| step.enabled) {
+        let Some(problem) = inputs.iter().find(|input| input.step_id == step.step_id).map(|input| &input.problem) else {
+            continue;
+        };
+        let Some(value) = problem.problem_meta.runtime_metadata.get("fmr_map") else {
+            continue;
+        };
+        bound = true;
+        let contract = parse_fmr_map_contract(value)?;
+        let kind_matches = match (&*contract.stage, &step.kind, &problem.study) {
+            ("relax", StudyStepKind::Primitive { stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Relax },
+             fullmag_ir::StudyIR::Relaxation { algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb, mechanics: None, .. }) => true,
+            ("rf", StudyStepKind::Primitive { stage_kind: fullmag_authoring::StudyPrimitiveStageKind::FrequencyResponse },
+             fullmag_ir::StudyIR::FrequencyResponse { equilibrium: fullmag_ir::EquilibriumSourceIR::Provided, include_mechanics: false, .. }) => true,
+            _ => false,
+        };
+        if !kind_matches || problem.requests_p2_magnetization()
+            || problem.backend_policy.requested_backend != fullmag_ir::BackendTarget::Fem
+            || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
+            || problem.validation_profile.execution_mode != fullmag_ir::ExecutionMode::Strict
+            || !problem_has_no_current(problem)
+            || step.initial_state_overlay.is_some()
+        {
+            bail!("FMR map requires passive strict FP64 FEM P1 Relax or provided driven response");
+        }
+        if let Some(source) = contract.relax_handoff {
+            if step.inputs.iter().any(|port| !matches!(&port.source, StudyInputSource::AuthoredInitialState { .. })) {
+                bail!("FMR map cannot replace another accepted state dependency");
+            }
+            step.inputs.clear();
+            step.inputs.push(StudyInputPort {
+                port_id: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+                data_kind: StudyPortDataKind::Artifact,
+                required: true,
+                source,
+            });
+        }
+        if contract.stage == "relax" {
+            if step.outputs.iter().any(|port| port.port_id == crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID) {
+                bail!("FMR map has a duplicate Relax handoff output");
+            }
+            step.outputs.push(StudyOutputPort {
+                port_id: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+                data_kind: StudyPortDataKind::Artifact,
+            });
+        }
+    }
+    if bound {
+        study.validate_for_execution()?;
+    }
+    Ok(())
+}
+
 /// Attach authored-state references after binding the immutable ProblemIR.
 pub fn bind_scene_study_authored_initial_states(
     study: &mut StudyPlan,
@@ -1183,6 +1265,23 @@ fn read_captured_asset<B: AsRef<[u8]>>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fmr_map_requires_explicit_pinned_relax_for_driven_response() {
+        use super::parse_fmr_map_contract;
+        use serde_json::json;
+        assert!(parse_fmr_map_contract(&json!({"stage":"relax","relax_handoff":null})).is_ok());
+        assert!(parse_fmr_map_contract(&json!({
+            "stage":"rf", "relax_handoff": {
+                "kind":"pinned_artifact", "artifact_id":"relax-1", "content_sha256":"a".repeat(64)
+            }
+        })).is_ok());
+        assert!(parse_fmr_map_contract(&json!({"stage":"rf","relax_handoff":null})).is_err());
+        assert!(parse_fmr_map_contract(&json!({"stage":"relax"})).is_err());
+        assert!(parse_fmr_map_contract(&json!({
+            "stage":"rf", "relax_handoff":{"kind":"authored_initial_state","reference":"m"}
+        })).is_err());
+        assert!(parse_fmr_map_contract(&json!({"stage":"relax","relax_handoff":null,"extra":1})).is_err());
+    }
     use super::*;
     fn capture() -> Value {
         let records=[("source/main.py","source",b"pass".as_slice()),("fullmag/__init__.py","runtime",b"fullmag".as_slice()),("interpreter/python","runtime",b"python".as_slice())].map(|(path,role,bytes)|json!({"relative_path":path,"asset_id":format!("script-file-{}",crate::study_artifact_content_sha256(path.as_bytes())),"sha256":crate::study_artifact_content_sha256(bytes),"byte_count":bytes.len(),"role":role}));

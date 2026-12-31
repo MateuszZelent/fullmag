@@ -128,6 +128,10 @@ bitwise identity, while omitted seeds (`seed=None`) request `system_entropy` and
 
 A deterministic ODE convergence test does not qualify an SDE implementation.
 
+At weak damping the largest stable step of `heun` is short. On a FEM mesh, strict mode refuses a
+longer fixed step. See
+{ref}`numerical-methods-time-integration-explicit-runge-kutta-round-trip-and-failure-semantics`.
+
 (physics-thermal-noise-discrete-realization)=
 ## Backend capability matrix
 

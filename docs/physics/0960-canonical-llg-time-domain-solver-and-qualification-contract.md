@@ -2,7 +2,7 @@
 
 - Status: approved for implementation
 - Owners: Fullmag core
-- Last updated: 2026-07-31
+- Last updated: 2026-12-28
 - Related audit:
   - `docs/audits/2026-07-16-llg-time-domain-solver-audit.md`
 - Related ADRs:
@@ -140,6 +140,19 @@ the explicit stability restriction; the dissipative rate is proportional to
 | $\eta_{n-1}$ | previous normalized error metric | 1 |
 | $m_i^n$ | accepted magnetization at active degree of freedom $i$ | 1 |
 | $dV$ | volume integration element | `m^3` |
+| $A$ | exchange stiffness | `J/m` |
+| $\varphi_i$ | first-order shape function of node $i$ | 1 |
+| $H_{\mathrm{ex},i}$ | exchange field at node $i$ | `A/m` |
+| $K_{ij}$ | exchange stiffness matrix | `J` |
+| $W_i$ | magnetic moment of node $i$ | `A m^2` |
+| $\rho$ | spectral radius of a matrix, here `W^-1 K` | `T` |
+| $v_i$ | positive weight of node $i$ | 1 |
+| $\omega_\mathrm{ex}$ | largest angular rate of a wave with exchange alone | `1/s` |
+| $\omega$ | estimated angular rate of the fastest linear wave | `1/s` |
+| $H_\mathrm{ext}$ | uniform applied field | `A/m` |
+| $K_\Sigma$ | sum of the absolute anisotropy constants, with $K_{u2}$ counted twice | `J/m^3` |
+| $R$ | amplification polynomial of the solver | 1 |
+| $z$ | complex rate of a wave times the step | 1 |
 
 (assumptions-and-validity)=
 
@@ -458,7 +471,110 @@ candidate transaction.
 Local error control cannot detect every explicit-stability violation. The
 planner and runtime must therefore expose stiffness diagnostics, and the
 scientific qualification must include a fast exchange-mode oracle and
-`dt`, `dt/2`, `dt/4` convergence.
+`dt`, `dt/2`, `dt/4` convergence. For a fixed step on a FEM mesh, the planner
+diagnostic is defined in Section 3.4.1.
+
+(fixed-step-stability-limit)=
+
+#### 3.4.1 Stability limit of a fixed step on a FEM mesh
+
+The planner compares every fixed LLG step of a FEM plan with the stability
+limit of the fastest linear wave on the resolved mesh. The limit depends on the
+mesh, the material, the solver and the damping.
+
+**Exchange.** With first-order elements and lumped volumes, the exchange field
+at node $i$ and the largest angular rate of a wave with exchange alone are
+
+```{math}
+:label: eq-fem-exchange-rate
+\begin{aligned}
+H_{\mathrm{ex},i}&=-\frac{2}{\mu_0 W_i}\sum_j K_{ij}m_j, &
+K_{ij}&=\int_{\Omega_m} A\,\nabla\varphi_i\cdot\nabla\varphi_j\,dV,\\
+\omega_\mathrm{ex}&=\frac{2\gamma_0}{\mu_0}\,\rho(W^{-1}K), &
+W_i&=\int_{\Omega_m} M_s\,\varphi_i\,dV .
+\end{aligned}
+```
+
+The planner does not solve this eigenvalue problem. It uses an upper bound that
+holds for all positive node weights $v_i$:
+
+```{math}
+:label: eq-fem-exchange-rate-bound
+\rho(W^{-1}K)\le\rho(W^{-1}|K|)
+\le\max_i\frac{\sum_j|K_{ij}|\,v_j}{W_i v_i}.
+```
+
+The first inequality compares a matrix with its absolute values, the second is
+the Collatz–Wielandt bound of a nonnegative matrix (Horn and Johnson, Theorems
+8.1.18 and 8.1.26). The planner starts with $v_i=W_i^{-1/2}$, replaces $v$ by
+$W^{-1}|K|v$ 32 times and keeps the smallest value. Every pass gives a valid
+bound, and more passes make it sharper.
+
+For a tetrahedron $K_{ij}$ is exact. For a prism the planner uses six
+integration points and the largest nodal $A$ of the cell. When the two triangles
+of the prism are equal and parallel, this can only raise the bound. In a
+distorted prism the gradients are rational functions, the six points are an
+approximation, and the bound is not proven.
+
+**Other fields.** The rate of the fastest wave is estimated as
+
+```{math}
+:label: eq-fixed-step-rate-estimate
+\omega=\omega_\mathrm{ex}+\gamma_0\left(
+|H_\mathrm{ext}|+2M_s+\frac{2K_\Sigma}{\mu_0M_s}\right),
+```
+
+with $K_\Sigma=|K_{u1}|+2|K_{u2}|+|K_{c1}|+|K_{c2}|+|K_{c3}|$. The term $2M_s$
+is present only when the demagnetizing field is on. One $M_s$ bounds the
+demagnetizing field of the wave itself, the other stands for the static field.
+Near edges and corners the static field can be larger, so $\omega$ is an
+estimate and not a bound.
+
+**Limit of the solver.** A small deviation from a uniform state changes by the
+factor $R(z)$ in one step, where $R$ is the amplification polynomial of the
+accepted solution. The step is stable when
+
+```{math}
+:label: eq-explicit-step-stability
+|R(z)|\le 1,\qquad z=\omega\,dt\,\frac{\pm\mathrm{i}-\alpha}{1+\alpha^2}
+\quad\text{or, without precession,}\quad
+z=-\omega\,dt\,\frac{\alpha}{1+\alpha^2}.
+```
+
+| Solver | largest $\omega\,dt$ with precession | largest $-z$ without precession |
+|---|---|---|
+| `heun` | root of $x^3-4\alpha x^2+8\alpha^2x=8\alpha(1+\alpha^2)$, about $2\alpha^{1/3}$ for small $\alpha$ | 2 |
+| `rk23` | $\sqrt3$ | 2.5127 |
+| `rk4` | $\sqrt8$ | 2.7852 |
+| `rk45` | root of $\lvert R\rvert=1$: 0.997 at $\alpha=0$, 1.381 at 0.001, 1.872 at 0.01 | 3.3065 |
+
+The values of `rk23` and `rk4` hold for every damping. The values of `heun` and
+`rk45` grow with the damping, so the lowest damping of the magnet is used.
+Without damping `heun` has no stable step. With precession and weak damping
+`rk45` needs a smaller step than `rk4`, although its order is higher.
+Overdamped relaxation and the settle steps of a hysteresis loop run without
+precession. There the largest $\alpha/(1+\alpha^2)$ of the magnet gives the
+limit, and each settle step is checked with its own step and damping. A loop
+that sets no fixed or adaptive step is checked with the runner default of
+0.1 ps.
+
+**Decision.** In strict mode a step above the limit is refused. In extended and
+hybrid mode the run goes on, and the planner note is also printed as a warning
+before the stage starts. The message names the limits of all four solvers. A
+step inside the limit leaves the same numbers in the provenance notes. When the
+limit is not known, the step is accepted with a warning that it was not checked.
+This is the case for `abm3`, without exchange, for the LLB equation, for a
+consistent mass matrix, for magnetic cells other than first-order tetrahedra
+and prisms, and for overdamped steps with zero damping. It is also the case for
+a FEM plan with a tunnel barrier when the study is a hysteresis loop or the
+solver is not `heun`, `rk4` or `rk23`: its sweep session can replace the solver
+or keep the precession.
+
+**Not included.** The estimate leaves out regional and time-dependent drives,
+the field of a hysteresis loop, DMI, spin torques, thermal noise and the thermal
+steps of a hysteresis supervisor. A step inside the limit can still be
+inaccurate, have wrong thermal statistics or let a disturbance grow for a short
+time. Adaptive steps are not checked here.
 
 ### 3.5 Atomic attempted-step transaction
 
@@ -726,6 +842,36 @@ Planner validation occurs before backend materialization. It rejects illegal
 fixed/adaptive combinations, unsupported integrators, dropped guards or
 tolerances, unsupported multilayer/hybrid adaptive execution, and forced
 device/precision lanes without the required capability.
+
+For LLG time evolution, the planner keeps `integrator="auto"` in ProblemIR.
+It resolves the method once, before the first step. FDM uses RK45. FEM CPU
+and GPU use RK23 only when all these conditions hold.
+
+- The step is adaptive, with `atol + rtol` (or `max_err`) of at least
+  $10^{-6}$. Exchange and demagnetization are active. Each Runge–Kutta
+  stage uses the field for its own magnetic state.
+- The material of every magnet has scalar Gilbert damping
+  $0 < \alpha \le 0.01$. No nodal field, parameter field or enabled region
+  overrides damping. Unused catalog materials do not count.
+- Each magnet declares an enabled absorbing layer on its own faces. The
+  layer must apply to the object without a region mask, and its maximum
+  damping must be above 0.01. This damping does not enter the bulk test.
+- The model has no thermal noise, spin torque, spin or charge transport,
+  tunnel barrier, external circuit, exchange bias, mechanics or
+  inter-object coupling. A microwave antenna field is allowed.
+
+Other FEM LLG time runs use RK45 for `auto`. An explicit method takes
+precedence. Relaxation, hysteresis and LLB keep their own rules. A pause
+or a change in the initial magnetization cannot change this decision.
+
+The cutoff is a planning choice. For a stability-limited trajectory, RK23
+can use fewer field solves per unit of physical time. When the error
+estimate limits the step, RK45 can take longer steps and finish sooner.
+The paired runs behind this rule used `max_err=1e-6`. Below that limit
+there is no measurement, so `auto` keeps RK45.
+Check both methods at the same tolerance on the same mesh. Compare field
+solves, retries, elapsed time and the observable of interest. For a free
+wall, compare the fitted frequency and decay time with the same fit window.
 
 Capability rows are separate for explicit fixed, explicit adaptive, and stiff
 time-domain integration, with backend, device, precision, supported guards,
@@ -1009,6 +1155,10 @@ bitwise equality between CPU and GPU.
 7. Tangent-plane failure injection: prove linear-solve nonconvergence,
    endpoint-refresh failure, and final-statistics failure restore the complete
    pre-attempt state.
+8. Stability limit of a fixed FEM step: compare the exchange bound with the
+   exact largest eigenvalue. It is $16A/(M_s a^2)$ for one right tetrahedron
+   with three edges $a$, and $4A/(M_s h^2)$ for one flat straight prism of
+   height $h$. Compare the solver limits with the exact roots of $|R|=1$.
 
 ### 5.3 Cross-backend checks
 
@@ -1142,6 +1292,12 @@ increment, while each relaxation must independently hold a strict certificate.
 - COMSOL time-dependent solver reference, used only as a solver-semantics and
   observability comparison:
   `https://doc.comsol.com/6.4/doc/com.comsol.help.comsol/comsol_ref_solver.36.139.html`
+- R. A. Horn and C. R. Johnson, *Matrix Analysis*, 2nd ed., Cambridge
+  University Press (2013), DOI:
+  [10.1017/CBO9781139020411](https://doi.org/10.1017/CBO9781139020411).
+- E. Hairer and G. Wanner, *Solving Ordinary Differential Equations II: Stiff
+  and Differential-Algebraic Problems*, 2nd ed., Springer (1996), Section IV.2,
+  DOI: [10.1007/978-3-642-05221-7](https://doi.org/10.1007/978-3-642-05221-7).
 - Local MuMax3 source: `external_solvers/3/engine/`
 - Local TetraX source: `external_solvers/TetraX/`
 
@@ -1165,6 +1321,9 @@ increment, while each relaxation must independently hold a strict certificate.
 | `backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu` | `gpu_rk_compute_effective_field_for_magnetization` | Assemble the FEM GPU effective field for a magnetization state. |
 | `backends/fem/cpu/mfem/integrators/adaptive_dt.cpp` | `compute_adaptive_error_norm` | Compute the maximum active-node scaled embedded error. |
 | `native/include/fullmag_adaptive_step_decision.hpp` | `decide` | Implement the shared order-aware scalar adaptive timestep decision. |
+| `crates/fullmag-plan/src/fem_step_limit.rs` | `check_fixed_step` | Compare a fixed FEM step with the estimated stability limit, then refuse it or warn. |
+| `crates/fullmag-plan/src/fem_step_limit.rs` | `fastest_wave` | Estimate the largest angular rate from exchange, applied field, demagnetizing field and anisotropy. |
+| `crates/fullmag-plan/src/fem_step_limit.rs` | `field_bound` | Compute the upper bound of the exchange eigenvalue. |
 | `crates/fullmag-ir/src/study.rs` | `AdaptiveTimeStepIR` | Preserve requested adaptive-timestep policy in ProblemIR. |
 | `crates/fullmag-ir/src/validation.rs` | `validate_adaptive_timestep` | Reject invalid adaptive settings and incompatible integrators. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `PausedLlg` | Zachowanie etapu i planu wraz z tożsamością właściwego solvera podczas pauzy. |
@@ -1180,9 +1339,13 @@ increment, while each relaxation must independently hold a strict certificate.
 | `crates/fullmag-runner/src/time_events.rs` | `resumed_fixed_fem_events_keep_the_original_grid` | Check the next sample after a pause between ticks. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `llg_pause_retains_thermal_stream_and_rejects_lost_runtime` | Odrzucenie wznowienia po utracie solvera i kontrola ziarna oraz przesunięcia. |
 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | Expose the public study-level solver authoring API. |
+| `crates/fullmag-plan/src/validate.rs` | `planned_study_controls` | Resolve the automatic time integrator and keep the request. |
+| `crates/fullmag-plan/src/tests.rs` | `fem_auto_uses_rk23_for_weakly_damped_waveguides` | Check the damping cutoff, absorber, backend, and explicit method. |
 | `backends/fem/tests/llg_rhs_contract.cpp` | `llg_rhs_uses_llg_gilbert_form_and_nodewise_damping` | Check the FEM LLG RHS convention and nodewise damping behavior. |
 | `backends/fem/tests/adaptive_dt_contract.cpp` | `adaptive_error_norm_uses_nodewise_vector_l2_scale` | Check the adaptive vector-error norm against nodewise golden expectations. |
 | `backends/fem/tests/adaptive_dt_contract.cpp` | `shared_golden_vectors_match_cpu_and_gpu_host_adapters` | Check shared adaptive-controller decisions across CPU and GPU host adapters. |
+| `crates/fullmag-plan/src/fem_step_limit.rs` | `exchange_bound_matches_the_exact_eigenvalues` | Check the exchange bound against exact eigenvalues of small meshes. |
+| `crates/fullmag-plan/src/fem_step_limit.rs` | `heun_and_rk45_limits_match_the_exact_roots` | Check the damping-dependent solver limits. |
 | `packages/fullmag-py/tests/test_llg_solver_contract.py` | `test_adaptive_policy_preserves_omitted_initial` | Check that omitted initial timestep intent survives Python-to-IR lowering. |
 | `docs/physics/0960-canonical-llg-time-domain-solver-and-qualification-contract.md` | `DOC-ANCHOR:planned-dissipation-invariant` | Scientific dissipation requirement only; it does not claim production qualification. |
 | `docs/physics/0960-canonical-llg-time-domain-solver-and-qualification-contract.md` | `DOC-ANCHOR:planned-tangent-plane-weak-form` | Future tangent-plane formulation only; no present physical-time implementation is claimed. |

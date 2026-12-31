@@ -7405,8 +7405,8 @@ fn fem_exchange_stiffness_rejects_unsafe_fixed_step_in_strict_mode() {
     let error = plan(&ir).expect_err("strict FEM planning must reject an unsafe fixed step");
     assert!(error.reasons.iter().any(|reason| {
         reason.contains("FEM-CPU-NUM-002")
-            && reason.contains("exceeds conservative exchange limit")
-            && reason.contains("execution_mode='strict'")
+            && reason.contains("above the estimated stability limit of heun")
+            && reason.contains("Strict mode refuses this step")
     }));
 }
 
@@ -7439,8 +7439,8 @@ fn fem_exchange_stiffness_warns_for_unsafe_fixed_step_in_extended_mode() {
 
     let planned = plan(&ir).expect("extended FEM planning should retain an explicit warning");
     assert!(planned.provenance.notes.iter().any(|note| {
-        note.contains("FEM-CPU-NUM-002 stiffness warning")
-            && note.contains("admitted only in execution_mode='extended'")
+        note.starts_with(fullmag_ir::ProvenancePlanIR::WARNING)
+            && note.contains("above the estimated stability limit of heun")
     }));
 }
 
@@ -10485,6 +10485,132 @@ fn set_adaptive_rk45(problem: &mut ProblemIR, mode: fullmag_ir::AdaptiveToleranc
         max_spin_rotation: None,
         norm_tolerance: None,
     });
+}
+
+#[test]
+fn fem_auto_uses_rk23_for_weakly_damped_waveguides() {
+    use fullmag_ir::{BackendTarget, EnergyTermIR, IntegratorChoice, RequestedIntegratorIR};
+
+    let resolve = |ir: &ProblemIR, backend| {
+        let mut errors = Vec::new();
+        let controls = validate::planned_study_controls(ir, backend, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        (controls.requested_integrator, controls.integrator)
+    };
+    let rk23 = (
+        Some(RequestedIntegratorIR::Auto),
+        Some(IntegratorChoice::Rk23),
+    );
+    let rk45 = (
+        Some(RequestedIntegratorIR::Auto),
+        Some(IntegratorChoice::Rk45),
+    );
+    let mut ir = ProblemIR::bootstrap_example();
+    set_adaptive_rk45(&mut ir, fullmag_ir::AdaptiveToleranceModeIR::MaxError);
+    let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
+        unreachable!()
+    };
+    dynamics.adaptive_timestep_mut().as_mut().unwrap().rtol = 0.0;
+    *dynamics.integrator_mut() = "auto".into();
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(),
+        serde_json::json!({"device": "cpu"}),
+    );
+    ir.materials[0].damping = 0.001;
+    ir.energy_terms.push(EnergyTermIR::Demag {
+        realization: fullmag_ir::RequestedFemDemagIR::PoissonRobin,
+    });
+    assert_eq!(resolve(&ir, BackendTarget::Fem), rk45);
+
+    ir.magnets[0].absorbing_boundary = Some(
+        serde_json::from_value(serde_json::json!({"layers": [{
+            "layer_id": "ends", "name": "Ends", "enabled": true, "frame": "object",
+            "total_width_m": 2e-9, "ramp_width_m": 2e-9, "max_damping": 0.5,
+            "profile": "linear", "geometry": {"kind":"faces", "faces":["x-","x+"]}
+        }]}))
+        .unwrap(),
+    );
+    for (alpha, expected) in [
+        (0.0, rk45),
+        (0.01_f64.next_up(), rk45),
+        (0.01, rk23),
+        (0.001, rk23),
+        (0.0001, rk23),
+    ] {
+        ir.materials[0].damping = alpha;
+        assert_eq!(resolve(&ir, BackendTarget::Fem), expected);
+    }
+    assert_eq!(resolve(&ir, BackendTarget::Fdm), rk45);
+    ir.materials[0].alpha_field = Some(vec![0.001, 0.1]);
+    assert_eq!(resolve(&ir, BackendTarget::Fem), rk45);
+    ir.materials[0].alpha_field = None;
+    ir.temperature = Some(300.0);
+    assert_eq!(resolve(&ir, BackendTarget::Fem), rk45);
+    ir.temperature = None;
+    let demag = ir.energy_terms.pop().unwrap();
+    assert_eq!(resolve(&ir, BackendTarget::Fem), rk45);
+    ir.energy_terms.push(demag);
+
+    // Only the materials of the magnets count.
+    let mut catalog = ir.clone();
+    let mut unused = catalog.materials[0].clone();
+    unused.name = "unused".into();
+    unused.damping = 0.5;
+    catalog.materials.push(unused);
+    assert_eq!(resolve(&catalog, BackendTarget::Fem), rk23);
+
+    // RK23 is measured only for error limits of 1e-6 and looser.
+    for (atol, expected) in [(1e-5, rk23), (1e-6, rk23), (1e-7, rk45)] {
+        let mut limit = ir.clone();
+        let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut limit.study else {
+            unreachable!()
+        };
+        dynamics.adaptive_timestep_mut().as_mut().unwrap().atol = atol;
+        assert_eq!(resolve(&limit, BackendTarget::Fem), expected, "{atol}");
+    }
+
+    // An absorber must damp more than a weakly damped bulk.
+    for (max_damping, frame, expected) in [
+        (0.5, "object", rk23),
+        (0.01, "object", rk45),
+        (0.0, "object", rk45),
+        (0.5, "universe", rk45),
+    ] {
+        let mut legacy = ir.clone();
+        legacy.magnets[0].absorbing_boundary = Some(
+            serde_json::from_value(serde_json::json!({
+                "total_width_m": 2e-9, "ramp_width_m": 2e-9, "max_damping": max_damping,
+                "faces": ["x-", "x+"], "profile": "linear", "frame": frame
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            resolve(&legacy, BackendTarget::Fem),
+            expected,
+            "{max_damping} {frame}"
+        );
+    }
+
+    let mut explicit = ir.clone();
+    let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut explicit.study else {
+        unreachable!()
+    };
+    *dynamics.integrator_mut() = "rk45".into();
+    assert_eq!(
+        resolve(&explicit, BackendTarget::Fem),
+        (
+            Some(RequestedIntegratorIR::Rk45),
+            Some(IntegratorChoice::Rk45)
+        )
+    );
+
+    let Some(fullmag_ir::AbsorbingBoundaryIR::Layers(config)) =
+        &mut ir.magnets[0].absorbing_boundary
+    else {
+        unreachable!()
+    };
+    config.layers[0].enabled = false;
+    assert_eq!(resolve(&ir, BackendTarget::Fem), rk45);
 }
 
 #[test]

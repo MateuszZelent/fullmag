@@ -219,6 +219,12 @@ void test_cpu_krylov_workspace_and_sparse_direct_symbolic_reuse()
           "CPU Krylov multi-frequency sweep with reused workspace must succeed");
     check(krylov_res.completed_frequency_count == 3u,
           "CPU Krylov sweep must complete all 3 frequencies");
+    check(krylov_res.max_iterations_for_frequency > 0u &&
+              krylov_res.max_iterations_for_frequency <= krylov_res.total_iteration_count &&
+              krylov_res.max_iterations_for_frequency < krylov_prob.max_iterations,
+          "The measured iteration maximum must exclude the configured ceiling");
+    check(krylov_res.initial_relative_residual_l2_norm <= 1.0,
+          "Reusing a previous frequency may not worsen the zero initial guess");
 
     clear_cpu_sparse_direct_symbolic_cache();
     for (int f = 0; f < 3; ++f) {
@@ -1552,6 +1558,7 @@ int main()
     test_physical_macrospin_dc_kittel_anisotropy_exchange_and_dmi_cpu();
     test_c_abi_v15_safety_strict_gpu_and_bfs_loop_guards();
     test_multi_element_3d_fem_standing_spin_wave_mesh_convergence_and_textured_dmi();
+    std::puts("PASS: FEM CPU driven response");
 
     return 0;
 }

@@ -7,12 +7,15 @@ use fullmag_authoring::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub const MAX_SWEEP_NESTING_DEPTH: usize = 4;
 pub const MAX_SWEEP_TOTAL_CASES: usize = 10_000;
 pub const PURE_CONTINUATION_CLAMPING_REASON: &str = "pure_continuation_chain_serial";
+/// Maximum number of frequencies accepted by one frequency-response stage.
+pub const MAX_SWEEP_FREQUENCY_BAND_SIZE: usize = 252;
 
 /// Fail-closed planning errors for `SweepLoopNode` classification and DAG expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +167,16 @@ pub struct SweepDagStageNode {
     pub predecessors: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_band: Option<SweepFrequencyBand>,
+}
+
+/// Half-open indices into the original, ordered frequency grid.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SweepFrequencyBand {
+    pub start_index: usize,
+    pub end_index_exclusive: usize,
+    pub total_count: usize,
 }
 
 /// Complete lowered execution DAG and concurrency bounds for a `SweepLoopNode`.
@@ -385,6 +398,33 @@ fn classify_target_path(
 pub fn expand_sweep_execution_dag(
     loop_node: &SweepLoopNode,
 ) -> Result<ExpandedSweepDag, SweepPlanError> {
+    expand_sweep_execution_dag_with_frequency_band_limit(loop_node, None)
+}
+
+/// Expand a sweep, optionally limiting frequencies per independent spectral task.
+/// The limit applies only to frequency-response consumers after a pipelined prefix.
+pub fn expand_sweep_execution_dag_with_frequency_band_limit(
+    loop_node: &SweepLoopNode,
+    frequency_band_limit: Option<usize>,
+) -> Result<ExpandedSweepDag, SweepPlanError> {
+    expand_sweep_execution_dag_for_pool(loop_node, frequency_band_limit, usize::MAX, false)
+}
+
+/// Bound the fan-out of a banded response before constructing all its shards.
+/// A pilot retains every coordinate for validation and sizing, but materializes
+/// tasks for the first visit only. The pool still validates its final selection.
+pub fn expand_sweep_execution_dag_for_pool(
+    loop_node: &SweepLoopNode,
+    frequency_band_limit: Option<usize>,
+    max_banded_tasks: usize,
+    pilot_only: bool,
+) -> Result<ExpandedSweepDag, SweepPlanError> {
+    if frequency_band_limit == Some(0) {
+        return Err(SweepPlanError::InvalidPolicy {
+            sweep_id: loop_node.id.clone(),
+            reason: "frequency band limit must be positive".to_string(),
+        });
+    }
     let invalidation_scope = classify_sweep_invalidation_scope(loop_node)?;
 
     let mut seen_node_ids = BTreeSet::new();
@@ -412,6 +452,12 @@ pub fn expand_sweep_execution_dag(
         &empty_prefix_coords,
         &empty_entry_preds,
         loop_node.compute_routing.as_ref(),
+        SweepExpansion {
+            frequency_band_limit,
+            max_banded_tasks,
+            pilot_only,
+        },
+        false,
         &mut next_case_index,
         &mut cases,
         &mut dag_nodes,
@@ -1078,6 +1124,153 @@ fn push_unique(list: &mut Vec<String>, item: String) {
     }
 }
 
+fn frequency_axis_target(path: &str) -> bool {
+    let segments: Vec<_> = path
+        .trim()
+        .split('.')
+        .map(|part| part.split('[').next().unwrap_or(part))
+        .collect();
+    matches!(segments.as_slice(), ["frequency_hz"])
+        || matches!(segments.as_slice(), ["eigen", field, ..] if *field == "frequency_hz")
+        || matches!(segments.as_slice(), ["drive", field, ..] if field.starts_with("frequency"))
+        || matches!(segments.as_slice(), ["frequency_response", field, ..] if field.starts_with("frequency") || *field == "drive")
+}
+
+fn frequency_values(payload: &BTreeMap<String, Value>) -> Result<Option<Vec<f64>>, String> {
+    fn number(value: &Value) -> Result<f64, String> {
+        let parsed = match value {
+            Value::Number(number) => number.as_f64(),
+            Value::String(text) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        parsed
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or_else(|| "frequency_values_hz must contain positive finite numbers".to_string())
+    }
+
+    match payload.get("frequency_values_hz") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
+        Some(Value::String(text)) => text
+            .split(',')
+            .map(|part| number(&Value::String(part.trim().to_string())))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(Value::Array(values)) if values.is_empty() => {
+            Err("frequency_values_hz must not be empty".to_string())
+        }
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(number)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(value) => number(value).map(|value| Some(vec![value])),
+    }
+}
+
+/// Return a copy of the stage payload with its frequency grid restricted to a band.
+/// The indices refer to the authored grid, not a resampled or interpolated grid.
+pub fn slice_sweep_frequency_band(
+    payload: &BTreeMap<String, Value>,
+    band: &SweepFrequencyBand,
+) -> Result<BTreeMap<String, Value>, String> {
+    let frequencies = frequency_values(payload)?
+        .ok_or_else(|| "frequency_values_hz is required to slice a band".to_string())?;
+    if frequencies.len() != band.total_count
+        || band.start_index >= band.end_index_exclusive
+        || band.end_index_exclusive > band.total_count
+    {
+        return Err("frequency band does not match the authored grid".to_string());
+    }
+    let mut sliced = payload.clone();
+    sliced.insert(
+        "frequency_values_hz".to_string(),
+        serde_json::to_value(&frequencies[band.start_index..band.end_index_exclusive])
+            .map_err(|error| error.to_string())?,
+    );
+    Ok(sliced)
+}
+
+#[derive(Clone, Copy)]
+struct SweepExpansion {
+    frequency_band_limit: Option<usize>,
+    max_banded_tasks: usize,
+    pilot_only: bool,
+}
+
+fn frequency_bands(
+    stage: &PrimitiveStageNode,
+    expansion: SweepExpansion,
+) -> Result<Option<Vec<SweepFrequencyBand>>, String> {
+    // Axis substitutions are applied during materialization. A grid containing
+    // an expression cannot be partitioned safely before that substitution.
+    let has_expression = match stage.payload.get("frequency_values_hz") {
+        Some(Value::String(text)) => text.contains("$sw."),
+        Some(Value::Array(values)) => values
+            .iter()
+            .any(|value| value.as_str().is_some_and(|text| text.contains("$sw."))),
+        _ => false,
+    };
+    if has_expression {
+        return Ok(None);
+    }
+    let Some(frequencies) = frequency_values(&stage.payload)? else {
+        return Ok(None);
+    };
+    let limit = if stage
+        .payload
+        .get("frequency_solver_method")
+        .and_then(Value::as_str)
+        == Some("lagrange_direct_fp32")
+    {
+        1
+    } else {
+        MAX_SWEEP_FREQUENCY_BAND_SIZE.min(expansion.frequency_band_limit.unwrap_or(usize::MAX))
+    };
+    let total_count = frequencies.len();
+    let band_count = (total_count - 1) / limit + 1;
+    if band_count > expansion.max_banded_tasks {
+        return Err(format!(
+            "{band_count} frequency bands exceed the pool limit of {} tasks",
+            expansion.max_banded_tasks
+        ));
+    }
+    let base_size = total_count / band_count;
+    let extra = total_count % band_count;
+    let mut start_index = 0;
+    let mut bands = Vec::with_capacity(band_count);
+    for band_index in 0..band_count {
+        let end_index_exclusive = start_index + base_size + if band_index < extra { 1 } else { 0 };
+        bands.push(SweepFrequencyBand {
+            start_index,
+            end_index_exclusive,
+            total_count,
+        });
+        start_index = end_index_exclusive;
+    }
+    Ok(Some(bands))
+}
+
+fn frequency_band_node_id(case_id: &str, stage_id: &str, band: &SweepFrequencyBand) -> String {
+    let legacy_id = format!("{case_id}::{stage_id}");
+    if band.start_index == 0
+        && band.end_index_exclusive == band.total_count
+        && legacy_id.len() <= 128
+        && !legacy_id.contains("..")
+        && !legacy_id.ends_with(':')
+        && legacy_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return legacy_id;
+    }
+    let identity = format!(
+        "{case_id}::{stage_id}::{}..{}",
+        band.start_index, band.end_index_exclusive
+    );
+    format!("band_{:x}", Sha256::digest(identity.as_bytes()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_level(
     loop_node: &SweepLoopNode,
@@ -1085,11 +1278,18 @@ fn expand_level(
     prefix_coords: &BTreeMap<String, f64>,
     entry_predecessors: &[String],
     inherited_routing: Option<&SweepComputeRoutingSpec>,
+    expansion: SweepExpansion,
+    inherited_frequency_axis: bool,
     next_case_index: &mut u32,
     cases: &mut Vec<ExpandedSweepCase>,
     dag_nodes: &mut Vec<SweepDagStageNode>,
 ) -> Result<LevelExpansionResult, SweepPlanError> {
     let active_routing = loop_node.compute_routing.as_ref().or(inherited_routing);
+    let frequency_axis = inherited_frequency_axis
+        || loop_node
+            .axes
+            .iter()
+            .any(|axis| frequency_axis_target(&axis.target_path));
     let local_tuples = expand_local_tuples(loop_node);
 
     let mut unused_primitives = Vec::new();
@@ -1142,6 +1342,8 @@ fn expand_level(
                 &combined_coords,
                 cur_entry,
                 active_routing,
+                expansion,
+                frequency_axis,
                 next_case_index,
                 cases,
                 dag_nodes,
@@ -1181,6 +1383,59 @@ fn expand_level(
         })
         .collect();
 
+    let mut stage_bands = BTreeMap::new();
+    if let SweepStatePolicy::PipelinedContinuation {
+        sequential_prefix_until_stage_id,
+        ..
+    } = &loop_node.state_policy
+    {
+        if !frequency_axis {
+            let prefix_idx = stages
+                .iter()
+                .position(|stage| stage.id == *sequential_prefix_until_stage_id)
+                .expect("prefix stage validated");
+            for stage in &stages[prefix_idx + 1..] {
+                if stage.stage_kind == StudyPrimitiveStageKind::FrequencyResponse {
+                    if let Some(bands) =
+                        frequency_bands(stage, expansion).map_err(|reason| {
+                            SweepPlanError::InvalidPolicy {
+                                sweep_id: loop_node.id.clone(),
+                                reason: format!(
+                                    "frequency_response stage '{}': {reason}",
+                                    stage.id
+                                ),
+                            }
+                        })?
+                    {
+                        stage_bands.insert(stage.id.clone(), bands);
+                    }
+                }
+            }
+        }
+    }
+
+    // The limit on the number of visits alone does not bound visits × bands.
+    if !stage_bands.is_empty() {
+        let tasks_per_visit = stages.iter().fold(0usize, |total, stage| {
+            total.saturating_add(stage_bands.get(&stage.id).map_or(1, Vec::len))
+        });
+        let visits = if expansion.pilot_only {
+            usize::from(cases.is_empty())
+        } else {
+            local_tuples.len()
+        };
+        let tasks = dag_nodes.len().saturating_add(tasks_per_visit.saturating_mul(visits));
+        if tasks > expansion.max_banded_tasks {
+            return Err(SweepPlanError::InvalidPolicy {
+                sweep_id: loop_node.id.clone(),
+                reason: format!(
+                    "Banded sweep needs {tasks} tasks, exceeding the pool limit of {}",
+                    expansion.max_banded_tasks
+                ),
+            });
+        }
+    }
+
     let mut prev_case_id: Option<String> = None;
     let mut all_terminals = Vec::new();
     let mut last_case_terminals = Vec::new();
@@ -1204,6 +1459,9 @@ fn expand_level(
             tuple_indices: combined_indices,
         });
 
+        if expansion.pilot_only && case_index != 0 {
+            continue;
+        }
         let mut case_terminals = Vec::new();
         match &loop_node.state_policy {
             SweepStatePolicy::Independent { .. } => {
@@ -1222,6 +1480,7 @@ fn expand_level(
                         stage_kind: stage.stage_kind,
                         predecessors,
                         route_target: resolve_route_target(active_routing, stage.stage_kind),
+                        frequency_band: None,
                     });
                     if stage_idx + 1 == stages.len() {
                         case_terminals.push(node_id);
@@ -1272,6 +1531,7 @@ fn expand_level(
                         stage_kind: stage.stage_kind,
                         predecessors,
                         route_target: resolve_route_target(active_routing, stage.stage_kind),
+                        frequency_band: None,
                     });
                     if stage_idx + 1 == stages.len() {
                         case_terminals.push(node_id);
@@ -1328,23 +1588,33 @@ fn expand_level(
                         stage_kind: stage.stage_kind,
                         predecessors,
                         route_target: resolve_route_target(active_routing, stage.stage_kind),
+                        frequency_band: None,
                     });
                 }
 
                 // Downstream stateless spectral consumers: depend ONLY on this case's prefix stage
                 let prefix_node_id = format!("{case_id}::{prefix_stage_id}");
                 for consumer in &stages[prefix_idx + 1..] {
-                    let node_id = format!("{case_id}::{}", consumer.id);
-                    dag_nodes.push(SweepDagStageNode {
-                        node_id: node_id.clone(),
-                        case_index,
-                        case_id: case_id.clone(),
-                        stage_id: consumer.id.clone(),
-                        stage_kind: consumer.stage_kind,
-                        predecessors: vec![prefix_node_id.clone()],
-                        route_target: resolve_route_target(active_routing, consumer.stage_kind),
-                    });
-                    case_terminals.push(node_id);
+                    let bands = stage_bands.get(&consumer.id);
+                    let band_count = bands.map_or(1, Vec::len);
+                    for band_index in 0..band_count {
+                        let band = bands.map(|bands| bands[band_index]);
+                        let node_id = match band {
+                            Some(band) => frequency_band_node_id(&case_id, &consumer.id, &band),
+                            _ => format!("{case_id}::{}", consumer.id),
+                        };
+                        dag_nodes.push(SweepDagStageNode {
+                            node_id: node_id.clone(),
+                            case_index,
+                            case_id: case_id.clone(),
+                            stage_id: consumer.id.clone(),
+                            stage_kind: consumer.stage_kind,
+                            predecessors: vec![prefix_node_id.clone()],
+                            route_target: resolve_route_target(active_routing, consumer.stage_kind),
+                            frequency_band: band,
+                        });
+                        case_terminals.push(node_id);
+                    }
                 }
             }
         }
@@ -1357,7 +1627,14 @@ fn expand_level(
     let (natural_parallelism, is_pure_serial, terminal_node_ids) = match &loop_node.state_policy {
         SweepStatePolicy::Independent { .. } => (local_tuples.len(), false, all_terminals),
         SweepStatePolicy::Continuation { .. } => (1, true, last_case_terminals),
-        SweepStatePolicy::PipelinedContinuation { .. } => (local_tuples.len(), false, all_terminals),
+        SweepStatePolicy::PipelinedContinuation { .. } => {
+            let bands_per_case = stage_bands.values().map(Vec::len).max().unwrap_or(1);
+            (
+                local_tuples.len().saturating_mul(bands_per_case),
+                false,
+                all_terminals,
+            )
+        }
     };
 
     Ok(LevelExpansionResult {

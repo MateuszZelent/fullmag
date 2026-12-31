@@ -74,6 +74,7 @@ describe("ComputeEngineDialog", () => {
   let container: HTMLDivElement | null = null;
 
   afterEach(async () => {
+    mockQueue.mockReset();
     measurementId = "two";
     studyResources = undefined;
     activeSessionId = "session-1";
@@ -192,7 +193,14 @@ describe("ComputeEngineDialog", () => {
     expect(mockRunners).toHaveBeenCalledWith(mockKernel.api.microLab, true);
   });
 
-  it.each(["engine", "study"])("sizes five nodes from the %s without sending work to a single-node runner", async source => {
+  it.each([
+    ["engine", 15, true, "not qualified MPI for full studies"],
+    ["study", 15, true, "not qualified MPI for full studies"],
+    ["study", 0, false, "Solve gateway is disabled"],
+    ["engine", 3, true, "up to 3 nodes"],
+    ["engine", 0, true, "not enabled CPU MPI reservations"],
+    ["wrong budget", 15, true, "could not confirm"],
+  ] as const)("checks five nodes from %s with limit %i and gateway %s", async (source, limit, gateway, message) => {
     const { policy, updatePolicy, createReservation } = setup();
     if (source === "study") studyResources = {
       schema_version: "compute_resources.v1", target: { kind: "pool", id: "cpu-test" },
@@ -207,16 +215,20 @@ describe("ComputeEngineDialog", () => {
     } });
     mockQueue.mockResolvedValueOnce({ operation: "catalog", enabled: true, temporary_engine_protocol: 1,
       temporary_engine_partitions: ["standard"], partitions: ["standard"], projects: [{ id: 8, name: "Test" }],
-      cpu_mpi_max_nodes: 15, cpu_mpi_box_solve_enabled: true });
+      cpu_mpi_max_nodes: limit, cpu_mpi_box_solve_enabled: gateway });
     const sizing = { operation: "plan_cpu_mpi", mode: "pcss_per_compute", partition: "standard", project_id: 8,
       max_workers: 1, num_gpus: 0, allocation: { nodes: 5, ranks_per_node: 1, threads_per_rank: 6,
         schema: "fullmag.microlab.cpu_mpi.v1", memory_mib_per_node: 24576, fabric: "infiniband_required" } };
     mockQueue.mockResolvedValueOnce({ ...sizing, can_submit: false, reasons: ["MPI_RUNTIME_UNQUALIFIED"],
-      budget: { solver_cpus: 30, allocated_cpus: 50, concurrent_nodes: 5, ranks: 5, memory_mib: 122880 } });
+      budget: { solver_cpus: 30, allocated_cpus: 50, concurrent_nodes: 5, ranks: 5, memory_mib: 122880,
+        allocated_cpus_per_node: 10, slurm_cpus_per_task: source === "wrong budget" ? 6 : 10 } });
     await mountDialog();
     await act(async () => radio("pcss").click());
     expect(mockQueue).toHaveBeenLastCalledWith("session-handle", sizing, expect.any(AbortSignal));
-    expect(document.body.textContent).toContain("30 solver CPUs · 50 allocated CPUs · 120 GiB total");
+    const text = document.body.textContent ?? "";
+    expect(text.includes("30 solver CPUs · 50 allocated CPUs · 120 GiB total")).toBe(source !== "wrong budget");
+    expect(text).toContain(message);
+    expect(mockQueue.mock.calls.map(([, request]) => request.operation)).toEqual(["catalog", "plan_cpu_mpi"]);
     expect(button("Apply").disabled).toBe(true);
     expect(createReservation).not.toHaveBeenCalled();
     expect(updatePolicy).not.toHaveBeenCalled();

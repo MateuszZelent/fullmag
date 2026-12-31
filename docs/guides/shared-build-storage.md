@@ -132,6 +132,45 @@ nie wystarcza do zamknięcia odroczonej operacji. Ręczna komenda sygnalizuje
 odroczenie kodem 75. Przy utracie odpowiedzi gościa najpierw ustal wynik
 i sprawdź lease. Nie kasuj znacznika aktywnej operacji.
 
+### Jedna kontrola wspólnego magazynu po zmianie
+
+Po gotowości API każda grupa nadal sprawdza pakiet bieżący, rollback i prywatny
+cache. Przy ponowieniu odroczonej kontroli wspólnej ten sam skrót zweryfikowanego
+pakietu pozwala pominąć lokalną retencję. Przy ponowieniu automatycznym
+i zgodnym skrócie receiptu worker może odroczyć zajętą operację albo potwierdzić
+wcześniej ukończony skan bez ponownego czytania plików pakietu. Ta ścieżka
+nie zmienia danych. Nowy skan, odzyskanie dziennika albo zmiana receiptu
+wymagają pełnej walidacji. Nie ma procesu skanującego co 5 sekund.
+Ręczne `maintain-packages` wymusza sprawdzenie także bez zmian.
+
+Na jednym wolumenie pakietów Podmana tylko jeden proces na raz uzyskuje
+wyłączny `flock` katalogu `locks`. Ta blokada obejmuje również hashowanie.
+Zamykanie deskryptora po awarii zwalnia blokadę. Publikacja i odczyt pakietów
+nadal używają osobnych blokad kluczy oraz `.gc.lock`. Zajęty proces GC
+powoduje odroczenie kolejnego zlecenia. Po ponowieniu worker sprawdza,
+czy poprzednik ukończył kontrolę.
+
+Worker porównuje metadane `artifacts`, `staging` i indeksu referencji, limity
+oraz stan wolnego miejsca (poniżej 20 GiB lub zajętość co najmniej 90%).
+Zwolnienie starszego pakietu albo wycofanie grupy aktualizuje czas modyfikacji
+`locks`, bo zniknięcie dowiązań może być niewidoczne w katalogu pakietów.
+Samo dodanie grupy nie wymusza kontroli. Zmiany sprawdzamy przy kolejnym
+zleceniu. Po 24 godzinach kolejne zlecenie wymusza kontrolę także bez zmian,
+m.in. na wypadek zmian spoza launchera. Starsze obrazy nie uczestniczą
+w koordynacji do czasu ich zarządzanej aktualizacji.
+
+W `result.shared_cache` pole `gc_action=scanned` oznacza wykonanie kontroli.
+`gc_recorded=true` potwierdza zapis jej znacznika. Cztery małe atrybuty
+rozszerzone `user.fullmag.gc-v1-*` katalogu `locks` rozdzielają podgląd od
+wykonania oraz oba tryby indeksu. Brak obsługi atrybutów pozwala na kolejne
+pełne kontrole pod blokadą. W aplikacji nie potwierdzamy niedokończonej partii.
+`gc_action=coalesced` oznacza pominięcie powtórnego spisu i hashowania.
+W szybkim spisie odpowiadają temu pola `shared_gc_action` oraz, po skanie,
+`shared_gc_recorded`. Znacznik nigdy nie uprawnia do usunięcia danych.
+Odzyskiwanie dziennika i kontrola stagingu poprzedzają decyzję o pominięciu.
+Przed usuwaniem nadal obowiązuje sprawdzenie zawartości i powtórny spis pod
+blokadą.
+
 Limit 8 wpisów i 64 GiB logicznych danych obowiązuje dla `artifacts`.
 Bieżące wersje, bezpośrednie rollbacki, staging i otwarte operacje mają
 własne zasady. Podczas ograniczonego przebiegu GC sprawdza metadane,
@@ -185,13 +224,15 @@ retencję własnych starszych kopii i prywatnych plików kompilacji. Inne grupy
 zachowują swoją politykę. Pełny odczyt bez uruchamiania grupy zapewnia
 `just docker-storage-inventory deep packages`.
 
-Worker sprawdza pierwszą partię, łącznie z hashami kandydatów i ponowną
+Przy nowym zdarzeniu worker sprawdza pierwszą partię, łącznie z hashami kandydatów i ponowną
 kontrolą pod blokadą. W `result.shared_cache` zapisuje stan `no-op`,
 puste listy wykonanych operacji i osobny `preview`. W tym polu
 `remaining_bytes` to przewidywany rozmiar logiczny indeksu po tej partii,
 a `more` sygnalizuje możliwe dalsze partie. Podgląd nie przyznaje prawa
 wycofania wpisów i nie stanowi dowodu odzysku miejsca. Szybki spis
-`control` oznacza udaną próbę polem `shared_preview=true`.
+`control` oznacza udaną próbę polem `shared_preview=true`. Powtórzenie
+bez zmian zapisuje `preview_only=true` i `gc_action=coalesced` bez kopiowania
+wcześniejszej listy kandydatów.
 
 Przed planowaniem zmian sprawdź `just docker-storage-inventory fast all`,
 a dla bloków pakietów `just docker-storage-inventory deep packages`.

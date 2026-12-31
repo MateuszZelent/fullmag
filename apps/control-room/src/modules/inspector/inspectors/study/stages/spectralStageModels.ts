@@ -403,7 +403,7 @@ export function toFrequencyResponseStudyStageDraft(
   const isFloquetBc =
     draft.lateralBc === "floquet" ||
     (draft.lateralBc === "custom" && isFloquetSpinWaveBc(draft.customBcText));
-  const resolvedKSampling = "";
+  const resolvedKSampling = draft.kSamplingJson;
   const resolvedKVector =
     isFloquetBc || draft.kVectorRadPerM.some((c) => c !== 0)
       ? draft.kVectorRadPerM.join(", ")
@@ -428,7 +428,7 @@ export function toFrequencyResponseStudyStageDraft(
     kind: "frequency_response",
     stageId: draft.stageId,
     stageEnabled: serializeStageEnabled(draft.stageEnabled, base),
-    calculationMode: "fmr_response",
+    calculationMode: draft.calculationMode,
     equilibriumSource: draft.equilibriumSource,
     equilibriumArtifact:
       draft.equilibriumSource === "artifact" ? draft.equilibriumArtifact : "",

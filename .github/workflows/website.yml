@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "website/**"
+      - "forum/**"
       - "CITATION.bib"
       - ".zenodo.json"
       - "public_docs/site/**"
@@ -18,6 +19,7 @@ on:
     branches: [master]
     paths:
       - "website/**"
+      - "forum/**"
       - "CITATION.bib"
       - ".zenodo.json"
       - "public_docs/site/**"
@@ -34,6 +36,14 @@ on:
         description: Deploy the website after documentation domain migration
         type: boolean
         default: false
+      forum_state:
+        description: "Forum links state (auto follows repo variable FULLMAG_FORUM_URL)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - hidden
+          - live
 
 permissions:
   contents: read
@@ -49,6 +59,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+      - name: Validate forum deployment package, theme, and ORCID plugin
+        run: |
+          python -B -m unittest discover -s forum/tests -p 'test_*.py' -v
+          ruby -c forum/plugins/discourse-fullmag-orcid/plugin.rb
+          ruby -c forum/plugins/discourse-fullmag-orcid/lib/fullmag_orcid/identifier.rb
+          ruby -c forum/scripts/provision.rb
+          for test in forum/tests/test_*.rb; do ruby "$test"; done
+          bash -n forum/scripts/sync_forum_assets.sh
       - name: Validate website and compatibility redirects
         run: |
           python -B -m unittest discover -s website/tests -p 'test_*.py' -v
@@ -59,22 +77,43 @@ jobs:
           node --check website/site/intro-model.mjs
           node --check apps/control-room/public/brand/hybrid-assembly-renderer.mjs
           node --check website/site/intro.worker.mjs
+          node --check public_docs/site/_static/fullmag-theme-preference.js
+          node --check website/tests/browser.mjs
+          node --check website/tests/theme_sync.mjs
           node --test website/tests/*.test.mjs
-      - name: Package website preview
-        run: python -B website/build.py --output website/dist
+      - name: Package website previews (hidden and live forum states)
+        run: |
+          python -B website/build.py --output website/dist --forum-state hidden
+          python -B website/build.py --output website/dist-forum-live --forum-state live
       - name: Test the actual website on desktop and mobile
         run: |
           npm ci --prefix website
           npm exec --prefix website -- playwright install --with-deps chromium --only-shell
           python -m http.server 4180 --bind 127.0.0.1 --directory website/dist &
           server_pid=$!
-          trap 'kill "$server_pid"' EXIT
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
           curl --fail --silent --retry 5 --retry-connrefused http://127.0.0.1:4180/ -o /dev/null
-          npm run --prefix website test:browser
+          FULLMAG_EXPECT_FORUM_STATE=hidden \
+            FULLMAG_WEBSITE_PREVIEW_DIR="$PWD/website/dist" \
+            npm run --prefix website test:browser
+          kill "$server_pid"
+          wait "$server_pid" 2>/dev/null || true
+
+          python -m http.server 4181 --bind 127.0.0.1 --directory website/dist-forum-live &
+          server_pid=$!
+          curl --fail --silent --retry 5 --retry-connrefused http://127.0.0.1:4181/ -o /dev/null
+          FULLMAG_EXPECT_FORUM_STATE=live \
+            FULLMAG_WEBSITE_PREVIEW_URL=http://127.0.0.1:4181 \
+            FULLMAG_WEBSITE_PREVIEW_DIR="$PWD/website/dist-forum-live" \
+            npm run --prefix website test:browser
       - uses: actions/upload-artifact@v7
         with:
           name: fullmag-website-${{ github.sha }}
           path: website/dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fullmag-website-forum-live-${{ github.sha }}
+          path: website/dist-forum-live
   deploy:
     if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/master'
     needs: website
@@ -85,6 +124,26 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+      - name: Resolve effective forum cutover state
+        id: forum-state
+        shell: bash
+        env:
+          INPUT_FORUM_STATE: ${{ inputs.forum_state }}
+          REPO_FORUM_URL: ${{ vars.FULLMAG_FORUM_URL }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_FORUM_STATE" in
+            auto)
+              case "${REPO_FORUM_URL%/}" in
+                "") effective=hidden ;;
+                https://forum.fullmag.mzelent.pl) effective=live ;;
+                *) echo "Unexpected FULLMAG_FORUM_URL. Check the forum origin." >&2; exit 1 ;;
+              esac ;;
+            live|hidden) effective="$INPUT_FORUM_STATE" ;;
+            *) echo "Unknown forum state" >&2; exit 1 ;;
+          esac
+          echo "value=${effective}" >> "$GITHUB_OUTPUT"
+          echo "Resolved forum state: ${effective}"
       - name: Confirm the new documentation domain
         run: |
           set -euo pipefail
@@ -92,8 +151,16 @@ jobs:
           grep -q 'Search.setIndex' /tmp/fullmag-searchindex.js
           curl --fail --silent --show-error --max-time 30 https://docs.fullmag.mzelent.pl/python-api/index.html -o /tmp/fullmag-python-api.html
           grep -q 'Python API' /tmp/fullmag-python-api.html
+      - name: Confirm live forum availability when enabling forum cutover
+        if: steps.forum-state.outputs.value == 'live'
+        run: |
+          set -euo pipefail
+          status="$(curl --fail --silent --show-error --max-time 30 https://forum.fullmag.mzelent.pl/srv/status)"
+          test "$status" = "ok"
       - name: Package production website
-        run: python -B website/build.py --docs-base https://docs.fullmag.mzelent.pl
+        env:
+          FORUM_STATE: ${{ steps.forum-state.outputs.value }}
+        run: python -B website/build.py --docs-base https://docs.fullmag.mzelent.pl --forum-state "$FORUM_STATE"
       - name: Deploy to Cloudflare Workers
         uses: cloudflare/wrangler-action@v4.1.3
         with:

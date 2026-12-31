@@ -1,0 +1,4 @@
+en:
+  site_settings:
+    fullmag_orcid_enabled: "Enable verified ORCID iD storage and profile/post badges for FullMag Forum."
+    fullmag_orcid_sandbox_mode: "Accept ORCID Sandbox (sandbox.orcid.org) identifiers during staging tests."

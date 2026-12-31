@@ -28,6 +28,8 @@ pub(crate) use crate::resource_limits::{
     WORKSPACE_ARCHIVE_MAX_FILES as MAX_ARCHIVE_FILES,
 };
 
+use fullmag_runner::SOLVER_STAGING_PREFIX;
+
 const CHUNK_BYTES: usize = 64 * 1024;
 /// Held by a running writer and meaningless to a reader.
 const SKIPPED_NAMES: [&str; 1] = [".fullmag-active.lock"];
@@ -131,7 +133,7 @@ pub(crate) fn plan_archive(
                     format!("{} has a name that is not valid UTF-8", path.display()),
                 ));
             };
-            if SKIPPED_NAMES.contains(&file_name) {
+            if SKIPPED_NAMES.contains(&file_name) || file_name.starts_with(SOLVER_STAGING_PREFIX) {
                 continue;
             }
             let meta = fs::symlink_metadata(&path).map_err(|error| {
@@ -429,6 +431,10 @@ mod tests {
         fs::write(root.join("fullmag-run.json"), "{}").unwrap();
         fs::write(root.join("stages/stage_00/scalars.csv"), "step,time\n1,1e-13\n").unwrap();
         fs::write(root.join(".fullmag-active.lock"), "token").unwrap();
+        // A running solver keeps unfinished diagnostics here.
+        let staging = root.join(format!("stages/stage_00/{SOLVER_STAGING_PREFIX}123456"));
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("trace.part"), "partial").unwrap();
         dir
     }
 

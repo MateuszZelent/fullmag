@@ -1,0 +1,61 @@
+## FullMag Discourse reverse-proxy container configuration (rendered from app.reverse-proxy.yml.tmpl)
+## Intended for a Linux VM that already terminates TLS on ports 80/443 via Nginx or Caddy.
+## Discourse listens on /var/discourse/shared/standalone/nginx.http.sock.
+## The host proxy validates Cloudflare source addresses. Do not add the Cloudflare
+## template here, since it would trust the raw CF-Connecting-IP at the Unix socket.
+## OpenID Connect, Math, Solved and AI are bundled with current Discourse.
+
+templates:
+  - "templates/postgres.template.yml"
+  - "templates/redis.template.yml"
+  - "templates/web.template.yml"
+  - "templates/web.ratelimited.template.yml"
+  - "templates/web.socketed.template.yml"
+
+expose: []
+
+params:
+  db_default_text_search_config: "pg_catalog.english"
+  db_shared_buffers: "__DISCOURSE_DB_SHARED_BUFFERS__"
+
+env:
+  LC_ALL: en_US.UTF-8
+  LANG: en_US.UTF-8
+  LANGUAGE: en_US.UTF-8
+  DISCOURSE_DEFAULT_LOCALE: en
+  DISCOURSE_FORCE_HTTPS: true
+  UNICORN_WORKERS: "__DISCOURSE_UNICORN_WORKERS__"
+
+  DISCOURSE_HOSTNAME: "__DISCOURSE_HOSTNAME__"
+  DISCOURSE_DEVELOPER_EMAILS: "__DISCOURSE_DEVELOPER_EMAILS__"
+
+  DISCOURSE_SMTP_ADDRESS: "__DISCOURSE_SMTP_ADDRESS__"
+  DISCOURSE_SMTP_PORT: "__DISCOURSE_SMTP_PORT__"
+  DISCOURSE_SMTP_USER_NAME: "__DISCOURSE_SMTP_USER_NAME__"
+  DISCOURSE_SMTP_PASSWORD: "__DISCOURSE_SMTP_PASSWORD__"
+  DISCOURSE_SMTP_ENABLE_START_TLS: "__DISCOURSE_SMTP_ENABLE_START_TLS__"
+  DISCOURSE_SMTP_DOMAIN: "__DISCOURSE_SMTP_DOMAIN__"
+  DISCOURSE_NOTIFICATION_EMAIL: "__DISCOURSE_NOTIFICATION_EMAIL__"
+
+volumes:
+  - volume:
+      host: /var/discourse/shared/standalone
+      guest: /shared
+  - volume:
+      host: /var/discourse/shared/standalone/log/var-log
+      guest: /var/log
+  - volume:
+      host: "__FULLMAG_FORUM_HOST_DIR__"
+      guest: /shared/fullmag:ro
+
+hooks:
+  after_code:
+    - exec:
+        cd: $home/plugins
+        cmd:
+          - git clone https://github.com/discourse/docker_manager.git
+          - rm -rf $home/plugins/discourse-fullmag-orcid
+          - cp -r /shared/fullmag/plugins/discourse-fullmag-orcid $home/plugins/discourse-fullmag-orcid
+
+run:
+  - exec: echo "End of FullMag reverse-proxy Discourse build commands"

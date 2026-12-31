@@ -1,4 +1,4 @@
-// The public site and the Sphinx portal share only the theme preference.
+// The public site, Sphinx portal, and community forum share only the theme preference.
 // Standalone previews keep their existing origin-local setting.
 window.FullMagThemePreference = (() => {
   const parentDomain = "fullmag.mzelent.pl";
@@ -10,7 +10,9 @@ window.FullMagThemePreference = (() => {
     const share =
       window.top === window &&
       location.protocol === "https:" &&
-      [parentDomain, "docs." + parentDomain].includes(location.hostname);
+      [parentDomain, "docs." + parentDomain, "forum." + parentDomain].includes(
+        location.hostname,
+      );
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     let preference = "system";
     let scheme;

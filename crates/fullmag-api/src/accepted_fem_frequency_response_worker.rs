@@ -376,7 +376,10 @@ pub(crate) fn prepare(
     let BackendPlanIR::FemFrequencyResponse(request) = &step.execution_plan.backend_plan else {
         bail!("missing accepted FEM driven-response plan");
     };
-    let (execution_plan, relaxed_input) = if requires_relaxation_proof(&step.problem, &request.equilibrium) {
+    let certified_map_plan = crate::accepted_relax_equilibrium::materialize_fmr_map_handoff(store, step)?;
+    let (execution_plan, relaxed_input) = if let Some(plan) = certified_map_plan {
+        (plan, None)
+    } else if requires_relaxation_proof(&step.problem, &request.equilibrium) {
         let predecessor = relaxed_source_step(
             &step.study_inputs,
             step.initial_state_overlay.is_some() || study_step.initial_state_overlay.is_some(),
@@ -400,7 +403,11 @@ pub(crate) fn prepare(
         if relaxed_input.is_none() || plan.equilibrium != fullmag_ir::EquilibriumSourceIR::RelaxedInitialState {
             bail!("Lagrange P2 RF requires the verified tangent_newton final_state");
         }
-    } else if plan.equilibrium != fullmag_ir::EquilibriumSourceIR::Provided {
+    } else if plan.equilibrium != fullmag_ir::EquilibriumSourceIR::Provided
+        && !(step.problem.problem_meta.runtime_metadata.contains_key("fmr_map")
+            && plan.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+            && fullmag_runner::frequency_response_equilibrium_verified(plan))
+    {
         bail!("accepted driven response requires a materialized equilibrium M0 before execution");
     }
     validate_plan_scope(&step.problem, &execution_plan, &runtime.resolved_device)?;

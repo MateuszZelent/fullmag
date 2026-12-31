@@ -1,0 +1,30 @@
+{
+  "post": {
+    "tags": ["platform"],
+    "summary": "Cancel a Study Sweep run and release its workers",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": false,
+        "description": "Required for PCSS runs. Omit for local runs.",
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      {
+        "name": "pool_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "responses": {
+      "200": {
+        "description": "Current Study Sweep state after requesting cancellation",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StudySweepDagRunResponse" } } }
+      },
+      "401": { "description": "Authentication required" },
+      "404": { "description": "Study Sweep run not found" },
+      "503": { "description": "Study Sweep service unavailable" }
+    }
+  }
+}
