@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 from html import escape
+import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -14,6 +16,9 @@ WEBSITE = Path(__file__).resolve().parent
 ROOT = WEBSITE.parent
 LEGACY_DOCS = "https://fullmag.mzelent.pl"
 CURRENT_DOCS = "https://docs.fullmag.mzelent.pl"
+CURRENT_FORUM = "https://forum.fullmag.mzelent.pl"
+FORUM_STATES = ("hidden", "live")
+FORUM_MANIFEST = ROOT / "forum/config/forum-manifest.json"
 DOCS = ROOT / "public_docs/site"
 UI = DOCS / "_static/images/ui"
 FONTS = ROOT / "apps/control-room/public/fonts"
@@ -41,9 +46,177 @@ ASSETS = {
 }
 
 
-def build(output: Path, docs_base: str) -> None:
+def _render_forum_nav(forum_url: str) -> str:
+    return (
+        f'\n          <a href="{forum_url}/"\n'
+        '            >Forum\n'
+        '            <svg class="icon up" aria-hidden="true">\n'
+        '              <use href="#icon-up"></use></svg\n'
+        '          ></a>'
+    )
+
+
+def _render_forum_home_section(forum_url: str) -> str:
+    manifest = json.loads(FORUM_MANIFEST.read_text(encoding="utf-8"))
+    featured_slugs = ("tutorials", "questions", "ideas", "showcase")
+    by_slug = {entry["slug"]: entry for entry in manifest["categories"]}
+    cards: list[str] = []
+    for slug in featured_slugs:
+        entry = by_slug[slug]
+        name = escape(entry["name"])
+        description = escape(entry["description"])
+        cards.append(
+            f'            <a class="community-card" href="{forum_url}/c/{slug}">\n'
+            f'              <span class="community-card__title">\n'
+            f'                <span>{name}</span>\n'
+            '                <svg class="icon up" aria-hidden="true">\n'
+            '                  <use href="#icon-up"></use></svg\n'
+            '                >\n'
+            '              </span>\n'
+            f'              <p>{description}</p>\n'
+            '            </a>'
+        )
+    cards_html = "\n".join(cards)
+    return (
+        '\n      <section class="community-section" id="community" aria-labelledby="community-title">\n'
+        '        <div class="shell section">\n'
+        '          <div class="community-head">\n'
+        '            <div>\n'
+        '              <div class="eyebrow">Community forum</div>\n'
+        '              <h2 id="community-title">Discuss tutorials, physics models and solver workflows</h2>\n'
+        '              <p>\n'
+        '                Browse tutorials, troubleshooting threads and roadmap discussions\n'
+        '                without an account. Sign in with ORCID to publish tutorials,\n'
+        '                comment and collaborate with other micromagnetics researchers.\n'
+        '              </p>\n'
+        '            </div>\n'
+        '            <aside class="community-orcid" aria-label="ORCID researcher sign-in">\n'
+        '              <div class="community-orcid__badge">\n'
+        '                <span class="community-orcid__dot" aria-hidden="true"></span>\n'
+        '                ORCID-only researcher sign-in\n'
+        '              </div>\n'
+        '              <p>\n'
+        '                Powered by Discourse with OpenID Connect bound to ORCID iD.\n'
+        '                Public to read, open posting for authenticated researchers, with\n'
+        '                moderation controls and LaTeX equation support.\n'
+        '              </p>\n'
+        '            </aside>\n'
+        '          </div>\n'
+        '          <div class="community-grid">\n'
+        f'{cards_html}\n'
+        '          </div>\n'
+        '          <div class="community-actions">\n'
+        f'            <a class="button" href="{forum_url}/"\n'
+        '              >Open the forum\n'
+        '              <svg class="icon up" aria-hidden="true">\n'
+        '                <use href="#icon-up"></use></svg\n'
+        '            ></a>\n'
+        '            <a class="text-link" href="privacy.html#forum"\n'
+        '              >ORCID sign-in &amp; privacy\n'
+        '              <svg class="icon arrow" aria-hidden="true">\n'
+        '                <use href="#icon-arrow"></use></svg\n'
+        '            ></a>\n'
+        '          </div>\n'
+        '        </div>\n'
+        '      </section>'
+    )
+
+
+def _forum_replacements(forum_state: str, forum_url: str) -> dict[str, str]:
+    if forum_state == "hidden":
+        return {
+            "@@FORUM_NAV@@": "",
+            "@@FORUM_FOOTER_LINK@@": "",
+            "@@FORUM_404_LINK@@": "",
+            "@@FORUM_HOME_SECTION@@": "",
+            "@@PRIVACY_UPDATED_ISO@@": "2026-12-22",
+            "@@PRIVACY_UPDATED_HUMAN@@": "22 December 2026",
+            "@@FORUM_PRIVACY_NAV@@": "",
+            "@@FORUM_PRIVACY_SCOPE@@": ' and <a href="https://docs.fullmag.mzelent.pl/">docs.fullmag.mzelent.pl</a>',
+            "@@FORUM_PRIVACY_ACCOUNT_SUMMARY@@": (
+                "The website presents the project and its documentation. It has no user registration, "
+                "checkout, contact form or advertising tags. The interactive scientific illustrations run in your browser."
+            ),
+            "@@FORUM_PRIVACY_SECTION@@": "",
+            "@@FORUM_PRIVACY_PROVIDERS@@": "",
+            "@@FORUM_PRIVACY_RETENTION@@": "The project site itself has no visitor account database.",
+            "@@FORUM_PRIVACY_THEME_COOKIE@@": (
+                "Shared by the website and documentation, stored for up to one year. Remembers the light, "
+                "dark or system theme you explicitly select, so the appearance follows you between the two sites."
+            ),
+            "@@FORUM_PRIVACY_COOKIES@@": "",
+        }
+
+    return {
+        "@@FORUM_NAV@@": _render_forum_nav(forum_url),
+        "@@FORUM_FOOTER_LINK@@": f'<a href="{forum_url}/">Community forum ↗</a>',
+        "@@FORUM_404_LINK@@": f'<a class="text-link" href="{forum_url}/">Forum ↗</a>',
+        "@@FORUM_HOME_SECTION@@": _render_forum_home_section(forum_url),
+        "@@PRIVACY_UPDATED_ISO@@": "2026-12-31",
+        "@@PRIVACY_UPDATED_HUMAN@@": "31 December 2026",
+        "@@FORUM_PRIVACY_NAV@@": '\n          <a href="#forum">Community forum &amp; ORCID</a>',
+        "@@FORUM_PRIVACY_SCOPE@@": (
+            ', <a href="https://docs.fullmag.mzelent.pl/">docs.fullmag.mzelent.pl</a> and '
+            f'<a href="{forum_url}/">forum.fullmag.mzelent.pl</a>'
+        ),
+        "@@FORUM_PRIVACY_ACCOUNT_SUMMARY@@": (
+            "The main website and documentation have no checkout, contact form or advertising tags, "
+            "and their interactive scientific illustrations run in your browser. The separate community forum at "
+            f'<a href="{forum_url}/">forum.fullmag.mzelent.pl</a> is public to read without an account and '
+            'uses researcher sign-in via ORCID for posting and moderation, as described in '
+            '<a href="#forum">Community forum &amp; ORCID</a> below.'
+        ),
+        "@@FORUM_PRIVACY_SECTION@@": (
+            '\n          <section id="forum">\n'
+            '            <h2>Community forum &amp; ORCID sign-in</h2>\n'
+            '            <p>The FullMag community forum at '
+            f'<a href="{forum_url}/">forum.fullmag.mzelent.pl</a> runs on self-hosted Discourse. '
+            'Public categories can be read without signing in. Creating topics, posting tutorials, commenting and voting require authentication via ORCID OpenID Connect; local password sign-up is disabled.</p>\n'
+            '            <dl>\n'
+            '              <dt>ORCID identity verification</dt>\n'
+            '              <dd>When you sign in, ORCID verifies your researcher identifier (ORCID iD, OIDC <code>sub</code> claim) and any public display name you share. Your verified ORCID iD is stored in a read-only profile field and shown as a link to your ORCID profile alongside your public forum posts so discussions remain attributable to verified researchers.</dd>\n'
+            '              <dt>Notification email address</dt>\n'
+            '              <dd>Because the ORCID Public API does not share private email addresses by default, first-time forum sign-in asks you once for an email address for account activation, reply notifications and moderation notices. Your email address is not shown publicly on forum posts.</dd>\n'
+            '              <dt>Public posts and moderation</dt>\n'
+            '              <dd>Tutorials, questions, ideas, replies and attachments you submit in public categories are visible to anyone and indexable by search engines. Moderators may review, edit, move or hide posts to uphold scientific quality and prevent abuse.</dd>\n'
+            '              <dt>Legal basis</dt>\n'
+            '              <dd>Forum account and contribution data are processed to provide the community forum you choose to use (Article 6(1)(b) GDPR) and for the maintainer\'s legitimate interest in verifying researcher identity, moderating discussions and protecting the forum against spam and misuse (Article 6(1)(f) GDPR).</dd>\n'
+            '            </dl>\n'
+            '          </section>'
+        ),
+        "@@FORUM_PRIVACY_PROVIDERS@@": (
+            '\n              <li><strong>ORCID, Inc.</strong> provides OpenID Connect authentication for researcher sign-in on <code>forum.fullmag.mzelent.pl</code>. See the <a href="https://info.orcid.org/privacy-policy/">ORCID privacy policy</a>.</li>'
+            '\n              <li><strong>Self-hosted forum server &amp; transactional SMTP provider</strong> host the Discourse database, uploaded forum attachments and outgoing account verification or notification emails for <code>forum.fullmag.mzelent.pl</code>.</li>'
+        ),
+        "@@FORUM_PRIVACY_RETENTION@@": (
+            "The main website and documentation have no visitor account database. On the community forum, "
+            "account records, verified ORCID identifiers and public contributions are retained while your account "
+            "remains active or as long as public technical threads remain part of the community archive; you can "
+            "request account anonymization or erasure via the contact email above."
+        ),
+        "@@FORUM_PRIVACY_THEME_COOKIE@@": (
+            "Shared by the website, documentation and community forum, stored for up to one year. Remembers the "
+            "light, dark or system theme you explicitly select, so the appearance follows you across all three sites."
+        ),
+        "@@FORUM_PRIVACY_COOKIES@@": (
+            '\n              <dt><code>_t</code> and <code>_forum_session</code> (forum cookies)</dt>'
+            '\n              <dd>Set only on <code>forum.fullmag.mzelent.pl</code> when you interact with or sign in to Discourse. These strictly necessary session and CSRF-protection cookies maintain your authenticated ORCID session and protect form submissions.</dd>'
+        ),
+    }
+
+
+def build(
+    output: Path,
+    docs_base: str,
+    forum_state: str = "hidden",
+    forum_url: str = CURRENT_FORUM,
+) -> None:
     if docs_base not in (CURRENT_DOCS, LEGACY_DOCS):
         raise ValueError(f"Unsupported FullMag documentation origin: {docs_base}")
+    if forum_state not in FORUM_STATES:
+        raise ValueError(f"Unsupported FullMag forum state: {forum_state}")
+    if forum_url != CURRENT_FORUM:
+        raise ValueError(f"Unsupported FullMag forum origin: {forum_url}")
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"Output directory must be empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
@@ -56,6 +229,7 @@ def build(output: Path, docs_base: str) -> None:
     header = (WEBSITE / "header.html").read_text(encoding="utf-8")
     footer = (WEBSITE / "footer.html").read_text(encoding="utf-8")
     bibtex = ASSETS["CITATION.bib"].read_text(encoding="utf-8")
+    forum_tokens = _forum_replacements(forum_state, forum_url)
     for page in output.glob("*.html"):
         html = page.read_text(encoding="utf-8")
         html = html.replace("@@THEME_HEAD@@", theme_head)
@@ -66,6 +240,8 @@ def build(output: Path, docs_base: str) -> None:
         html = html.replace("@@PRIVACY_CSS@@", asset_prefix + "privacy.css")
         html = html.replace("@@PRIVACY_SCRIPT@@", asset_prefix + "privacy-preferences.js")
         html = html.replace("@@HEADER@@", header).replace("@@FOOTER@@", footer)
+        for token, replacement in forum_tokens.items():
+            html = html.replace(token, replacement)
         html = html.replace("@@HOME@@", "" if page.name == "index.html" else "./")
         html = html.replace("@@AUTHORS_CURRENT@@", "page" if page.name == "authors.html" else "false")
         html = html.replace("@@AUTHORS_URL@@", "authors.html").replace("@@BRAND_LOGO@@", "assets/logo.svg")
@@ -87,8 +263,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=WEBSITE / "dist")
     parser.add_argument("--docs-base", choices=[CURRENT_DOCS, LEGACY_DOCS], default=CURRENT_DOCS)
+    parser.add_argument(
+        "--forum-state",
+        choices=list(FORUM_STATES),
+        default=os.environ.get("FULLMAG_FORUM_STATE", "hidden"),
+    )
+    parser.add_argument("--forum-url", choices=[CURRENT_FORUM], default=CURRENT_FORUM)
     args = parser.parse_args()
-    build(args.output, args.docs_base)
+    build(args.output, args.docs_base, forum_state=args.forum_state, forum_url=args.forum_url)
 
 
 if __name__ == "__main__":

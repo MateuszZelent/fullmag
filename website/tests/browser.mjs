@@ -249,6 +249,16 @@ try {
   const hpcProtocol = page.locator(".evidence-hpc summary");
   await hpcProtocol.click();
   assert.ok(await page.locator(".evidence-hpc ol").isVisible());
+  const communitySection = page.locator("#community");
+  const forumNavLink = page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Forum" });
+  if (await communitySection.count()) {
+    await communitySection.scrollIntoViewIfNeeded();
+    assert.ok(await communitySection.isVisible());
+    assert.equal(await communitySection.locator(".community-card").count(), 4);
+    assert.equal(await forumNavLink.getAttribute("href"), "https://forum.fullmag.mzelent.pl/");
+  } else {
+    assert.equal(await forumNavLink.count(), 0);
+  }
   assert.deepEqual(errors, []);
   const autoplay = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
@@ -614,6 +624,9 @@ try {
   const privacy = await browser.newPage({ viewport: { width: 390, height: 844 }, colorScheme: "dark" });
   await privacy.goto(base + "/privacy.html");
   assert.ok(await privacy.getByRole("heading", { name: "Privacy, cookies & website terms" }).isVisible());
+  if (await privacy.locator("#forum").count()) {
+    assert.ok(await privacy.getByRole("heading", { name: "Community forum & ORCID sign-in" }).isVisible());
+  }
   assert.equal(await getCookie(privacy, introCookie), undefined);
   await selectCookieChoice(privacy, "Accept all");
   assert.equal(await getCookie(privacy, introCookie), undefined, "consent alone doesn't mark an intro shown");

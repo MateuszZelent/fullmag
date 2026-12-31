@@ -198,10 +198,26 @@
     display: none;
   }
   .fm-product-header .header-inner {
-    gap: 14px;
+    gap: 13px;
   }
   .fm-product-header #navigation {
-    gap: 12px;
+    gap: 11px;
+  }
+}
+@media (max-width: 1400px) {
+  .fm-product-header .shell {
+    width: min(1440px, 100% - 4vw * 2);
+  }
+  .fm-product-header .header-inner {
+    gap: 11px;
+  }
+  .fm-product-header #navigation {
+    gap: 10px;
+    font-size: 0.84rem;
+  }
+  .fm-product-header .button.small {
+    padding: 8px 13px;
+    gap: 8px;
   }
 }
 @media (max-width: 1260px) {

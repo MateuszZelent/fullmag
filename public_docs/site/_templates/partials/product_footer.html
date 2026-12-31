@@ -12,6 +12,7 @@
       <a href="{{ pathto('index') }}">Documentation</a>
       <a href="{{ pathto('getting-started/index') }}">Getting started</a>
       <a href="https://fullmag.mzelent.pl/authors">Authors</a>
+      {% if fullmag_forum_url %}<a href="{{ fullmag_forum_url }}/">Forum</a>{% endif %}
       <a href="https://github.com/MateuszZelent/fullmag">GitHub</a>
       <a href="https://zenodo.org/doi/10.5281/zenodo.24697660">Zenodo</a>
       <a href="{{ pathto('acknowledgements/index') }}">Acknowledgements</a>

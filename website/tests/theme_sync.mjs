@@ -6,6 +6,7 @@ import { chromium } from "playwright";
 
 const website = "https://fullmag.mzelent.pl";
 const docs = "https://docs.fullmag.mzelent.pl";
+const forum = "https://forum.fullmag.mzelent.pl";
 const cookieName = "__Secure-fullmag-theme";
 const source = resolve(
   fileURLToPath(new URL("../../public_docs/site/_static/", import.meta.url)),
@@ -82,6 +83,19 @@ async function makeContext(browser, colorScheme = "light") {
       if (url.pathname === "/fixture.css")
         return route.fulfill({ contentType: "text/css", body: "" });
       return route.fulfill({ contentType: "text/html", body: docsFixture });
+    }
+    if (url.origin === forum) {
+      if (url.pathname.startsWith("/_static/")) {
+        return serveFile(route, source, url.pathname.slice("/_static".length));
+      }
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><head><script src="/_static/fullmag-theme-preference.js"></script><script>
+          window.forumTheme = FullMagThemePreference.connect("fullmag-forum-scheme", (scheme) => {
+            document.documentElement.dataset.theme = scheme;
+          });
+        </script></head><body><button type="button" id="forum-toggle" onclick="forumTheme.toggle()">Toggle</button></body></html>`,
+      });
     }
     // Ignore external fonts, math or search services in the offline preview.
     return route.abort();
@@ -324,6 +338,15 @@ try {
   await assertCookie(context, "system");
   await page.goto(docs);
   await assertDocs(page, "dark");
+  await page.goto(forum);
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  await page.locator("#forum-toggle").click();
+  await assertCookie(context, "light");
+  await page.goto(website);
+  await assertWebsite(page, "light");
+  await page.goto(forum);
+  await page.locator("#forum-toggle").click();
+  await assertCookie(context, "system");
   await context.close();
 
   // Existing documentation preferences are also migrated when it is visited first.

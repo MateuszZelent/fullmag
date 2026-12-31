@@ -91,6 +91,7 @@ jobs:
         env:
           FULLMAG_DOCS_VERSION: ${{ github.ref_name }}
           FULLMAG_DOCS_BUILD_TIME: ${{ steps.build-time.outputs.value }}
+          FULLMAG_FORUM_URL: ${{ vars.FULLMAG_FORUM_URL }}
         run: >-
           sphinx-build -b html -W -n --keep-going
           public_docs/site public_docs/site/_build/html
@@ -98,6 +99,7 @@ jobs:
       - name: Build Sphinx version-change index
         env:
           FULLMAG_DOCS_VERSION: development
+          FULLMAG_FORUM_URL: ${{ vars.FULLMAG_FORUM_URL }}
         run: |
           set -euo pipefail
           changes_dir="public_docs/site/_build/version-changes"

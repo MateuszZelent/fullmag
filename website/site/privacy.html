@@ -21,13 +21,13 @@
         <div class="shell">
           <h1>Privacy, cookies &amp; website terms</h1>
           <p>How the FullMag public website and documentation handle your information and how you can control your preferences.</p>
-          <p>Last updated <time datetime="2026-12-22">22 December 2026</time></p>
+          <p>Last updated <time datetime="@@PRIVACY_UPDATED_ISO@@">@@PRIVACY_UPDATED_HUMAN@@</time></p>
         </div>
       </div>
       <div class="shell legal-layout">
         <nav class="legal-nav" aria-label="On this page">
           <a href="#operator">Website operator</a>
-          <a href="#personal-data">Personal data</a>
+          <a href="#personal-data">Personal data</a>@@FORUM_PRIVACY_NAV@@
           <a href="#providers">Hosting and recipients</a>
           <a href="#retention">Retention</a>
           <a href="#your-rights">Your rights</a>
@@ -38,12 +38,12 @@
         <article class="legal-copy">
           <section id="operator">
             <h2>1. Website operator and controller</h2>
-            <p>This notice applies to <a href="https://fullmag.mzelent.pl/">fullmag.mzelent.pl</a> and <a href="https://docs.fullmag.mzelent.pl/">docs.fullmag.mzelent.pl</a>. The website is operated by Mateusz Zelent in his personal capacity as the maintainer of the FullMag open-source scientific project. He is the controller for personal data processed by the project website.</p>
+            <p>This notice applies to <a href="https://fullmag.mzelent.pl/">fullmag.mzelent.pl</a>@@FORUM_PRIVACY_SCOPE@@. The website is operated by Mateusz Zelent in his personal capacity as the maintainer of the FullMag open-source scientific project. He is the controller for personal data processed by the project website.</p>
             <p>Contact for privacy requests, complaints and project enquiries: <a href="mailto:mateusz.zelent@amu.edu.pl">mateusz.zelent@amu.edu.pl</a>. Research profile: <a href="https://orcid.org/0000-0001-7843-611X">ORCID 0000-0001-7843-611X</a>.</p>
           </section>
           <section id="personal-data">
             <h2>2. Personal data and purposes</h2>
-            <p>The website presents the project and its documentation. It has no user registration, checkout, contact form or advertising tags. The interactive scientific illustrations run in your browser.</p>
+            <p>@@FORUM_PRIVACY_ACCOUNT_SUMMARY@@</p>
             <dl>
               <dt>Technical requests and security</dt>
               <dd>When you request a page or resource, the hosting and network services handle information such as your IP address, browser and device headers, requested URL, time of the request and network or error information. This is used to deliver pages, maintain availability, diagnose errors and protect against misuse. The legal basis is the operator's legitimate interest in providing a secure, reliable website (Article 6(1)(f) GDPR).</dd>
@@ -55,7 +55,7 @@
               <dd>Information may be processed or disclosed where a specific legal obligation requires it (Article 6(1)(c) GDPR).</dd>
             </dl>
             <p>There is no automated decision-making with legal or similarly significant effects, visitor profiling, sale of personal data or behavioural advertising by the project website. Technical request data is required for delivery of web pages. Optional preferences and correspondence are voluntary.</p>
-          </section>
+          </section>@@FORUM_PRIVACY_SECTION@@
           <section id="providers">
             <h2>3. Hosting, recipients and international transfers</h2>
             <p>Infrastructure providers may receive technical request data in order to deliver or protect the website. Access is limited to the purposes for which the services are used.</p>
@@ -63,14 +63,14 @@
               <li><strong>Cloudflare, Inc.</strong> provides domain and network services and hosts the main website on Workers. It may process traffic, security and diagnostic information. See the <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare privacy policy</a> and <a href="https://www.cloudflare.com/cloudflare-customer-dpa/">data processing addendum</a>.</li>
               <li><strong>GitHub, Inc.</strong> hosts the documentation through GitHub Pages. GitHub records visitor IP addresses for security. See <a href="https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages#data-collection">GitHub Pages data collection</a> and the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub privacy statement</a>.</li>
               <li><strong>Volentio JSD Limited (jsDelivr)</strong> delivers MathJax resources used to render mathematical equations on some documentation pages. Requests for those resources may disclose technical connection data to the CDN and its delivery partners. See the <a href="https://www.jsdelivr.com/terms/privacy-policy">jsDelivr privacy policy</a>, <a href="https://www.jsdelivr.com/documents/data-processing-agreement.pdf">data processing agreement</a> and <a href="https://github.com/jsdelivr/jsdelivr/blob/master/Sub-Processors.md">delivery partners</a>.</li>
-              <li><strong>Adam Mickiewicz University in Poznań</strong> provides the email system for the contact address listed above. Its mail infrastructure handles correspondence when you choose to email that address.</li>
+              <li><strong>Adam Mickiewicz University in Poznań</strong> provides the email system for the contact address listed above. Its mail infrastructure handles correspondence when you choose to email that address.</li>@@FORUM_PRIVACY_PROVIDERS@@
             </ul>
             <p>These providers operate international infrastructure, so technical data may be processed outside the European Economic Area, including in the United States. Cloudflare and GitHub describe their use of the EU–US Data Privacy Framework where it applies, and the European Commission's standard contractual clauses and other safeguards for restricted transfers. Their published privacy and processing terms explain the relevant safeguards. You can contact the controller to ask which safeguards apply or to request a copy.</p>
             <p>Links to GitHub repositories, Zenodo, PyPI, ORCID, publishers and other resources lead to independent services with their own privacy policies. Following a link makes a request to the corresponding service. The project may also disclose data to competent authorities when legally required.</p>
           </section>
           <section id="retention">
             <h2>4. How long information is retained</h2>
-            <p>Browser storage lifetimes are listed in the cookie policy below. The operator retains correspondence for the time needed to address the enquiry and any necessary follow-up. Information needed to comply with legal obligations or handle a claim may be retained until those obligations or claims expire. Hosting providers retain technical information according to their security, operational and legal retention schedules, as described in their policies. The project site itself has no visitor account database.</p>
+            <p>Browser storage lifetimes are listed in the cookie policy below. The operator retains correspondence for the time needed to address the enquiry and any necessary follow-up. Information needed to comply with legal obligations or handle a claim may be retained until those obligations or claims expire. Hosting providers retain technical information according to their security, operational and legal retention schedules, as described in their policies. @@FORUM_PRIVACY_RETENTION@@</p>
           </section>
           <section id="your-rights">
             <h2>5. Your data protection rights</h2>
@@ -85,9 +85,9 @@
               <dt><code>fullmag-cookie-choice-v1</code> (cookie)</dt>
               <dd>Main website only, stored for 180 days after your choice. Records whether you accepted all cookies or rejected optional cookies. If you have accepted optional cookies, it also records your explicitly selected animation preference. The consent record is needed to remember and respect your decision.</dd>
               <dt><code>__Secure-fullmag-theme</code> (cookie)</dt>
-              <dd>Shared by the website and documentation, stored for up to one year. Remembers the light, dark or system theme you explicitly select, so the appearance follows you between the two sites.</dd>
+              <dd>@@FORUM_PRIVACY_THEME_COOKIE@@</dd>
               <dt><code>fullmag-color-scheme</code> and <code>theme</code> (local storage)</dt>
-              <dd>Origin-local theme values used by the website and documentation. These stay until you return to the system preference or clear browser storage. They support the theme choice, including when a shared cookie cannot be used.</dd>
+              <dd>Origin-local theme values used by the website and documentation. These stay until you return to the system preference or clear browser storage. They support the theme choice, including when a shared cookie cannot be used.</dd>@@FORUM_PRIVACY_COOKIES@@
             </dl>
             <h3>Infrastructure cookies</h3>
             <p>Cloudflare may set security cookies when a bot check or security challenge is needed. Their lifetimes depend on the security feature and configuration (for example, <code>__cf_bm</code> expires after 30 minutes of inactivity). See its <a href="https://developers.cloudflare.com/fundamentals/reference/policies-compliances/cloudflare-cookies/">cookie inventory</a> for purposes and durations. These are used for network and site security, where applicable.</p>
