@@ -610,8 +610,8 @@ fn replay_portable_handoff(
 
 
 enum PublishedHandoffUse {
-    FieldMap,
-    Modal,
+    NewExecution,
+    HistoricalPublication,
 }
 
 /// Replay an exact published Relax handoff against the source run's durable
@@ -773,10 +773,9 @@ fn verify_published_handoff(
     let producer_provenance: FemRelaxationProducerProvenance =
         serde_json::from_slice(&bundle.producer_provenance_json)
             .context("decode exact FEM Relax producer provenance")?;
-    // A new FMR stage consumes the state in this process. Modal replay also
-    // serves publication recovery, where the original producer and consumer
-    // identities are verified together, independently of the reader's build.
-    if matches!(usage, PublishedHandoffUse::FieldMap) {
+    // Only re-publication of an existing result is independent of the
+    // reader's build. All new solves must match before the solver starts.
+    if matches!(usage, PublishedHandoffUse::NewExecution) {
         producer_provenance.validate_current_build_snapshot()
             .map_err(|error| anyhow::anyhow!(error.to_string()))
             .context("validate FEM Relax producer source snapshot against the running build")?;
@@ -857,7 +856,7 @@ pub(crate) fn published_relax_handoff_reference(
     };
     verify_published_handoff(
         store, &accepted, step_id, &artifact, FEM_RELAX_STAGE_HANDOFF_MAX_BYTES,
-        PublishedHandoffUse::FieldMap,
+        PublishedHandoffUse::NewExecution,
     )?;
     Ok(artifact)
 }
@@ -968,7 +967,7 @@ pub(crate) fn materialize_fmr_map_handoff(
             store, &run_id, &specification.snapshot.project_id,
         )?;
         verify_published_handoff(
-            store, &accepted, &bundle.source_stage_id, artifact, maximum, PublishedHandoffUse::FieldMap,
+            store, &accepted, &bundle.source_stage_id, artifact, maximum, PublishedHandoffUse::NewExecution,
         )?
     };
     let stage = map.get("stage").and_then(serde_json::Value::as_str)
@@ -1004,6 +1003,31 @@ pub(crate) fn prepare_modal_handoff(
     step: &AcceptedWorkerStep,
     target: &ExecutionPlanIR,
 ) -> Result<(ExecutionPlanIR, AcceptedFemRelaxStageHandoff)> {
+    verify_modal_handoff(store, accepted, step, target, PublishedHandoffUse::NewExecution)
+}
+
+/// Verify an already computed immutable modal generation. The original solver
+/// diagnostics must reference this exact handoff. Never return an executable
+/// plan to the recovery path.
+pub(crate) fn recover_modal_handoff(
+    store: &SessionStore,
+    accepted: &AcceptedStudySnapshot,
+    step: &AcceptedWorkerStep,
+    target: &ExecutionPlanIR,
+) -> Result<AcceptedFemRelaxStageHandoff> {
+    let (_, handoff) = verify_modal_handoff(
+        store, accepted, step, target, PublishedHandoffUse::HistoricalPublication,
+    )?;
+    Ok(handoff)
+}
+
+fn verify_modal_handoff(
+    store: &SessionStore,
+    accepted: &AcceptedStudySnapshot,
+    step: &AcceptedWorkerStep,
+    target: &ExecutionPlanIR,
+    usage: PublishedHandoffUse,
+) -> Result<(ExecutionPlanIR, AcceptedFemRelaxStageHandoff)> {
     let ports: Vec<_> = step.study_inputs.iter()
         .filter(|port| port.port_id == FEM_RELAX_STAGE_HANDOFF_PORT_ID).collect();
     let [port] = ports.as_slice() else {
@@ -1027,7 +1051,7 @@ pub(crate) fn prepare_modal_handoff(
         .min(usize::try_from(step.claim.lease.budget.memory_bytes / 8).unwrap_or(usize::MAX))
         .min(FEM_RELAX_STAGE_HANDOFF_MAX_BYTES);
     let (handoff, m0) = verify_published_handoff(
-        store, accepted, step_id, artifact, maximum, PublishedHandoffUse::Modal,
+        store, accepted, step_id, artifact, maximum, usage,
     )?;
     let plan = fullmag_runner::materialize_accepted_fem_eigen_relax_handoff(target, &handoff, &m0)
         .map_err(|error| anyhow::anyhow!(error.to_string()))

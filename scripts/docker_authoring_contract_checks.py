@@ -1149,6 +1149,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                 ('-p', 'fullmag-runner', '--lib', 'fem::eigen_equilibrium_contract::producer_provenance_tests::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'microlab::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'accepted_relax_equilibrium::'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'recovered_modal_publication::tests::'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'results::generation_snapshot_tests::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'sessions::fmr_study::'),
                 ('-p', 'fullmag-application', '--lib', 'fmr_map_'),
                 ('-p', 'fullmag-runtime-control', '--lib', 'process_environment::'),
