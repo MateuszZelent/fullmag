@@ -238,10 +238,19 @@ with fm.remote_engine(
 Wybierz osobny prywatny katalog na każdą próbę. Zawiera parametry modelu,
 identyfikatory i odpowiedzi MicroLaba. Nie przechowuje tokenu sesji.
 Po utracie połączenia użyj ponownie tego samego katalogu i modelu.
-Klient sprawdzi stan zgłoszonej operacji. Po potwierdzeniu końca Solve
+Klient sprawdzi zgodność konta, adresu API i stan zgłoszonej operacji.
+Przed rezerwacją i wysłaniem Solve ponownie sprawdzi ustawienia Remote Engine.
+Ta kontrola w SDK i wysłanie żądania są osobnymi operacjami. Metoda obsługuje
+model przekazany bezpośrednio w Pythonie, bez `workspace_project_id`.
+Po potwierdzeniu końca Solve
 zwolni tę samą próbę zadania i poczeka na potwierdzenie. Przy nieznanym
-wyniku zgłoszenia i braku rekordu po stronie serwera sprawdź kolejkę
-MicroLaba przed rozpoczęciem nowej próby. Limit oczekiwania klienta nie
+wyniku zgłoszenia najpierw sprawdź kolejkę MicroLaba. Jeżeli proces przerwano
+między zapisem identyfikatora i wysłaniem, wznów z `reconcile=True` i tym samym
+katalogiem. Pozwala to ponowić rezerwację po potwierdzonym braku jej rekordu,
+Solve po niedostępności odpowiedzi bramy albo zwolnienie nadal pracującej
+próby. MicroLab weryfikuje tożsamość zgłoszenia i zapobiega powieleniu
+obliczeń przy tych samych identyfikatorach. Nie usuwaj plików z katalogu
+pojedynczej próby. Limit oczekiwania klienta nie
 przerywa pracy na klastrze. Katalog służy do wznowienia obsługi zlecenia,
 nie zawiera stanu magnetyzacji.
 

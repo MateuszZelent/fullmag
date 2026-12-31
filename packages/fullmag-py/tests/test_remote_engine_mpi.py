@@ -8,6 +8,7 @@ import pytest
 
 import fullmag as fm
 from fullmag.client._transport import HttpTransport
+from fullmag.client.errors import ApiError
 from fullmag.live.microlab_pool import MicroLabPoolError, SESSION_HEADER
 
 
@@ -31,6 +32,8 @@ class Queue:
         self.limit = 5
         self.enabled = True
         self.lost = None
+        self.offline = None
+        self.username = "test-user"
         self.change = None
         self.modify = lambda op, reply: None
         self.worker = dict(task_id=17, attempt_id="trial", slurm_job_id="12345",
@@ -39,6 +42,14 @@ class Queue:
     def send(self, body):
         op = body["operation"]
         self.calls.append(op)
+        if self.offline == op:
+            self.offline = None
+            self.unsent = body
+            raise TimeoutError("interrupted before sending")
+        if op == "status_cpu_mpi" and not hasattr(self, "rid"):
+            raise ApiError(404, "microlab_mpi_reservation_not_found", "Missing")
+        if op == "status_cpu_mpi_solve" and not hasattr(self, "solve"):
+            raise ApiError(502, "microlab_queue_error", "No confirmed result")
         if op == "catalog":
             return dict(operation=op, enabled=True, projects=[dict(id=31)], partitions=["standard"],
                         cpu_mpi_box_solve_enabled=self.enabled, cpu_mpi_max_nodes=self.limit)
@@ -84,10 +95,14 @@ class Queue:
 def client(monkeypatch, tmp_path):
     queue = Queue()
 
-    def request(self, method, path, *, headers, json_body):
+    def request(self, method, path, *, headers, json_body=None):
         assert headers == {SESSION_HEADER: "local-handle"}
         if path.endswith("/policy"):
+            queue.policy = json_body
             return SimpleNamespace(json=lambda: {"policy": json_body})
+        if method == "GET" and path.endswith("/state"):
+            return SimpleNamespace(json=lambda: {"policy": queue.policy,
+                "auth_preflight": {"signed_in": True, "username": queue.username}})
         assert (method, path) == ("POST", "/v2/platform/microlab/queue")
         result = queue.send(json_body)
         queue.modify(json_body["operation"], result)
@@ -101,10 +116,10 @@ def client(monkeypatch, tmp_path):
         yield engine, queue, tmp_path / "run"
 
 
-def compute(client, lane="fem", steps=40):
+def compute(client, lane="fem", steps=40, **kwargs):
     engine, _, folder = client
     return engine.compute(problem(lane), engine=lane, steps=steps, result="summary",
-                          checkpoint=folder, poll_interval_s=.01, timeout_s=2)
+                          checkpoint=folder, poll_interval_s=.01, timeout_s=2, **kwargs)
 
 
 @pytest.mark.parametrize("lane", ["fem", "fdm"])
@@ -274,3 +289,79 @@ def test_changed_job_while_waiting_does_not_run(client):
     with pytest.raises(MicroLabPoolError, match="changed"):
         compute(client)
     assert "solve_cpu_mpi" not in queue.calls
+
+
+@pytest.mark.parametrize("op", ["reserve_cpu_mpi", "solve_cpu_mpi", "release_cpu_mpi"])
+def test_reconcile_interruption_before_request(client, op):
+    _, queue, folder = client
+    queue.offline = op
+    with pytest.raises(TimeoutError, match="before sending"):
+        compute(client)
+    if op != "release_cpu_mpi":
+        with pytest.raises(ApiError):
+            compute(client)
+        assert queue.calls.count(op) == 1
+    answer = compute(client, reconcile=True)
+    assert answer["state"] == "succeeded"
+    request = json.loads((folder / "request.json").read_text())
+    assert queue.rid == queue.unsent["request_id"] == request["request_id"]
+    assert queue.solve["solve_id"] == request["solve_id"]
+    if op == "solve_cpu_mpi":
+        assert queue.solve == queue.unsent
+
+
+def test_another_tab_changes_policy_during_plan(client):
+    _, queue, _ = client
+    def change_policy(op, _):
+        if op == "plan_cpu_mpi":
+            queue.policy = dict(queue.policy, default_target="local")
+    queue.modify = change_policy
+    with pytest.raises(MicroLabPoolError, match="changed"):
+        compute(client)
+    assert "reserve_cpu_mpi" not in queue.calls
+
+
+def test_checkpoint_bound_to_microlab_user(client):
+    _, queue, _ = client
+    queue.offline = "reserve_cpu_mpi"
+    with pytest.raises(TimeoutError):
+        compute(client)
+    queue.username = "someone-else"
+    with pytest.raises(MicroLabPoolError):
+        compute(client, reconcile=True)
+    assert queue.calls.count("reserve_cpu_mpi") == 1
+
+
+def test_drift_during_placement_stops_solve_and_keeps_identity(client):
+    engine, queue, folder = client
+    def update(op, _):
+        if op == "status_cpu_mpi":
+            queue.policy = dict(queue.policy, default_target="local")
+    queue.modify = update
+    with pytest.raises(MicroLabPoolError, match="changed"):
+        compute(client)
+    assert not (folder / "submission.json").exists()
+    assert "solve_cpu_mpi" not in queue.calls
+    queue.modify = lambda op, reply: None
+    engine.sync_policy()
+    assert compute(client)["state"] == "succeeded"
+    assert queue.calls.count("reserve_cpu_mpi") == 1
+
+
+def test_reconciliation_does_not_replace_a_missing_confirmed_reservation(client):
+    _, queue, _ = client
+    queue.offline = "status_cpu_mpi"
+    with pytest.raises(TimeoutError):
+        compute(client)
+    del queue.rid
+    with pytest.raises(ApiError):
+        compute(client, reconcile=True)
+    assert queue.calls.count("reserve_cpu_mpi") == 1
+
+
+def test_workspace_policy_cannot_be_used_as_an_unscoped_problem(client):
+    engine, queue, _ = client
+    engine.workspace_project_id = "session-a"
+    with pytest.raises(MicroLabPoolError, match="workspace"):
+        compute(client)
+    assert not queue.calls

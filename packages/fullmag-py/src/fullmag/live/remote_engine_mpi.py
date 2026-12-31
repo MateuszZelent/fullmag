@@ -1,6 +1,7 @@
 """On-demand Remote Engine execution over the authenticated MicroLab queue."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -9,6 +10,8 @@ import tempfile
 import time
 from typing import Any
 from uuid import uuid4
+
+from fullmag.client.errors import ApiError
 
 from .microlab_cpu_mpi import _canonical, _checked_reservation, _plan
 from .microlab_mpi_solve import _fits_partition, _layout, _lower, _reply, _uuid
@@ -72,6 +75,8 @@ def _intent(client, problem, engine, steps, result):
     if not allocation or not policy:
         raise MicroLabPoolError("Configure CPU MPI and sync_policy before Compute.")
     defaults = policy["pcss_defaults"]
+    if client.workspace_project_id or policy.get("stage_override_session_id"):
+        raise MicroLabPoolError("Use run_current_study for a workspace session.")
     if (client.routing.resolve("run") != "pcss_per_compute" or client.routing.stage_overrides
             or policy.get("stage_kind_routes", {}).get("run", policy.get("default_target")) != "pcss_per_compute"
             or policy.get("stage_overrides") or client.output_directory or client._active_reservation):
@@ -109,7 +114,20 @@ def _preflight(send, spec, plan):
         raise MicroLabPoolError("MicroLab returned an incompatible CPU MPI plan.")
 
 
-def compute(client, problem, engine, steps, result, folder, timeout_s, interval) -> dict[str, Any]:
+def _owner(client, *, check_policy):
+    state = client.state()
+    auth = state.get("auth_preflight") or {}
+    user = auth.get("username")
+    if auth.get("signed_in") is not True or not isinstance(user, str) or not user:
+        raise MicroLabPoolError("Sign in to MicroLab before computing.")
+    if check_policy and _canonical(state.get("policy")) != _canonical(client._synced_policy):
+        raise MicroLabPoolError("Remote Engine policy changed. Review the current settings.")
+    return hashlib.sha256(_canonical([client._require_transport().base_url, user])).hexdigest()
+
+
+def compute(client, problem, engine, steps, result, folder, timeout_s, interval, reconcile) -> dict[str, Any]:
+    if type(reconcile) is not bool:
+        raise ValueError("reconcile must be true or false.")
     if any(type(n) not in (int, float) or not math.isfinite(n) or n <= 0 for n in (timeout_s, interval)):
         raise ValueError("Provide positive finite polling and timeout intervals.")
     deadline = time.monotonic() + timeout_s
@@ -136,7 +154,10 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval)
         if any(ledger.path.iterdir()):
             raise MicroLabPoolError("Missing request in a nonempty MPI checkpoint.")
         _preflight(send, spec, plan)
-        request = dict(intent=intent, request_id=str(uuid4()), solve_id=str(uuid4()))
+        if reconcile:
+            raise MicroLabPoolError("Reconciliation requires an existing checkpoint.")
+        request = dict(intent=intent, request_id=str(uuid4()), solve_id=str(uuid4()),
+                       owner=_owner(client, check_policy=True))
         first = ledger.claim("request.json", request)
         if not first:
             request = ledger.read("request.json")
@@ -144,6 +165,13 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval)
             or not _uuid(request.get("request_id")) or not _uuid(request.get("solve_id"))):
         raise MicroLabPoolError("This checkpoint belongs to a different or invalid MPI request.")
     rid = request["request_id"]
+
+    def authorize():
+        if request.get("owner") != _owner(client, check_policy=True):
+            raise MicroLabPoolError("The MicroLab account or local API changed.")
+
+    if not first and request.get("owner") != _owner(client, check_policy=False):
+        raise MicroLabPoolError("The MicroLab account or local API changed.")
 
     def reservation(op, *, saved=None, **extra):
         body = dict(operation=op, request_id=rid, **extra)
@@ -153,14 +181,27 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval)
             raise MicroLabPoolError("The reservation differs from the requested MPI allocation.")
         return receipt
 
-    if first:
+    def reserve():
         lease = reservation("reserve_cpu_mpi", spec=spec, duration_minutes=intent["duration_minutes"])
         ledger.claim("reservation.json", lease)
-    placement = _placement(ledger, reservation, pause)
+
+    if first:
+        reserve()
+    try:
+        placement = _placement(ledger, reservation, pause)
+    except ApiError as error:
+        if (not reconcile or first or error.status != 404 or error.code != "microlab_mpi_reservation_not_found"
+                or any(ledger.read(name) is not None for name in ("reservation.json", "job.json", "placement.json",
+                                                                 "submission.json", "result.json"))):
+            raise
+        _preflight(send, spec, plan)
+        authorize()
+        reserve()
+        placement = _placement(ledger, reservation, pause)
     task = placement["reservations"][0]
     identity, nodes, ranks = _layout(rid, task, request["solve_id"], placement)
-    answer = _solve(ledger, send, pause, identity, nodes, ranks, intent["model"])
-    _release(ledger, reservation, pause, task)
+    answer = _solve(ledger, send, pause, identity, nodes, ranks, intent["model"], authorize, reconcile)
+    _release(ledger, reservation, pause, task, reconcile)
     return answer
 
 
@@ -211,12 +252,15 @@ def _placement(ledger, reservation, pause):
     return placement
 
 
-def _solve(ledger, send, pause, identity, nodes, ranks, model):
+def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconcile):
     saved = ledger.read("result.json")
     releasing = ledger.read("release-request.json") is not None
     if saved is None and (releasing or ledger.read("released.json") is not None):
         raise MicroLabPoolError("Missing terminal MPI result.")
-    submit = saved is None and ledger.claim("submission.json", identity)
+    submit = False
+    if saved is None and ledger.read("submission.json") is None:
+        authorize()
+        submit = ledger.claim("submission.json", identity)
     if _canonical(ledger.read("submission.json")) != _canonical(identity):
         raise MicroLabPoolError("Cannot verify the original MPI submission.")
     if saved is not None:
@@ -224,7 +268,7 @@ def _solve(ledger, send, pause, identity, nodes, ranks, model):
         if op not in ("solve_cpu_mpi", "status_cpu_mpi_solve") or saved.get("state") == "running":
             raise MicroLabPoolError("Unexpected MPI result operation or state.")
         _reply(saved, dict(operation=op, model=model, **identity), nodes, ranks)
-        if releasing:
+        if releasing and (not reconcile or ledger.read("released.json") is not None):
             return saved  # The only remaining operation is a read of reservation status.
     while True:
         op = "solve_cpu_mpi" if submit else "status_cpu_mpi_solve"
@@ -232,7 +276,18 @@ def _solve(ledger, send, pause, identity, nodes, ranks, model):
         if submit:
             body["model"] = model
         # The status request omits the model. Still check solver, steps and end time.
-        answer = _reply(send(body), dict(body, model=model), nodes, ranks)
+        try:
+            received = send(body)
+        except ApiError as error:
+            if (not reconcile or submit or saved is not None or error.status != 502
+                    or error.code != "microlab_queue_error"):
+                raise
+            # Only explicit reconciliation may replay an identical, fenced Solve.
+            authorize()
+            submit, reconcile = True, False
+            continue
+        reconcile = False
+        answer = _reply(received, dict(body, model=model), nodes, ranks)
         if answer["state"] != "running":
             break
         submit = False
@@ -247,7 +302,7 @@ def _solve(ledger, send, pause, identity, nodes, ranks, model):
     return answer
 
 
-def _release(ledger, reservation, pause, task):
+def _release(ledger, reservation, pause, task, reconcile):
     release = dict(task_id=task["task_id"], expected_attempt_id=task["attempt_id"],
                    expected_slurm_job_id=task["slurm_job_id"])
     done = ledger.read("released.json")
@@ -259,6 +314,10 @@ def _release(ledger, reservation, pause, task):
         current = reservation("release_cpu_mpi", **release)
     else:
         current = reservation("status_cpu_mpi")
+        if (reconcile and _canonical(ledger.read("release-request.json")) == _canonical(release)
+                and current["reservations"][0]["status"] == "RUNNING"):
+            _same_worker(task, current["reservations"][0])
+            current = reservation("release_cpu_mpi", **release)
     if _canonical(ledger.read("release-request.json")) != _canonical(release):
         raise MicroLabPoolError("The MPI release refers to a different attempt.")
     while True:
