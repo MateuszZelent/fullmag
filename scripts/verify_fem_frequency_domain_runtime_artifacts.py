@@ -3188,6 +3188,14 @@ def require_periodic_airbox_cpu_demag_solved_boundary(
     expected_execution_lane: str = "production_cpu",
     require_frequency_point_artifacts: bool = True,
 ) -> None:
+    progress = load_json(root / "response/progress.v1.json")
+    iteration_budget = require_positive_integer(
+        progress.get("native_max_iterations_for_frequency"),
+        "progress.native_max_iterations_for_frequency",
+    )
+    frequency_count = require_positive_integer(
+        progress.get("total_frequency_points"), "progress.total_frequency_points"
+    )
     manifest_diagnostics = manifest.get("diagnostics")
     if not isinstance(manifest_diagnostics, dict):
         raise SystemExit(
@@ -3655,19 +3663,36 @@ def require_periodic_airbox_cpu_demag_solved_boundary(
                 "invalid frequency-domain runtime artifacts:\n"
                 f"{source_name}.gmres_relative_residual_history must contain at least initial and final residuals"
             )
-        max_iterations = require_positive_integer(
+        # The maximum is measured across solved frequencies. The restart
+        # dimension is configured against the iteration budget.
+        max_iterations = require_non_negative_integer(
             source.get("max_iterations_for_frequency"),
             f"{source_name}.max_iterations_for_frequency",
         )
+        total_iterations = require_non_negative_integer(
+            source.get("total_iteration_count"), f"{source_name}.total_iteration_count"
+        )
+        if not max_iterations <= total_iterations <= max_iterations * frequency_count:
+            raise SystemExit(
+                "invalid frequency-domain runtime artifacts:\n"
+                f"{source_name}.total_iteration_count is inconsistent with "
+                f"{source_name}.max_iterations_for_frequency and frequency count"
+            )
+        if max_iterations > iteration_budget:
+            raise SystemExit(
+                "invalid frequency-domain runtime artifacts:\n"
+                f"{source_name}.max_iterations_for_frequency must be <= "
+                "progress.native_max_iterations_for_frequency"
+            )
         restart_iterations = require_positive_integer(
             source.get("restart_iterations_for_frequency"),
             f"{source_name}.restart_iterations_for_frequency",
         )
-        if restart_iterations > max_iterations:
+        if restart_iterations > iteration_budget:
             raise SystemExit(
                 "invalid frequency-domain runtime artifacts:\n"
                 f"{source_name}.restart_iterations_for_frequency must be <= "
-                f"{source_name}.max_iterations_for_frequency"
+                "progress.native_max_iterations_for_frequency"
             )
         require_equal(
             source.get("coupled_residual_partition_status"),
@@ -4886,9 +4911,13 @@ def main() -> int:
             total_frequency_points,
             "manifest.requested_execution.frequency_count",
         )
-        max_iterations = require_positive_integer(
+        max_iterations = require_non_negative_integer(
             diagnostics.get("max_iterations_for_frequency"),
             "diagnostics.max_iterations_for_frequency",
+        )
+        iteration_budget = require_positive_integer(
+            progress.get("native_max_iterations_for_frequency"),
+            "progress.native_max_iterations_for_frequency",
         )
         require_positive_integer(
             diagnostics.get("progress_interval_iterations"),
@@ -4898,7 +4927,19 @@ def main() -> int:
             diagnostics.get("total_iteration_count"),
             "diagnostics.total_iteration_count",
         )
-        if total_iterations < max_iterations:
+        if not max_iterations <= total_iterations <= max_iterations * total_frequency_points:
+            raise SystemExit(
+                "invalid frequency-domain runtime artifacts:\n"
+                "diagnostics.total_iteration_count is inconsistent with "
+                "diagnostics.max_iterations_for_frequency and frequency count"
+            )
+        if max_iterations > iteration_budget:
+            raise SystemExit(
+                "invalid frequency-domain runtime artifacts:\n"
+                "diagnostics.max_iterations_for_frequency must be <= "
+                "progress.native_max_iterations_for_frequency"
+            )
+        if max_iterations < iteration_budget or diagnostics.get("stagnation_detected") is True:
             require_equal(
                 diagnostics.get("stop_reason"),
                 "stagnated",
@@ -4909,10 +4950,13 @@ def main() -> int:
                 True,
                 "diagnostics.stagnation_detected",
             )
+            stagnation_iteration = require_positive_integer(
+                diagnostics.get("stagnation_iteration"), "diagnostics.stagnation_iteration"
+            )
             require_equal(
-                diagnostics.get("stagnation_iteration"),
-                total_iterations,
-                "diagnostics.stagnation_iteration",
+                stagnation_iteration,
+                progress.get("native_iteration_count"),
+                "diagnostics.stagnation_iteration vs progress.native_iteration_count",
             )
             stagnation_ratio = require_positive_finite_number(
                 diagnostics.get("stagnation_relative_residual_ratio"),
@@ -4949,22 +4993,14 @@ def main() -> int:
             progress.get("native_iteration_count"),
             "progress.native_iteration_count",
         )
-        require_equal(
-            native_iteration_count,
-            total_iterations,
-            "progress.native_iteration_count",
-        )
-        require_equal(
-            progress.get("native_max_iterations_for_frequency"),
-            max_iterations,
-            "progress.native_max_iterations_for_frequency",
-        )
-        require_equal(
-            progress_json.get("native_max_iterations_for_frequency"),
-            max_iterations,
-            "progress.progress_json.native_max_iterations_for_frequency",
-        )
-        expected_fraction = float(total_iterations) / float(max_iterations)
+        if native_iteration_count > max_iterations:
+            raise SystemExit(
+                "invalid frequency-domain runtime artifacts:\n"
+                "progress.native_iteration_count must be <= diagnostics.max_iterations_for_frequency"
+            )
+        if total_frequency_points == 1:
+            require_equal(native_iteration_count, total_iterations, "progress.native_iteration_count")
+        expected_fraction = float(native_iteration_count) / float(iteration_budget)
         require_equal(
             progress.get("native_current_frequency_solve_fraction"),
             expected_fraction,
@@ -5960,15 +5996,20 @@ def main() -> int:
             expected_demag_mode=expected_progress_demag_mode(manifest),
             expected_converged=True,
         )
-        max_iterations = require_positive_integer(
+        max_iterations = require_non_negative_integer(
             diagnostics.get("max_iterations_for_frequency"),
             "diagnostics.max_iterations_for_frequency",
         )
-        require_equal(
-            max_iterations,
+        iteration_budget = require_positive_integer(
             progress.get("native_max_iterations_for_frequency"),
-            "diagnostics.max_iterations_for_frequency vs progress.native_max_iterations_for_frequency",
+            "progress.native_max_iterations_for_frequency",
         )
+        if max_iterations > iteration_budget:
+            raise SystemExit(
+                "invalid frequency-domain runtime artifacts:\n"
+                "diagnostics.max_iterations_for_frequency must be <= "
+                "progress.native_max_iterations_for_frequency"
+            )
         total_iterations = require_positive_integer(
             diagnostics.get("total_iteration_count"),
             "diagnostics.total_iteration_count",
@@ -5977,16 +6018,11 @@ def main() -> int:
             progress.get("native_iteration_count"),
             "progress.native_iteration_count",
         )
-        if total_iterations < native_iteration_count:
+        if native_iteration_count > max_iterations:
             raise SystemExit(
                 "invalid frequency-domain runtime artifacts:\n"
-                "diagnostics.total_iteration_count must be >= progress.native_iteration_count"
+                "progress.native_iteration_count must be <= diagnostics.max_iterations_for_frequency"
             )
-        require_equal(
-            progress_json.get("native_max_iterations_for_frequency"),
-            max_iterations,
-            "progress.progress_json.native_max_iterations_for_frequency vs diagnostics.max_iterations_for_frequency",
-        )
         require_periodic_airbox_cpu_demag_solved_boundary(
             root,
             diagnostics=diagnostics,

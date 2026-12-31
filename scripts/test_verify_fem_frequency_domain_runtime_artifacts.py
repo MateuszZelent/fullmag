@@ -1521,7 +1521,7 @@ def write_periodic_airbox_cpu_demag_solved_fixture(
             "demag_solver_max_iterations": 1000,
             "gmres_relative_residual_history": [1.0, 0.5],
             "total_iteration_count": 4,
-            "max_iterations_for_frequency": 8,
+            "max_iterations_for_frequency": 4,
             "restart_iterations_for_frequency": 8,
             "progress_interval_iterations": 2,
             "last_tracked_relative_residual_l2_norm": 0.5,
@@ -1630,7 +1630,7 @@ def write_periodic_airbox_cpu_demag_solved_fixture(
             "demag_solver_max_iterations": 1000,
             "gmres_relative_residual_history": [1.0, 0.5],
             "total_iteration_count": 4,
-            "max_iterations_for_frequency": 8,
+            "max_iterations_for_frequency": 4,
             "restart_iterations_for_frequency": 8,
             "progress_interval_iterations": 2,
             "last_tracked_relative_residual_l2_norm": 0.5,
@@ -1893,7 +1893,7 @@ def convert_solve_error_fixture_to_stagnated_early_stop(root: Path) -> None:
     diagnostics.update(
         {
             "total_iteration_count": 256,
-            "max_iterations_for_frequency": 8192,
+            "max_iterations_for_frequency": 256,
             "restart_iterations_for_frequency": 512,
             "progress_interval_iterations": 64,
             "gmres_relative_residual_history": [1.0, 0.96, 0.95],
@@ -3703,6 +3703,20 @@ def test_validator_accepts_stagnated_periodic_airbox_solve_error_before_max_iter
     )
 
     assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_validator_rejects_stagnation_at_a_different_iteration(tmp_path: Path) -> None:
+    write_periodic_airbox_cpu_demag_solve_error_fixture(tmp_path)
+    convert_solve_error_fixture_to_stagnated_early_stop(tmp_path)
+    update_periodic_iteration_statistics(tmp_path, stagnation_iteration=255)
+    result = run_validator(
+        tmp_path,
+        require_periodic_airbox_cpu_demag_solved=True,
+        require_frozen_magnetic_submesh=True,
+        allow_solve_error=True,
+    )
+    assert result.returncode != 0
+    assert "diagnostics.stagnation_iteration" in (result.stderr + result.stdout)
 
 
 def test_validator_accepts_bounded_periodic_airbox_schur_solve_error_bundle(
@@ -5933,3 +5947,49 @@ def test_validator_rejects_flattened_response_zarr_shape(tmp_path: Path) -> None
 
     assert result.returncode != 0
     assert "zarr_shape" in (result.stderr + result.stdout)
+
+
+def update_periodic_iteration_statistics(root: Path, **statistics: int) -> None:
+    for relative_path in (
+        "response/diagnostics/solver.v1.json",
+        "response/diagnostics.v1.json",
+    ):
+        path = root / relative_path
+        diagnostics = json.loads(path.read_text())
+        diagnostics.update(statistics)
+        path.write_text(json.dumps(diagnostics))
+    path = root / "frequency_domain/manifest.v1.json"
+    manifest = json.loads(path.read_text())
+    manifest["diagnostics"].update(statistics)
+    path.write_text(json.dumps(manifest))
+
+
+def test_validator_tracks_measured_iterations_separately_from_budget(tmp_path: Path) -> None:
+    write_periodic_airbox_cpu_demag_solved_fixture(tmp_path, frequency_point_count=2)
+    # Two solves take four and three iterations. The configured restart and
+    # budget remain eight, independently of the observed maximum.
+    update_periodic_iteration_statistics(
+        tmp_path, total_iteration_count=7, max_iterations_for_frequency=4
+    )
+    result = run_validator(tmp_path, require_periodic_airbox_cpu_demag_solved=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_validator_rejects_impossible_iteration_statistics(tmp_path: Path) -> None:
+    write_periodic_airbox_cpu_demag_solved_fixture(tmp_path, frequency_point_count=2)
+    update_periodic_iteration_statistics(
+        tmp_path, total_iteration_count=9, max_iterations_for_frequency=4
+    )
+    result = run_validator(tmp_path, require_periodic_airbox_cpu_demag_solved=True)
+    assert result.returncode != 0
+    assert "total_iteration_count is inconsistent" in result.stderr + result.stdout
+
+
+def test_validator_rejects_measured_iterations_above_budget(tmp_path: Path) -> None:
+    write_periodic_airbox_cpu_demag_solved_fixture(tmp_path)
+    update_periodic_iteration_statistics(
+        tmp_path, total_iteration_count=9, max_iterations_for_frequency=9
+    )
+    result = run_validator(tmp_path, require_periodic_airbox_cpu_demag_solved=True)
+    assert result.returncode != 0
+    assert "max_iterations_for_frequency must be <= " in result.stderr + result.stdout
