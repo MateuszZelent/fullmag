@@ -3,8 +3,9 @@
 use super::*;
 use std::io::Read;
 
-const UNKNOWN: &str =
-    "The runner could not confirm this step. Resume to check the original request.";
+mod poll;
+
+const UNKNOWN: &str = "MicroLab could not confirm the status of the original request.";
 const CANCELLED: &str = "Stop requested for this step.";
 const CONFLICT: &str =
     "MicroLab returned a different runner, session, input or delivery. Nothing was acknowledged.";
@@ -58,19 +59,24 @@ async fn step_status(
     client: &Client<'_>,
     binding: &Binding,
     pending: &Pending,
-) -> Result<Value, String> {
+) -> Result<Value, poll::ReadError> {
     let mut offset = 0;
     loop {
         let detail = client
-            .get(&format!("/{}?offset={offset}&limit=128", binding.runner_id))
+            .json(
+                &format!("/{}?offset={offset}&limit=128", binding.runner_id),
+                None,
+            )
             .await?;
         if detail["task_id"] != binding.task_id
             || detail["sif_sha256"] != binding.sif_sha256
             || uuid(&detail["runner_id"])? != binding.runner_id
         {
-            return Err(CONFLICT.into());
+            return Err(CONFLICT.to_owned().into());
         }
-        let rows = detail["steps"].as_array().ok_or(CONFLICT)?;
+        let rows = detail["steps"]
+            .as_array()
+            .ok_or_else(|| CONFLICT.to_owned())?;
         if let Some(row) = rows.iter().find(|row| {
             row["run_id"] == pending.input["run_id"]
                 && row["step_id"] == pending.input["step_id"]
@@ -83,7 +89,7 @@ async fn step_status(
             .as_u64()
             .filter(|next| *next > offset && *next <= 1_000_000)
         else {
-            return Err(UNKNOWN.into());
+            return Err(poll::ReadError::missing());
         };
         offset = next;
     }
@@ -493,23 +499,15 @@ impl HybridEngineCoordinator {
         submit(&client, entry, binding, &mut pending).await?;
         let eid = check_execution(pending.receipt.as_ref().ok_or(CONFLICT)?, &pending, binding)?;
         let mut uploaded = false;
-        let mut failures = 0;
+        let mut delay = Duration::ZERO;
         loop {
-            if is_run_cancelled(entry) {
-                return Err(CANCELLED.into());
-            }
-            let step = match step_status(&client, binding, &pending).await {
-                Ok(step) => {
-                    failures = 0;
-                    step
-                }
-                Err(error) if failures >= 3 || error == CONFLICT => return Err(error),
-                Err(_) => {
-                    failures += 1;
-                    tokio::time::sleep(Duration::from_secs(failures * 2)).await;
-                    continue;
-                }
-            };
+            let step = poll::observe(
+                &entry.notify,
+                || is_run_cancelled(entry),
+                delay,
+                || step_status(&client, binding, &pending),
+            )
+            .await?;
             let state = step["state"].as_str().ok_or(CONFLICT)?;
             show_progress(entry, stage.stage_index, binding.task_id, state);
             match state {
@@ -578,11 +576,7 @@ impl HybridEngineCoordinator {
                 }
                 _ => return Err(UNKNOWN.into()),
             }
-            let delay = if state == "ready" { 3 } else { 2 };
-            tokio::select! {
-                _=tokio::time::sleep(Duration::from_secs(delay))=>{},
-                _=entry.notify.notified()=>{},
-            }
+            delay = poll::interval(state);
         }
     }
 
@@ -602,7 +596,9 @@ impl HybridEngineCoordinator {
         };
         let binding = &run.binding;
         for _ in 0..15 {
-            let step = step_status(&client, binding, &pending).await?;
+            let step = step_status(&client, binding, &pending)
+                .await
+                .map_err(|error| error.message)?;
             match step["state"].as_str() {
                 Some(
                     "failed" | "cancelled" | "needs_reassignment" | "expired" | "revoked" | "lost",

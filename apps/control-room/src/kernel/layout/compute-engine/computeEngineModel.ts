@@ -3,6 +3,7 @@ import type {
   ComputeStageRoutingCatalog,
   EngineTarget,
   HandoffDirection,
+  HybridRunSummary,
   LocalExecutionLane,
   MicroLabPoolPartition,
   MicroLabRequestedDevice,
@@ -528,12 +529,20 @@ export function formatEngineTargetShort(target: EngineTarget): string {
     case "local":
       return "Local";
     case "pcss_reserved":
-      return "PCSS Reserved";
+      return "MicroLab Reserved";
     case "pcss_per_compute":
-      return "PCSS Queue";
+      return "MicroLab Queue";
     case "pcss_runner":
-      return "Shared PCSS runner";
+      return "Shared MicroLab runner";
   }
+}
+
+// A failed local observation can leave a remote execution or its results pending.
+export function unconfirmedRunLabel(run: Pick<HybridRunSummary, "status" | "recovery">) {
+  if (run.status !== "failed") return null;
+  if (run.recovery === "confirm_stop") return "Stop unconfirmed";
+  if (run.recovery === "resume_or_stop") return "Status unconfirmed";
+  return null;
 }
 
 export function summarizeActiveComputeChip(
@@ -559,18 +568,18 @@ export function summarizeActiveComputeChip(
     };
   }
   if (!signedIn) {
-    return { label: "PCSS · Sign in", tone: "warn" };
+    return { label: "MicroLab · Sign in", tone: "warn" };
   }
   if (localCount > 0) {
     return {
       label: activeReservationLabel ? `Hybrid · ${activeReservationLabel}`
-        : usesSharedRunner ? "Hybrid · Shared runner" : "Hybrid · PCSS",
+        : usesSharedRunner ? "Hybrid · Shared runner" : "Hybrid · MicroLab",
       tone: "hybrid",
     };
   }
   return {
-    label: activeReservationLabel ? `PCSS · ${activeReservationLabel}`
-      : usesSharedRunner ? "PCSS · Shared runner" : "PCSS Queue",
+    label: activeReservationLabel ? `MicroLab · ${activeReservationLabel}`
+      : usesSharedRunner ? "MicroLab · Shared runner" : "MicroLab Queue",
     tone: "remote",
   };
 }

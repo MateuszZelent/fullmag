@@ -10,7 +10,7 @@ import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus"
 import { useIsRemoteBackend } from "@/kernel/runtime/useRuntimeContext";
 
 import { matchesAllocation } from "./allocationRules";
-import { extractActiveSweepLoopFromScene, forSession, summarizeActiveComputeChip } from "./computeEngineModel";
+import { extractActiveSweepLoopFromScene, forSession, summarizeActiveComputeChip, unconfirmedRunLabel } from "./computeEngineModel";
 
 export interface ComputeEngineStatusChipProps {
   readonly onOpen: () => void;
@@ -34,15 +34,15 @@ function chipState(engine: ReturnType<typeof useRemoteEngine>, sessionId?: strin
   if (engine.error) return { label: "Engine unavailable", tone: "warn" };
   if (!engine.state) return { label: "Compute Engine", tone: "local" };
   if (sessionId && engine.state.locked_sessions?.includes(sessionId)) {
-    return { label: "PCSS · Check account", tone: "warn" };
+    return { label: "MicroLab · Check account", tone: "warn" };
   }
   const run = engine.runs.find(r => r.workspace_project_id === sessionId);
-  if (run?.status === "failed") return { label: "Run failed", tone: "warn" };
+  if (run?.status === "failed") return { label: unconfirmedRunLabel(run) ?? "Run failed", tone: "warn" };
   if (run?.status === "cancelling") return { label: "Stopping…", tone: "remote" };
   if (run && isEngineRunActive(run.status)) {
     if (run.current_stage_status === "syncing") return { label: "Transferring files", tone: "remote" };
     if (run.current_stage_status === "provisioning") {
-      return { label: run.runner_id ? "Runner · Queued" : "Waiting for PCSS", tone: "remote" };
+      return { label: run.runner_id ? "Runner · Queued" : "Waiting for MicroLab", tone: "remote" };
     }
     if (run.runner_id && run.current_stage_status === "pending") return { label: "Preparing study", tone: "remote" };
     return { label: "Computing · " + run.completed_stages + "/" + run.total_stages, tone: "remote" };

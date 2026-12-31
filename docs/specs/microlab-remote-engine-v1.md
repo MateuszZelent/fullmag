@@ -399,6 +399,28 @@ treść i zachowuje status HTTP. Przy zgłaszaniu etapu kody 400, 413 i 422
 oznaczają odmowę przyjęcia. Brak odpowiedzi albo nieczytelne potwierdzenie
 sukcesu nadal wymagają sprawdzenia zadania przed kolejnym Compute.
 
+Podczas obliczeń (`running`) Fullmag sprawdza stan przyjętego zadania co 12 s.
+Po utracie połączenia lub błędzie HTTP 408, 429 albo 5xx bez szczegółowego
+kodu runnera ponawia wyłącznie odczyt. Czeka kolejno 5, 10, 20, 40 i 60 s,
+przy łącznym limicie 180 s na odczyt z powtórzeniami. Jeśli zadanie z
+potwierdzeniem jeszcze nie pojawiło się w kolejce, sprawdza je ponownie po
+2, 4 i 6 s. Stop przerywa oczekiwanie. Błąd logowania, niezgodność danych
+zadania lub nieczytelna odpowiedź przerywają odczyt bez ponowień.
+
+**Status unconfirmed** oznacza, że zadanie lub odbiór wyników nadal wymaga
+potwierdzenia. Wybierz **Resume**, aby sprawdzić to samo zgłoszenie.
+**Stop unconfirmed** wymaga sprawdzenia zatrzymania przez **Retry stop**.
+W obu przypadkach nowe Compute pozostaje zablokowane. **Run failed** oznacza
+błąd bez oczekującego potwierdzenia. Licznik w Compute Engine pokazuje liczbę
+ukończonych odcinków. Relaksacja i odpowiedź częstotliwościowa mogą tworzyć
+jeden odcinek. Samo 0/1 nie wskazuje etapu obliczeń.
+
+Jeśli w trakcie pracy panel dostanie anonimowy stan z zablokowaną sesją
+i nadal ma lokalny identyfikator logowania, ukrywa dane konta i sprawdza
+stan jeszcze dwukrotnie co 15 s. Wylogowanie przerywa sprawdzanie.
+Po potwierdzonym błędzie na runnerze bez oczekujących wyników panel
+nie proponuje wznowienia ani zatrzymania zakończonego zadania.
+
 W trybie **Hybrid** pierwszy odcinek kontynuacji musi trafić na wybrany
 runner. Etapy zdalne korzystają z jednego przydziału. Wejście stanowi
 utrwalony opis sceny w trybie `strict` do 2 MiB. Całe badanie może obejmować
