@@ -21,6 +21,23 @@ pub(crate) fn check_outputs(
     use fullmag_ir::{AutosaveFormatIR, OutputIR};
     let sampling = problem.study.sampling();
     let policy = sampling.stage_autosave.as_ref();
+    let tracks_vortex = problem
+        .problem_meta
+        .runtime_metadata
+        .contains_key("vortex_diagnostics")
+        || policy.and_then(|p| p.table.as_ref()).is_some_and(|table| {
+            table
+                .quantities
+                .iter()
+                .any(|quantity| quantity.starts_with("vortex_core_"))
+        });
+    if tracks_vortex {
+        return Err(RunError {
+            message: "script continuation does not restore the vortex core tracker. \
+                      Remove the vortex diagnostics or use a new result."
+                .into(),
+        });
+    }
     let has_m = policy.is_some_and(|p| p.fields.iter().any(|field| field.quantity == "m"));
     if sampling.table_autosave.is_some()
         || policy.is_some_and(|p| {

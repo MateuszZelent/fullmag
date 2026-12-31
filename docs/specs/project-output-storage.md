@@ -107,14 +107,20 @@ study.storage(data_format="zarr", existing_output="continue")
 
 The native CLI also accepts `--headless --existing-output continue`. In Docker
 DEV, use a single rank and pass a stable `--output-dir` on the writable result
-mount. The `--output-group` option reserves a fresh directory and sets
-`--existing-output error`. The UI, the Python execution helper and
+mount. Do not combine it with `--output-group`. That option reserves a fresh
+directory for each launch and sets `--existing-output error`. A launch with
+more than one MPI process is refused. The UI, the Python execution helper and
 `--checkpoint-only` do not start a continuation.
+
+The inputs that must not change include the shared mesh or geometry and the
+values in the `--initial-magnetization-state` file.
 
 Use one P1 FP64 LLG time stage with physical-time Zarr tables or magnetization
 fields. LLB does not support continuation. A completed uncoupled FEM
-relaxation can precede the LLG stage. Use separate targets for the two
-stages. See [the state and solver limits](../physics/interactive-observation-and-restart-semantics.md).
+relaxation without currents can precede the LLG stage. It must use P1
+magnetization and any method except `tangent_newton`. Use separate targets for the
+two stages. Both stages save to `results` if the script names no target, and the
+CLI refuses that before the first stage starts. Vortex diagnostics cannot resume. See [the state and solver limits](../physics/interactive-observation-and-restart-semantics.md).
 
 The runner saves the first nonterminal accepted step and then checks for
 a new checkpoint every 60 seconds of wall time. A managed stop request

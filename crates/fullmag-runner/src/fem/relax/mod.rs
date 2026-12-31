@@ -122,6 +122,8 @@ fn supports_recovery(plan: &FemPlanIR, outputs: &[OutputIR], script: bool) -> bo
     });
 
     plan.precision == fullmag_ir::ExecutionPrecision::Double
+        // The checkpoint stores one magnetization vector per mesh node.
+        && plan.fe_order == 1
         && plan.llb.is_none()
         && (fixed || adaptive)
         && supported_relaxation
@@ -180,6 +182,7 @@ mod step_recovery_tests {
 
     fn fixed_llg_plan() -> FemPlanIR {
         let mut plan = FemPlanIR::default();
+        plan.fe_order = 1;
         plan.precision = ExecutionPrecision::Double;
         plan.integrator = Some(IntegratorChoice::Heun);
         plan.fixed_timestep = Some(1.0e-15);
@@ -236,6 +239,10 @@ mod step_recovery_tests {
         let mut demag = fixed_llg_plan();
         demag.enable_demag = true;
         assert!(!supports_step_recovery(&demag, &[]));
+
+        let mut second_order = fixed_llg_plan();
+        second_order.fe_order = 2;
+        assert!(!supports_step_recovery(&second_order, &[]));
 
         let mut dynamic_field = fixed_llg_plan();
         dynamic_field.oersted_time_dep_freq = 1.0e9;

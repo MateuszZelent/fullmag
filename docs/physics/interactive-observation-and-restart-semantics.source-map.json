@@ -10,7 +10,7 @@
     {"id": "eq-observation-functional", "symbols": ["q_i", "F_i", "m", "t", "P", "Pi", "D", "C_i"], "sources": ["planned-observation-functional"]},
     {"id": "eq-accepted-state-id", "symbols": ["I_acc", "R", "U", "n", "t", "dt", "d_Gamma", "d_S", "d_D", "d_Pi", "Gamma"], "sources": ["planned-accepted-state"]},
     {"id": "eq-quantity-availability", "symbols": ["A", "Q"], "sources": ["planned-quantity-availability"]},
-    {"id": "eq-resume-trajectory", "symbols": ["S_n", "K_n", "Phi"], "sources": ["planned-resume-trajectory", "script-policy", "script-attempt", "script-prefix", "script-gate", "script-llg", "script-native", "script-controller", "script-thermal", "script-thermal-gpu"]}
+    {"id": "eq-resume-trajectory", "symbols": ["S_n", "K_n", "Phi"], "sources": ["planned-resume-trajectory", "script-policy", "script-attempt", "script-prefix", "script-gate", "script-llg", "script-native", "script-poisson", "script-poisson-record", "script-controller", "script-thermal", "script-thermal-gpu"]}
   ],
   "symbols": [
     {"id": "q_i", "latex": "q_i", "meaning": "kanoniczne pole albo skalar o identyfikatorze $i$", "si_unit": "\\text{quantity-dependent}"},

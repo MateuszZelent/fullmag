@@ -1,7 +1,7 @@
 //! Headless FEM scripts own an independent sequence of attempts. An accepted
 //! worker keeps its own lease, admission proof and checkpoint selection.
 use anyhow::{bail, ensure, Context, Result};
-use fullmag_application::script_stage_contract::ScriptExecutionConfig;
+use fullmag_application::script_stage_contract::{ResolvedScriptStage, ScriptExecutionConfig};
 use fullmag_ir::{ExistingOutputIR, OutputStorageIR, ProblemIR, StudyIR};
 use fullmag_runner::project_storage::{
     ensure_no_reparse_ancestors, preflight_project_storage, ProjectStorageLease,
@@ -15,6 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 mod relaxation;
+pub(super) use relaxation::check_relaxation;
 #[cfg(test)]
 mod tests;
 
@@ -52,47 +53,85 @@ fn problem_hash(problem: &ProblemIR) -> Result<String> {
     Ok(fullmag_session::canonical_json_sha256(&value))
 }
 
-impl Request {
-    pub(super) fn from_script(config: &ScriptExecutionConfig) -> Result<Self> {
-        let inputs = if config.stages.is_empty() {
-            vec![(&config.ir, config.default_until_seconds)]
-        } else {
+fn hash_part(hash: &mut Sha256, label: &str, digest: &str) {
+    hash.update(label.as_bytes());
+    hash.update([0]);
+    hash.update(digest.as_bytes());
+}
+
+fn value_hash(value: &impl Serialize) -> Result<String> {
+    Ok(fullmag_session::canonical_json_sha256(
+        &serde_json::to_value(value)?,
+    ))
+}
+
+/// Check the stages that will run, with the default output target filled in.
+fn check_stages(stages: &[ResolvedScriptStage]) -> Result<()> {
+    ensure!(
+        stages.iter().all(|s| s.action.is_none()),
+        "script continuation does not support stage actions"
+    );
+    ensure!(
+        matches!(stages.len(), 1 | 2)
+            && (stages.len() == 1 || matches!(stages[0].ir.study, StudyIR::Relaxation { .. }))
+            && matches!(
+                stages[stages.len() - 1].ir.study,
+                StudyIR::TimeEvolution { .. }
+            ),
+        "script continuation requires one FEM time run, optionally after a relaxation"
+    );
+    if let [relaxation, time] = stages {
+        if let (Some(a), Some(b)) = (
+            relaxation.ir.study.sampling().stage_autosave.as_ref(),
+            time.ir.study.sampling().stage_autosave.as_ref(),
+        ) {
             ensure!(
-                config.stages.iter().all(|s| s.action.is_none()),
-                "script continuation does not support stage actions"
+                a.target != b.target,
+                "the relaxation and the time run both save to '{}'. Use separate output targets.",
+                a.target
             );
-            config
-                .stages
-                .iter()
-                .map(|s| (&s.ir, s.default_until_seconds))
-                .collect()
-        };
-        ensure!(
-            matches!(inputs.len(), 1 | 2)
-                && (inputs.len() == 1 || matches!(inputs[0].0.study, StudyIR::Relaxation { .. }))
-                && matches!(
-                    inputs[inputs.len() - 1].0.study,
-                    StudyIR::TimeEvolution { .. }
-                ),
-            "script continuation requires one FEM time run, optionally after a relaxation"
-        );
-        if inputs.len() == 2 {
-            if let (Some(a), Some(b)) = (
-                inputs[0].0.study.sampling().stage_autosave.as_ref(),
-                inputs[1].0.study.sampling().stage_autosave.as_ref(),
-            ) {
-                ensure!(
-                    a.target != b.target,
-                    "use separate output targets for the relaxation and the time run"
-                );
-            }
         }
+    }
+    Ok(())
+}
+
+impl Request {
+    /// `stages` are the materialized form of `config`. Hash the authored inputs,
+    /// because the resolved stages also carry the paths of one attempt.
+    pub(super) fn from_script(
+        config: &ScriptExecutionConfig,
+        stages: &[ResolvedScriptStage],
+        initial_magnetization: Option<&[[f64; 3]]>,
+    ) -> Result<Self> {
+        check_stages(stages)?;
         let mut hash = Sha256::new();
-        let mut horizons = Vec::new();
-        for (ir, until) in inputs {
-            hash.update(problem_hash(ir)?.as_bytes());
-            horizons.push(until.map(f64::to_bits));
+        hash_part(&mut hash, "problem", &problem_hash(&config.ir)?);
+        for stage in &config.stages {
+            hash_part(&mut hash, "stage", &problem_hash(&stage.ir)?);
         }
+        // These inputs are stored once per script, outside the stage problems.
+        hash_part(
+            &mut hash,
+            "geometry",
+            &value_hash(&config.shared_geometry_assets)?,
+        );
+        hash_part(
+            &mut hash,
+            "antenna",
+            &value_hash(&config.antenna_inventory)?,
+        );
+        hash_part(&mut hash, "pipeline", &value_hash(&config.study_pipeline)?);
+        if let Some(values) = initial_magnetization {
+            let mut field = Sha256::new();
+            for value in values.iter().flatten() {
+                field.update(value.to_le_bytes());
+            }
+            hash_part(&mut hash, "initial", &format!("{:x}", field.finalize()));
+        }
+        let horizons = stages
+            .iter()
+            .map(|stage| Some(stage.until_seconds.to_bits()))
+            .collect();
         Ok(Self {
             input_sha256: format!("{:x}", hash.finalize()),
             build_sha256: fullmag_session::hex_sha256(fullmag_build_info::stamp().as_bytes()),
@@ -397,10 +436,7 @@ impl ScriptRecovery {
         let fullmag_ir::BackendPlanIR::Fem(fem) = &plan.backend_plan else {
             bail!("script continuation requires a native FEM time run");
         };
-        ensure!(
-            until.is_finite() && until > fem.time_stage.start_time_s,
-            "script continuation needs a finite end time"
-        );
+        check_duration(fem.time_stage.start_time_s, until)?;
         let execution = fullmag_session::canonical_json_sha256(&serde_json::to_value((
             plan,
             problem.study.sampling(),
@@ -438,6 +474,28 @@ impl ScriptRecovery {
         self.state.completed = true;
         self.state.write(&self.control)
     }
+}
+
+/// `duration` is relative to the stage start, which follows the relaxation.
+fn check_duration(start: f64, duration: f64) -> Result<()> {
+    ensure!(
+        duration > 0.0 && (start + duration).is_finite() && start + duration > start,
+        "script continuation needs a finite positive run time"
+    );
+    Ok(())
+}
+
+/// Each rank would open its own attempt, and a checkpoint covers one process.
+pub(super) fn is_distributed(variable: impl Fn(&str) -> Option<String>) -> bool {
+    [
+        "OMPI_COMM_WORLD_SIZE",
+        "PMIX_SIZE",
+        "PMI_SIZE",
+        "MPI_LOCALNRANKS",
+    ]
+    .iter()
+    .filter_map(|name| variable(name))
+    .any(|size| size.trim().parse::<u64>().is_ok_and(|size| size > 1))
 }
 
 // The magnetization is P1. The native Poisson solve normally uses P2,

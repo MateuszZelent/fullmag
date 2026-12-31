@@ -101,16 +101,43 @@ fn check_plan(plan: &fullmag_ir::ExecutionPlanIR) -> Result<String> {
     let fullmag_ir::BackendPlanIR::Fem(fem) = &plan.backend_plan else {
         bail!("script continuation requires a native FEM relaxation")
     };
+    let algorithm = fem.relaxation.as_ref().map(|control| control.algorithm);
     ensure!(
-        fem.relaxation.is_some()
-            && fem.mechanics.is_none()
+        algorithm.is_some_and(|a| a != fullmag_ir::RelaxationAlgorithmIR::TangentNewton)
+            && fem.fe_order == 1,
+        "script continuation stores P1 magnetization. Use order=1 and a P1 relaxation method."
+    );
+    ensure!(
+        fem.llb.is_none(),
+        "script continuation requires an LLG relaxation, not LLB"
+    );
+    ensure!(
+        fem.mechanics.is_none()
             && fem.magnetoelastic.is_none()
-            && fem.mtj_interfaces.is_none(),
-        "script continuation requires an uncoupled FEM relaxation"
+            && fem.mtj_interfaces.is_none()
+            && fem.current_modules.is_empty()
+            && fem.charge_transport_plans.is_empty()
+            && fem.spin_transport_plans.is_empty()
+            && fem.current_density.is_none()
+            && fem.spin_torque_contract.is_none()
+            && !fem.has_oersted_cylinder
+            && fem.oersted_field_xyz.is_none()
+            && fem.oersted_realization.is_none(),
+        "script continuation requires an uncoupled FEM relaxation without currents"
     );
     Ok(fullmag_session::canonical_json_sha256(
         &serde_json::to_value(plan)?,
     ))
+}
+
+/// Refuse a relaxation that a later attempt could not reuse before it runs.
+pub(crate) fn check_relaxation(
+    problem: &ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Result<()> {
+    check_plan(plan)?;
+    target(problem)?;
+    Ok(())
 }
 
 fn target(problem: &ProblemIR) -> Result<Option<&str>> {

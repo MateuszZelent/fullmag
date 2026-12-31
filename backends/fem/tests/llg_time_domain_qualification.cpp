@@ -563,6 +563,50 @@ void qualify_relax_checkpoint(
     fullmag_fem_backend_destroy(baseline);
 }
 
+/* Repeat each Poisson solve bit for bit. With several threads the order of a
+ * reduction changes the last digits of the residual between two equal solves. */
+class SingleThreadScope {
+public:
+    SingleThreadScope()
+    {
+        for (size_t i = 0; i < names_.size(); ++i) {
+            const char *value = std::getenv(names_[i]);
+            present_[i] = value != nullptr;
+            saved_[i] = value ? value : "";
+            assign(names_[i], "1");
+        }
+    }
+    ~SingleThreadScope()
+    {
+        for (size_t i = 0; i < names_.size(); ++i) {
+            if (present_[i]) {
+                assign(names_[i], saved_[i].c_str());
+            } else {
+#if defined(_WIN32)
+                _putenv_s(names_[i], "");
+#else
+                unsetenv(names_[i]);
+#endif
+            }
+        }
+    }
+    SingleThreadScope(const SingleThreadScope &) = delete;
+    SingleThreadScope &operator=(const SingleThreadScope &) = delete;
+
+private:
+    static void assign(const char *name, const char *value)
+    {
+#if defined(_WIN32)
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 1);
+#endif
+    }
+    const std::array<const char *, 2> names_{"FULLMAG_CPU_THREADS", "OMP_NUM_THREADS"};
+    std::array<std::string, 2> saved_;
+    std::array<bool, 2> present_{};
+};
+
 void qualify_time_checkpoint(bool adaptive, bool poisson = false)
 {
     const double dt = adaptive ? 1.0e-12 : 1.0e-14;
@@ -663,10 +707,15 @@ void qualify_time_checkpoint(bool adaptive, bool poisson = false)
             expected.dt_seconds == actual.dt_seconds && expected.dt_suggested == actual.dt_suggested,
             "preserve accepted intervals and the next proposal");
         if (poisson) {
+            std::ostringstream detail;
+            detail << std::setprecision(17)
+                   << "the next Poisson solves must use the same starting vector and RK stages: iterations "
+                   << expected.demag_linear_iterations << "/" << actual.demag_linear_iterations
+                   << " residual " << expected.demag_linear_residual << "/" << actual.demag_linear_residual
+                   << " solves " << expected.demag_solve_count << "/" << actual.demag_solve_count;
             require(expected.demag_linear_iterations == actual.demag_linear_iterations &&
                 expected.demag_linear_residual == actual.demag_linear_residual &&
-                expected.demag_solve_count == actual.demag_solve_count,
-                "the next Poisson solves must use the same starting vector and RK stages");
+                expected.demag_solve_count == actual.demag_solve_count, detail.str());
         }
         next = adaptive ? expected.dt_suggested : dt;
         const auto a = copy_field(baseline, FULLMAG_FEM_OBSERVABLE_M, "reference M");
@@ -684,6 +733,7 @@ void qualify_accepted_control()
     qualify_time_checkpoint(false);
     qualify_time_checkpoint(true);
     if (!g_use_gpu) {
+        const SingleThreadScope single_thread;
         qualify_time_checkpoint(false, true);
         qualify_time_checkpoint(true, true);
     }

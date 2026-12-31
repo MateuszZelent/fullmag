@@ -111,3 +111,16 @@ fn replay_zarr_frames_across_chunks_ignore_tail_and_reject_corruption() {
     assert_eq!(replay().unwrap_err(), error);
     assert!(FrameReader::new(&control, &prefix, 3).is_err());
 }
+
+#[test]
+fn a_vortex_tracker_is_refused_before_the_first_stage() {
+    let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+    problem.study.sampling_mut().outputs.clear();
+    check_outputs(&problem, &[]).unwrap();
+    problem
+        .problem_meta
+        .runtime_metadata
+        .insert("vortex_diagnostics".into(), serde_json::json!({}));
+    let error = check_outputs(&problem, &[]).unwrap_err().message;
+    assert!(error.contains("vortex"), "{error}");
+}

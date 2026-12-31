@@ -243,14 +243,15 @@ fn prepare_script_output_storage(
     // A Control Room session may ask for output later and an attached run
     // belongs to another process, so both keep their result folder.
     let continuing = settings.existing_output == fullmag_ir::ExistingOutputIR::Continue;
-    if continuing
-        && (!args.headless
-            || args.checkpoint_only
-            || std::env::var_os("FULLMAG_ATTACHED_SESSION_ID").is_some())
-    {
+    let attached = std::env::var("FULLMAG_ATTACHED_SESSION_ID")
+        .is_ok_and(|value| !value.trim().is_empty());
+    if continuing && (!args.headless || args.checkpoint_only || attached) {
         bail!(
             "existing_output='continue' requires a standalone headless FEM script with Zarr output"
         );
+    }
+    if continuing && crate::script_recovery::is_distributed(|name| std::env::var(name).ok()) {
+        bail!("existing_output='continue' does not support more than one MPI process");
     }
     let unsaved = if args.headless
         && !continuing
@@ -283,7 +284,24 @@ fn prepare_script_output_storage(
     };
     let default_output_dir = script_path.with_extension(extension);
     let (lease, recovery) = if continuing {
-        let request = crate::script_recovery::Request::from_script(config)?;
+        let mut resolved = config.clone();
+        let policy = serde_json::to_value(&settings)?;
+        for problem in std::iter::once(&mut resolved.ir)
+            .chain(resolved.stages.iter_mut().map(|stage| &mut stage.ir))
+        {
+            problem
+                .problem_meta
+                .runtime_metadata
+                .insert("output_storage".into(), policy.clone());
+        }
+        // The default output target is filled in when the stages materialize.
+        let stages = materialize_script_stages_for_mode(resolved, false)?;
+        let initial = initial_magnetization_state_override(args)?;
+        let request = crate::script_recovery::Request::from_script(
+            config,
+            &stages,
+            initial.as_ref().map(|state| state.values.as_slice()),
+        )?;
         let Some((lease, recovery)) = crate::script_recovery::ScriptRecovery::prepare(
             &settings,
             &default_output_dir,
@@ -8419,6 +8437,17 @@ struct PausedInteractiveStage {
     requires_exact_waveform_clock: bool,
 }
 
+fn stage_elapsed_seconds(
+    time: f64,
+    stage_start_time_s: f64,
+    frame: fullmag_runner::StageStepTimeFrame,
+) -> f64 {
+    match frame {
+        fullmag_runner::StageStepTimeFrame::StageLocal => time,
+        fullmag_runner::StageStepTimeFrame::Absolute => time - stage_start_time_s,
+    }
+}
+
 fn elapsed_stage_seconds(
     result: &fullmag_runner::RunResult,
     stage_start_time_s: f64,
@@ -8427,10 +8456,7 @@ fn elapsed_stage_seconds(
     let Some(last) = result.steps.last() else {
         return Ok(0.0);
     };
-    let elapsed = match frame {
-        fullmag_runner::StageStepTimeFrame::StageLocal => last.time,
-        fullmag_runner::StageStepTimeFrame::Absolute => last.time - stage_start_time_s,
-    };
+    let elapsed = stage_elapsed_seconds(last.time, stage_start_time_s, frame);
     if !elapsed.is_finite() || elapsed < 0.0 {
         bail!("runner reported an invalid elapsed stage time {elapsed}");
     }
@@ -11279,6 +11305,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let plan = stage_execution_plans
             .last()
             .context("missing script time plan")?;
+        if stages.len() > 1 {
+            crate::script_recovery::check_relaxation(&stages[0].ir, &stage_execution_plans[0])?;
+        }
         fullmag_runner::validate_script_recovery_plan(&stage.ir, plan)
             .map_err(|error| anyhow!(error.message))?;
     }
@@ -13542,7 +13571,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         };
         let mut on_step = |update: fullmag_runner::StepUpdate| {
             if !update.finished
-                && update.stats.time < stage.until_seconds
+                && stage_elapsed_seconds(update.stats.time, stage_start_time_s, stage_time_frame)
+                    < stage.until_seconds
                 && checkpoint_stop
                     .as_ref()
                     .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
@@ -16729,7 +16759,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         print_script_summary(&summary, storage_lease.unsaved.is_none());
         println!("{}", script_ui_summary(launch_control_room, &summary.session_id));
     }
-    storage_lease.finish(true)?;
+    // Keep the private files of a stopped continuation, as after a failure.
+    storage_lease.finish(
+        storage_lease.recovery.is_none()
+            || final_status == fullmag_runner::RunStatus::Completed,
+    )?;
     if let Some(recovery) = storage_lease.recovery.as_mut() {
         match final_status {
             fullmag_runner::RunStatus::Completed => recovery.complete()?,

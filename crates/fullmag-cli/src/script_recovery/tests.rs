@@ -263,3 +263,84 @@ fn checkpoint_budget_includes_the_poisson_iterate_and_reusable_derivative() {
     assert!(checkpoint_budget(1, u64::MAX, Some(Heun)).is_err());
     assert!(checkpoint_budget(u64::MAX / 96, 1, Some(Rk23)).is_err());
 }
+
+fn script(shared: Option<fullmag_ir::GeometryAssetsIR>) -> ScriptExecutionConfig {
+    ScriptExecutionConfig {
+        ir: ProblemIR::bootstrap_example(),
+        antenna_inventory: Default::default(),
+        shared_geometry_assets: shared,
+        default_until_seconds: Some(1e-9),
+        study_pipeline: None,
+        stages: Vec::new(),
+    }
+}
+
+fn time_stage() -> ResolvedScriptStage {
+    ResolvedScriptStage::solver(ProblemIR::bootstrap_example(), 1e-9, "direct_script")
+}
+
+#[test]
+fn input_key_covers_the_shared_geometry_and_the_initial_state_file() {
+    let stages = [time_stage()];
+    let hash = |config: &ScriptExecutionConfig, m: Option<&[[f64; 3]]>| {
+        Request::from_script(config, &stages, m).unwrap().input_sha256
+    };
+    let plain = hash(&script(None), None);
+    assert_eq!(plain, hash(&script(None), None));
+    assert_ne!(plain, hash(&script(Some(Default::default())), None));
+
+    let up = hash(&script(None), Some(&[[0.0, 0.0, 1.0]]));
+    assert_ne!(plain, up);
+    assert_ne!(up, hash(&script(None), Some(&[[0.0, 0.0, -1.0]])));
+}
+
+#[test]
+fn stages_need_separate_targets_after_the_defaults_are_filled_in() {
+    let save = |stage: &mut ResolvedScriptStage, target: &str| {
+        stage.ir.study.sampling_mut().stage_autosave = Some(
+            serde_json::from_value(serde_json::json!({
+                "target": target, "layout": "separate", "format": "zarr",
+            }))
+            .unwrap(),
+        );
+    };
+    let mut relaxation = time_stage();
+    relaxation.ir.study = StudyIR::Relaxation {
+        algorithm: fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped,
+        dynamics: None,
+        stop: serde_json::from_value(serde_json::json!({"max_steps": 10})).unwrap(),
+        sampling: relaxation.ir.study.sampling().clone(),
+        mechanics: None,
+    };
+    let mut time = time_stage();
+    save(&mut relaxation, "results");
+    save(&mut time, "results");
+    let mut stages = [relaxation, time];
+    let error = check_stages(&stages).unwrap_err().to_string();
+    assert!(error.contains("'results'"), "{error}");
+    save(&mut stages[0], "relax");
+    check_stages(&stages).unwrap();
+    stages.swap(0, 1);
+    assert!(check_stages(&stages).is_err());
+}
+
+#[test]
+fn run_time_is_counted_from_the_end_of_the_relaxation() {
+    // The relaxation can take longer than the time run that follows it.
+    check_duration(5e-9, 1e-9).unwrap();
+    check_duration(0.0, 1e-9).unwrap();
+    for duration in [0.0, -1e-9, f64::NAN, f64::INFINITY] {
+        assert!(check_duration(5e-9, duration).is_err(), "{duration}");
+    }
+}
+
+#[test]
+fn only_a_launch_with_several_mpi_processes_is_refused() {
+    let launch = |name: &'static str, size: &'static str| {
+        is_distributed(move |key| (key == name).then(|| size.to_owned()))
+    };
+    assert!(launch("OMPI_COMM_WORLD_SIZE", "4"));
+    assert!(launch("PMI_SIZE", "2"));
+    assert!(!launch("PMI_SIZE", "1"));
+    assert!(!launch("HOSTNAME", "4"));
+}
