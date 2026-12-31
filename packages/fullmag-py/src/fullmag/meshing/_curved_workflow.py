@@ -40,7 +40,7 @@ def geometry_build_workflow(options: dict[str, object]) -> dict[str, object]:
     from ._gmsh_types import _NEUTRAL_OBJECT_MESH_CONTROLS
 
     for key, value in options.items():
-        if key in {"per_geometry", "domain_mesh_mode", "build_requested"}:
+        if key in {"per_geometry", "domain_mesh_mode", "build_requested", "object_name_aliases"}:
             continue
         if key.startswith("adaptive_") and not options.get("adaptive_enabled"):
             continue
@@ -53,6 +53,14 @@ def geometry_build_workflow(options: dict[str, object]) -> dict[str, object]:
     owner = entry.get("object_id")
     if not owner or entry.get("geometry") != owner or entry.pop("geometry_name", owner) != owner:
         raise ValueError("inconsistent Control Room geometry and object_id")
+    # Control Room sends display metadata alongside the stable owner ID.
+    # It must never redirect shell operations or enter the sizing recipe.
+    name = entry.pop("object_name", owner)
+    aliases = options.get("object_name_aliases", {})
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("invalid Control Room object_name")
+    if not isinstance(aliases, Mapping) or (aliases and aliases != {name.strip(): owner}):
+        raise ValueError("inconsistent Control Room object_name_aliases and object_id")
     for key in ("hmax", "hmin", "minimum_element_size", "maximum_element_size"):
         if isinstance(entry.get(key), str):
             entry[key] = float(entry[key])

@@ -236,10 +236,25 @@ class TestShellBuild(unittest.TestCase):
             self.assertEqual(body.geometry_name, owner)
             self.assertEqual((recipe.hmax, recipe.hmin), (115e-9, 20e-9))
             self.assertEqual([r["splits"] for r in recipe.refinements], [4, 1])
+            for name in (owner, "Ni 30 nm"):
+                policy["object_name"] = name
+                if name != owner:
+                    options["object_name_aliases"] = {name: owner}
+                with self.assertRaisesRegex(RuntimeError, "at CAD"):
+                    build_geometry_only_mesh(payload)
+                self.assertEqual(build.call_args.args[1], recipe)
             options["size_from_curvature"] = 20
             with self.assertRaisesRegex(ValueError, "size_from_curvature"):
                 build_geometry_only_mesh(payload)
-            self.assertEqual(build.call_count, 1)
+            self.assertEqual(build.call_count, 3)
+
+    def test_shell_display_metadata_cannot_change_target(self):
+        from fullmag.meshing._curved_workflow import geometry_build_workflow
+
+        entry = dict(self.item, geometry="woodpile-ni", object_name="Ni 30 nm")
+        for aliases in ({"Ni 30 nm": "another"}, ["woodpile-ni"], {"other": "woodpile-ni"}):
+            with self.subTest(aliases=aliases), self.assertRaisesRegex(ValueError, "object_name"):
+                geometry_build_workflow(dict(per_geometry=[entry], object_name_aliases=aliases))
 
     def test_refuses_linear_geometry_before_entering_gmsh(self):
         with self.assertRaisesRegex(ValueError, "quadratic"):
