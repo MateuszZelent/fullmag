@@ -14,7 +14,7 @@ interface RemoteEngineStoreEntry {
   version: number;
   snapshot: RemoteEngineStoreSnapshot;
   listeners: Set<() => void>;
-  poll?: {
+  statusRefresh?: {
     readonly handle: string | null;
     readonly interval: number;
     readonly maxAttempts: number;
@@ -49,9 +49,9 @@ export function subscribeToEnginePoll(
   fetchSnapshot: (signal: AbortSignal) => Promise<void>,
 ) {
   const entry = getStoreEntry(api);
-  if (!entry.poll || entry.poll.handle !== handle || entry.poll.interval !== interval ||
-      entry.poll.maxAttempts !== maxAttempts) {
-    entry.poll?.stop();
+  if (!entry.statusRefresh || entry.statusRefresh.handle !== handle || entry.statusRefresh.interval !== interval ||
+      entry.statusRefresh.maxAttempts !== maxAttempts) {
+    entry.statusRefresh?.stop();
     const controller = new AbortController();
     let attempts = 0;
     let pending = false;
@@ -65,7 +65,7 @@ export function subscribeToEnginePoll(
         pending = false;
       }
     }, interval);
-    entry.poll = {
+    entry.statusRefresh = {
       handle, interval, maxAttempts, subscribers: 0,
       stop() {
         window.clearInterval(timer);
@@ -73,12 +73,12 @@ export function subscribeToEnginePoll(
       },
     };
   }
-  const poll = entry.poll;
-  poll.subscribers++;
+  const statusRefresh = entry.statusRefresh;
+  statusRefresh.subscribers++;
   return () => {
-    if (--poll.subscribers === 0 && entry.poll === poll) {
-      poll.stop();
-      delete entry.poll;
+    if (--statusRefresh.subscribers === 0 && entry.statusRefresh === statusRefresh) {
+      statusRefresh.stop();
+      delete entry.statusRefresh;
     }
   };
 }
