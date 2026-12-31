@@ -3679,7 +3679,11 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         this.postJson<CommandResponse, StructuredCommandRequest>(
           SIMULATION_COMMANDS_PATH,
           pinned,
-          options,
+          // Applied scripts may realize the FEM mesh before acknowledgement.
+          // Allow 1800 s plus staging, within the 1920.25 s dev proxy budget.
+          compute && options?.timeoutMs === undefined && this.defaultTimeoutMs === undefined
+            ? { ...options, timeoutMs: 1_900_000 }
+            : options,
           undefined,
           key ? { "Idempotency-Key": key } : undefined,
         );
