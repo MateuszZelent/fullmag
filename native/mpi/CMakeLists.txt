@@ -51,12 +51,12 @@ target_link_libraries(fullmag_cpu_mpi_solve PRIVATE fullmag_cpu_mpi_worker fullm
 target_include_directories(fullmag_cpu_mpi_solve PRIVATE "${FULLMAG_FDM_ROOT}/cpu/distributed")
 fullmag_add_fdm_mpi_sources(fullmag_cpu_mpi_solve "${FULLMAG_FDM_ROOT}")
 foreach(engine IN ITEMS fem fdm)
-    foreach(ranks RANGE 1 4)
+    foreach(ranks IN ITEMS 1 2 3 4 5 6 10 15)
         set(name "cpu_mpi_solve_${engine}_${ranks}")
         set(work "${CMAKE_CURRENT_BINARY_DIR}/box/${name}")
         file(MAKE_DIRECTORY "${work}")
         file(WRITE "${work}/input.txt"
-            "fullmag.cpu_mpi.box.v1 ${engine} 8 6 3 3e-9 3e-9 3e-9 2 2e-14 8e5 1.3e-11 0.02 221100 1 0 0 0 40000 12000 1\n")
+            "fullmag.cpu_mpi.box.v1 ${engine} 16 16 3 3e-9 3e-9 3e-9 2 2e-14 8e5 1.3e-11 0.02 221100 1 0 0 0 40000 12000 1\n")
         add_test(NAME ${name} COMMAND
             ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks} ${MPIEXEC_PREFLAGS}
             $<TARGET_FILE:fullmag_cpu_mpi_solve> ${MPIEXEC_POSTFLAGS} ${ranks})

@@ -27,6 +27,22 @@ _MODES = frozenset({
 })
 
 
+def _valid_topology(nodes: int, ranks_per_node: int) -> bool:
+    """The calibration and large runs use one rank per node."""
+    return (type(nodes) is int and type(ranks_per_node) is int
+            and 1 <= nodes <= 15
+            and (ranks_per_node == 1 or (nodes in (2, 3) and ranks_per_node == 2)))
+
+
+def _valid_rank_count(nodes: int, ranks: int) -> bool:
+    return (type(nodes) is int and nodes > 0 and type(ranks) is int
+            and ranks % nodes == 0 and _valid_topology(nodes, ranks // nodes))
+
+
+def _valid_node_count(nodes: int) -> bool:
+    return _valid_topology(nodes, 1)
+
+
 def _canonical(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
@@ -40,7 +56,7 @@ def _plan(spec: dict[str, Any]) -> dict[str, Any]:
             or a["schema"] != "fullmag.microlab.cpu_mpi.v1" or a["fabric"] != "infiniband_required"
             or spec["mode"] not in _MODES or spec["partition"] not in CPU_ONLY_PARTITIONS
             or any(type(i) is not int for i in (n, r, t, memory, workers, spec["num_gpus"]))
-            or spec["num_gpus"] != 0 or n not in (2, 3) or r not in (1, 2) or t < 1
+            or spec["num_gpus"] != 0 or not _valid_topology(n, r) or t < 1
             or not 1 <= workers <= 32 or (spec["mode"] != "pool" and workers != 1)
             or not 10 <= r*t+4 <= (48 if spec["mode"] == "remote" else 128)
             or memory % 1024 or not 24 <= memory // 1024 <= (700 if spec["mode"] == "remote" else 1024)):
@@ -108,8 +124,8 @@ def plan_microlab_cpu_mpi(
         raise ValueError("CPU MPI requires a CPU partition and no GPUs")
     ranks_per_node = layout.ranks_per_node
     nodes, remainder = divmod(layout.ranks, ranks_per_node)
-    if remainder or nodes not in (2, 3) or ranks_per_node not in (1, 2):
-        raise ValueError("Expected 2 or 3 equal nodes with 1 or 2 ranks each")
+    if remainder or not _valid_topology(nodes, ranks_per_node):
+        raise ValueError("Expected 1..15 nodes with one rank each, or 2 or 3 nodes with two ranks each")
     if type(memory_mib_per_node) is not int:
         raise ValueError("memory_mib_per_node must be an integer")
     total_mib = nodes * memory_mib_per_node
@@ -224,7 +240,7 @@ def release_microlab_cpu_mpi(
     """Release one worker using the task, attempt and Slurm identity last observed."""
     try:
         count = len(reservation["allocated_hosts"])
-        if count not in (0, 2, 3) or not _valid_task(reservation, count):
+        if (count != 0 and not _valid_node_count(count)) or not _valid_task(reservation, count):
             raise ValueError("Invalid reservation")
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Expected one reservation from microlab_cpu_mpi_status") from exc

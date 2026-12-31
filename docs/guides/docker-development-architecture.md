@@ -808,7 +808,10 @@ konfiguracje na jednym hoście bez GPU. Dla układu bez nagłówka MPI bibliotek
 FFTW uruchamia cztery testy wymiany. Z kompletem bibliotek wymaga wszystkich
 28 przypadków FDM. Test ten nie kwalifikuje sieci klastra ani obrazu DEV.
 
-W profilu `cpu-mpi` przed kompilacją aplikacji uruchamiamy 53 testy.
+W profilu `cpu-mpi` przed kompilacją aplikacji uruchamiamy 69 testów.
+Szesnaście z nich sprawdza wykonanie Solve na 1, 2, 3, 4, 5, 6, 10 i 15
+rangach FEM oraz FDM na jednym hoście. Liczba lokalnych rang może przekroczyć
+liczbę rdzeni przydzielonych do testu. Czasy tych prób nie mierzą skalowania.
 Sześć sprawdza własność sesji MPI. Dziewiętnaście obejmuje wymianę, rozwiązanie
 Poissona i kroki RK4 oraz RK45 dla FEM. Pozostałe 28 dotyczy FDM, w tym
 wymiany na granicach, kroków LLG, dalekiego pola i demagnetyzacji przez FFTW MPI.
@@ -817,7 +820,7 @@ Osobna konfiguracja CMake wybiera MFEM CPU z MPI i bez CUDA. Wczesny target FDM 
 
 Kontrola przed publikacją pakietu wykonuje ponownie testy na docelowych
 plikach wykonywalnych oraz dwa testy elastodynamiki FDM. Wymaga raportu CTest
-dla każdego z 55 testów i zgodności wejść oraz plików wykonywalnych z etapem
+dla każdego z 71 testów i zgodności wejść oraz plików wykonywalnych z etapem
 przygotowania. Zwykły start DEV bez tego profilu nie uruchamia tej kontroli.
 
 Weryfikacja z 30.12.2026 przeszła w próbie DEV

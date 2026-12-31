@@ -1,5 +1,6 @@
 //! Restricted CPU MPI solve. The reservation and solve identities are always explicit.
 use super::reservations::{valid_attempt, valid_id, valid_job};
+use super::valid_rank_count;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -187,8 +188,7 @@ impl Receipt {
     }
     fn valid(&self) -> bool {
         self.identity().valid()
-            && (2..=3).contains(&self.nodes)
-            && (self.ranks == self.nodes || self.ranks == self.nodes * 2)
+            && valid_rank_count(self.nodes, self.ranks)
             && ((self.state == State::Succeeded) == self.summary.is_some())
             && self.summary.as_ref().is_none_or(|s| {
                 (1..=100_000).contains(&s.steps)
@@ -299,5 +299,35 @@ mod tests {
         let mut missing = reply();
         missing.as_object_mut().unwrap().remove("summary");
         assert!(serde_json::from_value::<Reply>(missing).is_err());
+    }
+
+    #[test]
+    fn solve_status_accepts_only_supported_node_and_rank_pairs() {
+        let solve: Command = serde_json::from_value(request()).unwrap();
+        let mut status = request();
+        status.as_object_mut().unwrap().remove("model");
+        status["operation"] = json!("status_cpu_mpi_solve");
+        let status: Command = serde_json::from_value(status).unwrap();
+        for nodes in 0u32..=16 {
+            for ranks in 0u32..=32 {
+                let allowed = (1..=15).contains(&nodes) && ranks == nodes
+                    || matches!((nodes, ranks), (2, 4) | (3, 6));
+                for (command, operation) in [
+                    (&solve, "solve_cpu_mpi"),
+                    (&status, "status_cpu_mpi_solve"),
+                ] {
+                    let mut value = reply();
+                    value["operation"] = json!(operation);
+                    value["nodes"] = json!(nodes);
+                    value["ranks"] = json!(ranks);
+                    let response: Reply = serde_json::from_value(value).unwrap();
+                    assert_eq!(
+                        compatible(command, &response, "user"),
+                        allowed,
+                        "{operation}: {nodes} nodes, {ranks} ranks"
+                    );
+                }
+            }
+        }
     }
 }

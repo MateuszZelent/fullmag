@@ -231,9 +231,10 @@
                         "type": "object",
                         "additionalProperties": false,
                         "required": ["schema", "nodes", "ranks_per_node", "threads_per_rank", "memory_mib_per_node", "fabric"],
+                        "not": {"properties": {"nodes": {"not": {"enum": [2, 3]}}, "ranks_per_node": {"enum": [2]}}},
                         "properties": {
                           "schema": {"type": "string", "enum": ["fullmag.microlab.cpu_mpi.v1"]},
-                          "nodes": {"type": "integer", "minimum": 2, "maximum": 3},
+                          "nodes": {"type": "integer", "minimum": 1, "maximum": 15},
                           "ranks_per_node": {"type": "integer", "minimum": 1, "maximum": 2},
                           "threads_per_rank": {"type": "integer", "minimum": 1, "maximum": 124},
                           "memory_mib_per_node": {"type": "integer", "minimum": 24576, "maximum": 1048576, "multipleOf": 1024},
@@ -277,9 +278,10 @@
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["schema", "nodes", "ranks_per_node", "threads_per_rank", "memory_mib_per_node", "fabric"],
+                    "not": {"properties": {"nodes": {"not": {"enum": [2, 3]}}, "ranks_per_node": {"enum": [2]}}},
                     "properties": {
                       "schema": { "type": "string", "enum": ["fullmag.microlab.cpu_mpi.v1"] },
-                      "nodes": { "type": "integer", "minimum": 2, "maximum": 3 },
+                      "nodes": { "type": "integer", "minimum": 1, "maximum": 15 },
                       "ranks_per_node": { "type": "integer", "minimum": 1, "maximum": 2 },
                       "threads_per_rank": { "type": "integer", "minimum": 1, "maximum": 124 },
                       "memory_mib_per_node": { "type": "integer", "minimum": 24576, "maximum": 1048576, "multipleOf": 1024 },
@@ -576,13 +578,13 @@
                     },
                     "nodes": {
                       "type": "integer",
-                      "minimum": 2,
-                      "maximum": 3
+                      "minimum": 1,
+                      "maximum": 15
                     },
                     "ranks": {
                       "type": "integer",
-                      "minimum": 2,
-                      "maximum": 6
+                      "minimum": 1,
+                      "maximum": 15
                     },
                     "summary": {
                       "anyOf": [
@@ -663,9 +665,10 @@
                           "type": "object",
                           "additionalProperties": false,
                           "required": ["schema", "nodes", "ranks_per_node", "threads_per_rank", "memory_mib_per_node", "fabric"],
+                          "not": {"properties": {"nodes": {"not": {"enum": [2, 3]}}, "ranks_per_node": {"enum": [2]}}},
                           "properties": {
                             "schema": {"type": "string", "enum": ["fullmag.microlab.cpu_mpi.v1"]},
-                            "nodes": {"type": "integer", "minimum": 2, "maximum": 3},
+                            "nodes": {"type": "integer", "minimum": 1, "maximum": 15},
                             "ranks_per_node": {"type": "integer", "minimum": 1, "maximum": 2},
                             "threads_per_rank": {"type": "integer", "minimum": 1, "maximum": 124},
                             "memory_mib_per_node": {"type": "integer", "minimum": 24576, "maximum": 1048576, "multipleOf": 1024},
@@ -692,7 +695,7 @@
                           "slurm_job_id": {"type": ["string", "null"], "pattern": "^[1-9][0-9]{0,18}$"},
                           "status": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
                           "control_host": {"type": ["string", "null"]},
-                          "allocated_hosts": {"type": "array", "maxItems": 3, "items": {"type": "string"}}
+                          "allocated_hosts": {"type": "array", "maxItems": 15, "items": {"type": "string"}}
                         }
                       }
                     }
@@ -711,9 +714,10 @@
                       "type": "object",
                       "additionalProperties": false,
                       "required": ["schema", "nodes", "ranks_per_node", "threads_per_rank", "memory_mib_per_node", "fabric"],
+                      "not": {"properties": {"nodes": {"not": {"enum": [2, 3]}}, "ranks_per_node": {"enum": [2]}}},
                       "properties": {
                         "schema": { "type": "string", "enum": ["fullmag.microlab.cpu_mpi.v1"] },
-                        "nodes": { "type": "integer", "minimum": 2, "maximum": 3 },
+                        "nodes": { "type": "integer", "minimum": 1, "maximum": 15 },
                         "ranks_per_node": { "type": "integer", "minimum": 1, "maximum": 2 },
                         "threads_per_rank": { "type": "integer", "minimum": 1, "maximum": 124 },
                         "memory_mib_per_node": { "type": "integer", "minimum": 24576, "maximum": 1048576, "multipleOf": 1024 },
@@ -726,13 +730,13 @@
                       "additionalProperties": false,
                       "required": ["ranks", "solver_cpus", "allocated_cpus", "allocated_cpus_per_node", "memory_mib", "slurm_cpus_per_task", "concurrent_nodes"],
                       "properties": {
-                        "ranks": { "type": "integer", "minimum": 2, "maximum": 6 },
-                        "solver_cpus": { "type": "integer", "minimum": 12, "maximum": 372 },
-                        "allocated_cpus": { "type": "integer", "minimum": 20, "maximum": 384 },
+                        "ranks": { "type": "integer", "minimum": 1, "maximum": 15 },
+                        "solver_cpus": { "type": "integer", "minimum": 6, "maximum": 1860 },
+                        "allocated_cpus": { "type": "integer", "minimum": 10, "maximum": 1920 },
                         "allocated_cpus_per_node": { "type": "integer", "minimum": 10, "maximum": 128 },
-                        "memory_mib": { "type": "integer", "minimum": 49152, "maximum": 3145728 },
+                        "memory_mib": { "type": "integer", "minimum": 24576, "maximum": 15728640 },
                         "slurm_cpus_per_task": { "type": "integer", "minimum": 5, "maximum": 128 },
-                        "concurrent_nodes": { "type": "integer", "minimum": 2, "maximum": 96 }
+                        "concurrent_nodes": { "type": "integer", "minimum": 1, "maximum": 480 }
                       }
                     },
                     "allocation_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },

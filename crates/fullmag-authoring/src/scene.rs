@@ -1765,6 +1765,9 @@ impl SceneStudyState {
     /// latter must follow subsequent edits of the axes in a loaded scene.
     pub fn authored_shared_domain_mesh(&self) -> ScriptBuilderMeshState {
         let mut mesh = self.shared_domain_mesh.clone();
+        if mesh.source.is_none() {
+            mesh.source.clone_from(&self.mesh_defaults.source);
+        }
         if mesh.periodic_pair_ids.is_empty() {
             mesh.periodic_pair_ids.clone_from(&self.mesh_defaults.periodic_pair_ids);
         }
@@ -2322,6 +2325,7 @@ fn default_mesh() -> ScriptBuilderMeshState {
         order: None,
         periodic_pair_ids: Vec::new(),
         build_requested: None,
+        source: None,
         domain_mesh_mode: None,
         domain_mesh_source: None,
         domain_region_markers: None,

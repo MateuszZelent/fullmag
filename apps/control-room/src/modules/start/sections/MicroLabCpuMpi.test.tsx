@@ -44,7 +44,11 @@ it("checks sizing without reserving, ignores stale plans and binds release to th
     expect(button).toBeDefined();
     await act(async () => button?.click());
   };
-  await click("3 nodes");
+  const nodes = element.querySelector<HTMLSelectElement>('select[aria-label="Nodes per worker"]')!;
+  await act(async () => {
+    nodes.value = "3";
+    nodes.dispatchEvent(new Event("change", { bubbles: true }));
+  });
   const reply = (n: number) => ({ budget: { solver_cpus: n*16, allocated_cpus: n*20,
     concurrent_nodes: n, ranks: n*2 } } as Plan);
   await act(async () => resolve[1](reply(3)));

@@ -11,6 +11,13 @@ Instrukcje dotyczą wszystkich agentów pracujących w tym repozytorium (w szcze
 - Po powtarzającym się niepowodzeniu zmień hipotezę na podstawie dowodów. Sięgnij do aktualnej dokumentacji, gdy problem zależy od nieznanego narzędzia. Nie powtarzaj ślepo poleceń, nie wymagaj „100% pewności” ani resetu sesji jako rutynowej procedury.
 - Raporty, plany, audyty i podsumowania artefaktów pisz po polsku. Komentarze kodu, nazwy zmiennych i komunikaty commitów pozostają po angielsku. Podawaj wynik, dowody i istotne ograniczenia bez pochwał, powtórzeń i ceremonialnych zakończeń.
 
+## PCSS wyłącznie przez MicroLaba
+
+- Agentom i uruchamianym przez nich skryptom nie wolno łączyć się bezpośrednio z PCSS. Zakaz dotyczy także odczytu, diagnostyki, testów, kwalifikacji, instalacji, kopiowania plików i sprzątania. Obejmuje SSH, SCP, SFTP, rsync, tunele, bezpośredni dostęp do Slurma, zamontowane zasoby PCSS i inne kanały omijające MicroLaba.
+- Wszystkie operacje zdalne Fullmaga na PCSS muszą przechodzić przez uwierzytelniony interfejs działającej instancji MicroLaba. Dotyczy to każdego trybu, w tym rezerwacji, Solve, monitorowania, pobierania wyników, anulowania i zwalniania zasobów. Połączenia z klastrem zestawiają wyłącznie właściwe usługi MicroLaba w ramach autoryzowanej operacji.
+- Nie wolno zastępować tej ścieżki bezpośrednim wywołaniem wewnętrznych funkcji, własną bramą, poleceniami w kontenerze, ręcznym ustawianiem stanu w bazie ani atrapami autoryzacji lub kolejki. Testy lokalne bez dostępu do PCSS nie potwierdzają działania na klastrze.
+- Jeśli MicroLab nie udostępnia wymaganej operacji lub brakuje uprawnień, wstrzymaj tę operację, opisz blokadę i rozwijaj obsługę w MicroLabie. Nie stosuj obejścia.
+
 ## Ochrona pracy i uprawnienia
 
 - Sprawdź tożsamość checkoutu i `git status --short`. Zachowaj cudze zmiany. Użyj izolacji dla szerokiej implementacji; jeżeli zadanie dotyczy aktywnej konfiguracji, edytuj wskazane pliki z kopią i kontrolą zmian.

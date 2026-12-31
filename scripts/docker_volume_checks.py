@@ -1063,6 +1063,8 @@ MATERIAL_FULL_COMMANDS = (
 
 
 MICROLAB_PROFILE_TESTS = (
+    'src/kernel/layout/compute-engine/ComputeEngineDialog.test.tsx',
+    'src/kernel/layout/compute-engine/allocationRules.test.ts',
     'src/kernel/resources/microLabQueue.test.ts',
     'src/modules/start/sections/MicroLabCpuMpi.test.tsx',
     'src/kernel/api/ControlRoomApi.microLab.test.ts',
@@ -1072,6 +1074,12 @@ MICROLAB_PROFILE_TESTS = (
     'src/modules/start/sections/MicroLabSection.test.tsx',
 )
 MICROLAB_PROFILE_FILES = (
+    'src/kernel/resources/cpuMpiTopology.ts',
+    'src/kernel/layout/compute-engine/ComputeAllocation.tsx',
+    'src/kernel/layout/compute-engine/ComputeEngineDialog.tsx',
+    'src/kernel/layout/compute-engine/allocationRules.ts',
+    'src/kernel/layout/compute-engine/matchIdleRunner.ts',
+    'src/kernel/layout/compute-engine/useEngineProjects.ts',
     'src/kernel/resources/microLabCpuMpiSolve.ts',
     'src/modules/start/sections/MicroLabCpuMpiSolve.tsx',
     'src/kernel/resources/microLabQueue.ts',
