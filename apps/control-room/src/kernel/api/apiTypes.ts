@@ -2956,6 +2956,8 @@ export interface ThreeMagnonBicoherenceResourceV2 {
 }
 
 export interface TextureResultManifestResourceV2 {
+  readonly cache_key?: string | null;
+  readonly dataset_revision?: string | null;
   readonly schema_version: "fullmag.magnetic_textures.v1";
   readonly result_id: string;
   readonly revision: string;
@@ -3035,6 +3037,8 @@ export interface PptxUiCaptureAttachmentV2 {
 }
 
 export interface TopologicalPptxExportRequestV2 {
+  readonly expected_result_cache_key?: string | null;
+  readonly expected_dataset_revision?: string | null;
   readonly result_id?: string | null;
   readonly source?: TextureJobSourceSpecV2 | null;
   readonly run_id?: string | null;
@@ -3051,6 +3055,7 @@ export interface TopologicalPptxExportRequestV2 {
 }
 
 export interface TopologicalPptxExportReceiptV2 {
+  readonly provenance_binding?: components["schemas"]["TopologicalPptxProvenanceBindingV2"] | null;
   readonly schema_version: "fullmag.topological_report_pptx.v1";
   readonly report_id: string;
   readonly download_path?: string;

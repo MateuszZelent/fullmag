@@ -228,6 +228,29 @@ describe("textureResources monotonic revision, session isolation, and reconnect 
     expect(model!.markers[1]!.velocityUvMS).toEqual([-10, 0]);
   });
 
+  it("pins a measured report to the result cache key and dataset, independent of the resource revision", () => {
+    const manifest = normalizeTextureResultManifestWire({
+      result_id: "r", revision: 9, cache_key: "k:1",
+      source: { source_id: "s", dataset_revision: "rev-A" },
+    });
+    const report = {
+      result_id: manifest.result_id, output_filename: "measured.pptx",
+      theme: "publication_light", overwrite: false, include_sections: ["title_provenance"],
+    } as const;
+    expect(manifest.revision).toBe("9");
+    expect(normalizePptxExportRequestWire({
+      ...report, expected_result_cache_key: manifest.cache_key, expected_dataset_revision: manifest.dataset_revision,
+    })).toMatchObject({ result_id: "r", expected_result_cache_key: "k:1", expected_dataset_revision: "rev-A" });
+
+    const legacy = normalizeTextureResultManifestWire({ result_id: "legacy", revision: 27 });
+    const wire = normalizePptxExportRequestWire({
+      ...report, result_id: legacy.result_id, expected_result_cache_key: legacy.cache_key,
+      expected_dataset_revision: legacy.dataset_revision,
+    });
+    expect(wire).not.toHaveProperty("expected_result_cache_key");
+    expect(wire).not.toHaveProperty("expected_dataset_revision");
+  });
+
   it("encodes canonical resource keys cleanly", () => {
     expect(textureLiveFrameResourceKey("mon/a", "frame#1")).toContain("mon%2Fa");
     expect(textureResultResourceKey("res:1")).toContain("res%3A1");

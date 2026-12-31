@@ -1466,6 +1466,8 @@ export function normalizePptxExportRequestWire(
   return {
     ...(request.result_id != null ? { result_id: request.result_id } : {}),
     ...(source ? { source } : {}),
+    ...(request.expected_result_cache_key != null ? { expected_result_cache_key: request.expected_result_cache_key } : {}),
+    ...(request.expected_dataset_revision != null ? { expected_dataset_revision: request.expected_dataset_revision } : {}),
     output_filename: request.output_filename,
     ...(request.output_dir != null ? { output_dir: request.output_dir } : {}),
     theme: request.theme,
@@ -1795,6 +1797,8 @@ export function normalizeTextureResultManifestWire(
   return {
     schema_version: "fullmag.magnetic_textures.v1",
     result_id: String(rec.result_id ?? ""),
+    cache_key: typeof rec.cache_key === "string" ? rec.cache_key : null,
+    dataset_revision: typeof srcRec.dataset_revision === "string" ? srcRec.dataset_revision : null,
     revision: String(rec.revision ?? rec.cache_key ?? rec.result_id ?? "0"),
     source_id: String(rec.source_id ?? srcRec.source_id ?? ""),
     support: normalizeTextureSupportWire(rec.support),

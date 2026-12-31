@@ -750,6 +750,9 @@ VISUALIZATION_COMMANDS = (
 
 
 ANALYZE_FILES = (
+    'src/kernel/api/ControlRoomApi.ts',
+    'src/kernel/api/apiTypes.ts',
+    'src/kernel/resources/textureResources.test.ts',
     'src/modules/analysis-fft/fftSpectrum.test.tsx',
     'src/modules/analysis-fft/fftSpectrumWorkspace.tsx',
     'src/modules/analysis-plots/components/AnalyzeStudioHost.explorer.test.tsx',
