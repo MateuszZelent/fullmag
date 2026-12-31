@@ -2736,6 +2736,8 @@ def builder_overrides_from_scene_document(
     if "shared_domain_mesh_source" in builder:
         overrides["shared_domain_mesh_source"] = copy.deepcopy(builder["shared_domain_mesh_source"])
     mesh_override = overrides["mesh"]
+    if mesh.get("build_requested") is True and not builder.get("fem_domain_mesh"):
+        mesh_override["build_requested"] = True
     for key in (
         "domain_mesh_mode",
         "domain_mesh_source",

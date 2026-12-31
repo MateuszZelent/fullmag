@@ -13,6 +13,13 @@ film.alpha = 0.01
 film.m = fm.texture.uniform(1, 0, 0)
 study.exchange()
 study.demag(realization="poisson_robin")
+study.universe(
+    mode="auto", size=(240e-9, 240e-9, 90e-9),
+    center=(0.0, 0.0, 0.0), padding=(0.0, 0.0, 0.0),
+)
+study.universe.mesh(maximum_element_size=90e-9)
+film.mesh(maximum_element_size=30e-9, order=1)
+study.build_domain_mesh()
 
 # %%
 # Compile the continuation through Compute Engine > Study Sweep.

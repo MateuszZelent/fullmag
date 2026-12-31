@@ -75,6 +75,7 @@ class StudySweepLoopRoundTripTests(unittest.TestCase):
                 pin = previous if stage_kind == "relax" else current
                 metadata = {"stage": stage_kind, "relax_handoff": pin}
                 source = render_scene_document_as_script(case, include_authored_stages=True)
+                self.assertRegex(source, r"study\.build_(?:domain_)?mesh\(\)")
                 wrapper = (
                     "import fullmag as _fm\n"
                     f"_fm.runtime_metadata('fmr_map', {metadata!r})\n"
