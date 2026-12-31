@@ -208,6 +208,43 @@ Sprawdza wybór partycji, liczbę węzłów, zakres projektu oraz zwolnienie
 przydziału w 14 kombinacjach. Dla każdej przechodzi także przez import modelu,
 potwierdzenie Solve i odczyt stanu FDM oraz FEM. Nie składa zadań na PCSS.
 
+### Remote Engine w Pythonie z przydziałem na czas obliczeń
+
+Metoda `compute` w `fm.remote_engine` prowadzi pojedynczy Run od sprawdzenia
+modelu i zasobów przez rezerwację do zwolnienia węzłów. Wymaga trybu
+`pcss_per_compute`, aktywnej sesji MicroLaba oraz jawnej zgody na wynik
+`summary`. Obsługuje niżej opisany model Box RK4 dla FEM i FDM. Nie zwraca
+pól ani archiwum Zarr. Pełne badania z przycisku Compute w Control Room
+nadal wymagają wykonawcy obsługującego wszystkie etapy i wyniki.
+
+Przykład korzysta z istniejącego obiektu `problem` i identyfikatora projektu
+`project_id`. Wejście do kontekstu zapisuje ustawienia Remote Engine w lokalnym
+Fullmagu. Podaj adres tej instancji, w której zalogowano się do MicroLaba.
+
+```python
+with fm.remote_engine(
+    routing=fm.StageRoutingPolicy(default="pcss_per_compute"),
+    project_id=project_id, local_api_url=local_api_url,
+    device="cpu", partition="standard", num_cpus=6, memory_gb=24,
+    cpu_mpi={"nodes": 5, "ranks_per_node": 1, "fabric": "infiniband_required"},
+    per_compute_time_limit="00:10:00",
+) as engine:
+    receipt = engine.compute(problem, engine="fem", steps=40,
+                             result="summary", checkpoint="fem-trial-1")
+    if receipt["state"] == "succeeded":
+        print(receipt["summary"]["solve_seconds"])
+```
+
+Wybierz osobny prywatny katalog na każdą próbę. Zawiera parametry modelu,
+identyfikatory i odpowiedzi MicroLaba. Nie przechowuje tokenu sesji.
+Po utracie połączenia użyj ponownie tego samego katalogu i modelu.
+Klient sprawdzi stan zgłoszonej operacji. Po potwierdzeniu końca Solve
+zwolni tę samą próbę zadania i poczeka na potwierdzenie. Przy nieznanym
+wyniku zgłoszenia i braku rekordu po stronie serwera sprawdź kolejkę
+MicroLaba przed rozpoczęciem nowej próby. Limit oczekiwania klienta nie
+przerywa pracy na klastrze. Katalog służy do wznowienia obsługi zlecenia,
+nie zawiera stanu magnetyzacji.
+
 ### Solve CPU MPI na zarezerwowanych węzłach
 
 Osobna operacja `solve_cpu_mpi` uruchamia ograniczone badanie RK4 na istniejącej

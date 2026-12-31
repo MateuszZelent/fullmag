@@ -174,6 +174,11 @@ def _reservation(body, local_api_url, local_api_token, session_handle):
     if not isinstance(request_id, str) or str(UUID(request_id)) != request_id or not UUID(request_id).int:
         raise ValueError("Use a nonzero canonical UUID as request_id")
     reply = _send(body, local_api_url, local_api_token, session_handle)
+    return _checked_reservation(body, reply)
+
+
+def _checked_reservation(body, reply):
+    request_id = body["request_id"]
     try:
         tasks, spec = reply["reservations"], reply["spec"]
         jobs = [r["slurm_job_id"] for r in tasks if r["slurm_job_id"] is not None]
