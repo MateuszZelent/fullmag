@@ -63,6 +63,16 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::run_intent_batch_requires_exact_objects_and_preserves_idempotent_replay -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_execution::applied_script_compute::single_capture_multi_stage_compute_runs_python_once_and_tracks_runtime_dependencies -- --exact
 
+      - name: Verify MicroLab saved login and explicit removal across local instances
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::tests::saved_profile_rejects_temporary_and_implicit_login_before_authentication -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::tests::session_without_a_local_origin_does_not_use_or_expose_the_host_vault -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::tests::full_session_registry_does_not_replace_a_saved_login -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::tests::full_registry_refuses_shared_profile_save_and_unlock_before_writing -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::tests::a_pending_profile_login_holds_one_slot_and_releases_it_on_cancellation -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::tests::shared_profile_settings_require_local_origin_and_compare_and_swap -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::tests::encrypted_host_vault_saves_resumes_across_restart_and_honors_signout_tombstone -- --exact
+
       - name: Verify the CAD catalog and staged frequency response source
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::meshing::cad_entities::tests::cad_entities_reference_solids_are_visible_but_cannot_split_a_solver_domain -- --exact
@@ -117,6 +127,7 @@ jobs:
       - name: Verify the BDMM operator, stage and accepted worker
         run: |
           cargo test --locked -p fullmag-ir --test bdmm_contract
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::meshing::mesh::tests::bdmm_periodic_fragments_use_their_own_faces_and_shared_edge_nodes -- --exact
           cargo test --locked -p fullmag-plan -p fullmag-runner -p fullmag-application -p fullmag-authoring --lib bdmm
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::bdmm_publication_requires_its_exact_cpu_basis_and_envelopes -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::fem_bdmm_validates_signed_orders_weights_and_exact_lattice -- --exact

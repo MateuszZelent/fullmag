@@ -191,7 +191,7 @@ export function evaluateInspectorRowError<TDraft>(
   const value = readDraftValue(draft, key);
 
   if (row.type === "quantity" || row.type === "number") {
-    const isEmptyAllowed = row.type === "quantity" && row.allowEmpty === true;
+    const isEmptyAllowed = row.allowEmpty === true;
     if (isEmptyAllowed && (value === null || value === undefined)) {
       return row.serverError?.(draft) ?? null;
     }
@@ -1166,10 +1166,12 @@ export function PropertyRow<TDraft>({
     }
 
     case "number": {
-      const numericValue = typeof value === "number" ? value : 0;
+      const numericValue = typeof value === "number" ? value : row.allowEmpty ? null : 0;
       controlNode = (
         <QuantityNumberField
           activeUnit={{ unit: row.unitSuffix ?? "", toSiFactor: 1 }}
+          allowEmpty={row.allowEmpty}
+          placeholder={row.placeholder}
           describedBy={describedBy}
           disabled={isDisabled}
           id={controlId}

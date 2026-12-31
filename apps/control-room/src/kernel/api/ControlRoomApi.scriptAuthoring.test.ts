@@ -50,6 +50,33 @@ function jsonResponse(
 }
 
 describe("ControlRoomApi script authoring endpoints & No-Divergence Fence", () => {
+  it("allows script apply to return the Python helper diagnostic after 30 seconds", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ script_revision: 4 }));
+    const api = new ControlRoomApi({ baseUrl: "http://127.0.0.1:8081", fetchImpl });
+    const request = {
+      source: "import fullmag as fm",
+      base_scene_revision: 5,
+      expected_script_revision: 3,
+      consent: {
+        executed_by_user: true,
+        script_sha256: "b".repeat(64),
+        script_binding_id: "bind-1",
+        binding_revision: 2,
+      },
+    } as const;
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      await api.model.applyScript(request);
+      expect(timeout).toHaveBeenCalledWith(45_000);
+      timeout.mockClear();
+      await api.model.applyScript(request, { timeoutMs: 1_234 });
+      expect(timeout).toHaveBeenCalledWith(1_234);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it("caches platform.dslSchema() by ETag and handles 304 Not Modified cleanly", async () => {
     const schemaBody = {
       schema_version: "dsl_schema.v1",

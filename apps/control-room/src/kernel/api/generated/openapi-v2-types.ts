@@ -37365,7 +37365,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description The shared profile changed since it was read */
+            /** @description The shared profile changed or disabling remember requires explicitly forgetting the saved login */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -39044,7 +39044,7 @@ export interface operations {
                 "application/json": {
                     /** Format: password */
                     cli_token: string;
-                    /** @description Encrypt and store the CLI token in the shared Windows-user profile for 1-click and automatic local resumption. False clears any older saved token. */
+                    /** @description Save this login on the host. False or omitted requests a temporary session. In the trusted local UI this returns 409 if a login is already saved. Forget the saved login explicitly first. */
                     remember_on_host?: boolean;
                 } | {
                     /** @enum {boolean} */
@@ -39105,6 +39105,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description A saved login prevents a temporary session, or the shared profile changed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Rate limit reached */
             429: {
@@ -51647,7 +51656,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51731,7 +51740,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section image */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51799,7 +51808,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section quality */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -73876,7 +73885,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -73963,7 +73972,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section image */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -74034,7 +74043,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section quality */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality) */
             409: {
                 headers: {
                     [name: string]: unknown;

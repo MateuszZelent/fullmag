@@ -4,6 +4,7 @@ Usage
     python examples/validation/check_bdmm_fem.py exchange RUN_DIRECTORY
     python examples/validation/check_bdmm_fem.py bulk RUN_DIRECTORY
     python examples/validation/check_bdmm_fem.py antidot RUN_DIRECTORY
+    python examples/validation/check_bdmm_fem.py antidot RUN_DIRECTORY --require-continuation
 
 RUN_DIRECTORY may also be an immutable generation directory. The native
 solver diagnostics must accompany the spectrum for the antidot check.
@@ -206,17 +207,58 @@ def check_antidot(spectrum: FemBdmmSpectrum, diagnostics: dict[str, Any]) -> Non
                 for mode in sample.modes for h in mode.harmonics), "all plane-wave projections are zero")
 
 
+def check_continuation(diagnostics: dict[str, Any]) -> int:
+    """Require actual reuse and certified residuals for the antidot benchmark."""
+    used = hits = 0
+    for record in diagnostics["sample_solver_diagnostics"]:
+        detail = record["diagnostics"]
+        info = detail.get("bdmm_continuation", {})
+        if not any(record["k_vector"]):
+            require(not info.get("used"), "Gamma requires the zero-phase solver")
+            continue
+        require(isinstance(info.get("used"), bool) and info.get("reason"),
+                "missing continuation decision")
+        if record["sample_index"] == 0:
+            require(info["reason"] == "seed" and not info["used"], "invalid initial subspace")
+        hits = max(hits, info["assembly_cache_hits"])
+        if not info["used"]:
+            require(info["reason"] != "certified", "contradictory continuation decision")
+            continue
+        used += 1
+        require(info["reason"] == "certified" and info["counted_modes"] == 2
+                and 2 <= info["basis_size"] <= 64
+                and info["shifted_solves"] >= info["basis_size"], "invalid reduced space or mode count")
+        modes = detail.get("native_mode_block_residuals", [])
+        require(len(modes) == 2, "missing native mode residuals")
+        for mode in modes:
+            residuals = mode["block_residuals"]
+            require(residuals.get("certified") is True
+                    and residuals.get("floquet_gauge_policy_satisfied") is True
+                    and all(0 <= residuals[key] <= 1e-10 for key in ("eps_q", "eps_phi", "eps_full")),
+                    "uncertified continued mode")
+    require(used > 0, "no sample used the reduced solver")
+    require(hits > 0, "no magnetic assembly cache hit")
+    return used
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=("exchange", "bulk", "antidot"))
     parser.add_argument("source", type=Path, help="run directory, generation directory or eigen/spectrum file")
+    parser.add_argument("--require-continuation", action="store_true",
+                        help="also verify reduced solves and operator reuse in the antidot benchmark")
     args = parser.parse_args()
+    if args.require_continuation and args.case != "antidot":
+        parser.error("--require-continuation is only available for the antidot benchmark")
     spectrum = load_fem_bdmm_spectrum(args.source)
     if args.case in ("exchange", "bulk"):
         error = check_exchange(spectrum) if args.case == "exchange" else check_bulk(spectrum)
         print(f"Exchange oracle passed, maximum relative frequency error {error:.3%}")
     else:
-        check_antidot(spectrum, _read_json(_diagnostics_path(args.source)))
+        diagnostics = _read_json(_diagnostics_path(args.source))
+        check_antidot(spectrum, diagnostics)
+        if args.require_continuation:
+            print(f"Certified subspace continuation at {check_continuation(diagnostics)} samples")
         print("Antidot spectrum and per-sample dynamic dipolar diagnostics passed")
 
 
