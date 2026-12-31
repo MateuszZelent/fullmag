@@ -474,10 +474,10 @@ w macierzy wsparcia.
 | Python API | `packages/fullmag-py/src/fullmag/model/energy.py` | `class RotatedInterfacialDMI` | walidacja i lowering | wspólny | implemented, source test |
 | `ProblemIR` | `crates/fullmag-ir/src/study.rs` | `EnergyTermIR` | wariant `RotatedInterfacialDmi` i kanoniczna serializacja | wspólny | implemented, source test |
 | walidacja DMI | `crates/fullmag-ir/src/validation.rs` | `validate_dmi_energy_terms` | konflikt rDMI z konwencjonalnym i materiałowym DMI | wspólny | implemented, source test |
-| Python canonical rewrite | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_validate_energy_terms`, `_magnet_bulk_dmi` | zachowanie materiałowego DMI i fail-closed dla pól przestrzennych/mieszania | wspólny | implemented, source test |
+| Python canonical rewrite | `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/stages.py` | `_validate_energy_terms` | zachowanie materiałowego DMI i fail-closed dla pól przestrzennych/mieszania | wspólny | implemented, source test |
 | energia i pole FDM | `crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs` | `rotated_interfacial_dmi_field` | referencyjna algebra dyskretna | FDM CPU | implemented, source test |
 | FEM exact-term activity | `crates/fullmag-engine/src/fem.rs` | `dmi_energy_from_vectors_selected` | exact-nonzero aktywność kanałów DMI współdzielona przez energię i pole (`dmi_fields_compute_into_selected`) | FEM CPU | implemented, source test |
-| FEM planner | `crates/fullmag-plan/src/fem.rs` | `estimate_fem_exchange_stiffness` | lokalny exchange z nodal/element `A` dla warunku naturalnego | FEM CPU/GPU | implemented, source test |
+| FEM planner | `crates/fullmag-plan/src/fem.rs` | `rotated_dmi_exchange_stiffness_error` | lokalny exchange z nodal/element `A` dla warunku naturalnego | FEM CPU/GPU | implemented, source test |
 | residual FEM | `backends/fem/src/dmi_weak_residual.cpp` | `dmi_accumulate_rotated_interfacial_residual` | wspólna pierwsza wariacja | FEM CPU/GPU | implemented, source test; runtime not verified |
 | FEM reference telemetry | `crates/fullmag-runner/src/fem_reference.rs` | `rotated_dmi_energy_from_magnetization` | rozdzielenie energii rDMI w live/relaxation stats | FEM CPU | implemented, source test; runtime not verified |
 | FEM equilibrium identity | `crates/fullmag-runner/src/fem/equilibrium_identity.rs` | `validate_supported_relax_source` | odrzucenie DMI poza zakresem tożsamości modalnej | FEM | implemented, source test |

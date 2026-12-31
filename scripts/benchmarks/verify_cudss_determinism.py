@@ -348,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--steps", type=int, default=110)
     parser.add_argument("--hmax", default="4e-9")
-    parser.add_argument("--dt", default="2e-14")
+    parser.add_argument("--dt", default="2e-15")
     parser.add_argument("--gpu-strategy", default="cudss")
     parser.add_argument("--deterministic", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--out-dir", type=Path, default=None)

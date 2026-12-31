@@ -34,5 +34,5 @@ film.mesh(minimum_element_size=0.7 * ELEMENT_SIZE, maximum_element_size=ELEMENT_
 
 study.exchange()
 study.build_domain_mesh()
-study.solver(dt=1.2e-15, integrator="heun", g=2.115)
-study.stages.add_relax(algorithm="llg_overdamped", dt=1.2e-15, tolA=1e-3, max_steps=1)
+study.solver(dt=1e-16, integrator="heun", g=2.115)
+study.stages.add_relax(algorithm="llg_overdamped", dt=1e-16, tolA=1e-3, max_steps=1)

@@ -7405,8 +7405,8 @@ fn fem_exchange_stiffness_rejects_unsafe_fixed_step_in_strict_mode() {
     let error = plan(&ir).expect_err("strict FEM planning must reject an unsafe fixed step");
     assert!(error.reasons.iter().any(|reason| {
         reason.contains("FEM-CPU-NUM-002")
-            && reason.contains("exceeds conservative exchange limit")
-            && reason.contains("execution_mode='strict'")
+            && reason.contains("above the estimated stability limit of heun")
+            && reason.contains("Strict mode refuses this step")
     }));
 }
 
@@ -7439,8 +7439,8 @@ fn fem_exchange_stiffness_warns_for_unsafe_fixed_step_in_extended_mode() {
 
     let planned = plan(&ir).expect("extended FEM planning should retain an explicit warning");
     assert!(planned.provenance.notes.iter().any(|note| {
-        note.contains("FEM-CPU-NUM-002 stiffness warning")
-            && note.contains("admitted only in execution_mode='extended'")
+        note.starts_with(fullmag_ir::ProvenancePlanIR::WARNING)
+            && note.contains("above the estimated stability limit of heun")
     }));
 }
 

@@ -267,9 +267,9 @@ configuration analyzed in Sections 3–6.
   integration, FullMag factorizes $\mathbf{K} = \mathbf{L}\mathbf{L}^\top$ once on GPU via
   `cuDSS` and executes every RK stage RHS as a pure device-resident triangular back-substitution
   (`~8.8 ms` per `193 298`-DOF $P_2$ solve, zero host-device synchronization).
-- **Explicit stability limit in FEM:** On an unstructured `3 nm` tetrahedral mesh, the shortest
-  tetrahedral edges impose an explicit exchange CFL ceiling ($\Delta t_{\mathrm{stab}} \approx 20\;\mathrm{fs}$);
-  FullMag's strict mode enforces this limit fail-closed rather than permitting unstable fixed
+- **Explicit stability limit in FEM:** On an unstructured `3 nm` tetrahedral mesh, the fastest
+  exchange wave limits every fixed explicit step. FullMag's strict mode refuses a fixed step above
+  the estimated limit of the selected solver rather than permitting unstable fixed
   $0.2\;\mathrm{ps}$ stepping, so adaptive `RK45` (`max_err = 1e-7`) automatically tracks the
   exchange stability envelope.
 
