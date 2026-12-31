@@ -11,6 +11,7 @@ import {
   countInspectorActionRequests,
   createInspectorRequestBudgetState,
   inspectorVisualizationMutationTarget,
+  isInspectorCameraPersistencePatch,
   recordInspectorRequestBudget,
   resetInspectorDocumentBudget,
 } from "./lib/inspector-request-budget.mjs";
@@ -2258,6 +2259,24 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
     .locator('button[data-action-id="builder-tool-move"][data-active="true"]')
     .waitFor({ state: "visible", timeout: 10_000 });
 
+  // The tool can become active before the camera and gizmo finish rendering.
+  // Require a stable projection across painted frames before targeting the shaft.
+  await page.waitForFunction(async () => {
+    const sample = () => {
+      const viewport = document.querySelector(".fm-viewport-3d");
+      const canvas = viewport?.querySelector("canvas");
+      if (!canvas) return null;
+      const { left, top, width, height } = canvas.getBoundingClientRect();
+      return JSON.stringify([left, top, width, height, viewport.dataset.cameraPosition,
+        viewport.dataset.cameraTarget, viewport.dataset.cameraUp]);
+    };
+    const before = sample();
+    for (let frame = 0; frame < 3; frame += 1) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      if (!before || sample() !== before) return false;
+    }
+    return true;
+  }, undefined, { timeout: 10_000 });
   const webglBefore = await assertHealthyViewportCanvas(page, "Object move before drag");
   const initialDiagnostics = await readViewportProjectionDiagnostics(page);
   const renderedObjectIds = initialDiagnostics.primitiveObjectIds
@@ -2313,9 +2332,9 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
   // The inner half overlaps the primitive, whose pointer handler stops propagation.
   // Hit the exposed outer shaft with native input, then drag from the captured handle.
   startWorld[0] += axisLength * 0.9;
-  // Use a longer native drag so the readiness header cannot reduce the
-  // projected movement below the unchanged production 3 px threshold.
-  endWorld[0] += axisLength * 1.5;
+  // Drag the captured shaft inward. Moving outward displaces the next
+  // handle toward the bottom edge and can put the pending drag off-canvas.
+  endWorld[0] += axisLength * 0.3;
   const startPoint = projectViewportWorldPoint(initialDiagnostics, startWorld);
   const endPoint = projectViewportWorldPoint(initialDiagnostics, endWorld);
   assertProjectedPointInCanvas(initialDiagnostics, startPoint, "X-axis drag start");
@@ -2969,7 +2988,40 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
   notFoundResponseEvidenceTasks.length = 0;
 }
 
-async function stageConflictingPhysicsTerm(inspector, fixture, conflictMessage, label) {
+// CameraRegistryController uses an 8s idle flush. Let earlier viewport work
+// settle before measuring the physics action, validating every camera payload.
+// The guard itself still rejects every mutation except the existing read-only
+// client acknowledgement and script analysis requests.
+async function waitForPhysicsGuardViewportIdle(page, fixture) {
+  const requestStart = fixture.requests.length;
+  const bodyStart = fixture.visualizationMutationBodies.length;
+  const deadline = Date.now() + 30_000;
+  let quietSince = Date.now();
+  let previousPatchCount = 0;
+  while (Date.now() < deadline) {
+    const mutations = fixture.requests.slice(requestStart)
+      .filter((request) => /^(PATCH|POST|PUT|DELETE) /.test(request));
+    const cameraRequests = mutations.filter((request) =>
+      request === "PATCH /v2/sessions/current/visualization/state");
+    const unexpected = mutations.filter((request) =>
+      request !== "PATCH /v2/sessions/current/visualization/state" &&
+      request !== "POST /v2/sessions/current/visualization/client-acks" &&
+      request !== "POST /v2/sessions/current/model/script/analyze");
+    const bodies = fixture.visualizationMutationBodies.slice(bodyStart);
+    assert(unexpected.length === 0, `Unexpected mutation before physics guard: ${JSON.stringify(unexpected)}.`);
+    assert(bodies.length === cameraRequests.length && bodies.every(isInspectorCameraPersistencePatch),
+      `Non-camera or invalid visualization mutation before physics guard: ${JSON.stringify(bodies)}.`);
+    if (cameraRequests.length !== previousPatchCount) {
+      previousPatchCount = cameraRequests.length;
+      quietSince = Date.now();
+    }
+    if (Date.now() - quietSince >= 8_500) return;
+    await page.waitForTimeout(100);
+  }
+  throw new Error("Viewport did not become idle before the physics guard.");
+}
+
+async function stageConflictingPhysicsTerm(page, inspector, fixture, conflictMessage, label) {
   const section = inspector.locator('[data-section-id="physics-module-params"]');
   const sectionTrigger = section.getByRole("button", {
     name: "Interaction parameters",
@@ -2990,7 +3042,9 @@ async function stageConflictingPhysicsTerm(inspector, fixture, conflictMessage, 
     `${label} must start disabled in the fixture.`,
   );
 
+  await waitForPhysicsGuardViewportIdle(page, fixture);
   const requestStart = fixture.requests.length;
+  const bodyStart = fixture.visualizationMutationBodies.length;
   await enableTerm.click();
   await inspector.getByText(conflictMessage).first().waitFor({ state: "visible", timeout: 5_000 });
   assert(
@@ -3005,7 +3059,7 @@ async function stageConflictingPhysicsTerm(inspector, fixture, conflictMessage, 
     await stagedApply.isDisabled(),
     `${label} must lock Apply while the DMI scopes conflict.`,
   );
-  return requestStart;
+  return { requestStart, bodyStart };
 }
 
 async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
@@ -3053,15 +3107,15 @@ async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
     { timeout: 60_000 },
   );
 
-  const requestStart = await stageConflictingPhysicsTerm(
+  const { requestStart, bodyStart } = await stageConflictingPhysicsTerm(
+    page,
     inspector,
     fixture,
     /Rotated interfacial DMI conflicts with active object-scoped interfacial_dmi/,
     "Rotated interfacial DMI",
   );
   await page.waitForTimeout(200);
-  // A delayed viewport client ACK or non-executing CST script analyze check does
-  // not mutate authored physics. Keep every other mutation in this guard assertion.
+  // Client acknowledgements and script analysis do not author physics.
   const guardRequests = fixture.requests
     .slice(requestStart)
     .filter((request) => /^(PATCH|POST|PUT|DELETE) /.test(request) &&
@@ -3069,7 +3123,7 @@ async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
       request !== "POST /v2/sessions/current/model/script/analyze");
   assert(
     guardRequests.length === 0,
-    `Rotated DMI guard emitted a mutation: ${JSON.stringify(guardRequests)}.`,
+    `Rotated DMI guard emitted a mutation: ${JSON.stringify(guardRequests)}; visualization payloads: ${JSON.stringify(fixture.visualizationMutationBodies.slice(bodyStart))}.`,
   );
   assert(
     fixture.scene.study.rotated_interfacial_dmi === undefined,
@@ -3096,7 +3150,8 @@ async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
     owner: "physics-graph-module",
     label: "Object interfacial DMI recovery",
   });
-  const inverseRequestStart = await stageConflictingPhysicsTerm(
+  const { requestStart: inverseRequestStart, bodyStart: inverseBodyStart } = await stageConflictingPhysicsTerm(
+    page,
     inspector,
     fixture,
     /Object-scoped interfacial_dmi conflicts with active study-level rotated interfacial DMI/,
@@ -3110,7 +3165,7 @@ async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
       request !== "POST /v2/sessions/current/model/script/analyze");
   assert(
     inverseRequests.length === 0,
-    `Object DMI inverse guard emitted a mutation: ${JSON.stringify(inverseRequests)}.`,
+    `Object DMI inverse guard emitted a mutation: ${JSON.stringify(inverseRequests)}; visualization payloads: ${JSON.stringify(fixture.visualizationMutationBodies.slice(inverseBodyStart))}.`,
   );
   assert(
     objectDmi.enabled === false,

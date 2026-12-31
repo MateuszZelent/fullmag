@@ -83483,7 +83483,7 @@
                 }
               }
             },
-            "description": "The shared profile changed since it was read"
+            "description": "The shared profile changed or disabling remember requires explicitly forgetting the saved login"
           },
           "503": {
             "content": {
@@ -87881,7 +87881,7 @@
                         "writeOnly": true
                       },
                       "remember_on_host": {
-                        "description": "Encrypt and store the CLI token in the shared Windows-user profile for 1-click and automatic local resumption. False clears any older saved token.",
+                        "description": "Save this login on the host. False or omitted requests a temporary session. In the trusted local UI this returns 409 if a login is already saved. Forget the saved login explicitly first.",
                         "type": "boolean"
                       }
                     },
@@ -87984,6 +87984,16 @@
           },
           "403": {
             "description": "Account inactive, two-factor setup required, or host vault unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "A saved login prevents a temporary session, or the shared profile changed"
           },
           "429": {
             "description": "Rate limit reached"

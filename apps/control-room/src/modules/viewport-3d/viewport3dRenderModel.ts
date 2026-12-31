@@ -140,7 +140,8 @@ export interface Viewport3DTopologyRenderModel<
   meshRevision: number | string | null;
   meshTopologyHash: string | null;
   quadraticGeometry?: DecodedTopology["quadraticGeometry"];
-  sectionCells?: Pick<DecodedTopology, "cellOffsets" | "cellTypes" | "cellNodes" | "indices" | "elementMarkers" | "cellMarkers" | "facetNodes">;
+  sectionCells?: Pick<DecodedTopology, "cellOffsets" | "cellTypes" | "cellNodes" | "indices" | "elementMarkers" | "cellMarkers" | "facetNodes">
+    & Partial<Pick<DecodedTopology, "positions">>;
   nodeCount: number;
   positions: Float32Array;
 }
