@@ -259,6 +259,9 @@ pub struct ScriptBuilderMeshState {
     pub build_requested: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub periodic_pair_ids: Vec<String>,
+    /// Volume input from Study.objects.mesh.defaults(source=...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_mesh_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +316,7 @@ impl Default for ScriptBuilderMeshState {
             order: None,
             periodic_pair_ids: Vec::new(),
             build_requested: None,
+            source: None,
             domain_mesh_mode: None,
             domain_mesh_source: None,
             domain_region_markers: None,

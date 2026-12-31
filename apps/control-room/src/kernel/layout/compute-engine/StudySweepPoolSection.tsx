@@ -103,6 +103,7 @@ function formatStatePolicyHeading(kind: ActiveStudySweepSummary["statePolicyKind
 
 export interface StudySweepPoolSectionProps {
   readonly sweep: ActiveStudySweepSummary;
+  readonly distributedStudy: boolean;
   readonly sessionId?: string;
   readonly signedIn: boolean;
   readonly defaults: PcssEngineDefaults;
@@ -115,6 +116,7 @@ export interface StudySweepPoolSectionProps {
 
 export function StudySweepPoolSection({
   sweep,
+  distributedStudy,
   sessionId,
   signedIn,
   defaults,
@@ -208,7 +210,10 @@ export function StudySweepPoolSection({
       ? "Mesh nodes must be a positive integer."
       : maxBandSize.trim() && (!Number.isInteger(Number(maxBandSize)) || Number(maxBandSize) < 1 || Number(maxBandSize) > 252)
         ? "Frequency band size must be an integer from 1 to 252." : null;
-  const validationProblem = !local && !signedIn
+  const mpiProblem = distributedStudy || (!local && defaults.cpu_mpi)
+    ? "Sweep workers cannot run MPI studies. Select a single-host study and allocation to use this pool."
+    : null;
+  const validationProblem = mpiProblem ?? (!local && !signedIn
     ? "Sign in to MicroLab to plan and launch PCSS study sweep pools."
     : !local && catalog.loading ? "Loading your PCSS projects…"
     : !local && catalog.error ? catalog.error
@@ -228,7 +233,7 @@ export function StudySweepPoolSection({
         : !local && (!Number.isInteger(memoryGb) || memoryGb < PCSS_MINIMUM_MEMORY_GB || memoryGb > 2048)
           ? `Choose ${PCSS_MINIMUM_MEMORY_GB} to 2048 GB RAM per worker.`
           : retryResourceProblem
-    );
+    ));
 
   const planSweep = engine.planStudySweep;
   const launchSweep = engine.launchStudySweep;
@@ -570,9 +575,11 @@ export function StudySweepPoolSection({
     }
   }
 
+  const retryMpiBlocked = distributedStudy || (!activeRunLocal && Boolean(defaults.cpu_mpi));
+
   async function handleRetryFailed() {
     if (!activeRun || historical || restorePending || !canReplaceRun || actionLock.current ||
-        retryResourceProblem || typeof retrySweepCases !== "function" ||
+        retryMpiBlocked || retryResourceProblem || typeof retrySweepCases !== "function" ||
         (activeRunFmr && (intervention || !fmrWorkersClosed || !fmrShardsClosed ||
           !activeRun.pool.status || !["completed", "failed", "cancelled"].includes(activeRun.pool.status) ||
           fmrMissingCount === 0))) return;
@@ -993,7 +1000,7 @@ export function StudySweepPoolSection({
                     disabled={
                       busy ||
                       !retryReady ||
-                      Boolean(retryResourceProblem) ||
+                      Boolean(retryMpiBlocked || retryResourceProblem) ||
                       typeof retrySweepCases !== "function"
                     }
                     onClick={() => void handleRetryFailed()}

@@ -1,4 +1,5 @@
 import type { MicroLabCommand, MicroLabQueueReply } from "../api/apiTypes";
+import { validCpuMpiTopology } from "./cpuMpiTopology";
 
 type SolveOperation = "solve_cpu_mpi" | "status_cpu_mpi_solve";
 export type CpuMpiSolveCommand = Extract<MicroLabCommand, { operation: SolveOperation }>;
@@ -56,8 +57,7 @@ export function matchesSolve(identity: Identity, value: unknown, expected?: Solv
       || reply.expected_attempt_id !== identity.expected_attempt_id || reply.task_id !== identity.task_id
       || reply.expected_slurm_job_id !== identity.expected_slurm_job_id
       || (reply.engine !== "fdm" && reply.engine !== "fem")
-      || (reply.nodes !== 2 && reply.nodes !== 3)
-      || (reply.ranks !== reply.nodes && reply.ranks !== 2 * reply.nodes)
+      || !Number.isInteger(reply.ranks) || !validCpuMpiTopology(reply.nodes, reply.ranks / reply.nodes)
       || !["running", "failed", "succeeded"].includes(reply.state))
     return false;
   const s = reply.summary;

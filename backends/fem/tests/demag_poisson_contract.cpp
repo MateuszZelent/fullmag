@@ -926,6 +926,33 @@ void demag_cache_refresh_policy_matches_bridge_contract() {
         fullmag::fem::demag_poisson_should_refresh_field(ctx),
         "demag refresh when interval elapsed");
 
+    ctx.demag.field_refresh.demag_interval_s = 5.0e-12;
+    for (double start : {0.0, 20.0e-12, 40.0e-12, 200.0e-9, 1.0e-6}) {
+        ctx.demag.last_refresh_time = start;
+        for (int step = 0; step < 40; ++step) {
+            ctx.state.current_time = start + step * 0.5e-12;
+            const bool due = fullmag::fem::demag_poisson_should_refresh_field(ctx);
+            check(due == (step > 0 && step % 10 == 0),
+                  "demag refresh stays on the ten-step grid across stage starts");
+            if (due) {
+                ctx.demag.last_refresh_time = ctx.state.current_time;
+            }
+        }
+    }
+
+    ctx.demag.last_refresh_time = 20.0e-12;
+    const double deadline = ctx.demag.last_refresh_time + ctx.demag.field_refresh.demag_interval_s;
+    ctx.state.current_time = std::nextafter(std::nextafter(deadline, 0.0), 0.0);
+    check(fullmag::fem::demag_poisson_should_refresh_field(ctx),
+          "two clock ULPs count as the refresh deadline");
+    ctx.state.current_time = std::nextafter(ctx.state.current_time, 0.0);
+    check(!fullmag::fem::demag_poisson_should_refresh_field(ctx),
+          "three clock ULPs are still before the deadline");
+    ctx.demag.field_refresh.demag_interval_s = 1.0e-30;
+    ctx.state.current_time = ctx.demag.last_refresh_time;
+    check(!fullmag::fem::demag_poisson_should_refresh_field(ctx),
+          "the same clock value reuses the refreshed field");
+
     ctx.demag.field_refresh.demag_interval_s = 0.0;
     check(
         fullmag::fem::demag_poisson_should_refresh_field(ctx),

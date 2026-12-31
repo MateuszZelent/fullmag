@@ -22212,11 +22212,19 @@ export interface components {
             /** @enum {string} */
             local_lane: "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
             pcss_defaults: {
+                /** @description Explicit CPU MPI topology. Legacy Remote Engine workers cannot dispatch this allocation. */
+                cpu_mpi?: {
+                    /** @enum {string} */
+                    fabric: "infiniband_required";
+                    nodes: number;
+                    ranks_per_node: number;
+                };
                 /** @enum {string} */
                 failure_policy: "continue_independent" | "stop_on_first_error";
                 idle_auto_release_minutes: number;
                 memory_gb: number;
                 non_blocking_per_compute: boolean;
+                /** @description For CPU MPI, solver CPUs per node. Four service CPUs are added per node. */
                 num_cpus: number;
                 output_directory?: string;
                 /** @enum {string} */
@@ -39700,6 +39708,16 @@ export interface operations {
                         blockers: string[];
                         /** Format: int64 */
                         cache_saved_bytes: number;
+                        cpu_mpi_allocation?: {
+                            /** @enum {string} */
+                            fabric: "infiniband_required";
+                            memory_mib_per_node: number;
+                            nodes: number;
+                            ranks_per_node: number;
+                            /** @enum {string} */
+                            schema: "fullmag.microlab.cpu_mpi.v1";
+                            threads_per_rank: number;
+                        };
                         handoffs: {
                             artifacts: string[];
                             /** @enum {string} */
@@ -39774,11 +39792,19 @@ export interface operations {
                     /** @enum {string} */
                     local_lane: "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
                     pcss_defaults: {
+                        /** @description Explicit CPU MPI topology. Legacy Remote Engine workers cannot dispatch this allocation. */
+                        cpu_mpi?: {
+                            /** @enum {string} */
+                            fabric: "infiniband_required";
+                            nodes: number;
+                            ranks_per_node: number;
+                        };
                         /** @enum {string} */
                         failure_policy: "continue_independent" | "stop_on_first_error";
                         idle_auto_release_minutes: number;
                         memory_gb: number;
                         non_blocking_per_compute: boolean;
+                        /** @description For CPU MPI, solver CPUs per node. Four service CPUs are added per node. */
                         num_cpus: number;
                         output_directory?: string;
                         /** @enum {string} */

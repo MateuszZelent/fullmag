@@ -24,7 +24,7 @@ FDM_EXCHANGE_CASES = (
 )
 FDM_CASES = FDM_EXCHANGE_CASES + ("fdm_mpi_uneven_halo_collective_reject", "fdm_mpi_wrong_thread_reject")
 SOLVE_CASES = tuple(
-    f"cpu_mpi_solve_{lane}_{ranks}" for lane in ("fdm", "fem") for ranks in range(1, 5)
+    f"cpu_mpi_solve_{lane}_{ranks}" for lane in ("fdm", "fem") for ranks in (1, 2, 3, 4, 5, 6, 10, 15)
 )
 FEM_CASES = (
     "fem_mpi_shared_vertex_exchange", "fem_mpi_air_only_rank", "fem_mpi_permuted_element_ids",
@@ -53,6 +53,9 @@ def run_case(build_root: Path, name: str, report_root: Path) -> None:
     report = report_root / f"{name}.xml"
     environment = dict(os.environ, OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1",
                        OMP_NUM_THREADS="1", OMP_DYNAMIC="FALSE", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    if name in SOLVE_CASES:
+        # Local correctness checks may exceed the DEV CPU budget. Never set this on PCSS.
+        environment["OMPI_MCA_rmaps_base_oversubscribe"] = "1"
     if name in FEM_CASES or name in RUNTIME_CASES or name in SOLVE_CASES:
         # Keep CPU MFEM, hypre and libCEED together even in the combined DEV image.
         environment["LD_LIBRARY_PATH"] = os.pathsep.join(

@@ -4300,13 +4300,14 @@ fn record_native_fem_initial_field_snapshots(
     plan: &FemPlanIR,
     artifacts: &mut ArtifactRecorder,
     field_schedules: &mut [OutputSchedule],
-    node_count: usize,
+    clock: FieldScheduleClock,
     current_stats: &StepStats,
 ) -> Result<(), RunError> {
     if current_stats.step != 0 {
         return Ok(());
     }
 
+    let node_count = backend.magnetic_dof_count();
     let separate = artifacts.separates_fem_llg_field_schedules(plan);
     let accepted = artifacts.due_accepted_step_fields(current_stats.step, false);
     let regular = field_schedules
@@ -4326,7 +4327,7 @@ fn record_native_fem_initial_field_snapshots(
             targets,
         )?;
     }
-    FieldScheduleClock::for_fem(plan).advance_outputs(field_schedules, current_stats.time);
+    clock.advance_outputs(field_schedules, current_stats.time);
 
     Ok(())
 }
@@ -4741,8 +4742,8 @@ fn execute_native_fem(
     } else {
         ArtifactRecorder::in_memory(provenance.clone())
     };
-    let clock = FieldScheduleClock::for_fem(plan);
-    if clock.is_mechanical() {
+    let clock = FieldScheduleClock::for_fem(plan, plan.time_stage.start_time_s + until_seconds);
+    if clock != FieldScheduleClock::Solver {
         artifacts.start_field_schedule(plan.time_stage.start_time_s, clock)?;
     }
     artifacts.track_fem_field_samples(field_schedules.iter().map(|schedule| schedule.name.as_str()));
@@ -4765,7 +4766,7 @@ fn execute_native_fem(
             plan,
             &mut artifacts,
             &mut field_schedules,
-            node_count,
+            clock,
             &current_stats,
         )?;
     }
@@ -6886,7 +6887,7 @@ mod tests {
             "initial native FEM field snapshots must mutate their schedules"
         );
         assert!(
-            helper_body.contains("FieldScheduleClock::for_fem(plan).advance_outputs(field_schedules, current_stats.time)"),
+            helper_body.contains("clock.advance_outputs(field_schedules, current_stats.time)"),
             "a successful step-0 snapshot must advance the schedule before the first accepted step"
         );
     }

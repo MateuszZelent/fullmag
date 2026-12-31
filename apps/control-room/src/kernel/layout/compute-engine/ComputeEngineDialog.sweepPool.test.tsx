@@ -842,6 +842,31 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
     expect(document.body.textContent).toMatch(/continuation|causality|hysteresis|serial/i);
   });
 
+  it.each(["study", "allocation"])("blocks single-host sweep workers for an MPI %s", async source => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+    setupEngine();
+    const study = activeScene.study as Record<string, unknown>;
+    study.requested_device = "cpu";
+    if (source === "study") {
+      study.compute_resources = {
+        schema_version: "compute_resources.v1",
+        target: { kind: "pool", id: "example" },
+        parallelism: { kind: "distributed", ranks: 5, ranks_per_node: 1, threads_per_rank: 6 },
+      };
+    } else {
+      Object.assign(mockRemoteEngine().policy.pcss_defaults, {
+        requested_device: "cpu", partition: "standard", num_cpus: 6,
+        cpu_mpi: { nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" },
+      });
+    }
+    await mountDialog();
+    expect(document.body.textContent).toContain("Sweep workers cannot run MPI studies");
+    expect(findButtonByText("Run Pilot (#0)").disabled).toBe(true);
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    expect(mockPlanStudySweep).not.toHaveBeenCalled();
+    expect(mockLaunchStudySweep).not.toHaveBeenCalled();
+  });
+
   it("launches the full sweep pool with pinned session_id, scene_revision, UUID request_id, and pilot_only=false", async () => {
     activeScene = makeSweepScene({
       policyKind: "pipelined_continuation",

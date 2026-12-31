@@ -80,6 +80,39 @@ def test_cpu_rank_topology_round_trip(tmp_path: Path, backend: str, ranks: int) 
     assert export_builder_draft(restored)["compute_resources"] == expected
 
 
+@pytest.mark.parametrize("backend", ["fdm", "fem"])
+def test_remote_engine_mpi_preserves_non_box_study(tmp_path: Path, backend: str) -> None:
+    engine = fm.remote_engine(
+        device="cpu", partition="standard", num_cpus=6, memory_gb=24,
+        cpu_mpi={"nodes": 5, "ranks_per_node": 1, "fabric": "infiniband_required"},
+    )
+    resources = engine.cpu_mpi_resources(pool_id="test-pool")
+    assert resources.parallelism == fm.DistributedResources(
+        ranks=5, ranks_per_node=1, threads_per_rank=6)
+    assert resources.ram.reservation_bytes == 120 * 1024**3
+    script = tmp_path / "cylinder.py"
+    script.write_text(
+        "import fullmag as fm\n"
+        "study = fm.study('non-box')\n"
+        "study.device('cpu', precision='double')\n"
+        f"study.resources(fm.ComputeResources.from_ir({resources.to_ir()!r}))\n"
+        "film = study.geometry(fm.Cylinder(radius=50e-9, height=4e-9), 'film')\n"
+        "film.Ms = 800e3\nfilm.Aex = 13e-12\nfilm.m = fm.texture.uniform(1, 0, 0)\n",
+        encoding="utf-8",
+    )
+    loaded = load_problem_from_script(script, lightweight_assets=True)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    result = scene_document_to_problem_ir(
+        scene, requested_backend=backend, requested_device="cpu",
+        requested_precision="double", requested_mode="strict", source_root=tmp_path)
+    assert result["problem_meta"]["runtime_metadata"]["compute_resources"] == resources.to_ir()
+    rendered = tmp_path / "restored.py"
+    rendered.write_text(render_scene_document_as_script(scene), encoding="utf-8")
+    restored = export_builder_draft(load_problem_from_script(rendered, lightweight_assets=True))
+    assert restored["compute_resources"] == resources.to_ir()
+    assert "cylinder" in rendered.read_text().lower()
+
+
 def test_compute_resources_default_payload_matches_canonical_wire_shape() -> None:
     assert fm.ComputeResources().to_ir() == {
         "schema_version": "compute_resources.v1",

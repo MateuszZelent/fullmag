@@ -1181,6 +1181,10 @@ impl HybridEngineCoordinator {
         directory: &Path,
         access_token: &str,
     ) -> Result<StageExecOutcome, String> {
+        // A recovered run can predate today's admission checks. Never send
+        // its distributed work to a single-host engine, even when resuming.
+        entry.policy.require_legacy_worker(stage.resolved_target)
+            .map_err(|_| "The selected engine cannot execute this stage with CPU MPI.".to_owned())?;
         if stage.resolved_target == EngineTarget::PcssReserved {
             let id = entry
                 .reservation_id

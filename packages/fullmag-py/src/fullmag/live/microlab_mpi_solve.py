@@ -9,7 +9,9 @@ import re
 from typing import Any, Literal
 from uuid import UUID
 
-from .microlab_cpu_mpi import _canonical, _plan, _send, _valid_task
+from .microlab_cpu_mpi import (
+    _canonical, _plan, _send, _valid_node_count, _valid_rank_count, _valid_task,
+)
 from .microlab_pool import MicroLabPoolError
 
 
@@ -23,7 +25,7 @@ def _uuid(value: str) -> bool:
 def _identity(request_id: str, reservation: dict[str, Any], solve_id: str) -> dict[str, Any]:
     try:
         hosts = reservation["allocated_hosts"]
-        if (not _uuid(request_id) or not _uuid(solve_id) or len(hosts) not in (2, 3)
+        if (not _uuid(request_id) or not _uuid(solve_id) or not _valid_node_count(len(hosts))
                 or not _valid_task(reservation, len(hosts))
                 or not isinstance(reservation["slurm_job_id"], str)):
             raise ValueError("Invalid reservation identity")
@@ -105,6 +107,14 @@ def _model_valid(m: dict[str, Any]) -> bool:
                 and all(_number(x, -1e9, 1e9) for x in field) and type(m["demag"]) is bool)
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
+
+
+def _fits_partition(model: dict[str, Any], ranks: int) -> bool:
+    nx, ny, nz = model["cells"]
+    if model["engine"] == "fem":
+        return nx * ny * nz >= ranks
+    # FDM partitions only X and Y. Each process must own a nonempty tile.
+    return any(ranks % px == 0 and ranks // px <= ny for px in range(1, min(nx, ranks) + 1))
 
 
 def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
@@ -241,7 +251,7 @@ def _reply(reply: Any, body: dict[str, Any], nodes: int, ranks: int | None = Non
                  and all(reply[k] == v for k,v in identity.items()) and reply["operation"] == body["operation"]
                  and reply["engine"] in ("fdm", "fem") and reply["state"] in ("running", "succeeded", "failed")
                  and type(reply["nodes"]) is int and reply["nodes"] == nodes
-                 and type(reply["ranks"]) is int and reply["ranks"] in (reply["nodes"], 2*reply["nodes"])
+                 and _valid_rank_count(reply["nodes"], reply["ranks"])
                  and (ranks is None or reply["ranks"] == ranks)
                  and (s is not None) == (reply["state"] == "succeeded")
                  and ("model" not in body or reply["engine"] == body["model"]["engine"]))
@@ -279,7 +289,15 @@ def solve_microlab_cpu_mpi(request_id: str, *, reservation: dict[str, Any], solv
     identity, nodes, ranks = _layout(request_id, reservation, solve_id, confirmed_reservation)
     if reservation["status"] != "RUNNING":
         raise ValueError("The CPU MPI reservation must be running")
-    body = dict(operation="solve_cpu_mpi", **identity, model=_lower(problem, engine, steps))
+    model = _lower(problem, engine, steps)
+    # Legacy worker records do not specify ranks per host. Reject only if no
+    # supported layout fits, leaving the exact check to the reservation owner.
+    layouts = (ranks,) if ranks is not None else tuple(
+        r for r in (nodes, 2 * nodes) if _valid_rank_count(nodes, r)
+    )
+    if not any(_fits_partition(model, count) for count in layouts):
+        raise ValueError(f"{engine.upper()} grid cannot be partitioned across the reserved MPI ranks")
+    body = dict(operation="solve_cpu_mpi", **identity, model=model)
     return _reply(_send(body, local_api_url, local_api_token, session_handle), body, nodes, ranks)
 
 

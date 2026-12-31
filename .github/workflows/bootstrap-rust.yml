@@ -63,14 +63,25 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::run_intent_batch_requires_exact_objects_and_preserves_idempotent_replay -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_execution::applied_script_compute::single_capture_multi_stage_compute_runs_python_once_and_tracks_runtime_dependencies -- --exact
 
-      - name: Verify MicroLab shared runner geometry validation
-        run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::shared::frozen::tests::woodpile_dimensions_are_not_shell_commands -- --exact
+      - name: Verify MicroLab shared runner inputs and rejections
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::shared::frozen::tests::woodpile_dimensions_are_not_shell_commands -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::shared::mesh::tests::new_runner_inputs_omit_only_solid_woodpile_defaults -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::runners::tests::large_validation_errors_still_report_a_definite_rejection -- --exact
 
       - name: Verify pinned CPU MPI solve and status contracts
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::tests::only_explicit_cpu_mpi_status_not_found_gets_reservation_code -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::solve::tests::validates_solve_and_status_identity_and_result -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::solve::tests::rejects_invalid_models_and_unknown_fields -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::solve::tests::solve_status_accepts_only_supported_node_and_rank_pairs -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::tests::all_modes_accept_only_supported_layouts_and_exact_budgets -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::derives_all_supported_layouts_and_blocks_legacy_targets -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::authored_distributed_study_cannot_run_as_a_single_process_or_lose_its_budget -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::invalid_persisted_preferences_fail_closed -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::mpi_policy::tests::distributed_cpu_ir_rejects_gpu_intent_before_planning -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::shared::mesh::tests::default_mesh_sources_are_captured_once_and_never_sent_as_local_paths -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::study_dag_orchestrator::tests::sweep_workers_reject_distributed_studies_before_launch_and_retry -- --exact
 
       - name: Verify MicroLab saved login and explicit removal across local instances
         run: |
@@ -398,6 +409,9 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_preserves_unfinished_run_status_and_observations -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_preserves_solver_trace_when_no_table_is_requested -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib time_events::tests::native_fem_events_use_run_start_for_outputs_and_waveform_origin_for_drives -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib time_events::tests::native_fem_keeps_adjacent_pulse_edges -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib table_autosave::tests::fem_terminal_tick_uses_the_absolute_end_after_a_pause -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib interactive_runtime::tests::paused_fem_keeps_the_stage_local_pulse_edge -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib spin_wave_response::tests::p1_lumped_volume_excludes_air_elements -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib spin_wave_response::tests::gamma_table_clock_coalesces_two_native_cadences_and_preserves_run_end -- --exact
 

@@ -35749,6 +35749,51 @@
           },
           "pcss_defaults": {
             "properties": {
+              "cpu_mpi": {
+                "additionalProperties": false,
+                "description": "Explicit CPU MPI topology. Legacy Remote Engine workers cannot dispatch this allocation.",
+                "not": {
+                  "properties": {
+                    "nodes": {
+                      "not": {
+                        "enum": [
+                          2,
+                          3
+                        ]
+                      }
+                    },
+                    "ranks_per_node": {
+                      "enum": [
+                        2
+                      ]
+                    }
+                  }
+                },
+                "properties": {
+                  "fabric": {
+                    "enum": [
+                      "infiniband_required"
+                    ],
+                    "type": "string"
+                  },
+                  "nodes": {
+                    "maximum": 15,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "ranks_per_node": {
+                    "maximum": 2,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "nodes",
+                  "ranks_per_node",
+                  "fabric"
+                ],
+                "type": "object"
+              },
               "failure_policy": {
                 "enum": [
                   "continue_independent",
@@ -35770,6 +35815,7 @@
                 "type": "boolean"
               },
               "num_cpus": {
+                "description": "For CPU MPI, solver CPUs per node. Four service CPUs are added per node.",
                 "maximum": 128,
                 "minimum": 4,
                 "type": "integer"
@@ -85038,6 +85084,23 @@
                         "properties": {
                           "allocation": {
                             "additionalProperties": false,
+                            "not": {
+                              "properties": {
+                                "nodes": {
+                                  "not": {
+                                    "enum": [
+                                      2,
+                                      3
+                                    ]
+                                  }
+                                },
+                                "ranks_per_node": {
+                                  "enum": [
+                                    2
+                                  ]
+                                }
+                              }
+                            },
                             "properties": {
                               "fabric": {
                                 "enum": [
@@ -85052,8 +85115,8 @@
                                 "type": "integer"
                               },
                               "nodes": {
-                                "maximum": 3,
-                                "minimum": 2,
+                                "maximum": 15,
+                                "minimum": 1,
                                 "type": "integer"
                               },
                               "ranks_per_node": {
@@ -85202,6 +85265,23 @@
                     "properties": {
                       "allocation": {
                         "additionalProperties": false,
+                        "not": {
+                          "properties": {
+                            "nodes": {
+                              "not": {
+                                "enum": [
+                                  2,
+                                  3
+                                ]
+                              }
+                            },
+                            "ranks_per_node": {
+                              "enum": [
+                                2
+                              ]
+                            }
+                          }
+                        },
                         "properties": {
                           "fabric": {
                             "enum": [
@@ -85216,8 +85296,8 @@
                             "type": "integer"
                           },
                           "nodes": {
-                            "maximum": 3,
-                            "minimum": 2,
+                            "maximum": 15,
+                            "minimum": 1,
                             "type": "integer"
                           },
                           "ranks_per_node": {
@@ -85579,8 +85659,8 @@
                           "type": "string"
                         },
                         "nodes": {
-                          "maximum": 3,
-                          "minimum": 2,
+                          "maximum": 15,
+                          "minimum": 1,
                           "type": "integer"
                         },
                         "operation": {
@@ -85591,8 +85671,8 @@
                           "type": "string"
                         },
                         "ranks": {
-                          "maximum": 6,
-                          "minimum": 2,
+                          "maximum": 15,
+                          "minimum": 1,
                           "type": "integer"
                         },
                         "request_id": {
@@ -85725,7 +85805,7 @@
                                 "items": {
                                   "type": "string"
                                 },
-                                "maxItems": 3,
+                                "maxItems": 15,
                                 "type": "array"
                               },
                               "attempt_id": {
@@ -85773,6 +85853,23 @@
                           "properties": {
                             "allocation": {
                               "additionalProperties": false,
+                              "not": {
+                                "properties": {
+                                  "nodes": {
+                                    "not": {
+                                      "enum": [
+                                        2,
+                                        3
+                                      ]
+                                    }
+                                  },
+                                  "ranks_per_node": {
+                                    "enum": [
+                                      2
+                                    ]
+                                  }
+                                }
+                              },
                               "properties": {
                                 "fabric": {
                                   "enum": [
@@ -85787,8 +85884,8 @@
                                   "type": "integer"
                                 },
                                 "nodes": {
-                                  "maximum": 3,
-                                  "minimum": 2,
+                                  "maximum": 15,
+                                  "minimum": 1,
                                   "type": "integer"
                                 },
                                 "ranks_per_node": {
@@ -85882,6 +85979,23 @@
                       "properties": {
                         "allocation": {
                           "additionalProperties": false,
+                          "not": {
+                            "properties": {
+                              "nodes": {
+                                "not": {
+                                  "enum": [
+                                    2,
+                                    3
+                                  ]
+                                }
+                              },
+                              "ranks_per_node": {
+                                "enum": [
+                                  2
+                                ]
+                              }
+                            }
+                          },
                           "properties": {
                             "fabric": {
                               "enum": [
@@ -85896,8 +86010,8 @@
                               "type": "integer"
                             },
                             "nodes": {
-                              "maximum": 3,
-                              "minimum": 2,
+                              "maximum": 15,
+                              "minimum": 1,
                               "type": "integer"
                             },
                             "ranks_per_node": {
@@ -85935,8 +86049,8 @@
                           "additionalProperties": false,
                           "properties": {
                             "allocated_cpus": {
-                              "maximum": 384,
-                              "minimum": 20,
+                              "maximum": 1920,
+                              "minimum": 10,
                               "type": "integer"
                             },
                             "allocated_cpus_per_node": {
@@ -85945,18 +86059,18 @@
                               "type": "integer"
                             },
                             "concurrent_nodes": {
-                              "maximum": 96,
-                              "minimum": 2,
+                              "maximum": 480,
+                              "minimum": 1,
                               "type": "integer"
                             },
                             "memory_mib": {
-                              "maximum": 3145728,
-                              "minimum": 49152,
+                              "maximum": 15728640,
+                              "minimum": 24576,
                               "type": "integer"
                             },
                             "ranks": {
-                              "maximum": 6,
-                              "minimum": 2,
+                              "maximum": 15,
+                              "minimum": 1,
                               "type": "integer"
                             },
                             "slurm_cpus_per_task": {
@@ -85965,8 +86079,8 @@
                               "type": "integer"
                             },
                             "solver_cpus": {
-                              "maximum": 372,
-                              "minimum": 12,
+                              "maximum": 1860,
+                              "minimum": 6,
                               "type": "integer"
                             }
                           },
@@ -86870,6 +86984,70 @@
                       "format": "int64",
                       "type": "integer"
                     },
+                    "cpu_mpi_allocation": {
+                      "additionalProperties": false,
+                      "not": {
+                        "properties": {
+                          "nodes": {
+                            "not": {
+                              "enum": [
+                                2,
+                                3
+                              ]
+                            }
+                          },
+                          "ranks_per_node": {
+                            "enum": [
+                              2
+                            ]
+                          }
+                        }
+                      },
+                      "properties": {
+                        "fabric": {
+                          "enum": [
+                            "infiniband_required"
+                          ],
+                          "type": "string"
+                        },
+                        "memory_mib_per_node": {
+                          "maximum": 1048576,
+                          "minimum": 24576,
+                          "multipleOf": 1024,
+                          "type": "integer"
+                        },
+                        "nodes": {
+                          "maximum": 15,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "ranks_per_node": {
+                          "maximum": 2,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "schema": {
+                          "enum": [
+                            "fullmag.microlab.cpu_mpi.v1"
+                          ],
+                          "type": "string"
+                        },
+                        "threads_per_rank": {
+                          "maximum": 124,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "schema",
+                        "fabric",
+                        "nodes",
+                        "ranks_per_node",
+                        "threads_per_rank",
+                        "memory_mib_per_node"
+                      ],
+                      "type": "object"
+                    },
                     "handoffs": {
                       "items": {
                         "properties": {
@@ -87092,6 +87270,51 @@
                   "pcss_defaults": {
                     "additionalProperties": false,
                     "properties": {
+                      "cpu_mpi": {
+                        "additionalProperties": false,
+                        "description": "Explicit CPU MPI topology. Legacy Remote Engine workers cannot dispatch this allocation.",
+                        "not": {
+                          "properties": {
+                            "nodes": {
+                              "not": {
+                                "enum": [
+                                  2,
+                                  3
+                                ]
+                              }
+                            },
+                            "ranks_per_node": {
+                              "enum": [
+                                2
+                              ]
+                            }
+                          }
+                        },
+                        "properties": {
+                          "fabric": {
+                            "enum": [
+                              "infiniband_required"
+                            ],
+                            "type": "string"
+                          },
+                          "nodes": {
+                            "maximum": 15,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "ranks_per_node": {
+                            "maximum": 2,
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "nodes",
+                          "ranks_per_node",
+                          "fabric"
+                        ],
+                        "type": "object"
+                      },
                       "failure_policy": {
                         "enum": [
                           "continue_independent",
@@ -87113,6 +87336,7 @@
                         "type": "boolean"
                       },
                       "num_cpus": {
+                        "description": "For CPU MPI, solver CPUs per node. Four service CPUs are added per node.",
                         "maximum": 128,
                         "minimum": 4,
                         "type": "integer"

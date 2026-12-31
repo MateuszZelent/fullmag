@@ -152,6 +152,8 @@ pub(crate) struct ArtifactPipelineSummary {
     pub scalar_row_writer_wall_time_ns: u64,
     pub field_snapshot_writer_wall_time_ns: u64,
     pub native_field_snapshot_writer_wall_time_ns: u64,
+    /// The study table must use the same time origin as the streamed FEM fields.
+    pub fem_output_clock: Option<FieldScheduleClock>,
     /// Root of stage-autosave artifacts, including the default same-root case.
     /// Finalization after writer drain uses the exact stage identity below.
     pub autosave_root: Option<PathBuf>,
@@ -1590,22 +1592,14 @@ impl StageAutosaveRuntime {
     }
 
     fn finish(mut self) -> Result<(), String> {
-        if self.relaxation_clock {
-            if let (Some(table), Some(stats)) = (self.table.as_mut(), self.last_stats.as_ref()) {
-                if table.append_final_if_needed(stats)? {
-                    let values = table
-                        .last_row()
-                        .expect("final append created a row")
-                        .values
-                        .clone();
-                    self.state.append_table_row(
-                        &mut self.writer,
-                        StageSampleCoordinate::AcceptedStep {
-                            accepted_step: stats.step,
-                        },
-                        &values,
-                    )?;
-                }
+        if let (Some(table), Some(stats)) = (self.table.as_mut(), self.last_stats.as_ref()) {
+            if table.append_final_if_needed(stats)? {
+                let row = table.last_row().expect("final append created a row");
+                self.state.append_table_row(
+                    &mut self.writer,
+                    coordinate(self.relaxation_clock, stats),
+                    &row.values,
+                )?;
             }
         }
         self.state.finish_stage(&mut self.writer).map(|_| ())
@@ -2816,6 +2810,9 @@ fn writer_loop(
                 record_writer_job_time(&mut summary, &diagnostics, ArtifactWriterJobKind::NativeFieldSnapshot, start.elapsed());
             }
             ArtifactJob::FieldScheduleStart { origin_s, clock } => {
+                if matches!(clock, FieldScheduleClock::Fem { .. }) {
+                    summary.fem_output_clock = Some(clock);
+                }
                 if let Some(runtime) = stage_autosave.as_mut() {
                     runtime.field_clock = clock.at_origin(origin_s);
                     runtime.table_clock = clock;
@@ -5064,6 +5061,49 @@ mod tests {
     }
 
     #[test]
+    fn physical_table_includes_the_last_accepted_time_once() {
+        let period = 60e-12;
+        for off_cadence in [false, true] {
+            let output = tempfile::tempdir().unwrap();
+            let mut config = physical_field_autosave_config(period);
+            config.policy.fields.clear();
+            config.policy.table = Some(fullmag_ir::TableAutosaveIR {
+                kind: "table_autosave".into(),
+                table_id: "default".into(),
+                sample_period_s: Some(period),
+                sample_period_policy: None,
+                resolved_sample_period_s: None,
+                every_steps: None,
+                quantities: vec!["step".into()],
+                expressions: Vec::new(),
+            });
+            let mut runtime = StageAutosaveRuntime::new(output.path(), config, None).unwrap();
+            let mut expected: Vec<_> = (0..=66).map(|k| k as f64 * period).collect();
+            if off_cadence {
+                expected.push(4e-9);
+            }
+            for (step, &time) in expected.iter().enumerate() {
+                runtime.append_scalar(&StepStats {
+                    step: step as u64,
+                    time,
+                    ..StepStats::default()
+                }).unwrap();
+            }
+            runtime.finish().unwrap();
+            let index = crate::autosave_zarr::read_logical_index(
+                &output.path().join("state.zarr"),
+            ).unwrap();
+            assert_eq!(index.len(), expected.len());
+            for (row, time) in index.iter().zip(expected) {
+                let StageSampleCoordinate::PhysicalTime { time_s } = row.coordinate else {
+                    panic!("expected physical time, got {:?}", row.coordinate);
+                };
+                assert!(crate::time_events::same_physical_time(time_s, time));
+            }
+        }
+    }
+
+    #[test]
     fn field_autosave_preserves_snapshots_admitted_by_the_output_clock() {
         let output = tempfile::tempdir().expect("temporary field autosave");
         let period = 10e-12;
@@ -5157,8 +5197,9 @@ mod tests {
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Mechanics(origin))),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Mechanics(origin))),
+            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Fem { origin, offset: 0.0, end: origin + 2.0 * period })),
         ] {
-            let due = if absolute_clock == Some(FieldScheduleClock::Mechanics(origin)) {
+            let due = if matches!(absolute_clock, Some(FieldScheduleClock::Mechanics(_) | FieldScheduleClock::Fem { .. })) {
                 period
             } else {
                 due
@@ -5205,7 +5246,11 @@ mod tests {
                 .expect("enqueue field");
             }
             drop(recorder);
-            pipeline.finish().expect("drain field writer");
+            let summary = pipeline.finish().expect("drain field writer");
+            assert_eq!(
+                summary.fem_output_clock,
+                absolute_clock.filter(|clock| matches!(clock, FieldScheduleClock::Fem { .. })),
+            );
             let index = fs::read_to_string(recording.path().join("state.zarr/continuous/index.jsonl"))
                 .expect("read stage coordinates");
             let times: Vec<_> = index
