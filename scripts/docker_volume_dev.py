@@ -3335,8 +3335,8 @@ def _read_publication_observation(read, *, deadline):
 _PUBLICATION_PHASE_SECONDS = 4 * 60 * 60
 
 
-def _confirm_failed_make(control, operation, backend, logs):
-    """Distinguish a stopped producer from loss of the detached Compose client."""
+def _confirm_failed_producer(control, operation, backend, logs, *, diagnostic=None):
+    """Distinguish a completed build from loss of the detached Compose client."""
     from docker_volume_development_interrupted import _docker_timestamp_ns
     import docker_volume_resources as resources
 
@@ -3344,8 +3344,18 @@ def _confirm_failed_make(control, operation, backend, logs):
     if (not operation.get("disk_producer_pending") or operation.get("daemon_pending") is not False
             or receipt.get("phase") != "development" or receipt.get("state") != "starting-services"
             or receipt.get("ui_mode") != "gui" or receipt.get("control_volume") != control.volume
-            or receipt.get("compose_project") != control.project or "disk_grant" not in operation
-            or "phase=start state=handoff" in logs
+            or receipt.get("compose_project") != control.project or "disk_grant" not in operation):
+        return
+    if diagnostic is not None:
+        from docker_volume_preowner_drained import OWNERLESS_PARENT_ERROR, _ownerless_api_probe
+
+        if (_readiness_failure(diagnostic, logs) != OWNERLESS_PARENT_ERROR
+                or receipt.get("ledger_profile") != "group-ledger-v1"
+                or receipt.get("worker_cgroup", {}).get("state") != "ready"
+                or receipt["worker_cgroup"].get("container_id") != backend.get("Id")
+                or not receipt.get("inputs", {}).get("terminal_observation")):
+            return
+    elif ("phase=start state=handoff" in logs
             or not re.search(r"(?m)^backend-dev: phase=make state=complete exit_code=2 duration_ms=\d+\r?\n"
                              r"backend-dev: canonical Make target failed with exit code 2\s*\Z", logs)):
         return
@@ -3380,6 +3390,13 @@ def _confirm_failed_make(control, operation, backend, logs):
                         or row["HostConfig"]["RestartPolicy"]["Name"] != "no" or row["RestartCount"] != 0):
                     raise BuildControlError("DEV producer incarnation changed")
             state = rows[0]["State"]
+            if diagnostic is not None:
+                if (state["Status"] != "running" or state["Running"] is not True
+                        or state["Pid"] <= 1 or state["Pid"] != backend["State"]["Pid"]
+                        or any(state[k] is not False for k in ("Paused", "Dead", "Restarting", "OOMKilled"))
+                        or state.get("Error")):
+                    raise BuildControlError("Diagnostic backend changed during admission")
+                return rows
             fields = ("StartedAt", "FinishedAt", "Status", "Running", "Pid", "ExitCode", "OOMKilled")
             if (any(state[k] != backend["State"][k] for k in fields)
                     or state["Status"] != "exited" or state["ExitCode"] != 2 or state["Pid"] != 0
@@ -3390,25 +3407,38 @@ def _confirm_failed_make(control, operation, backend, logs):
                 raise BuildControlError("Backend Make exit is not proven")
             return rows
 
-        stopped, frontend = observe()
-        for role, row in (("backend", stopped), ("frontend", frontend)):
+        observed_backend, frontend = observe()
+        for role, row in (("backend", observed_backend), ("frontend", frontend)):
             image, = json.loads(docker_capture("image", "inspect", row["Image"]).stdout)
             _validate_retained_service(document, row, role, image["Config"],
                                        expected_started_at=receipt[role + "_started_at"])
+        if diagnostic is not None:
+            handoff = control.read(root + "/handoff-log.json")
+            if (handoff.get("started_at") != receipt["backend_started_at"]
+                    or "phase=start state=handoff" not in handoff.get("log", "")):
+                return
+            probe = _ownerless_api_probe(ids[0])
+            if probe["process_receipt"] != diagnostic or probe["active_session"] is not False:
+                return
         # A concurrent frontend install is a producer too. Require the image's
         # own liveness probe and recheck both incarnations after running it.
         if not _run_podman_healthcheck(frontend, ids[1]):
             return
-        stopped, frontend = observe()
+        observed_backend, frontend = observe()
         if (frontend["State"]["Running"] is not True
                 or frontend["State"]["Health"]["Status"] != "healthy"):
             return
+        if diagnostic is not None:
+            if _ownerless_api_probe(ids[0]) != probe or control.read(root + "/handoff-log.json") != handoff:
+                return
+            evidence = {k: probe[k] for k in ("process_tree_sha256", "processes_sha256", "api_instance_sha256")}
+        else:
+            state = observed_backend["State"]
+            evidence = {"finished_at": state["FinishedAt"], "exit_code": state["ExitCode"],
+                        "oom_killed": state["OOMKilled"], "log_sha256": hashlib.sha256(logs.encode()).hexdigest()}
         resources._podman_start(control, binding, receipt, ids[0])
-        state = stopped["State"]
-        evidence = {"finished_at": state["FinishedAt"], "exit_code": state["ExitCode"],
-                    "oom_killed": state["OOMKilled"], "log_sha256": hashlib.sha256(logs.encode()).hexdigest()}
     # Only BuildControl may settle after durable LOGGED, terminal and lease exit.
-    receipt["builder_exit"] = evidence
+    receipt["diagnostic_handoff" if diagnostic is not None else "builder_exit"] = evidence
     operation.pop("disk_producer_pending")
 
 
@@ -3441,7 +3471,7 @@ def _wait_for_publication(control, operation, backend_id, *, timeout=None, publi
                           {"started_at": started_at, "log": logs})
             if not handoff_seen and operation.get("disk_producer_pending"):
                 try:
-                    _confirm_failed_make(control, operation, actual, logs)
+                    _confirm_failed_producer(control, operation, actual, logs)
                 except (BuildControlError, EngineError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
                     mirror_console("Make exit unconfirmed, retaining Podman reservation: " + type(error).__name__ + "\n")
             raise BuildControlError("Backend exited during build; logs and volumes retained: " + logs[-4000:])
@@ -3706,6 +3736,12 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
                     "backend_started_at": operation["receipt"]["backend_started_at"],
                     "error": failure,
                 })
+                if operation.get("disk_producer_pending"):
+                    try:
+                        _confirm_failed_producer(control, operation, services[0], logs, diagnostic=process_receipt)
+                    except (BuildControlError, EngineError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+                        mirror_console("Diagnostic handoff unconfirmed, retaining reservation: "
+                                       + type(error).__name__ + "\n")
                 raise BuildControlError(failure)
         if all(readiness):
             break
