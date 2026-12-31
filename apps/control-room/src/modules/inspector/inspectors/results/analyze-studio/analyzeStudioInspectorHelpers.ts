@@ -305,6 +305,7 @@ export function buildTrajectoryPipelineSpecForInstance(
   trajectoryPath: string,
   catalog: TrajectoryTargetCatalogWire | null | undefined,
   axisOrder?: string | null,
+  selectedArray?: string | null,
 ): TrajectoryPipelineSpecWithTarget {
   const params = instance.draftParams;
   const operation = resolveOperationForInstance(instance);
@@ -312,7 +313,7 @@ export function buildTrajectoryPipelineSpecForInstance(
   const indexRoi = extractWireIndexRoi(instance.targetScope, catalog, axisOrder);
   return {
     path: trajectoryPath,
-    array_name: typeof params.arrayName === "string" ? params.arrayName : null,
+    array_name: typeof params.arrayName === "string" && params.arrayName.trim() ? params.arrayName : selectedArray ?? null,
     t_start_s: typeof params.tStartS === "number" ? params.tStartS : null,
     t_end_s: typeof params.tEndS === "number" ? params.tEndS : null,
     frame_start: typeof params.frameStart === "number" ? params.frameStart : null,

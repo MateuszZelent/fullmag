@@ -59,6 +59,31 @@ function setup(change?: Partial<SourceInspectionRecord>, gridShape: [number, num
 }
 
 describe("Space-Time FFT in the Analyze tree", () => {
+  it("does not compute a different array using the default grid", async () => {
+    const { workspace, id, run, instance } = setup();
+    workspace.patchInstanceDraftParams(id, { arrayName: "stages/ringdown/m" });
+    const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);
+    await run({ runPipeline });
+    expect(runPipeline).not.toHaveBeenCalled();
+    expect(instance().status).toBe("failed");
+  });
+
+  it("lets the API validate a shorter window when the full trace is irregular", async () => {
+    const { workspace, id, run, instance } = setup();
+    const sourceId = instance().sourceId!;
+    const record = workspace.get().sourceInspections[sourceId]!;
+    workspace.setSourceInspection(sourceId, {
+      ...record, trajectoryInspect: { ...record.trajectoryInspect!, uniform_sampling: false },
+    });
+    const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);
+    await run({ runPipeline });
+    expect(runPipeline).not.toHaveBeenCalled();
+    workspace.patchInstanceDraftParams(id, { tEndS: 1.86e-9 });
+    await run({ runPipeline });
+    expect(runPipeline).toHaveBeenCalledTimes(1);
+    expect(runPipeline.mock.calls[0]?.[0].t_end_s).toBe(1.86e-9);
+  });
+
   it("honours the selected time, passband, component and transverse power reduction", async () => {
     const { workspace, id, run } = setup();
     workspace.patchInstanceDraftParams(id, {

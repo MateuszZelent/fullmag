@@ -98,6 +98,7 @@ export function ModeSetupDialog(props: ModeDialogProps) {
           )}
           <section className="grid gap-1.5 rounded-fm-card border border-fm-border-subtle p-3">
             <h4 className="font-semibold">From spectrum · revision {parent.outputRevision}</h4>
+            {spec.array_name && <p className="break-all">Recorded array · {spec.array_name}</p>}
             <p>{spec.frame_start != null || spec.frame_end != null
               ? `Frames [${spec.frame_start ?? 0}, ${spec.frame_end ?? "end"})`
               : `Time (ns) · ${quantity(spec.t_start_s, 1e9, "first")} – ${quantity(spec.t_end_s, 1e9, "last")}`}</p>

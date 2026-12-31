@@ -1,5 +1,7 @@
 "use client";
 
+import { SignalRecordingField } from "@/shared/analysis/SignalRecordingField";
+import { resetRecordingParams, resolveSignalRecording } from "@/shared/domain/analysis/signalRecording";
 import { SignalSettingsFields } from "@/shared/analysis/SignalSettingsFields";
 import { isSignalAnalysis, signalSettingsProblem } from "@/shared/domain/analysis/signalSettings";
 import {
@@ -123,9 +125,13 @@ function draftFromInstance(
   instance: AnalysisInstance,
   definition: AnalyzeModuleDefinition | null,
   inspections: AnalyzeWorkspaceRuntimeState["sourceInspections"],
+  sources: AnalyzeWorkspaceRuntimeState["sources"],
 ): InstanceInspectorDraft {
   const params = instance.draftParams;
-  const inspection = instance.sourceId ? inspections[instance.sourceId] : undefined;
+  const base = instance.sourceId ? inspections[instance.sourceId] : undefined;
+  const inspection = isSignalAnalysis(instance.moduleId)
+    ? resolveSignalRecording(sources.find(s => s.id === instance.sourceId), base, params, instance.inputBindings).inspection
+    : base;
   const meta = inspection?.trajectoryInspect;
   const gridShape = effectiveSpaceTimeGridShape(
     meta?.grid_shape, instance.targetScope, inspection?.targetCatalog ?? meta?.target_catalog,
@@ -179,8 +185,8 @@ export function AnalyzeInstanceInspector({
   );
 
   const draft = useMemo(
-    () => draftFromInstance(instance, definition, state.sourceInspections),
-    [definition, instance, state.sourceInspections],
+    () => draftFromInstance(instance, definition, state.sourceInspections, state.sources),
+    [definition, instance, state.sourceInspections, state.sources],
   );
 
   const baseline = useMemo(() => {
@@ -198,8 +204,9 @@ export function AnalyzeInstanceInspector({
       },
       definition,
       state.sourceInspections,
+      state.sources,
     );
-  }, [definition, draft, instance, state.sourceInspections]);
+  }, [definition, draft, instance, state.sourceInspections, state.sources]);
 
   const dirtyFields = useMemo(() => {
     const dirty = new Set<string>();
@@ -253,6 +260,17 @@ export function AnalyzeInstanceInspector({
         return;
       }
       if (key === "sourceId" && typeof value === "string") {
+        if (isSignalAnalysis(instance.moduleId)) {
+          const sourceId = value === "__none__" ? null : value;
+          if (instance.sourceId === sourceId) return;
+          workspace.updateInstanceDraft(instance.instanceId, {
+            sourceId, sourceRevision: sourceId ? workspace.get().sourceRevisions[sourceId] ?? null : null,
+            inputBindings: instance.inputBindings.filter(binding => binding.kind !== "source_dataset"),
+            targetScope: { kind: "all_recorded_samples" },
+            draftParams: resetRecordingParams(instance.draftParams, null, true),
+          });
+          return;
+        }
         workspace.changeInstanceSource(
           instance.instanceId,
           value === "__none__" ? null : value,
@@ -289,7 +307,7 @@ export function AnalyzeInstanceInspector({
         });
       }
     },
-    [instance.instanceId, instance.moduleId, workspace],
+    [instance, workspace],
   );
 
   const handleRevertField = useCallback(
@@ -316,8 +334,13 @@ export function AnalyzeInstanceInspector({
         definition?.inputContract !== "multi-input",
     );
     const signal = isSignalAnalysis(instance.moduleId);
-    const inspection = instance.sourceId ? state.sourceInspections[instance.sourceId] : undefined;
-    const signalProblem = signalSettingsProblem(instance.moduleId, instance.draftParams, instance.targetScope, inspection);
+    const boundSource = instance.sourceId
+      ? state.sources.find((s) => s.id === instance.sourceId) ?? null
+      : null;
+    const base = instance.sourceId ? state.sourceInspections[instance.sourceId] : undefined;
+    const recording = resolveSignalRecording(boundSource, base, instance.draftParams, instance.inputBindings);
+    const inspection = signal ? recording.inspection : base;
+    const signalProblem = (signal ? recording.problem : null) ?? signalSettingsProblem(instance.moduleId, instance.draftParams, instance.targetScope, inspection);
     const acceptedQuantities = definition?.acceptedReferenceQuantities ?? [];
     const showAnalyticalModelsSection = acceptedQuantities.length > 0;
 
@@ -339,9 +362,6 @@ export function AnalyzeInstanceInspector({
       return matchCompatibleAnalyticalModels(acceptedQuantities, [summary]).length > 0;
     });
 
-    const boundSource = instance.sourceId
-      ? state.sources.find((s) => s.id === instance.sourceId) ?? null
-      : null;
 
     const facts: InspectorFact[] = [
       { id: "module", label: "Module", value: instance.moduleId === "analysis.space-time-fft" &&
@@ -505,6 +525,18 @@ export function AnalyzeInstanceInspector({
                 label: "Data source",
                 options: sourceOptions,
               },
+              ...(signal ? [{
+                type: "custom" as const,
+                label: "Recording",
+                render: () => (
+                  <SignalRecordingField workspace={workspace} selection={recording} bindings={instance.inputBindings}
+                    onChange={change => workspace.updateInstanceDraft(instance.instanceId, {
+                      ...(change.inputBindings ? { inputBindings: change.inputBindings } : {}),
+                      draftParams: resetRecordingParams(instance.draftParams, change.arrayName, Boolean(change.inputBindings)),
+                      targetScope: { kind: "all_recorded_samples" },
+                    })} />
+                ),
+              }] : []),
               ...(instance.inputBindings.length > 0
                 ? [
                     {

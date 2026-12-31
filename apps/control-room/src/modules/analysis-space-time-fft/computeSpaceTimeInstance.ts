@@ -5,6 +5,7 @@ import {
   type DerivedDatasetRegistry,
   type SourceInspectionRecord,
 } from "@/kernel/analysis";
+import { resolveSignalRecording } from "@/shared/domain/analysis/signalRecording";
 import { normalizeFftDraftParams } from "@/shared/domain/analysis/fftSpectrumModel";
 import { validateTargetScope } from "@/shared/domain/analysis/targetScopeModel";
 import {
@@ -30,10 +31,10 @@ function buildInstanceSpec(
   mode: SpaceTimeFftMode,
 ): Built {
   const meta = inspection?.trajectoryInspect;
-  if (!meta?.grid_shape || inspection?.status !== "ready" || !meta.uniform_sampling ||
+  if (!meta?.grid_shape || inspection?.status !== "ready" ||
       !meta.grid_shape.every((n) => Number.isSafeInteger(n) && n > 0) ||
       !meta.cell_size_m?.slice(0, 2).every((n) => Number.isFinite(n) && n > 0)) {
-    throw new Error("Space-Time FFT requires an inspected grid, cell sizes and uniform time sampling.");
+    throw new Error("Space-Time FFT requires an inspected grid and cell sizes.");
   }
   const catalog = inspection.targetCatalog ?? meta.target_catalog;
   if (meta.synthetic_fallback || inspection.isSynthetic || inspection.isFemNodalTrajectory ||
@@ -78,9 +79,10 @@ function buildInstanceSpec(
   }, {
     discretization: catalog?.discretization === "fdm_multilayer" ? "fdm_multilayer" : "fdm",
     gridShape: meta.grid_shape,
-    nyquistHz: meta.nyquist_hz,
+    nyquistHz: meta.uniform_sampling ? meta.nyquist_hz : undefined,
     targetCatalog: catalog,
-    uniformSamplingHint: meta.uniform_sampling,
+    // A truncated preview cannot certify this window. The API validates it before FFT.
+    uniformSamplingHint: time.tStartS != null || time.tEndS != null ? undefined : meta.uniform_sampling,
   });
   if (!built.ok) throw new Error(built.message);
   return built;
@@ -136,7 +138,9 @@ export async function computeSpaceTimeFft(
     workspace.get().instances.find((row) => row.instanceId === instanceId)?.activeAttempt?.attemptId === attemptId;
   try {
     if (!source) throw new Error("Select a recorded spatial trajectory.");
-    const { spec, outputKind, effectiveGridShape } = buildInstanceSpec(instance, state.sourceInspections[source.id], mode);
+    const recording = resolveSignalRecording(source, state.sourceInspections[source.id], params, instance.inputBindings);
+    if (recording.problem) throw new Error(recording.problem);
+    const { spec, outputKind, effectiveGridShape } = buildInstanceSpec(instance, recording.inspection, mode);
     const ownerKey = buildDerivedDatasetOwnerKey({ api });
     const options = { signal: controller.signal };
     const result = await (runner

@@ -9,6 +9,15 @@ import { buildTrajectoryPipelineSpecForInstance } from "./analyzeStudioInspector
 import { AnalyzeStudioInspector } from "./AnalyzeStudioInspector";
 
 describe("AnalyzeStudioInspector (unified InspectorTemplate)", () => {
+  it("keeps the inspected stage array when building an STFT request", () => {
+    const store = createAnalyzeWorkspaceStore();
+    const instance = store.createDraftInstance({
+      label: "STFT", moduleId: "analysis.stft", targetScope: { kind: "all_recorded_samples" },
+    });
+    const spec = buildTrajectoryPipelineSpecForInstance(instance, "/run.zarr", null, null, "stages/ringdown/m");
+    expect(spec.array_name).toBe("stages/ringdown/m");
+  });
+
   it("renders Data Source with confirmed dt/Nyquist and explicit assumed_1ps warning", () => {
     const store = createAnalyzeWorkspaceStore();
     store.registerSource(

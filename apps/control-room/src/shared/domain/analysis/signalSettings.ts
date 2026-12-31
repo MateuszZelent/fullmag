@@ -35,7 +35,14 @@ export function signalSettingsProblem(
     inspection?.isFemNodalTrajectory ? "fem_nodal" : meta?.axis_order,
   );
   if (!scope.valid) return scope.issues[0]?.message ?? "Select a supported target.";
-  const range = signalRangeProblem(params, meta?.nyquist_hz);
+  // An irregular tail does not disqualify an earlier uniform time window.
+  // The backend checks the exact selected timestamps before any transform.
+  const cropped = params.tStartS != null || params.tEndS != null ||
+    params.frameStart != null || params.frameEnd != null;
+  if (meta?.uniform_sampling === false && !cropped) {
+    return "This recording has uneven time steps. Choose a uniformly sampled time range.";
+  }
+  const range = signalRangeProblem(params, meta?.uniform_sampling === false ? undefined : meta?.nyquist_hz);
   if (range) return range;
   const shape = effectiveSpaceTimeGridShape(meta?.grid_shape, target, inspection?.targetCatalog ?? meta?.target_catalog);
   if (meta?.grid_shape && !shape && (target.kind === "spatial_roi" || target.kind === "custom_selection")
@@ -66,7 +73,6 @@ export function signalSettingsProblem(
     return "Hann is zero for two frames. Select more frames, Hamming or Rectangular.";
   }
   if (op === "stft") {
-    if (meta?.uniform_sampling === false) return "STFT requires uniform sampling in time.";
     if (params.component != null && !["mx", "my", "mz", "transverse"].includes(String(params.component))) {
       return "Select mx, my, mz or the transverse signal for STFT.";
     }

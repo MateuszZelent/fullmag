@@ -113,6 +113,10 @@ export function AnalysisTargetScopeSection({
   const supportsPhysicalRoi = methodSupport?.supports_physical_roi ?? true;
   const supportsZSlice = !femNodal && (methodSupport?.supports_z_slice ?? true);
 
+  const legacySampleWarning = supportsIndexRoi
+    ? "No verified magnetic mask. All samples in the selected grid range are included."
+    : "No verified magnetic mask. All recorded samples are included.";
+
   const handleKindChange = (nextKind: TargetUiSelectionKind): void => {
     const fp = catalog?.topology_fingerprint ?? undefined;
     const frame: TargetCoordinateFrame = catalog?.coordinate_frame ?? "world_cartesian_m";
@@ -651,7 +655,7 @@ export function AnalysisTargetScopeSection({
           {validation.issues.map((issue) => (
             <div className="flex items-start gap-1.5" key={`${issue.code}:${issue.field}`}>
               <ShieldAlert size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-              <span>{issue.message}</span>
+              <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{issue.message}</span>
             </div>
           ))}
           {femNodal && value.kind === "spatial_roi" ? (
@@ -672,7 +676,11 @@ export function AnalysisTargetScopeSection({
           {validation.warnings.map((warn, idx) => (
             <div className="flex items-start gap-1.5" key={`warn:${idx}`}>
               <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-              <span>{warn}</span>
+              <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]" title={warn}>
+                {catalog?.domain_source === "legacy_samples_only" &&
+                  warn === "Archive has no verified target_domains.json; only all_recorded_samples is permitted."
+                  ? legacySampleWarning : warn}
+              </span>
             </div>
           ))}
         </div>

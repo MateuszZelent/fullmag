@@ -5,10 +5,13 @@ import { useCallback, useState } from "react";
 
 import {
   ANALYZE_MODULE_REGISTRY,
+  useAnalyzeWorkspaceSelector,
   type AnalysisTargetScope,
   type AnalyzeWorkspaceStore,
   type CreateDraftInstanceIntentInput,
 } from "@/kernel/analysis";
+import { SignalRecordingField } from "@/shared/analysis/SignalRecordingField";
+import { resetRecordingParams, resolveSignalRecording } from "@/shared/domain/analysis/signalRecording";
 import { AnalysisTargetScopeSection } from "@/shared/analysis/AnalysisTargetScopeSection";
 import { SignalSettingsFields } from "@/shared/analysis/SignalSettingsFields";
 import {
@@ -51,16 +54,21 @@ function SignalSetupDialog({ request, workspace, close }: {
 }) {
   const { input } = request;
   const definition = ANALYZE_MODULE_REGISTRY.getDefinition(input.moduleId);
-  const inspection = input.source ? workspace.get().sourceInspections[input.source.id] : undefined;
-  const meta = inspection?.trajectoryInspect;
-  const catalog = inspection?.targetCatalog ?? meta?.target_catalog;
+  const record = useAnalyzeWorkspaceSelector(
+    state => input.source ? state.sourceInspections[input.source.id] : undefined, { store: workspace },
+  );
+  const [bindings, setBindings] = useState(input.inputBindings);
   const [params, setParams] = useState<SignalParams>(() => ({
     ...definition?.defaultDraftParams, ...input.draftParams,
   }));
+  const recording = resolveSignalRecording(input.source, record, params, bindings);
+  const inspection = recording.inspection;
+  const meta = inspection?.trajectoryInspect;
+  const catalog = inspection?.targetCatalog ?? meta?.target_catalog;
   const [target, setTarget] = useState<AnalysisTargetScope>(() =>
     input.targetScope ?? createDefaultTargetScopeFromCatalog(catalog));
   const [sourceError, setSourceError] = useState<string | null>(null);
-  const issue = sourceError ?? signalSettingsProblem(input.moduleId, params, target, inspection);
+  const issue = sourceError ?? recording.problem ?? signalSettingsProblem(input.moduleId, params, target, inspection);
   const fields = {
     moduleId: input.moduleId, params, target, inspection,
     onPatch: (changes: SignalParams) => setParams(current => ({ ...current, ...changes })),
@@ -72,7 +80,9 @@ function SignalSetupDialog({ request, workspace, close }: {
       setSourceError("The source changed. Close settings and select the new recording.");
       return;
     }
-    request.submit({ ...input, draftParams: params, targetScope: target });
+    request.submit({
+      ...input, inputBindings: bindings, draftParams: { ...params, arrayName: recording.arrayName }, targetScope: target,
+    });
     close();
   };
   return (
@@ -97,6 +107,12 @@ function SignalSetupDialog({ request, workspace, close }: {
         </DialogHeader>
         <div className="fm-dialog__body grid min-h-0 items-start gap-5 overflow-y-auto p-5 md:grid-cols-2">
           <div className="grid min-w-0 gap-2">
+            <SignalRecordingField workspace={workspace} selection={recording} bindings={bindings}
+              onChange={change => {
+                if (change.inputBindings) setBindings(change.inputBindings);
+                setParams(current => resetRecordingParams(current, change.arrayName, Boolean(change.inputBindings)));
+                setTarget({ kind: "all_recorded_samples" });
+              }} />
             <h4 className="text-xs font-semibold">Spatial selection</h4>
             {meta ? <p className="text-xs tabular-nums text-fm-muted">
               {meta.grid_shape?.join(" × ")}{meta.total_frames ? ` · ${meta.total_frames} frames` : ""}

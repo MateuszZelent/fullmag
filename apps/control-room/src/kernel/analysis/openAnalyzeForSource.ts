@@ -12,6 +12,8 @@ import {
   type ControlRoomApiTargetLike,
   type TrajectoryInspectRequest,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import { resolveSignalRecording } from "@/shared/domain/analysis/signalRecording";
+import { isSignalAnalysis } from "@/shared/domain/analysis/signalSettings";
 import {
   createDefaultTargetScopeFromCatalog,
   resolveInspectedTargetCatalog,
@@ -988,9 +990,11 @@ export function createAnalyzeDraftInstance(
     input.label?.trim() ||
     (registeredSource ? `${baseTitle} · ${registeredSource.label}` : baseTitle);
 
-  const targetCatalog = registeredSource && definition?.requiredDatasetKinds.includes("time_trajectory")
-    ? workspace.get().sourceInspections[registeredSource.id]?.targetCatalog
-    : null;
+  const sourceRecord = registeredSource && definition?.requiredDatasetKinds.includes("time_trajectory")
+    ? workspace.get().sourceInspections[registeredSource.id] : undefined;
+  const recording = isSignalAnalysis(input.moduleId)
+    ? resolveSignalRecording(registeredSource, sourceRecord, input.draftParams, explicitBindings) : null;
+  const targetCatalog = (recording ? recording.inspection : sourceRecord)?.targetCatalog;
   const instance = workspace.createDraftInstance({
     moduleId: input.moduleId,
     label,
@@ -1002,6 +1006,7 @@ export function createAnalyzeDraftInstance(
     draftParams: {
       ...(definition?.defaultDraftParams ?? {}),
       ...(input.draftParams ?? {}),
+      ...(recording?.arrayName ? { arrayName: recording.arrayName } : {}),
     },
     views,
     activeViewId: views[0]?.viewId ?? null,

@@ -92,7 +92,9 @@ export interface SourceInspectionRecord {
   readonly metadata?: SourceInspectionMetadata;
   /** Resolved backing trajectory file path discovered during read-only inspection. */
   readonly trajectoryPath?: string | null;
-  /** Full read-only `inspectTrajectory` response including `target_catalog` and `simulation_provenance`. */
+  /** Read-only metadata for additional arrays on this source revision, never persisted. */
+  readonly trajectoryVariants?: Readonly<Record<string, TrajectoryInspectWithTarget>>;
+  /** Full read-only `inspectTrajectory` response for the primary array. */
   readonly trajectoryInspect?: TrajectoryInspectWithTarget | null;
   /** Authoritative Target Catalog (objects, regions, discretization, method support) for Inspector Target selector. */
   readonly targetCatalog?: TrajectoryTargetCatalogWire | null;

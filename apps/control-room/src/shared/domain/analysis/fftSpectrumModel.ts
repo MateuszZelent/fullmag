@@ -285,7 +285,7 @@ export function buildFftSpectrumPipelineSpec(params: {
 
   return {
     path: params.sourcePath,
-    array_name: params.draftParams.arrayName,
+    array_name: params.draftParams.arrayName ?? params.inspectMeta?.selected_array ?? null,
     t_start_s: params.draftParams.tStartS,
     t_end_s: params.draftParams.tEndS,
     frame_start: params.draftParams.frameStart,

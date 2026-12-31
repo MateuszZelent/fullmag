@@ -1,6 +1,7 @@
 "use client";
 
-import { signalSettingsProblem } from "@/shared/domain/analysis/signalSettings";
+import { resolveSignalRecording } from "@/shared/domain/analysis/signalRecording";
+import { isSignalAnalysis, signalSettingsProblem } from "@/shared/domain/analysis/signalSettings";
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import {
@@ -226,6 +227,8 @@ function AnalyzeStudioInspectorBody({
   // An Inspector-only response must never replace a pending or newer record.
   const archiveOwnsRead = state.documentOwnerKey?.startsWith("analyze-tab:") &&
     state.sources.some((source) => source.id === activeInstanceSourceId && source.kind === "standalone-file");
+  const activeInput = state.sources.find(s => s.id === activeInstanceSourceId);
+  const sourceArray = activeInput?.kind === "standalone-file" ? activeInput.arrayName ?? null : null;
   const activeInstanceTrajPath = activeInstance
     ? resolveTrajectoryPathForInstance(activeInstance, state)
     : null;
@@ -236,7 +239,7 @@ function AnalyzeStudioInspectorBody({
         inspectionRecord?.targetCatalog) return;
     const generation = workspace.getResetGeneration();
     const inspectedPaths = inspectedSourcePathsRef.current;
-    const dedupeKey = `${generation}:${activeInstanceSourceId}:${activeInstanceTrajPath}`;
+    const dedupeKey = JSON.stringify([generation, activeInstanceSourceId, activeInstanceTrajPath, sourceArray]);
     if (inspectedPaths.has(dedupeKey)) return;
     inspectedPaths.add(dedupeKey);
 
@@ -247,7 +250,7 @@ function AnalyzeStudioInspectorBody({
       fallbackToLocal: false,
     });
     void client
-      .inspectTrajectory({ path: activeInstanceTrajPath }, { signal: controller.signal })
+      .inspectTrajectory({ path: activeInstanceTrajPath, array_name: sourceArray }, { signal: controller.signal })
       .then((inspectedRaw) => {
         if (controller.signal.aborted) {
           inspectedPaths.delete(dedupeKey);
@@ -294,6 +297,7 @@ function AnalyzeStudioInspectorBody({
     };
   }, [
     activeInstanceSourceId,
+    sourceArray,
     activeInstanceTrajPath,
     archiveOwnsRead,
     inspectionRecord,
@@ -538,7 +542,11 @@ function AnalyzeStudioInspectorBody({
       }
 
       const latestState = workspace.get();
-      const trajectoryPath = resolveTrajectoryPathForInstance(instance, latestState);
+      const base = instance.sourceId ? latestState.sourceInspections[instance.sourceId] : undefined;
+      const recording = isSignalAnalysis(instance.moduleId)
+        ? resolveSignalRecording(latestState.sources.find(s => s.id === instance.sourceId),
+            base, instance.draftParams, instance.inputBindings) : null;
+      const trajectoryPath = recording?.path ?? resolveTrajectoryPathForInstance(instance, latestState);
       if (!trajectoryPath) {
         workspace.markInstanceFailed(instance.instanceId, {
           error:
@@ -547,10 +555,8 @@ function AnalyzeStudioInspectorBody({
         return;
       }
 
-      const inspection = instance.sourceId
-        ? latestState.sourceInspections[instance.sourceId] ?? null
-        : null;
-      const issue = signalSettingsProblem(instance.moduleId, instance.draftParams, instance.targetScope, inspection);
+      const inspection = recording ? recording.inspection : base;
+      const issue = recording?.problem ?? signalSettingsProblem(instance.moduleId, instance.draftParams, instance.targetScope, inspection);
       if (issue) {
         workspace.markInstanceFailed(instance.instanceId, { error: issue });
         return;
@@ -577,6 +583,7 @@ function AnalyzeStudioInspectorBody({
           })
         : buildTrajectoryPipelineSpecForInstance(
             instance, trajectoryPath, inspection?.targetCatalog, inspection?.trajectoryInspect?.axis_order,
+            inspection?.trajectoryInspect?.selected_array,
           );
 
       const sourceRevision = instance.sourceId ? latestState.sourceRevisions[instance.sourceId] : null;
@@ -697,9 +704,10 @@ function AnalyzeStudioInspectorBody({
         extensions?.renderTargetScopeSection ??
         (({ instance, workspace: ws }) => {
           void derivedVersion;
-          const inspection = instance.sourceId
-            ? state.sourceInspections[instance.sourceId] ?? null
-            : null;
+          const base = instance.sourceId ? state.sourceInspections[instance.sourceId] : undefined;
+          const inspection = isSignalAnalysis(instance.moduleId)
+            ? resolveSignalRecording(state.sources.find(s => s.id === instance.sourceId), base,
+                instance.draftParams, instance.inputBindings).inspection : base;
           const axisOrder =
             inspection?.trajectoryInspect?.axis_order ??
             (inspection?.isFemNodalTrajectory ? "fem_nodal" : undefined);
@@ -811,6 +819,7 @@ function AnalyzeStudioInspectorBody({
       derivedVersion,
       evaluatedResultsByModelId,
       extensions,
+      state.sources,
       state.analyticalModels.length,
       state.sourceInspections,
       usableManifests,

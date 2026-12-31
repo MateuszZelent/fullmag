@@ -1,5 +1,6 @@
 "use client";
 
+import { resolveSignalRecording } from "@/shared/domain/analysis/signalRecording";
 import { signalSettingsProblem } from "@/shared/domain/analysis/signalSettings";
 import type { EChartsOption } from "echarts";
 import {
@@ -1121,21 +1122,21 @@ export function WorkspaceBoundFftSpectrumCenter({
     [instanceSourceId, workspaceState.sources],
   );
 
-  const sourceInspection = instanceSourceId
-    ? (workspaceState.sourceInspections[instanceSourceId] ?? null)
-    : null;
+  const inputBindings = workspaceInstance?.inputBindings;
+  const sourceRecord = instanceSourceId ? workspaceState.sourceInspections[instanceSourceId] : undefined;
+  const recording = useMemo(
+    () => resolveSignalRecording(source, sourceRecord, instanceDraftParams, inputBindings),
+    [source, sourceRecord, instanceDraftParams, inputBindings],
+  );
+  const sourceInspection = recording.inspection;
 
   const targetCatalog: TrajectoryTargetCatalogWire | null =
     sourceInspection?.targetCatalog ??
     sourceInspection?.trajectoryInspect?.target_catalog ??
     null;
 
-  const inspectedTrajectoryPath = sourceInspection?.trajectoryPath ?? null;
-
-  const sourcePath = useMemo(
-    () => resolveSourcePathForFft(source, instanceDraftParams, inspectedTrajectoryPath),
-    [inspectedTrajectoryPath, instanceDraftParams, source],
-  );
+  const sourcePath = recording.path ??
+    resolveSourcePathForFft(source, instanceDraftParams, sourceInspection?.trajectoryPath);
 
   const draftParams = useMemo(
     () => normalizeFftDraftParams(instanceDraftParams),
@@ -1295,7 +1296,7 @@ export function WorkspaceBoundFftSpectrumCenter({
       return;
     }
 
-    const problem = signalSettingsProblem(
+    const problem = recording.problem ?? signalSettingsProblem(
       workspaceInstance.moduleId, workspaceInstance.draftParams, workspaceInstance.targetScope, sourceInspection,
     );
     if (problem) {
@@ -1321,7 +1322,7 @@ export function WorkspaceBoundFftSpectrumCenter({
     const ctrl = new AbortController();
     setAbortController(ctrl);
 
-    const attemptId = `fft:${workspaceInstance.instanceId}:${Date.now()}`;
+    const attemptId = `fft:${workspaceInstance.instanceId}:${crypto.randomUUID()}`;
     if (instanceSourceId && sourceRevision && sourceRevision !== workspaceInstance.sourceRevision) {
       workspace.changeInstanceSource(workspaceInstance.instanceId, instanceSourceId, sourceRevision);
     }

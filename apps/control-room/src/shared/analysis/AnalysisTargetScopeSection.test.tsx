@@ -46,6 +46,37 @@ const FEM_CATALOG: TrajectoryTargetCatalogWire = {
 };
 
 describe("AnalysisTargetScopeSection", () => {
+  it("explains the unmasked grid selection without discarding other warnings", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          <AnalysisTargetScopeSection
+            value={{ kind: "all_recorded_samples" }}
+            catalog={{
+              ...FEM_CATALOG, discretization: "sample_only", domain_source: "legacy_samples_only",
+              default_target_kind: "all_recorded_samples", allowed_target_kinds: ["all_recorded_samples"],
+              has_verified_magnetic_domain: false, supports_index_roi: true, objects: [],
+              warnings: [
+                "Archive has no verified target_domains.json; only all_recorded_samples is permitted.",
+                "Additional recording warning.",
+              ],
+            }}
+            onChange={vi.fn()}
+          />,
+        );
+      });
+      expect(container.textContent).toContain("All samples in the selected grid range are included.");
+      expect(container.textContent).toContain("Additional recording warning.");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
   it("shows fail-closed rejection of index roi_box on fem_nodal and offers switch to Physical ROI (m)", async () => {
     const dom = installSimulationPreparationTestDom();
     const container = dom.document.createElement("div");

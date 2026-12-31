@@ -152,6 +152,9 @@ export function SignalSettingsFields({
           {field("tStartS", "Start time", "ns", 1e-9, "First frame")}
           {field("tEndS", "End time", "ns", 1e-9, "Last frame")}
         </div>
+        {meta?.uniform_sampling === false && (
+          <p className={hint}>Compute checks the selected time steps. Choose an evenly spaced part of the recording.</p>
+        )}
         <p className={hint}>Both endpoints are included. Clear a bound to use the recording limit.</p>
         {stft && <div className={pair}>
           {field("stftWindowSamples", "Segment", "frames", 1, "Auto")}
@@ -181,7 +184,7 @@ export function SignalSettingsFields({
         <div className={pair}>
           {field("fMinHz", "Minimum frequency", "GHz", 1e9, "0")}
           {field("fMaxHz", "Maximum frequency", "GHz", 1e9,
-            meta?.nyquist_hz ? String(Number((meta.nyquist_hz / 1e9).toPrecision(6))) : "Nyquist")}
+            meta?.uniform_sampling && meta.nyquist_hz ? String(Number((meta.nyquist_hz / 1e9).toPrecision(6))) : "Nyquist")}
         </div>
         <label className="flex items-center justify-between gap-2">Remove DC
           <Switch aria-label="Remove DC" checked={(params.removeDcBin ?? stft) === true}
