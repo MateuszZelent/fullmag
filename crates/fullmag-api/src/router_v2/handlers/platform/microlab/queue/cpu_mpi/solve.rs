@@ -303,30 +303,31 @@ mod tests {
 
     #[test]
     fn solve_status_accepts_only_supported_node_and_rank_pairs() {
-        for (nodes, ranks, valid) in [
-            (1, 1, true),
-            (2, 2, true),
-            (2, 4, true),
-            (3, 3, true),
-            (3, 6, true),
-            (5, 5, true),
-            (10, 10, true),
-            (15, 15, true),
-            (1, 2, false),
-            (4, 4, true),
-            (4, 8, false),
-            (16, 16, false),
-            (5, 10, false),
-            (10, 20, false),
-            (15, 30, false),
-            (10, 9, false),
-            (0, 0, false),
-        ] {
-            let mut value = reply();
-            value["nodes"] = json!(nodes);
-            value["ranks"] = json!(ranks);
-            let receipt: super::Receipt = serde_json::from_value(value).unwrap();
-            assert_eq!(receipt.valid(), valid, "{nodes} nodes, {ranks} ranks");
+        let solve: Command = serde_json::from_value(request()).unwrap();
+        let mut status = request();
+        status.as_object_mut().unwrap().remove("model");
+        status["operation"] = json!("status_cpu_mpi_solve");
+        let status: Command = serde_json::from_value(status).unwrap();
+        for nodes in 0u32..=16 {
+            for ranks in 0u32..=32 {
+                let allowed = (1..=15).contains(&nodes) && ranks == nodes
+                    || matches!((nodes, ranks), (2, 4) | (3, 6));
+                for (command, operation) in [
+                    (&solve, "solve_cpu_mpi"),
+                    (&status, "status_cpu_mpi_solve"),
+                ] {
+                    let mut value = reply();
+                    value["operation"] = json!(operation);
+                    value["nodes"] = json!(nodes);
+                    value["ranks"] = json!(ranks);
+                    let response: Reply = serde_json::from_value(value).unwrap();
+                    assert_eq!(
+                        compatible(command, &response, "user"),
+                        allowed,
+                        "{operation}: {nodes} nodes, {ranks} ranks"
+                    );
+                }
+            }
         }
     }
 }
