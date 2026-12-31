@@ -157,6 +157,59 @@ class ShadowTests(unittest.TestCase):
                 self.launch(first)
                 self.assertFalse(self.launch(self.capture(**mutation), first)["comparison"]["projected_match"])
 
+    def strict_hit(self, path, receipt):
+        return backend._package_matches_fresh_live_manifest(receipt, path, self.toolchain, "backend-dev")
+
+    def test_strict_package_hit_requires_compiled_version_and_native_environment(self):
+        for name, old, new in (
+            ("SOURCE_DATE_EPOCH", "1767225600", "1798761600"),
+            ("FULLMAG_BUILD_VERSION", "build-a", "build-b"),
+            ("FULLMAG_LLG_RK45_CONFIGURATION_SHA256", "2" * 64, "3" * 64),
+            ("CUDACXX", "/private/toolchain/old/nvcc", "/private/toolchain/new/nvcc"),
+            ("FULLMAG_FDM_ENABLE_MPI", "ON", "OFF"),
+            ("FULLMAG_FDM_ENABLE_MKL", "OFF", "ON"),
+            ("CFLAGS", "-O1", "-O2"),
+            ("PKG_CONFIG_PATH", "/deps/one", "/deps/two"),
+            ("PETSC_DIR", "/petsc/one", "/petsc/two"),
+            ("FULLMAG_ENABLE_NVTX", "0", "1"),
+            ("CARGO_BUILD_TARGET", "target-a", "target-b"),
+            ("CARGO_PROFILE_BACKEND_DEV_OPT_LEVEL", "0", "2"),
+            ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "clang", "cc"),
+            ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "-Clto", "-Cdebuginfo=0"),
+        ):
+            with self.subTest(name=name), patch.dict(os.environ, {name: old}):
+                path, receipt, raw = self.capture()
+                self.assertTrue(self.strict_hit(path, receipt))
+                if name == "CUDACXX":
+                    self.assertNotIn(old.encode(), raw)
+                with patch.dict(os.environ, {name: new}):
+                    self.assertFalse(self.strict_hit(path, receipt))
+                    self.assertNotEqual(receipt["shared_package"]["key"],
+                                        self.capture()[1]["shared_package"]["key"])
+                    with patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": ""}):
+                        self.assertFalse(self.strict_hit(path, receipt))
+                self.assertTrue(self.strict_hit(path, receipt))
+
+    def test_no_proof_or_empty_epoch_does_not_match_an_unset_epoch(self):
+        path, receipt, _ = self.capture()
+        with patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": ""}):
+            self.assertTrue(self.strict_hit(path, receipt))
+            with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": ""}):
+                self.assertFalse(self.strict_hit(path, receipt))
+            receipt["build"].pop("dev_environment_sha256", None)
+            self.assertFalse(self.strict_hit(path, receipt))
+
+    def test_dev_does_not_build_or_reuse_external_libraries_based_on_a_directory_name(self):
+        for name in ("FULLMAG_FDM_LIB_DIR", "FULLMAG_FEM_LIB_DIR", "FULLMAG_POSTPROCESS_LIB_DIR"):
+            with self.subTest(name=name), patch.dict(os.environ, {name: "/unverified/lib"}):
+                path, receipt, _ = self.capture()
+                native = receipt["native_source_identity"]
+                self.assertFalse(self.strict_hit(path, receipt))
+                with self.assertRaisesRegex(backend.BackendBuildError, name):
+                    backend._build_environment(self.root, self.root, native, 1)
+                release = backend._build_environment(self.root, self.root, native, 1, "release")
+                self.assertEqual(release[name], "/unverified/lib")
+
     def test_build_inputs_and_strict_qualifications_never_relax(self):
         for name, value in (("CFLAGS", "-O1"), ("RUSTFLAGS", "-Cdebuginfo=0"), ("CUDACXX", "other"),
                             ("FULLMAG_LLG_RK45_CONFIGURATION_SHA256", "9" * 64),

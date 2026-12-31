@@ -232,6 +232,8 @@ class DevCudaArchitectureTests(unittest.TestCase):
                     backend._dev_cuda_architectures()
 
     def test_fem_and_fdm_receive_the_same_pinned_target_on_cpu_runtime(self):
+        import entrypoint
+
         for target in ("86-real", "75-real;86-real"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
                 backend.DEV_CUDA_ARCHITECTURES_ENV: target,
@@ -242,9 +244,13 @@ class DevCudaArchitectureTests(unittest.TestCase):
                     "head_commit_full": "a" * 40, "source_snapshot_dirty": False,
                     "source_snapshot_sha256": "b" * 64,
                 }
+                compat = root / "compat"
+                compat.mkdir()
+                (compat / "libcuda.so.1").touch()
                 stderr = io.StringIO()
-                with contextlib.redirect_stderr(stderr):
+                with mock.patch.object(entrypoint, "CUDA_COMPATIBILITY_ROOT", compat), contextlib.redirect_stderr(stderr):
                     environment = backend._build_environment(root, root, native, 1)
+                self.assertIn(str(compat), environment["LD_LIBRARY_PATH"].split(os.pathsep))
                 self.assertEqual(environment["FULLMAG_CUDA_ARCHITECTURES"], target)
                 self.assertEqual(environment["FULLMAG_FDM_CUDA_ARCHITECTURES"], target)
                 self.assertEqual(environment["FULLMAG_POSTPROCESS_CUDA_ARCHITECTURES"], target)

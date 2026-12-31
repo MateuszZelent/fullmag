@@ -2096,11 +2096,54 @@ def _cargo_home(build_root: Path) -> str:
     return value
 
 
+# Both the strict package receipt and the observational projection bind these
+# process inputs. Do not copy private compiler paths into the receipt.
+DEV_PREBUILT_DIRECTORIES = (
+    "FULLMAG_FDM_LIB_DIR", "FULLMAG_FEM_LIB_DIR", "FULLMAG_POSTPROCESS_LIB_DIR",
+)
+DEV_COMPILER_FLAGS = (
+    "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS", "CPPFLAGS",
+    "LDFLAGS", "CMAKE_BUILD_TYPE", "CUDAHOSTCXX", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
+)
+DEV_BUILD_ENVIRONMENT = (
+    *DEV_COMPILER_FLAGS,
+    "SOURCE_DATE_EPOCH", "FULLMAG_BUILD_VERSION", "FULLMAG_LLG_RK45_CONFIGURATION_SHA256",
+    "FULLMAG_SOURCE_GIT_COMMIT", "FULLMAG_SOURCE_SNAPSHOT_SHA256", "FULLMAG_SOURCE_WORKTREE_STATE",
+    "FULLMAG_CMAKE", "FULLMAG_FDM_ENABLE_MPI", "FULLMAG_FDM_ENABLE_MKL",
+    "FULLMAG_FEM_WITH_MKL", "FULLMAG_FEM_DEPENDENCY_PREFIX", "FULLMAG_CUDSS_ROOT",
+    *DEV_PREBUILT_DIRECTORIES,
+    "FULLMAG_DOCKER_DEVICE_ACCESS", "CUDACXX", "MKLROOT", "CC", "CXX", "AR", "PATH",
+    "CMAKE_PREFIX_PATH", "CMAKE_TOOLCHAIN_FILE", "CUDA_HOME", "CUDA_PATH", "CUDAFLAGS",
+    "CMAKE_GENERATOR", "PKG_CONFIG_PATH", "PETSC_DIR", "PETSC_ARCH", "SLEPC_DIR",
+    "CPATH", "LIBRARY_PATH", "LD_LIBRARY_PATH", "FULLMAG_ENABLE_NVTX",
+    "CARGO_BUILD_TARGET", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "RUSTC_BOOTSTRAP",
+    "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN",
+)
+
+
+def _dev_environment_sha256() -> str:
+    # Empty overrides can have different semantics from absent variables.
+    inputs = {key: os.environ.get(key) for key in DEV_BUILD_ENVIRONMENT}
+    for key, value in os.environ.items():
+        if key.startswith("CARGO_PROFILE_BACKEND_DEV_") or (
+            key.startswith("CARGO_TARGET_") and key.endswith(("_RUSTFLAGS", "_LINKER"))
+        ):
+            inputs[key] = value
+    return _sha256_bytes(_canonical(inputs))
+
+
 def _build_environment(
     workspace: Path, build_root: Path, native: Mapping[str, Any], jobs: int,
     cargo_profile: str = BACKEND_CARGO_PROFILE,
 ) -> dict[str, str]:
     cargo_profile = _validate_cargo_profile(cargo_profile)
+    if cargo_profile == BACKEND_CARGO_PROFILE:
+        # A directory name cannot pin the contents of an external prebuilt
+        # library. The DEV publisher must build its own native backends.
+        for key in DEV_PREBUILT_DIRECTORIES:
+            if key in os.environ:
+                _fail(f"unverified {key} override in managed DEV package build")
     # Keep native CMake state in the already cache-key-scoped Cargo target
     # volume.  The stable crate-shaped directories preserve Makefile's
     # existing library discovery globs while keeping FDM and FEM caches
@@ -2402,7 +2445,8 @@ def _expected_backend_build_identity(cargo_profile: str) -> dict[str, Any]:
 
     cargo_profile = _validate_cargo_profile(cargo_profile)
     return {
-        **({"package_profile": package_policy.baseline()} if cargo_profile == BACKEND_CARGO_PROFILE else {}),
+        **({"package_profile": package_policy.baseline(), "dev_environment_sha256": _dev_environment_sha256()}
+           if cargo_profile == BACKEND_CARGO_PROFILE else {}),
         "cargo_profile": cargo_profile,
         "cargo_target_profile_dir": cargo_profile,
         "mode": "cuda-fem-gpu",
@@ -2587,6 +2631,13 @@ def _package_matches_fresh_live_manifest(
         toolchain,
         cargo_profile,
         required_native_contracts=required_native_contracts,
+    ):
+        return False
+    # Missing proof is a cache miss, even for private or legacy packages.
+    # Retention continues to validate historical receipts on their own terms.
+    if cargo_profile == BACKEND_CARGO_PROFILE and (
+        any(key in os.environ for key in DEV_PREBUILT_DIRECTORIES)
+        or receipt["build"].get("dev_environment_sha256") != _dev_environment_sha256()
     ):
         return False
     if os.environ.get("FULLMAG_SHARED_BACKEND_STORE"):
@@ -6177,10 +6228,7 @@ def _shared_package_identity(manifest: Path, toolchain: Mapping[str, Any], archi
                   "cuda_architectures": architectures,
                   "package_profile": _dev_package_profile(toolchain, architectures)},
         "builder_helpers": helpers,
-        "compiler_environment": {key: os.environ.get(key, "") for key in (
-            "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS", "CPPFLAGS",
-            "LDFLAGS", "CMAKE_BUILD_TYPE", "CUDAHOSTCXX", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
-        )},
+        "compiler_environment": {key: os.environ.get(key, "") for key in DEV_COMPILER_FLAGS},
     }
     if approval := package_aliases.approval(identity):
         identity["soname_aliases"] = approval
@@ -6549,13 +6597,7 @@ def _publish_completed_build(
             for lane in LANES
         },
         "build": {
-            "cargo_profile": cargo_profile,
-            "cargo_target_profile_dir": cargo_profile,
-            "mode": "cuda-fem-gpu",
-            "features": ["cuda", "fem-gpu", "stage-autosave-hdf5"],
-            "fullmag_build_cpu_only": False,
-            "fem_gpu_required": True,
-            "libceed_required": True,
+            **_expected_backend_build_identity(cargo_profile),
             "make_log": "direct-backend-build.log",
             **({"package_profile": dict(package_profile)} if package_profile is not None else {}),
             # Informational: DEV packages may target only the local GPU.

@@ -1775,6 +1775,27 @@ Pełne ID są w `T04_images` w JSON. Obrazy miały tę samą wersję rustc.
 Nie przeprowadzono zmiany wersji kompilatora ani kwalifikacji zgodności
 v2 przez wszystkie komponenty uruchomieniowe. T04 pozostaje otwarte.
 
+#### Zmiana środowiska przy tych samych źródłach
+
+Przed poprawką zmiana `SOURCE_DATE_EPOCH` z 1767225600 na 1798761600
+zostawiała ten sam klucz v1. Kontrola dopuszczała pakiet z datą pierwszej
+kompilacji. Porównanie v2 widziało różnicę, ale nie rozstrzyga o użyciu
+pakietu.
+
+Dla profilu `backend-dev` pole `build.dev_environment_sha256` wiąże
+klucz v1 i zapis po kompilacji z wybranymi ustawieniami wersji, RK45,
+Cargo, kompilatorów i zależności natywnych. Wartość pusta różni się
+od braku zmiennej. Brak skrótu w starszym zapisie oznacza konieczność
+przebudowy przy następnym użyciu. Historyczne zapisy pozostają czytelne
+dla kontroli retencji. Sam katalog z zewnętrzną biblioteką FDM, FEM lub
+postprocess nie potwierdza jej zawartości. Budowanie pakietu DEV odrzuca
+takie nadpisanie. Profil wydania zachowuje dotychczasowe zasady.
+
+W `scripts/test_backend_dev_inputs.py` sprawdzono decyzje dla pakietu
+prywatnego i współdzielonego oraz powrót do poprzedniego środowiska.
+Testy Pythona nie obejmują wymiany narzędzia pod niezmienioną ścieżką
+ani uruchomienia konsumentów na Podmanie. T04 pozostaje otwarte.
+
 ### Odzyskanie przydziału po przekroczeniu czasu obserwacji QA
 
 W magazynie B kontroler przerwał oczekiwanie po 1800 s w próbie

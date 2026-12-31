@@ -21,18 +21,6 @@ REPORT = "dev-inputs-shadow-v2.json"
 LIMIT = 128 * 1024
 CODEC = {"raw": "exact-receipt-bytes-v1", "shared": "json-ascii-sorted-compact-no-lf-v1",
          "projection": "json-utf8-sorted-compact-lf-v2"}
-# Include build.rs, Make, native dependency selectors and explicit version pins in
-# addition to the v1 key. Never persist the environment or its paths in evidence.
-ENVIRONMENT = (
-    "SOURCE_DATE_EPOCH", "FULLMAG_BUILD_VERSION", "FULLMAG_LLG_RK45_CONFIGURATION_SHA256",
-    "FULLMAG_SOURCE_GIT_COMMIT", "FULLMAG_SOURCE_SNAPSHOT_SHA256", "FULLMAG_SOURCE_WORKTREE_STATE",
-    "FULLMAG_CMAKE", "FULLMAG_FDM_ENABLE_MPI", "FULLMAG_FDM_ENABLE_MKL",
-    "FULLMAG_FEM_WITH_MKL", "FULLMAG_FEM_DEPENDENCY_PREFIX", "FULLMAG_CUDSS_ROOT",
-    "FULLMAG_FDM_LIB_DIR", "FULLMAG_FEM_LIB_DIR", "FULLMAG_POSTPROCESS_LIB_DIR",
-    "FULLMAG_DOCKER_DEVICE_ACCESS", "CUDACXX", "MKLROOT", "CC", "CXX", "AR", "PATH",
-    "CMAKE_PREFIX_PATH", "CMAKE_TOOLCHAIN_FILE", "CUDA_HOME", "CUDA_PATH", "CUDAFLAGS",
-    "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN",
-)
 CAPSULE_FIELDS = frozenset({
     "schema_version", "schema", "manifest_filename", "source_mode", "repo_root", "git_common_dir",
     "requested_ref", "resolved_commit", "head_commit", "dirty", "working_tree_dirty", "files",
@@ -141,7 +129,7 @@ def _project(b, capsule, native, identity, runtime_image, contracts):
         "files": _digest(files), "deleted": _digest(capsule["deleted"]), "excluded": _digest(capsule["excluded"]),
         "dirty": native["source_snapshot_dirty"], "runtime_filter": native["ignored_non_runtime_dirty"],
         "toolchain_and_build": _digest(build), "runtime_image_id": runtime_image,
-        "environment": _digest({key: os.environ.get(key) for key in ENVIRONMENT}),
+        "environment": b._dev_environment_sha256(),
     }
     return {
         "schema": "fullmag.dev-inputs.v2", "components": parts, "effective_sha256": _digest(parts),
