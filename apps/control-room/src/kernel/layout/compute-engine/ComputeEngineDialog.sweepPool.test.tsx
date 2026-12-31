@@ -9,6 +9,7 @@ import type {
   StudySweepDagRunResponse,
 } from "@/kernel/api/apiTypes";
 import { MicroLabPoolMonitor } from "@/modules/start/sections/MicroLabPoolMonitor";
+import { buildAddStudyPipelineSweepMergePatch } from "@/shared/domain/study/sweepLoopPipelinePatch";
 
 import { ComputeEngineDialog } from "./ComputeEngineDialog";
 import {
@@ -26,8 +27,11 @@ const mockPlanStudySweep = vi.fn();
 const mockLaunchStudySweep = vi.fn();
 const mockGetStudySweepRun = vi.fn();
 const mockRetryStudySweepCases = vi.fn();
+const mockCancelStudySweepRun = vi.fn();
+const mockFmrMapResource = vi.fn((..._args: unknown[]) => ({ data: null, error: null }));
 
 const mockKernel = {
+  resources: { getRevision: () => null, subscribe: () => () => undefined },
   api: {
     microLab: {
       queue: mockQueue,
@@ -51,10 +55,15 @@ vi.mock("@/kernel/persistence/ProjectDocumentStatus", () => ({
 
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
   useSceneResource: () => ({ data: activeScene }),
+  useMeshSharedDomainManifestResource: () => ({ data: null }),
 }));
 
 vi.mock("@/kernel/resources/useSessionStatus", () => ({
   useSessionResourceIdentity: () => (activeSessionId ? { sessionId: activeSessionId } : null),
+}));
+
+vi.mock("@/kernel/resources/useStudySweepFmrMapResource", () => ({
+  useStudySweepFmrMapResource: (...args: unknown[]) => mockFmrMapResource(...args),
 }));
 
 vi.mock("@/kernel/resources/useRemoteEngine", () => ({
@@ -253,12 +262,15 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
   let container: HTMLDivElement | null = null;
 
   afterEach(async () => {
+    sessionStorage.clear();
     activeScene = {};
     activeSessionId = "session-sweep-1";
     mockPlanStudySweep.mockReset();
     mockLaunchStudySweep.mockReset();
     mockGetStudySweepRun.mockReset();
     mockRetryStudySweepCases.mockReset();
+    mockCancelStudySweepRun.mockReset();
+    mockFmrMapResource.mockClear();
     mockQueue.mockReset();
     if (root) {
       await act(async () => {
@@ -323,6 +335,8 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
       launchStudySweep: mockLaunchStudySweep,
       getStudySweepRun: mockGetStudySweepRun,
       retryStudySweepCases: mockRetryStudySweepCases,
+      cancelStudySweepRun: mockCancelStudySweepRun,
+      getStudySweepFmrMap: vi.fn(),
       state: {
         policy: configuredPolicy,
         session_policies: {},
@@ -364,6 +378,400 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
       );
     });
   }
+
+  it("warns about unknown FMR mesh size and blocks a plan without frequency bands", async () => {
+    vi.useFakeTimers();
+    try {
+      const preset = buildAddStudyPipelineSweepMergePatch(14, { study: { stages: [] } }, "fmr");
+      activeScene = { revision: 14, study: preset.request.merge_patch.study };
+      setupEngine();
+      mockPlanStudySweep.mockResolvedValue({ sweep_node_id: preset.sweepId, fmr_frequency_bands: [] });
+      await mountDialog();
+      expect(document.body.textContent).toContain("Mesh size is unknown");
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(document.body.textContent).toContain("The server did not produce FMR frequency bands");
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+      expect(findButtonByText("Run Pilot (#0)").disabled).toBe(true);
+      expect(mockLaunchStudySweep).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("allows an FMR plan without a mesh estimate after warning", async () => {
+    vi.useFakeTimers();
+    try {
+      const preset = buildAddStudyPipelineSweepMergePatch(14, { study: { stages: [] } }, "fmr");
+      activeScene = { revision: 14, study: preset.request.merge_patch.study };
+      setupEngine();
+      mockPlanStudySweep.mockResolvedValue({
+        sweep_node_id: preset.sweepId,
+        fmr_frequency_bands: [{ start_index: 0, end_index_exclusive: 151, total_count: 301, first_hz: 1e9, last_hz: 2.5e9 }],
+      });
+      await mountDialog();
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(document.body.textContent).toContain("Mesh size is unknown");
+      const bandSize = document.querySelector<HTMLInputElement>('input[max="252"]');
+      const hint = document.getElementById(bandSize?.getAttribute("aria-describedby") ?? "");
+      expect(hint?.textContent).toContain("weak peaks");
+      expect(hint?.textContent).toContain("solver tolerance");
+      expect(mockLaunchStudySweep).not.toHaveBeenCalled();
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(false);
+      expect(mockPlanStudySweep).toHaveBeenCalledTimes(1);
+      expect(mockPlanStudySweep.mock.calls[0][0].fmr_mesh_nodes).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drains a cancelled FMR pool, retries release explicitly, then allows missing shards to retry", async () => {
+    vi.useFakeTimers();
+    try {
+      activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+      setupEngine();
+      const pool = makePoolDetail({
+        status: "cancelled", total_tasks: 2, completed_tasks: 0, failed_tasks: 0,
+        workers: [{ slot: 0, task_id: 42, status: "running" }],
+        shards: [
+          { shard_id: "case_0000::rf", label: "RF", status: "cancelled", attempts: 0, output_files: [] },
+          { shard_id: "case_0001::rf", label: "RF", status: "cancelled", attempts: 0, output_files: [] },
+        ],
+      });
+      const run = {
+        pool_id: "fmr-draining", pool,
+        plan: { sweep_node_id: "sweep_bias_field", fmr_frequency_bands: [{ start_index: 0 }] },
+      };
+      mockLaunchStudySweep.mockResolvedValue(run);
+      mockGetStudySweepRun.mockResolvedValue({
+        ...run, pool: { ...pool, workers: [{ slot: 0, task_id: 42, status: "release_unconfirmed" }] },
+      });
+      mockCancelStudySweepRun.mockResolvedValue({
+        ...run, pool: { ...pool, workers: [{ slot: 0, task_id: 42, status: "released" }] },
+      });
+      await mountDialog();
+      await act(async () => findButtonByText("Launch Sweep Pool").click());
+      expect(mockFmrMapResource).toHaveBeenLastCalledWith("fmr-draining", 0, false, expect.any(Function));
+      expect(findButtonByText("Retry missing shards (2)").disabled).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
+      expect(mockGetStudySweepRun).toHaveBeenCalledTimes(1);
+      expect(document.body.textContent).toContain("Worker release is unconfirmed");
+      await act(async () => { await vi.advanceTimersByTimeAsync(14000); });
+      expect(mockGetStudySweepRun).toHaveBeenCalledTimes(1);
+      expect(mockCancelStudySweepRun).not.toHaveBeenCalled();
+      await act(async () => findButtonByText("Retry cancellation").click());
+      expect(mockCancelStudySweepRun).toHaveBeenCalledWith("fmr-draining");
+      expect(findButtonByText("Retry missing shards (2)").disabled).toBe(false);
+      await act(async () => findButtonByText("Retry missing shards (2)").click());
+      expect(mockRetryStudySweepCases).toHaveBeenCalledWith("fmr-draining", expect.objectContaining({ max_workers: expect.any(Number) }));
+      expect(mockRetryStudySweepCases.mock.calls[0][1].case_ids).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows task IDs instead of offering cancellation for a recovered FMR snapshot", async () => {
+    vi.useFakeTimers();
+    try {
+      activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 19 });
+      setupEngine();
+      const key = 'fullmag:study-sweep-pool:["session-sweep-1",19,"sweep_bias_field"]';
+      sessionStorage.setItem(key, JSON.stringify({ id: "stored-fmr", local: false }));
+      mockGetStudySweepRun.mockResolvedValue({
+        pool_id: "stored-fmr",
+        plan: { sweep_node_id: "sweep_bias_field", fmr_frequency_bands: [{ start_index: 0 }] },
+        pool: makePoolDetail({
+          status: "cancelled", total_tasks: 1, completed_tasks: 0, failed_tasks: 0,
+          workers: [
+            { slot: 0, task_id: 225, status: "release_reconciliation_required" },
+            { slot: 1, task_id: 683, status: "released" },
+          ],
+        }),
+      });
+      await mountDialog();
+      expect(document.body.textContent).toContain("Check MicroLab task 225");
+      expect(document.body.textContent).not.toContain("Check MicroLab task 683");
+      expect(document.body.textContent).not.toContain("Retry cancellation");
+      expect(document.body.textContent).not.toContain("Waiting for shards");
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(14000); });
+      expect(mockGetStudySweepRun).toHaveBeenCalledTimes(1);
+      expect(mockCancelStudySweepRun).not.toHaveBeenCalled();
+      expect(mockRetryStudySweepCases).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("requires manual reconciliation for unconfirmed FMR submission", async () => {
+    vi.useFakeTimers();
+    try {
+      activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+      setupEngine();
+      const pool = makePoolDetail({
+        status: "provisioning", total_tasks: 1, completed_tasks: 0, failed_tasks: 0,
+        workers: [{ slot: 0, status: "submission_unconfirmed" }],
+      });
+      const run = {
+        pool_id: "fmr-unconfirmed", pool,
+        plan: { sweep_node_id: "sweep_bias_field", fmr_frequency_bands: [{ start_index: 0 }] },
+      };
+      mockLaunchStudySweep.mockResolvedValue(run);
+      mockGetStudySweepRun.mockResolvedValue(run);
+      await mountDialog();
+      await act(async () => findButtonByText("Launch Sweep Pool").click());
+      expect(document.body.textContent).toContain("Reconcile the task with the queue");
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+      expect(findButtonByText("Run Pilot (#0)").disabled).toBe(true);
+      expect([...document.querySelectorAll("button")].some(b => b.textContent?.includes("Retry cancellation"))).toBe(false);
+      expect([...document.querySelectorAll("button")].some(b => b.textContent?.includes("Retry missing shards"))).toBe(false);
+      expect(mockFmrMapResource).toHaveBeenLastCalledWith(null, 0, false, expect.any(Function));
+      await act(async () => { await vi.advanceTimersByTimeAsync(14000); });
+      expect(mockGetStudySweepRun).not.toHaveBeenCalled();
+      expect(mockCancelStudySweepRun).not.toHaveBeenCalled();
+      await act(async () => findButtonByText("Refresh status").click());
+      expect(mockGetStudySweepRun).toHaveBeenCalledWith("fmr-unconfirmed");
+      expect(mockRetryStudySweepCases).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("offers a local sweep without account controls or remote requests when MicroLab is disabled", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+    setupEngine();
+    const engine = mockRemoteEngine();
+    engine.microLabEnabled = false;
+    await mountDialog();
+    const location = document.querySelector<HTMLSelectElement>('select[aria-label="Sweep execution location"]');
+    expect(location?.value).toBe("local");
+    expect(location?.querySelector<HTMLOptionElement>('option[value="pcss"]')?.disabled).toBe(true);
+    expect(document.querySelector('input[value="hybrid"]')).toBeNull();
+    expect(mockQueue).not.toHaveBeenCalled();
+    await act(async () => findButtonByText("Launch Sweep Pool").click());
+    expect(mockLaunchStudySweep).toHaveBeenCalledWith(expect.objectContaining({ local: true, project_id: 0 }));
+    expect(engine.createReservation).not.toHaveBeenCalled();
+    expect(mockQueue).not.toHaveBeenCalled();
+  });
+
+  it("plans a local pool without a MicroLab sign-in", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+    setupEngine();
+    const engine = mockRemoteEngine();
+    engine.signedIn = false;
+    engine.state.auth_preflight.signed_in = false;
+    await mountDialog();
+    const select = document.querySelector<HTMLSelectElement>('select[aria-label="Sweep execution location"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(select, "local");
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.querySelector('input[aria-label="Sweep CPUs per worker"]')).toBeNull();
+    await act(async () => findButtonByText("Launch Sweep Pool").click());
+    expect(mockLaunchStudySweep).toHaveBeenCalledWith(expect.objectContaining({
+      local: true, project_id: 0, partition: "proxima", requested_device: "gpu",
+    }));
+  });
+
+  it("shows output paths and cancels an active pool", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+    setupEngine();
+    const run = {
+      pool_id: "pool-active", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ pool_id: "pool-active", status: "running" }),
+      fmr_map_directory: "fmr-abc.zarr",
+    };
+    mockLaunchStudySweep.mockResolvedValueOnce(run);
+    mockCancelStudySweepRun.mockResolvedValueOnce({ ...run, pool: { ...run.pool, status: "cancelled" } });
+    await mountDialog();
+    await act(async () => findButtonByText("Launch Sweep Pool").click());
+    expect(document.body.textContent).toContain(run.pool.output_directory);
+    expect(document.body.textContent).toContain("fmr-abc.zarr");
+    await act(async () => findButtonByText("Cancel pool").click());
+    expect(mockCancelStudySweepRun).toHaveBeenCalledWith("pool-active");
+    expect(document.body.textContent).toContain("cancelled");
+  });
+
+  it("keeps a running pool reachable and prevents another launch or resume", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+    setupEngine();
+    const run = {
+      pool_id: "running-pool", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ status: "running" }),
+    };
+    mockLaunchStudySweep.mockResolvedValue(run);
+    await mountDialog();
+    await act(async () => findButtonByText("Launch Sweep Pool").click());
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    expect(findButtonByText("Run Pilot (#0)").disabled).toBe(true);
+    expect(findButtonByText("Resume").disabled).toBe(true);
+    expect(document.body.textContent).toContain("running-pool");
+  });
+
+  it("labels manually opened pools as historical and preserves the current reference", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 14 });
+    setupEngine();
+    const current = {
+      pool_id: "current-pool", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ status: "completed" }),
+    };
+    const historical = {
+      pool_id: "historical-pool", plan: { sweep_node_id: "another-sweep" },
+      pool: makePoolDetail({ status: "running" }),
+    };
+    mockLaunchStudySweep.mockResolvedValue(current);
+    mockGetStudySweepRun.mockResolvedValue(historical);
+    mockCancelStudySweepRun.mockResolvedValue({ ...historical, pool: { ...historical.pool, status: "cancelled" } });
+    await mountDialog();
+    await act(async () => findButtonByText("Launch Sweep Pool").click());
+    const key = 'fullmag:study-sweep-pool:["session-sweep-1",14,"sweep_bias_field"]';
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ id: "current-pool", local: false });
+    const input = document.querySelector<HTMLInputElement>('input[placeholder="Pool ID"]')!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setValue?.call(input, "historical-pool");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => findButtonByText("Resume").click());
+    expect(document.body.textContent).toContain("Historical pool");
+    expect(document.body.textContent).toContain("historical-pool");
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ id: "current-pool" });
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    await act(async () => findButtonByText("Cancel pool").click());
+    expect(mockCancelStudySweepRun).toHaveBeenCalledWith("historical-pool");
+  });
+
+  it("blocks launch during automatic restoration and remembers a retry under the pinned revision", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 19 });
+    setupEngine();
+    const key = 'fullmag:study-sweep-pool:["session-sweep-1",19,"sweep_bias_field"]';
+    sessionStorage.setItem(key, JSON.stringify({ id: "old-pool", local: false }));
+    let finishRestore: (value: unknown) => void = () => undefined;
+    mockGetStudySweepRun.mockReturnValue(new Promise(resolve => { finishRestore = resolve; }));
+    const failed = {
+      pool_id: "old-pool", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ status: "failed", failed_tasks: 1 }),
+    };
+    mockRetryStudySweepCases.mockResolvedValue({ ...failed, pool_id: "retry-pool" });
+    await mountDialog();
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    await act(async () => finishRestore(failed));
+    await act(async () => findButtonByText("Retry Failed Cases").click());
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ id: "retry-pool", local: false });
+    expect(sessionStorage.getItem("fullmag:fmr-pool:session-sweep-1:sweep_bias_field")).toBeNull();
+  });
+
+  it("restores a historical pointer as historical without using it as the current result", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 23 });
+    setupEngine();
+    const key = 'fullmag:study-sweep-pool:["session-sweep-1",23,"sweep_bias_field"]';
+    sessionStorage.setItem(key, JSON.stringify({ id: "current-pool", local: false }));
+    sessionStorage.setItem(key + ":historical", JSON.stringify({ id: "other-pool", local: true }));
+    mockGetStudySweepRun.mockResolvedValue({
+      pool_id: "other-pool", plan: { sweep_node_id: "other-sweep" },
+      pool: makePoolDetail({ status: "running" }),
+    });
+    await mountDialog();
+    expect(mockGetStudySweepRun).toHaveBeenCalledWith("other-pool", expect.any(AbortSignal), true);
+    expect(document.body.textContent).toContain("Historical pool");
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ id: "current-pool" });
+    await act(async () => findButtonByText("Cancel pool").click());
+    expect(mockCancelStudySweepRun).toHaveBeenCalledWith("other-pool", true);
+  });
+
+  it("can return to the pinned run if a historical pool can no longer be loaded", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 23 });
+    setupEngine();
+    const key = 'fullmag:study-sweep-pool:["session-sweep-1",23,"sweep_bias_field"]';
+    sessionStorage.setItem(key, JSON.stringify({ id: "current-pool", local: false }));
+    sessionStorage.setItem(key + ":historical", JSON.stringify({ id: "gone", local: true }));
+    mockGetStudySweepRun.mockRejectedValueOnce(new Error("Missing historical run")).mockResolvedValue({
+      pool_id: "current-pool", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ status: "running" }),
+    });
+    await mountDialog();
+    expect(document.body.textContent).toContain("Missing historical run");
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    await act(async () => findButtonByText("Return to current plan").click());
+    expect(mockGetStudySweepRun).toHaveBeenLastCalledWith("current-pool", expect.any(AbortSignal), false);
+    expect(document.body.textContent).not.toContain("Missing historical run");
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    expect(mockLaunchStudySweep).not.toHaveBeenCalled();
+    expect(mockCancelStudySweepRun).not.toHaveBeenCalled();
+  });
+
+  it("opens a legacy pool without a revision as historical until it can be left", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2, revision: 24 });
+    setupEngine();
+    const legacyKey = "fullmag:fmr-pool:session-sweep-1:sweep_bias_field";
+    const key = 'fullmag:study-sweep-pool:["session-sweep-1",24,"sweep_bias_field"]';
+    sessionStorage.setItem(legacyKey, JSON.stringify({ id: "legacy-pool", local: false }));
+    const historical = {
+      pool_id: "legacy-pool", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ status: "running" }),
+    };
+    mockGetStudySweepRun.mockResolvedValue(historical);
+    mockCancelStudySweepRun.mockResolvedValue({ ...historical, pool: { ...historical.pool, status: "cancelled" } });
+    await mountDialog();
+    expect(document.body.textContent).toContain("Historical pool");
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(JSON.parse(sessionStorage.getItem(key + ":historical")!)).toMatchObject({ id: "legacy-pool" });
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    await act(async () => findButtonByText("Cancel pool").click());
+    await act(async () => findButtonByText("Return to current plan").click());
+    expect(sessionStorage.getItem(legacyKey)).toBeNull();
+    expect(sessionStorage.getItem(key + ":historical")).toBeNull();
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(false);
+  });
+
+  it("waits for a failed worker's allocated task to be released before launching again", async () => {
+    vi.useFakeTimers();
+    try {
+      activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+      setupEngine();
+      const failed = {
+        pool_id: "failed-pool", plan: { sweep_node_id: "sweep_bias_field" },
+        pool: makePoolDetail({ status: "failed", workers: [{ slot: 0, task_id: 42, status: "failed" }] }),
+      };
+      mockLaunchStudySweep.mockResolvedValue(failed);
+      mockGetStudySweepRun.mockResolvedValue({ ...failed, pool: {
+        ...failed.pool, workers: [{ slot: 0, task_id: 42, status: "released" }],
+      } });
+      await mountDialog();
+      await act(async () => findButtonByText("Launch Sweep Pool").click());
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores an older poll after cancellation", async () => {
+    vi.useFakeTimers();
+    try {
+      activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+      setupEngine();
+      const running = {
+        pool_id: "running-pool", plan: { sweep_node_id: "sweep_bias_field" },
+        pool: makePoolDetail({ status: "running" }),
+      };
+      let finishPoll: (value: unknown) => void = () => undefined;
+      mockLaunchStudySweep.mockResolvedValue(running);
+      mockGetStudySweepRun.mockReturnValue(new Promise(resolve => { finishPoll = resolve; }));
+      mockCancelStudySweepRun.mockResolvedValue({ ...running, pool: { ...running.pool, status: "cancelled" } });
+      await mountDialog();
+      await act(async () => findButtonByText("Launch Sweep Pool").click());
+      await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
+      await act(async () => findButtonByText("Cancel pool").click());
+      await act(async () => finishPoll(running));
+      expect(document.body.textContent).toContain("cancelled");
+      expect(findButtonByText("Launch Sweep Pool").disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   function findButtonByText(text: string): HTMLButtonElement {
     const btn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>

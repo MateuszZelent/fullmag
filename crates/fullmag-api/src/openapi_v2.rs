@@ -22,6 +22,7 @@ impl utoipa::OpenApi for ApiDoc {
         doc.merge(ApiDocPart11::openapi());
         doc.merge(ApiDocPart12::openapi());
         doc.merge(ApiDocStudySweeps::openapi());
+        doc.merge(ApiDocFmrStudy::openapi());
         doc.merge(ApiDocParametricCube::openapi());
         doc.merge(ApiDocSessionlessAnalysis::openapi());
         doc.merge(ApiDocMagneticTextures::openapi());
@@ -30,6 +31,23 @@ impl utoipa::OpenApi for ApiDoc {
         doc
     }
 }
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::router_v2::handlers::sessions::fmr_study::export_relax_handoff,
+        crate::router_v2::handlers::sessions::fmr_study::export_relax_reference,
+        crate::router_v2::handlers::sessions::fmr_study::import_relax_handoff,
+        crate::router_v2::handlers::sessions::fmr_study::export_fmr_band,
+    ),
+    components(schemas(
+        crate::router_v2::handlers::sessions::fmr_study::FmrBand,
+        crate::router_v2::handlers::sessions::fmr_study::FmrPoint,
+        crate::router_v2::handlers::sessions::fmr_study::HandoffPayload,
+        crate::router_v2::handlers::sessions::fmr_study::HandoffPin,
+    ))
+)]
+struct ApiDocFmrStudy;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -1738,6 +1756,7 @@ struct ApiDocPart12;
     fullmag_ir::SweepInvalidationScope,
     crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::SweepStatePolicyKind,
     crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::SubmitStudySweepDagRequest,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::FmrFrequencyBandPreview,
     crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::StudySweepDagPlanPreview,
     crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::PilotSizingEstimate,
     crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::StudySweepDagRunResponse,
@@ -2305,9 +2324,19 @@ fn insert_microlab_study_sweep_paths(paths: &mut serde_json::Map<String, Value>)
             ),
         ),
         (
+            "/v2/platform/microlab/study-sweeps/runs/{pool_id}/fmr-map",
+            include_str!("router_v2/handlers/platform/microlab.study_sweeps_fmr_map.openapi.json"),
+        ),
+        (
             "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry",
             include_str!(
                 "router_v2/handlers/platform/microlab.study_sweeps_run_retry.openapi.json"
+            ),
+        ),
+        (
+            "/v2/platform/microlab/study-sweeps/runs/{pool_id}/cancel",
+            include_str!(
+                "router_v2/handlers/platform/microlab.study_sweeps_run_cancel.openapi.json"
             ),
         ),
     ] {

@@ -2071,6 +2071,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/microlab/study-sweeps/runs/{pool_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a Study Sweep run and release its workers */
+        post: operations["platform_post_platform_microlab_study_sweeps_runs_pool_id_cancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/study-sweeps/runs/{pool_id}/fmr-map": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a field-resolved FMR power map with per-sample validity */
+        get: operations["platform_get_platform_microlab_study_sweeps_runs_pool_id_fmr_map"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry": {
         parameters: {
             query?: never;
@@ -6852,6 +6886,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/simulation/certified-relax-handoffs/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sessions_post_sessions_current_simulation_certified_relax_handoffs_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/simulation/commands": {
         parameters: {
             query?: never;
@@ -6884,6 +6934,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/simulation/commands/{command_id}/certified-relax-handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_current_simulation_commands_command_id_certified_relax_handoff"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/simulation/commands/{command_id}/certified-relax-reference": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_current_simulation_commands_command_id_certified_relax_reference"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/simulation/commands/{command_id}/failure": {
         parameters: {
             query?: never;
@@ -6894,6 +6976,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["simulation_post_sessions_current_simulation_commands_command_id_failure"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/simulation/commands/{command_id}/fmr-band": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_current_simulation_commands_command_id_fmr_band"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -12111,6 +12209,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/{session_id}/simulation/certified-relax-handoffs/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sessions_post_sessions_session_id_simulation_certified_relax_handoffs_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/simulation/commands": {
         parameters: {
             query?: never;
@@ -12143,6 +12257,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/{session_id}/simulation/commands/{command_id}/certified-relax-handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_session_id_simulation_commands_command_id_certified_relax_handoff"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/simulation/commands/{command_id}/certified-relax-reference": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_session_id_simulation_commands_command_id_certified_relax_reference"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/simulation/commands/{command_id}/failure": {
         parameters: {
             query?: never;
@@ -12153,6 +12299,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["simulation_post_sessions_session_id_simulation_commands_command_id_failure"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/simulation/commands/{command_id}/fmr-band": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_session_id_simulation_commands_command_id_fmr_band"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -17513,6 +17675,48 @@ export interface components {
         };
         /** @enum {string} */
         FixedSolverIntegratorRequest: "auto" | "heun" | "rk4" | "rk23" | "rk45" | "abm3";
+        FmrBand: {
+            case_index: number;
+            command_id: string;
+            equilibrium_sha256: string;
+            generation_id: string;
+            handoff_sha256: string;
+            points: components["schemas"]["FmrPoint"][];
+            resolved_execution: unknown;
+            run_id: string;
+            schema_version: string;
+            source_content_sha256: string;
+            stage_id: string;
+        };
+        /** @description Index ranges are half open. Frequencies are the original samples in SI. */
+        FmrFrequencyBandPreview: {
+            end_index_exclusive: number;
+            /** Format: double */
+            first_hz: number;
+            /** Format: double */
+            last_hz: number;
+            start_index: number;
+            total_count: number;
+        };
+        FmrPoint: {
+            /** Format: double */
+            absorbed_power_density: number;
+            absorption_provenance: unknown;
+            converged: boolean;
+            /** Format: double */
+            frequency_hz: number;
+            frequency_index: number;
+            physical_power_density: boolean;
+            /** Format: double */
+            relative_residual_l2_norm: number;
+            /** Format: double */
+            solver_relative_tolerance: number;
+            /** Format: double */
+            susceptibility_im: number;
+            susceptibility_provenance: unknown;
+            /** Format: double */
+            susceptibility_re: number;
+        };
         FolderScanMember: {
             discretization?: string | null;
             format?: null | components["schemas"]["TrajectoryFormat"];
@@ -18614,6 +18818,13 @@ export interface components {
             n_r: number;
             /** Format: double */
             splitting_hz: number;
+        };
+        HandoffPayload: {
+            payload_base64: string;
+        };
+        HandoffPin: {
+            artifact_id: string;
+            content_sha256: string;
         };
         HealthResponse: {
             active_session: boolean;
@@ -27195,6 +27406,8 @@ export interface components {
         ScratchSessionStatusResource: {
             effective_execution: components["schemas"]["SessionExecutionResource"];
             fallback: string | null;
+            /** @description Present on workers supporting portable FEM Relax handoffs. */
+            portable_fem_relax_handoff_ready?: boolean | null;
             requested_execution: components["schemas"]["SessionExecutionResource"];
         };
         /** @description Complete non-executing CST analysis output returned by [`analyze_script`]. */
@@ -29910,6 +30123,7 @@ export interface components {
             clamping_reason?: string | null;
             dag_effective_max_parallelism?: number;
             effective_max_workers: number;
+            fmr_frequency_bands?: components["schemas"]["FmrFrequencyBandPreview"][];
             invalidation_scope: components["schemas"]["SweepInvalidationScope"];
             partition: components["schemas"]["MicroLabRunnerPartition"];
             pilot_only: boolean;
@@ -29924,6 +30138,8 @@ export interface components {
             total_dag_shards: number;
         };
         StudySweepDagRunResponse: {
+            /** @description Relative to pool.output_directory. Each attempt owns its own map. */
+            fmr_map_directory?: string | null;
             pilot_sizing?: null | components["schemas"]["PilotSizingEstimate"];
             plan: components["schemas"]["StudySweepDagPlanPreview"];
             pool: components["schemas"]["MicroLabPoolDetail"];
@@ -29935,6 +30151,9 @@ export interface components {
             scaling?: null | components["schemas"]["StrainThermodynamicLawResource"];
         };
         SubmitStudySweepDagRequest: {
+            fmr_max_band_size?: number | null;
+            fmr_mesh_nodes?: number | null;
+            local?: boolean;
             max_workers: number;
             /** Format: int32 */
             memory_gb: number;
@@ -40758,6 +40977,110 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StudySweepDagRunResponse"];
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required or MicroLab module disabled */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Study sweep run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_study_sweeps_runs_pool_id_cancel: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Required for PCSS runs. Omit for local runs. */
+                "x-fullmag-microlab-session"?: string;
+            };
+            path: {
+                pool_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current Study Sweep state after requesting cancellation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudySweepDagRunResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Study Sweep run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Study Sweep service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    platform_get_platform_microlab_study_sweeps_runs_pool_id_fmr_map: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session"?: string;
+            };
+            path: {
+                pool_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description FMFMR001, little-endian u32 rows and columns, float64 field [A/m] and frequency [Hz] axes, float64 row-major power [W/m^3] and byte mask (0 missing, 1 verified, 2 unconverged). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
                 };
             };
             /** @description Missing or rejected credentials */
@@ -60665,6 +60988,49 @@ export interface operations {
             };
         };
     };
+    sessions_post_sessions_current_simulation_certified_relax_handoffs_import: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HandoffPayload"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HandoffPin"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     simulation_get_sessions_current_simulation_commands: {
         parameters: {
             query?: never;
@@ -60795,6 +61161,88 @@ export interface operations {
             };
         };
     };
+    sessions_get_sessions_current_simulation_commands_command_id_certified_relax_handoff: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                command_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HandoffPayload"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_current_simulation_commands_command_id_certified_relax_reference: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                command_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HandoffPin"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     simulation_post_sessions_current_simulation_commands_command_id_failure: {
         parameters: {
             query?: never;
@@ -60836,6 +61284,47 @@ export interface operations {
             };
             /** @description Command or workspace not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_current_simulation_commands_command_id_fmr_band: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                command_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FmrBand"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -83304,6 +83793,52 @@ export interface operations {
             };
         };
     };
+    sessions_post_sessions_session_id_simulation_certified_relax_handoffs_import: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HandoffPayload"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HandoffPin"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     simulation_get_sessions_session_id_simulation_commands: {
         parameters: {
             query?: never;
@@ -83442,6 +83977,92 @@ export interface operations {
             };
         };
     };
+    sessions_get_sessions_session_id_simulation_commands_command_id_certified_relax_handoff: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                command_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HandoffPayload"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_session_id_simulation_commands_command_id_certified_relax_reference: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                command_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HandoffPin"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     simulation_post_sessions_session_id_simulation_commands_command_id_failure: {
         parameters: {
             query?: never;
@@ -83485,6 +84106,49 @@ export interface operations {
             };
             /** @description Command or workspace not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_session_id_simulation_commands_command_id_fmr_band: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                command_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FmrBand"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

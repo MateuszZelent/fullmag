@@ -405,7 +405,7 @@ class MicroLabRemoteEngine:
     project_id: Optional[int] = None
     partition: Optional[str] = None
     device: str = "auto"
-    num_cpus: int = 8
+    num_cpus: int = 10
     memory_gb: int = 32
     cpu_mpi: Optional[Mapping[str, Any]] = None
     reserved_duration: int | str = "04:00:00"
@@ -457,10 +457,10 @@ class MicroLabRemoteEngine:
         _validate_positive_int("num_cpus", self.num_cpus)
         _validate_positive_int("memory_gb", self.memory_gb)
         _validate_positive_int("pool_max_workers", self.pool_max_workers)
-        if not 4 <= self.num_cpus <= 128:
-            raise ValueError("num_cpus must be between 4 and 128.")
-        if self.memory_gb > 1024:
-            raise ValueError("memory_gb must be between 1 and 1024.")
+        if self.cpu_mpi is None and not 10 <= self.num_cpus <= 128:
+            raise ValueError("num_cpus must be between 10 and 128 for PCSS reservations.")
+        if not 24 <= self.memory_gb <= 1024:
+            raise ValueError("memory_gb must be between 24 and 1024 for PCSS reservations.")
         if self.pool_max_workers > 32:
             raise ValueError("pool_max_workers must be between 1 and 32.")
         if self.cpu_mpi is not None:
@@ -535,6 +535,7 @@ class MicroLabRemoteEngine:
             base_url=base_url,
             token=self.local_api_token,
             timeout=self.request_timeout_s,
+            retry_budget_s=min(self.request_timeout_s, 5.0),
         )
         try:
             self._resolved_handle = self._authenticate()
@@ -576,9 +577,9 @@ class MicroLabRemoteEngine:
 
     def _authenticate(self) -> str:
         transport = self._require_transport()
-        explicit = self.session_handle or os.environ.get(MICROLAB_SESSION_ENV)
+        explicit = (self.session_handle or os.environ.get(MICROLAB_SESSION_ENV) or "").strip()
         if explicit:
-            return explicit.strip()
+            return explicit
         cli_tok = (self.cli_token or os.environ.get(MICROLAB_CLI_TOKEN_ENV) or "").strip()
         origin = urlsplit(transport.base_url)
         try:

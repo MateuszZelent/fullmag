@@ -298,17 +298,19 @@ export function buildSweepFrequenciesCsv(
   maxHz: number,
   count: number,
 ): string {
-  const n = Math.max(2, Math.min(2000, Math.round(count)));
-  const lo = Math.max(1, minHz);
-  const hi = Math.max(lo * 1.001, maxHz);
+  if (!Number.isInteger(count) || count < 2 || count > 10000 ||
+      !Number.isFinite(minHz) || !Number.isFinite(maxHz) || minHz <= 0 || maxHz <= minHz) return "";
+  const n = count;
+  const lo = minHz;
+  const hi = maxHz;
   const values: number[] = [];
   for (let i = 0; i < n; i += 1) {
     const t = i / (n - 1);
-    const val =
+    const val = i === n - 1 ? hi :
       mode === "range_log"
         ? lo * Math.pow(hi / lo, t)
         : lo + t * (hi - lo);
-    values.push(Number(val.toPrecision(8)));
+    values.push(val);
   }
   return values.join(", ");
 }

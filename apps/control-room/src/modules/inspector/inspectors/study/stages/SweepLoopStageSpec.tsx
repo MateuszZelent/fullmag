@@ -14,6 +14,7 @@ import {
 import { useCallback, useContext, useMemo, useState } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
+import { requestComputeEngineDialogOpen } from "@/kernel/layout/compute-engine/computeEngineDialogRequest";
 import {
   findSweepNodeInTree,
   readStudyStageSource,
@@ -144,6 +145,7 @@ function ConnectedSweepLoopStageInspectorPanel({
       onCommitSweep={(patch) => commitSweepLoopNode(patch)}
       onPreviewCaseIn3D={onPreviewCaseIn3D}
       onRunPilotCase={onRunPilotCase}
+      onOpenExecution={() => requestComputeEngineDialogOpen(undefined, sweepId)}
     />
   );
 }
@@ -154,6 +156,7 @@ function SweepLoopStageInspectorPanelView({
   onCommitSweep,
   onPreviewCaseIn3D,
   onRunPilotCase,
+  onOpenExecution,
   selection,
   testSnapshot,
 }: InspectorPanelProps & {
@@ -164,6 +167,7 @@ function SweepLoopStageInspectorPanelView({
   ) => Promise<boolean> | boolean;
   onPreviewCaseIn3D?: (caseRow: SweepExpandedCaseRow) => void;
   onRunPilotCase?: (req: SweepPilotRunRequest) => void | Promise<void>;
+  onOpenExecution?: () => void;
   testSnapshot?: SweepLoopStageTestSnapshot;
 }) {
   // Non-persisted runtime execution controls live outside the staged scene draft
@@ -208,10 +212,10 @@ function SweepLoopStageInspectorPanelView({
         breadcrumbs: stageBreadcrumbs(titleLabel),
         canFitView: true,
         primaryHeaderAction: {
-          label: "Run Pilot Case (#0)",
+          label: onRunPilotCase ? "Run Pilot Case (#0)" : onOpenExecution ? "Configure sweep execution" : "Run Pilot Case (#0)",
           icon: Play,
-          disabledReason: onRunPilotCase ? undefined : PILOT_UNAVAILABLE,
-          onRun: ({ draft }) => runPilot(draft),
+          disabledReason: onRunPilotCase || onOpenExecution ? undefined : PILOT_UNAVAILABLE,
+          onRun: ({ draft }) => onRunPilotCase ? runPilot(draft) : onOpenExecution?.(),
         },
         extraMenuActions: [
           {
@@ -724,6 +728,10 @@ function SweepLoopStageInspectorPanelView({
               <Play aria-hidden="true" data-icon="inline-start" size={12} />
               Run Pilot Case (#0)
             </Button>
+          ) : onOpenExecution ? (
+            <Button size="sm" type="button" variant="secondary" onClick={onOpenExecution}>
+              Configure local or PCSS execution
+            </Button>
           ) : (
             <p className="fm-sweep-runtime-sizing__hint">{PILOT_UNAVAILABLE}</p>
           ),
@@ -799,6 +807,7 @@ function SweepLoopStageInspectorPanelView({
       onCommitSweep,
       onPreviewCaseIn3D,
       onRunPilotCase,
+      onOpenExecution,
       pilotFirst,
       pilotPartition,
       runPilot,

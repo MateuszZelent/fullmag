@@ -705,6 +705,9 @@ fn spawn_scheduler(
         )
     };
     let (mut command, stdout) = logged_command(&executable(bin, name)?, logs, role)?;
+    if role == "compute" {
+        fullmag_runtime_control::process_environment::forward_fem_relax_handoff_key_to_trusted_child(&mut command);
+    }
     command
         .stdin(Stdio::piped())
         .env("FULLMAG_RUNTIME_SERVICE_OWNER", owner)

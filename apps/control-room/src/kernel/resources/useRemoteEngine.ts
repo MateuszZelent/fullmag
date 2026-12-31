@@ -26,6 +26,7 @@ import {
   FALLBACK_STAGE_CATALOG,
 } from "@/kernel/layout/compute-engine/computeEngineModel";
 import { toast } from "@/shared/ui/toastStore";
+import type { DecodedFmrMap } from "@/kernel/api/codecs/fmrMapCodec";
 
 import {
   DEFAULT_SNAPSHOT,
@@ -276,22 +277,22 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
       req: SubmitStudySweepDagRequest,
       signal?: AbortSignal,
     ): Promise<StudySweepDagPlanPreview | null> => {
-      if (!microLabApi?.planStudySweep || !sessionHandle) return null;
-      return microLabApi.planStudySweep(sessionHandle, req, signal);
+      if (!microLabApi?.planStudySweep || (!req.local && !sessionHandle)) return null;
+      return microLabApi.planStudySweep(req.local ? null : sessionHandle, req, signal);
     },
     [microLabApi, sessionHandle],
   );
 
   const launchStudySweep = useCallback(
     async (req: SubmitStudySweepDagRequest): Promise<StudySweepDagRunResponse | null> => {
-      if (!microLabApi?.launchStudySweep || !sessionHandle) {
+      if (!microLabApi?.launchStudySweep || (!req.local && !sessionHandle)) {
         setError("Sign in to MicroLab before launching a study sweep pool.");
         return null;
       }
       setBusyAction(req.pilot_only ? "sweep-pilot" : "sweep-launch");
       setError(null);
       try {
-        const run = await microLabApi.launchStudySweep(sessionHandle, req);
+        const run = await microLabApi.launchStudySweep(req.local ? null : sessionHandle, req);
         toast.success(
           req.pilot_only
             ? "Pilot (#0) sizing run launched"
@@ -312,9 +313,37 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
   );
 
   const getStudySweepRun = useCallback(
-    async (poolId: string, signal?: AbortSignal): Promise<StudySweepDagRunResponse | null> => {
-      if (!microLabApi?.getStudySweepRun || !sessionHandle) return null;
-      return microLabApi.getStudySweepRun(sessionHandle, poolId, signal);
+    async (poolId: string, signal?: AbortSignal, local = false): Promise<StudySweepDagRunResponse | null> => {
+      if (!microLabApi?.getStudySweepRun || (!local && !sessionHandle)) return null;
+      return microLabApi.getStudySweepRun(local ? null : sessionHandle, poolId, signal);
+    },
+    [microLabApi, sessionHandle],
+  );
+
+  const getStudySweepFmrMap = useCallback(
+    async (poolId: string, local: boolean, signal?: AbortSignal): Promise<DecodedFmrMap | null> => {
+      if (!microLabApi?.getStudySweepFmrMap || (!local && !sessionHandle)) return null;
+      const result = await microLabApi.getStudySweepFmrMap(local ? null : sessionHandle, poolId, signal);
+      return result.status === "ready" ? result.data : null;
+    },
+    [microLabApi, sessionHandle],
+  );
+
+  const cancelStudySweepRun = useCallback(
+    async (poolId: string, local = false): Promise<StudySweepDagRunResponse | null> => {
+      if (!microLabApi?.cancelStudySweepRun || (!local && !sessionHandle)) return null;
+      setBusyAction(`sweep-cancel:${poolId}`);
+      setError(null);
+      try {
+        return await microLabApi.cancelStudySweepRun(local ? null : sessionHandle, poolId);
+      } catch (cause) {
+        const msg = cause instanceof Error ? cause.message : "Failed to cancel the sweep.";
+        setError(msg);
+        toast.error("Study sweep cancellation rejected", msg);
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
     },
     [microLabApi, sessionHandle],
   );
@@ -323,15 +352,16 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     async (
       poolId: string,
       req: RetryStudySweepCasesRequest,
+      local = false,
     ): Promise<StudySweepDagRunResponse | null> => {
-      if (!microLabApi?.retryStudySweepCases || !sessionHandle) {
+      if (!microLabApi?.retryStudySweepCases || (!local && !sessionHandle)) {
         setError("Sign in to MicroLab before retrying failed sweep cases.");
         return null;
       }
       setBusyAction(`sweep-retry:${poolId}`);
       setError(null);
       try {
-        const run = await microLabApi.retryStudySweepCases(sessionHandle, poolId, req);
+        const run = await microLabApi.retryStudySweepCases(local ? null : sessionHandle, poolId, req);
         toast.success(
           "Retrying failed sweep cases",
           `Queued selective retry pool ${run.pool_id} (${run.pool.total_tasks} shards).`,
@@ -377,6 +407,8 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     planStudySweep,
     launchStudySweep,
     getStudySweepRun,
+    getStudySweepFmrMap,
+    cancelStudySweepRun,
     retryStudySweepCases,
   };
 }

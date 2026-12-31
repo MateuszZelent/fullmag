@@ -1167,6 +1167,25 @@ fn build_simulation_and_stage_routes() -> Router<Arc<AppState>> {
             get(handlers::simulation::get_command_detail),
         )
         .route(
+            "/v2/sessions/current/simulation/commands/:command_id/certified-relax-handoff",
+            get(handlers::sessions::fmr_study::export_relax_handoff),
+        )
+        .route(
+            "/v2/sessions/current/simulation/commands/:command_id/certified-relax-reference",
+            get(handlers::sessions::fmr_study::export_relax_reference),
+        )
+        .route(
+            "/v2/sessions/current/simulation/certified-relax-handoffs/import",
+            post(handlers::sessions::fmr_study::import_relax_handoff)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    handlers::sessions::fmr_study::MAX_HANDOFF_REQUEST_BYTES,
+                )),
+        )
+        .route(
+            "/v2/sessions/current/simulation/commands/:command_id/fmr-band",
+            get(handlers::sessions::fmr_study::export_fmr_band),
+        )
+        .route(
             "/v2/sessions/current/simulation/commands/:command_id/failure",
             post(handlers::simulation::report_command_failure),
         )

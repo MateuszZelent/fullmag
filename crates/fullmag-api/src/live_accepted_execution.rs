@@ -2708,6 +2708,41 @@ fn bind_relaxed_rf_execution_input(
     Ok(())
 }
 
+/// The script's base ProblemIR owns the map declaration. Stage snapshots
+/// omit arbitrary runtime metadata during Scene projection, so propagate the
+/// declaration only from the source-bound base into its single execution.
+fn bind_fmr_map_from_applied_base(
+    base: &fullmag_ir::ProblemIR,
+    inputs: &mut [fullmag_application::StudyStepExecutionInput],
+) -> Result<(), ApiError> {
+    let declaration = base.problem_meta.runtime_metadata.get("fmr_map");
+    if declaration.is_none() {
+        if inputs.iter().any(|input| input.problem.problem_meta.runtime_metadata.contains_key("fmr_map")) {
+            return Err(ApiError::unprocessable_with_code(
+                "accepted_fmr_map_handoff_invalid",
+                "FMR map stage declaration has no matching applied base declaration",
+            ));
+        }
+        return Ok(());
+    }
+    let [input] = inputs else {
+        return Err(ApiError::unprocessable_with_code(
+            "accepted_fmr_map_handoff_invalid",
+            "An FMR map command must contain exactly one materialized stage",
+        ));
+    };
+    let declaration = declaration.expect("checked above");
+    let metadata = &mut input.problem.problem_meta.runtime_metadata;
+    if metadata.get("fmr_map").is_some_and(|existing| existing != declaration) {
+        return Err(ApiError::unprocessable_with_code(
+            "accepted_fmr_map_handoff_invalid",
+            "FMR map stage declaration differs from the applied base declaration",
+        ));
+    }
+    metadata.insert("fmr_map".into(), declaration.clone());
+    Ok(())
+}
+
 /// Expensive preparation with no accepted durable-state publication. It may
 /// materialize bounded geometry/cache/staging assets in the workspace and reads
 /// immutable profile data; RunIntent/CAS and run catalog publication happen in
@@ -3013,6 +3048,7 @@ fn prepare_live_accepted_with_session_dir(
                     .chain(direct_config.stages.iter_mut().map(|stage| &mut stage.ir)),
                 &applied_resolution,
             );
+            bind_fmr_map_from_applied_base(&direct_config.ir, &mut direct_inputs)?;
             Some((direct_inputs, direct_config))
         }
         _ => None,
@@ -3435,6 +3471,10 @@ fn prepare_live_accepted_with_session_dir(
             .map_err(|error| ApiError::unprocessable_with_code(
                 "accepted_frequency_response_unsupported", error.to_string(),
             ))?;
+        fullmag_application::bind_fmr_map_handoff_contract(&mut study, &inputs)
+            .map_err(|error| ApiError::unprocessable_with_code(
+                "accepted_fmr_map_handoff_invalid", error.to_string(),
+            ))?;
     }
     for step in study.steps.iter_mut().filter(|step| step.enabled) {
         use fullmag_authoring::{StudyPortDataKind, StudyPrimitiveStageKind, StudyStepKind};
@@ -3731,6 +3771,18 @@ fn prepare_live_accepted_with_session_dir(
                 ));
             }
         }
+        if study.steps.iter().find(|step| step.step_id == execution_step.step_id).is_some_and(|step| {
+            step.outputs.iter().any(|port| port.port_id == fullmag_application::FEM_RELAX_STAGE_HANDOFF_PORT_ID
+                && port.data_kind == fullmag_authoring::StudyPortDataKind::Artifact)
+        }) {
+            let (memory, storage) = crate::accepted_relax_equilibrium::handoff_minimum_resources(execution_plan)
+                .map_err(|error| ApiError::unprocessable_with_code(
+                    "accepted_fem_relax_handoff_budget_invalid", error.to_string(),
+                ))?;
+            let budget = run_budget.as_mut().ok_or_else(|| ApiError::internal("missing Relax resource budget"))?;
+            budget.memory_bytes = budget.memory_bytes.max(memory);
+            budget.storage_bytes = budget.storage_bytes.max(storage);
+        }
         if deferred_fdm_gpu_bb.remove(&execution_step.step_id) {
             let problem = entries.iter().find(|entry| entry.step_id() == execution_step.step_id)
                 .map(|entry| entry.problem());
@@ -3777,7 +3829,7 @@ fn prepare_live_accepted_with_session_dir(
             budget.memory_bytes = budget.memory_bytes.max(bytes.saturating_mul(4).saturating_add(128 << 20));
         }
         if let fullmag_ir::BackendPlanIR::FemFrequencyResponse(plan) = &execution_plan.backend_plan {
-            if !cfg!(feature = "fem-gpu") {
+            if !cfg!(feature = "fem-native") {
                 return Err(ApiError::unprocessable("native FEM frequency response is unavailable in this runtime"));
             }
             let problem = entries.iter().find(|entry| entry.step_id() == execution_step.step_id)

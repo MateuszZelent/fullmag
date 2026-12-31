@@ -453,7 +453,9 @@ async fn evaluate_in_worker(input: Vec<u8>) -> Result<Vec<u8>, ApiError> {
         ApiError::internal(format!("Prepared field worker I/O failed: {error}"))
     };
     let executable = std::env::current_exe().map_err(failed)?;
-    let mut child = tokio::process::Command::new(executable)
+    let mut command = tokio::process::Command::new(executable);
+    crate::compute_operator_env::remove_local_compute_operator_token(command.as_std_mut());
+    let mut child = command
         .arg(WORKER_ARGUMENT)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

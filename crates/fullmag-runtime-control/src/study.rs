@@ -3372,9 +3372,13 @@ fn resolve_pinned_state_inputs(
         else {
             continue;
         };
-        let data_kind = match port.data_kind {
-            fullmag_authoring::StudyPortDataKind::State => "state",
-            fullmag_authoring::StudyPortDataKind::InitialState => "initial_state",
+        let (data_kind, codec_id, codec_version) = match port.data_kind {
+            fullmag_authoring::StudyPortDataKind::State => ("state", fullmag_application::STUDY_MAGNETIZATION_CODEC_ID, fullmag_application::STUDY_MAGNETIZATION_CODEC_VERSION),
+            fullmag_authoring::StudyPortDataKind::InitialState => ("initial_state", fullmag_application::STUDY_MAGNETIZATION_CODEC_ID, fullmag_application::STUDY_MAGNETIZATION_CODEC_VERSION),
+            fullmag_authoring::StudyPortDataKind::Artifact if port.port_id == fullmag_application::FEM_RELAX_STAGE_HANDOFF_PORT_ID => (
+                "artifact", fullmag_application::FEM_RELAX_STAGE_HANDOFF_CODEC_ID,
+                fullmag_application::FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION,
+            ),
             unsupported => bail!(
                 "pinned study input `{}` has unsupported data kind {unsupported:?}",
                 port.port_id
@@ -3393,8 +3397,8 @@ fn resolve_pinned_state_inputs(
                 artifact_id: artifact_id.clone(),
                 object_ref: content_sha256.clone(),
                 data_kind: data_kind.to_string(),
-                codec_id: fullmag_application::STUDY_MAGNETIZATION_CODEC_ID.to_string(),
-                codec_version: fullmag_application::STUDY_MAGNETIZATION_CODEC_VERSION.to_string(),
+                codec_id: codec_id.to_string(),
+                codec_version: codec_version.to_string(),
             }),
         };
         if let Some(supplied) = resolved.get(&port.port_id) {

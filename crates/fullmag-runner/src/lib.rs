@@ -748,6 +748,8 @@ pub use fem_eigen::{
     accepted_antenna_equilibrium_artifacts, publish_accepted_antenna_equilibrium, load_verified_antenna_equilibrium, AntennaEquilibriumBinding, VerifiedAntennaEquilibriumContext,
 };
 pub use fem::eigen_equilibrium_contract::materialize_accepted_fem_eigen_relax_handoff;
+pub use fem::eigen_equilibrium_contract::materialize_accepted_fem_frequency_response_relax_handoff;
+pub use fem::eigen_equilibrium_contract::validate_fem_relax_seed_compatibility;
 pub use interactive::backend::BackendGeometry;
 pub use interactive::checkpoints::RunOutcome;
 pub use interactive::commands::{

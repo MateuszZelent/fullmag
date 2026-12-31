@@ -14,20 +14,39 @@ def _completed_guest(result, command):
     return subprocess.CompletedProcess(command, result.returncode, result.stdout, result.stderr + marker)
 
 
+class FmrOperatorScopeTests(unittest.TestCase):
+    def test_operator_contracts_reject_portable_only_gpu_success(self):
+        import docker_authoring_contract_checks as authoring
+
+        cpu = 'PASS: FEM CPU driven response\n'
+        portable = 'fem_driven_response_cudss_contract: ALL PASSED\n'
+        gpu = 'PASS: FEM GPU driven response and Floquet Krylov\n'
+        self.assertFalse(authoring._fmr_operators_passed(cpu + portable))
+        self.assertFalse(authoring._fmr_operators_passed(gpu))
+        self.assertTrue(authoring._fmr_operators_passed(cpu + gpu + portable))
+
+
 class FemLagrangeCpuScopeTests(unittest.TestCase):
     def test_scope_requires_native_feature_and_both_exact_passing_tests(self):
+        import docker_authoring_contract_checks as authoring
+
+        self.assert_native_scope(authoring.FEM_LAGRANGE_CPU_SCOPE, authoring.FEM_LAGRANGE_CPU_TESTS)
+
+    def test_native_fmr_requires_exact_two_field_test_and_fem_package(self):
+        import docker_authoring_contract_checks as authoring
+
+        self.assert_native_scope(authoring.FMR_NATIVE_SCOPE, (authoring.FMR_NATIVE_CASE,))
+
+    def assert_native_scope(self, scope, cases):
         import subprocess
         from unittest import mock
         import docker_authoring_contract_checks as authoring
 
-        scope = authoring.FEM_LAGRANGE_CPU_SCOPE
-        # The managed command is captured from the operation receipt below.
-        cases = authoring.FEM_LAGRANGE_CPU_TESTS
         backend = {'Id': 'c' * 64, 'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
                    'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control', 'RW': True,
                                'SubPath': 'private/backend' if path == '/build' else ''}
                               for path in ('/build', '/opt/fullmag/control')]}
-        for missing in (None, cases[0], cases[1]):
+        for missing in (None, *cases):
             with self.subTest(missing=missing):
                 output = ''.join(f'test {case} ... ok\n' for case in cases if case != missing)
                 count = len(cases) - (missing is not None)
@@ -39,7 +58,9 @@ class FemLagrangeCpuScopeTests(unittest.TestCase):
                 control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
                 with mock.patch.object(authoring.codegen, '_running_service', return_value=('c' * 12, backend)), \
                         mock.patch.object(authoring, '_source_hashes', return_value={}), \
-                        mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
+                        mock.patch.object(authoring, '_fdm_cuda_build', return_value={
+                            'commit': 'c' * 40, 'snapshot': 'a' * 64,
+                        }) as package, \
                         mock.patch.object(authoring, 'docker_capture',
                                           side_effect=lambda *a, **k: _completed_guest(result, a)) as execute, \
                         mock.patch('builtins.print'):
@@ -51,6 +72,12 @@ class FemLagrangeCpuScopeTests(unittest.TestCase):
                 self.assertIn('fem-native', command)
                 self.assertNotIn('fem-gpu', command)
                 self.assertNotIn('cuda', command)
+                if scope == authoring.FMR_NATIVE_SCOPE:
+                    env = command[command.index('-u') + 2:command.index('/root/.cargo/bin/cargo')]
+                    self.assertIn('FULLMAG_SOURCE_GIT_COMMIT=' + 'c' * 40, env)
+                    self.assertIn('FULLMAG_SOURCE_WORKTREE_STATE=clean', env)
+                    self.assertIn('FULLMAG_SOURCE_SNAPSHOT_SHA256=' + 'a' * 64, env)
+                    self.assertEqual(receipt['commands'][0], list(command[command.index('/usr/bin/env'):]))
                 self.assertEqual(command[-len(cases):], cases)
                 self.assertIn('--exact', command)
                 self.assertIn(backend['Id'], command)
@@ -1068,7 +1095,7 @@ class FrontendImportCheckTests(unittest.TestCase):
     def test_all_frontend_histories_share_a_bound_and_a_durable_close_fence(self):
         self.assertEqual(set(checks.FRONTEND_HISTORY_SCOPES), {"frontend-woodpile", "frontend-stl",
             "frontend-bdmm", "frontend-materials", "frontend-materials-full", "frontend-microlab-profile",
-            "frontend-magnetic-textures", "frontend-analyze"})
+            "frontend-fmr", "frontend-magnetic-textures", "frontend-analyze"})
         self.admission.return_value = subprocess.CompletedProcess([], 1, b"", b"verification capacity")
         for scope in checks.FRONTEND_HISTORY_SCOPES:
             with self.subTest(scope=scope), self.assertRaisesRegex(checks.BuildControlError, "capacity"):

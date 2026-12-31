@@ -80,15 +80,17 @@ struct SessionTargetDispatcher {
     root_state: Arc<AppState>,
     router_template: Router<Arc<AppState>>,
     root_router: Router,
+    cache_enabled: bool,
 }
 
 impl SessionTargetDispatcher {
-    fn new(router_template: Router<Arc<AppState>>, root_state: Arc<AppState>) -> Self {
+    fn new(router_template: Router<Arc<AppState>>, root_state: Arc<AppState>, cache_enabled: bool) -> Self {
         let root_router = router_template.clone().with_state(root_state.clone());
         Self {
             root_state,
             router_template,
             root_router,
+            cache_enabled,
         }
     }
 
@@ -99,6 +101,10 @@ impl SessionTargetDispatcher {
     ) -> Router {
         if Arc::ptr_eq(ctx, &self.root_state.bound_session) {
             return self.root_router.clone();
+        }
+        // Different route templates must never share the public session cache.
+        if !self.cache_enabled {
+            return self.router_template.clone().with_state(self.root_state.with_live_session(ctx.clone()));
         }
         let ctx_id = ctx.context_id;
         if let Some(id) = session_id {
@@ -153,7 +159,18 @@ pub(crate) fn wrap_with_session_target(
     router_template: Router<Arc<AppState>>,
     root_state: Arc<AppState>,
 ) -> Router {
-    let dispatcher = Arc::new(SessionTargetDispatcher::new(router_template, root_state));
+    let dispatcher = Arc::new(SessionTargetDispatcher::new(router_template, root_state, true));
+    Router::new()
+        .fallback(dispatch_session_target)
+        .with_state(dispatcher)
+}
+
+/// Route a private template without reading or populating the public router cache.
+pub(crate) fn wrap_with_uncached_session_target(
+    router_template: Router<Arc<AppState>>,
+    root_state: Arc<AppState>,
+) -> Router {
+    let dispatcher = Arc::new(SessionTargetDispatcher::new(router_template, root_state, false));
     Router::new()
         .fallback(dispatch_session_target)
         .with_state(dispatcher)

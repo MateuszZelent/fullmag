@@ -18,6 +18,9 @@ from docker_build_control import BuildControlError, ControlOutcomeUnknown, docke
 from docker_qa_target import EXIT_WITNESS, QA_TARGET, admit_backend_mounts, admit_cargo_home, apply_qa_environment
 import docker_dev_codegen as codegen
 
+FMR_NATIVE_SCOPE = 'fmr-native-contracts'
+FMR_OPERATOR_SCOPE = 'fmr-operator-contracts'
+FMR_NATIVE_CASE = 'accepted_relax_equilibrium::native_fmr_map_tests::fmr_map_native_p1_two_fields_two_bands'
 FEM_LAGRANGE_CPU_SCOPE = 'fem-lagrange-cpu-sweep-contracts'
 FEM_LAGRANGE_CPU_TESTS = (
     'frequency_response::p2_tests::lagrange_cpu_sweep_matches_separate_fields_and_honors_stop',
@@ -75,7 +78,7 @@ def microlab_observer():
 
 def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False,
                    woodpile: bool = False, storage_integrity: bool = False, prescribed_mel: bool = False,
-                   relax_stop: bool = False, models: bool = False) -> dict[str, str]:
+                   relax_stop: bool = False, models: bool = False, fmr: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
                                          'scripts/docker_qa_target.py',
@@ -94,6 +97,9 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
             "test_backend_auto_maintenance.py", "test_backend_package_trial.py", "test_backend_package_metrics.py",
             "test_docker_backend_dev.py",
         ))
+    if fmr:
+        paths.append(selected / 'tests/fem_woodpile_validation/relaxation_contracts.py')
+        paths.extend((selected / 'backends/fem/tests/frequency_domain').glob('driven_response*cpp'))
     if prescribed_mel:
         paths.extend(selected / name for name in (
             'scripts/check_fdm_cuda_prescribed_mel.py',
@@ -696,6 +702,12 @@ def _relaxation_architecture(receipt):
     return target
 
 
+def _fmr_operators_passed(output):
+    return all(output.splitlines().count(marker) == 1 for marker in (
+        'PASS: FEM CPU driven response', 'PASS: FEM GPU driven response and Floquet Krylov',
+    ))
+
+
 def _relaxation_contracts_passed(output):
     lines = output.splitlines()
     return all(lines.count(marker) == 1 for marker in (
@@ -763,7 +775,7 @@ STORAGE_TESTS = {
 
 
 def _check_timeout(scope, command):
-    if scope == 'woodpile-relaxation-contracts':
+    if scope in ('woodpile-relaxation-contracts', FMR_OPERATOR_SCOPE):
         return 2 * 60 * 60
     if scope in WOODPILE_TRIALS:
         return 600 * len(WOODPILE_TRIALS[scope]) + 120
@@ -773,7 +785,7 @@ def _check_timeout(scope, command):
         return 4 * 600 + 120
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
-    if (scope in ('static-field-probes', 'microlab-runner-contracts', 'storage-integrity',
+    if (scope in ('static-field-probes', 'microlab-runner-contracts', 'storage-integrity', 'fmr-sweep-contracts', FMR_NATIVE_SCOPE,
                   'woodpile-rust-contracts', 'woodpile-ledger-contracts',
                   'woodpile-quadratic-geometry-rust', FEM_LAGRANGE_CPU_SCOPE) and '/root/.cargo/bin/cargo' in command):
         return 2 * 60 * 60
@@ -1136,6 +1148,16 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
              '-p', 'fullmag-api', '--bin', 'fullmag-api-accepted-fem-preparer',
              'accepted_fem_preparer::tests'),
         ),
+        FMR_OPERATOR_SCOPE: WOODPILE_COMMANDS['woodpile-relaxation-contracts'],
+        FMR_NATIVE_SCOPE: (
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '--jobs', '6', '--config', 'profile.backend-dev.package.fullmag-api.opt-level=0',
+             '-p', 'fullmag-api', '--bin', 'fullmag-api', '--features', 'fem-native', '--',
+             '--test-threads=1', '--exact', '--nocapture', FMR_NATIVE_CASE),
+        ),
         FEM_LAGRANGE_CPU_SCOPE: (
             # Test outputs live in the private verification volume, outside the
             # operator's session storage and its managed ACL contract.
@@ -1207,6 +1229,27 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
              'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
              '/usr/local/bin/python3', '-B', '/opt/fullmag/source/scripts/check_analyze_models.py'),
         ),
+        "fmr-sweep-contracts": tuple(
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             'CARGO_BUILD_JOBS=6', 'RUST_MIN_STACK=16777216',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '--config', 'profile.backend-dev.package.fullmag-api.opt-level=0',
+             *target, '--', '--test-threads=1')
+            for target in (
+                ('-p', 'fullmag-plan', '--test', 'sweep_dag_lowering'),
+                ('-p', 'fullmag-plan', '--lib', 'frequency_response_provenance_tests::'),
+                ('-p', 'fullmag-runner', '--lib', 'fem::eigen_equilibrium_contract::producer_provenance_tests::'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'microlab::'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'accepted_relax_equilibrium::'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'recovered_modal_publication::tests::'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'results::generation_snapshot_tests::'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'sessions::fmr_study::'),
+                ('-p', 'fullmag-application', '--lib', 'fmr_map_'),
+                ('-p', 'fullmag-runtime-control', '--lib', 'process_environment::'),
+                ('-p', 'fullmag-api', '--test', 'microlab_study_dag_orchestrator'),
+            )
+        ),
         "microlab-runner-contracts": (
             # Artifact and checkpoint fixtures live under private TMPDIR. They
             # do not inherit the ACL of the live service's /state bind.
@@ -1244,6 +1287,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
     models = scope == 'analyze-model-contracts'
     if models:
         source_options['models'] = True
+    if scope == FMR_OPERATOR_SCOPE:
+        source_options['fmr'] = True
     before = _source_hashes(selected, **source_options)
     inputs = {'scope': scope, 'container_id': backend[:12], 'backend_container_id': backend, 'cargo_home': cargo_home,
               'qa_target': QA_TARGET, 'controller_sha256': hashlib.sha256(CHECK_SCRIPT.encode()).hexdigest(),
@@ -1252,14 +1297,26 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
     if models:
         inputs['api_package'] = _analyze_package(backend, selected)
-    requires_fem = (probes or scope in ('magnetoelastic-native-contracts', 'woodpile-relaxation-contracts')
+    requires_fem = (probes or scope in ('magnetoelastic-native-contracts', 'woodpile-relaxation-contracts', FMR_OPERATOR_SCOPE)
                     or scope == 'woodpile-quadratic-geometry-rust'
                     or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
-    cpu_lagrange = scope == FEM_LAGRANGE_CPU_SCOPE
-    native_checks = requires_fem or scope in ('fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'fdm-cuda-prescribed-mel') or cpu_lagrange
-    package_key = 'native_cpu_package' if cpu_lagrange else 'fdm_cuda_package'
+    native_cpu = scope in (FEM_LAGRANGE_CPU_SCOPE, FMR_NATIVE_SCOPE)
+    native_checks = requires_fem or scope in ('fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'fdm-cuda-prescribed-mel') or native_cpu
+    package_key = 'native_cpu_package' if native_cpu else 'fdm_cuda_package'
     if native_checks:
-        inputs[package_key] = _fdm_cuda_build(backend, selected, include_fem=requires_fem or cpu_lagrange)
+        inputs[package_key] = _fdm_cuda_build(backend, selected, include_fem=requires_fem or native_cpu)
+    if scope == FMR_NATIVE_SCOPE:
+        # The test runner produces a real Relax certificate. Use the same
+        # verified source identity as the linked native libraries.
+        package = inputs[package_key]
+        command, = commands
+        cargo = command.index('/root/.cargo/bin/cargo')
+        commands = ((*command[:cargo],
+                     'FULLMAG_SOURCE_GIT_COMMIT=' + package['commit'],
+                     'FULLMAG_SOURCE_WORKTREE_STATE=clean',
+                     'FULLMAG_SOURCE_SNAPSHOT_SHA256=' + package['snapshot'],
+                     *command[cargo:]),)
+        inputs['commands'] = [list(commands[0])]
     if scope == 'fdm-cuda-relax-stop':
         receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
         if receipt_sha != inputs['fdm_cuda_package']['package_receipt_sha256']:
@@ -1267,14 +1324,15 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
         inputs['cuda_architectures'] = _relaxation_architecture(receipt)
     if scope in ('fdm-cuda-relax-stop', 'fdm-cuda-prescribed-mel'):
         inputs['cli_sha256'] = _published_cli_binding(backend)
-    if scope == 'woodpile-relaxation-contracts':
+    if scope in ('woodpile-relaxation-contracts', FMR_OPERATOR_SCOPE):
         receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
         package = inputs['fdm_cuda_package']
         if receipt_sha != package['package_receipt_sha256']:
             raise BuildControlError('Native package changed before relaxation verification')
         arch = _relaxation_architecture(receipt)
         inputs['cuda_architectures'] = arch
-        commands = ((*commands[0], package['snapshot'], arch),)
+        suite_args = ('fmr',) if scope == FMR_OPERATOR_SCOPE else ()
+        commands = ((*commands[0], package['snapshot'], arch, *suite_args),)
         inputs['commands'] = [list(commands[0])]
     with control.operation('verification', inputs) as operation:
         root = operation['root']
@@ -1286,6 +1344,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
             'woodpile-relaxation-contracts': 'Isolated checks of FEM relaxation, energy, operators, magnetic spaces and stage completion',
+            FMR_OPERATOR_SCOPE: 'FEM CPU and CUDA driven response, cuDSS and device Krylov Floquet projection',
+            FMR_NATIVE_SCOPE: 'Native FEM P1 CPU, two Relax visits and four driven bands in 1-4 GHz',
             FEM_LAGRANGE_CPU_SCOPE: 'Native CPU Lagrange P2 sweep and partial publication contracts',
         }.get(scope, 'source tests only')
         if scope in WOODPILE_TRIALS:
@@ -1345,6 +1405,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
                 if not re.search(r'(?m)^Ran [1-9][0-9]* tests in ', diagnostic_log) or not diagnostic_log.endswith('\nOK'):
                     harness_error = 'All analytical tests and live API parity must run without skips'
                     break
+            if scope == FMR_OPERATOR_SCOPE and not _fmr_operators_passed(output):
+                harness_error = 'Both CPU and actual CUDA FMR operators must execute and pass'
+                break
             if scope == 'woodpile-relaxation-contracts' and not _relaxation_contracts_passed(output):
                 harness_error = 'All native relaxation and magnetic space contracts must complete'
                 break
@@ -1423,7 +1486,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
         if (scope in ('fdm-cuda-relax-stop', 'fdm-cuda-prescribed-mel')
                 and _published_cli_binding(backend) != inputs['cli_sha256']):
             raise BuildControlError('FDM CUDA CLI changed during verification')
-        if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem or cpu_lagrange) != inputs[package_key]:
+        if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem or native_cpu) != inputs[package_key]:
             raise BuildControlError('Native solver package changed during the regressions')
         if _source_hashes(selected, **source_options) != before:
             raise BuildControlError('Authoring inputs changed during tests')
@@ -1442,7 +1505,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
             operation['receipt']['runtime_qualification'] = 'single-layer FDM CUDA field, energy and preview residency'
         if (scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3) and exit_code == 0:
             operation['receipt']['runtime_qualification'] = qualification
-        if cpu_lagrange and exit_code == 0:
+        if (native_cpu or scope == FMR_OPERATOR_SCOPE) and exit_code == 0:
             operation['receipt']['runtime_qualification'] = qualification
         if probes and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'FDM cube field and FEM two-tetrahedron observation on CPU and GPU'

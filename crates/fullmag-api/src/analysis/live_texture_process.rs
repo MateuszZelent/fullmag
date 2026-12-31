@@ -106,6 +106,7 @@ impl LiveTextureProcess {
         }
         let pythonpath = std::env::join_paths(paths).map_err(|e| e.to_string())?;
         let mut child = Command::new(python);
+        crate::compute_operator_env::remove_local_compute_operator_token(&mut child);
         child
             .arg("-B")
             .arg("-c")

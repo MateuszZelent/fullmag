@@ -1,6 +1,5 @@
 "use client";
 
-import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import { useIsRemoteBackend } from "@/kernel/runtime/useRuntimeContext";
 
 import { useSavedRunSelection } from "../saved-results/useSavedRun";
@@ -214,7 +213,6 @@ function HeaderDropdown({
   onTriggerKeyDown: (event: ReactKeyboardEvent<HTMLButtonElement>) => void;
   onTriggerPointerEnter: () => void;
 }) {
-  const microLabEnabled = useMicroLabEnabled();
   const remote = useIsRemoteBackend();
   // Non-modal so pointer hover can reach the sibling triggers while a menu is open.
   return (
@@ -243,7 +241,7 @@ function HeaderDropdown({
         <DropdownMenuLabel>{menu.label}</DropdownMenuLabel>
         <DropdownMenuSeparator />
         {menu.children?.filter(node => node.id !== "simulation.compute-engine" ||
-          (microLabEnabled && !remote)).map((node) => (
+          !remote).map((node) => (
           <MenuNode key={node.id} node={node} {...commands} />
         ))}
       </DropdownMenuContent>
@@ -570,15 +568,14 @@ export function AppMenuBar() {
   const sessions = useSessionCollection();
   const identity = useSessionResourceIdentity();
   const [newProblem, setNewProblemOpen] = useNewProblemRequest();
-  const microLabEnabled = useMicroLabEnabled();
   const remote = useIsRemoteBackend();
-  const [computeEngine, setComputeEngine] = useState<{ message?: string } | null>(null);
+  const [computeEngine, setComputeEngine] = useState<{ message?: string; sweepId?: string } | null>(null);
   const setComputeEngineOpen = (open: boolean) => setComputeEngine(open ? {} : null);
   const hasLiveSession = sessions.state === "ready" && Boolean(identity);
   const showLiveMenuBar = !savedRun && !activeAnalyzeTab && hasLiveSession;
 
   useEffect(
-    () => subscribeComputeEngineDialogOpenRequest(message => setComputeEngine({ message })),
+    () => subscribeComputeEngineDialogOpenRequest((message, sweepId) => setComputeEngine({ message, sweepId })),
     [],
   );
 
@@ -592,10 +589,11 @@ export function AppMenuBar() {
           onOpenComputeEngine={() => setComputeEngineOpen(true)}
         />
       )}
-      {microLabEnabled && !remote && computeEngine ? (
+      {!remote && computeEngine ? (
         <ComputeEngineDialog
           open
           message={computeEngine.message}
+          initialSweepId={computeEngine.sweepId}
           onOpenChange={setComputeEngineOpen}
           onNavigateToHomeSection={(section) => homeView.open(section)}
         />

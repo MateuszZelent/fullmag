@@ -397,7 +397,7 @@ def _export_global_mesh_state(problem: Problem) -> dict[str, object]:
     }
     if use_declared_defaults and default_mesh.get("source"):
         mesh_state["source"] = str(default_mesh["source"])
-    if has_shell_profile(mesh_workflow):
+    if has_shell_profile(mesh_workflow) or default_mesh.get("build_requested") is True:
         mesh_state["build_requested"] = bool(default_mesh.get("build_requested"))
     pairs = mesh_options.get("periodic_pair_ids") or default_mesh.get("periodic_pair_ids")
     if isinstance(fem, FEM) and isinstance(pairs, (list, tuple)) and pairs:

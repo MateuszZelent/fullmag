@@ -1692,13 +1692,48 @@ fn frequency_response_equilibrium_provenance(
     else {
         return Ok(None);
     };
+    parse_frequency_response_equilibrium_provenance(value).map(Some)
+}
+
+fn parse_frequency_response_equilibrium_provenance(
+    value: &serde_json::Value,
+) -> Result<FemFrequencyDomainEquilibriumProvenanceIR, PlanError> {
+    // This identity is assigned only after the accepted Relax artifact has
+    // been verified and bound directly to the execution plan by the runner.
+    // Authored metadata cannot establish that proof.
+    if value.get("source_kind").and_then(serde_json::Value::as_str)
+        == Some("accepted_fem_relax_stage_handoff")
+    {
+        return Err(PlanError {
+            reasons: vec!["runtime_metadata.frequency_response_m5_equilibrium_provenance uses a reserved accepted Relax source kind".into()],
+        });
+    }
     serde_json::from_value::<FemFrequencyDomainEquilibriumProvenanceIR>(value.clone())
-        .map(Some)
         .map_err(|error| PlanError {
             reasons: vec![format!(
                 "runtime_metadata.frequency_response_m5_equilibrium_provenance is invalid: {error}"
             )],
         })
+}
+
+#[cfg(test)]
+mod frequency_response_provenance_tests {
+    use super::parse_frequency_response_equilibrium_provenance;
+
+    #[test]
+    fn authored_provenance_cannot_claim_an_accepted_relax_handoff() {
+        let mut value = serde_json::json!({
+            "schema_version": "fem_frequency_domain_equilibrium_provenance.v1",
+            "acceptance_gate": "relax_converged", "accepted": true,
+            "source_kind": "accepted_fem_relax_stage_handoff",
+            "source_artifact_root": "run", "equilibrium_field_path": "m0",
+            "seam_diagnostics_path": "", "z_padding_report_path": "",
+            "supercell_report_path": "", "magnetostatic_bc": "open", "pbc_axes": []
+        });
+        assert!(parse_frequency_response_equilibrium_provenance(&value).is_err());
+        value["source_kind"] = serde_json::json!("m5_equilibrium_artifact");
+        assert!(parse_frequency_response_equilibrium_provenance(&value).is_ok());
+    }
 }
 
 fn eigen_dispersion_validation(

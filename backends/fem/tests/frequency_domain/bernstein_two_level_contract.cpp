@@ -179,7 +179,9 @@ void two_level_contract()
           "explicit right preconditioner was used");
     check(result.solver_relative_tolerance == problem.relative_tolerance &&
           result.relative_residual_l2_norm <= problem.relative_tolerance &&
-          result.max_iterations_for_frequency == problem.max_iterations,
+          result.max_iterations_for_frequency == result.total_iteration_count &&
+          result.max_iterations_for_frequency > 0 &&
+          result.max_iterations_for_frequency <= problem.max_iterations,
           "original outer GMRES policy and true residual");
     // Independent dense complex oracle with S, lifted Cartesian frames,
     // R=(D1 J)^-1 P* D2 J, and two triangular solves on C=R A_local P.

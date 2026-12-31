@@ -45,6 +45,7 @@ const NON_EXECUTABLE_CONFIG_STAGE_KINDS = new Set([
 export interface SweepChildStageDescriptor {
   id: string;
   kind: string;
+  payload?: Record<string, unknown>;
 }
 
 export interface SweepLoopStageTestSnapshot {
@@ -124,7 +125,7 @@ function collectSweepChildStageMetadata(
         const kind = (node.entry.stageKind ?? "").toLowerCase();
         if (node.entry.queueId) {
           childStageIds.push(node.entry.queueId);
-          childStages.push({ id: node.entry.queueId, kind });
+          childStages.push({ id: node.entry.queueId, kind, payload: node.entry.payload });
         }
         if (kind === "eigenmodes" || kind === "frequency_response") {
           hasStatelessDownstreamStage = true;
@@ -547,6 +548,16 @@ function formatPyFloat(val: number): string {
  * `fullmag.model.sweep` (`fm.SweepAxis`, `fm.SweepStatePolicy`,
  * `fm.FieldRetention`, `fm.SweepComputeRouting`) and `study.sweep(...)`.
  */
+function pythonLiteral(value: unknown): string {
+  if (value === null || value === undefined) return "None";
+  if (typeof value === "boolean") return value ? "True" : "False";
+  if (Array.isArray(value)) return `[${value.map(pythonLiteral).join(", ")}]`;
+  if (typeof value === "object") {
+    return `{${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}: ${pythonLiteral(item)}`).join(", ")}}`;
+  }
+  return JSON.stringify(value) ?? "None";
+}
+
 export function buildSweepPythonSnippet(draft: SweepLoopStageDraft): string {
   const axesLines = draft.axes.map((axis) => {
     const g = axis.generator;
@@ -573,6 +584,13 @@ export function buildSweepPythonSnippet(draft: SweepLoopStageDraft): string {
     return `        fm.SweepAxis(${JSON.stringify(axis.name)}, ${valuesExpr}, unit=${JSON.stringify(wireUnit)}, target_path=${JSON.stringify(axis.target_path)}),`;
   });
 
+  const response = draft.childStages.find(stage => stage.kind === "frequency_response");
+  const isSimpleFmr = draft.childStages.length === 2 &&
+    draft.childStages[0]?.kind === "relax" && response?.payload != null &&
+    Array.isArray(response.payload.frequency_values_hz);
+  if (response && !isSimpleFmr) {
+    return "# This sweep contains additional or unsupported stages. Export the full study to preserve them.";
+  }
   let statePolicyExpr: string;
   if (draft.statePolicyKind === "independent") {
     if (draft.seedKind === "pinned_artifact") {
@@ -583,7 +601,11 @@ export function buildSweepPythonSnippet(draft: SweepLoopStageDraft): string {
   } else if (draft.statePolicyKind === "continuation") {
     statePolicyExpr = "fm.SweepStatePolicy.continuation()";
   } else {
-    statePolicyExpr = `fm.SweepStatePolicy.pipelined_continuation(sequential_prefix_until_stage_id=${JSON.stringify(draft.sequentialPrefixStageId.trim())})`;
+    const carry = isSimpleFmr && draft.carryPorts.length
+      ? `, carry_ports=[${draft.carryPorts.map(port =>
+          `fm.PortCarryRule(${Object.entries(port).map(([key, value]) => `${key}=${pythonLiteral(value)}`).join(", ")})`
+        ).join(", ")}]` : "";
+    statePolicyExpr = `fm.SweepStatePolicy.pipelined_continuation(sequential_prefix_until_stage_id=${JSON.stringify(draft.sequentialPrefixStageId.trim())}${carry})`;
   }
 
   const eqFlag = draft.storeEquilibriumM ? "True" : "False";
@@ -611,6 +633,49 @@ export function buildSweepPythonSnippet(draft: SweepLoopStageDraft): string {
   }
 
   const primaryAxisName = draft.axes[0]?.name || "param_1";
+  let stageLines: string[];
+  if (isSimpleFmr && response?.payload) {
+    const relax = draft.childStages[0];
+    const rp = relax.payload ?? {};
+    const fp = response.payload;
+    const relaxArgs: Array<[string, unknown]> = [["stage_id", relax.id]];
+    if (rp.algorithm !== undefined) relaxArgs.push(["algorithm", rp.algorithm]);
+    if (rp.torque_tolerance_apm !== undefined) relaxArgs.push(["tol", Number(rp.torque_tolerance_apm)]);
+    if (rp.max_steps !== undefined) relaxArgs.push(["max_steps", Number(rp.max_steps)]);
+    const responseArgs: Array<[string, unknown]> = [
+      ["stage_id", response.id], ["frequencies_hz", fp.frequency_values_hz],
+    ];
+    const fields: Array<[string, string, string]> = [
+      ["excitation_field_au_per_m", "frequency_excitation_field_au_per_m", "excitation_field_au_per_m"],
+      ["excitation_phase_rad", "frequency_excitation_phase_rad", "excitation_phase_rad"],
+      ["observable", "frequency_observable", "observable"],
+      ["equilibrium_source", "frequency_equilibrium_source", "equilibrium_source"],
+      ["include_demag", "frequency_include_demag", "include_demag"],
+      ["damping_policy", "frequency_damping_policy", "damping_policy"],
+      ["normalization", "frequency_normalization", "normalization"],
+      ["bc", "frequency_spin_wave_bc", "bc"],
+      ["magnetostatic_bc", "frequency_magnetostatic_bc", "magnetostatic_bc"],
+      ["solver_method", "frequency_solver_method", "solver_method"],
+      ["k_vector", "frequency_k_vector", "k_vector"],
+      ["k_sampling", "frequency_k_sampling", "k_sampling"],
+    ];
+    for (const [arg, primary, fallback] of fields) {
+      const value = fp[primary] ?? fp[fallback];
+      if (value !== undefined) responseArgs.push([arg, value]);
+    }
+    const args = (entries: Array<[string, unknown]>) =>
+      entries.map(([key, value]) => `${key}=${pythonLiteral(value)}`).join(", ");
+    stageLines = [
+      `    study.stages.add_relax(${args(relaxArgs)})`,
+      `    study.stages.add_frequency_response(${args(responseArgs)})`,
+    ];
+  } else {
+    stageLines = [
+      `    study.b_ext(sw.${primaryAxisName}, 0.0, 0.0)`,
+      "    study.stages.add_relax(tolT=1e-4)",
+      "    study.stages.add_eigenmodes(count=12)",
+    ];
+  }
   const lines = [
     "with study.sweep(",
     `    ${JSON.stringify(draft.sweepId)},`,
@@ -623,9 +688,7 @@ export function buildSweepPythonSnippet(draft: SweepLoopStageDraft): string {
     `    field_retention=${retentionExpr},`,
     ...extraArgs,
     ") as sw:",
-    `    study.b_ext(sw.${primaryAxisName}, 0.0, 0.0)`,
-    "    study.stages.add_relax(tolT=1e-4)",
-    "    study.stages.add_eigenmodes(count=12)",
+    ...stageLines,
   ];
   return lines.join("\n");
 }

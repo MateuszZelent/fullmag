@@ -1167,6 +1167,9 @@ pub(crate) fn run_supervised_accepted_worker_with_host(
     let mut active_lease = lease;
     let mut pending_heartbeat = None;
     let fem_step_profile = profile_admission::fem_child_enabled(store, run_id, task_id)?;
+    let forward_handoff_key = std::env::var_os(
+        fullmag_runtime_control::process_environment::FEM_RELAX_HANDOFF_KEY_ENV,
+    ).is_some() && accepted_fmr_handoff_requires_key(store, run_id, task_id)?;
     let host_launch_token = match host
         .map(|host| authorize_host_worker_launch(host, store, &active_lease))
         .transpose()
@@ -1184,6 +1187,7 @@ pub(crate) fn run_supervised_accepted_worker_with_host(
         &cpu_thread_environment,
         host_launch_token.as_deref(),
         fem_step_profile,
+        forward_handoff_key,
         cpu_rate_limit,
         linux_cgroup,
         worker_timeout,
@@ -1939,6 +1943,31 @@ fn classify_final_heartbeat_reconciliation(
     Ok(FinalHeartbeatReconciliation::Unacknowledged { sequence: expected })
 }
 
+// Inspect the exact accepted step before forwarding a server secret. Ordinary
+// studies and initial FMR Relax steps do not need a portable handoff key.
+fn accepted_fmr_handoff_requires_key(
+    store: &fullmag_session::SessionStore,
+    run_id: &str,
+    task_id: &str,
+) -> Result<bool> {
+    let intent = store.read_run_intent(run_id)?.context("worker has no accepted RunIntent")?;
+    if intent.study_object_ref.is_none() {
+        return Ok(false);
+    }
+    let spec: fullmag_application::RunSpecification = serde_json::from_value(intent.specification)?;
+    let accepted = fullmag_runtime_control::load_accepted_study_snapshot(
+        store, &spec.run_id, &spec.snapshot.project_id,
+    )?;
+    for entry in accepted.catalog.entries() {
+        if fullmag_session::task_id_for_study_step(run_id, entry.step_id())? == task_id {
+            return Ok(entry.problem().problem_meta.runtime_metadata.get("fmr_map")
+                .and_then(|map| map.get("relax_handoff"))
+                .is_some_and(|pin| !pin.is_null()));
+        }
+    }
+    Ok(false)
+}
+
 fn spawn_worker_with_observation<H, C>(
     worker_executable: &Path,
     store_root: &Path,
@@ -1949,6 +1978,7 @@ fn spawn_worker_with_observation<H, C>(
     cpu_thread_environment: &[(&'static str, String)],
     host_launch_token: Option<&str>,
     fem_step_profile: bool,
+    forward_handoff_key: bool,
     cpu_rate_limit: Option<u32>,
     linux_cgroup: Option<owned_worker_process::LinuxWorkerCgroup>,
     worker_timeout: Duration,
@@ -1973,6 +2003,9 @@ where
     let mut command = Command::new(worker_executable);
     profile_admission::configure_child(&mut command, fem_step_profile);
     compute_operator_env::remove_local_compute_operator_token(&mut command);
+    if forward_handoff_key {
+        fullmag_runtime_control::process_environment::forward_fem_relax_handoff_key_to_trusted_child(&mut command);
+    }
     for (name, value) in worker_environment(gpu_uuid, host_launch_token.is_some()) {
         if let Some(value) = value {
             command.env(name, value);
@@ -2057,7 +2090,7 @@ where
     C: FnMut() -> Result<bool>,
 {
     spawn_worker_with_observation(worker_executable, store_root, run_id, task_id,
-        gpu_uuid, cpu_ids, cpu_thread_environment, host_launch_token, fem_step_profile, cpu_rate_limit,
+        gpu_uuid, cpu_ids, cpu_thread_environment, host_launch_token, fem_step_profile, false, cpu_rate_limit,
         linux_cgroup, worker_timeout, heartbeat_interval, heartbeat, stop_requested,
         #[cfg(target_os = "linux")] None)
 }

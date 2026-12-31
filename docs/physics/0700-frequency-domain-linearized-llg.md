@@ -1119,6 +1119,42 @@ relaksacji. W parze z automatycznym przekazaniem oraz przy zakrzywionej
 geometrii wymagany jest PG-BB.
 Te reguły dotyczą wymuszenia i nie zmieniają certyfikacji modów własnych.
 
+### Przemiatanie pola i częstotliwości w trybie liniowym
+
+W [przykładzie dwóch pól](../../examples/fem_fmr_field_map.py) każdy krok osi
+pola ma własną relaksację PG-BB. Dla statycznej siatki FEM P1 w trybie ścisłym
+FP64 stan końcowy jest początkiem następnej relaksacji. Odpowiedzi RF przy
+danym polu korzystają z tej samej zaakceptowanej równowagi. Po zmianie pola
+stan początkowy wymaga ponownego zbadania zbieżności. Podział na pasma nie
+zmienia listy próbek w Hz. Wykonanie rozdziela je według indeksu w
+`frequency_values_hz`, zachowuje kolejność odwiedzin i sprawdza tożsamość
+stanu, siatki oraz modelu. Odpowiedź w dziedzinie częstotliwości w tym
+przepływie obejmuje FEM. FDM CPU i FDM GPU mają odrębne ścieżki czasowe.
+
+Dla wybranej częstotliwości pokazujemy nachylenie między dwiema sąsiednimi
+wizytami $i$ i $i+1$. Dla gęstości mocy $p$ jest to
+$(p_{i+1}-p_i)/[\mu_0(H_{i+1}-H_i)]$ w $\mathrm{W\,m^{-3}\,T^{-1}}$.
+Zachowujemy znak kroku pola. Przy powtórzeniu pola lub braku zweryfikowanej
+próbki w dowolnym końcu przedziału pomijamy wartość. Po zmianie gałęzi
+iloraz różnicowy opisuje wyłącznie wskazaną parę wizyt.
+
+W iteracyjnym solverze GMRES można zacząć następny punkt pasma od poprzedniego
+rozwiązania $q$ tylko wtedy, gdy norma reszty równania
+{eq}`eq-0700-forced-pencil` przy **nowej** częstości $\omega$ jest mniejsza
+od normy prawej strony $b$. Przy remisie lub wzroście wybieramy zerowy wektor
+i resztę równą rzutowanemu wymuszeniu. Porównanie korzysta z pierwszego
+pomiaru reszty w bieżącym punkcie, więc nie wymaga dodatkowego mnożenia
+przez operator. Na GPU dane wejściowe projekcji Floqueta muszą przetrwać
+zerowanie pamięci roboczej. W obu realizacjach nadal obowiązuje końcowa
+kontrola reszty oryginalnego operatora. Licznik maksymalnej liczby iteracji
+ma podawać maksimum z wykonanych iteracji na punkt.
+
+Próba kontrolna porównuje punkty po obu stronach rezonansu oraz wynik
+z osobnych pasm. Dla projekcji GPU wymaga niezerowego wektora spełniającego
+więzy Floqueta i porównania z niezależnym rzutem. Dowód działania dla CPU
+i GPU wymaga osobnych uruchomień. Pomiary sieci, koszt inicjalizacji pasm
+i estymacja pamięci nie potwierdzają zbieżności.
+
 ### Dwa małe wzorce odpowiedzi na tej samej siatce
 
 Natywny test FEM CPU korzysta z niezależnego złożenia macierzy w NumPy i SciPy.
@@ -2143,5 +2179,10 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `assemble` | Assemble signed P1 stiffness and lumped row scales on magnetic tetrahedra. |
 | `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `internal_longitudinal_field` | Project static internal fields in magnetic-node order. |
 | `backends/fem/cpu/frequency_domain/mfem_linearized_operator.cpp` | `apply_mfem_linearized_cpu_operator` | Apply row scaling and the longitudinal shift before precession. |
+| `backends/fem/cpu/frequency_domain/production_cpu_driven_response.cpp` | `solve_frequency_gmres` | Początkowa reszta na kolejnej częstotliwości. |
+| `backends/fem/gpu/cuda/frequency_domain/driven_response_gpu.cu` | `launch_device_block_operator` | Rozłączne bufory projekcji i wejścia. |
+| `backends/fem/gpu/cuda/frequency_domain/driven_response_gpu.cu` | `extern "C" int fullmag_fem_frequency_domain_solve_mfem_gpu_device_krylov` | Wybór stanu początkowego GPU według normy reszty. |
+| `crates/fullmag-plan/src/sweep_invalidation.rs` | `slice_sweep_frequency_band` | Zachowanie próbek przy podziale pasma. |
+| `crates/fullmag-api/src/accepted_relax_equilibrium.rs` | `materialize_fmr_map_handoff` | Stan początkowy i równowaga przypisane do właściwej wizyty. |
 | `backends/fem/tests/frequency_domain/driven_response_contract_test.cpp` | `void test_production_cpu_macrospin_absolute_phase` | Compare exported complex XYZ with the analytic Gilbert susceptibility. |
 | `backends/fem/tests/frequency_domain/frequency_domain_contract.cpp` | `void mfem_open_p1_rows_match_cartesian_torque_derivative` | Difference the Cartesian torque on nonparallel spins with unequal masses. |

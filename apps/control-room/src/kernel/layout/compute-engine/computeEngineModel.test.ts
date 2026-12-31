@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildAddStudyPipelineSweepMergePatch } from "@/shared/domain/study/sweepLoopPipelinePatch";
 
 import {
   canSplitStudy,
@@ -13,6 +14,7 @@ import {
   describeHandoff,
   detectActivePreset,
   extractStudyDagStages,
+  extractActiveSweepLoopFromScene,
   FALLBACK_STAGE_CATALOG,
   formatMinutesAsLabel,
   groupCatalogStages,
@@ -23,6 +25,52 @@ import {
 } from "./computeEngineModel";
 
 describe("computeEngineModel", () => {
+  it("handles the Python scene's empty wave vector and rejects nonzero or invalid aliases", () => {
+    const { request, sweepNode } = buildAddStudyPipelineSweepMergePatch(1, { study: { stages: [] } }, "fmr");
+    const isMap = (wave: Record<string, unknown>) => {
+      const children = (sweepNode.children as Array<Record<string, unknown>>).map(child =>
+        child.stage_kind === "frequency_response"
+          ? { ...child, payload: { ...(child.payload as Record<string, unknown>), ...wave } }
+          : child);
+      return extractActiveSweepLoopFromScene({
+        revision: 1,
+        study: { ...request.merge_patch.study, study_pipeline: {
+          version: "study_pipeline.v3", nodes: [{ ...sweepNode, children }],
+        } },
+      })?.isFmrFieldMap;
+    };
+    for (const vector of ["", "  ", "0, 0, 0", "0e0,-0,0.0", [0, 0, 0]]) {
+      expect(isMap({ frequency_k_vector: vector })).toBe(true);
+    }
+    for (const vector of ["0,1,0", "0,,0", "0,0", "0,0,0x0", ["", 0, 0], [false, 0, 0]]) {
+      expect(isMap({ frequency_k_vector: vector })).toBe(false);
+    }
+    expect(isMap({ frequency_k_vector: "", k_vector: [1, 0, 0] })).toBe(false);
+    expect(isMap({ frequency_k_vector: [0, 0, 0], k_vector: [1, 0, 0] })).toBe(false);
+  });
+
+  it("recognizes only direct Zeeman Relax then RF sweeps as field maps", () => {
+    const { request, sweepNode } = buildAddStudyPipelineSweepMergePatch(1, { study: { stages: [] } }, "fmr");
+    const study = request.merge_patch.study;
+    const sceneWith = (node: unknown) => ({
+      revision: 1, study: { ...study, study_pipeline: { version: "study_pipeline.v3", nodes: [node] } },
+    });
+    expect(extractActiveSweepLoopFromScene(sceneWith(sweepNode))?.isFmrFieldMap).toBe(true);
+    const children = sweepNode.children as Array<Record<string, unknown>>;
+    expect(extractActiveSweepLoopFromScene(sceneWith({
+      ...sweepNode, children: [...children, {
+        node_kind: "primitive", id: "extra", stage_kind: "relax", payload: {},
+      }],
+    }))?.isFmrFieldMap).toBe(false);
+    expect(extractActiveSweepLoopFromScene(sceneWith({
+      ...sweepNode, children: [...children].reverse(),
+    }))?.isFmrFieldMap).toBe(false);
+    const axes = sweepNode.axes as Array<Record<string, unknown>>;
+    expect(extractActiveSweepLoopFromScene(sceneWith({
+      ...sweepNode, axes: [{ ...axes[0], target_path: "materials[0].Ms" }],
+    }))?.isFmrFieldMap).toBe(false);
+  });
+
   it("uses the Fullmag PCSS minimums as defaults for new allocations", () => {
     expect(createDefaultRemoteEnginePolicy().pcss_defaults).toMatchObject({
       num_cpus: 10,

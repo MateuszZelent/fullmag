@@ -24,7 +24,7 @@ MAX_VERIFICATION_ATTEMPTS = 256
 FRONTEND_ACTIVE = "verification/frontend-active.json"
 FRONTEND_HISTORY_SCOPES = (
     "frontend-woodpile", "frontend-stl", "frontend-bdmm", "frontend-materials",
-    "frontend-materials-full", "frontend-microlab-profile", "frontend-magnetic-textures", "frontend-analyze",
+    "frontend-materials-full", "frontend-microlab-profile", "frontend-fmr", "frontend-magnetic-textures", "frontend-analyze",
 )
 
 # Explicit finite set, including preview and recovery branches. The source

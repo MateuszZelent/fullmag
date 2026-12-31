@@ -2436,10 +2436,10 @@ function sweepLoopAuthoringDisabledReason(scene: unknown): string | null {
     : null;
 }
 
-function addSweepLoopStageCommand(): CommandContribution {
+function addSweepLoopStageCommand(preset: "sweep" | "fmr" = "sweep"): CommandContribution {
   return {
-    id: "study.add-sweep-loop-stage",
-    title: "Add Sweep Loop",
+    id: preset === "fmr" ? "study.add-fmr-field-sweep" : "study.add-sweep-loop-stage",
+    title: preset === "fmr" ? "Add FEM P1 FMR field sweep" : "Add Sweep Loop",
     category: "Study",
     group: "study-authoring",
     scope: "workspace",
@@ -2480,7 +2480,7 @@ function addSweepLoopStageCommand(): CommandContribution {
           if (invalidReason) return { message: invalidReason, status: "failed" };
 
           const { request, sweepId, sweepLabel, sweepIndex } =
-            buildAddStudyPipelineSweepMergePatch(baseRevision, scene);
+            buildAddStudyPipelineSweepMergePatch(baseRevision, scene, preset);
           const response = await context.api!.model.commitTransaction(
             request,
             sessionRequestOptions(context),
@@ -2490,7 +2490,7 @@ function addSweepLoopStageCommand(): CommandContribution {
           const revision = sceneRevision(response);
           invalidateStudyAuthoringResources(context, revision);
           selectAuthoredSweepLoop(context, sweepId, sweepLabel, sweepIndex);
-          return { message: "Sweep loop added (study_pipeline.v3).", status: "completed" };
+          return { message: preset === "fmr" ? "FEM P1 FMR field sweep added." : "Sweep loop added (study_pipeline.v3).", status: "completed" };
         },
         undefined,
         { captureWorkspaceStateAfter: true },
@@ -2943,6 +2943,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
     "Save-state stage added.",
   ),
   addSweepLoopStageCommand(),
+  addSweepLoopStageCommand("fmr"),
   continueHysteresisToNextStageCommand(),
   removeSelectedStageCommand(),
   {

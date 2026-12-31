@@ -13,10 +13,14 @@ import {
   Trash2,
   Workflow,
 } from "lucide-react";
-import { useContext, useMemo } from "react";
+import { useContext, useMemo, useState } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import { Badge } from "@/shared/ui/Badge";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/shared/ui/AlertDialog";
 import { Button } from "@/shared/ui/Button";
 import {
   DropdownMenu,
@@ -174,6 +178,7 @@ function StudyStagesInspectorPanelView({
   onRunCommand?: (commandId: string) => void;
   stageDrafts?: readonly StudyStageDraft[];
 }) {
+  const [confirmFmr, setConfirmFmr] = useState(false);
   const workflowIssues = useMemo(
     () => (stageDrafts ? validateStudyWorkflow(stageDrafts) : []),
     [stageDrafts],
@@ -486,6 +491,10 @@ function StudyStagesInspectorPanelView({
                             <Repeat aria-hidden="true" size={13} />
                             <span>Add Sweep Loop</span>
                           </Button>
+                          <Button size="sm" type="button" variant="secondary" onClick={() => setConfirmFmr(true)}>
+                            <Repeat aria-hidden="true" size={13} />
+                            <span>Add FMR field sweep</span>
+                          </Button>
                           <Button
                             size="sm"
                             type="button"
@@ -659,5 +668,26 @@ function StudyStagesInspectorPanelView({
     ],
   );
 
-  return <ConnectedInspectorSpec baseline={baseline} selection={selection} spec={spec} />;
+  return (
+    <>
+      <ConnectedInspectorSpec baseline={baseline} selection={selection} spec={spec} />
+      <AlertDialog open={confirmFmr} onOpenChange={setConfirmFmr}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Add FEM P1 FMR field sweep?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This sets the whole study to FEM P1, strict mode and double precision. The new sweep starts at
+              30 and 29 mT with a 1–4 GHz drive. Check the field range against your material and geometry.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => onRunCommand?.("study.add-fmr-field-sweep")}>
+              Add sweep and set study
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
 }
