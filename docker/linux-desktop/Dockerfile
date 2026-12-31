@@ -28,6 +28,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     python3-venv \
     ripgrep \
+    util-linux \
     xz-utils \
     zstd \
     && rm -rf /var/lib/apt/lists/*
@@ -84,4 +85,3 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # without `--target`) identical to the lean `builder` stage so existing Docker
 # scripts do not pull headless GUI diagnostic packages by default.
 FROM builder AS default
-

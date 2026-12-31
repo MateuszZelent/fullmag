@@ -31,9 +31,9 @@ Options:
 Environment overrides:
   FULLMAG_PODMAN_BIN                     Explicit path to `podman` executable
   FULLMAG_PODMAN_SOCKET                  Unix socket path for `podman --remote --url unix://...`
-  FULLMAG_PODMAN_URL                     Full remote Podman URL
+  FULLMAG_PODMAN_URL                     Local unix:///path/to/podman.sock URL
   FULLMAG_PODMAN_MODE=local              Force local `podman` even if `.env` defines a socket
-  FULLMAG_LINUX_DESKTOP_IMAGE            Builder image tag (default: localhost/fullmag-linux-desktop-build:ubuntu24.04)
+  FULLMAG_LINUX_DESKTOP_IMAGE            Builder image tag (default: tagged with the Dockerfile digest)
   FULLMAG_PODMAN_DESKTOP_CARGO_VOLUME    Cargo registry/git cache volume
   FULLMAG_PODMAN_DESKTOP_TARGET_VOLUME   Cargo target volume
   FULLMAG_PODMAN_DESKTOP_PNPM_VOLUME     pnpm store volume
@@ -53,6 +53,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --source-root)
       [[ $# -ge 2 ]] || podman_desktop_die "--source-root requires a path argument."
+      [[ -z "$SOURCE_ROOT_ARG" && -n "$2" ]] || podman_desktop_die "--source-root must be specified only once with a non-empty path."
       SOURCE_ROOT_ARG="$2"
       shift 2
       ;;
@@ -106,6 +107,7 @@ if [[ "$SKIP_IMAGE_BUILD" == "1" && "$REBUILD_IMAGE" == "1" ]]; then
 fi
 
 SOURCE_ROOT="$(podman_desktop_resolve_source_root "$SOURCE_ROOT_ARG" "$DEFAULT_REPO_ROOT")"
+podman_desktop_init_identity "$SOURCE_ROOT"
 OUTPUT_DIR="$(podman_desktop_resolve_output_dir "$OUTPUT_DIR_ARG" "$SOURCE_ROOT" "" "$DRY_RUN")"
 IMAGE_TAG="${FULLMAG_LINUX_DESKTOP_IMAGE:-${PODMAN_DESKTOP_DEFAULT_BUILDER_IMAGE}}"
 
@@ -152,8 +154,7 @@ echo "=== Building Control Room static export ==="
 export FULLMAG_CONTROL_ROOM_STATIC_EXPORT=1
 pnpm install --frozen-lockfile --filter @fullmag/control-room... --store-dir "${PNPM_STORE_DIR}"
 pnpm --dir apps/control-room build
-rm -rf /out/web
-mkdir -p /out/web
+mkdir /out/web
 cp -a apps/control-room/out/. /out/web/
 python3 scripts/stage_control_room_static_runtime.py --source apps/control-room --destination /out/web
 EOF

@@ -8,15 +8,27 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   exit 2
 fi
 
-PODMAN_DESKTOP_DEFAULT_BUILDER_IMAGE="localhost/fullmag-linux-desktop-build:ubuntu24.04"
-PODMAN_DESKTOP_DEFAULT_GUI_IMAGE="localhost/fullmag-linux-desktop-gui-diag:ubuntu24.04"
-
-# Named Podman volumes dedicated to Linux desktop builds. Deliberately distinct
-# from `fullmag-shared-*` and `fullmag-worktree-*` DEV volumes to avoid collisions
-# with Docker DEV group lifecycle and worktree garbage collection.
-PODMAN_DESKTOP_CARGO_VOLUME="${FULLMAG_PODMAN_DESKTOP_CARGO_VOLUME:-fullmag-podman-desktop-cargo-v1}"
-PODMAN_DESKTOP_TARGET_VOLUME="${FULLMAG_PODMAN_DESKTOP_TARGET_VOLUME:-fullmag-podman-desktop-target-v1}"
-PODMAN_DESKTOP_PNPM_VOLUME="${FULLMAG_PODMAN_DESKTOP_PNPM_VOLUME:-fullmag-podman-desktop-pnpm-v1}"
+# These are release tools, independent of the development Compose projects.
+# An override must stay in the dedicated namespace and match the volume's role.
+podman_desktop_init_identity() {
+  local source_root="$1" key digest vol
+  key="$(printf '%s' "$source_root" | sha256sum | cut -c1-24)"
+  digest="$(sha256sum < "$source_root/docker/linux-desktop/Dockerfile" | cut -c1-24)"
+  PODMAN_DESKTOP_DEFAULT_BUILDER_IMAGE="localhost/fullmag-linux-desktop-build:ubuntu24.04-${digest}"
+  PODMAN_DESKTOP_DEFAULT_GUI_IMAGE="localhost/fullmag-linux-desktop-gui-diag:ubuntu24.04-${digest}"
+  PODMAN_DESKTOP_CARGO_VOLUME="${FULLMAG_PODMAN_DESKTOP_CARGO_VOLUME:-fullmag-podman-desktop-cargo-v2}"
+  PODMAN_DESKTOP_PNPM_VOLUME="${FULLMAG_PODMAN_DESKTOP_PNPM_VOLUME:-fullmag-podman-desktop-pnpm-v2}"
+  PODMAN_DESKTOP_TARGET_VOLUME="${FULLMAG_PODMAN_DESKTOP_TARGET_VOLUME:-fullmag-podman-desktop-target-v2-${key}}"
+  PODMAN_DESKTOP_TARGET_OWNER="target-${key}"
+  for vol in "$PODMAN_DESKTOP_CARGO_VOLUME" "$PODMAN_DESKTOP_PNPM_VOLUME" "$PODMAN_DESKTOP_TARGET_VOLUME"; do
+    [[ "$vol" =~ ^fullmag-podman-desktop-[a-zA-Z0-9._-]+$ ]] || podman_desktop_die "Invalid desktop volume: $vol"
+  done
+  if [[ "$PODMAN_DESKTOP_CARGO_VOLUME" == "$PODMAN_DESKTOP_PNPM_VOLUME" ||
+        "$PODMAN_DESKTOP_TARGET_VOLUME" == "$PODMAN_DESKTOP_CARGO_VOLUME" ||
+        "$PODMAN_DESKTOP_TARGET_VOLUME" == "$PODMAN_DESKTOP_PNPM_VOLUME" ]]; then
+    podman_desktop_die "Each desktop volume must have a distinct name."
+  fi
+}
 
 PODMAN_DESKTOP_CONTAINER_CARGO_HOME="/opt/fullmag-podman/cargo-home"
 PODMAN_DESKTOP_CONTAINER_TARGET_DIR="/opt/fullmag-podman/cargo-target"
@@ -62,78 +74,6 @@ podman_desktop_canonical_existing_dir() {
   (cd "$target" && pwd -P)
 }
 
-podman_desktop_lexical_abspath() {
-  local raw="$1"
-  [[ -n "$raw" ]] || podman_desktop_die "Path cannot be empty."
-  if [[ "$raw" != /* ]]; then
-    raw="$(pwd -P)/${raw}"
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os, sys; print(os.path.normpath(os.path.abspath(sys.argv[1])))' "$raw"
-    return
-  fi
-  # Pure-bash lexical normalization (resolves `.` and `..` without following symlinks).
-  local IFS='/'
-  local -a parts=()
-  local -a stack=()
-  read -r -a parts <<< "$raw"
-  local part
-  for part in "${parts[@]}"; do
-    case "$part" in
-      ""|".") continue ;;
-      "..")
-        if [[ ${#stack[@]} -gt 0 ]]; then
-          unset 'stack[${#stack[@]}-1]'
-        fi
-        ;;
-      *) stack+=("$part") ;;
-    esac
-  done
-  if [[ ${#stack[@]} -eq 0 ]]; then
-    printf '/\n'
-  else
-    local joined=""
-    for part in "${stack[@]}"; do
-      joined+="/${part}"
-    done
-    printf '%s\n' "$joined"
-  fi
-}
-
-podman_desktop_real_abspath() {
-  local raw="$1"
-  [[ -n "$raw" ]] || podman_desktop_die "Path cannot be empty."
-  local lexical
-  lexical="$(podman_desktop_lexical_abspath "$raw")"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$lexical"
-    return
-  fi
-  local dir_part="$lexical"
-  local -a tail_parts=()
-  while [[ ! -d "$dir_part" && "$dir_part" != "/" ]]; do
-    tail_parts=("$(basename "$dir_part")" "${tail_parts[@]}")
-    dir_part="$(dirname "$dir_part")"
-  done
-  local resolved
-  resolved="$(cd "$dir_part" && pwd -P)"
-  local part
-  for part in "${tail_parts[@]}"; do
-    if [[ "$resolved" == "/" ]]; then
-      resolved="/${part}"
-    else
-      resolved="${resolved}/${part}"
-    fi
-  done
-  printf '%s\n' "$resolved"
-}
-
-podman_desktop_is_inside_dir() {
-  local candidate="$1"
-  local base="$2"
-  [[ "$candidate" == "$base" || "$candidate" == "${base}/"* ]]
-}
-
 podman_desktop_resolve_source_root() {
   local requested="${1:-}"
   local fallback_root="$2"
@@ -143,6 +83,7 @@ podman_desktop_resolve_source_root() {
   else
     root="$(podman_desktop_canonical_existing_dir "$fallback_root")"
   fi
+  [[ "$root" != *:* && "$root" != *$'\n'* ]] || podman_desktop_die "Invalid source bind path."
   [[ -f "${root}/Cargo.toml" ]] || podman_desktop_die "Source root is missing Cargo.toml: ${root}"
   [[ -f "${root}/apps/desktop/src-tauri/Cargo.toml" ]] || podman_desktop_die "Source root is missing apps/desktop/src-tauri/Cargo.toml: ${root}"
   [[ -f "${root}/docker/linux-desktop/Dockerfile" ]] || podman_desktop_die "Source root is missing docker/linux-desktop/Dockerfile: ${root}"
@@ -224,26 +165,31 @@ podman_desktop_resolve_output_dir() {
     fi
   fi
 
-  local lexical_out real_out lexical_source real_source
-  lexical_out="$(podman_desktop_lexical_abspath "$raw_out")"
-  real_out="$(podman_desktop_real_abspath "$raw_out")"
-  lexical_source="$(podman_desktop_lexical_abspath "$source_root")"
-  real_source="$(podman_desktop_real_abspath "$source_root")"
+  # Resolve the original path before normalizing '..' across symlinks.
+  # Only a new per-run directory can be mounted read-write, never its parent.
+  python3 -B - "$raw_out" "$source_root" "$dry_run" <<'PY'
+import os
+from pathlib import Path
+import sys
+import tempfile
 
-  # Refuse any output directory inside the source checkout whether checked
-  # lexically (catching outbound symlinks like `<repo>/target/release`) or
-  # after symlink resolution (catching external symlinks pointing into `<repo>`).
-  if podman_desktop_is_inside_dir "$lexical_out" "$real_source" \
-    || podman_desktop_is_inside_dir "$lexical_out" "$lexical_source" \
-    || podman_desktop_is_inside_dir "$real_out" "$real_source" \
-    || podman_desktop_is_inside_dir "$real_out" "$lexical_source"; then
-    podman_desktop_die "Output directory must be outside the source checkout (${real_source}); got: ${raw_out} (lexical=${lexical_out}, resolved=${real_out})"
-  fi
-
-  if [[ "$dry_run" != "1" ]]; then
-    mkdir -p "$real_out"
-  fi
-  printf '%s\n' "$real_out"
+raw, source, dry = sys.argv[1:]
+root = Path(source).resolve(strict=True)
+lexical = Path("/" + os.path.abspath(raw).lstrip("/"))
+resolved = Path(raw).resolve()
+for path in (lexical, resolved):
+    if path == root or root in path.parents or path in root.parents:
+        sys.exit(f"Output directory must be outside the source checkout and its ancestors: {raw}")
+    if ":" in str(path) or "\n" in str(path):
+        sys.exit(f"Invalid output bind path: {raw!r}")
+if dry == "1":
+    print(resolved / "run.XXXXXXXX")
+else:
+    resolved.mkdir(parents=True, exist_ok=True)
+    if resolved.resolve(strict=True) != resolved:
+        sys.exit("Output directory changed while preparing export")
+    print(tempfile.mkdtemp(prefix="run.", dir=resolved))
+PY
 }
 
 podman_desktop_init_engine() {
@@ -264,68 +210,55 @@ podman_desktop_init_engine() {
     fi
   fi
 
-  PODMAN_CMD=("$PODMAN_BIN")
+  # Local bind paths and per-checkout identifiers are meaningful on this host.
+  # An ambient Podman connection must not redirect the local engine.
   PODMAN_ENGINE_MODE="local"
   PODMAN_ENGINE_URL=""
-
-  if [[ -n "${FULLMAG_PODMAN_URL:-}" ]]; then
-    PODMAN_ENGINE_MODE="remote"
-    PODMAN_ENGINE_URL="${FULLMAG_PODMAN_URL}"
-    PODMAN_CMD=("$PODMAN_BIN" --remote --url "$PODMAN_ENGINE_URL")
-    return
+  PODMAN_CMD=("$PODMAN_BIN" --remote=false)
+  local socket="" url="${FULLMAG_PODMAN_URL:-}" main_checkout
+  if [[ -z "$url" && -n "${FULLMAG_PODMAN_SOCKET:-}" ]]; then
+    url="unix://${FULLMAG_PODMAN_SOCKET}"
   fi
-
-  if [[ -n "${FULLMAG_PODMAN_SOCKET:-}" ]]; then
-    local explicit_sock="${FULLMAG_PODMAN_SOCKET}"
-    if [[ "$dry_run" != "1" && ! -S "$explicit_sock" ]]; then
-      podman_desktop_die "FULLMAG_PODMAN_SOCKET does not point to an active Unix socket: ${explicit_sock}"
-    fi
-    PODMAN_ENGINE_MODE="remote"
-    PODMAN_ENGINE_URL="unix://${explicit_sock}"
-    PODMAN_CMD=("$PODMAN_BIN" --remote --url "$PODMAN_ENGINE_URL")
-    return
-  fi
-
-  if [[ "${FULLMAG_PODMAN_MODE:-}" == "local" ]]; then
-    return
-  fi
-
-  local main_checkout
-  main_checkout="$(podman_desktop_find_main_checkout "$source_root")"
-  local env_sock=""
-  if [[ -f "${main_checkout}/.env" ]]; then
-    env_sock="$(podman_desktop_read_env_key "${main_checkout}/.env" "FULLMAG_PODMAN_SOCKET")"
-  fi
-
-  if [[ -n "$env_sock" ]]; then
-    if [[ -S "$env_sock" || "$dry_run" == "1" ]]; then
-      PODMAN_ENGINE_MODE="remote"
-      PODMAN_ENGINE_URL="unix://${env_sock}"
-      PODMAN_CMD=("$PODMAN_BIN" --remote --url "$PODMAN_ENGINE_URL")
-      return
+  if [[ -z "$url" && "${FULLMAG_PODMAN_MODE:-}" != "local" ]]; then
+    main_checkout="$(podman_desktop_find_main_checkout "$source_root")"
+    socket="$(podman_desktop_read_env_key "${main_checkout}/.env" "FULLMAG_PODMAN_SOCKET")"
+    if [[ -n "$socket" ]]; then
+      url="unix://${socket}"
+    else
+      url="${CONTAINER_HOST:-}"
     fi
   fi
-
-  if [[ -n "${CONTAINER_HOST:-}" ]]; then
-    PODMAN_ENGINE_MODE="remote"
-    PODMAN_ENGINE_URL="${CONTAINER_HOST}"
-    PODMAN_CMD=("$PODMAN_BIN" --remote --url "$PODMAN_ENGINE_URL")
+  [[ -n "$url" ]] || return 0
+  [[ "$url" == unix:///* ]] || podman_desktop_die "Desktop bind mounts require a local Unix socket."
+  socket="${url#unix://}"
+  if [[ "$dry_run" != "1" && ! -S "$socket" ]]; then
+    podman_desktop_die "Podman Unix socket is not available: $socket"
   fi
+  PODMAN_ENGINE_MODE="remote"
+  PODMAN_ENGINE_URL="$url"
+  PODMAN_CMD=("$PODMAN_BIN" --remote --url "$url")
 }
 
 podman_desktop_ensure_volumes() {
   local dry_run="$1"
   shift
-  local vol
+  local vol role owner label="org.fullmag.desktop.cache"
   for vol in "$@"; do
+    case "$vol" in
+      "$PODMAN_DESKTOP_TARGET_VOLUME") role="$PODMAN_DESKTOP_TARGET_OWNER" ;;
+      "$PODMAN_DESKTOP_CARGO_VOLUME") role="cargo" ;;
+      "$PODMAN_DESKTOP_PNPM_VOLUME") role="pnpm" ;;
+      *) podman_desktop_die "Unknown volume: $vol" ;;
+    esac
     if [[ "$dry_run" == "1" ]]; then
-      podman_desktop_log "[dry-run] ensure volume: $(podman_desktop_format_cmd "${PODMAN_CMD[@]}" volume create "$vol")"
-    else
-      if ! "${PODMAN_CMD[@]}" volume exists "$vol" >/dev/null 2>&1; then
-        podman_desktop_log "Creating Podman named volume: ${vol}"
-        "${PODMAN_CMD[@]}" volume create "$vol" >/dev/null
-      fi
+      podman_desktop_log "[dry-run] ensure volume: $(podman_desktop_format_cmd "${PODMAN_CMD[@]}" volume create --label "$label=$role" "$vol")"
+      continue
     fi
+    if ! "${PODMAN_CMD[@]}" volume exists "$vol" >/dev/null 2>&1; then
+      "${PODMAN_CMD[@]}" volume create --label "$label=$role" "$vol" >/dev/null
+    fi
+    owner="$("${PODMAN_CMD[@]}" volume inspect --format '{{ index .Labels "org.fullmag.desktop.cache" }}' "$vol")"
+    [[ "$owner" == "$role" ]] || podman_desktop_die "Cannot verify ownership for desktop volume $vol."
   done
 }
 
@@ -383,6 +316,9 @@ podman_desktop_shadow_workspace_snippet() {
   local include_frontend="${1:-0}"
   cat <<'EOF'
 set -euo pipefail
+# Cargo unlocks the target before the export. Hold this lock through packaging.
+exec 9< "$CARGO_TARGET_DIR"
+flock -n 9 || { echo "Another desktop operation owns this target" >&2; exit 1; }
 rm -rf /workspace/fullmag
 mkdir -p /workspace/fullmag/apps/desktop/src-tauri/gen
 shopt -s dotglob nullglob

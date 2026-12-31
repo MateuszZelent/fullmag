@@ -121,26 +121,29 @@ bazie workspace. Pobranie wymaga kliknięcia i odbywa się w przeglądarce syste
 
 ## Lokalne budowanie, testy i diagnostyka GUI w Linuksie przez Podman
 
-Na stanowiskach bez Docker Desktop (w tym na WSL2/Linuksie z rootless Podman)
-dostępne są alternatywne skrypty oparte wyłącznie na `podman` (bez wywołań CLI
-`docker`). Korzystają z wieloetapowego obrazu `docker/linux-desktop/Dockerfile`
-(`builder` z Node `24.18.0`, `pnpm 10.8.1`, `rustup` `stable` z `clippy` i
-`rustfmt` oraz `webkit2gtk-4.1`; `gui-diag` dodatkowo z `xvfb`, `fluxbox`,
-`dbus-x11`, `x11-utils` i `imagemagick`).
+To osobna ścieżka przygotowania lokalnej paczki desktopowej na Linuksie
+i WSL. Do codziennego developmentu Fullmaga służy grupa Compose wybranego
+checkoutu. Do wydania publicznego służy workflow opisany niżej.
 
-- Źródła checkoutu są montowane wyłącznie **read-only** (`/src-ro:ro`), z
-  zapisywalną nakładką w kontenerze tylko dla `apps/desktop/src-tauri/gen`
-  (schematy ACL generowane przez `tauri-build`).
-- Cache Cargo, wyjście kompilacji (`CARGO_TARGET_DIR`) i store `pnpm` żyją w
-  dedykowanych nazwanych wolumenach Podmana
-  (`fullmag-podman-desktop-cargo-v1`, `fullmag-podman-desktop-target-v1`,
-  `fullmag-podman-desktop-pnpm-v1`), odrębnych od `fullmag-shared-*` i
-  `fullmag-worktree-*`, dzięki czemu katalog `<repo>/target` nigdy nie powstaje.
-- Skrypty automatycznie wykrywają lokalny Podman albo zdalny socket z `.env`
-  głównego checkoutu (`FULLMAG_PODMAN_SOCKET`, np.
-  `/run/user/<uid>/fullmag-podman.sock`, przez `podman --remote --url`).
-  Można to nadpisać zmienną `FULLMAG_PODMAN_SOCKET`, `FULLMAG_PODMAN_URL` lub
-  `FULLMAG_PODMAN_MODE=local`.
+Skrypty wymagają Basha, Pythona 3, narzędzi GNU i Podmana na tym samym hoście
+co źródła. Domyślne tagi obrazów zawierają skrót `docker/linux-desktop/Dockerfile`.
+Etap `builder` dostarcza Node 24.18.0, pnpm 10.8.1 i Rust stable. Etap
+`gui-diag` dodaje środowisko X11 i narzędzia do zrzutów ekranu.
+
+- Źródła są tylko do odczytu. W kontenerze powstają schematy ACL Tauri
+  i robocza kopia Control Room. Każdy eksport trafia do nowego podkatalogu
+  `run.*` we wskazanym `--output-dir`. Skrypt wypisuje dokładną ścieżkę.
+  Katalog wyjściowy musi być rozłączny z drzewem źródeł.
+- Podman przechowuje zależności w `fullmag-podman-desktop-cargo-v2`
+  i `fullmag-podman-desktop-pnpm-v2`. Każdy checkout ma własny
+  `fullmag-podman-desktop-target-v2-<id>`. Blokada trwa do końca eksportu.
+  Wolumeny muszą mieć etykietę `org.fullmag.desktop.cache` właściwą dla ich
+  roli. Skrypty nie przejmują starszych wolumenów bez etykiety.
+- Lokalny socket można wskazać przez `FULLMAG_PODMAN_URL=unix:///ścieżka`
+  lub `FULLMAG_PODMAN_SOCKET`. Gdy tych zmiennych nie ustawiono,
+  `FULLMAG_PODMAN_MODE=local` wybiera lokalny silnik. Domyślnie skrypt
+  sprawdza jeszcze socket z `.env` głównego checkoutu i `CONTAINER_HOST`.
+  Adres innego hosta lub brak skonfigurowanego gniazda przerywa operację.
 
 | Polecenie `just` | Skrypt | Przeznaczenie |
 |---|---|---|
@@ -156,10 +159,10 @@ Przykłady bezpośredniego wywołania:
 scripts/test_desktop_linux_podman.sh --dry-run
 scripts/test_desktop_linux_podman.sh
 
-# Szybki build debug samego fullmag-ui z eksportem poza repo (domyślnie ~/.cache/fullmag/desktop-podman/<slug>)
+# Szybki build debug samego fullmag-ui z eksportem poza repo (domyślnie ~/.cache/fullmag/desktop-podman/<slug>/run.*)
 scripts/build_desktop_linux_podman.sh --profile debug --skip-frontend --output-dir "$HOME/.cache/fullmag/desktop-podman/ui-out"
 
-# Diagnostyka startu GUI przeciwko lokalnemu Control Room DEV z zrzutami ekranu
+# Diagnostyka startu GUI przeciwko lokalnemu Control Room DEV ze zrzutami ekranu
 scripts/test_desktop_linux_podman.sh --skip-rust-tests --gui-diag \
   --ui-url http://127.0.0.1:3297/workspace/ --disable-dmabuf --screenshots \
   --output-dir "$HOME/.cache/fullmag/desktop-podman/gui-diag"

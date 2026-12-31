@@ -47,6 +47,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --source-root)
       [[ $# -ge 2 ]] || podman_desktop_die "--source-root requires a path argument."
+      [[ -z "$SOURCE_ROOT_ARG" && -n "$2" ]] || podman_desktop_die "--source-root must be specified only once with a non-empty path."
       SOURCE_ROOT_ARG="$2"
       shift 2
       ;;
@@ -90,6 +91,7 @@ if [[ "$SKIP_IMAGE_BUILD" == "1" && "$REBUILD_IMAGE" == "1" ]]; then
 fi
 
 SOURCE_ROOT="$(podman_desktop_resolve_source_root "$SOURCE_ROOT_ARG" "$DEFAULT_REPO_ROOT")"
+podman_desktop_init_identity "$SOURCE_ROOT"
 OUTPUT_DIR="$(podman_desktop_resolve_output_dir "$OUTPUT_DIR_ARG" "$SOURCE_ROOT" "installer" "$DRY_RUN")"
 IMAGE_TAG="${FULLMAG_LINUX_DESKTOP_IMAGE:-${PODMAN_DESKTOP_DEFAULT_BUILDER_IMAGE}}"
 
@@ -236,7 +238,6 @@ chmod +x "\${BUNDLE_DIR}/install.sh"
 
 TARBALL_PATH="/out/\${BUNDLE_NAME}.tar.zst"
 RUN_PATH="/out/fullmag-\${GIT_SHORT}-linux-x86_64.run"
-rm -f "\${TARBALL_PATH}" "\${RUN_PATH}"
 tar --zstd --exclude="\${BUNDLE_NAME}/install.sh" -cf "\${TARBALL_PATH}" -C "\${STAGE_ROOT}" "\${BUNDLE_NAME}"
 makeself --zstd "\${BUNDLE_DIR}" "\${RUN_PATH}" "Fullmag \${GIT_SHORT} Installer" ./install.sh
 install -m 0755 "\${BUNDLE_DIR}/bin/fullmag-ui" /out/fullmag-ui

@@ -110,6 +110,104 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def _invoke(self, script, *args, **env):
+        return subprocess.run(
+            [str(script), *map(str, args)], capture_output=True, text=True,
+            env=_clean_env(self.bin_dir, FULLMAG_PODMAN_MODE="local", **env),
+        )
+
+    def test_output_must_be_disjoint_and_publish_into_a_fresh_directory(self):
+        repo = _create_fake_source_repo(self.tmp)
+        out = self.tmp / "existing data"
+        out.mkdir()
+        (out / "web").symlink_to(repo)
+        for script in ENTRYPOINT_SCRIPTS:
+            extra = ["--gui-diag"] if script == ENTRYPOINT_SCRIPTS[1] else []
+            args = ["--source-root", repo, *extra, "--output-dir"]
+            for bad in (self.tmp, "/", str(out) + ":rw"):
+                result = self._invoke(script, *args, bad, "--dry-run")
+                self.assertNotEqual(result.returncode, 0, bad)
+            self.assertFalse(self.podman_log.exists())
+            result = self._invoke(script, *args, out, "--dry-run")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(f"{out}:/out:rw", result.stdout.replace("\\ ", " "))
+            self.assertEqual(list(out.iterdir()), [out / "web"])
+        reserve = 'source "$1"; podman_desktop_resolve_output_dir "$2" "$3" "" 0'
+        reserved = []
+        for _ in range(2):
+            proc = subprocess.run(
+                ["bash", "-ec", reserve, "reserve", PODMAN_SCRIPTS[0], out, repo],
+                capture_output=True, text=True, check=True,
+            )
+            target = Path(proc.stdout.strip())
+            self.assertEqual(target.parent, out)
+            self.assertEqual(list(target.iterdir()), [])
+            self.assertNotIn(target, reserved)
+            reserved.append(target)
+        self.assertTrue((out / "web").is_symlink())
+
+    def test_target_identity_lock_image_inputs_and_volume_ownership(self):
+        repo = _create_fake_source_repo(self.tmp)
+        other = _create_fake_source_repo(self.tmp / "other")
+        script = ENTRYPOINT_SCRIPTS[0]
+
+        def plan(source):
+            result = self._invoke(script, "--source-root", source, "--dry-run")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("flock -n", result.stdout)
+            target = re.search(r"(\S+):/opt/fullmag-podman/cargo-target:rw", result.stdout)
+            image = re.search(r"image=(\S+)", result.stdout)
+            return target[1], image[1]
+
+        first = plan(repo)
+        second = plan(other)
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(first[1], second[1])
+        (repo / "docker/linux-desktop/Dockerfile").write_text("FROM scratch\n")
+        self.assertNotEqual(first[1], plan(repo)[1])
+        args = ["--source-root", repo, "--output-dir", self.tmp / "out"]
+        result = self._invoke(script, *args, FULLMAG_PODMAN_DESKTOP_TARGET_VOLUME="fullmag-shared-cargo")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.podman_log.exists())
+        # The stand-in reports a volume exists but returns no ownership label.
+        result = self._invoke(script, *args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ownership", result.stderr)
+        self.assertNotIn("run --rm", self.podman_log.read_text())
+
+    def test_desktop_export_lock_covers_the_entire_container_script(self):
+        import fcntl
+
+        snippet = subprocess.check_output(
+            ["bash", "-ec", 'source "$1"; podman_desktop_shadow_workspace_snippet',
+             "snippet", PODMAN_SCRIPTS[0]], text=True,
+        )
+        guard, separator, _ = snippet.partition("rm -rf /workspace/fullmag")
+        self.assertTrue(separator)
+        fd = os.open(self.tmp, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        command = ["bash", "-c", guard + 'echo "acquired"']
+        env = _clean_env(self.bin_dir, CARGO_TARGET_DIR=str(self.tmp))
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        blocked = subprocess.run(command, env=env, text=True, capture_output=True)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("owns this target", blocked.stderr)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertEqual(subprocess.check_output(command, env=env, text=True).strip(), "acquired")
+
+    def test_just_does_not_allow_a_second_source_root(self):
+        if not shutil.which("just"):
+            self.skipTest("just is not installed")
+        fake = _create_fake_source_repo(self.tmp)
+        result = subprocess.run(
+            ["just", "-f", JUSTFILE, "-d", ROOT, "build-desktop-linux-podman",
+             "--source-root", fake, "--dry-run"],
+            capture_output=True, text=True, env=_clean_env(self.bin_dir, FULLMAG_PODMAN_MODE="local"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--source-root", result.stderr)
+        self.assertFalse(self.podman_log.exists())
+
     def test_entrypoint_help_flags_exit_zero_and_document_podman_usage(self):
         for script in ENTRYPOINT_SCRIPTS:
             with self.subTest(script=script.name):
@@ -149,8 +247,8 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         self.assertNotIn("FORBIDDEN: docker CLI", combined)
         self.assertIn(f"{ROOT.resolve()}:/src-ro:ro", combined)
         self.assertIn("CARGO_TARGET_DIR=/opt/fullmag-podman/cargo-target", combined)
-        self.assertIn("fullmag-podman-desktop-target-v1", combined)
-        self.assertIn("fullmag-podman-desktop-cargo-v1", combined)
+        self.assertIn("fullmag-podman-desktop-target-v2", combined)
+        self.assertIn("fullmag-podman-desktop-cargo-v2", combined)
         self.assertNotIn("fullmag-shared-", combined)
         self.assertNotIn(f"{ROOT.resolve()}/target", combined)
         self.assertIn("--target builder", combined)
@@ -174,7 +272,7 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         combined = result.stdout + result.stderr
-        self.assertIn("fullmag-podman-desktop-pnpm-v1", combined)
+        self.assertIn("fullmag-podman-desktop-pnpm-v2", combined)
         self.assertIn("PNPM_STORE_DIR=/opt/fullmag-podman/pnpm-store", combined)
         self.assertIn("FULLMAG_CONTROL_ROOM_STATIC_EXPORT=1", combined)
         self.assertIn("--filter @fullmag/control-room...", combined)
@@ -276,12 +374,12 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         self.assertIn("--target builder", combined)
         self.assertIn(f"{ROOT.resolve()}:/src-ro:ro", combined)
         self.assertIn("CARGO_TARGET_DIR=/opt/fullmag-podman/cargo-target", combined)
-        self.assertIn("fullmag-podman-desktop-pnpm-v1", combined)
+        self.assertIn("fullmag-podman-desktop-pnpm-v2", combined)
         self.assertIn("--bin fullmag --bin fullmag-api --bin fullmag-ui", combined)
         self.assertIn("--filter @fullmag/control-room...", combined)
         self.assertIn("--exclude=", combined)
         self.assertIn("install.sh", combined)
-        self.assertIn(f"{out_dir.resolve()}:/out:rw", combined)
+        self.assertIn(f"{out_dir.resolve()}/run.XXXXXXXX:/out:rw", combined)
         self.assertNotIn("fullmag-shared-", combined)
         self.assertNotIn(f"{ROOT.resolve()}/target", combined)
         self.assertFalse(self.podman_log.exists())
@@ -343,6 +441,18 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"--remote --url unix://{fake_sock}", result.stdout)
         self.assertNotIn("FORBIDDEN: docker CLI", result.stdout + result.stderr)
+
+    def test_local_mounts_reject_remote_hosts_and_stale_sockets(self):
+        script = ENTRYPOINT_SCRIPTS[1]
+        for url in ("ssh://some-host/run/podman.sock", f"unix://{self.tmp}/missing.sock"):
+            result = self._invoke(script, FULLMAG_PODMAN_URL=url)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unix socket", result.stderr)
+        local = self._invoke(script, "--dry-run", CONTAINER_HOST="ssh://wrong-host/")
+        self.assertEqual(local.returncode, 0, local.stderr)
+        self.assertIn("--remote=false", local.stdout)
+        self.assertNotIn("wrong-host", local.stdout)
+        self.assertFalse(self.podman_log.exists())
 
     def test_failed_image_build_does_not_leak_temp_context_directory(self):
         fail_bin, _ = _create_podman_only_bin_dir(self.tmp / "fail", podman_exit=1)

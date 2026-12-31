@@ -57,6 +57,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --source-root)
       [[ $# -ge 2 ]] || podman_desktop_die "--source-root requires a path argument."
+      [[ -z "$SOURCE_ROOT_ARG" && -n "$2" ]] || podman_desktop_die "--source-root must be specified only once with a non-empty path."
       SOURCE_ROOT_ARG="$2"
       shift 2
       ;;
@@ -169,6 +170,7 @@ if [[ "$CAPTURE_SCREENSHOTS" == "1" && "$GUI_DIAG" == "0" ]]; then
 fi
 
 SOURCE_ROOT="$(podman_desktop_resolve_source_root "$SOURCE_ROOT_ARG" "$DEFAULT_REPO_ROOT")"
+podman_desktop_init_identity "$SOURCE_ROOT"
 podman_desktop_init_engine "$SOURCE_ROOT" "$DRY_RUN"
 
 STAGE="builder"
