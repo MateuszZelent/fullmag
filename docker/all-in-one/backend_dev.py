@@ -6911,7 +6911,7 @@ def _start(args: argparse.Namespace) -> int:
                 _log_phase("start", "cache-hit", source="verified-package")
                 provenance_before = _snapshot_bound_provenance()
                 provenance_publish_started = True
-                _publish_runtime_provenance(output)
+                _publish_runtime_provenance(output, recovering=True, previous=provenance_before)
                 _record_dev_inputs_shadow(
                     start_args.manifest, toolchain, previous_receipt, previous_receipt[:2],
                     "cache-hit", required_contracts)

@@ -986,7 +986,7 @@ class BackendPackageTests(unittest.TestCase):
                 prepare.assert_not_called()
                 space_preflight.assert_not_called()
                 rotate.assert_not_called()
-                publish.assert_called_once_with(package)
+                publish.assert_called_once_with(package, recovering=True, previous=provenance.read_bytes())
                 serve.assert_called_once_with([])
                 self.assertFalse(
                     list(
@@ -997,6 +997,62 @@ class BackendPackageTests(unittest.TestCase):
             finally:
                 backend.PACKAGE_ROOT = original_package_root
                 backend.PROVENANCE_PATH = original_provenance_path
+
+    def test_cache_hit_replays_only_exact_same_pid_provenance_temporary(self):
+        for variant in ("exact", "partial", "linked"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                build = root / "build"
+                build.mkdir()
+                package, records = self._published_package(root)
+                manifest_path, manifest = self._live_manifest(root)
+                toolchain = self._toolchain_fixture()
+                backend._write_json(
+                    package / "backend-build-receipt.json",
+                    self._receipt_for_manifest(records, manifest, toolchain),
+                    "test backend build receipt",
+                )
+                control = root / "control" / "backend"
+                control.mkdir(parents=True)
+                provenance = control / "runtime-provenance.json"
+                with (
+                    patch.object(backend, "PACKAGE_ROOT", package),
+                    patch.object(backend, "BACKEND_CONTROL_ROOT", control),
+                    patch.object(backend, "PROVENANCE_PATH", provenance),
+                    patch.dict(os.environ, {"FULLMAG_BACKEND_CARGO_PROFILE": "backend-dev",
+                                            "FULLMAG_RUNTIME_IMAGE_ID": toolchain["image_id"]}),
+                    patch.object(backend, "_toolchain_identity", return_value=(toolchain["image_id"], toolchain)),
+                    patch.object(backend, "_capture_start_manifest", return_value=manifest_path),
+                    patch.object(backend, "_serve", return_value=0),
+                ):
+                    backend._publish_runtime_provenance(package)
+                    previous = provenance.read_bytes()
+                    replace = os.replace
+
+                    def interrupt(source, target):
+                        if Path(target) == provenance:
+                            raise KeyboardInterrupt("cache-hit provenance publication interrupted")
+                        return replace(source, target)
+
+                    with patch.object(os, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+                        backend.main(["start", "--build-root", str(build)])
+                    temporary = provenance.with_name(f".{provenance.name}.{os.getpid()}.tmp")
+                    self.assertTrue(temporary.is_file())
+                    if variant == "partial":
+                        temporary.write_bytes(b"partial foreign record")
+                    elif variant == "linked":
+                        os.link(temporary, root / "foreign-link")
+                    pending = temporary.read_bytes()
+                    result = backend.main(["start", "--build-root", str(build)])
+                    self.assertEqual(provenance.read_bytes(), previous)
+                    if variant == "exact":
+                        self.assertEqual(result, 0)
+                        self.assertFalse(temporary.exists())
+                    else:
+                        self.assertNotEqual(result, 0)
+                        self.assertEqual(temporary.read_bytes(), pending)
+                        if variant == "linked":
+                            self.assertEqual((root / "foreign-link").read_bytes(), pending)
 
     def test_start_rejects_known_insufficient_cache_before_prepare(self):
         with tempfile.TemporaryDirectory() as directory:
