@@ -1380,6 +1380,58 @@ class CandidateRetirementTests(unittest.TestCase):
             record, _ = retirement._read_archive_manifest(backend, archive)
             self.assertEqual(record["state"], "prepared")
 
+    def test_promotion_crash_before_provenance_recovers_on_start(self):
+        with self._fixture("fresh") as fixture:
+            spec = self._qualify(fixture)
+            archive = retirement._archive_target(backend, spec)
+            backend._rotate_package(
+                fixture["package"], fixture["candidate"], fixture["control_root"],
+                fixture["current"][2], fixture["current"][1], spec.receipt_bytes,
+            )
+            # The tree and rollback are durable; provenance still names the old tree.
+            old_provenance = fixture["provenance_path"].read_bytes()
+            backend._recover_package_start(
+                fixture["package"], fixture["build_root"], recover_provenance=True,
+            )
+            current = backend._validated_package(
+                fixture["package"], "recovered current", exclude_development_control=True,
+            )
+            recovered = retirement.recover_pending_retirements(
+                backend, fixture["package"], fixture["control_root"],
+                fixture["build_root"], current,
+            )
+            self.assertEqual([item.action for item in recovered], ["historical"])
+            self.assertEqual(current[1], spec.receipt_bytes)
+            self.assertNotEqual(fixture["provenance_path"].read_bytes(), old_provenance)
+            self.assertEqual(retirement._read_archive_manifest(backend, archive)[0]["state"], "historical")
+            backup, = (fixture["control_root"] / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()
+            self.assertEqual((backup / "backend-build-receipt.json").read_bytes(), fixture["current"][1])
+
+    def test_published_recovery_preserves_foreign_provenance_and_incomplete_tree(self):
+        for fault in ("foreign-provenance", "incomplete-tree"):
+            with self.subTest(fault=fault), self._fixture("fresh") as fixture:
+                spec = self._qualify(fixture)
+                backend._rotate_package(
+                    fixture["package"], fixture["candidate"], fixture["control_root"],
+                    fixture["current"][2], fixture["current"][1], spec.receipt_bytes,
+                )
+                if fault == "foreign-provenance":
+                    provenance, _ = backend._read_json(fixture["provenance_path"], "provenance")
+                    provenance["build_receipt_sha256"] = "0" * 64
+                    backend._write_json(fixture["provenance_path"], provenance, "foreign provenance")
+                else:
+                    (fixture["package"] / "bin/fullmag-bin").unlink()
+                original = fixture["provenance_path"].read_bytes()
+                journal = fixture["control_root"] / backend.PACKAGE_ROTATION_JOURNAL_NAME
+                with self.assertRaises(backend.BackendBuildError):
+                    backend._recover_package_start(
+                        fixture["package"], fixture["build_root"], recover_provenance=True,
+                    )
+                self.assertEqual(fixture["provenance_path"].read_bytes(), original)
+                self.assertTrue(journal.is_file())
+                backup, = (fixture["control_root"] / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()
+                self.assertEqual((backup / "backend-build-receipt.json").read_bytes(), fixture["current"][1])
+
     def test_prepared_promotion_crash_recovers_as_historical(self):
         with self._fixture("fresh") as fixture:
             spec = self._qualify(fixture)
