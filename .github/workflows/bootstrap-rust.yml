@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libglu1-mesa
-          python -m pip install -e 'packages/fullmag-py[meshing]'
+          python -m pip install -e 'packages/fullmag-py[meshing,reports]'
 
       - name: Resolve storage for API artifact fixtures
         run: |
@@ -479,7 +479,9 @@ jobs:
           RUST_MIN_STACK: 16777216
         run: |
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::run_catalog::tests::
-          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::sessionless_data::tests::
+          # The folder discovery check measures a 150 ms endpoint budget.
+          # Keep concurrent fixture setup and router construction out of that interval.
+          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::sessionless_data::tests:: -- --test-threads=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::trajectory_postprocessing::tests::stage_domain_metadata_shadows_root_even_when_unreadable_or_unsupported -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::trajectory_postprocessing::tests::dispersion_y_only_recovers_the_signed_fft_bin -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::trajectory_postprocessing::tests::selected_wavevector_separates_counterpropagating_modes_before_thickness_average -- --exact

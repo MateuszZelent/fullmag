@@ -211,6 +211,12 @@ def test_identical_data_across_memory_zarr_v2_v3_zip_and_hdf5(tmp_path: Path) ->
         tmp_path / "run_v3.zarr", data, times, cell_size_m=(dx, dy, dz), use_gzip=True
     )
     z3_stream = open_texture_frames_from_zarr(z3_path, layer=2)
+    original = z3_stream.source
+    proof = z3_stream.zarr_location_proof(str(z3_path.resolve()))
+    assert proof["source_id"] == original.source_id and proof["content_hash"] == original.content_hash
+    other = z3_stream.zarr_location_proof("/opt/fullmag/script-output/run_v3.zarr")
+    assert other["source_id"] != original.source_id and other["content_hash"] != original.content_hash
+    assert z3_stream.source == original
 
     # 5. Zarr v3 ZIP
     z3_zip_path = tmp_path / "run_v3.zarr.zip"
@@ -237,6 +243,12 @@ def test_identical_data_across_memory_zarr_v2_v3_zip_and_hdf5(tmp_path: Path) ->
         dset.attrs["time_s"] = times
         dset.attrs["PBCx"] = 1
         dset.attrs["PBCy"] = 0
+        # The native writer records magnetic ownership separately from regions.
+        dset.attrs["provenance"] = json.dumps({"layout": {
+            "backend": "fdm", "grid_cells": [nx, ny, nz], "cell_size": [dx, dy, dz],
+            "origin_m": [0., 0., 0.], "magnetic_object_id": "default",
+            "periodic_axes": [True, False, False], "active_mask_lsb0": None,
+        }})
     h5_stream = open_texture_frames_from_hdf5(h5_path, layer=2)
 
     streams = [mem_stream, z2_stream, z2_zip_stream, z3_stream, z3_zip_stream, h5_stream]

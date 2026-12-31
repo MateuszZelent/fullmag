@@ -3037,6 +3037,7 @@ SessionLifecycleSummary = TypedDict(
 SessionListResource = TypedDict(
     'SessionListResource',
     {
+        'empty_texture_workspace_scope': 'Optional[str]',
         'schema_version': 'str',
         'sessions': 'List[SessionSummaryResource]',
     },

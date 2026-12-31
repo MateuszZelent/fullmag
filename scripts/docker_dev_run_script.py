@@ -13,7 +13,7 @@ import sys
 import time
 from typing import Any
 
-from docker_build_control import BuildControlError, ControlOutcomeUnknown, docker_capture
+from docker_build_control import ActivationWindowFull, BuildControlError, ControlOutcomeUnknown, docker_capture
 
 
 RESULT_SCHEMA = "fullmag.docker-dev-run-script.v1"
@@ -592,6 +592,13 @@ def run_script(
             config_sha256=pins.config_sha256,
             api_instance_id=api_instance_id,
             message="Activation observation was interrupted; no retry or cancellation was attempted.",
+        )
+    except ActivationWindowFull as error:
+        return _result(
+            "rejected", "activation_attempt_limit", 2,
+            status="not_started", attempt=pins.attempt,
+            config_sha256=pins.config_sha256, api_instance_id=api_instance_id,
+            message=str(error),
         )
     except BuildControlError as error:
         if str(error) == "Backend activation was rejected; terminal activation receipt retained and retry is forbidden":

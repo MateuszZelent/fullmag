@@ -5595,6 +5595,44 @@ mod tests {
     }
 
     #[test]
+    fn texture_fdm_snapshot_archive_import_restores_dense_grid() {
+        let (directory, store, session, workspace, profile, mut docs) =
+            pack_fixture(SaveProfile::Compact);
+        let mut pins = store.cas().pin_scope();
+        let cells = 512 * 512;
+        let points = format!("[{}]", vec!["[0.12345678901234567,-0.0,1.0]"; cells].join(","));
+        let mask = format!("[{}]", vec!["true"; cells].join(","));
+        let regions = format!("[{}]", vec!["17"; cells].join(","));
+        let mut live = live_snapshot_bytes("run-live", &[], None);
+        assert_eq!(live.pop(), Some(b'}'));
+        live.extend_from_slice(br#","metadata":{"artifact_layout":{"backend":"fdm","active_mask":"#);
+        live.extend_from_slice(mask.as_bytes());
+        live.extend_from_slice(br#"},"execution_plan":{"backend_plan":{"kind":"fdm","active_mask":"#);
+        live.extend_from_slice(mask.as_bytes());
+        live.extend_from_slice(br#","region_mask":"#);
+        live.extend_from_slice(regions.as_bytes());
+        live.extend_from_slice(br#","initial_magnetization":"#);
+        live.extend_from_slice(points.as_bytes());
+        live.extend_from_slice(br#","static_external_field_xyz":"#);
+        live.extend_from_slice(points.as_bytes());
+        live.extend_from_slice(br#"}}}}"#);
+        assert!(live.len() as u64 > MAX_CONTROL_DOCUMENT_BYTES);
+        let original_digest = crate::cas::hex_sha256(&live);
+        compact_fem_snapshot(&mut live, &mut pins).unwrap();
+        assert!(live.len() < 4096);
+        docs.insert("current_live_snapshot.json".into(), live);
+        let mut output = Cursor::new(Vec::new());
+        pack_fms(
+            &mut output, &store, &session, &workspace, &profile, &docs, &PackOptions::default(),
+        ).unwrap();
+        output.set_position(0);
+        let staged = preflight_fms_staged(output, &["project/current_live_snapshot.json"], directory.path()).unwrap();
+        staged.reachability.require_complete().unwrap();
+        let restored = staged.read_live_snapshot().unwrap();
+        assert_eq!(crate::cas::hex_sha256(&restored), original_digest);
+    }
+
+    #[test]
     fn legacy_live_snapshot_stays_inline_and_oversized_metadata_fails_closed() {
         let (_directory, store, session, workspace, profile, mut docs) =
             pack_fixture(SaveProfile::Compact);

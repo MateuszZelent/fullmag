@@ -446,6 +446,17 @@ tableau. Error and guard reductions include active magnetic nodes only;
 nonmagnetic shared-domain/airbox nodes cannot create a zero relative scale or
 otherwise influence acceptance.
 
+For fixed-step FEM time evolution the shared host scheduler keeps a nominal
+clock measured from the last split event. The nominal endpoint is the event
+origin plus the number of fixed steps times the requested timestep. When it
+matches the next physical event, the actual final timestep is the difference
+between that event and the native accepted clock. This compensates for
+floating-point accumulation in the CPU and GPU RK clocks and prevents an
+extra near-zero step at the stage end. A discrepancy exceeding the
+roundoff bound is rejected. Genuine partial steps at interior events remain
+partial. Adaptive policies and relaxation retain their existing clocks.
+This bookkeeping does not change the LLG equation or qualify either device.
+
 The legacy `fullmag_fem_adaptive_config` layout and
 `fullmag_fem_backend_create` symbol remain unchanged. Guard-capable callers use
 `fullmag_fem_adaptive_config_v2`, whose `abi_version` and `struct_size` precede
@@ -1047,6 +1058,7 @@ increment, while each relaxation must independently hold a strict certificate.
 
 | Repository path | Symbol | Responsibility |
 |---|---|---|
+| `crates/fullmag-runner/src/fem/relax/llg_overdamped.rs` | `FixedFemClock` | Reconcile fixed-step CPU and GPU accepted clocks at physical events within a floating-point bound. |
 | `backends/fem/cpu/mfem/integrators/rk_stage_rhs.cpp` | `evaluate_rk_stage_rhs` | Compose FEM CPU effective fields, LLG contribution, and enabled direct-torque terms for an RK stage. |
 | `backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu` | `gpu_rk_compute_rhs_for_magnetization` | Compose the FEM GPU effective-field, LLG, and direct-torque RHS for an RK stage. |
 | `backends/fem/cpu/mfem/interactions/effective_field.cpp` | `compute_effective_fields_for_magnetization` | Assemble the FEM CPU effective field consumed by the time integrator. |

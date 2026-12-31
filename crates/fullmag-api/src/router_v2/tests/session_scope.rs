@@ -315,6 +315,10 @@ async fn duplicate_scope_headers_are_rejected() {
 #[test]
 fn openapi_declares_the_optional_current_session_scope_header() {
     let document = crate::openapi_v2::openapi_json();
+    assert_eq!(document["components"]["parameters"]["FullmagEmptyTextureScope"]["name"],
+        "x-fullmag-empty-texture-scope");
+    assert!(document["paths"]["/v2/analysis/textures/jobs"]["post"]["parameters"]
+        .as_array().unwrap().iter().any(|p| p["$ref"] == "#/components/parameters/FullmagEmptyTextureScope"));
 
     assert_eq!(
         document["components"]["parameters"]["FullmagSessionScope"]["name"],

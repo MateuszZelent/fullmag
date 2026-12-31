@@ -162,6 +162,12 @@ pub struct TextureSupportSummaryV2 {
     #[serde(default)]
     pub periodic_axes: [bool; 3],
     #[serde(default)]
+    pub origin_m: Option<[f64; 3]>,
+    #[serde(default)]
+    pub cell_size_m: Option<[f64; 2]>,
+    #[serde(default)]
+    pub periodic_bounds_uv_m: Option<[f64; 4]>,
+    #[serde(default)]
     pub roi_bounds_m: Option<TextureRoiBoundsV2>,
 }
 
@@ -252,6 +258,10 @@ pub struct LiveTextureMonitorSummaryV2 {
 pub struct CreateTextureSubscriptionRequestV2 {
     #[serde(default)]
     pub monitor_id: Option<String>,
+    #[serde(default)]
+    pub stage_id: Option<String>,
+    #[serde(default)]
+    pub storage_policy: Option<TextureStoragePolicyV2>,
     pub object_id: String,
     #[serde(default)]
     pub support: TextureSupportRequestV2,
@@ -271,8 +281,12 @@ pub struct CreateTextureSubscriptionRequestV2 {
 pub struct LiveTextureSubscriptionResourceV2 {
     pub subscription_id: String,
     pub monitor_id: String,
+    #[serde(default)]
+    pub stage_id: Option<String>,
     pub session_id: String,
     pub session_epoch: u64,
+    #[serde(default)]
+    pub storage_policy: Option<TextureStoragePolicyV2>,
     pub object_id: String,
     pub support: TextureSupportRequestV2,
     pub texture_family: TextureFamilyV2,
@@ -282,6 +296,7 @@ pub struct LiveTextureSubscriptionResourceV2 {
     pub start_source_step: Option<u64>,
     #[serde(default)]
     pub start_source_time_s: Option<f64>,
+    pub every_s: f64,
     pub created_at_unix_ms: u64,
     pub resource_revision: u64,
 }
@@ -411,6 +426,12 @@ pub struct LiveTextureFrameResourceV2 {
     pub source_step: u64,
     pub source_time_s: f64,
     pub time_kind: String,
+    /// Host wall clock at the accepted field handoff. Absent for legacy and unspooled samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_unix_ms: Option<u64>,
+    /// Host wall clock when inserting the measured frame into the subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at_unix_ms: Option<u64>,
     pub session_id: String,
     pub session_epoch: u64,
     #[serde(default)]
@@ -463,9 +484,26 @@ impl TextureJobOperationV2 {
     }
 }
 
+/// Immutable identity of a published Study result, including its producing attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TextureStudyResultIdentityV2 {
+    pub project_id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub step_id: String,
+    pub case_id: String,
+    pub attempt_id: String,
+    pub ownership_epoch: u64,
+    pub artifact_id: String,
+    pub artifact_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TextureJobSourceSpecV2 {
+    StudyResult {
+        identity: TextureStudyResultIdentityV2,
+    },
     ActiveSession {
         #[serde(default)]
         stage_id: Option<String>,
@@ -569,21 +607,24 @@ pub struct TextureSourceSummaryV2 {
     #[serde(default)]
     pub session_epoch: Option<u64>,
     pub content_sha256: String,
+    /// Hash of the physical source excluding live session ownership and revision counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable_content_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TextureGapRecordV2 {
     pub first_missing_sequence: u64,
     pub last_missing_sequence: u64,
-    pub t_begin_s: f64,
-    pub t_end_s: f64,
+    pub t_begin_s: Option<f64>,
+    pub t_end_s: Option<f64>,
     pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TextureResultCompletenessV2 {
     pub is_complete: bool,
-    pub planned_sample_count: u64,
+    pub planned_sample_count: Option<u64>,
     pub recorded_sample_count: u64,
     pub gap_count: u64,
     #[serde(default)]
@@ -628,6 +669,9 @@ pub struct AzimuthalHarmonicWeightV2 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TopologicalModeEntryV2 {
     pub mode_id: String,
+    /// Unavailable in older results. A response map does not imply an eigenmode.
+    #[serde(default)]
+    pub source_kind: Option<String>,
     pub frequency_hz: f64,
     pub n_r: u16,
     pub m: i16,
@@ -702,6 +746,8 @@ pub struct ThieleTrajectoryFitResourceV2 {
     #[serde(default)]
     pub skyrmion_hall_angle_rad: Option<f64>,
     #[serde(default)]
+    pub hall_angle_qualified: bool,
+    #[serde(default)]
     pub identifiable_ratios: BTreeMap<String, f64>,
     #[serde(default)]
     pub std_errors: BTreeMap<String, f64>,
@@ -728,6 +774,9 @@ pub struct ThreeMagnonChannelCandidateV2 {
     #[serde(default)]
     pub m_2: Option<i16>,
     pub selection_rule_residual_hz: f64,
+    pub angular_momentum_conserved: Option<bool>,
+    pub channel_kind: String,
+    pub confirmed_3ms: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -875,6 +924,10 @@ pub struct TopologicalPptxExportRequestV2 {
     pub overwrite: bool,
     #[serde(default)]
     pub include_sections: Vec<String>,
+    #[serde(default)]
+    pub selected_mode_ids: Vec<String>,
+    #[serde(default)]
+    pub comparison_result_ids: Vec<String>,
     #[serde(default)]
     pub ui_capture_attachments: Vec<PptxUiCaptureAttachmentV2>,
     #[serde(default)]

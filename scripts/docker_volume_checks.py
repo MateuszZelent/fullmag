@@ -249,6 +249,9 @@ IMPORT_FILES = (
     'src/kernel/persistence/ProjectDocumentController.test.ts',
     'src/modules/start/StartScreen.tsx',
     'src/modules/start/model/scriptProject.ts',
+    'src/modules/start/model/desktopReturn.ts',
+    'src/modules/start/model/useWorkspaceScripts.ts',
+    'src/modules/start/model/useWorkspaceScripts.test.tsx',
     'src/modules/start/model/pythonImport.ts',
     'src/modules/start/model/pythonImport.test.ts',
     'src/modules/start/model/importFormats.ts',
@@ -272,6 +275,7 @@ IMPORT_FILES = (
     'next.config.test.ts',
 )
 IMPORT_TESTS = (
+    'src/modules/start/model/useWorkspaceScripts.test.tsx',
     'src/kernel/persistence/ScriptProjectActivation.test.ts',
     'src/kernel/persistence/ProjectDocumentController.test.ts',
     'src/modules/start/model/pythonImport.test.ts',
@@ -1082,7 +1086,67 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     import hashlib
     import time
     import docker_dev_codegen as codegen
-    if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
+    module = selected / 'apps/control-room/src/modules/analysis-magnetic-textures'
+    texture_files = tuple(sorted(str(f.relative_to(selected / 'apps/control-room'))
+                                 for f in module.rglob('*') if f.suffix in ('.tsx', '.ts', '.json')))
+    texture_files += ('src/kernel/resources/textureResources.ts', 'src/kernel/resources/textureResources.test.ts',
+                      'src/kernel/resources/ResourceInvalidationController.ts',
+                      'src/kernel/resources/ResourceInvalidationController.test.ts',
+                      'src/kernel/realtime/RealtimeInvalidationBridge.ts', 'src/kernel/realtime/RealtimeInvalidationBridge.test.ts',
+                      'src/kernel/api/ControlRoomApi.ts', 'src/kernel/api/apiTypes.ts',
+                      'src/shared/domain/analysis/textureOverlay.ts', 'src/kernel/resources/useSessionStatus.ts',
+                      'src/shared/domain/analysis/textureSpatialGeometry.ts',
+                      'src/shared/domain/analysis/textureSpatialGeometry.test.ts',
+                      'src/kernel/resources/textureInteraction.ts', 'src/kernel/resources/textureInteraction.test.ts',
+                      'src/modules/field-map/components/PlanarTextureOverlay.tsx',
+                      'src/modules/viewport-3d/layers/TextureTracksLayer.tsx',
+                      'src/modules/viewport-3d/layers/TextureTracksLayer.test.ts',
+                      'src/modules/start/sections/AnalyzeSection.usePreview.ts',
+                      'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx')
+    texture_files += ('src/design/styles/texturePlotTokens.ts',
+                      'src/modules/analysis-plots/components/SpatialModeViewerPane.tsx')
+    texture_overlay_tests = (
+        'src/kernel/performance/computePerformanceAuditScript.test.ts',
+        'src/modules/field-map/FieldMapModule.test.tsx',
+        'src/kernel/analysis/analyzeModuleRegistry.architecture.test.ts',
+        'src/modules/analysis-plots/components/SpatialModeViewerPane.phase.dom.test.tsx',
+        'src/modules/analysis-plots/components/SpatialModeViewerPane.test.ts',
+        'src/modules/field-map/renderer/PlanarOverlaySurface.test.tsx',
+        'src/modules/viewport-3d/layers/MtjViewportOverlays.test.ts',
+    )
+    texture_history_tests = tuple('src/kernel/authoring/' + name + '.test.ts' for name in (
+        'sceneDocumentPayload', 'AuthoringHistoryController', 'ScriptSyncGuardsAndHistory',
+        'authoringHistoryMutation'))
+    texture_files += ('src/kernel/authoring/sceneDocumentPayload.ts',
+                      'src/kernel/authoring/AuthoringHistoryController.ts', *texture_history_tests)
+    texture_tests = ('scripts/lib/texture-detached-dom-proof.mjs',
+                     'scripts/lib/texture-detached-dom-proof.node-test.mjs',
+                     'scripts/lib/texture-overlay-presentation.mjs',
+                     'scripts/lib/texture-overlay-presentation.node-test.mjs',
+                     'scripts/prepare-magnetic-texture-review.mjs',
+                     'scripts/prepare-magnetic-texture-review.test.mjs',
+                     'scripts/audit-compute-performance.mjs')
+    texture_commands = (*FRONTEND_COMMANDS[:2],
+        ('architecture', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:architecture-hygiene')),
+        ('api-hygiene', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:api-hygiene')),
+        ('texture-dom-proof', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec',
+                               'node', '--test', texture_tests[1], texture_tests[3], texture_tests[5])),
+        ('session-scope-vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
+                                  'src/kernel/api/ControlRoomApi.test.ts', '-t', 'texture workspace request scope|session scope|session-scope',
+                                  '--pool=threads', '--maxWorkers=1')),
+        ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
+                    'src/modules/analysis-magnetic-textures', 'src/kernel/resources/textureResources.test.ts',
+                    'src/kernel/resources/ResourceInvalidationController.test.ts',
+                    'src/kernel/realtime/RealtimeInvalidationBridge.test.ts',
+                    'src/shared/domain/analysis/textureOverlay', 'src/kernel/resources/useSessionStatus',
+                    'src/shared/domain/analysis/textureSpatialGeometry.test.ts',
+                    'src/kernel/resources/textureInteraction.test.ts',
+                    'src/modules/viewport-3d/layers/TextureTracksLayer.test.ts',
+                    'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx',
+                    *texture_history_tests, *texture_overlay_tests, '--pool=threads', '--maxWorkers=1')),
+        ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint',
+                    *(name for name in texture_files if not name.endswith('.json')), '--max-warnings=0')))
+    if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
         raise BuildControlError('Unknown frontend verification scope')
     source_files, commands = {
         'frontend-woodpile': (WOODPILE_FILES, WOODPILE_COMMANDS),
@@ -1092,6 +1156,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         'frontend-microlab-profile': (MICROLAB_PROFILE_FILES, MICROLAB_PROFILE_COMMANDS),
         'frontend-stl': (STL_FILES, STL_COMMANDS),
         'frontend-import': (IMPORT_FILES, FRONTEND_COMMANDS),
+        'frontend-magnetic-textures': ((*texture_files, *texture_tests, *texture_overlay_tests), texture_commands),
         'frontend-antenna': (ANTENNA_FILES, ANTENNA_COMMANDS),
         'frontend-field-map': (FIELD_MAP_FILES, FIELD_MAP_COMMANDS),
         FIELD_MAP_SOURCE_SCOPE: (FIELD_MAP_FILES, FIELD_MAP_COMMANDS),
@@ -1112,11 +1177,11 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                'compose_project': control.project, 'state': 'running', 'commands': [],
                'source_head': storage.git(selected, 'rev-parse', 'HEAD'),
                'driver_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
-    if source_only_field_map or scope in ('frontend-materials', 'frontend-woodpile'):
+    if source_only_field_map or scope in ('frontend-materials', 'frontend-woodpile', 'frontend-magnetic-textures'):
         receipt.update(runtime_qualification='NOT VERIFIED',
                        qualification='source-only; no API or runtime commands or proof')
     root = f'verification/{scope}-checks'
-    if scope in ('frontend-woodpile', 'frontend-stl', 'frontend-bdmm', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-analyze'):
+    if scope in ('frontend-woodpile', 'frontend-stl', 'frontend-bdmm', 'frontend-magnetic-textures', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-analyze'):
         # Keep every failed/passed attempt and its logs; retries must not
         # overwrite the evidence they are intended to explain.
         import uuid
@@ -1135,7 +1200,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
             # Telemetry source checks need the healthy frontend; the pinned backend
             # may still be compiling in its persistent service. This proves no runtime.
             health = document.get('State', {}).get('Health', {}).get('Status')
-            compiling = name == 'backend' and scope == 'frontend-woodpile' and health == 'starting'
+            compiling = name == 'backend' and scope in ('frontend-woodpile', 'frontend-magnetic-textures') and health == 'starting'
             requires_health = name == 'frontend' or scope not in (
                 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-materials')
             if requires_health and not compiling and health != 'healthy':
@@ -1261,7 +1326,7 @@ def main():
     parser.add_argument('--offline', action='store_true', help='Run interpreted checks in a private group helper when backend is stopped')
     parser.add_argument('--initial-attempt', help='Pinned pre-service development attempt for offline checks')
     parser.add_argument('--modules', nargs='+', help='Explicit unittest modules (offline mode only)')
-    parser.add_argument('--scope', choices=(*woodpile_backend_checks, 'frontend-woodpile', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'), default='all')
+    parser.add_argument('--scope', choices=(*woodpile_backend_checks, 'frontend-woodpile', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'), default='all')
     args = parser.parse_args()
     if args.initial_attempt is not None and not args.offline:
         raise BuildControlError('--initial-attempt requires --offline')
@@ -1283,10 +1348,10 @@ def main():
     helper = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper)
     control.prepare()
-    if args.scope in (*woodpile_backend_checks, 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
+    if args.scope in (*woodpile_backend_checks, 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
         from docker_authoring_contract_checks import run
         return run(control, selected, identity, scope=args.scope)
-    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
+    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
         return frontend_import_checks(control, selected, identity, scope=args.scope)
     if args.initial_attempt is not None:
         return _offline_checks(control, selected, None, args.modules, initial_attempt=args.initial_attempt)

@@ -28,6 +28,8 @@ pub struct ZarrAutosaveWriter {
     current: Option<ZarrStage>,
     claimed_orbit: Option<String>,
     latest_provenance: Option<serde_json::Value>,
+    // Current stage's immutable magnetic support, not inherited from a prior stage.
+    fdm_texture_layout: Option<serde_json::Value>,
     fem_mesh: Option<Box<crate::types::FemMeshPayload>>,
     target_domains: Option<Box<ZarrTargetDomainsPayload>>,
 }
@@ -1098,6 +1100,7 @@ impl ZarrAutosaveWriter {
             current: None,
             claimed_orbit: None,
             latest_provenance: None,
+            fdm_texture_layout: None,
             fem_mesh: None,
             target_domains: None,
         }
@@ -1105,6 +1108,11 @@ impl ZarrAutosaveWriter {
 
     pub(crate) fn with_fem_mesh(mut self, mesh: Option<Box<crate::types::FemMeshPayload>>) -> Self {
         self.fem_mesh = mesh;
+        self
+    }
+
+    pub(crate) fn with_fdm_texture_layout(mut self, layout: Option<serde_json::Value>) -> Self {
+        self.fdm_texture_layout = layout;
         self
     }
 
@@ -1254,6 +1262,24 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
         let mut effective_manifest = manifest.clone();
         if effective_manifest.provenance.is_none() {
             effective_manifest.provenance = self.latest_provenance.clone();
+        }
+        // A continuous target may inherit execution provenance from a previous
+        // stage. Its magnetic support must always come from the current plan.
+        if let Some(layout) = self.fdm_texture_layout.as_ref() {
+            let provenance = effective_manifest.provenance
+                .get_or_insert_with(|| serde_json::json!({}));
+            let object = provenance.as_object_mut()
+                .ok_or("stage provenance must be an object")?;
+            object.insert("layout".into(), layout.clone());
+        } else if let Some(object) = effective_manifest.provenance.as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if object.get("layout").and_then(|v| v.get("backend"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|backend| matches!(backend, "fdm" | "fdm_multilayer"))
+            {
+                object.remove("layout");
+            }
         }
         if let Some(provenance) = effective_manifest.provenance.clone() {
             self.latest_provenance = Some(provenance);
@@ -3391,6 +3417,61 @@ mod tests {
         assert_eq!(artifact["stages"].as_array().unwrap().len(), 1);
         let stage_dir = root.join(".autosave-staging/main/stage_0000_shared");
         assert!(stage_dir.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stage_field_uses_current_fdm_layout_without_replacing_other_provenance() {
+        let root = temp_root();
+        let mut state = AutosaveTargetState::resume(&root, "main").unwrap();
+        let first = json!({"backend": "fdm", "magnetic_object_id": "first",
+                           "periodic_axes": [true, false, false]});
+        let second = json!({"backend": "fdm", "magnetic_object_id": "second",
+                            "periodic_axes": [false, true, false]});
+        let mut writer = ZarrAutosaveWriter::new(&root).with_fdm_texture_layout(Some(first.clone()));
+        let field_layout = FieldSampleLayout {
+            component_count: 3,
+            component_order: "xyz".into(),
+            component_major: true,
+            location: "cell".into(),
+            scope: "full".into(),
+        };
+        state.begin_stage(&mut writer, "relax", AutosaveLayoutIR::Continuous,
+            AutosaveFormatIR::Zarr, vec![], vec!["m".into()]).unwrap();
+        let provenance = json!({"execution_engine": "fdm_cpu", "layout": first});
+        state.update_active_provenance(provenance.clone()).unwrap();
+        writer.update_provenance(&provenance).unwrap();
+        writer.describe_field("m", &field_layout);
+        state.append_field_sample(&mut writer,
+            StageSampleCoordinate::PhysicalTime { time_s: 0.0 }, "m", &[1., 0., 0.]).unwrap();
+        state.finish_stage(&mut writer).unwrap();
+
+        // The next stage starts before any execution-provenance update.
+        writer.fdm_texture_layout = Some(second.clone());
+        state.begin_stage(&mut writer, "drive", AutosaveLayoutIR::Continuous,
+            AutosaveFormatIR::Zarr, vec![], vec!["m".into()]).unwrap();
+        writer.describe_field("m", &field_layout);
+        state.append_field_sample(&mut writer,
+            StageSampleCoordinate::PhysicalTime { time_s: 1e-12 }, "m", &[0., 1., 0.]).unwrap();
+        let store = root.join("main.zarr");
+        let read_attrs = |stage: &str| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(store.join(stage).join("fields/m/.zattrs")).unwrap()).unwrap()
+        };
+        let attrs = read_attrs("stages/stage_0001_drive");
+        assert_eq!(attrs["provenance"]["layout"], second);
+        assert_eq!(attrs["provenance"]["execution_engine"], "fdm_cpu");
+        assert_eq!(read_attrs("stages/stage_0000_relax")["provenance"]["layout"], first);
+        state.finish_stage(&mut writer).unwrap();
+
+        // A non-FDM stage must not inherit the previous magnetic grid.
+        writer.fdm_texture_layout = None;
+        state.begin_stage(&mut writer, "fem", AutosaveLayoutIR::Continuous,
+            AutosaveFormatIR::Zarr, vec![], vec!["m".into()]).unwrap();
+        writer.describe_field("m", &field_layout);
+        state.append_field_sample(&mut writer,
+            StageSampleCoordinate::PhysicalTime { time_s: 2e-12 }, "m", &[0., 0., 1.]).unwrap();
+        assert!(read_attrs("stages/stage_0002_fem")["provenance"].get("layout").is_none());
+        state.finish_stage(&mut writer).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

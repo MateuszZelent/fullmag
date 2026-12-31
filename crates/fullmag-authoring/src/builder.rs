@@ -2095,6 +2095,8 @@ pub struct ScriptBuilderState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub planar_monitors: Vec<fullmag_ir::PlanarMonitorIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texture_monitors: Vec<fullmag_ir::TextureMonitorIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub current_modules: Vec<ScriptBuilderCurrentModuleState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub current_transports: Vec<crate::SceneCurrentTransport>,

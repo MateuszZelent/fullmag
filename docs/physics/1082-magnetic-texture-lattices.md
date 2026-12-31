@@ -72,6 +72,10 @@ Dla wspólnego zbioru zidentyfikowanych trajektorii względem położeń odniesi
 
 Zarówno sygnał w układzie laboratoryjnym $\mathbf{u}_j(t)$, jak i sygnał współporuszający się $\tilde{\mathbf{u}}_j(t)$ są zachowywane równolegle, tak aby odjęcie dryfu nie wyzerowało badanego jednorodnego modu translacyjnego $\mathbf{q} = \mathbf{0}$ całej sieci (np. modów obrotowych SkX wzbudzanych jednorodnym polem RF, Mochizuki 2012).
 
+Dopasowanie odkształcenia odnosi położenia do wspólnej konfiguracji odniesienia. W okresowej komórce skośnej stosowany jest najbliższy obraz euklidesowy względem tej konfiguracji. Przy dużych przemieszczeniach względem odniesienia wybór obrazu może być niejednoznaczny. W łańcuchu periodycznym odstępy obejmują również parę łączącą ostatni węzeł z pierwszym obrazem. Dla jednego kierunku okresowego odległość obrazu jest wyznaczana przez rzut na wektor okresu.
+
+W analizie serii dryf populacji jest modułem prędkości centroidu z dopasowania liniowego w zapisanym oknie. Wymaga pełnych, ciągłych śladów o zgodnym zegarze fizycznym i stałym składzie populacji. To estymata dla okna, bez kwalifikacji ruchu ustalonego. Porównanie wymaga zgodnego okna czasu, geometrii oraz liczebności według obiektu i klasy tekstury. Identyfikatory rdzeni obowiązują lokalnie dla biegu.
+
 ### 2.4. Średnie przemieszczenie kwadratowe (MSD) i bramka kwalifikacji dyfuzji
 
 W układzie współporuszającym się (po odjęciu dryfu populacji) średnie przemieszczenie kwadratowe $\mathrm{MSD}_{\mathrm{com}}(\tau)$ dla opóźnienia czasowego $\tau$ obliczamy po parach próbek $N_{\mathrm{val}}(\tau)$ należących do nieprzerwanych segmentów `track_id`. Efektywny współczynnik dyfuzji $D_{\mathrm{eff}}$ w wymiarze $d_{\mathrm{eff}} \in \{1, 2\}$ jest wyznaczany z nachylenia liniowego reżimu dyfuzyjnego:
@@ -95,6 +99,12 @@ Dla $N_{\mathrm{com}}$ wspólnie śledzonych rdzeni na równomiernej siatce czas
 \qquad
 r_{\mathrm{sync}}(t) = \frac{1}{N_{\mathrm{com}}}\left\lvert \sum_{j=1}^{N_{\mathrm{com}}} \mathrm{e}^{\mathrm{i}\Phi_j(t)}\right\rvert.
 ```
+
+Kanał wektorowych fluktuacji magnetyzacji zachowuje osobne składowe podczas transformacji i rekonstrukcji amplitudy. Rekonstrukcja sygnału skalarnego zwraca jedną wartość na węzeł, a sygnału wektorowego trzy składowe. Suma mocy składowych służy do prezentacji widma i nie zastępuje amplitud potrzebnych do rekonstrukcji.
+
+Kwalifikacja widma jako dyspersji kryształu wymaga jawnych wektorów prymitywnych, periodycznego kierunku źródła, pełnego obsadzenia komórek i zgodności wektorów falowych z komórką symulacji. Po odjęciu wspólnej translacji średnie położenia muszą zgadzać się z siecią z tolerancją względną $10^{-3}$, a maksymalne wychylenie w oknie nie może przekraczać $0{,}1$ długości najkrótszego badanego wektora sieci. Ta bramka obejmuje jednowymiarowy łańcuch i dwuwymiarową sieć Bravaisa z jednym rdzeniem na komórkę. Brak dowodu pozostawia widmo odpowiedzi skończonej. Bramka nie rozstrzyga fazy termodynamicznej.
+
+Zmiana magnetyzacji $\delta\mathbf{m}$ jest różnicą jednostkowych kierunków pola i pola odniesienia w tych samych punktach przestrzeni. Średnia dla stałego ROI lub ruchomego dysku rdzenia używa wag pól komórek FDM albo lumpowanych wag pola trójkątów FEM P1. Granica ROI lub dysku jest przybliżona przez kwadraturę. Pomiar odrzuca okno o pokryciu poza przedziałem $[0{,}8,1{,}2]$ pola nominalnego oraz próbki o niewystarczającej rozdzielczości. Odniesienie pochodzi z pierwszej klatki lub z osobnego, jednoklatkowego źródła o zgodnej geometrii. Jawna tablica wejściowa pozostaje niezweryfikowana pod względem pochodzenia.
 
 W układach periodycznych wektory $\mathbf{q}$ leżą na dyskretnej siatce odwrotnej strefy Brillouina kryształu tekstur; w układach skończonych bez PBC gęstość widmowa $\lvert\tilde{u}_\lambda(\mathbf{q}, \omega)\rvert^2$ jest oznaczana jawnie jako skończone widmo odpowiedzi przestrzennej.
 
@@ -350,6 +360,9 @@ Parametry stanu początkowego `fm.init.texture.skyrmion_lattice` trafiają do is
 | `packages/fullmag-py/src/fullmag/analysis/textures/lattice.py` | `analyze_lattice` | Graf Voronoia/Delaunaya z PBC, wyłączenie brzegu, filtr kwadratu oraz $\psi_6, \psi_4, g(r), S_R(\mathbf{k})$ | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/lattice.py` | `compute_burgers_circuit` | Zamknięty obwód Burgersa wokół par dysklinacji 5–7 w sieci tekstur | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/collective.py` | `decompose_population_motion` | Separacja dryfu, obrotu sztywnego i odkształcenia afinicznego $\boldsymbol{\varepsilon}_{\mathrm{lat}}$ populacji | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/crystal_qualification.py` | `qualify_periodic_crystal` | Bramka skończonego okna sieci Bravaisa i zgodności PBC z wektorami falowymi | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/measured_delta_m.py` | `measure_delta_m` | Średnia zmiana magnetyzacji w ROI lub dysku rdzenia względem jawnego odniesienia | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/texture_sweep.py` | `population_window_drift` | Dopasowanie dryfu centroidu w pełnym oknie fizycznym, bez kwalifikacji stanu ustalonego | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/collective.py` | `compute_msd_and_diffusion` | Średnie przemieszczenie kwadratowe $\mathrm{MSD}_{\mathrm{com}}(\tau)$ i bramka kwalifikacji dyfuzji $D_{\mathrm{eff}}$ | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/collective.py` | `analyze_collective_modes` | Czasowo-przestrzenne widma fononowe i koherencja fazowa sieci/macierzy vorteksów | Zaimplementowane |
 | `apps/control-room/src/modules/analysis-magnetic-textures/MagneticTexturesPlugin.tsx` | `magneticTexturesPlugin` | Zakładka `Lattice` w module core `analysis.magnetic-textures` (`order: 58`) | Zaimplementowane |
