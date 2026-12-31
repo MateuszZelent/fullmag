@@ -66,31 +66,41 @@ function useEngineSnapshot(
 
 function useActiveEnginePolling(
   enabled: boolean,
+  sessionHandle: string | null,
   state: RemoteEngineStateResource | null,
   fetchSnapshot: (signal: AbortSignal) => Promise<void>,
 ) {
-  const active = enabled && (state?.reservations.some(r =>
-    ["provisioning", "busy", "releasing", "ready", "detached"].includes(r.status)) ||
-    state?.runs.some(r => isEngineRunActive(r.status)));
+  const leases = state?.reservations.some(r =>
+    ["provisioning", "busy", "releasing", "ready", "detached"].includes(r.status));
+  const runs = state?.runs.filter(r => isEngineRunActive(r.status)) ?? [];
+  const active = leases || runs.length > 0;
+  // A transient account lookup failure can produce an anonymous snapshot.
+  // Keep the private data hidden and recheck only with the same local session.
+  const recheck = Boolean(!active && sessionHandle && state?.auth_preflight?.signed_in === false
+    && state.locked_sessions?.length);
+  const onlyRunningRunners = !leases && runs.every(r => r.runner_id && r.current_stage_status === "running");
+  const interval = recheck ? 15_000 : onlyRunningRunners ? 12_000 : 3_500;
 
   useEffect(() => {
-    if (!active) return;
+    if (!enabled || (!active && !recheck)) return;
+    let attempts = 0;
     const controller = new AbortController();
     let pending = false;
     const timer = window.setInterval(async () => {
       if (pending) return;
+      if (recheck && ++attempts >= 2) window.clearInterval(timer);
       pending = true;
       try {
         await fetchSnapshot(controller.signal);
       } finally {
         pending = false;
       }
-    }, 3_500);
+    }, interval);
     return () => {
       window.clearInterval(timer);
       controller.abort();
     };
-  }, [active, fetchSnapshot]);
+  }, [active, enabled, fetchSnapshot, interval, recheck]);
 }
 
 export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
@@ -157,7 +167,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     return () => controller.abort();
   }, [enabled, remoteEngineApi, microLabEnabled, fetchSnapshot]);
 
-  useActiveEnginePolling(enabled && microLabEnabled && pollActive, state, fetchSnapshot);
+  useActiveEnginePolling(enabled && microLabEnabled && pollActive, sessionHandle, state, fetchSnapshot);
 
   const updatePolicy = useCallback(
     async (policy: RemoteEnginePolicy): Promise<RemoteEngineStateResource | null> => {

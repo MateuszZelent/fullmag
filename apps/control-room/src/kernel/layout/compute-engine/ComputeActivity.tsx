@@ -72,7 +72,7 @@ export function Reservations({ engine, sessionId }: { engine: Engine; sessionId?
 }
 
 interface ActivityProps {
-  engine: Engine;
+  engine: Pick<Engine, "sessionHandle" | "busyAction" | "controlRun">;
   run: HybridRunSummary;
 }
 
@@ -155,8 +155,8 @@ export function ComputeActivity({ engine, run }: ActivityProps) {
         {stage?.worker_task_ids?.length ? " · " + stage.worker_task_ids.map(id => "#" + id).join(", ") : ""}
         {downloaded > 0 ? " · " + formatBytesCompact(downloaded) + " received" : ""}</p>
       {active && <progress aria-label="Completed study segments" max={run.total_stages} value={run.completed_stages} />}
-      {run.recovery === "resume_or_stop" && <p>MicroLab may still be running this task. Use Resume to check the same task or Stop to cancel it.</p>}
-      {run.recovery === "confirm_stop" && <p>MicroLab has not confirmed the stop. Retry to check the same task.</p>}
+      {run.recovery === "resume_or_stop" && <p>Use Resume to check the same task or retrieve its results. Stop requests cancellation if it is still running.</p>}
+      {run.recovery === "confirm_stop" && <p>MicroLab has not confirmed the stop. Use Retry stop to check the same task.</p>}
       {message && <p role="alert">{message}</p>}
       {problem && <div role="alert">{problem} <Button size="sm" type="button" onClick={() => retry(v => v + 1)}>Retry</Button></div>}
       <details>
@@ -167,7 +167,7 @@ export function ComputeActivity({ engine, run }: ActivityProps) {
             {s.worker_task_ids?.length ? " · " + s.worker_task_ids.map(id => "#" + id).join(", ") : ""}</p>
         ))}
       </details>
-      {(active || failed) && <RunActions engine={engine} run={run} />}
+      {(active || (failed && (!run.runner_id || run.recovery))) && <RunActions engine={engine} run={run} />}
     </section>
   );
 }

@@ -5,8 +5,7 @@ use std::io::Read;
 
 mod poll;
 
-const UNKNOWN: &str =
-    "The runner could not confirm this step. Resume to check the original request.";
+const UNKNOWN: &str = "MicroLab could not confirm the status of the original request.";
 const CANCELLED: &str = "Stop requested for this step.";
 const CONFLICT: &str =
     "MicroLab returned a different runner, session, input or delivery. Nothing was acknowledged.";

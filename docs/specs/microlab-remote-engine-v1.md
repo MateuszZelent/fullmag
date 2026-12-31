@@ -360,6 +360,12 @@ błąd bez oczekującego potwierdzenia. Licznik w Compute Engine pokazuje liczb�
 ukończonych odcinków. Relaksacja i odpowiedź częstotliwościowa mogą tworzyć
 jeden odcinek. Samo 0/1 nie wskazuje etapu obliczeń.
 
+Jeśli w trakcie pracy panel dostanie anonimowy stan z zablokowaną sesją
+i nadal ma lokalny identyfikator logowania, ukrywa dane konta i sprawdza
+stan jeszcze dwukrotnie co 15 s. Wylogowanie przerywa sprawdzanie.
+Po potwierdzonym błędzie na runnerze bez oczekujących wyników panel
+nie proponuje wznowienia ani zatrzymania zakończonego zadania.
+
 W trybie **Hybrid** pierwszy odcinek kontynuacji musi trafić na wybrany
 runner. Etapy zdalne korzystają z jednego przydziału. Wejście stanowi
 utrwalony opis sceny w trybie `strict` do 2 MiB. Całe badanie może obejmować

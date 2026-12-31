@@ -16,6 +16,11 @@ pub(super) struct ReadError {
 }
 
 impl ReadError {
+    fn retry_after(&self, failures: usize, remaining: Duration) -> Option<Duration> {
+        let wait = Duration::from_secs(*self.delays.get(failures)?);
+        (wait < remaining).then_some(wait)
+    }
+
     // The receipt can become visible before its entry in the paginated queue.
     pub(super) fn missing() -> Self {
         Self {
@@ -90,13 +95,10 @@ where
                 Ok(Err(error)) => error,
                 Err(_) => return Err(UNKNOWN.into()),
             };
-            let Some(&seconds) = error.delays.get(failures) else {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Some(wait) = error.retry_after(failures, remaining) else {
                 return Err(error.message);
             };
-            let wait = Duration::from_secs(seconds);
-            if tokio::time::Instant::now() + wait >= deadline {
-                return Err(error.message);
-            }
             failures += 1;
             tokio::time::sleep(wait).await;
         }
@@ -126,7 +128,12 @@ mod tests {
             assert!(error.message.contains(&format!("HTTP {status}")));
         }
         let transport = read(StatusCode::BAD_GATEWAY, "runner_unavailable");
-        assert!(!transport.delays.is_empty());
+        assert_eq!(transport.retry_after(4, Duration::from_secs(60)), None);
+        assert_eq!(transport.retry_after(5, Duration::from_secs(180)), None);
+        assert_eq!(
+            transport.retry_after(4, Duration::from_secs(61)),
+            Some(Duration::from_secs(60))
+        );
         assert!(!transport.message.contains("HTTP"));
         for status in [400, 401, 403, 404, 409, 422] {
             let error = read(
@@ -155,7 +162,7 @@ mod tests {
         let stop = Notify::new();
         let transient = || ReadError {
             message: "no response".into(),
-            delays: &[0, 0],
+            delays: &[0, 0, 0, 0, 0],
         };
         let mut calls = 0;
         let result = observe(
@@ -164,7 +171,7 @@ mod tests {
             Duration::ZERO,
             || {
                 calls += 1;
-                ready(if calls == 1 {
+                ready(if calls <= 4 {
                     Err(transient())
                 } else {
                     Ok(Value::Bool(true))
@@ -173,7 +180,7 @@ mod tests {
         )
         .await;
         assert_eq!(result, Ok(Value::Bool(true)));
-        assert_eq!(calls, 2);
+        assert_eq!(calls, 5);
 
         calls = 0;
         let result = observe(
@@ -187,7 +194,7 @@ mod tests {
         )
         .await;
         assert_eq!(result.unwrap_err(), "no response");
-        assert_eq!(calls, 3);
+        assert_eq!(calls, 6);
 
         let cancelled = observe(
             &stop,
@@ -209,6 +216,15 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(1), interrupted)
             .await
             .unwrap();
+        assert_eq!(result.unwrap_err(), CANCELLED);
+
+        let waiting = observe(
+            &stop,
+            || false,
+            interval("running"),
+            || -> std::future::Ready<Result<Value, ReadError>> { panic!("unexpected GET") },
+        );
+        let (result, ()) = tokio::join!(biased; waiting, async { stop.notify_waiters() });
         assert_eq!(result.unwrap_err(), CANCELLED);
     }
 }
