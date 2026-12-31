@@ -195,9 +195,9 @@ install-cli install-cli-dev install-cli-static:
 		case "$$cpu_probe_root" in /*) ;; *) echo "FEM native root must be absolute" >&2; exit 2 ;; esac; \
 		echo "Checking CPU MPI and parallel MFEM before building the full DEV package..."; \
 		"$$cmake_bin" -S native/mpi -B "$$cpu_probe_root" -DCMAKE_BUILD_TYPE=Release -UMFEM_DIR \
-			"-DFULLMAG_FEM_ROOT:PATH=$$PWD/backends/fem" \
+			"-DFULLMAG_FEM_ROOT:PATH=$$PWD/backends/fem" "-DFULLMAG_FDM_ROOT:PATH=$$PWD/backends/fdm" \
 			"-DFULLMAG_FEM_SOURCE_SNAPSHOT_SHA256:STRING=$${FULLMAG_SOURCE_SNAPSHOT_SHA256:?}"; \
-		"$$cmake_bin" --build "$$cpu_probe_root" --target cpu_mpi_runtime_contract fem_mpi_exchange_contract \
+		"$$cmake_bin" --build "$$cpu_probe_root" --target cpu_mpi_runtime_contract fem_mpi_exchange_contract fdm_mpi_exchange_contract \
 			--parallel "$${CARGO_BUILD_JOBS:?}"; \
 		FULLMAG_CMAKE="$$cmake_bin" python3 -B scripts/run_cpu_mpi_dev_contract.py --early; \
 	fi; \

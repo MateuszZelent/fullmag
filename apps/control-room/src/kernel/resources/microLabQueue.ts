@@ -8,6 +8,10 @@ import { remoteBackends } from "../remote/remoteBackends";
 import { copyFile } from "./microLabCopy";
 import type { MicroLabClient } from "./useMicroLabSession";
 
+export type CpuMpiCommand = Extract<MicroLabCommand, {
+  operation: "reserve_cpu_mpi" | "release_cpu_mpi" | "status_cpu_mpi";
+}>;
+export type CpuMpiSpec = Extract<CpuMpiCommand, { operation: "reserve_cpu_mpi" }>["spec"];
 export type Enqueue = Extract<MicroLabCommand, { operation: "enqueue" }>;
 type Catalog = Extract<MicroLabQueueReply, { operation: "catalog" }>;
 type SessionTab = { slurmJobId: string; sessionId: string | null; tabId?: string };
@@ -268,6 +272,19 @@ export class MicroLabQueue {
     if (reply?.operation !== command.operation) throw new Error("Incorrect MicroLab reply");
     return reply;
   }
+  async planCpuMpi(spec: CpuMpiSpec, signal: AbortSignal) {
+    const reply = await this.#command({ operation: "plan_cpu_mpi", ...spec }, signal);
+    if (reply.operation !== "plan_cpu_mpi") throw new Error("Missing CPU MPI plan");
+    return reply;
+  }
+
+  async cpuMpiReservation(command: CpuMpiCommand, signal?: AbortSignal) {
+    const reply = await this.#command(command, signal);
+    if (!("reservations" in reply) || reply.request_id !== command.request_id)
+      throw new Error("Incorrect CPU MPI reservation");
+    return reply;
+  }
+
   async readLog(target: "session" | "task", id: number, slurm: string | null) {
     const reply = await this.#command({ operation: "log", target, id, slurm_job_id: slurm });
     if (reply.operation !== "log" || reply.target !== target || reply.id !== id || reply.slurm_job_id !== slurm)

@@ -86,3 +86,64 @@ def test_incompatible_server_cannot_grant_submission(monkeypatch, replacement):
                         SimpleNamespace(json=lambda: {**reply, **replacement}))
     with pytest.raises(MicroLabPoolError):
         plan()
+
+RESERVATION = json.loads((VECTORS / "cpu_mpi_reservation.json").read_text())
+
+
+def test_reserve_inspect_and_release_one_attempt(monkeypatch):
+    plan_reply = json.loads((VECTORS / "cpu_mpi_2x2.json").read_text())["reply"]
+    vector = RESERVATION
+    request_id = vector["request"]["request_id"]
+    options = dict(session_handle="demo", local_api_url="http://localhost:8081")
+    calls = []
+
+    def request(self, method, path, *, headers, json_body):
+        calls.append(json_body)
+        assert headers == {SESSION_HEADER: "demo"}
+        return SimpleNamespace(json=lambda: {**vector["reply"], "operation": json_body["operation"]})
+
+    monkeypatch.setattr(HttpTransport, "request", request)
+    result = fm.reserve_microlab_cpu_mpi(plan_reply, request_id=request_id, duration_minutes=10, **options)
+    assert result == vector["reply"]
+    row = fm.microlab_cpu_mpi_status(request_id, **options)["reservations"][0]
+    fm.release_microlab_cpu_mpi(request_id, reservation=row, **options)
+    assert calls == [
+        vector["request"], {"operation": "status_cpu_mpi", "request_id": request_id},
+        {"operation": "release_cpu_mpi", "request_id": request_id,
+         "task_id": 17, "expected_attempt_id": row["attempt_id"], "expected_slurm_job_id": "1234"},
+    ]
+
+
+@pytest.mark.parametrize("change", [
+    {"control_host": "stranger"}, {"allocated_hosts": ["node01"]},
+    {"allocated_hosts": ["node02", "node02.local"]}, {"slurm_job_id": None},
+    {"task_id": True}, {"attempt_id": ""}, {"status": "RUNNING", "allocated_hosts": []},
+])
+def test_bad_reservation_reply_does_not_retry(monkeypatch, change):
+    vector = RESERVATION
+    calls = []
+
+    def request(self, method, path, *, headers, json_body):
+        calls.append(json_body)
+        reply = vector["reply"]
+        return SimpleNamespace(json=lambda: {
+            **reply, "reservations": [{**reply["reservations"][0], **change}],
+        })
+
+    monkeypatch.setattr(HttpTransport, "request", request)
+    with pytest.raises(MicroLabPoolError):
+        fm.reserve_microlab_cpu_mpi(
+            json.loads((VECTORS / "cpu_mpi_2x2.json").read_text())["reply"],
+            request_id=vector["request"]["request_id"], duration_minutes=10,
+            local_api_url="http://localhost:8081", session_handle="demo",
+        )
+    assert calls == [vector["request"]]
+
+
+def test_changed_plan_refused_before_any_reservation(monkeypatch):
+    monkeypatch.setattr(HttpTransport, "request", lambda *_a, **_kw: pytest.fail("unexpected network"))
+    reply = json.loads((VECTORS / "cpu_mpi_2x2.json").read_text())["reply"]
+    reply["budget"]["allocated_cpus"] -= 1
+    with pytest.raises(ValueError):
+        fm.reserve_microlab_cpu_mpi(reply, request_id=RESERVATION["request"]["request_id"],
+                                    duration_minutes=10, session_handle="demo")
