@@ -38,6 +38,7 @@ import { useAnalyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
 import { useSelectionSelector } from "@/kernel/selection/useSelection";
 import type { KernelApi } from "@/kernel/types";
+import { useAnalysisWorkspaceSelector } from "@/kernel/workspace/useAnalysisWorkspace";
 import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
 import {
   getActiveWebglContextCount,
@@ -158,9 +159,18 @@ function ExplorerResultWorkspace({
   readonly kernel: KernelApi;
   readonly children: ReactNode;
 }) {
-  const surface = useSelectionSelector(({ kind }) =>
-    kind?.startsWith("results.") ? analysisSurfaceForSelectionKind(kind) : null,
-  );
+  const selection = useSelectionSelector(current => current);
+  const surface = useAnalysisWorkspaceSelector(({ activeSurface, focusedChartId }) => {
+    const { kind, moduleSource, ref } = selection;
+    // The point and its parent share one live chart. Keep it mounted while the
+    // inspector changes, without letting a click in Quick Chart open Results.
+    if (moduleSource === "analysis-plots" && ref?.type === "frequency-domain") return activeSurface;
+    if (focusedChartId && (
+      (moduleSource === "analysis-plots" && ref?.type === "analysis-chart-point") ||
+      (moduleSource === "inspector" && ref?.type === "analysis-chart")
+    ) && ref.chartId === focusedChartId) return activeSurface;
+    return kind?.startsWith("results.") ? analysisSurfaceForSelectionKind(kind) : null;
+  });
   if (!surface) return children;
 
   return (

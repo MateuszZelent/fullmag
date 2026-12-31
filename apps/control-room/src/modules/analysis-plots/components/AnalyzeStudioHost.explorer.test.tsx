@@ -15,6 +15,7 @@ import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { SelectionController } from "@/kernel/selection/SelectionController";
 import type { KernelApi } from "@/kernel/types";
 
+import { analysisWorkspaceStore } from "@/kernel/workspace/analysisWorkspace";
 import { AnalyzeStudioHost } from "./AnalyzeStudioHost";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -67,6 +68,34 @@ it("routes explicit Results without a scene and keeps the selected Studio stage 
     expect(sections()).toHaveLength(0);
     expect(workspace.get().instances).toHaveLength(0);
 
+    const chartId = "resonance-fmr:fixture";
+    const nodeId = "analysis:charts:fixture";
+    const point = {
+      kind: "analysis.chart-point", nodeId,
+      ref: {
+        type: "analysis-chart-point", chartId, nodeId, kind: "analysis.chart-point",
+        tableId: "fixture", rowIndex: 0, seriesId: "mx", quantity: "mx", x: 1, y: 1,
+      },
+    } as const;
+    await act(async () => {
+      analysisWorkspaceStore.setActiveSurface("resonance-fmr");
+      analysisWorkspaceStore.setFocusedChartId(chartId);
+    });
+    const mounted = chart();
+    await act(async () => selection.set(point, "analysis-plots"));
+    expect(chart()).toBe(mounted);
+    await act(async () => selection.set({
+      kind: "analysis.chart", nodeId,
+      ref: { chartId, type: "analysis-chart", nodeId, kind: "analysis.chart", tableId: "fixture" },
+    }, "inspector"));
+    expect(chart()).toBe(mounted);
+    await act(async () => selection.set(point, "transport-footer"));
+    expect(chart()).toBeNull();
+    await act(async () => selection.set({
+      kind: "results.resonance.modal.mode", nodeId: "results:run:r1:resonance:mode",
+    }, "explorer"));
+    expect(chart()).not.toBeNull();
+
     // Reopening the tree returns to the chooser even if the last Explorer selection persists.
     await act(async () => analyzeShellState.setLeftDrawerView("analyze-tree"));
     expect(chart()).toBeNull();
@@ -103,6 +132,7 @@ it("routes explicit Results without a scene and keeps the selected Studio stage 
   } finally {
     await act(async () => root.unmount());
     container.remove();
+    analysisWorkspaceStore.reset();
     analyzeShellState.resetForTests();
   }
 });

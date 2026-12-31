@@ -52,6 +52,7 @@ import type { ExplorerNode, ExplorerNodeKind } from "../explorerTypes";
 import { resourceHasDisplayableData } from "@/kernel/resources/resourceState";
 
 export interface PhysicsFirstResultProducts {
+  dispersionRelation?: boolean;
   coupling?: boolean;
   frequencyPoints?: boolean;
   modeBranches?: boolean;
@@ -129,7 +130,7 @@ export interface PhysicsFirstResultResourceInput {
   branches?: ResultResourceLike | null;
   currentRun?: { revision: number | string; run_id: string } | null;
   datasets?: readonly AnalysisResultDatasetSummaryResource[] | null;
-  dispersion?: (ResultResourceLike & { path_metadata?: unknown; text?: string | null }) | null;
+  dispersion?: (ResultManifestLike & { path_metadata?: unknown; text?: string | null }) | null;
   fieldCatalog?: { quantities?: ReadonlyArray<{ id: string; label?: string; unit?: string }> } | null;
   manifest?: { result_manifest?: ResultManifestLike | null } | null;
   observationFrames?: PostprocessingCatalogSnapshot<ObservationFrameListResource>;
@@ -611,6 +612,12 @@ export function physicsFirstResultsSnapshotFromResources(
           ...(frequencyContext.classification?.fmrQualified
             ? { coupling: true }
             : {}),
+          // A modal f(k) table can be published without eigenvector or branch artifacts.
+          ...(boundaryContext === "floquet_periodic" && kSampling &&
+              ready(input.dispersion) && input.dispersion?.text?.trim() &&
+              (!input.dispersion.run_id || input.dispersion.run_id === runId) &&
+              (!input.dispersion.stage_id || input.dispersion.stage_id === stageId)
+            ? { dispersionRelation: true } : {}),
           modeBranches: ready(input.branches),
           modeShapes: ready(input.spectrum),
           spectrum: ready(input.spectrum),
@@ -947,7 +954,7 @@ function kResolvedStage(
   ];
 
   if (entry.studyProduct === "modal_eigen") {
-    if (entry.products.spectrum || entry.products.modeBranches) {
+    if (entry.products.dispersionRelation || entry.products.spectrum || entry.products.modeBranches) {
       children.push(
         leaf(stageId, "dispersion", "results.dispersion.modal.relation", classification.resultLabel, entry),
       );
