@@ -4631,6 +4631,18 @@ mod tests {
         let negative = store(shard, "fmr_band.json", serde_json::to_vec(&wrong).unwrap());
         assert!(publish(&map, 1, negative).is_err());
         assert_eq!(map.binary().unwrap(), partial);
+        // A consistent older checkpoint is still useful for inspecting the job
+        // and replacing the bad band. It cannot certify or republish that band.
+        let legacy = map.for_retry(&HashSet::new(), &req).unwrap();
+        legacy.seed_legacy_band(wrong.clone());
+        legacy.prepare(dir).unwrap();
+        let restored = fmr_map::FmrMap::recover(dir, &legacy.snapshot().unwrap()).unwrap();
+        assert!(restored.binary().unwrap_err().message.contains("Negative absorbed power"));
+        let unaffected = HashSet::from([pool.tasks[2].shard_id.clone()]);
+        assert!(restored.for_retry(&unaffected, &req).is_err());
+        let repair = restored.for_retry(&HashSet::from([pool.tasks[1].shard_id.clone()]), &req).unwrap();
+        assert_eq!(repair.binary().unwrap(), partial);
+        assert!(restored.binary().is_err());
         wrong.points[0].absorbed_power_density = 0.0;
         wrong.resolved_execution["response_parameters"]["excitation"]["phase_rad"] = 0.5.into();
         let file = store(shard, "fmr_band.json", serde_json::to_vec(&wrong).unwrap());

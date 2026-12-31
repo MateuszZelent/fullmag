@@ -41,7 +41,10 @@ workery nie wyznacza kolejności wierszy.
   Ujemna moc zatrzymuje publikację pasma i pozostawia surowy wynik
   do diagnostyki. Należy sprawdzić konwencję fazy i resztę solvera,
   zwłaszcza w słabym sygnale. Nie stosuje się wartości bezwzględnej
-  ani obcięcia do zera.
+  ani obcięcia do zera. Ta sama kontrola obowiązuje przy odczycie mapy
+  z wcześniejszej wersji i przed przeniesieniem pasm do ponowionego
+  obliczenia. Można nadal sprawdzić stan zadania oraz ponowić wadliwe
+  pasmo. Oryginalny zapis pozostaje dostępny do diagnostyki.
 - [Planista](../../crates/fullmag-plan/src/sweep_invalidation.rs) zachowuje
   kolejność próbek i dzieli listę na możliwie równe części. Limit 252
   wynika z budżetu indeksu 1 MiB przy 16 KiB narzutu i 4 KiB na próbkę.

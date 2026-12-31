@@ -54,6 +54,20 @@ fn digest(value: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+fn validate_passive_power(band: &FmrBand) -> Result<(), String> {
+    if let Some(point) = band
+        .points
+        .iter()
+        .find(|p| p.converged && p.absorbed_power_density < 0.0)
+    {
+        return Err(format!(
+            "Negative absorbed power at passive FMR sample {}. Check the RF phase convention and solver tolerance.",
+            point.frequency_index
+        ));
+    }
+    Ok(())
+}
+
 impl FmrMap {
     pub(super) fn from_tasks(
         plan: &StudySweepDagPlanPreview,
@@ -203,6 +217,13 @@ impl FmrMap {
                 rows[slot.row..].fill(Row::default());
             } else {
                 rows[slot.row].bands.remove(&slot.first);
+            }
+        }
+        // Only retained bands enter the next generation. A caller may replace
+        // a rejected legacy band without losing the other verified visits.
+        for row in &rows {
+            for (_, band) in row.bands.values() {
+                validate_passive_power(band).map_err(sweep_invalid)?;
             }
         }
         Ok(Arc::new(Self {
@@ -455,13 +476,9 @@ impl FmrMap {
             {
                 return Err("FMR band does not match the visit, producer, response parameters or equilibrium".into());
             }
+            validate_passive_power(&band)?;
             for (i, p) in band.points.iter().enumerate() {
                 let j = slot.first + i;
-                if p.converged && p.absorbed_power_density < 0.0 {
-                    return Err(format!(
-                        "Negative absorbed power at passive FMR sample {j}. Check the RF phase convention and solver tolerance."
-                    ));
-                }
                 if p.frequency_index != j
                     || p.frequency_hz != self.frequencies[j]
                     || !p.physical_power_density
@@ -563,6 +580,18 @@ impl FmrMap {
         .map_err(|_| sweep_registry_unavailable())
     }
 
+    // Older versions could publish a converged point with negative power.
+    // Write a consistent checkpoint, including all chunk and manifest hashes.
+    #[cfg(test)]
+    pub(super) fn seed_legacy_band(&self, band: FmrBand) {
+        let first = band.points[0].frequency_index;
+        let digest = sha256_hex(&serde_json::to_vec(&band).unwrap());
+        let mut rows = self.rows.lock().unwrap();
+        let row = &mut rows[band.case_index];
+        row.equilibrium = Some(band.equilibrium_sha256.clone());
+        row.bands.insert(first, (digest, Arc::new(band)));
+    }
+
     pub(super) fn recover(output: &Path, snapshot: &[u8]) -> Result<Arc<Self>, ApiError> {
         type StoredRow = (
             Option<String>,
@@ -639,6 +668,7 @@ impl FmrMap {
         let mut mask = vec![0u8; values.len()];
         for (i, row) in rows.iter().enumerate() {
             for (_, band) in row.bands.values() {
+                validate_passive_power(band).map_err(sweep_invalid)?;
                 for p in &band.points {
                     let j = width * i + p.frequency_index;
                     if p.converged {
