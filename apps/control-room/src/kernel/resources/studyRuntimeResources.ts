@@ -718,6 +718,7 @@ export function frequencyDomainSweepProgressRevision(
   return data
     ? [
         data.status,
+        data.state,
         data.complete,
         data.completed_frequency_points,
         data.total_frequency_points,

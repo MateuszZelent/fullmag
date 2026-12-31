@@ -1452,6 +1452,88 @@ describe("FooterTelemetry", () => {
     );
   });
 
+  it("keeps terminal frequency stages authoritative while the progress resource catches up", () => {
+    const progress: FrequencyDomainSweepProgressResource = {
+      complete: false,
+      completed_frequency_points: 0,
+      partial_artifacts_available: false,
+      schema_version: "frequency_domain_sweep_progress.v1",
+      state: "running",
+      status: "ready",
+      total_frequency_points: 0,
+      written_frequency_point_artifacts: 0,
+    };
+    const result = {
+      session_id: status.session.session_id,
+      run_id: status.run!.run_id,
+      stage_id: "rf",
+      status: "ready",
+      payload: {
+        complete: true,
+        point_count: 1,
+        points: [{ frequency_hz: 14.263e9 }],
+      },
+    };
+    const renderStage = (state: string, sweep: unknown, update = progress) =>
+      buildFooterTelemetryModel(
+        currentStatus, null, null, null,
+        {
+          completed_stage_indexes: state === "completed" ? [0] : [],
+          request_scope_epoch: status.session.request_scope_epoch,
+          revision: 23,
+          run_id: status.run!.run_id,
+          runtime_state: "awaiting_command",
+          session_epoch: status.session.session_epoch,
+          session_id: status.session.session_id,
+          stage_statuses: [state],
+          stages: [{
+            converged: false, index: 0, kind: "frequency_response",
+            label: "Stage 2", stage_id: "rf", status: state,
+          }],
+          total_stages: 1,
+        },
+        update, sweep, null, { telemetryView: "eigensolve" },
+      );
+
+    const completed = renderStage("completed", result);
+    expect(completed.frequencyDomainProgress).toMatchObject({
+      state: "completed", percent: 100, pointLabel: "point 1/1", frequencyLabel: "14.263 GHz",
+    });
+    expect(completed.metrics.map((metric) => metric.value).join(" ")).not.toMatch(/waiting|running|pending/i);
+    const sweep = renderStage("completed", {
+      ...result,
+      payload: {
+        complete: true, point_count: 3,
+        points: [{ frequency_hz: 4e9 }, { frequency_hz: 2e9 }, { frequency_hz: 3e9 }],
+      },
+    });
+    expect(sweep.frequencyDomainProgress).toMatchObject({
+      solutionLabel: "solution 3/3", frequencyLabel: null, rangeLabel: "2.000-4.000 GHz",
+    });
+    const fresh = renderStage("completed", null, {
+      ...progress, complete: true, state: "completed", completed_frequency_points: 4,
+      total_frequency_points: 4, current_frequency_hz: 5e9, written_frequency_point_artifacts: 4,
+    });
+    expect(fresh.frequencyDomainProgress?.solutionLabel).toBe("solution 4/4");
+    expect(fresh.frequencyDomainProgress?.frequencyLabel).toBe("5.000 GHz");
+
+    for (const other of [
+      null, { ...result, run_id: "previous" }, { ...result, stage_id: "other" },
+      { ...result, session_id: "other" }, { ...result, status: "missing" },
+      { ...result, payload: { ...result.payload, complete: false } },
+      { ...result, payload: { ...result.payload, point_count: 2 } },
+    ]) {
+      const strip = renderStage("completed", other).frequencyDomainProgress;
+      expect(strip).toMatchObject({ state: "completed", percent: 100, pointLabel: null, frequencyLabel: null });
+      expect(strip?.detail).not.toMatch(/waiting|running|pending|14\.263/i);
+    }
+    for (const state of ["failed", "cancelled"]) {
+      const strip = renderStage(state, result).frequencyDomainProgress;
+      expect(strip).toMatchObject({ state, percent: null, pointLabel: null, frequencyLabel: null });
+      expect(strip?.detail).not.toMatch(/waiting|running|pending|14\.263/i);
+    }
+  });
+
   it("uses durable progress range and demag mode when stage detail and sweep are absent", () => {
     const telemetryStatus = selectFooterTelemetryStatus({
       data: status,

@@ -1074,6 +1074,9 @@ describe("study runtime command resource bundles", () => {
     const baseRevision = frequencyDomainSweepProgressRevision(baseProgress);
 
     expect(
+      frequencyDomainSweepProgressRevision({ ...baseProgress, state: "cancelled" }),
+    ).not.toBe(baseRevision);
+    expect(
       frequencyDomainSweepProgressRevision({
         ...baseProgress,
         written_frequency_point_artifacts: 2,

@@ -96,7 +96,7 @@ export function buildFooterTelemetryModel(
     const frequencyDomainProgress = buildFrequencyDomainProgress({
       responseProgress,
       responseSweep,
-      solverStageKind: solverStatus?.stage_kind ?? eigensolveStage.kind,
+      solverStageKind: eigensolveStage.kind,
       stageExecution,
       stageRecord: eigensolveStage.record,
     });
@@ -1072,10 +1072,21 @@ function buildFrequencyDomainProgress({
   }
 
   const usesResponseProgress = stageIsFrequencyResponse || !stageIsEigenmodes;
-  const activeResponseProgress = usesResponseProgress ? responseProgress : null;
-  const activeResponseSweep = usesResponseProgress ? responseSweep : null;
-  const total = activeResponseProgress?.total_frequency_points ?? null;
-  const completed = activeResponseProgress?.completed_frequency_points ?? null;
+  // Stage execution and progress refresh independently. A late live sample
+  // must not reopen a terminal stage or describe a different sweep.
+  const terminalState = stageIsFrequencyResponse && activeStage && isTerminalFooterSolverState(activeStage.status)
+    ? activeStage.status
+    : null;
+  const activeResponseProgress =
+    usesResponseProgress && (!terminalState || responseProgress?.state === terminalState)
+      ? responseProgress
+      : null;
+  const published = terminalState === "completed" && !activeResponseProgress?.complete
+    ? completedSweepPoints(responseSweep, stageExecution, activeStage?.stage_id)
+    : null;
+  const activeResponseSweep = terminalState ? published : usesResponseProgress ? responseSweep : null;
+  const total = published?.frequencies_hz.length ?? activeResponseProgress?.total_frequency_points ?? null;
+  const completed = published?.frequencies_hz.length ?? activeResponseProgress?.completed_frequency_points ?? null;
   const parsedStageProgress = parseFrequencyResponseStageDetail(
     activeStage?.progress_detail,
   );
@@ -1097,9 +1108,11 @@ function buildFrequencyDomainProgress({
     typeof completed === "number" && typeof total === "number" && total > 0
       ? (completed / total) * 100
       : null;
-  const percent = stageIsFrequencyResponse
-    ? (jsonOverallPercent ?? stagePercent ?? completedOnlyPercent)
-    : (stagePercent ?? jsonOverallPercent ?? completedOnlyPercent);
+  const percent = terminalState === "completed"
+    ? 100
+    : stageIsFrequencyResponse
+      ? (jsonOverallPercent ?? stagePercent ?? completedOnlyPercent)
+      : (stagePercent ?? jsonOverallPercent ?? completedOnlyPercent);
   const activeDetail =
     activeStage?.progress_detail ?? activeStage?.progress_label ?? null;
   const pointLabel = stageIsEigenmodes
@@ -1109,7 +1122,7 @@ function buildFrequencyDomainProgress({
     : (parsedStageProgress.pointLabel ??
       (typeof completed === "number" && typeof total === "number" && total > 0
         ? `point ${Math.min(completed + 1, total)}/${total}`
-        : stageIsFrequencyResponse
+        : stageIsFrequencyResponse && !terminalState
           ? "waiting for first point"
           : null));
   const rangeLabel =
@@ -1120,11 +1133,13 @@ function buildFrequencyDomainProgress({
     typeof activeResponseProgress?.current_frequency_hz === "number" &&
     Number.isFinite(activeResponseProgress.current_frequency_hz)
       ? activeResponseProgress.current_frequency_hz
-      : parsedStageProgress.frequencyHz;
+      : published?.frequencies_hz.length === 1
+        ? published.frequencies_hz[0]
+        : parsedStageProgress.frequencyHz;
   const frequencyLabel =
     currentFrequencyHz !== null
       ? formatFrequencyGHz(currentFrequencyHz)
-      : stageIsFrequencyResponse
+      : stageIsFrequencyResponse && !terminalState
         ? "pending"
         : null;
   const solverLabel = stageIsEigenmodes
@@ -1152,7 +1167,7 @@ function buildFrequencyDomainProgress({
     parsedStageProgress.modeLabel ??
     frequencyProgressDemagModeLabel(activeResponseProgress) ??
     frequencyProgressJsonDemagModeLabel(activeResponseProgress?.progress_json);
-  const waitingDetail = stageIsFrequencyResponse
+  const waitingDetail = stageIsFrequencyResponse && !terminalState
     ? "waiting for first frequency point"
     : null;
   const normalizedActiveDetail =
@@ -1179,7 +1194,7 @@ function buildFrequencyDomainProgress({
       ].filter((part): part is string => Boolean(part));
 
   const resolvedState =
-    activeResponseProgress?.state ?? activeStage?.status ?? "running";
+    terminalState ?? activeResponseProgress?.state ?? activeStage?.status ?? "running";
   const effectivePercent =
     percent !== null
       ? Math.round(percent)
@@ -1202,7 +1217,7 @@ function buildFrequencyDomainProgress({
   return {
     detail:
       detailParts.join(" · ") ||
-      (resolvedState === "completed" ? "Completed" : "stage progress pending"),
+      (resolvedState === "completed" ? "Completed" : terminalState ? fallbackStateLabel : "stage progress pending"),
     frequencyLabel,
     modeLabel,
     modesLabel: parsedEigenProgress?.modesLabel ?? null,
@@ -1227,6 +1242,31 @@ function buildFrequencyDomainProgress({
         ? "Demag frequency sweep"
         : "Frequency response",
   };
+}
+
+function completedSweepPoints(
+  sweep: unknown,
+  execution: StageExecutionResource | null | undefined,
+  stageId: string | null | undefined,
+) {
+  const resource = asRecord(sweep);
+  if (!execution?.run_id || !execution.session_id || !stageId ||
+      resource?.status !== "ready" || resource.session_id !== execution.session_id ||
+      resource.run_id !== execution.run_id || resource.stage_id !== stageId) {
+    return null;
+  }
+  const payload = asRecord(resource.payload);
+  if (payload?.complete !== true || !Array.isArray(payload.points) ||
+      !payload.points.length || payload.point_count !== payload.points.length) {
+    return null;
+  }
+  const frequencies: number[] = [];
+  for (const point of payload.points) {
+    const hz = asRecord(point)?.frequency_hz;
+    if (typeof hz !== "number" || !Number.isFinite(hz)) return null;
+    frequencies.push(hz);
+  }
+  return { frequencies_hz: frequencies };
 }
 
 export function activeStageRecord(
