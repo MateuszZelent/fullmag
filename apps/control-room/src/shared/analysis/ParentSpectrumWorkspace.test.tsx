@@ -238,6 +238,7 @@ it("opens both mode views from a linked dispersion without activating the produc
     });
     const children = instance("parent").views.filter((view) => view.kind === "spatial-mode");
     expect(children).toHaveLength(2);
+    expect(container.querySelector("[data-chart]")).toBeNull();
     expect(children[0].datasetId).not.toBe(children[1].datasetId);
     expect(children.every((view) => view.label.includes("-8 rad/µm"))).toBe(true);
     await click("3D");

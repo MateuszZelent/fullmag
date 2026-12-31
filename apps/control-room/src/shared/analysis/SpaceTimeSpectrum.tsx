@@ -13,6 +13,7 @@ import { buildSpectrumMap, sliceFrequencyHz, type SpectrumMapSource, type Spectr
 
 interface SpectrumProps {
   readonly output: SpectrumMapSource;
+  readonly suspended?: boolean;
   readonly draftFrequencyHz?: number;
   readonly renderProfileAction?: (frequencyBin: number, bins?: WavevectorBins) => JSX.Element | null;
   readonly onPickMode?: (frequencyBin: number, bins: WavevectorBins) => void;
@@ -56,8 +57,8 @@ function SlicePicker({ output, draftFrequencyHz, onSelectFrequencyHz }: Spectrum
 }
 
 const SpectrumChart = memo(function SpectrumChart({
-  output, view, renderProfileAction, onPickMode,
-}: SpectrumProps & { readonly view: SpectrumView }): JSX.Element {
+  output, view, renderProfileAction, onPickMode, suspended,
+}: SpectrumProps & { readonly view: SpectrumView }): JSX.Element | null {
   const map = useMemo(() => buildSpectrumMap(output, view), [output, view]);
   const [picking, setPicking] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
@@ -147,6 +148,9 @@ const SpectrumChart = memo(function SpectrumChart({
     };
   }, [map, plane, readout, temporal, title, unit]);
 
+  // Dispose ECharts before hiding the host. A delayed tooltip must not address
+  // a resized series with no data. Keep only the selected source bin in React.
+  if (suspended) return null;
   if (!map) {
     return (
       <p role="status" className="text-sm text-fm-secondary">
@@ -199,7 +203,7 @@ const SpectrumChart = memo(function SpectrumChart({
   );
 });
 
-function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz, renderProfileAction, onPickMode }: SpectrumProps): JSX.Element {
+function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz, renderProfileAction, onPickMode, suspended }: SpectrumProps): JSX.Element {
   const [view, setView] = useState<SpectrumView>("power");
   const plane = output.outputKind === "dsf_3d";
   const hasAlternative = output.outputKind === "stft" ? false : plane
@@ -223,7 +227,7 @@ function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz, renderPr
           ]}
         />
       )}
-      <SpectrumChart key={view} output={output} view={view} onPickMode={onPickMode} renderProfileAction={renderProfileAction} />
+      <SpectrumChart key={view} output={output} view={view} suspended={suspended} onPickMode={onPickMode} renderProfileAction={renderProfileAction} />
       {plane && view === "power" && (
         <SlicePicker output={output} draftFrequencyHz={draftFrequencyHz} onSelectFrequencyHz={onSelectFrequencyHz} />
       )}

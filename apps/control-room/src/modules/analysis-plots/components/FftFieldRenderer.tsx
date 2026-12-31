@@ -8,7 +8,7 @@ import {
 } from "@/kernel/analysis";
 import type { FftSpatialModeViewProps } from "@/shared/analysis/FftSpatialModeView";
 
-import { SpatialModeViewerPane, resolveSpatialFieldDataFromPayload } from "./SpatialModeViewerPane";
+import { SpatialModeViewerPane, resolveDominantVectorComponent, resolveSpatialFieldDataFromPayload } from "./SpatialModeViewerPane";
 
 export function FftFieldRenderer({ view, sourceId, payload, leaseId, showLayer3D }: FftSpatialModeViewProps) {
   const store = useAnalysisContextStore();
@@ -20,7 +20,7 @@ export function FftFieldRenderer({ view, sourceId, payload, leaseId, showLayer3D
       sourceId,
       sourceKind: "trajectory-mode-slice",
       discretization: fem ? "fem" : "trajectory",
-      label: view.label,
+      label: showLayer3D ? view.label.replace(/ · 2D$/, " · 3D layer") : view.label,
       frequencyHz: view.frequencyHz,
       datasetId: view.datasetId ?? undefined,
       datasetRevision: view.outputRevision,
@@ -33,14 +33,19 @@ export function FftFieldRenderer({ view, sourceId, payload, leaseId, showLayer3D
       plane: "xy",
       sliceFraction: 0.5,
     };
-  }, [leaseId, payload, sourceId, view]);
+  }, [leaseId, payload, showLayer3D, sourceId, view]);
   const data = useMemo(() => field ? resolveSpatialFieldDataFromPayload(payload, field) : null, [field, payload]);
 
   useEffect(() => {
     if (leaseId && data && field && store.get().activeResultFieldRef?.id !== field.id) {
       store.setActiveResultFieldRef(field);
       // The previous view may be looking at a different component or plane.
-      store.patchSpatialVisualization({ plane: "xy", component: "magnitude", showArrows: field.showArrows });
+      // A single travelling wave can have spatially constant magnitude.
+      store.patchSpatialVisualization({
+        plane: "xy",
+        component: field.representation === "phasor" ? resolveDominantVectorComponent(data) : "magnitude",
+        showArrows: field.showArrows,
+      });
     }
     return () => {
       if (field && store.get().activeResultFieldRef?.id === field.id) store.setActiveResultFieldRef(null);
@@ -58,7 +63,12 @@ export function FftFieldRenderer({ view, sourceId, payload, leaseId, showLayer3D
   return (
     <section className="flex flex-col gap-fm-2" data-slot="fft-spatial-mode" data-mode-sample-id={view.sampleId}>
       <div className="flex flex-wrap items-center justify-between gap-fm-2 text-xs">
-        <strong className="text-fm-primary">{view.label}</strong>
+        {payload && "mode_wavevector_rad_per_m" in payload && payload.mode_wavevector_rad_per_m ? (
+          <strong className="text-fm-primary">
+            {"nz" in payload ? `Volume · ${payload.nx} × ${payload.ny} × ${payload.nz}` :
+              showLayer3D ? "Single layer" : "XY · thickness average"}
+          </strong>
+        ) : <strong className="text-fm-primary">{view.label}</strong>}
         <span className="text-fm-secondary">
           Mode field ready · FFT revision {view.outputRevision}
           {payload && "amplitude" in payload && ` · XY · ${payload.component ?? "slice"}`}

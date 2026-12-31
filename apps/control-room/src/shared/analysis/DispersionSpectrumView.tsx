@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 
 import {
   useAnalyzeWorkspaceStore, useDerivedDatasetRegistry,
@@ -30,6 +30,9 @@ interface Props {
 /** Share the producer's fields with a linked Dispersion view without changing its tree selection. */
 export function DispersionSpectrumView({ output, producer, parent, linked, children, ...picker }: Props) {
   const kernel = useOptionalKernel();
+  const { outputKind, result } = output;
+  // Publishing a child updates the producer but preserves the leased map.
+  const spectrum = useMemo(() => ({ outputKind, result }), [outputKind, result]);
   const workspace = useAnalyzeWorkspaceStore(kernel?.analyzeWorkspace);
   const registry = useDerivedDatasetRegistry(kernel?.derivedDatasets);
   const [linkedView, setLinkedView] = useState<string | null>(null);
@@ -139,7 +142,7 @@ export function DispersionSpectrumView({ output, producer, parent, linked, child
         <div className="flex min-w-0 flex-col gap-fm-3">
           {children}
           <SpaceTimeSpectrum
-            output={output} {...picker}
+            output={spectrum} suspended={Boolean(profile)} {...picker}
             renderProfileAction={canExtract ? renderActions : undefined}
             onPickMode={canExtract ? (bin, bins) => void open(sampleAt(bin, bins), false) : undefined}
           />
