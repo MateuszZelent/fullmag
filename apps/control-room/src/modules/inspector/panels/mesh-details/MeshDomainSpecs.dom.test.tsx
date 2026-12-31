@@ -12,14 +12,18 @@ import {
   TestElement,
   TestEvent,
 } from "@/kernel/layout/simulationPreparationTestDom.test-support";
+import { readWorkspaceLocation } from "@/kernel/layout/workspaceLocation";
+import { workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
 import { buildFdmMeshPolicyNode } from "@/modules/explorer/builders/meshExplorerNodes";
 import { InspectorEditSessionProvider } from "@/modules/inspector/InspectorEditSession";
 import { normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
 import { MeshQualityStatisticsSpecView } from "./MeshQualityAndHistorySpecViews";
 import { resetPersistedInspectorModeTabs } from "../../template";
+import { InspectorHostProvider } from "../../template/InspectorHostContext";
 import { evaluateFemMeshReadinessGuide } from "../mesh-guide/femMeshReadinessGuide";
 
 const mocks = vi.hoisted(() => ({
+  sessionId: "session-mesh-test",
   objectPolicy: vi.fn(),
   currentObjectPolicy: null as { config: Record<string, unknown> | null; revision: number; object_id: string } | null,
   replaceObjectPolicy: vi.fn().mockResolvedValue({
@@ -167,7 +171,7 @@ vi.mock("@/kernel/resources/useSessionStatus", () => ({
   useSessionResourceIdentity: () => ({
     requestScopeEpoch: "1",
     sessionEpoch: "1",
-    sessionId: "session-mesh-test",
+    sessionId: mocks.sessionId,
   }),
   useSessionStatusSelector: (selector: (value: never) => unknown) =>
     selector({
@@ -546,6 +550,7 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
   beforeEach(() => {
     resetPersistedInspectorModeTabs();
     harness = mountWave5TestDom();
+    mocks.sessionId = "session-mesh-test";
     mocks.replaceObjectPolicy.mockClear();
     mocks.currentObjectPolicy = null;
     mocks.objectPolicy.mockReset();
@@ -662,6 +667,63 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
       (el) => el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Set Δ")),
     );
     expect(quickFixBtn).not.toBeNull();
+  });
+
+  it.each([
+    ["session-mesh-test", "mesh.root", 240],
+    ["session-mesh-test", "mesh.builds", 0],
+    ["other-session", "mesh.root", 0],
+  ] as const)("restores Mesh scroll after reload only for the same session and selection (%s, %s)", async (sessionId, kind, expected) => {
+    mocks.discretization = "fem";
+    const values = new Map<string, string>();
+    const sessionStorage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key),
+    };
+
+    const open = async (id: string, target: "mesh.root" | "mesh.builds") => {
+      mocks.sessionId = id;
+      const isRoot = target === "mesh.root";
+      const Panel = isRoot ? MeshRootInspectorSpecPanel : MeshBuildsInspectorSpecPanel;
+      const nodeId = isRoot ? "model:mesh" : "model:mesh:builds";
+      const title = isRoot ? "Mesh" : "Build History";
+      const location = new URL(`/session/${id}~mesh/3dview/nodes/${encodeURIComponent(nodeId)}`, window.location.href);
+      Object.assign(window, { location, sessionStorage });
+      const navigation = workspaceNavigation({});
+      const route = readWorkspaceLocation(location.pathname, location.search);
+      navigation.restore(id, route);
+      await act(async () => {
+        harness.root.render(
+          <InspectorEditSessionProvider>
+            <InspectorHostProvider value={{
+              descriptor: {
+                breadcrumbs: [], domain: "mesh", icon: "mesh", metadata: [], ownerId: target,
+                status: null, tabs: [], title, typeLabel: "Mesh",
+              },
+              scrollScopeKey: id, navigation, focusDisabled: false, onFocus: vi.fn(), onSelectBreadcrumb: vi.fn(), onToggleVisibility: vi.fn(),
+            }}>
+              <Panel selection={{ kind: target, nodeId, label: title, moduleSource: "explorer", objectId: null, ref: null }} />
+            </InspectorHostProvider>
+          </InspectorEditSessionProvider>,
+        );
+      });
+      const scroll = findElement(harness.container, el => el.dataset.slot === "inspector-scroll", "Inspector scroll area");
+      Object.assign(scroll, { clientHeight: 320, scrollHeight: 1200 });
+      await act(async () => navigation.finishExplorer(navigation.getSnapshot().restore!.id, route.explorer));
+      return scroll;
+    };
+
+    const before = await open("session-mesh-test", "mesh.root");
+    act(() => {
+      before.scrollTop = 240;
+      before.dispatchEvent(new TestEvent("scroll"));
+    });
+    harness.unmount();
+    harness = mountWave5TestDom();
+    const after = await open(sessionId, kind);
+    expect(after).not.toBe(before);
+    expect(after.scrollTop).toBe(expected);
   });
 
   it("restores Load Effective Defaults in FEM mesh.root and persists canonical ScriptBuilderMeshState keys", async () => {

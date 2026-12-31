@@ -41,6 +41,8 @@ import {
   useWorkspaceSessionMode,
 } from "@/kernel/layout/WorkspaceContentScope";
 import { WorkspaceRenderProfiler } from "@/kernel/performance/reactRenderProfiler";
+import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
+import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import { EMPTY_SELECTION, type Selection } from "@/kernel/selection/selectionTypes";
 import {
   selectionSnapshotEquals,
@@ -651,6 +653,7 @@ function SelectionInspectorOutlet({
 }) {
   const kernel = useKernel();
   const chrome = usePanelChromeControls();
+  const scrollScopeKey = sessionRequestScopeKey(useSessionResourceIdentity());
 
   useLayoutEffect(() => {
     publishInspectorTabs([]);
@@ -714,6 +717,7 @@ function SelectionInspectorOutlet({
     () => ({
       descriptor,
       navigation: workspaceNavigation(kernel),
+      scrollScopeKey: nonLiveMode || projectOnly ? null : scrollScopeKey,
       focusDisabled: projectOnly || nonLiveMode,
       onFocus: handleFocus,
       onSelectBreadcrumb: handleSelectBreadcrumb,
@@ -727,6 +731,7 @@ function SelectionInspectorOutlet({
       kernel,
       nonLiveMode,
       projectOnly,
+      scrollScopeKey,
     ],
   );
 

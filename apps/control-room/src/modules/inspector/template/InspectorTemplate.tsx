@@ -23,6 +23,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -98,6 +99,7 @@ import {
   sectionIsOpen,
   useInspectorLocation,
 } from "./useInspectorNavigation";
+import { useInspectorScrollRestoration } from "./useInspectorScrollRestoration";
 import {
   getRegisteredControllerApplyHooks,
   type InspectorConflictResolutionStrategy,
@@ -440,7 +442,7 @@ export function InspectorTemplate<TDraft>({
 
   const targetIdentity = `${selection.nodeId ?? selection.kind}:${spec.id}`;
   const prevTargetRef = useRef(targetIdentity);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (prevTargetRef.current === targetIdentity) return;
     prevTargetRef.current = targetIdentity;
     setScrolled(false);
@@ -476,6 +478,13 @@ export function InspectorTemplate<TDraft>({
     }
     return tabs[0]?.id;
   }, [controlledModeTabId, location, spec.modeTabs, uncontrolledTabId]);
+
+  useInspectorScrollRestoration(
+    scrollRef,
+    host?.scrollScopeKey && selection.nodeId && !toolNavigation && !restoring && !spec.modeTabsPending
+      ? JSON.stringify([host.scrollScopeKey, selection.nodeId, spec.id, currentModeTabId])
+      : null,
+  );
 
   useEffect(() => {
     if (!navigation || restoring || spec.modeTabsPending || !location?.tab || location.tab === currentModeTabId) return;
