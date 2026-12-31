@@ -50,12 +50,7 @@ import { FmrMapView } from "./FmrMapView";
 const PLAN_DEBOUNCE_MS = 150;
 
 function getFmrBands(plan: StudySweepDagPlanPreview | null | undefined) {
-  return (plan as (StudySweepDagPlanPreview & {
-    fmr_frequency_bands?: Array<{
-      start_index: number; end_index_exclusive: number; total_count: number;
-      first_hz: number; last_hz: number;
-    }>;
-  }) | null | undefined)?.fmr_frequency_bands ?? [];
+  return plan?.fmr_frequency_bands ?? [];
 }
 
 function parseNumericInput(raw: string): number {
@@ -151,7 +146,7 @@ export function StudySweepPoolSection({
     readonly message: string;
   } | null>(null);
   const [activeRun, setActiveRun] = useState<StudySweepDagRunResponse | null>(null);
-  const [actionBusy, setActionBusy] = useState<"pilot" | "launch" | "retry" | "cancel" | null>(null);
+  const [actionBusy, setActionBusy] = useState<"pilot" | "launch" | "retry" | "cancel" | "refresh" | null>(null);
 
   const availablePartitions: readonly MicroLabPoolPartition[] =
     catalog.partitions.length > 0
@@ -298,8 +293,25 @@ export function StudySweepPoolSection({
     activePoolStatus === "running" ||
     activePoolStatus === "paused";
   const fmrBands = getFmrBands(activeRun?.plan);
+  const activeRunFmr = fmrBands.length > 0;
+  const workers = activeRun?.pool.workers ?? [];
+  const fmrReleaseUnconfirmed = activeRunFmr && workers.some(worker => worker.status === "release_unconfirmed");
+  const fmrSubmissionUnconfirmed = activeRunFmr && workers.some(worker => worker.status === "submission_unconfirmed");
+  const fmrIntervention = fmrReleaseUnconfirmed || fmrSubmissionUnconfirmed;
+  const fmrCanRetryCancel = fmrReleaseUnconfirmed &&
+    workers.some(worker => worker.status === "release_unconfirmed" && worker.task_id != null);
+  const fmrWorkersClosed = workers.every(worker =>
+    worker.status === "released" || worker.status === "cancelled" ||
+    (worker.status === "failed" && worker.task_id == null));
+  const shards = activeRun?.pool.shards ?? [];
+  const fmrShardsClosed = Boolean(activeRun && shards.length === activeRun.pool.total_tasks) &&
+    shards.every(shard => shard.status === "completed" || shard.status === "failed" || shard.status === "cancelled");
+  const fmrMissingCount = activeRunFmr && activeRun
+    ? Math.max(0, activeRun.pool.total_tasks - activeRun.pool.completed_tasks) : 0;
+  const fmrDraining = activeRunFmr && (!fmrWorkersClosed || !fmrShardsClosed);
+  const shouldPoll = !fmrIntervention && (activeRunNonTerminal || fmrDraining);
   const mapResource = useStudySweepFmrMapResource(
-    fmrBands.length && (activeRun?.pool.completed_tasks ?? 0) > 0 ? activePoolId : null,
+    fmrBands.length && !fmrSubmissionUnconfirmed ? activePoolId : null,
     activeRun?.pool.completed_tasks ?? 0,
     activeRunLocal,
     engine.getStudySweepFmrMap,
@@ -329,7 +341,7 @@ export function StudySweepPoolSection({
   }, [sessionId, sweep.sweepNodeId, signedIn, getSweepRun]);
 
   useEffect(() => {
-    if (!activePoolId || !activeRunNonTerminal || typeof getSweepRun !== "function") return;
+    if (!activePoolId || !shouldPoll || typeof getSweepRun !== "function") return;
     const controller = new AbortController();
     let inFlight = false;
     const timer = window.setInterval(() => {
@@ -355,7 +367,7 @@ export function StudySweepPoolSection({
       window.clearInterval(timer);
       controller.abort();
     };
-  }, [activePoolId, activeRunNonTerminal, activeRunLocal, getSweepRun]);
+  }, [activePoolId, shouldPoll, activeRunLocal, getSweepRun]);
 
   const serverPlan =
     !validationProblem && serverPlanState?.key === planRequestKey
@@ -411,6 +423,7 @@ export function StudySweepPoolSection({
 
   async function handleLaunch(pilotOnly: boolean) {
     if (
+      fmrIntervention ||
       validationProblem ||
       !sessionId ||
       sweep.sceneRevision === null ||
@@ -452,8 +465,25 @@ export function StudySweepPoolSection({
     }
   }
 
+  async function handleRefreshStatus() {
+    if (!activePoolId || typeof getSweepRun !== "function") return;
+    setActionBusy("refresh");
+    try {
+      const next = await (activeRunLocal ? getSweepRun(activePoolId, undefined, true) : getSweepRun(activePoolId));
+      if (next) setActiveRun(next);
+      setPollError(null);
+    } catch (cause) {
+      setPollError(cause instanceof Error ? cause.message : "Could not refresh the sweep.");
+    } finally {
+      setActionBusy(null);
+    }
+  }
+
   async function handleRetryFailed() {
-    if (!activeRun || retryResourceProblem || typeof retrySweepCases !== "function") return;
+    if (!activeRun || retryResourceProblem || typeof retrySweepCases !== "function" ||
+        (activeRunFmr && (fmrIntervention || !fmrWorkersClosed || !fmrShardsClosed ||
+          !activeRun.pool.status || !["completed", "failed", "cancelled"].includes(activeRun.pool.status) ||
+          fmrMissingCount === 0))) return;
     setActionBusy("retry");
     try {
       const request = {
@@ -478,7 +508,8 @@ export function StudySweepPoolSection({
   }
 
   async function handleCancel() {
-    if (!activeRun || !activeRunNonTerminal || typeof engine.cancelStudySweepRun !== "function") return;
+    if (!activeRun || (!activeRunNonTerminal && !fmrCanRetryCancel) ||
+        typeof engine.cancelStudySweepRun !== "function") return;
     setActionBusy("cancel");
     try {
       const response = await (activeRunLocal
@@ -499,7 +530,8 @@ export function StudySweepPoolSection({
   }
 
   const busy = actionBusy !== null || Boolean(engine.busyAction);
-  const canLaunch = !busy && !validationProblem && !planError &&
+  const fmrPlanMismatch = Boolean(sweep.isFmrFieldMap && serverPlan && !getFmrBands(serverPlan).length);
+  const canLaunch = !busy && !fmrIntervention && !validationProblem && !planError && !fmrPlanMismatch &&
     (!sweep.isFmrFieldMap || Boolean(serverPlan)) && typeof launchSweep === "function";
   const activeRunFailedCount = activeRun?.pool.failed_tasks ?? 0;
   const activeRunTerminal =
@@ -507,6 +539,8 @@ export function StudySweepPoolSection({
     (activeRun.pool.status === "completed" ||
       activeRun.pool.status === "failed" ||
       activeRun.pool.status === "cancelled");
+  const retryCount = activeRunFmr ? fmrMissingCount : activeRunFailedCount;
+  const retryReady = activeRunTerminal && (!activeRunFmr || (fmrWorkersClosed && fmrShardsClosed && !fmrIntervention));
 
   return (
     <section
@@ -576,6 +610,9 @@ export function StudySweepPoolSection({
         </select>
       </label>
 
+      {fmrPlanMismatch && (
+        <p role="alert">The server did not produce FMR frequency bands. Check that the sweep contains Relax followed by a driven frequency response.</p>
+      )}
       {sweep.isFmrFieldMap && (
         <fieldset className="fm-ce__sweep-resources">
           <legend>FMR frequency bands</legend>
@@ -590,6 +627,9 @@ export function StudySweepPoolSection({
             <input type="number" min={1} max={2048} step={1} value={memoryGb || ""}
               onChange={event => setMemoryGb(parseNumericInput(event.target.value))} />
           </label>}
+          {(typeof effectiveMeshNodes !== "number" || !Number.isSafeInteger(effectiveMeshNodes) || effectiveMeshNodes < 1) && (
+            <p role="status">Mesh size is unknown. Automatic bands use the frequency limit only, without a memory estimate. Enter the node count or publish a current mesh to apply the memory budget.</p>
+          )}
           {effectiveMeshNodes && Number.isSafeInteger(effectiveMeshNodes) && effectiveMeshNodes > 0 && (
             <p>Approximate uncompressed magnetization arrays for all visits, assuming three float64 values per node
               {" · "}{(24 * effectiveMeshNodes * sweep.totalCases / 1024 ** 3).toFixed(2)} GiB.</p>
@@ -786,6 +826,11 @@ export function StudySweepPoolSection({
                 <p>FMR map directory (relative to output) · <code>{activeRun.fmr_map_directory}</code></p>
               )}
               {pollError && <p role="alert">{pollError}</p>}
+              {fmrReleaseUnconfirmed && <p role="alert">Worker release is unconfirmed. Retry cancellation to confirm release before retrying shards.</p>}
+              {fmrSubmissionUnconfirmed && <p role="alert">Worker submission is unconfirmed. Reconcile the task with the queue before retrying.</p>}
+              {activeRunFmr && !fmrIntervention && activeRunTerminal && fmrDraining && (
+                <p role="status">Waiting for shards and workers to finish stopping.</p>
+              )}
               {mapResource.error && <p role="alert">FMR map unavailable · {mapResource.error.message}</p>}
               {mapResource.data && <FmrMapView map={mapResource.data} />}
               {activeRun.pilot_sizing && (
@@ -812,16 +857,22 @@ export function StudySweepPoolSection({
                 </div>
               )}
               <div className="fm-ce__line">
-                {activeRunNonTerminal && (
+                {((activeRunNonTerminal && !fmrSubmissionUnconfirmed) || fmrCanRetryCancel) && (
                   <Button disabled={busy} onClick={() => void handleCancel()} size="sm" type="button" variant="secondary">
-                    {actionBusy === "cancel" ? "Cancelling…" : "Cancel pool"}
+                    {actionBusy === "cancel" ? "Cancelling…" : fmrCanRetryCancel ? "Retry cancellation" : "Cancel pool"}
                   </Button>
                 )}
-                {activeRunFailedCount > 0 && (
+                {fmrIntervention && (
+                  <Button disabled={busy || typeof getSweepRun !== "function"} onClick={() => void handleRefreshStatus()}
+                    size="sm" type="button" variant="secondary">
+                    Refresh status
+                  </Button>
+                )}
+                {retryCount > 0 && !fmrSubmissionUnconfirmed && (
                   <Button
                     disabled={
                       busy ||
-                      !activeRunTerminal ||
+                      !retryReady ||
                       Boolean(retryResourceProblem) ||
                       typeof retrySweepCases !== "function"
                     }
@@ -833,7 +884,7 @@ export function StudySweepPoolSection({
                     <RotateCcw size={13} aria-hidden="true" data-icon="inline-start" />
                     {actionBusy === "retry"
                       ? "Retrying…"
-                      : `Retry Failed Cases (${activeRunFailedCount})`}
+                      : activeRunFmr ? `Retry missing shards (${retryCount})` : `Retry Failed Cases (${retryCount})`}
                   </Button>
                 )}
                 {!activeRunLocal && <Button onClick={onOpenMicroLab} size="sm" type="button" variant="ghost">

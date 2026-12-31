@@ -104,10 +104,13 @@ export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_DETAIL_PATH = openApiV2Path(
   "/v2/platform/microlab/study-sweeps/runs/{pool_id}",
 );
 
-export const PLATFORM_MICROLAB_STUDY_SWEEPS_FMR_MAP_PATH =
-  "/v2/platform/microlab/study-sweeps/runs/{pool_id}/fmr-map" as const;
-export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_CANCEL_PATH =
-  "/v2/platform/microlab/study-sweeps/runs/{pool_id}/cancel" as const;
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_FMR_MAP_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/runs/{pool_id}/fmr-map",
+);
+
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_CANCEL_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/runs/{pool_id}/cancel",
+);
 
 export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_RETRY_PATH = openApiV2Path(
   "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry",

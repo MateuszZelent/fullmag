@@ -2212,11 +2212,7 @@ export interface MicroLabPoolDetail extends MicroLabPoolSummary {
 
 export type SweepStatePolicyKind = components["schemas"]["SweepStatePolicyKind"];
 export type SweepInvalidationScope = components["schemas"]["SweepInvalidationScope"];
-export type SubmitStudySweepDagRequest = components["schemas"]["SubmitStudySweepDagRequest"] & {
-  local?: boolean;
-  fmr_mesh_nodes?: number;
-  fmr_max_band_size?: number;
-};
+export type SubmitStudySweepDagRequest = components["schemas"]["SubmitStudySweepDagRequest"];
 export type StudySweepDagPlanPreview = components["schemas"]["StudySweepDagPlanPreview"];
 export type PilotSizingEstimate = components["schemas"]["PilotSizingEstimate"];
 export type RetryStudySweepCasesRequest = components["schemas"]["RetryStudySweepCasesRequest"];
@@ -2225,7 +2221,6 @@ export type StudySweepDagRunResponse = Omit<
   "pool"
 > & {
   readonly pool: MicroLabPoolDetail;
-  readonly fmr_map_directory?: string | null;
 };
 
 export type EngineTarget = "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";

@@ -43,6 +43,14 @@ describe("FMR map view", () => {
       expect(host.textContent).toContain("verified · 2.000 W/m³");
       expect(host.textContent).toContain("Frequency cut at selected field");
       expect(host.textContent).toContain("Field cut at selected frequency");
+      expect(host.textContent).toContain("Power density (W/m³) · Frequency (GHz)");
+      expect(host.textContent).toContain("Power density (W/m³) · μ₀H (mT)");
+      const charts = host.querySelectorAll("figure");
+      expect(charts).toHaveLength(2);
+      for (const chart of charts) {
+        expect(chart.textContent).toContain("5.000");
+        expect(chart.textContent).toContain("2.000");
+      }
       const sliders = host.querySelectorAll<HTMLInputElement>('input[type="range"]');
       expect(sliders).toHaveLength(2);
       const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;

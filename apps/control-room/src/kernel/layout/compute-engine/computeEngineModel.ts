@@ -662,12 +662,8 @@ function flattenEnabledComputeStages(
       const rawKind = node.entry.stageKind ?? "";
       const normalized = normalizeStageKindForUi(rawKind);
       if (!normalized || PIPELINE_CONFIG_KIND_SET.has(normalized)) continue;
-      const rawId =
-        typeof node.entry.payload.id === "string"
-          ? node.entry.payload.id
-          : typeof node.entry.queueId === "string"
-            ? node.entry.queueId
-            : `stage-${node.entryIndex}`;
+      const rawId = node.entry.queueId ??
+        (typeof node.entry.payload.id === "string" ? node.entry.payload.id : `stage-${node.entryIndex}`);
       out.push({ stageId: rawId, stageKind: normalized, payload: node.entry.payload });
     } else if (node.nodeKind === "group" && node.enabled) {
       out.push(...flattenEnabledComputeStages(node.children));
@@ -696,6 +692,15 @@ export function extractActiveSweepLoopFromScene(scene: unknown, sweepId?: string
     sweep.state_policy.kind === "pipelined_continuation"
       ? sweep.state_policy.sequential_prefix_until_stage_id
       : null;
+  // The FMR executor accepts direct primitive SetField inputs and exactly Relax -> RF.
+  const hasDirectFmrStages = sweep.children.every(node => {
+    if (node.nodeKind !== "stage" || node.entry.stageKind?.startsWith("macro:")) return false;
+    if (!node.entry.enabled) return true;
+    const kind = normalizeStageKindForUi(node.entry.stageKind ?? "");
+    return kind === "set_field" || kind === "relax" || kind === "frequency_response";
+  }) && computeStages.length === 2 &&
+    computeStages[0]?.stageKind === "relax" && computeStages[1]?.stageKind === "frequency_response" &&
+    computeStages[0]?.stageId === sequentialPrefixUntilStageId;
 
   let hasStatelessDownstreamStage = false;
   if (sweep.state_policy.kind === "pipelined_continuation") {
@@ -731,11 +736,11 @@ export function extractActiveSweepLoopFromScene(scene: unknown, sweepId?: string
     axesSummary: axesSummary || "1 axis",
     sceneRevision: extractSceneRevision(scene),
     isFmrFieldMap: sweep.state_policy.kind === "pipelined_continuation" &&
-      sweep.axes.length === 1 && sweep.axes[0].si_unit === "A/m" && atKZero &&
+      sweep.axes.length === 1 && sweep.axes[0].si_unit === "A/m" &&
+      /^interactions\.zeeman\.field_a_per_m\[[012]\]$/.test(sweep.axes[0].target_path) &&
+      atKZero && hasDirectFmrStages &&
       response?.frequency_equilibrium_source === "relax" &&
-      response?.frequency_observable === "absorbed_power_density" &&
-      computeStages.some(stage => stage.stageKind === "relax") &&
-      computeStages.some(stage => stage.stageKind === "frequency_response"),
+      response?.frequency_observable === "absorbed_power_density",
   };
 }
 

@@ -2867,6 +2867,7 @@ ScratchSessionStatusResource = TypedDict(
     {
         'effective_execution': 'SessionExecutionResource',
         'fallback': 'Optional[str]',
+        'portable_fem_relax_handoff_ready': 'Optional[bool]',
         'requested_execution': 'SessionExecutionResource',
     },
     total=False,

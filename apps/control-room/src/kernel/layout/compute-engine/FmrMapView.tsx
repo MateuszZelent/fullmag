@@ -7,36 +7,56 @@ const MU0 = 4 * Math.PI * 1e-7;
 const fieldMt = (value: number) => value * MU0 * 1000;
 const format = (value: number) => Number.isFinite(value) ? value.toPrecision(4) : "—";
 
-function slicePath(values: number[], mask: number[]): string {
-  let min = Infinity;
-  let max = -Infinity;
-  for (let i = 0; i < values.length; i++) {
-    if (mask[i] !== 1) continue;
-    min = Math.min(min, values[i]);
-    max = Math.max(max, values[i]);
-  }
-  if (!Number.isFinite(min)) return "";
+interface PowerRange { min: number; max: number }
+
+function slicePath(
+  values: number[], mask: number[], coordinates: number[],
+  xMin: number, xMax: number, power: PowerRange,
+): string {
+  if (!Number.isFinite(power.min) || !Number.isFinite(power.max)) return "";
   let path = "";
   let connected = false;
   const stride = Math.max(1, Math.ceil(values.length / 1500));
   for (let i = 0; i < values.length; i++) {
     if (mask[i] !== 1) { connected = false; continue; }
     if (i % stride !== 0 && i < values.length - 1) continue;
-    const x = 4 + 292 * i / Math.max(1, values.length - 1);
-    const y = max > min ? 52 - 48 * (values[i] - min) / (max - min) : 28;
+    const x = xMax > xMin ? 74 + 350 * (coordinates[i] - xMin) / (xMax - xMin) : 249;
+    const y = power.max > power.min
+      ? 85 - 72 * (values[i] - power.min) / (power.max - power.min) : 49;
     path += `${connected ? "L" : "M"}${x.toFixed(2)},${y.toFixed(2)}${connected ? "" : "h0.01"} `;
     connected = true;
   }
   return path;
 }
 
-function SliceChart({ label, values, mask }: { label: string; values: number[]; mask: number[] }) {
+function SliceChart({ label, xLabel, coordinates, values, mask, power }: {
+  label: string; xLabel: string; coordinates: number[];
+  values: number[]; mask: number[]; power: PowerRange;
+}) {
+  let xMin = Infinity;
+  let xMax = -Infinity;
+  for (const x of coordinates) {
+    xMin = Math.min(xMin, x);
+    xMax = Math.max(xMax, x);
+  }
+  const hasPower = Number.isFinite(power.min) && Number.isFinite(power.max);
   return (
     <figure style={{ margin: "8px 0" }}>
-      <figcaption>{label}</figcaption>
-      <svg viewBox="0 0 300 58" role="img" aria-label={label} style={{ width: "100%", height: 58 }}>
-        <path d="M4 4 V52 H296" fill="none" stroke="currentColor" opacity=".35" />
-        <path d={slicePath(values, mask)} fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+      <figcaption>{label} · Power density (W/m³) · {xLabel}</figcaption>
+      <svg viewBox="0 0 440 108" role="img" aria-label={`${label}: power density in W/m³ versus ${xLabel}`}
+        style={{ width: "100%", height: "auto", display: "block" }}>
+        <path d="M74 13 V85 H424" fill="none" stroke="currentColor" opacity=".45" />
+        {hasPower && <>
+          <text x="69" y={power.max === power.min ? 53 : 17} textAnchor="end" fontSize="11" fill="currentColor">{format(power.max)}</text>
+          {power.max !== power.min &&
+            <text x="69" y="89" textAnchor="end" fontSize="11" fill="currentColor">{format(power.min)}</text>}
+        </>}
+        {xMax > xMin ? <>
+          <text x="74" y="101" textAnchor="start" fontSize="11" fill="currentColor">{format(xMin)}</text>
+          <text x="424" y="101" textAnchor="end" fontSize="11" fill="currentColor">{format(xMax)}</text>
+        </> : <text x="249" y="101" textAnchor="middle" fontSize="11" fill="currentColor">{format(xMin)}</text>}
+        <path d={slicePath(values, mask, coordinates, xMin, xMax, power)} fill="none"
+          stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
       </svg>
     </figure>
   );
@@ -130,8 +150,12 @@ export function FmrMapView({ map }: { map: DecodedFmrMap }) {
           onChange={event => setSelected({ row, col: Number(event.target.value) })} />
       </label>
       <p role="status">{sampleState} · {map.mask[index] === 1 ? format(map.powerDensity[index]) + " W/m³" : "no verified sample"}</p>
-      <SliceChart label="Frequency cut at selected field" values={horizontal} mask={horizontalMask} />
-      <SliceChart label="Field cut at selected frequency" values={vertical} mask={verticalMask} />
+      <SliceChart label="Frequency cut at selected field" xLabel="Frequency (GHz)"
+        coordinates={Array.from(map.frequencyHz, hz => hz / 1e9)}
+        values={horizontal} mask={horizontalMask} power={range} />
+      <SliceChart label="Field cut at selected frequency" xLabel="μ₀H (mT)"
+        coordinates={Array.from(map.fieldApm, fieldMt)}
+        values={vertical} mask={verticalMask} power={range} />
       {rows > 1 && <p>Δp/Δ(μ₀H) · visits {first + 1}–{first + 2} · {format(slope)} W/(m³·T)</p>}
     </section>
   );
