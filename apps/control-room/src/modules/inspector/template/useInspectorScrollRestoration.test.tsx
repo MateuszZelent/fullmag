@@ -5,9 +5,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { useInspectorScrollRestoration } from "./useInspectorScrollRestoration";
 
-function Panel() {
+function Panel({ target = "mesh" }: { target?: string }) {
   const ref = useRef<HTMLDivElement>(null);
-  useInspectorScrollRestoration(ref, "mesh");
+  useInspectorScrollRestoration(ref, target);
   return <div ref={ref}><div /></div>;
 }
 
@@ -69,6 +69,22 @@ it.each([false, true])("waits for lazy content unless the user scrolls first (us
   panel.scrollTop = 100;
   resize();
   expect(panel.scrollTop).toBe(100);
+});
+
+it("does not carry a scroll offset into a different session or tab on the same DOM node", () => {
+  const show = (target: string) => {
+    act(() => root.render(<Panel target={target} />));
+    return container.firstElementChild!;
+  };
+  const panel = show("session-a/mesh/build");
+  panel.scrollTop = 500;
+  expect(show("session-b/mesh/build")).toBe(panel);
+  expect(panel.scrollTop).toBe(0);
+  panel.scrollTop = 230;
+  expect(show("session-b/mesh/history")).toBe(panel);
+  expect(panel.scrollTop).toBe(0);
+  panel.scrollTop = 75;
+  expect(show("session-b/mesh/history").scrollTop).toBe(75);
 });
 
 it("keeps the Inspector usable when the browser blocks storage", () => {

@@ -47,8 +47,9 @@ export function useInspectorScrollRestoration(
         node.addEventListener("pointerdown", stop);
         node.addEventListener("keydown", stop);
       }
-      restore();
     }
+    // A session or mode change can reuse the same scroller. Apply zero on a cache miss too.
+    restore();
 
     const save = () => {
       // A StrictMode remount or a second F5 can happen while the body is

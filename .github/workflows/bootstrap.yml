@@ -345,6 +345,13 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify Inspector scroll and bottom dock restoration
+        run: >-
+          pnpm --dir apps/control-room exec vitest run
+          src/kernel/layout/LayoutController.test.ts
+          src/modules/footer/FooterModule.route.test.tsx
+          src/modules/inspector/template/useInspectorScrollRestoration.test.tsx
+
       - name: Verify absorbing boundary inspector editing
         run: >-
           pnpm --dir apps/control-room exec vitest run
