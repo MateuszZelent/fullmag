@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 
 import fullmag as fm
+from fullmag.model.texture_monitor import TextureMonitorConfig, TextureSupportSpec
 
 
 VALID_CASES = ("W0", "W1", "W2", "W3", "W4", "W5")
@@ -149,6 +150,18 @@ study.runtime_metadata(
             [0.5 * LENGTH_M - ABSORBER_M, 0.5 * LENGTH_M],
         ],
     },
+)
+
+# The monitor writes live tracks; saved magnetization remains available for replay.
+study.monitors.add_textures(
+    monitor_id="waveguide_controls-textures",
+    name="waveguide_controls_textures",
+    stage_id="propagate",
+    support=TextureSupportSpec(plane="xy", slice_mode="midplane", object_id="waveguide"),
+    every_s=PROBE_SAMPLE_DT_S,
+    storage="tracks",
+    config=TextureMonitorConfig(texture_family="auto", max_cores=8),
+    analysis_device="cpu",
 )
 
 study.stages.add_relax(

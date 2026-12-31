@@ -313,6 +313,8 @@ pub(crate) struct LiveSessionContext {
     pub finished_run_preview: Arc<RwLock<Option<crate::run_result_preview::FinishedRun>>>,
     /// Per-session live Magnetic Textures monitors, subscriptions, and frame snapshots.
     pub live_textures: Arc<crate::analysis::texture_jobs::LiveSessionTexturesStore>,
+    /// Session-owned analysis jobs, verified results, cache and reports.
+    pub texture_jobs: Arc<crate::analysis::texture_jobs::TextureJobSupervisor>,
 }
 
 impl LiveSessionContext {
@@ -399,6 +401,7 @@ impl LiveSessionContext {
             scene_draft: Arc::new(Mutex::new(Default::default())),
             finished_run_preview: Arc::new(RwLock::new(None)),
             live_textures: Arc::new(Default::default()),
+            texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
         }
     }
 
@@ -475,8 +478,8 @@ pub(crate) struct AppState {
     pub feature_flags: crate::feature_flags::FeatureFlags,
     /// P4: binary projection/slice cache decoupled from the session snapshot lock.
     pub quantity_data_plane: Arc<crate::quantity_data_plane::QuantityDataPlaneStore>,
-    /// Supervised Magnetic Textures batch/spectroscopy job runner, SHA-256 result cache, and PPTX report store.
-    pub texture_jobs: Arc<crate::analysis::texture_jobs::TextureJobSupervisor>,
+    /// One cancellable CPU analysis worker per API, independent of any live session.
+    pub fdm_bloch_jobs: Arc<crate::analysis::fdm_bloch::FdmBlochJobs>,
     /// Concurrent live session registry keyed by `session_id`.
     /// Only locked synchronously to clone an `Arc<LiveSessionContext>` or insert/remove; never held across `.await`.
     pub live_sessions: Arc<std::sync::RwLock<HashMap<String, Arc<LiveSessionContext>>>>,
@@ -3295,6 +3298,7 @@ mod tests {
                 order: None,
                 periodic_pair_ids: Vec::new(),
                 build_requested: None,
+                source: None,
                 domain_mesh_mode: None,
                 domain_mesh_source: None,
                 domain_region_markers: None,
@@ -3351,6 +3355,7 @@ mod tests {
             field_drives: Vec::new(),
             mask_field_drives: Vec::new(),
             planar_monitors: Vec::new(),
+            texture_monitors: Vec::new(),
             current_modules: Vec::new(),
             current_transports: Vec::new(),
             spin_transports: Vec::new(),

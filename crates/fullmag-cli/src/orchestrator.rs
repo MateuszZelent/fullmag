@@ -3130,6 +3130,9 @@ fn qualify_scripted_frequency_response_input(
 }
 
 fn needs_modal_relaxation_certificate(fem: &fullmag_ir::FemPlanIR, next_is_driven_rf: bool) -> bool {
+    if fem.has_demag_refresh_interval() {
+        return false;
+    }
     // Mapped RF consumes the full coefficient layout and performs its own
     // fresh stationarity measurement. Do not waive any eigen handoff.
     if fem.is_p2_magnetization() || (fem.mesh.quadratic_geometry.is_some() && next_is_driven_rf) {
@@ -3508,7 +3511,11 @@ fn accepted_relax_handoff_for_eigen_stage(
         return Ok(None);
     }
     prepared_handoff.cloned().map(Some).ok_or_else(|| {
-        anyhow!("relax-to-eigen continuation is missing the accepted Relax handoff v3")
+        anyhow!(
+            "relax-to-eigen continuation is missing the accepted Relax handoff v3. \
+             Check the preceding relaxation for equilibrium/certification_unavailable.v1.json. \
+             If it used a held demagnetizing field, repeat it with demag_interval_s=None."
+        )
     })
 }
 
@@ -21765,6 +21772,32 @@ mod tests {
     }
 
     #[test]
+    fn held_demag_keeps_the_result_without_a_modal_handoff() {
+        let (relax, _) = mapped_p1_relax_rf_fixture();
+        let BackendPlanIR::Fem(mut fem) = relax.backend_plan else {
+            unreachable!()
+        };
+        fem.mesh.quadratic_geometry = None;
+        fem.relaxation.as_mut().unwrap().algorithm =
+            fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped;
+        fem.enable_demag = true;
+        fem.field_refresh = Some(fullmag_ir::FieldRefreshPolicyIR {
+            demag_interval_s: None,
+        });
+        assert!(super::needs_modal_relaxation_certificate(&fem, false));
+
+        fem.field_refresh.as_mut().unwrap().demag_interval_s = Some(5e-12);
+        let reason =
+            fullmag_runner::validate_fem_relaxation_producer_source_scope(&fem).unwrap_err();
+        assert!(reason.message.contains("demag_interval_s"));
+        assert!(!super::needs_modal_relaxation_certificate(&fem, false));
+        assert!(!super::needs_modal_relaxation_certificate(&fem, true));
+
+        fem.enable_demag = false;
+        assert!(super::needs_modal_relaxation_certificate(&fem, false));
+    }
+
+    #[test]
     fn mapped_p1_dg0_with_unavailable_modal_certificate_cannot_feed_eigenmodes() {
         let (relax, _) = mapped_p1_relax_rf_fixture();
         let BackendPlanIR::Fem(mut fem) = relax.backend_plan else { unreachable!() };
@@ -23137,6 +23170,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("missing the accepted Relax handoff v3"));
+        assert!(error.to_string().contains("demag_interval_s=None"));
 
         let mut continuation_magnetization = Some(m0.clone());
         let mut continuation_source = Some(continuation_source_from_backend_plan(&source_backend));

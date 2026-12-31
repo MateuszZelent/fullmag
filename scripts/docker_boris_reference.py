@@ -1,6 +1,7 @@
 """Optional BORIS CPU producer in the existing backend; no benchmark admission."""
 from __future__ import annotations
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -26,6 +27,24 @@ def require(ok,message):
 
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def publish_pointer(attempt, value):
+    """Keep ambiguous or interrupted submissions for manual reconciliation."""
+    require(re.fullmatch(r"[a-f0-9]{32}", attempt) and CONTROL.resolve(strict=True) == CONTROL,
+            "unexpected pointer ownership")
+    raw = (json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))+"\n").encode()
+    path = CONTROL/(attempt+".json")
+    with path.open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if os.name == "posix":
+        directory = os.open(CONTROL, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def stage_runner(deadline,maximum_log_bytes,receipt):
@@ -143,6 +162,9 @@ def produce(admission,admission_raw,backend,boris,common,supplier):
     attempt=admission["attempt_id"];root=BUILD/"external-reference-boris"/attempt;prefix=Path(admission["prefix_root"])
     with backend._runtime_build_lock(BUILD):
         backend._assert_no_links(root,"BORIS build attempt")
+        pointer = CONTROL/(attempt+".json")
+        backend._assert_no_links(pointer, "BORIS control pointer")
+        require(not pointer.exists(), "BORIS control pointer already exists")
         require(root.is_dir() and set(p.name for p in root.iterdir())=={"prefix"},"attempt is not fresh copied payload")
         package,package_raw,_=backend._validated_package(PACKAGE,"current Fullmag package",exclude_development_control=True)
         require(sha(package_raw)==admission["package_receipt_sha256"],"Fullmag package changed")
@@ -187,10 +209,10 @@ def produce(admission,admission_raw,backend,boris,common,supplier):
                 else:os.environ[key]=value
             backend._write_json(root/"build-receipt.json",receipt,"BORIS volume producer receipt")
             backend._assert_no_links(CONTROL,"BORIS control root");CONTROL.mkdir(parents=True,exist_ok=True)
-            backend._write_json(CONTROL/(attempt+".json"),dict(schema="fullmag.boris.volume-build-pointer.v2",
+            publish_pointer(attempt,dict(schema="fullmag.boris.volume-build-pointer.v2",
                 compose_project=admission["compose_project"],state=receipt["state"],build_root=str(root),
                 build_receipt_sha256=boris.digest(root/"build-receipt.json"),benchmark_executed=False,
-                physics_qualified=False),"BORIS volume receipt pointer")
+                physics_qualified=False))
         return root/"build-receipt.json"
 
 

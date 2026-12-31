@@ -12,6 +12,7 @@ from pathlib import Path
 import stat
 import tempfile
 
+from docker_build_control import MAX_ACTIVATION_ATTEMPTS
 from docker_activation_history_policy import (
     ATTEMPT, SCHEMA, SHA, HistoryError, MAX_ATTEMPT_BYTES, MAX_DOCUMENT_BYTES,
     MAX_HISTORY_ATTEMPTS, MAX_HISTORY_BYTES, MAX_LOG_BYTES,
@@ -188,7 +189,7 @@ def make_plan(root, candidates, *, identity, external_evidence_sha256, protected
         roots, {value["run_id"]: value["attempt"] for value in candidates if value.get("run_id") is not None})
     live = _entries(root / "activation/attempts")
     archived = _entries(root / "activation/history-v1")
-    if len(live) > 64 or set(live) & set(archived):
+    if len(live) > MAX_ACTIVATION_ATTEMPTS or set(live) & set(archived):
         raise HistoryError("Live/history pool identity is inconsistent")
     seen = set()
     for value in candidates:
@@ -294,7 +295,7 @@ def apply_plan(root, plan, *, expected_plan_sha256, fresh_external_evidence, che
         archived = set(_entries(root / "activation/history-v1"))
         candidates = {value["attempt"]: value for value in plan["candidates"]}
         completed = archived - set(plan["archived_attempts"])
-        if (live & archived or not completed.issubset(candidates)
+        if (len(live) > MAX_ACTIVATION_ATTEMPTS or live & archived or not completed.issubset(candidates)
                 or live != set(plan["live_attempts"]) - completed
                 or archived != set(plan["archived_attempts"]) | completed):
             raise HistoryError("History pool changed since preview")

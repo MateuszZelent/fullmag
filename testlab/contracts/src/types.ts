@@ -2719,6 +2719,11 @@ export interface SharedCacheVolumeStatus {
   readonly max_entries?: number | null;
 }
 
+// Backward-compatible display defaults for the launcher artifact index.
+// They do not limit group packages or authorize any TestLab eviction.
+export const DEFAULT_ARTIFACT_INDEX_ENTRIES = 8;
+export const DEFAULT_ARTIFACT_INDEX_BYTES = 64 * 1024 ** 3;
+
 export type PostBuildCleanupStatus = "succeeded" | "partial" | "deferred_busy" | "failed";
 
 export interface PostBuildCleanupReport {

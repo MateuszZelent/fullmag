@@ -1,6 +1,11 @@
+import type { QuadraticGeometry } from "@/kernel/api/codecs/types";
+import { quadraticQuery, type Interval } from "./quadraticMeshSection";
+
+type Query = ReturnType<typeof quadraticQuery> | undefined;
 export type SectionInput = {
   nodes: Uint32Array;
-  positions: Float32Array;
+  positions: Float32Array | Float64Array;
+  quadraticGeometry?: QuadraticGeometry;
   types?: Uint32Array;
   markers?: Uint32Array;
   probe?: Probe;
@@ -30,6 +35,22 @@ export function sectionMesh(input: SectionInput, limit = 100_000): MeshSection {
       ![0,1,2].includes(axis) || !Number.isFinite(offset)) {
     throw new Error("Expected complete tetrahedral topology and a finite plane.");
   }
+  const query = input.quadraticGeometry && quadraticQuery(input,input.quadraticGeometry);
+  const cut: MeshSection = query ? query.slice(axis,offset,limit) : linearSlice(input,count,limit);
+  if (input.probe) {
+    try {
+      const { start, end, scan } = input.probe;
+      cut.runs = measure(input,start,end,query);
+      if (scan) cut.minimum = minimumChord(input,start,end,scan,cut.runs,query);
+    } catch (error) {
+      cut.probeError = error instanceof Error ? error.message : "Probe failed.";
+    }
+  }
+  return cut;
+}
+
+function linearSlice(input:SectionInput, count:number, limit:number): MeshSection {
+  const { axis, offset, nodes, positions, types, offsets } = input;
   const lines: number[] = [];
   let cells = 0;
   const u = (axis+1)%3, v = (axis+2)%3;
@@ -76,26 +97,20 @@ export function sectionMesh(input: SectionInput, limit = 100_000): MeshSection {
       }
     }
   }
-  const cut: MeshSection = { lines: Float32Array.from(lines), cells };
-  if (input.probe) {
-    try {
-      const { start, end, scan } = input.probe;
-      cut.runs = lineProbe(input, start, end);
-      if (scan) cut.minimum = minimumChord(input, start, end, scan, cut.runs);
-    } catch (error) {
-      cut.probeError = error instanceof Error ? error.message : "Probe failed.";
-    }
-  }
-  return cut;
+  return { lines: Float32Array.from(lines), cells };
 }
 
 function triple(a: number[], b: number[], c: number[]) {
   return a[0]*(b[1]*c[2]-b[2]*c[1]) + a[1]*(b[2]*c[0]-b[0]*c[2]) + a[2]*(b[0]*c[1]-b[1]*c[0]);
 }
 
-/** Intersect the nonnegative barycentric half-spaces of each Tet4 along a segment. */
+/** Measure material intervals on the geometry stored in the mesh. */
 export function lineProbe(input: SectionInput, start: number[], end: number[]): Run[] {
-  const { nodes, positions, types, markers } = input;
+  return measure(input,start,end,input.quadraticGeometry && quadraticQuery(input,input.quadraticGeometry));
+}
+
+function measure(input:SectionInput, start:number[], end:number[], query:Query): Run[] {
+  const { nodes, types, markers } = input;
   if (!markers || markers.length * 4 !== nodes.length || types?.some(t => t !== 1)) {
     throw new Error("Probe requires complete Tet4 material markers.");
   }
@@ -104,7 +119,14 @@ export function lineProbe(input: SectionInput, start: number[], end: number[]): 
   if (start.length !== 3 || end.length !== 3 || !Number.isFinite(length) || !length) {
     throw new Error("Probe endpoints must be finite and distinct.");
   }
-  const intervals: { lo: number; hi: number; marker: number }[] = [];
+  const intervals = query ? query.probe(start,end,markers) : linearIntervals(input,start,end,markers);
+  return mergeIntervals(intervals,length);
+}
+
+/** Intersect the nonnegative barycentric half-spaces of each Tet4 along a segment. */
+function linearIntervals(input:SectionInput, start:number[], end:number[], markers:Uint32Array) {
+  const { nodes, positions } = input;
+  const intervals: Interval[] = [];
   const min = start.map((v,k) => Math.min(v,end[k]));
   const max = start.map((v,k) => Math.max(v,end[k]));
   const eps = 1e-10;
@@ -132,18 +154,28 @@ export function lineProbe(input: SectionInput, start: number[], end: number[]): 
       } else if (delta > 0) lo=Math.max(lo,-p[j]/delta);
       else hi=Math.min(hi,-p[j]/delta);
     }
-    if (hi-lo > eps) intervals.push({ lo,hi,marker:markers[i/4] });
+    if (hi-lo > eps) intervals.push({ lo,hi,marker:markers[i/4],parent:i/4 });
     if (intervals.length > 100_000) throw new Error("Probe exceeds 100,000 intersections. Shorten it.");
   }
+  return intervals;
+}
+
+function mergeIntervals(intervals:Interval[], length:number) {
+  const eps = 1e-10;
+  const parents = new Set<number>();
   const runs: Run[] = [];
   let cursor = 0;
-  for (const { lo,hi,marker } of intervals.sort((a,b) => a.lo-b.lo)) {
+  for (const { lo,hi,marker,parent } of intervals.sort((a,b) => a.lo-b.lo)) {
     if (lo < cursor-eps) throw new Error("Probe ambiguous on a shared face. Offset it slightly.");
     if (lo > cursor+eps) runs.push({ marker:null, length:(lo-cursor)*length, cells:0 });
-    if (runs.at(-1)?.marker !== marker) runs.push({ marker, length:0, cells:0 });
+    if (runs.at(-1)?.marker !== marker) {
+      runs.push({ marker, length:0, cells:0 });
+      parents.clear();
+    }
+    parents.add(parent);
     const run = runs[runs.length-1];
     run.length += (hi-lo)*length;
-    run.cells++;
+    run.cells = parents.size;
     cursor = hi;
   }
   if (cursor < 1-eps) runs.push({marker:null,length:(1-cursor)*length,cells:0});
@@ -152,7 +184,7 @@ export function lineProbe(input: SectionInput, start: number[], end: number[]): 
 
 /** The endpoints clip the first and last runs, so neither measures a full chord. */
 function minimumChord(input: SectionInput, start: number[], end: number[],
-                      scan: NonNullable<Probe["scan"]>, middle: Run[]): ChordScan {
+                      scan: NonNullable<Probe["scan"]>, middle: Run[], query:Query): ChordScan {
   const { axis, span, count, marker } = scan;
   if (![0,1,2].includes(axis) || !Number.isInteger(count) || count < 3 || count > 33 || count % 2 !== 1 ||
       !Number.isSafeInteger(marker) || marker < 0 || !Number.isFinite(span) || span <= 0) {
@@ -169,7 +201,7 @@ function minimumChord(input: SectionInput, start: number[], end: number[],
     const a = [...start], b = [...end];
     a[axis] += offset;
     b[axis] += offset;
-    const runs = offset === 0 ? middle : lineProbe(input, a, b);
+    const runs = offset === 0 ? middle : measure(input, a, b, query);
     const point = (s: number) => a.map((v,j) => v+vector[j]*(s/length));
     let cursor = 0, measured = false;
     for (const [i, run] of runs.entries()) {

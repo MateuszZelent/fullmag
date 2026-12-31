@@ -68,7 +68,7 @@ declare global {
 }
 import { VIEWPORT_3D_WORLD_UP } from "../viewport3dCameraModel";
 import type { Viewport3DOrbitDebugStore } from "../model/viewport3DOrbitDebugStore";
-import { type OrbitControlsHandle, type Viewport3DOrbitDebugAngles, normalizeViewport3DOrbitDebugAngles, resolveViewport3DOrbitDebugControlDeltas, tuple3, type Viewport3DCameraChange, isDefaultCameraState, shouldAutoFitViewport3DBoundsChange, resolveViewport3DCameraFit, applyViewport3DWorldUp, shouldPreserveViewport3DAutoFitAgainstDefaultCamera, shouldApplyViewport3DCameraState, resolveViewport3DCameraInteractionOptions, installScaleAwareOrbitChange, FALLBACK_CAMERA_BOUNDS, resolveViewport3DAutoFitOrbitTarget, shouldSyncCameraControlsPose, resolveViewport3DOrbitDebugStep, shouldApplyViewport3DOrbitDebugAngles, commitOrbitCameraEnd, ORBIT_DEBUG_TWO_PI } from "./CameraControls.model";
+import { type OrbitControlsHandle, type Viewport3DOrbitDebugAngles, normalizeViewport3DOrbitDebugAngles, resolveViewport3DOrbitDebugControlDeltas, tuple3, type Viewport3DCameraChange, isDefaultCameraState, shouldAutoFitViewport3DBoundsChange, resolveViewport3DCameraFit, viewport3DCameraFitChange, applyViewport3DWorldUp, shouldPreserveViewport3DAutoFitAgainstDefaultCamera, shouldApplyViewport3DCameraState, resolveViewport3DCameraInteractionOptions, installScaleAwareOrbitChange, FALLBACK_CAMERA_BOUNDS, resolveViewport3DAutoFitOrbitTarget, shouldSyncCameraControlsPose, resolveViewport3DOrbitDebugStep, shouldApplyViewport3DOrbitDebugAngles, commitOrbitCameraEnd, ORBIT_DEBUG_TWO_PI } from "./CameraControls.model";
 
 export { VIEWPORT_3D_WORLD_UP } from "../viewport3dCameraModel";
 
@@ -155,6 +155,7 @@ export function CameraController({
   cameraGestureRef,
   cameraState,
   fitRevision,
+  fitSelectionBounds,
   onCameraChange,
   resetCameraRevision,
   tracker,
@@ -163,6 +164,7 @@ export function CameraController({
   cameraGestureRef: Viewport3DCameraGestureRef;
   cameraState: Viewport3DCameraState;
   fitRevision: number;
+  fitSelectionBounds: Viewport3DBounds | null;
   onCameraChange: (
     camera: Viewport3DCameraChange,
     epoch?: number,
@@ -220,9 +222,8 @@ export function CameraController({
 
     const perspectiveCamera = camera instanceof PerspectiveCamera;
     const fit = resolveViewport3DCameraFit(bounds, {
-      aspect: perspectiveCamera
-        ? size.width / Math.max(size.height, 1)
-        : 1,
+      selectionBounds: fitRequested && !resetRequested ? fitSelectionBounds : null,
+      aspect: size.width / Math.max(size.height, 1),
       fovDegrees: perspectiveCamera
         ? camera.fov
         : DEFAULT_VIEWPORT_3D_CAMERA_FOV_DEGREES,
@@ -236,11 +237,7 @@ export function CameraController({
     handledFitRevisionRef.current = fitRevision;
     handledResetCameraRevisionRef.current = resetCameraRevision;
     autoFittedBoundsRef.current = nextBoundsSignature;
-    const nextCamera = {
-      position: fit.position,
-      target: fit.target,
-      up: VIEWPORT_3D_WORLD_UP,
-    };
+    const nextCamera = viewport3DCameraFitChange(fit, fitRequested || resetRequested);
     lastAutoFitCameraStateRef.current =
       resetRequested || (!fitRequested && !resetRequested)
         ? nextCamera
@@ -257,6 +254,7 @@ export function CameraController({
     camera,
     cameraGestureRef,
     fitRevision,
+    fitSelectionBounds,
     invalidate,
     resetCameraRevision,
     size,
@@ -892,6 +890,20 @@ function useOrbitCameraControlsModel({
       onCameraInteractionEnd,
     ],
   );
+
+  // A reload can come before the pose has rested long enough to be committed.
+  // Capture runs ahead of the camera registry's own `pagehide` flush, which
+  // then sends this pose.
+  useEffect(() => {
+    const commitBeforeLeaving = () => {
+      const epoch = activeGestureEpochRef.current;
+      if (epoch === null) return;
+      clearCameraControlsPoseCommit();
+      commitCameraControlsPose(epoch);
+    };
+    window.addEventListener("pagehide", commitBeforeLeaving, { capture: true });
+    return () => window.removeEventListener("pagehide", commitBeforeLeaving, { capture: true });
+  }, [clearCameraControlsPoseCommit, commitCameraControlsPose]);
 
   const recordOrbitControlFrame = useCallback(() => {
     tracker.recordDirtyFrame("camera-control");

@@ -123,6 +123,24 @@ class MtjAuthoringParameterParityManifestTests(unittest.TestCase):
                     ],
                 )
 
+    def test_parity_uses_parent_qualification_instead_of_an_unmanaged_second_writer(self):
+        from scripts import verify_mtj_authoring_parameter_parity as parity
+        from unittest.mock import Mock
+        import subprocess
+
+        session = Mock(backend="a" * 64, frontend="b" * 64)
+        session.execute.return_value = subprocess.CompletedProcess([], 0, "pass", "")
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(parity, "_run", return_value={"status": "pass"}) as host, \
+                patch.object(parity.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "a" * 40, "")):
+            report = parity.run_gate(Path(temp) / "report.json", container_backend=session.backend,
+                                     container_frontend=session.frontend, session=session)
+            self.assertEqual(report["status"], "pass")
+            self.assertEqual([call.args[0] for call in host.call_args_list], ["manifest"])
+            self.assertEqual([call.args[0] for call in session.execute.call_args_list],
+                             [session.backend] * 3 + [session.frontend])
+            self.assertNotIn(".fullmag-build", json.dumps(report))
+
 
 if __name__ == "__main__":
     unittest.main()

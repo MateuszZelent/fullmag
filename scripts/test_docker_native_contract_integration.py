@@ -26,6 +26,102 @@ class NativeContractIntegrationTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
+    def test_shared_preview_requires_both_image_support_and_compose_environment(self):
+        service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
+        with patch.dict(os.environ, {"FULLMAG_DEV_SHARED_GC_PREVIEW": "1"}):
+            volume._pin_shared_gc_preview(service, volume.shared_gc_preview())
+            self.assertEqual(service["environment"]["FULLMAG_DEV_SHARED_GC_PREVIEW"], "1")
+            self.assertEqual(service["command"], ["start", "--preview-shared-gc"])
+            with patch.object(backend, "_start", return_value=0) as start:
+                self.assertEqual(backend.main(["start"]), 2)
+                start.assert_not_called()
+                self.assertEqual(backend.main(service["command"]), 0)
+                start.assert_called_once()
+                os.environ.pop("FULLMAG_DEV_SHARED_GC_PREVIEW")
+                self.assertEqual(backend.main(service["command"]), 2)
+                start.assert_called_once()
+        with patch.dict(os.environ, {"FULLMAG_DEV_SHARED_GC_PREVIEW": "typo"}):
+            with self.assertRaises(volume.BuildControlError):
+                volume.shared_gc_preview()
+        with self.assertRaises(volume.BuildControlError):
+            volume._pin_shared_gc_preview(service, False)
+
+    def test_recovery_freezes_cache_modes_before_replacing_services(self):
+        backend_service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
+        document = {"services": {"backend": backend_service}}
+        args = SimpleNamespace()
+        both = {"package_references": True, "shared_gc_preview": True}
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(volume._recovery_cache_inputs(args, document), {})
+            os.environ[volume.PACKAGE_REFERENCES_ENV] = "1"
+            os.environ[volume.SHARED_PREVIEW_ENV] = "1"
+            inputs = volume._recovery_cache_inputs(args, document)
+            self.assertEqual(inputs, both)
+            volume._validate_existing_operation_inputs({"inputs": inputs}, both)
+            volume._pin_shared_gc_preview(backend_service, True)
+            volume._pin_package_references(backend_service, True)
+            os.environ.clear()
+            self.assertEqual(volume._recovery_cache_inputs(args, document), both)
+            self.assertTrue(volume.package_references(args.retained_package_references))
+            self.assertTrue(volume.shared_gc_preview(args.retained_shared_preview))
+            os.environ[volume.PACKAGE_REFERENCES_ENV] = "0"
+            self.assertEqual(volume._recovery_cache_inputs(args, document), {"shared_gc_preview": True})
+            backend_service["command"].remove("--package-references")
+            with self.assertRaises(volume.BuildControlError):
+                volume._recovery_cache_inputs(args, document)
+
+    def test_reference_index_is_opt_in_independently_of_preview(self):
+        name = "FULLMAG_DEV_PACKAGE_REFERENCES"
+        service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
+        document = {"services": {"backend": service}}
+        with patch.dict(os.environ, {}, clear=True), patch.object(backend, "_start", return_value=0) as start:
+            self.assertFalse(volume.package_references())
+            self.assertFalse(backend._package_references())
+            self.assertFalse(volume.retained_package_references(document))
+            os.environ[name] = "typo"
+            with self.assertRaises(volume.BuildControlError):
+                volume.package_references()
+            os.environ[name] = "1"
+            self.assertEqual(backend.main(["start"]), 2)
+            start.assert_not_called()
+            volume._pin_package_references(service, volume.package_references())
+            self.assertTrue(volume.retained_package_references(document))
+            self.assertEqual(service["environment"][name], "1")
+            self.assertEqual(backend.main(service["command"]), 0)
+            start.assert_called_once()
+            os.environ.pop(name)
+            self.assertTrue(volume.package_references(volume.retained_package_references(document)))
+            self.assertEqual(backend.main(service["command"]), 2)
+            service["environment"].pop(name)
+            with self.assertRaises(volume.BuildControlError):
+                volume.retained_package_references(document)
+
+    def test_git_index_reuse_requires_an_explicit_matching_group_pin(self):
+        service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
+        document = {"services": {"backend": service}}
+        name = "FULLMAG_DEV_GIT_INDEX_REUSE"
+        with patch.dict(os.environ, {}, clear=True), patch.object(backend, "_start", return_value=0) as start:
+            self.assertFalse(volume.git_index_reuse())
+            self.assertFalse(volume.retained_git_index_reuse(document))
+            os.environ[name] = "typo"
+            with self.assertRaises(volume.BuildControlError):
+                volume.git_index_reuse()
+            os.environ[name] = "1"
+            self.assertEqual(backend.main(["start"]), 2)
+            start.assert_not_called()
+            volume._pin_git_index_reuse(service, volume.git_index_reuse())
+            self.assertTrue(volume.retained_git_index_reuse(document))
+            self.assertEqual(service["environment"][name], "1")
+            self.assertEqual(backend.main(service["command"]), 0)
+            start.assert_called_once()
+            os.environ.clear()
+            self.assertEqual(backend.main(service["command"]), 2)
+            self.assertTrue(volume.git_index_reuse(volume.retained_git_index_reuse(document)))
+            self.assertEqual(volume._recovery_cache_inputs(SimpleNamespace(), document), {"git_index_reuse": True})
+            service["environment"].pop(name)
+            with self.assertRaises(volume.BuildControlError):
+                volume.retained_git_index_reuse(document)
+
     def test_current_ungated_package_cannot_bypass_requested_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -112,6 +208,44 @@ class NativeContractIntegrationTests(unittest.TestCase):
 
     def test_nonlinear_gpu_contract_publishes_only_the_selected_suite(self):
         self._assert_native_contract_publication("fem-gpu-nonlinear")
+
+    def test_cpu_mpi_fem_inputs_bind_nested_snapshot_and_binaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cpu = root / "cpu-mpi"
+            (cpu / "backends/fem").mkdir(parents=True)
+            snapshot = "a" * 64
+            (cpu / "CMakeCache.txt").write_text(f"FULLMAG_FEM_SOURCE_SNAPSHOT_SHA256:STRING={snapshot}\n")
+            (cpu / "cpu_mpi_runtime_contract").write_bytes(b"runtime")
+            solve = cpu / "fullmag_cpu_mpi_solve"
+            solve.write_bytes(b"solve")
+            exchange = cpu / "backends/fem/fem_mpi_exchange_contract"
+            exchange.write_bytes(b"exchange")
+            first = native_contracts._cpu_mpi_fem_inputs(root, snapshot)
+            self.assertTrue(native_contracts._valid_cpu_mpi_fem_inputs(first))
+            incomplete = dict(first)
+            del incomplete["solve_binary_sha256"]
+            self.assertFalse(native_contracts._valid_cpu_mpi_fem_inputs(incomplete))
+            solve.write_bytes(b"changed")
+            self.assertNotEqual(first, native_contracts._cpu_mpi_fem_inputs(root, snapshot))
+            solve.unlink()
+            with self.assertRaises(native_contracts.NativeContractError):
+                native_contracts._cpu_mpi_fem_inputs(root, snapshot)
+            solve.write_bytes(b"solve")
+            exchange.write_bytes(b"changed")
+            self.assertNotEqual(first, native_contracts._cpu_mpi_fem_inputs(root, snapshot))
+            with self.assertRaises(native_contracts.NativeContractError):
+                native_contracts._cpu_mpi_fem_inputs(root, "b" * 64)
+
+    def test_cpu_mpi_contract_is_explicit_and_retained(self):
+        for parser, action in ((docker_dev._parser(), "up"), (backend._parser(), "start")):
+            args = parser.parse_args([action, "--native-contract", "cpu-mpi"])
+            self.assertEqual(volume._native_contracts(args.native_contract), ("cpu-mpi",))
+        service = {"command": ["start", "--source-root", "/opt/fullmag/source"]}
+        volume._pin_native_contract_command(service, ("cpu-mpi",))
+        self.assertEqual(volume._retained_native_contracts(
+            {"inputs": {"native_contracts": ["cpu-mpi"]}}, {"services": {"backend": service}}), ("cpu-mpi",))
+        self.assertEqual(native_contracts.CONTRACT_TARGETS["cpu-mpi"], "cpu_mpi_dev_contract")
 
     def test_llg_contract_is_explicit_and_survives_publication(self):
         for parser, action in ((docker_dev._parser(), "up"), (backend._parser(), "start")):

@@ -1,0 +1,945 @@
+{
+  "document": {
+    "path": "public_docs/site/numerical-methods/eigensolvers/bloch-dynamic-matrix.md",
+    "reviewed_revision": "e04f224b66541010b974587b14d956b89f089fd8",
+    "source_of_truth": "docs/physics/0854-bloch-dynamic-matrix.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "BDMM has no GPU realization."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "implemented"
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "BDMM has no GPU realization."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-bdmm-public-fdm-basis",
+      "symbols": [
+        "eta",
+        "x",
+        "gx",
+        "indices",
+        "q",
+        "i"
+      ],
+      "sources": [
+        "fdmbasis",
+        "basis",
+        "fdm"
+      ]
+    },
+    {
+      "id": "eq-bdmm-public-continuation",
+      "symbols": [
+        "Hq",
+        "sigma",
+        "Z",
+        "w",
+        "omega"
+      ],
+      "sources": [
+        "continuation",
+        "fem"
+      ]
+    },
+    {
+      "id": "eq-bdmm-public-equilibrium",
+      "symbols": [
+        "m",
+        "H",
+        "E",
+        "mu",
+        "Ms",
+        "i"
+      ],
+      "sources": [
+        "note",
+        "model"
+      ]
+    },
+    {
+      "id": "eq-bdmm-public-phase",
+      "symbols": [
+        "m",
+        "r",
+        "q",
+        "i",
+        "omega",
+        "f"
+      ],
+      "sources": [
+        "note",
+        "fem"
+      ]
+    },
+    {
+      "id": "eq-bdmm-public-pencil",
+      "symbols": [
+        "K",
+        "G",
+        "C",
+        "omega",
+        "i"
+      ],
+      "sources": [
+        "note",
+        "native"
+      ]
+    },
+    {
+      "id": "eq-bdmm-public-poisson",
+      "symbols": [
+        "phi",
+        "Mvec",
+        "H",
+        "Ms"
+      ],
+      "sources": [
+        "note",
+        "fem"
+      ]
+    },
+    {
+      "id": "eq-bdmm-public-harmonics",
+      "symbols": [
+        "L",
+        "n",
+        "q"
+      ],
+      "sources": [
+        "note",
+        "weights",
+        "fem"
+      ]
+    },
+    {
+      "id": "eq-bdmm-public-weight",
+      "symbols": [
+        "I",
+        "u",
+        "M",
+        "V"
+      ],
+      "sources": [
+        "note",
+        "weights",
+        "projection"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "eta",
+      "latex": "$\\boldsymbol\\eta_{j\\ell},\\mathbf c_{hp},\\chi_p$",
+      "meaning": "Tangent coordinates, coefficients and thickness profiles",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "x",
+      "latex": "$x_j,\\Lambda$",
+      "meaning": "Grid position and period",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "gx",
+      "latex": "$g_x$",
+      "meaning": "Reciprocal period in the x direction",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "indices",
+      "latex": "$h_{\\max},N_z,P,h,p,j,\\ell$",
+      "meaning": "Maximum order, layer count, profile count and grid indices",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "Hq",
+      "latex": "$H_{\\mathbf q},G_{\\mathbf q}^{\\mathrm H}$",
+      "meaning": "Eliminated stiffness and Hermitian gyrotropic matrix",
+      "si_unit": "$\\mathrm{J},\\ \\mathrm{J\\,s}$"
+    },
+    {
+      "id": "sigma",
+      "latex": "$\\sigma$",
+      "meaning": "Angular-frequency shift",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "Z",
+      "latex": "$Z,c,v_{\\mathrm{Ritz}}$",
+      "meaning": "Trial basis, reduced coordinates and reconstructed mode",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "w",
+      "latex": "$w$",
+      "meaning": "Shifted solve before normalization",
+      "si_unit": "$\\mathrm{s}$"
+    },
+    {
+      "id": "m",
+      "latex": "$\\mathbf m_0,\\delta\\mathbf m$",
+      "meaning": "Static unit magnetization and its tangent perturbation",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "H",
+      "latex": "$\\mathbf H_{\\mathrm{eff}},\\mathbf H_d$",
+      "meaning": "Effective and demagnetizing fields",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Ms",
+      "latex": "$M_s$",
+      "meaning": "Saturation magnetization",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "mu",
+      "latex": "$\\mu_0$",
+      "meaning": "Vacuum permeability",
+      "si_unit": "$\\mathrm{N\\,A^{-2}}$"
+    },
+    {
+      "id": "gamma",
+      "latex": "$\\gamma_0$",
+      "meaning": "Gyromagnetic factor for fields in A/m",
+      "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"
+    },
+    {
+      "id": "E",
+      "latex": "$E$",
+      "meaning": "Micromagnetic energy",
+      "si_unit": "$\\mathrm{J}$"
+    },
+    {
+      "id": "r",
+      "latex": "$\\mathbf r,\\mathbf a_j$",
+      "meaning": "Position and periodic translation",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "q",
+      "latex": "$\\mathbf q,\\mathbf G,\\mathbf k$",
+      "meaning": "Bloch, reciprocal-lattice and unfolded wave vectors",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "omega",
+      "latex": "$\\omega,\\lambda$",
+      "meaning": "Angular frequency and temporal eigenvalue",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "f",
+      "latex": "$f$",
+      "meaning": "Cyclic frequency",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "C",
+      "latex": "$C_{\\mathbf q},v$",
+      "meaning": "Bloch expansion and independent tangent coordinates",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "K",
+      "latex": "$K_{\\mathbf q}$",
+      "meaning": "Conservative tangent energy Hessian",
+      "si_unit": "$\\mathrm{J}$"
+    },
+    {
+      "id": "G",
+      "latex": "$G_{\\mathbf q}$",
+      "meaning": "Gyrotropic mass matrix",
+      "si_unit": "$\\mathrm{J\\,s}$"
+    },
+    {
+      "id": "phi",
+      "latex": "$\\phi$",
+      "meaning": "Magnetostatic scalar potential",
+      "si_unit": "$\\mathrm{A}$"
+    },
+    {
+      "id": "Mvec",
+      "latex": "$\\mathbf M$",
+      "meaning": "Magnetization in physical units",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "M",
+      "latex": "$M$",
+      "meaning": "Consistent P1 mass matrix on the magnetic domain",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "u",
+      "latex": "$u_a,f_{\\mathbf G}$",
+      "meaning": "Periodic mode component and nodal plane-wave reference",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "I",
+      "latex": "$I_a$",
+      "meaning": "Normalized Cartesian harmonic weight",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "V",
+      "latex": "$V$",
+      "meaning": "Tetrahedron volume",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "L",
+      "latex": "$L,R$",
+      "meaning": "Direct and reciprocal lattice matrices",
+      "si_unit": "$\\mathrm{m},\\ \\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "n",
+      "latex": "$n,a$",
+      "meaning": "Reciprocal order and Cartesian component index",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "i",
+      "latex": "$\\mathrm{i}$",
+      "meaning": "Imaginary unit",
+      "si_unit": "$1$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "fdmbasis",
+      "path": "crates/fullmag-runner/src/fdm/bdmm/spectrum.rs",
+      "symbol": "Basis",
+      "responsibility": "Fourier and thickness trial space"
+    },
+    {
+      "id": "kpoint",
+      "path": "packages/fullmag-py/src/fullmag/model/eigen.py",
+      "symbol": "class KPoint",
+      "responsibility": "Validate and serialize a path vertex"
+    },
+    {
+      "id": "observation",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fem_bdmm.py",
+      "symbol": "class FemFrequencyObservation",
+      "responsibility": "Validate measured frequencies and matching tolerances"
+    },
+    {
+      "id": "continuation",
+      "path": "backends/fem/cpu/frequency_domain/modal/bdmm_continuation.cpp",
+      "symbol": "try_bdmm_continuation",
+      "responsibility": "Certified Rayleigh–Ritz continuation and full-solve fallback"
+    },
+    {
+      "id": "note",
+      "path": "crates/fullmag-runner/src/fem/eigen_operator.rs",
+      "symbol": "bdmm_exchange_curvature",
+      "responsibility": "Constrained exchange curvature"
+    },
+    {
+      "id": "basis",
+      "path": "packages/fullmag-py/src/fullmag/model/eigen.py",
+      "symbol": "class BlochBasis",
+      "responsibility": "FDM trial-space parameters"
+    },
+    {
+      "id": "path",
+      "path": "packages/fullmag-py/src/fullmag/model/eigen.py",
+      "symbol": "class KPath",
+      "responsibility": "Wave-vector path validation and lowering"
+    },
+    {
+      "id": "bc",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class FloquetBC",
+      "responsibility": "Periodic pairs and phase convention"
+    },
+    {
+      "id": "stage",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_eigenmodes",
+      "responsibility": "Public stage builder"
+    },
+    {
+      "id": "model",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class Eigenmodes",
+      "responsibility": "Input validation and canonical study fields"
+    },
+    {
+      "id": "ir",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "EigenOperatorIR",
+      "responsibility": "Eigen-operator representation"
+    },
+    {
+      "id": "fem",
+      "path": "crates/fullmag-plan/src/fem_bdmm.rs",
+      "symbol": "lattice",
+      "responsibility": "FEM capability and seam validation"
+    },
+    {
+      "id": "fdm",
+      "path": "crates/fullmag-plan/src/bdmm.rs",
+      "symbol": "plan_fdm_bdmm",
+      "responsibility": "FDM capability validation"
+    },
+    {
+      "id": "native",
+      "path": "crates/fullmag-runner/src/fem/eigen_solve.rs",
+      "symbol": "native_bdmm_bloch_floquet_dense_payload",
+      "responsibility": "Native dense Floquet pencil"
+    },
+    {
+      "id": "weights",
+      "path": "crates/fullmag-runner/src/fem/eigen_bdmm.rs",
+      "symbol": "project_path",
+      "responsibility": "P1 mass-weighted harmonic projection"
+    },
+    {
+      "id": "projection",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fem_bdmm.py",
+      "symbol": "project_fem_mode",
+      "responsibility": "Cartesian mode projection on the magnetic mesh"
+    },
+    {
+      "id": "load",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fem_bdmm.py",
+      "symbol": "load_fem_bdmm_spectrum",
+      "responsibility": "Read and validate a committed FEM spectrum"
+    },
+    {
+      "id": "unfold",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fem_bdmm.py",
+      "symbol": "unfold_fem_spectrum",
+      "responsibility": "Unfold signed spatial harmonics"
+    },
+    {
+      "id": "fit",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fem_bdmm.py",
+      "symbol": "fit_fem_frequencies",
+      "responsibility": "Assign observations and score frequency residuals"
+    },
+    {
+      "id": "fdmsolve",
+      "path": "crates/fullmag-runner/src/fdm/bdmm/spectrum.rs",
+      "symbol": "solve",
+      "responsibility": "FDM reduced or full basis spectrum"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "stage_id",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Nonempty when provided",
+        "meaning": "Identifier for the modal stage",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "pipeline.stages[*].stage_id"
+      },
+      {
+        "python": "KPoint.label",
+        "type": "str | None",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Nonempty when provided",
+        "meaning": "Label for a path point",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.k_sampling.points[*].label"
+      },
+      {
+        "python": "KPoint.k",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Three finite components",
+        "meaning": "Bloch wave vector",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.k_sampling.points[*].k_vector"
+      },
+      {
+        "python": "KPath.points",
+        "type": "Sequence[KPoint]",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "At least two points",
+        "meaning": "Ordered path vertices",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.k_sampling.points"
+      },
+      {
+        "python": "KPath.samples_per_segment",
+        "type": "Sequence[int]",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Positive counts for every segment",
+        "meaning": "Sampling along each segment",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.k_sampling.samples_per_segment"
+      },
+      {
+        "python": "KPath.closed",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "$1$",
+        "validation": "Boolean",
+        "meaning": "Include the closing segment",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.k_sampling.closed"
+      },
+      {
+        "python": "FloquetBC.pair_ids",
+        "type": "Sequence[str]",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "At least one nonempty pair ID",
+        "meaning": "Select periodic mesh faces",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "study.spin_wave_bc.pair_ids"
+      },
+      {
+        "python": "FloquetBC.phase_convention",
+        "type": "str",
+        "default": "exp_minus_i_k_dot_delta_r",
+        "si_unit": "$1$",
+        "validation": "Use the documented negative phase",
+        "meaning": "Sign convention for seam transport",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "study.spin_wave_bc.phase_convention"
+      },
+      {
+        "python": "load_fem_bdmm_spectrum.source",
+        "type": "FemBdmmSpectrum | Mapping | str | Path",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Valid committed spectrum or run directory",
+        "meaning": "Input spectrum",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "unfold_fem_spectrum.source",
+        "type": "FemBdmmSpectrum | Mapping | str | Path",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Valid FEM spectrum",
+        "meaning": "Source for unfolding",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "unfold_fem_spectrum.direction",
+        "type": "Sequence[float]",
+        "default": "(1,0,0)",
+        "si_unit": "$1$",
+        "validation": "Finite nonzero three-vector",
+        "meaning": "Axis for signed wave vectors",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "unfold_fem_spectrum.k_min_rad_per_m",
+        "type": "float",
+        "default": "-inf",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Not NaN and at most the maximum",
+        "meaning": "Lower signed wave-vector limit",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "unfold_fem_spectrum.k_max_rad_per_m",
+        "type": "float",
+        "default": "inf",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Not NaN and at least the minimum",
+        "meaning": "Upper signed wave-vector limit",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "unfold_fem_spectrum.component",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "x, y, z or None",
+        "meaning": "Select a Cartesian weight",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "unfold_fem_spectrum.min_weight",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$1$",
+        "validation": "Finite and nonnegative",
+        "meaning": "Minimum returned weight",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "unfold_fem_spectrum.include_zero",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "Boolean",
+        "meaning": "Include zero modes",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "project_fem_mode.nodes_m",
+        "type": "array-like",
+        "default": "required",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "Finite array of shape N by 3",
+        "meaning": "Mesh coordinates",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "project_fem_mode.tetrahedra",
+        "type": "array-like",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Unique nondegenerate tetrahedra with valid indices",
+        "meaning": "Mesh connectivity",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "project_fem_mode.u_xyz",
+        "type": "array-like",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Finite complex array of shape N by 3",
+        "meaning": "Cartesian mode",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "project_fem_mode.reciprocal_vectors_rad_per_m",
+        "type": "array-like",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Finite array with three columns",
+        "meaning": "Requested reciprocal vectors",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "project_fem_mode.bloch_k_rad_per_m",
+        "type": "Sequence[float]",
+        "default": "(0,0,0)",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Three finite components",
+        "meaning": "Bloch wave vector",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "project_fem_mode.representation",
+        "type": "str",
+        "default": "physical",
+        "si_unit": "$1$",
+        "validation": "physical or periodic_envelope",
+        "meaning": "Phase convention of the input",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "project_fem_mode.phase_origin_m",
+        "type": "Sequence[float]",
+        "default": "(0,0,0)",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "Three finite components",
+        "meaning": "Phase reference position",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "project_fem_mode.cell_mask",
+        "type": "array-like | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Boolean mask selecting magnetic cells",
+        "meaning": "Exclude air from projection",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "fit_fem_frequencies.modes",
+        "type": "Sequence[FemUnfoldedMode]",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Modes from unfolding",
+        "meaning": "Candidate modes",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "fit_fem_frequencies.observations",
+        "type": "Sequence[FemFrequencyObservation]",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "At least one observation",
+        "meaning": "Measured frequency points",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "fit_fem_frequencies.unmatched_chi2",
+        "type": "float",
+        "default": "25.0",
+        "si_unit": "$1$",
+        "validation": "Finite and positive",
+        "meaning": "Penalty per unmatched point",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "fit_fem_frequencies.n_parameters",
+        "type": "int",
+        "default": "0",
+        "si_unit": "$1$",
+        "validation": "Nonnegative integer",
+        "meaning": "Number of fitted parameters",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "fit_fem_frequencies.min_weight",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$1$",
+        "validation": "Finite and nonnegative",
+        "meaning": "Minimum candidate weight",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "FemFrequencyObservation.k_rad_per_m",
+        "type": "Vector3",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Three finite components",
+        "meaning": "Measured wave vector",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "FemFrequencyObservation.frequency_hz",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Finite and nonnegative",
+        "meaning": "Measured frequency",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "FemFrequencyObservation.sigma_hz",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Finite and positive",
+        "meaning": "Frequency uncertainty",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "FemFrequencyObservation.k_tolerance_rad_per_m",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Finite and nonnegative",
+        "meaning": "Wave-vector matching tolerance",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "FemFrequencyObservation.component",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "x, y, z or None",
+        "meaning": "Measured Cartesian component",
+        "backend_support": "FEM CPU postprocessing",
+        "problem_ir": "none (postprocessing)"
+      },
+      {
+        "python": "method",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Use bdmm for this method",
+        "meaning": "Selects Bloch dynamic matrix",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.operator.kind.bdmm"
+      },
+      {
+        "python": "basis",
+        "type": "BlochBasis | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Requires method bdmm; FEM uses full basis",
+        "meaning": "Optional FDM trial space",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.operator.kind.bdmm"
+      },
+      {
+        "python": "BlochBasis.harmonics",
+        "type": "int | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "0 <= M <= (Nx-1)/2 in FDM",
+        "meaning": "Largest signed FDM Fourier order",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.operator.kind.bdmm.harmonics"
+      },
+      {
+        "python": "BlochBasis.thickness_modes",
+        "type": "int | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "1 <= P <= Nz in FDM",
+        "meaning": "Number of FDM thickness profiles",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.operator.kind.bdmm.thickness_modes"
+      },
+      {
+        "python": "operator",
+        "type": "str",
+        "default": "linearized_llg",
+        "si_unit": "$1$",
+        "validation": "Use full_2x2 for BDMM",
+        "meaning": "Two tangent components",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.operator"
+      },
+      {
+        "python": "count",
+        "type": "int",
+        "default": "10",
+        "si_unit": "$1$",
+        "validation": "Positive integer",
+        "meaning": "Maximum modes per sample",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.count"
+      },
+      {
+        "python": "target",
+        "type": "str",
+        "default": "lowest",
+        "si_unit": "$1$",
+        "validation": "Use frequency_window for FEM",
+        "meaning": "Mode selection",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.target.kind"
+      },
+      {
+        "python": "frequency_min",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Nonnegative in frequency_window",
+        "meaning": "Lower frequency bound",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.target.frequency_min_hz"
+      },
+      {
+        "python": "frequency_max",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Greater than frequency_min",
+        "meaning": "Upper frequency bound",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.target.frequency_max_hz"
+      },
+      {
+        "python": "include_demag",
+        "type": "bool | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Must match the registered field",
+        "meaning": "Include dynamic magnetostatics",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.operator.include_demag"
+      },
+      {
+        "python": "equilibrium_source",
+        "type": "str",
+        "default": "relax",
+        "si_unit": "$1$",
+        "validation": "Use relax or provided with BDMM",
+        "meaning": "Source of static equilibrium",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.equilibrium.kind"
+      },
+      {
+        "python": "damping_policy",
+        "type": "str",
+        "default": "ignore",
+        "si_unit": "$1$",
+        "validation": "BDMM requires ignore",
+        "meaning": "Conservative linearization",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.damping_policy"
+      },
+      {
+        "python": "k_sampling",
+        "type": "KPath | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Finite vectors and positive segment counts",
+        "meaning": "Signed Bloch path",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.k_sampling"
+      },
+      {
+        "python": "bc",
+        "type": "str | FloquetBC",
+        "default": "free",
+        "si_unit": "$1$",
+        "validation": "Use FloquetBC with FEM periodic pairs",
+        "meaning": "Spin-wave seam phase",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.spin_wave_bc"
+      },
+      {
+        "python": "magnetostatic_bc",
+        "type": "str",
+        "default": "open",
+        "si_unit": "$1$",
+        "validation": "FEM demag uses floquet_airbox",
+        "meaning": "Boundary for dynamic potential",
+        "backend_support": "FEM/FDM CPU FP64",
+        "problem_ir": "study.magnetostatic_bc"
+      }
+    ]
+  }
+}

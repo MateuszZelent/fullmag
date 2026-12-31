@@ -20,6 +20,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/analysis/analytical-models/inspect-record": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_analytical_models_inspect_record"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/analytical-models/{model_id}/evaluate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_analytical_models_model_id_evaluate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/analytical-models/{model_id}/fit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_analytical_models_model_id_fit"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/analytical-models/{model_id}/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_analytical_models_model_id_validate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/analysis/persistence/sidecar": {
         parameters: {
             query?: never;
@@ -29,6 +93,70 @@ export interface paths {
         };
         get: operations["analysis_get_analysis_persistence_sidecar"];
         put: operations["analysis_put_analysis_persistence_sidecar"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/postprocessing/fdm-bloch/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_postprocessing_fdm_bloch_jobs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_postprocessing_fdm_bloch_jobs_job_id_cancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/modes/{sample_index}/{mode_index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id_modes_sample_index_mode_index"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -227,6 +355,26 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_analysis_runs_run_id_hysteresis_stage_id_supervisor_log"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/runs/{run_id}/mfm-lift-scans/{scan_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Sessionless read of a previously persisted MFM lift-scan artifact by explicit `scan_id`
+         *     without requiring an active live session or triggering simulation execution.
+         */
+        get: operations["analysis_get_analysis_runs_run_id_mfm_lift_scans_scan_id"];
         put?: never;
         post?: never;
         delete?: never;
@@ -12523,6 +12671,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/workspace/analytical-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workspace_get_workspace_analytical_models"];
+        put?: never;
+        post: operations["workspace_post_workspace_analytical_models"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/workspace/analytical-models/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["workspace_put_workspace_analytical_models_id"];
+        post?: never;
+        delete: operations["workspace_delete_workspace_analytical_models_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/workspace/archived-results": {
         parameters: {
             query?: never;
@@ -13200,6 +13380,59 @@ export interface components {
             visible: boolean;
             wireframe: components["schemas"]["BasicLayerState"];
         };
+        AnalysisInputRef: {
+            branch_id?: string | null;
+            dataset_id: string;
+            dataset_revision: string;
+            field_id?: string | null;
+            item_id?: string | null;
+            /** @enum {string} */
+            kind: "source_dataset";
+            label?: string | null;
+            mode_id?: string | null;
+            role?: string | null;
+            run_id: string;
+            sample_id?: string | null;
+            source_id?: string | null;
+            source_path?: string | null;
+            stage_id?: string | null;
+        } | {
+            branch_id?: string | null;
+            field_id?: string | null;
+            instance_id: string;
+            item_id?: string | null;
+            /** @enum {string} */
+            kind: "instance_output";
+            label?: string | null;
+            mode_id?: string | null;
+            output_id: string;
+            output_revision: string;
+            role?: string | null;
+            sample_id?: string | null;
+        } | {
+            branch_id?: string | null;
+            item_id?: string | null;
+            /** @enum {string} */
+            kind: "analytical_model";
+            label?: string | null;
+            mode_id?: string | null;
+            model_instance_id: string;
+            model_revision: string;
+            quantity_id?: string | null;
+            role?: string | null;
+            sample_id?: string | null;
+        } | {
+            branch_id?: string | null;
+            file_name: string;
+            item_id?: string | null;
+            /** @enum {string} */
+            kind: "imported_reference";
+            label?: string | null;
+            mode_id?: string | null;
+            reference_id: string;
+            role?: string | null;
+            sample_id?: string | null;
+        };
         AnalysisResultAxisProjection: {
             label: string;
             operation: string;
@@ -13624,8 +13857,56 @@ export interface components {
             task_id: string;
         };
         AnalysisSidecarDocument: {
+            document_id?: string | null;
+            /**
+             * Format: int64
+             * @description Optional optimistic concurrency guard on PUT; must match the current on-disk revision or return 409.
+             */
+            expected_revision?: number | null;
+            persisted_results?: components["schemas"]["AnalysisSidecarPersistedResultRef"][];
             records?: components["schemas"]["SavedAnalysisRecordDto"][];
+            /**
+             * Format: int64
+             * @description Monotonic document revision bumped atomically on every successful write.
+             */
+            revision?: number;
             schema_version?: string;
+            sources?: components["schemas"]["AnalysisSidecarSourceEntry"][];
+        };
+        /** @description External persisted result artifact descriptor inside a v2 `.fullmag-analysis.json` sidecar. */
+        AnalysisSidecarPersistedResultRef: {
+            artifact_path: string;
+            /** Format: int64 */
+            byte_size?: number | null;
+            output_id: string;
+            output_revision: string;
+            producer_instance_id: string;
+            result_id: string;
+            sha256?: string | null;
+        };
+        /** @description Registered data source entry inside a v2 `.fullmag-analysis.json` sidecar document. */
+        AnalysisSidecarSourceEntry: {
+            dataset_revision?: string | null;
+            kind: string;
+            label: string;
+            path?: string | null;
+            run_id?: string | null;
+            source_id: string;
+            stage_id?: string | null;
+            topology_fingerprint?: string | null;
+        };
+        /** @enum {string} */
+        AnalysisTargetKind: "entire_magnetic_domain" | "all_recorded_samples" | "ferromagnet" | "region" | "custom_selection";
+        AnalysisTargetScope: {
+            coordinate_frame?: components["schemas"]["TargetCoordinateFrame"];
+            custom_indices?: number[] | null;
+            kind?: components["schemas"]["AnalysisTargetKind"];
+            layer_id?: string | null;
+            object_id?: string | null;
+            physical_roi_m?: null | components["schemas"]["PhysicalRoiBoxM"];
+            region_id?: string | null;
+            topology_fingerprint?: string | null;
+            weight_rule?: components["schemas"]["TargetWeightRule"];
         };
         AnalyticReferenceModelCollectionResource: {
             models: components["schemas"]["AnalyticReferenceModelResource"][];
@@ -13648,6 +13929,88 @@ export interface components {
             note: string;
             /** @description Field of the run's validation intent that bounds the compared |k| [rad/m]. */
             wavevector_limit_source: string;
+        };
+        /** @enum {string} */
+        AnalyticalModelCategory: "ferromagnetic_resonance" | "spin_wave_dispersion" | "coupled_magnetic_layers" | "damping_linewidth" | "magnetic_textures" | "nonlinear_dynamics";
+        AnalyticalModelLibraryDeleteRequest: {
+            /** Format: int64 */
+            base_revision: number;
+        };
+        AnalyticalModelLibraryDeleteResource: {
+            /** Format: int64 */
+            revision: number;
+        };
+        AnalyticalModelLibraryResource: {
+            contract_version: string;
+            implementation_version: string;
+            models: components["schemas"]["AnalyticalModelManifest"][];
+            /** Format: int64 */
+            revision: number;
+            user_models: components["schemas"]["UserAnalyticalModelLibraryEntry"][];
+        };
+        AnalyticalModelLibraryUpdateRequest: components["schemas"]["UserAnalyticalModelWriteRequest"] & {
+            /** Format: int64 */
+            base_revision: number;
+        };
+        AnalyticalModelManifest: {
+            capabilities: components["schemas"]["ModelCapabilities"];
+            category: components["schemas"]["AnalyticalModelCategory"];
+            contract_version?: string;
+            documentation: components["schemas"]["ModelDocumentation"];
+            extensions: components["schemas"]["ModelExtensionDescriptor"][];
+            forbidden_combinations: components["schemas"]["ForbiddenCompositionRule"][];
+            formulations: components["schemas"]["ModelFormulationDescriptor"][];
+            implementation_validation_status: components["schemas"]["ImplementationValidationStatus"];
+            model_id: string;
+            model_version: string;
+            outputs: components["schemas"]["AnalyticalQuantityDescriptor"][];
+            parameters: components["schemas"]["ParameterDescriptor"][];
+            presets: components["schemas"]["PublicationPreset"][];
+            publications: components["schemas"]["PublicationCitation"][];
+            short_title: string;
+            summary: string;
+            title: string;
+        };
+        AnalyticalQuantityDescriptor: {
+            /**
+             * Format: int32
+             * @description 0 = scalar, 1 = 1D curve(s), 2 = 2D surface.
+             */
+            dimensionality: number;
+            kind: components["schemas"]["AnalyticalQuantityKind"];
+            label: string;
+            x_label?: string | null;
+            x_unit_si?: string | null;
+            y_label: string;
+            y_unit_si: string;
+            z_label?: string | null;
+            z_unit_si?: string | null;
+        };
+        /**
+         * @description Physical output quantities declared by analytical model manifests and consumed
+         *     by compatible Analyze modules (`Outputs <-> Accepted Reference Quantities`).
+         * @enum {string}
+         */
+        AnalyticalQuantityKind: "f_of_H" | "f_of_k" | "f_of_kx_ky" | "delta_f_of_f" | "f0_scalar" | "core_orbit_xy_t" | "chi_of_f" | "v_g_of_k" | "ellipticity_of_H";
+        AnalyticalReferenceBinding: {
+            /** @description One of `"link"`, `"copy"`, `"pin"`. */
+            binding_mode: string;
+            branch_id?: string | null;
+            copied_config?: unknown;
+            item_id?: string | null;
+            mode_id?: string | null;
+            pinned_snapshot?: unknown;
+            presentation?: components["schemas"]["AnalyticalReferencePresentation"];
+            quantity_id?: string | null;
+            reference_id: string;
+            role?: string | null;
+            sample_id?: string | null;
+            target_model_instance_id?: string | null;
+        };
+        AnalyticalReferencePresentation: {
+            color_token?: string | null;
+            line_style?: string | null;
+            visible?: boolean;
         };
         AntennaClosedLoopInspectionDisplayResource: {
             capabilities: components["schemas"]["AntennaInspectionDisplayCapabilities"];
@@ -14214,6 +14577,12 @@ export interface components {
             request_id?: string | null;
             revision_context?: unknown;
         };
+        /**
+         * @description Physical compatibility of an analytical model against a specific simulation's
+         *     geometry, material parameters, boundary conditions, and active interactions.
+         * @enum {string}
+         */
+        ApplicabilityStatus: "compatible" | "approximation" | "outside_validity_range" | "incompatible" | "unknown";
         ArtifactCarrierGeometryQuery: {
             carrier_id?: string | null;
             expected_carrier_revision?: string | null;
@@ -14549,6 +14918,14 @@ export interface components {
             quantities: string[];
             sample_period_policy: components["schemas"]["SamplingPeriodPolicyResource"];
             table_id: string;
+        };
+        AxisSamplingSpec: {
+            explicit_values?: number[] | null;
+            /** Format: double */
+            max: number;
+            /** Format: double */
+            min: number;
+            samples: number;
         };
         AzimuthalHarmonicWeightV2: {
             /** Format: int32 */
@@ -15359,6 +15736,8 @@ export interface components {
             idempotency_key?: string | null;
             monitor_id?: string | null;
             object_id: string;
+            stage_id?: string | null;
+            storage_policy?: null | components["schemas"]["TextureStoragePolicyV2"];
             support?: components["schemas"]["TextureSupportRequestV2"];
             texture_family?: components["schemas"]["TextureFamilyV2"];
         };
@@ -15898,6 +16277,11 @@ export interface components {
             };
             values?: unknown[];
         };
+        EquationDoc: {
+            description: string;
+            label: string;
+            latex: string;
+        };
         EquilibriumRefResource: components["schemas"]["EquilibriumReferenceResource"] | string;
         EquilibriumReferenceResource: {
             /** @enum {string} */
@@ -15910,6 +16294,72 @@ export interface components {
             equilibrium_id: string;
             /** @enum {string} */
             kind: "artifact";
+        };
+        EvaluateRequest: {
+            enabled_effects?: string[];
+            formulation_id: string;
+            parameters_si?: {
+                [key: string]: number;
+            };
+            quantity: components["schemas"]["AnalyticalQuantityKind"];
+            sampling?: components["schemas"]["SamplingSpec"];
+            simulation_context?: null | components["schemas"]["SimulationContextMetadata"];
+        };
+        EvaluateResult: {
+            payload: components["schemas"]["EvaluatedQuantityPayload"];
+            provenance: components["schemas"]["ScientificModelProvenance"];
+            quantity: components["schemas"]["AnalyticalQuantityKind"];
+            warnings?: string[];
+        };
+        EvaluatedBranch: {
+            branch_id: string;
+            label: string;
+            mode_id?: string | null;
+            mode_index: number;
+            sample_ids?: string[];
+            x_si: number[];
+            y_si: number[];
+        };
+        EvaluatedGrid2D: {
+            branch_id: string;
+            label: string;
+            mode_id?: string | null;
+            mode_index?: number;
+            x_sample_ids?: string[];
+            x_si: number[];
+            y_sample_ids?: string[];
+            y_si: number[];
+            /** @description Row-major `z[iy * nx + ix]` in SI units. */
+            z_si: number[];
+        };
+        EvaluatedQuantityPayload: {
+            branch_id?: string;
+            /** @enum {string} */
+            kind: "scalar";
+            label: string;
+            mode_id?: string | null;
+            sample_id?: string;
+            unit_si: string;
+            /** Format: double */
+            value_si: number;
+        } | {
+            branches: components["schemas"]["EvaluatedBranch"][];
+            /** @enum {string} */
+            kind: "curve1_d";
+            x_label: string;
+            x_unit_si: string;
+            y_label: string;
+            y_unit_si: string;
+        } | {
+            grids: components["schemas"]["EvaluatedGrid2D"][];
+            /** @enum {string} */
+            kind: "surface2_d";
+            x_label: string;
+            x_unit_si: string;
+            y_label: string;
+            y_unit_si: string;
+            z_label: string;
+            z_unit_si: string;
         };
         ExchangeBiasCommitResource: {
             committed_scene: components["schemas"]["SceneResource"];
@@ -16038,6 +16488,62 @@ export interface components {
         };
         /** @enum {string} */
         FailurePolicy: "continue_independent" | "stop_on_first_error";
+        FdmBlochJob: {
+            job_id: string;
+            message: string;
+            result?: null | components["schemas"]["FdmBlochResult"];
+            state: components["schemas"]["FdmBlochState"];
+        };
+        FdmBlochMode: {
+            branch_id: string;
+            /** Format: double */
+            frequency_hz: number;
+            /** Format: int32 */
+            mode_index: number;
+            /** Format: double */
+            overlap: number;
+            quantity_id: string;
+            /** Format: double */
+            residual: number;
+        };
+        FdmBlochRequest: {
+            /**
+             * Format: int32
+             * @description Lowest positive frequencies per point, up to 256 modes across the path.
+             * @default 4
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Number of intervals on each path segment.
+             * @default 2
+             */
+            intervals: number;
+            /** @description Absolute server path of a completed Fullmag FDM equilibrium Zarr bundle. */
+            path: string;
+            route: components["schemas"]["FdmBlochRoute"];
+        };
+        FdmBlochResult: {
+            cell_m: number[];
+            grid: number[];
+            m0_dir: number[];
+            /** Format: double */
+            max_residual: number;
+            samples: components["schemas"]["FdmBlochSample"][];
+            source_hash: string;
+        };
+        /** @enum {string} */
+        FdmBlochRoute: "GXMYG" | "GX" | "GY" | "GXMG" | "G";
+        FdmBlochSample: {
+            k_vector_rad_per_m: number[];
+            label: string;
+            modes: components["schemas"]["FdmBlochMode"][];
+            sample_id: string;
+            /** Format: int32 */
+            sample_index: number;
+        };
+        /** @enum {string} */
+        FdmBlochState: "running" | "succeeded" | "failed" | "cancelled";
         FdmCommonTransformLayoutResource: {
             cell_size: number[];
             fft_shape: number[];
@@ -16944,6 +17450,67 @@ export interface components {
              */
             view?: string | null;
         };
+        FitParameterSpec: {
+            /** @enum {string} */
+            mode: "fixed";
+            /** Format: double */
+            value_si: number;
+        } | {
+            /** Format: double */
+            initial_si: number;
+            /** Format: double */
+            lower_bound_si?: number | null;
+            /** @enum {string} */
+            mode: "fit";
+            /** Format: double */
+            upper_bound_si?: number | null;
+        };
+        FitRequest: {
+            /** @description Optional explicit branch selector for multi-branch models (defaults to primary branch). */
+            branch_id?: string | null;
+            enabled_effects?: string[];
+            formulation_id: string;
+            max_iterations?: number;
+            /** @description Optional explicit mode selector for multi-mode models. */
+            mode_id?: string | null;
+            parameters: {
+                [key: string]: components["schemas"]["FitParameterSpec"];
+            };
+            quantity: components["schemas"]["AnalyticalQuantityKind"];
+            /** @description Optional stable sample identifiers aligned 1:1 with `x_si`/`y_si`. */
+            sample_ids?: string[];
+            sampling_hints?: components["schemas"]["SamplingSpec"];
+            simulation_context?: null | components["schemas"]["SimulationContextMetadata"];
+            /** @description Observed independent axis values in SI units (e.g. B_ext [T] or k [rad/m]). */
+            x_si: number[];
+            /** @description Observed dependent target values in SI units (e.g. f [Hz]). */
+            y_si: number[];
+        };
+        FitResult: {
+            branch_id: string;
+            converged: boolean;
+            fitted_parameters_si: {
+                [key: string]: number;
+            };
+            fitted_y_si: number[];
+            iterations: number;
+            /** Format: double */
+            max_abs_error_si: number;
+            mode_id?: string | null;
+            /** @description 1-sigma asymptotic standard errors for fitted parameters (`0.0` for fixed parameters). */
+            parameter_uncertainties_si: {
+                [key: string]: number;
+            };
+            provenance: components["schemas"]["ScientificModelProvenance"];
+            quantity: components["schemas"]["AnalyticalQuantityKind"];
+            /** Format: double */
+            r_squared: number;
+            residuals_si: number[];
+            /** Format: double */
+            rmse_si: number;
+            sample_ids?: string[];
+            x_si: number[];
+        };
         /** @enum {string} */
         FixedSolverIntegratorRequest: "auto" | "heun" | "rk4" | "rk23" | "rk45" | "abm3";
         FolderScanMember: {
@@ -16962,6 +17529,17 @@ export interface components {
         };
         /** @enum {string} */
         FolderScanMemberKind: "trajectory" | "run_dir";
+        /**
+         * @description Fail-closed legality rule forbidding mathematically unverified combinations
+         *     of formulation and physical effects.
+         */
+        ForbiddenCompositionRule: {
+            /** @description Every effect ID listed here must be enabled simultaneously to trigger this rule. */
+            conflicting_effects: string[];
+            /** @description If `Some`, rule applies only when this formulation is selected; `None` applies to all formulations. */
+            formulation_id?: string | null;
+            reason: string;
+        };
         /** @description One saved frame of a results folder (an entry of `frames.json`). */
         FrameEntry: {
             /** Format: int64 */
@@ -18879,6 +19457,11 @@ export interface components {
             x_m: number[];
             y_m: number[];
         };
+        /**
+         * @description Independent verification status of the model's mathematical implementation.
+         * @enum {string}
+         */
+        ImplementationValidationStatus: "verified_publication_reproduction" | "analytical_limit_tested" | "unverified";
         ImportSessionAssetRequest: {
             content_base64: string;
             file_name: string;
@@ -19397,11 +19980,21 @@ export interface components {
             /** Format: int64 */
             field_revision?: number | null;
             frame_id: string;
+            /**
+             * Format: int64
+             * @description Host wall clock at the accepted field handoff. Absent for legacy and unspooled samples.
+             */
+            handoff_unix_ms?: number | null;
             /** Format: int64 */
             mesh_revision?: number | null;
             monitor_id: string;
             overlay_block_id?: string | null;
             provenance: components["schemas"]["TextureExecutionProvenanceV2"];
+            /**
+             * Format: int64
+             * @description Host wall clock when inserting the measured frame into the subscription.
+             */
+            published_at_unix_ms?: number | null;
             /** Format: double */
             q_total?: number | null;
             /** Format: double */
@@ -19464,6 +20057,8 @@ export interface components {
         LiveTextureSubscriptionResourceV2: {
             /** Format: int64 */
             created_at_unix_ms: number;
+            /** Format: double */
+            every_s: number;
             monitor_id: string;
             object_id: string;
             requested_analysis_device: components["schemas"]["TextureAnalysisDeviceV2"];
@@ -19473,10 +20068,12 @@ export interface components {
             /** Format: int64 */
             session_epoch: number;
             session_id: string;
+            stage_id?: string | null;
             /** Format: int64 */
             start_source_step?: number | null;
             /** Format: double */
             start_source_time_s?: number | null;
+            storage_policy?: null | components["schemas"]["TextureStoragePolicyV2"];
             subscription_id: string;
             support: components["schemas"]["TextureSupportRequestV2"];
             texture_family: components["schemas"]["TextureFamilyV2"];
@@ -20824,6 +21421,7 @@ export interface components {
             /** Format: int32 */
             node_start: number;
             object_id?: string | null;
+            region_id?: string | null;
             role: string;
             surface_faces?: number[][];
             surface_node_indices?: number[] | null;
@@ -21289,6 +21887,13 @@ export interface components {
             object_id?: string | null;
             /** @description Optional explicit PBC image summation half-counts `[ix, iy]` (`0..=16`). */
             pbc_images?: number[] | null;
+            /**
+             * @description When true, atomically persist the scan under `<artifact_dir>/analysis/mfm_lift_scans/<scan_id>.json`
+             *     so it can be reopened sessionlessly by explicit `scan_id`.
+             */
+            persist_to_results?: boolean;
+            /** @description Optional explicit safe identifier for the persisted MFM lift-scan artifact. */
+            scan_id?: string | null;
             snapshot_id?: string | null;
             stage_id?: string | null;
             /** @description Tip magnetic dipole moment `(m_x, m_y, m_z)` in `A * m^2`. */
@@ -21307,6 +21912,7 @@ export interface components {
             Hz_Apm: number[];
             active_source_count: number;
             airbox_cross_check?: null | components["schemas"]["MfmAirboxCrossCheckResource"];
+            artifact_path?: string | null;
             /** Format: int64 */
             computed_at_unix_ms: number;
             d2Hz_dz2: number[];
@@ -21331,6 +21937,7 @@ export interface components {
             /** Format: double */
             phase_peak_to_peak_rad: number;
             phase_rad: number[];
+            scan_id?: string | null;
             scan_points_m: number[][];
             /** Format: int64 */
             scene_revision?: number | null;
@@ -21394,11 +22001,19 @@ export interface components {
             /** @enum {string} */
             local_lane: "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
             pcss_defaults: {
+                /** @description Explicit CPU MPI topology. Legacy Remote Engine workers cannot dispatch this allocation. */
+                cpu_mpi?: {
+                    /** @enum {string} */
+                    fabric: "infiniband_required";
+                    nodes: number;
+                    ranks_per_node: number;
+                };
                 /** @enum {string} */
                 failure_policy: "continue_independent" | "stop_on_first_error";
                 idle_auto_release_minutes: number;
                 memory_gb: number;
                 non_blocking_per_compute: boolean;
+                /** @description For CPU MPI, solver CPUs per node. Four service CPUs are added per node. */
                 num_cpus: number;
                 output_directory?: string;
                 /** @enum {string} */
@@ -21566,6 +22181,35 @@ export interface components {
         ModelAuthoringCapability: {
             available: boolean;
             reason?: string | null;
+        };
+        ModelCapabilities: {
+            evaluate: boolean;
+            fit: boolean;
+            parameter_sweep: boolean;
+            validate: boolean;
+        };
+        ModelDocumentation: {
+            assumptions_md: string;
+            equations: components["schemas"]["EquationDoc"][];
+            overview_md: string;
+            python_example: string;
+            validation_summary_md: string;
+        };
+        ModelExtensionDescriptor: {
+            /** @description Empty means allowed with any formulation unless blocked by `forbidden_combinations`. */
+            allowed_formulations?: string[];
+            default_enabled: boolean;
+            description: string;
+            id: string;
+            label: string;
+            parameter_ids?: string[];
+        };
+        ModelFormulationDescriptor: {
+            description: string;
+            equation_latex: string;
+            id: string;
+            is_default: boolean;
+            label: string;
         };
         ModelReadinessCheck: {
             id: string;
@@ -22189,6 +22833,32 @@ export interface components {
             unit?: string | null;
             validation?: string | null;
         };
+        ParameterDescriptor: {
+            /** Format: double */
+            default_value_si: number;
+            description: string;
+            /**
+             * Format: double
+             * @description Multiply SI value by `display_scale` to obtain display unit value.
+             */
+            display_scale: number;
+            display_unit: string;
+            fittable: boolean;
+            /** @description Logical Inspector group (`material`, `geometry`, `field`, `anisotropy`, `dmi`, `numerics`). */
+            group: string;
+            id: string;
+            label: string;
+            latex: string;
+            /** Format: double */
+            max_si?: number | null;
+            /** Format: double */
+            min_si?: number | null;
+            required: boolean;
+            si_unit: string;
+            symbol: string;
+            /** @description Empty means always shown; otherwise shown when any listed effect is enabled. */
+            visible_when_effects?: string[];
+        };
         ParametricCubeAxisSummary: {
             components_per_entry: number;
             display_unit: string;
@@ -22301,6 +22971,12 @@ export interface components {
         PeriodicValidationStatus: "valid" | "invalid" | "stale" | "unavailable";
         /** @enum {string} */
         PhasorConventionV2: "exp_plus_i_omega_t" | "exp_minus_i_omega_t";
+        PhysicalRoiBoxM: {
+            coordinate_frame?: components["schemas"]["TargetCoordinateFrame"];
+            max_m: number[];
+            min_m: number[];
+            reference_object_id?: string | null;
+        };
         /** @enum {string} */
         PhysicsGraphActivationResource: "configured" | "active" | "inactive" | "blocked" | "unsupported" | "unresolved";
         PhysicsGraphEdgeResource: {
@@ -23119,7 +23795,9 @@ export interface components {
             fallback_reason?: string | null;
             /** Format: int64 */
             free_vram_bytes: number;
+            precision?: string | null;
             requested_device: string;
+            resolved_device?: string | null;
             /** Format: int32 */
             tile_count: number;
             /** Format: int64 */
@@ -23150,21 +23828,26 @@ export interface components {
             dataset_revision: string;
             field_id?: string | null;
             item_id?: string | null;
+            mode_id?: string | null;
             run_id: string;
             sample_id?: string | null;
         };
         PostprocessingDefinition: {
-            data_ref: components["schemas"]["PostprocessingDataRef"];
+            analytical_refs?: components["schemas"]["AnalyticalReferenceBinding"][];
+            data_ref?: null | components["schemas"]["PostprocessingDataRef"];
             definition_id: string;
-            /** @description Versioned settings schema, e.g. `analysis.dispersion.mode_visualization.v1`. */
+            /** @description Versioned settings schema, e.g. `analysis.fft-spectrum.instance.v1`. */
             definition_schema: string;
+            folder_id?: string | null;
+            input_refs?: components["schemas"]["AnalysisInputRef"][];
             label: string;
-            /** @description Owning analysis module, e.g. `analysis.dispersion`. */
+            /** @description Owning analysis module, e.g. `analysis.fft-spectrum` or `analysis.dispersion`. */
             module_id: string;
             module_version: string;
             /** @description Node template kind; must start with `<module_id>.`. */
             node_kind: string;
             parent_definition_id?: string | null;
+            record_role?: string | null;
             /**
              * Format: int64
              * @description Bumped by the server on every change to this definition.
@@ -23174,6 +23857,8 @@ export interface components {
             settings?: {
                 [key: string]: unknown;
             };
+            /** Format: int32 */
+            sort_order?: number | null;
         };
         PostprocessingDefinitionCollectionResource: {
             count: number;
@@ -23291,6 +23976,18 @@ export interface components {
         PrescribedSotFormulaVersion: "prescribed_sot.fullmag.v1" | "prescribed_sot.legacy_fullmag.v0";
         /** @enum {string} */
         PrescribedSotSchemaVersion: "prescribed_sot.v1";
+        PresetReferencePoint: {
+            branch_id?: string | null;
+            label: string;
+            mode_id?: string | null;
+            /** Format: double */
+            rel_tolerance: number;
+            sample_id?: string | null;
+            /** Format: double */
+            x_si: number;
+            /** Format: double */
+            y_si: number;
+        };
         /** @description How the stored preview image was coloured. */
         PreviewInfo: {
             at?: string | null;
@@ -24021,6 +24718,30 @@ export interface components {
             server_mode: components["schemas"]["ServerDeploymentMode"];
             static_ui_enabled: boolean;
         };
+        PublicationCitation: {
+            authors: string;
+            doi?: string | null;
+            equations?: string[];
+            journal: string;
+            title: string;
+            /** Format: int32 */
+            year: number;
+        };
+        PublicationPreset: {
+            citation_index: number;
+            default_quantity: components["schemas"]["AnalyticalQuantityKind"];
+            default_sampling: components["schemas"]["SamplingSpec"];
+            description: string;
+            enabled_effects: string[];
+            expected_reference_points?: components["schemas"]["PresetReferencePoint"][];
+            figure_ref: string;
+            formulation_id: string;
+            label: string;
+            parameters_si: {
+                [key: string]: number;
+            };
+            preset_id: string;
+        };
         PublishExecutionProfileRequest: {
             client_intent_id: string;
             /** Format: int64 */
@@ -24457,6 +25178,22 @@ export interface components {
             render: components["schemas"]["QuantityRenderCapability"];
             request: components["schemas"]["QuantityRequestCapability"];
             scope: string;
+        };
+        ResolvedTargetScopeSummary: {
+            active_sample_count: number;
+            clipped_element_count?: number | null;
+            discretization: components["schemas"]["TargetDiscretizationKind"];
+            domain_source: string;
+            effective_bounds_max_m?: number[] | null;
+            effective_bounds_min_m?: number[] | null;
+            /** Format: double */
+            effective_volume_m3?: number | null;
+            intersected_element_count?: number | null;
+            mask_sha256?: string | null;
+            requested_scope: components["schemas"]["AnalysisTargetScope"];
+            topology_fingerprint?: string | null;
+            total_sample_count: number;
+            weighting_rule: components["schemas"]["TargetWeightRule"];
         };
         ResourceRevisionMap: {
             /** Format: int64 */
@@ -25021,6 +25758,16 @@ export interface components {
         };
         /** @enum {string} */
         SamplingProfile: "quality" | "balanced" | "interactive" | "memory_saver" | "custom";
+        SamplingSpec: {
+            axis_x?: null | components["schemas"]["AxisSamplingSpec"];
+            axis_y?: null | components["schemas"]["AxisSamplingSpec"];
+            max_modes?: number | null;
+            mode_index?: number | null;
+            /** Format: double */
+            propagation_angle_rad?: number | null;
+            sweep_param_id?: string | null;
+            sweep_values_si?: number[];
+        };
         SamplingVisualizationPatch: {
             /** Format: int64 */
             max_bytes?: number | null;
@@ -25047,13 +25794,22 @@ export interface components {
          */
         SaveProfile: "compact" | "solved" | "resume" | "archive" | "recovery";
         SavedAnalysisRecordDto: {
+            analytical_refs?: components["schemas"]["AnalyticalReferenceBinding"][];
+            data_ref?: null | components["schemas"]["PostprocessingDataRef"];
+            folder_id?: string | null;
+            input_refs?: components["schemas"]["AnalysisInputRef"][];
             kind: string;
             label: string;
             module_id: string;
             payload: Record<string, unknown>;
             record_id: string;
+            /** @description v2 role: `"analysis_instance"`, `"analytical_model_instance"`, or `"analysis_folder"`. */
+            record_role?: string | null;
             schema_version?: string;
-            source_id: string;
+            /** Format: int32 */
+            sort_order?: number | null;
+            /** @description Legacy v1 single-source identifier. Omitted on v2 sourceless models, folders, and multi-input instances. */
+            source_id?: string | null;
             updated_at_iso: string;
         };
         /** @description Minimum immutable owner needed to locate the conductor through Saved Results. */
@@ -25171,6 +25927,36 @@ export interface components {
             /** @description SHA-256 of the complete FMMT v2 or FMMT v3 body, when it fits the bounded transport. */
             topology_binary_sha256?: string | null;
             topology_fingerprint: string;
+        };
+        SavedModelCompatibilityReport: {
+            code: string;
+            migrated_contract_version?: string | null;
+            migrated_enabled_effects?: string[] | null;
+            migrated_formulation_id?: string | null;
+            migrated_model_id?: string | null;
+            migrated_model_version?: string | null;
+            migrated_parameters_si?: {
+                [key: string]: number;
+            } | null;
+            original_contract_version?: string | null;
+            original_model_id: string;
+            original_model_version: string;
+            reason?: string | null;
+            status: components["schemas"]["SavedModelCompatibilityStatus"];
+        };
+        /** @enum {string} */
+        SavedModelCompatibilityStatus: "compatible" | "proven_migration" | "blocked_read_only";
+        SavedModelRecordInput: {
+            contract_version?: string | null;
+            enabled_effects?: string[];
+            formulation_id: string;
+            implementation_version?: string | null;
+            model_id: string;
+            model_version: string;
+            parameters_si?: {
+                [key: string]: number;
+            };
+            quantity?: null | components["schemas"]["AnalyticalQuantityKind"];
         };
         SavedPlanarProbeQuery: {
             /** @description magnitude, x, y, z, u, v or normal; derived after interpolation. */
@@ -26000,6 +26786,13 @@ export interface components {
             acoustic_drives?: {
                 [key: string]: unknown;
             }[];
+            /**
+             * @description Results definitions are part of the authored scene and must survive
+             *     scene projection into project saves and authoring history.
+             */
+            analysis?: {
+                [key: string]: unknown;
+            };
             antenna_field_solve_stages?: components["schemas"]["AntennaFieldSolveStageResource"][];
             antenna_port_modes?: components["schemas"]["AntennaPortModeResource"][];
             antenna_spectrum_requests?: components["schemas"]["AntennaSpectrumRequestResource"][];
@@ -26360,6 +27153,23 @@ export interface components {
         };
         /** @enum {string} */
         ScientificAssessmentStatusResource: "converged" | "tolerance_not_met" | "limit_reached" | "invalid" | "unassessed";
+        ScientificModelProvenance: {
+            applicability_reasons?: string[];
+            applicability_status: components["schemas"]["ApplicabilityStatus"];
+            contract_version?: string;
+            effective_parameters_si: {
+                [key: string]: number;
+            };
+            enabled_effects: string[];
+            formulation_id: string;
+            implementation_validation_status: components["schemas"]["ImplementationValidationStatus"];
+            implementation_version: string;
+            input_sha256: string;
+            model_id: string;
+            model_version: string;
+            publications: components["schemas"]["PublicationCitation"][];
+            sampling: components["schemas"]["SamplingSpec"];
+        };
         ScratchSceneDocumentResource: {
             objects: components["schemas"]["SceneObjectResource"][];
             /** Format: int64 */
@@ -27491,6 +28301,8 @@ export interface components {
             solver: string;
         };
         SessionListResource: {
+            /** @description Opaque incarnation of the empty workspace for portable texture analysis. */
+            empty_texture_workspace_scope?: string | null;
             schema_version: string;
             sessions: components["schemas"]["SessionSummaryResource"][];
         };
@@ -27598,6 +28410,53 @@ export interface components {
         };
         /** @enum {string} */
         ShardStatus: "queued" | "running" | "completed" | "failed" | "cancelled";
+        SimulationApplicabilityReport: {
+            checked_assumptions?: string[];
+            reasons?: string[];
+            status: components["schemas"]["ApplicabilityStatus"];
+        };
+        /**
+         * @description Optional metadata extracted from a simulation dataset / ProblemIR used to assess
+         *     whether an analytical model's physical assumptions match the simulation.
+         */
+        SimulationContextMetadata: {
+            /** Format: double */
+            aex_j_per_m?: number | null;
+            /** Format: double */
+            alpha?: number | null;
+            demag_enabled?: boolean | null;
+            /** Format: double */
+            dmi_bulk_j_per_m2?: number | null;
+            /** Format: double */
+            dmi_ind_j_per_m2?: number | null;
+            exchange_enabled?: boolean | null;
+            /** Format: double */
+            external_field_t?: number | null;
+            /** Format: double */
+            field_polar_angle_deg?: number | null;
+            /** @description e.g. `"thin_film"`, `"nanodisk"`, `"nanowire"`, `"multilayer"`, `"bulk"`, `"arbitrary_3d"`. */
+            geometry_kind?: string | null;
+            /** Format: double */
+            ku_j_per_m3?: number | null;
+            /** Format: double */
+            lateral_size_m?: number | null;
+            /** Format: double */
+            max_k_rad_per_m?: number | null;
+            /** Format: double */
+            ms_a_per_m?: number | null;
+            periodic_in_plane?: boolean | null;
+            spatially_uniform_ground_state?: boolean | null;
+            /** Format: double */
+            thickness_m?: number | null;
+        };
+        SimulationExecutionProvenance: {
+            discretization: string;
+            precision?: string | null;
+            requested_backend?: string | null;
+            requested_device?: string | null;
+            resolved_backend?: string | null;
+            resolved_device?: string | null;
+        };
         SimulationPreparationResource: {
             active_stage_id?: null | components["schemas"]["PreparationStageId"];
             /** Format: int64 */
@@ -29207,12 +30066,45 @@ export interface components {
             /** Format: int64 */
             total_rows: number;
         };
+        TargetCatalogMethodSupport: {
+            allowed_target_kinds: components["schemas"]["AnalysisTargetKind"][];
+            operation: components["schemas"]["TrajectoryOperation"];
+            supports_index_roi: boolean;
+            supports_physical_roi: boolean;
+            supports_z_slice: boolean;
+            unavailable_reason?: string | null;
+        };
+        TargetCatalogObjectEntry: {
+            active_sample_count: number;
+            bounds_max_m?: number[] | null;
+            bounds_min_m?: number[] | null;
+            layer_id?: string | null;
+            name: string;
+            native_cell_size_m?: number[] | null;
+            native_grid_shape?: number[] | null;
+            object_id: string;
+            presentation_type?: string | null;
+        };
+        TargetCatalogRegionEntry: {
+            active_sample_count: number;
+            bounds_max_m?: number[] | null;
+            bounds_min_m?: number[] | null;
+            name: string;
+            object_id: string;
+            region_id: string;
+        };
+        /** @enum {string} */
+        TargetCoordinateFrame: "world_cartesian_m" | "object_local_m";
+        /** @enum {string} */
+        TargetDiscretizationKind: "fdm" | "fdm_multilayer" | "fem_nodal" | "sample_only";
         /**
          * @description Backend availability states intentionally stop at `ready`; `adopted` is a
          *     renderer/frontend fact and must not be inferred from an HTTP resource.
          * @enum {string}
          */
         TargetFieldAvailabilityState: "supported" | "materializing" | "ready" | "stale" | "unavailable";
+        /** @enum {string} */
+        TargetWeightRule: "auto" | "fdm_uniform_active_mask" | "fem_p1_lumped_volume_clipped" | "uniform_all_recorded_samples";
         /** @enum {string} */
         TempCleanupSchema: "on_success" | "always" | "never";
         /** @description One byte-exact replacement in the script source (`[byte_start, byte_end)`). */
@@ -29367,13 +30259,17 @@ export interface components {
             last_missing_sequence: number;
             reason: string;
             /** Format: double */
-            t_begin_s: number;
+            t_begin_s?: number | null;
             /** Format: double */
-            t_end_s: number;
+            t_end_s?: number | null;
         };
         /** @enum {string} */
         TextureJobOperationV2: "detect" | "track" | "lattice" | "collective" | "waveguide" | "classify_modes" | "thiele_fit" | "bicoherence_3ms";
         TextureJobSourceSpecV2: {
+            identity: components["schemas"]["TextureStudyResultIdentityV2"];
+            /** @enum {string} */
+            kind: "study_result";
+        } | {
             /** Format: int64 */
             expected_field_revision?: number | null;
             /** Format: int64 */
@@ -29404,7 +30300,7 @@ export interface components {
             gaps?: components["schemas"]["TextureGapRecordV2"][];
             is_complete: boolean;
             /** Format: int64 */
-            planned_sample_count: number;
+            planned_sample_count?: number | null;
             /** Format: int64 */
             recorded_sample_count: number;
         };
@@ -29424,6 +30320,8 @@ export interface components {
             content_sha256: string;
             dataset_id?: string | null;
             dataset_revision?: string | null;
+            /** @description Hash of the physical source excluding live session ownership and revision counters. */
+            portable_content_sha256?: string | null;
             run_id?: string | null;
             /** Format: int64 */
             session_epoch?: number | null;
@@ -29434,6 +30332,19 @@ export interface components {
         };
         /** @enum {string} */
         TextureStoragePolicyV2: "preview" | "tracks" | "replayable";
+        /** @description Immutable identity of a published Study result, including its producing attempt. */
+        TextureStudyResultIdentityV2: {
+            artifact_id: string;
+            artifact_sha256: string;
+            attempt_id: string;
+            case_id: string;
+            /** Format: int64 */
+            ownership_epoch: number;
+            project_id: string;
+            run_id: string;
+            step_id: string;
+            task_id: string;
+        };
         /** @enum {string} */
         TextureSupportPlaneV2: "auto" | "xy" | "xz" | "yz";
         TextureSupportRequestV2: {
@@ -29451,13 +30362,16 @@ export interface components {
             slice_mode?: components["schemas"]["TextureSliceModeV2"];
         };
         TextureSupportSummaryV2: {
+            cell_size_m?: number[] | null;
             discretization: string;
             /** Format: int32 */
             layer_index?: number | null;
             method_id: string;
             normal: number[];
             object_id: string;
+            origin_m?: number[] | null;
             periodic_axes?: boolean[];
+            periodic_bounds_uv_m?: number[] | null;
             plane: components["schemas"]["TextureSupportPlaneV2"];
             roi_bounds_m?: null | components["schemas"]["TextureRoiBoundsV2"];
             /** Format: double */
@@ -29543,6 +30457,7 @@ export interface components {
             fit_regime: string;
             /** Format: double */
             gyromagnetic_z?: number | null;
+            hall_angle_qualified?: boolean;
             identifiable_ratios?: {
                 [key: string]: number;
             };
@@ -29585,8 +30500,11 @@ export interface components {
             warnings?: string[];
         };
         ThreeMagnonChannelCandidateV2: {
+            angular_momentum_conserved?: boolean | null;
             /** Format: double */
             b2_peak: number;
+            channel_kind: string;
+            confirmed_3ms: boolean;
             /** Format: double */
             f_1_hz: number;
             /** Format: double */
@@ -29891,6 +30809,8 @@ export interface components {
             /** Format: double */
             rotary_asymmetry: number;
             rotary_sense: string;
+            /** @description Unavailable in older results. A response map does not imply an eigenmode. */
+            source_kind?: string | null;
             top_harmonics?: components["schemas"]["AzimuthalHarmonicWeightV2"][];
             /** Format: double */
             veff_ratio?: number | null;
@@ -29903,6 +30823,7 @@ export interface components {
             notes_count: number;
             output_path: string;
             plot_provenance_summary: components["schemas"]["PlotProvenanceSummaryV2"];
+            provenance_binding?: null | components["schemas"]["TopologicalPptxProvenanceBindingV2"];
             report_id: string;
             /** @example fullmag.topological_report_pptx.v1 */
             schema_version: string;
@@ -29916,15 +30837,31 @@ export interface components {
             warnings?: string[];
         };
         TopologicalPptxExportRequestV2: {
+            comparison_result_ids?: string[];
+            expected_dataset_revision?: string | null;
+            expected_result_cache_key?: string | null;
             include_sections?: string[];
             output_dir?: string | null;
             output_filename: string;
             overwrite?: boolean;
             result_id?: string | null;
+            selected_mode_ids?: string[];
             source?: null | components["schemas"]["TextureJobSourceSpecV2"];
             theme?: components["schemas"]["PptxReportThemeV2"];
             title?: string | null;
             ui_capture_attachments?: components["schemas"]["PptxUiCaptureAttachmentV2"][];
+        };
+        TopologicalPptxProvenanceBindingV2: {
+            dataset_revision?: string | null;
+            requested_analysis_device: components["schemas"]["TextureAnalysisDeviceV2"];
+            requested_execution: components["schemas"]["TextureExecutionLaneProvenanceV2"];
+            resolved_analysis_device: components["schemas"]["TextureAnalysisDeviceV2"];
+            resolved_execution: components["schemas"]["TextureExecutionLaneProvenanceV2"];
+            result_cache_key?: string | null;
+            result_id?: string | null;
+            run_id?: string | null;
+            source_id: string;
+            stage_id?: string | null;
         };
         TrajectoryArrayInfo: {
             chunks: number[];
@@ -30044,6 +30981,8 @@ export interface components {
             nyquist_hz: number;
             path: string;
             selected_array: string;
+            simulation_provenance?: null | components["schemas"]["SimulationExecutionProvenance"];
+            target_catalog?: null | components["schemas"]["TrajectoryTargetCatalog"];
             time_s_preview: number[];
             /** @description Source of the Zarr time scale. `assumed_1ps` indicates an unverified physical axis. */
             time_sampling_method?: string | null;
@@ -30066,6 +31005,8 @@ export interface components {
             focus_frequency_hz: number;
             /** @description Equilibrium magnetization unit vector `m0` estimated from the ROI initial frame. */
             m0_dir?: number[] | null;
+            /** @description Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field. */
+            mode_wavevector_rad_per_m?: number[] | null;
             nx: number;
             ny: number;
             /** @description Row-major `ny * nx` (index `y * nx + x`) phase `arg(m_tilde(x, y, f0))` in radians `[-pi, pi]`. */
@@ -30081,6 +31022,8 @@ export interface components {
             im: number[];
             /** @description Equilibrium magnetization unit vector `m0` estimated from the ROI initial frame. */
             m0_dir?: number[] | null;
+            /** @description Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field. */
+            mode_wavevector_rad_per_m?: number[] | null;
             nx: number;
             ny: number;
             nz: number;
@@ -30137,6 +31080,8 @@ export interface components {
              * @description Spatial zero-padding factor (`1`, `2`, `4`) for dispersion k-space interpolation.
              */
             k_zero_pad_factor?: number;
+            /** @description Signed [k] on the dispersion axis or [kx, ky] in rad/m for a single temporal FFT field. */
+            mode_wavevector_rad_per_m?: number[] | null;
             operation?: components["schemas"]["TrajectoryOperation"];
             /** @description Orthogonal axis reduction mode for dispersion (`coherent_magnetization` or `incoherent_power`). */
             orth_avg_mode?: components["schemas"]["TrajectoryOrthAvgMode"];
@@ -30161,6 +31106,7 @@ export interface components {
             t_end_s?: number | null;
             /** Format: double */
             t_start_s?: number | null;
+            target_scope?: null | components["schemas"]["AnalysisTargetScope"];
             /**
              * Format: int64
              * @description Optional VRAM budget cap in MiB for GPU execution / testing VRAM fallback.
@@ -30209,6 +31155,8 @@ export interface components {
             psd: number[];
             psd_unit?: string | null;
             python_script: string;
+            resolved_target?: null | components["schemas"]["ResolvedTargetScopeSummary"];
+            simulation_provenance?: null | components["schemas"]["SimulationExecutionProvenance"];
             spectrum_quantity?: string | null;
             stft_times_s: number[];
             surface_3d_freq_hz?: null | components["schemas"]["TrajectorySurface3D"];
@@ -30233,6 +31181,28 @@ export interface components {
             shape: number[];
             /** @description Row-major flattened ridge frequencies in Hz of length `shape[0] * shape[1]`. */
             values: number[];
+        };
+        TrajectoryTargetCatalog: {
+            allowed_target_kinds: components["schemas"]["AnalysisTargetKind"][];
+            bounds_max_m?: number[] | null;
+            bounds_min_m?: number[] | null;
+            coordinate_frame: components["schemas"]["TargetCoordinateFrame"];
+            default_target_kind: components["schemas"]["AnalysisTargetKind"];
+            discretization: components["schemas"]["TargetDiscretizationKind"];
+            domain_source: string;
+            has_verified_magnetic_domain: boolean;
+            magnetic_sample_count: number;
+            method_support?: components["schemas"]["TargetCatalogMethodSupport"][];
+            objects?: components["schemas"]["TargetCatalogObjectEntry"][];
+            origin_m?: number[] | null;
+            region_legend_fingerprint?: string | null;
+            regions?: components["schemas"]["TargetCatalogRegionEntry"][];
+            supports_index_roi: boolean;
+            supports_physical_roi: boolean;
+            supports_z_slice: boolean;
+            topology_fingerprint?: string | null;
+            total_sample_count: number;
+            warnings?: string[];
         };
         /** @enum {string} */
         TrajectoryWindow: "hann" | "hamming" | "blackman_harris" | "kaiser" | "tukey" | "flattop" | "rect";
@@ -30406,6 +31376,95 @@ export interface components {
         };
         /** @enum {string} */
         UploadConflictPolicy: "fail" | "overwrite" | "auto_rename";
+        UserAnalyticalModelEntry: {
+            contract_version?: string | null;
+            enabled_effects?: string[];
+            formulation_id: string;
+            id: string;
+            model_id: string;
+            model_version: string;
+            name: string;
+            notes?: string | null;
+            parameters_si?: {
+                [key: string]: number;
+            };
+            /** Format: int64 */
+            revision: number;
+            tags?: string[];
+            /** Format: int64 */
+            updated_at_ms: number;
+        };
+        UserAnalyticalModelLibraryEntry: components["schemas"]["UserAnalyticalModelEntry"] & {
+            record_compatibility: components["schemas"]["SavedModelCompatibilityReport"];
+        };
+        UserAnalyticalModelMutationResource: components["schemas"]["UserAnalyticalModelEntry"] & {
+            /** Format: int64 */
+            catalog_revision: number;
+        };
+        UserAnalyticalModelWriteRequest: {
+            contract_version?: string | null;
+            enabled_effects?: string[];
+            formulation_id: string;
+            id?: string | null;
+            model_id: string;
+            model_version: string;
+            name: string;
+            notes?: string | null;
+            parameters_si?: {
+                [key: string]: number;
+            };
+            tags?: string[];
+        };
+        ValidateRequest: {
+            /** @description Optional explicit branch selector for multi-branch models (defaults to primary branch). */
+            branch_id?: string | null;
+            /** Format: double */
+            domain_max_si?: number | null;
+            /** Format: double */
+            domain_min_si?: number | null;
+            enabled_effects?: string[];
+            formulation_id: string;
+            /** @description Optional explicit mode selector for multi-mode models. */
+            mode_id?: string | null;
+            parameters_si?: {
+                [key: string]: number;
+            };
+            quantity: components["schemas"]["AnalyticalQuantityKind"];
+            /** @description Optional stable sample identifiers aligned 1:1 with `x_si`/`y_si`. */
+            sample_ids?: string[];
+            sampling_hints?: components["schemas"]["SamplingSpec"];
+            simulation_context?: null | components["schemas"]["SimulationContextMetadata"];
+            /** Format: double */
+            tolerance_rel?: number;
+            /** @description Simulation independent axis values in SI units. */
+            x_si: number[];
+            /** @description Simulation dependent values in SI units. */
+            y_si: number[];
+        };
+        ValidateResult: {
+            applicability: components["schemas"]["SimulationApplicabilityReport"];
+            branch_id: string;
+            /** Format: double */
+            max_abs_error_si: number;
+            /** Format: double */
+            max_relative_error: number;
+            /** Format: double */
+            mean_relative_error: number;
+            mode_id?: string | null;
+            model_y_si: number[];
+            provenance: components["schemas"]["ScientificModelProvenance"];
+            quantity: components["schemas"]["AnalyticalQuantityKind"];
+            residuals_si: number[];
+            /** Format: double */
+            rmse_si: number;
+            sample_count: number;
+            sample_ids?: string[];
+            simulation_y_si: number[];
+            /** Format: double */
+            tolerance_rel: number;
+            within_tolerance: boolean;
+            x_si: number[];
+        };
         /** @enum {string} */
         VectorColorMode: "orientation" | "x" | "y" | "z" | "magnitude" | "monochrome";
         /** @enum {string} */
@@ -30997,10 +32056,12 @@ export interface components {
             recursive?: boolean;
         };
         WorkspaceRoots: {
+            revision: string;
             roots: components["schemas"]["WorkspaceRoot"][];
             source: components["schemas"]["WorkspaceRootsSource"];
         };
         WorkspaceRootsRequest: {
+            expected_revision: string;
             roots: components["schemas"]["WorkspaceRoot"][];
         };
         /** @enum {string} */
@@ -31066,6 +32127,8 @@ export interface components {
     };
     responses: never;
     parameters: {
+        /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+        FullmagEmptyTextureScope: string;
         /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
         FullmagSessionScope: string;
     };
@@ -31096,6 +32159,218 @@ export interface operations {
                 headers: {
                     /** @description Authentication challenge scheme */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_post_analysis_analytical_models_inspect_record: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SavedModelRecordInput"];
+            };
+        };
+        responses: {
+            /** @description Fail-closed saved model compatibility & proven migration assessment */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedModelCompatibilityReport"];
+                };
+            };
+            /** @description Malformed saved model record payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_post_analysis_analytical_models_model_id_evaluate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable analytical model ID, e.g. fmr.kittel */
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvaluateRequest"];
+            };
+        };
+        responses: {
+            /** @description Evaluated analytical model quantity with full scientific provenance */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvaluateResult"];
+                };
+            };
+            /** @description Invalid parameters, quantity, or forbidden effect composition */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unknown analytical model ID */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_post_analysis_analytical_models_model_id_fit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable analytical model ID, e.g. fmr.kittel */
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FitRequest"];
+            };
+        };
+        responses: {
+            /** @description Bounded nonlinear least-squares parameter fit with uncertainties */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FitResult"];
+                };
+            };
+            /** @description Invalid fit request, bounds, or composition */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unknown analytical model ID */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_post_analysis_analytical_models_model_id_validate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable analytical model ID, e.g. fmr.kittel */
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ValidateRequest"];
+            };
+        };
+        responses: {
+            /** @description Quantitative simulation validation and applicability report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidateResult"];
+                };
+            };
+            /** @description Invalid validation request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unknown analytical model ID */
+            404: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -31197,6 +32472,239 @@ export interface operations {
             };
             /** @description Folder is read-only, outside data_root, or not writable */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Sidecar revision conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_analysis_postprocessing_fdm_bloch_jobs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FdmBlochRequest"];
+            };
+        };
+        responses: {
+            /** @description CPU FP64 Bloch eigensolve started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FdmBlochJob"];
+                };
+            };
+            /** @description Invalid path, sample count or mode count */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Disallowed source or destination */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid request body */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A Bloch worker is already running */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current job or completed manifest */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FdmBlochJob"];
+                };
+            };
+            /** @description Invalid job identifier */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unknown job */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_analysis_postprocessing_fdm_bloch_jobs_job_id_cancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled or already terminal job */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FdmBlochJob"];
+                };
+            };
+            /** @description Invalid job identifier */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unknown job */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id_modes_sample_index_mode_index: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-None-Match"?: string | null;
+            };
+            path: {
+                job_id: string;
+                /** @description Zero-based path sample */
+                sample_index: number;
+                /** @description Zero-based mode within the sample */
+                mode_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description FMVP v2, f64, ReX ImX ReY ImY ReZ ImZ per cell */
+            200: {
+                headers: {
+                    /** @description SHA-256 of FMVP body */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Unchanged mode */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid identifier or indices */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No published mode at this index */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid stored mode or manifest */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -31504,7 +33012,10 @@ export interface operations {
     analysis_post_analysis_reports_pptx: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -31574,7 +33085,10 @@ export interface operations {
     analysis_get_analysis_reports_pptx_report_id: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Verified PPTX report identifier */
                 report_id: string;
@@ -31804,6 +33318,75 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    analysis_get_analysis_runs_run_id_mfm_lift_scans_scan_id: {
+        parameters: {
+            query?: {
+                /** @description Optional explicit absolute host directory for standalone/external simulation folders. */
+                folder_path?: string;
+                /** @description Optional project identifier when resolving a durable project run. */
+                project_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Saved run identifier or 'current' */
+                run_id: string;
+                /** @description Saved MFM lift-scan identifier */
+                scan_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Persisted MFM lift-scan artifact */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MfmLiftScanResource"];
+                };
+            };
+            /** @description Invalid scan_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description MFM lift-scan artifact escapes run directory */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Saved run or MFM lift-scan artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Saved MFM lift-scan artifact failed schema validation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -32100,7 +33683,10 @@ export interface operations {
     analysis_post_analysis_textures_jobs: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -32170,7 +33756,10 @@ export interface operations {
     analysis_get_analysis_textures_jobs_job_id: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis job identifier */
                 job_id: string;
@@ -32211,7 +33800,10 @@ export interface operations {
     analysis_post_analysis_textures_jobs_job_id_cancel: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis job identifier */
                 job_id: string;
@@ -32255,6 +33847,8 @@ export interface operations {
             header?: {
                 /** @description Conditional ETag */
                 "If-None-Match"?: string | null;
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
             };
             path: {
                 /** @description Texture analysis result identifier */
@@ -32308,6 +33902,8 @@ export interface operations {
             header?: {
                 /** @description Conditional ETag */
                 "If-None-Match"?: string | null;
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
             };
             path: {
                 /** @description Texture analysis result identifier */
@@ -32377,7 +33973,10 @@ export interface operations {
                 offset?: number;
                 limit?: number;
             };
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis result identifier */
                 result_id: string;
@@ -32424,7 +34023,10 @@ export interface operations {
                 offset?: number;
                 limit?: number;
             };
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis result identifier */
                 result_id: string;
@@ -37016,7 +38618,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description The shared profile changed since it was read */
+            /** @description The shared profile changed or disabling remember requires explicitly forgetting the saved login */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -37406,6 +39008,108 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    expected_attempt_id: string;
+                    expected_slurm_job_id: string;
+                    /** @description Restricted regular box RK4; total cells <= 1048576 (FDM) or 131072 (FEM), unit m0 within 1e-10. */
+                    model: {
+                        aex_j_m: number;
+                        alpha: number;
+                        cells: number[];
+                        demag: boolean;
+                        dt_s: number;
+                        /** @enum {string} */
+                        engine: "fdm" | "fem";
+                        field_a_m: number[];
+                        gamma0_m_a_s: number;
+                        m0: number[];
+                        ms_a_m: number;
+                        /** @enum {string} */
+                        schema: "fullmag.cpu_mpi.box.v1";
+                        spacing_m: number[];
+                        steps: number;
+                    };
+                    /** @enum {string} */
+                    operation: "solve_cpu_mpi";
+                    /** Format: uuid */
+                    request_id: string;
+                    /** Format: uuid */
+                    solve_id: string;
+                    task_id: number;
+                } | {
+                    expected_attempt_id: string;
+                    expected_slurm_job_id: string;
+                    /** @enum {string} */
+                    operation: "status_cpu_mpi_solve";
+                    /** Format: uuid */
+                    request_id: string;
+                    /** Format: uuid */
+                    solve_id: string;
+                    task_id: number;
+                } | {
+                    duration_minutes: number;
+                    /** @enum {string} */
+                    operation: "reserve_cpu_mpi";
+                    /** Format: uuid */
+                    request_id: string;
+                    spec: {
+                        allocation: {
+                            /** @enum {string} */
+                            fabric: "infiniband_required";
+                            memory_mib_per_node: number;
+                            nodes: number;
+                            ranks_per_node: number;
+                            /** @enum {string} */
+                            schema: "fullmag.microlab.cpu_mpi.v1";
+                            threads_per_rank: number;
+                        };
+                        /** @description One except for independent workers in pool mode. */
+                        max_workers?: number;
+                        /** @enum {string} */
+                        mode: "pcss_runner" | "pcss_per_compute" | "pcss_reserved" | "headless" | "remote-controlled" | "remote" | "pool";
+                        /** @enum {integer} */
+                        num_gpus?: 0;
+                        /** @enum {string} */
+                        partition: "standard" | "proxima-cpu";
+                        /** @description Only a personal Shared Runner can omit the project. */
+                        project_id?: number | null;
+                    };
+                } | {
+                    /** @enum {string} */
+                    operation: "status_cpu_mpi";
+                    /** Format: uuid */
+                    request_id: string;
+                } | {
+                    expected_attempt_id: string;
+                    expected_slurm_job_id: string | null;
+                    /** @enum {string} */
+                    operation: "release_cpu_mpi";
+                    /** Format: uuid */
+                    request_id: string;
+                    task_id: number;
+                } | {
+                    allocation: {
+                        /** @enum {string} */
+                        fabric: "infiniband_required";
+                        memory_mib_per_node: number;
+                        nodes: number;
+                        ranks_per_node: number;
+                        /** @enum {string} */
+                        schema: "fullmag.microlab.cpu_mpi.v1";
+                        threads_per_rank: number;
+                    };
+                    /** @description One except for independent workers in pool mode. */
+                    max_workers?: number;
+                    /** @enum {string} */
+                    mode: "pcss_runner" | "pcss_per_compute" | "pcss_reserved" | "headless" | "remote-controlled" | "remote" | "pool";
+                    /** @enum {integer} */
+                    num_gpus?: 0;
+                    /** @enum {string} */
+                    operation: "plan_cpu_mpi";
+                    /** @enum {string} */
+                    partition: "standard" | "proxima-cpu";
+                    /** @description Only a personal Shared Runner can omit the project. */
+                    project_id?: number | null;
+                } | {
                     /** @enum {string} */
                     operation: "catalog";
                 } | {
@@ -37467,6 +39171,104 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        /** @enum {string} */
+                        engine: "fdm" | "fem";
+                        expected_attempt_id: string;
+                        expected_slurm_job_id: string;
+                        nodes: number;
+                        /** @enum {string} */
+                        operation: "solve_cpu_mpi" | "status_cpu_mpi_solve";
+                        ranks: number;
+                        /** Format: uuid */
+                        request_id: string;
+                        /** Format: uuid */
+                        solve_id: string;
+                        /** @enum {string} */
+                        state: "running" | "succeeded" | "failed";
+                        summary: {
+                            energy_j: number;
+                            max_unit_error: number;
+                            mean_m: number[];
+                            peak_rss_kib: number;
+                            solve_seconds: number;
+                            steps: number;
+                            time_s: number;
+                        } | null;
+                        task_id: number;
+                    } | {
+                        allocation_sha256: string;
+                        /** @enum {boolean} */
+                        can_submit: false;
+                        duration_minutes: number;
+                        /** @enum {string} */
+                        operation: "reserve_cpu_mpi" | "status_cpu_mpi" | "release_cpu_mpi";
+                        /** Format: uuid */
+                        request_id: string;
+                        reservations: {
+                            allocated_hosts: string[];
+                            attempt_id: string;
+                            control_host: string | null;
+                            slurm_job_id: string | null;
+                            status: string;
+                            task_id: number;
+                        }[];
+                        spec: {
+                            allocation: {
+                                /** @enum {string} */
+                                fabric: "infiniband_required";
+                                memory_mib_per_node: number;
+                                nodes: number;
+                                ranks_per_node: number;
+                                /** @enum {string} */
+                                schema: "fullmag.microlab.cpu_mpi.v1";
+                                threads_per_rank: number;
+                            };
+                            /** @description One except for independent workers in pool mode. */
+                            max_workers?: number;
+                            /** @enum {string} */
+                            mode: "pcss_runner" | "pcss_per_compute" | "pcss_reserved" | "headless" | "remote-controlled" | "remote" | "pool";
+                            /** @enum {integer} */
+                            num_gpus?: 0;
+                            /** @enum {string} */
+                            partition: "standard" | "proxima-cpu";
+                            /** @description Only a personal Shared Runner can omit the project. */
+                            project_id?: number | null;
+                        };
+                    } | {
+                        allocation: {
+                            /** @enum {string} */
+                            fabric: "infiniband_required";
+                            memory_mib_per_node: number;
+                            nodes: number;
+                            ranks_per_node: number;
+                            /** @enum {string} */
+                            schema: "fullmag.microlab.cpu_mpi.v1";
+                            threads_per_rank: number;
+                        };
+                        allocation_sha256: string;
+                        budget: {
+                            allocated_cpus: number;
+                            allocated_cpus_per_node: number;
+                            concurrent_nodes: number;
+                            memory_mib: number;
+                            ranks: number;
+                            slurm_cpus_per_task: number;
+                            solver_cpus: number;
+                        };
+                        /** @enum {boolean} */
+                        can_submit: false;
+                        /** @description One except for independent workers in pool mode. */
+                        max_workers: number;
+                        /** @enum {string} */
+                        mode: "pcss_runner" | "pcss_per_compute" | "pcss_reserved" | "headless" | "remote-controlled" | "remote" | "pool";
+                        /** @enum {string} */
+                        operation: "plan_cpu_mpi";
+                        /** @enum {string} */
+                        partition: "standard" | "proxima-cpu";
+                        /** @description Only a personal Shared Runner can omit the project. */
+                        project_id: number | null;
+                        reasons: "MPI_RUNTIME_UNQUALIFIED"[];
+                    } | {
                         activity?: {
                             created_at: string | null;
                             error_code: string | null;
@@ -37488,6 +39290,12 @@ export interface operations {
                             temporary_engine?: boolean;
                             time_limit: string;
                         }[];
+                        /** @description Enables restricted Box RK4 submissions to an existing CPU MPI reservation. */
+                        cpu_mpi_box_solve_enabled?: boolean;
+                        /** @description Per-owner node ceiling for explicit CPU reservations. Zero disables new requests. */
+                        cpu_mpi_max_nodes?: number;
+                        /** @description Open CPU MPI reservation requests owned by the current account, newest first. */
+                        cpu_mpi_open_requests?: string[];
                         enabled: boolean;
                         /** @enum {string} */
                         operation: "catalog";
@@ -37681,6 +39489,16 @@ export interface operations {
                         blockers: string[];
                         /** Format: int64 */
                         cache_saved_bytes: number;
+                        cpu_mpi_allocation?: {
+                            /** @enum {string} */
+                            fabric: "infiniband_required";
+                            memory_mib_per_node: number;
+                            nodes: number;
+                            ranks_per_node: number;
+                            /** @enum {string} */
+                            schema: "fullmag.microlab.cpu_mpi.v1";
+                            threads_per_rank: number;
+                        };
                         handoffs: {
                             artifacts: string[];
                             /** @enum {string} */
@@ -37755,11 +39573,19 @@ export interface operations {
                     /** @enum {string} */
                     local_lane: "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
                     pcss_defaults: {
+                        /** @description Explicit CPU MPI topology. Legacy Remote Engine workers cannot dispatch this allocation. */
+                        cpu_mpi?: {
+                            /** @enum {string} */
+                            fabric: "infiniband_required";
+                            nodes: number;
+                            ranks_per_node: number;
+                        };
                         /** @enum {string} */
                         failure_policy: "continue_independent" | "stop_on_first_error";
                         idle_auto_release_minutes: number;
                         memory_gb: number;
                         non_blocking_per_compute: boolean;
+                        /** @description For CPU MPI, solver CPUs per node. Four service CPUs are added per node. */
                         num_cpus: number;
                         output_directory?: string;
                         /** @enum {string} */
@@ -38638,7 +40464,7 @@ export interface operations {
                 "application/json": {
                     /** Format: password */
                     cli_token: string;
-                    /** @description Encrypt and store the CLI token in the shared Windows-user profile for 1-click and automatic local resumption. False clears any older saved token. */
+                    /** @description Save this login on the host. False or omitted requests a temporary session. In the trusted local UI this returns 409 if a login is already saved. Forget the saved login explicitly first. */
                     remember_on_host?: boolean;
                 } | {
                     /** @enum {boolean} */
@@ -38699,6 +40525,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description A saved login prevents a temporary session, or the shared profile changed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Rate limit reached */
             429: {
@@ -39993,6 +41828,13 @@ export interface operations {
             };
             /** @description No active live workspace or requested object not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Persistence requested without an active run/session artifact directory */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -51241,7 +53083,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51325,7 +53167,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section image */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51393,7 +53235,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section quality */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -61771,6 +63613,13 @@ export interface operations {
             };
             /** @description No active live workspace or requested object not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Persistence requested without an active run/session artifact directory */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -73470,7 +75319,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -73557,7 +75406,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section image */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (image) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -73628,7 +75477,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FEM topology unavailable or mixed topology is not supported for cross-section quality */
+            /** @description FEM topology unavailable or quadratic geometry is incompatible with non-Tet4 cells (quality) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -83760,6 +85609,220 @@ export interface operations {
             };
         };
     };
+    workspace_get_workspace_analytical_models: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Built-in scientific analytical model manifests and user My Models entries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnalyticalModelLibraryResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Analytical model catalog storage is unavailable */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    workspace_post_workspace_analytical_models: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserAnalyticalModelWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Custom My Models configuration saved */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserAnalyticalModelMutationResource"];
+                };
+            };
+            /** @description Invalid configuration or illegal model composition */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Entry ID already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    workspace_put_workspace_analytical_models_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable custom analytical model entry identity */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnalyticalModelLibraryUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Custom My Models configuration updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserAnalyticalModelMutationResource"];
+                };
+            };
+            /** @description Invalid configuration or illegal model composition */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Entry does not exist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale base_revision */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    workspace_delete_workspace_analytical_models_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable custom analytical model entry identity */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnalyticalModelLibraryDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Custom My Models entry deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnalyticalModelLibraryDeleteResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Entry does not exist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale base_revision */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     workspace_items_get_workspace_archived_results: {
         parameters: {
             query?: never;
@@ -85445,7 +87508,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The database is read-only (newer schema) */
+            /** @description Indexed locations changed or the database is read-only */
             409: {
                 headers: {
                     [name: string]: unknown;

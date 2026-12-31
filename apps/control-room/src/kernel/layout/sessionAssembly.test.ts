@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   assemblyPhase,
@@ -297,5 +298,24 @@ describe("session assembly", () => {
       stop?.();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("keeps light-theme morph and logo coherent in session-assembly.css and bypasses inline splash under desktop splash", () => {
+    const css = readFileSync(
+      new URL("../../design/styles/session-assembly.css", import.meta.url),
+      "utf8",
+    );
+    expect(css).toContain('[data-theme="light"] .fm-assembly__logo');
+    expect(css).toContain('url("/brand/fullmag-logo-mark-light.svg")');
+    expect(css).toContain(':root:not([data-theme="light"]) .fm-assembly[data-startup-act="morph"]');
+    expect(css).toContain('[data-theme="light"] .fm-assembly[data-startup-act="logo"]');
+    expect(css).not.toMatch(/^\.fm-assembly\[data-startup-act="morph"\],/m);
+
+    const startupScript = readFileSync(
+      new URL("../../../app/workspace/WorkspaceStartupScript.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(startupScript).toContain("html[data-fullmag-desktop-splash] dialog.fm-assembly");
+    expect(startupScript).toContain("window.__FULLMAG_DESKTOP_SPLASH__ === true");
   });
 });

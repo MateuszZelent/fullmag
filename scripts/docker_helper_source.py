@@ -34,6 +34,8 @@ PRODUCTION_LAUNCHER_FILES = (
     "scripts/docker_dev.py",
     "scripts/docker_volume_dev.py",
     "scripts/docker_build_control.py",
+    "scripts/docker_storage_writers.py",
+    "scripts/docker_engine_inventory.py",
     "scripts/docker_activation_history_policy.py",
     "scripts/docker_activation_history_reader.py",
     "scripts/docker_activation_history_storage.py",
@@ -57,6 +59,8 @@ _EXECUTED_MODULES = {
     "scripts/docker_dev.py": "docker_dev",
     "scripts/docker_volume_dev.py": "docker_volume_dev",
     "scripts/docker_build_control.py": "docker_build_control",
+    "scripts/docker_storage_writers.py": "docker_storage_writers",
+    "scripts/docker_engine_inventory.py": "docker_engine_inventory",
     "scripts/docker_helper_source.py": "docker_helper_source",
     "scripts/docker_dev_host.py": "docker_dev_host",
 }

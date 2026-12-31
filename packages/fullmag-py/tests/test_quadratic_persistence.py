@@ -74,6 +74,99 @@ class QuadraticPersistenceTests(unittest.TestCase):
         self.mesh = _curved_pair()
         self.linear = replace(self.mesh, quadratic_geometry=None)
 
+    def _explicit_payload(self):
+        return {
+            "source_root": str(self.root),
+            "geometry_order": "quadratic",
+            "geometries": [{"kind": "sphere", "name": "sample", "radius": 1e-9}],
+            "declared_universe": {"size": [4e-9, 4e-9, 4e-9]},
+            "hmax": None,
+            "geometry_object_ids": {"sample": "sample"},
+            "shared_domain_mesh_source": {
+                "kind": "explicit", "source": str(self.path),
+                "region_markers": [{"geometry_name": "film", "marker": 1}],
+                "marker_owners": [{
+                    "table": "region_markers", "geometry_name": "film", "marker": 1,
+                    "target": {"object_id": "sample"},
+                }],
+            },
+        }
+
+    def test_build_mesh_publishes_explicit_domain_without_meshing_or_size_targets(self):
+        from fullmag.meshing.geometry_mesh_build import build_geometry_only_mesh
+
+        _save(self.path, self.mesh)
+        for path in (self.path.name, str(self.path)):
+            payload = self._explicit_payload()
+            payload["shared_domain_mesh_source"]["source"] = path
+            result = build_geometry_only_mesh(payload)
+            restored = mesh_data_from_ir(result["mesh"])
+            self.assertEqual(restored.topology_fingerprint_v3(), self.mesh.topology_fingerprint_v3())
+            self.assertEqual(result["region_markers"], [{"geometry_name": "sample", "marker": 1}])
+            self.assertEqual(result["mesh"]["element_markers"], [1, 0])
+            self.assertIn("mesh_statistics", result)
+            provenance = result["mesh_provenance"]
+            self.assertEqual(provenance["shared_domain_build_mode"], "explicit")
+            self.assertEqual(provenance["source_sha256"], sha256(self.path.read_bytes()).hexdigest())
+            self.assertEqual(provenance["resolved_geometry_order"], 2)
+            self.assertNotIn(str(self.root), json.dumps(provenance))
+            self.assertIsNone(provenance.get("hmax"))
+
+    def test_build_uses_archive_region_owners_only_when_table_is_omitted(self):
+        from fullmag.meshing.geometry_mesh_build import GeometryMeshBuildError, build_geometry_only_mesh
+
+        mesh = replace(self.mesh, element_markers=np.array([1, 2], dtype=np.uint32),
+                       cell_mesh_parts=np.array(["magnetic", "magnetic"]))
+        save_mesh_artifact(
+            self.path, mesh=mesh, mesh_name="study_domain", authoring_document={},
+            region_markers=[{"geometry_name": "film", "marker": 1}],
+            object_region_markers=[{"geometry_name": "Cap", "marker": 2}],
+            boundary_map={"outer": 10, "interface": 20},
+        )
+        payload = self._explicit_payload()
+        region = {"name": "Cap", "region_id": "cap-id", "enabled": True, "owner_object": "sample"}
+        payload["object_regions"] = [region]
+        result = build_geometry_only_mesh(payload)
+        self.assertEqual(result["object_region_markers"], [{"geometry_name": "cap-id", "marker": 2}])
+        for invalid in ([], [dict(region, enabled=False)], [dict(region, owner_object="other")],
+                        [region, dict(region, region_id="another")]):
+            payload["object_regions"] = invalid
+            with self.assertRaisesRegex(GeometryMeshBuildError, "owner"):
+                build_geometry_only_mesh(payload)
+        payload["object_regions"] = [region]
+        payload["shared_domain_mesh_source"]["object_region_markers"] = []
+        with self.assertRaisesRegex(GeometryMeshBuildError, "markers"):
+            build_geometry_only_mesh(payload)
+
+    def test_explicit_domain_rejects_mismatch_and_out_of_scope_paths_without_regeneration(self):
+        from fullmag.meshing.geometry_mesh_build import GeometryMeshBuildError, build_geometry_only_mesh
+
+        _save(self.path, self.mesh)
+        for case, message in [
+            ("order", "geometry_order"), ("owner", "owner"), ("markers", "markers"),
+            ("outside", "root"), ("missing", "unavailable"), ("checksum", "SHA256"),
+        ]:
+            with self.subTest(case=case):
+                payload = self._explicit_payload()
+                source = payload["shared_domain_mesh_source"]
+                if case == "order":
+                    payload["geometry_order"] = "linear"
+                elif case == "owner":
+                    source["marker_owners"][0]["target"]["object_id"] = "unknown"
+                elif case == "markers":
+                    source["region_markers"][0]["marker"] = 2
+                    source["marker_owners"][0]["marker"] = 2
+                elif case == "outside":
+                    payload["source_root"] = str(self.root / "subdirectory")
+                elif case == "missing":
+                    source["source"] = "absent.fullmag-mesh"
+                elif case == "checksum":
+                    payload["fem_domain_mesh"] = {
+                        "source": self.path.name, "sha256": "f" * 64, "build_requested": False,
+                    }
+                with self.assertRaisesRegex(GeometryMeshBuildError, message):
+                    build_geometry_only_mesh(payload)
+
     def test_ir_and_native_artifact_preserve_exact_edge_points(self) -> None:
         restored = mesh_data_from_ir(self.mesh.to_ir("study_domain"))
         self.assertEqual(restored.topology_fingerprint_v3(), self.mesh.topology_fingerprint_v3())

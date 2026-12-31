@@ -141,7 +141,8 @@ def recover(args):
         root = operation['root']
         control.write_bytes(root + '/request.json', raw)
         helper = 'fullmag-candidate-recovery-' + operation['receipt']['attempt']
-        operation['receipt'].update(helper_container=helper, volumes=names)
+        # The control lease owns helper_container through terminal settlement.
+        operation['receipt'].update(candidate_helper_container=helper, volumes=names)
         arguments = helper_arguments(control, selected, names, root + '/request.json', args.request_sha256, args.apply, helper, source_pins)
         # Revalidate immediately before starting the sole writer under the operation lease.
         again = inspect_one('container', args.backend_container_id)

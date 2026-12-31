@@ -14,7 +14,7 @@ use crate::types::{
 const LIVE_COMMAND_JOURNAL_SCHEMA: &str = "fullmag.live_command_journal.v1";
 const MAX_LIVE_COMMAND_RECORDS: usize = 256;
 const RESTART_FAILURE: &str = "api_restarted_before_terminal_command_ack";
-const LIVE_COMMAND_JOURNAL_WRITER_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const LIVE_COMMAND_JOURNAL_WRITER_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LiveCommandJournalIdentity {
@@ -195,7 +195,7 @@ pub(crate) async fn mutate<R>(
     mutate_with_writer_wait(state, snapshot, update, LIVE_COMMAND_JOURNAL_WRITER_WAIT).await
 }
 
-async fn mutate_with_writer_wait<R>(
+pub(crate) async fn mutate_with_writer_wait<R>(
     state: &AppState,
     snapshot: &SessionStateResponse,
     update: impl FnOnce(&mut VecDeque<TrackedCommandRecord>) -> Result<(R, bool), ApiError>,

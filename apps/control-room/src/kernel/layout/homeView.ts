@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 
+import { normalizeHomePage } from "./homePages";
 import { workspaceViewGeneration } from "./localViewGeneration";
 
 /**
@@ -56,12 +57,15 @@ export interface HomeViewTransitionOptions {
 export interface HomeViewSnapshot {
   readonly open: boolean;
   readonly section: HomeSection;
+  /** Explicit Settings or About selection. A bare section shows its first page. */
+  readonly page: string | null;
   readonly docPage: string | null;
 }
 
 const SERVER_SNAPSHOT: HomeViewSnapshot = {
   open: false,
   section: "home",
+  page: null,
   docPage: null,
 };
 
@@ -90,6 +94,7 @@ function updateSnapshot(
   next: {
     readonly open?: boolean;
     readonly section?: HomeSection;
+    readonly page?: string | null;
     readonly docPage?: string | null;
   },
   options?: { readonly bumpGeneration?: boolean },
@@ -107,13 +112,16 @@ function updateSnapshot(
 
   const openChanged = nextOpen !== open;
   const sectionChanged = nextSection !== section;
+  const nextPage = next.page !== undefined
+    ? normalizeHomePage(nextSection, next.page)
+    : sectionChanged ? null : snapshot.page;
   const docPageChanged = nextDocPage !== docPage;
-  if (!openChanged && !sectionChanged && !docPageChanged) return;
+  if (!openChanged && !sectionChanged && !docPageChanged && nextPage === snapshot.page) return;
 
   open = nextOpen;
   section = nextSection;
   docPage = nextDocPage;
-  snapshot = { open, section, docPage };
+  snapshot = { open, section, page: nextPage, docPage };
 
   if (options?.bumpGeneration && (openChanged || sectionChanged)) {
     workspaceViewGeneration.bump();
@@ -132,8 +140,11 @@ export const homeView = {
   },
   isOpen: (): boolean => open,
   getSection: (): HomeSection => section,
-  setSection: (nextSection: HomeSection): void => {
-    updateSnapshot({ section: nextSection });
+  setSection: (nextSection: HomeSection, page?: string | null): void => {
+    updateSnapshot({ section: nextSection, page });
+  },
+  setPage: (page: string | null): void => {
+    updateSnapshot({ page });
   },
   getDocPage: (): string | null => docPage,
   setDocPage: (nextDocPage: string | null): void => {

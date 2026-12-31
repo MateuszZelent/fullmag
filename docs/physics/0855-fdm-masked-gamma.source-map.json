@@ -1,0 +1,381 @@
+{
+  "document": {
+    "path": "docs/physics/0855-fdm-masked-gamma.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Dyskretyzacja wymaga regularnych komórek FDM z maską."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Dyskretyzacja wymaga regularnych komórek FDM z maską."
+    }
+  ],
+  "equations": [
+    {
+      "id": "masked-gamma-field",
+      "symbols": [
+        "indices",
+        "u",
+        "A",
+        "Ms",
+        "mu0",
+        "neighbors",
+        "h",
+        "N",
+        "D",
+        "m",
+        "Ba",
+        "B",
+        "tau"
+      ],
+      "sources": [
+        "newell",
+        "tensor",
+        "oracle",
+        "exchange",
+        "input",
+        "gamma"
+      ]
+    },
+    {
+      "id": "masked-gamma-stiffness",
+      "symbols": [
+        "D",
+        "m",
+        "B",
+        "E",
+        "K",
+        "J",
+        "q",
+        "dm"
+      ],
+      "sources": [
+        "gamma",
+        "exchange",
+        "tensor"
+      ]
+    },
+    {
+      "id": "masked-gamma-modes",
+      "symbols": [
+        "K",
+        "J",
+        "I",
+        "q",
+        "imaginary",
+        "b",
+        "mu0",
+        "gamma0",
+        "omega",
+        "t",
+        "f",
+        "r"
+      ],
+      "sources": [
+        "gamma",
+        "modes",
+        "preconditioner",
+        "output"
+      ]
+    },
+    {
+      "id": "masked-gamma-line",
+      "symbols": [
+        "indices",
+        "dm",
+        "f",
+        "mode",
+        "nactive",
+        "weight",
+        "fmode",
+        "width",
+        "line"
+      ],
+      "sources": [
+        "lines",
+        "output"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "indices",
+      "latex": "i,j",
+      "meaning": "Indeksy komórek magnetycznych",
+      "si_unit": "1"
+    },
+    {
+      "id": "u",
+      "latex": "u",
+      "meaning": "Pole próbne",
+      "si_unit": "1"
+    },
+    {
+      "id": "A",
+      "latex": "A",
+      "meaning": "Sztywność wymiany",
+      "si_unit": "\\mathrm{J/m}"
+    },
+    {
+      "id": "Ms",
+      "latex": "M_s",
+      "meaning": "Magnetyzacja nasycenia",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "mu0",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "neighbors",
+      "latex": "\\mathcal N_i",
+      "meaning": "Zbiór sąsiednich komórek",
+      "si_unit": "1"
+    },
+    {
+      "id": "h",
+      "latex": "h_{ij}",
+      "meaning": "Odległość środków sąsiadów przez wspólną ścianę",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "N",
+      "latex": "N_{ij}",
+      "meaning": "Uśredniony tensor demagnetyzacji z obrazami",
+      "si_unit": "1"
+    },
+    {
+      "id": "D",
+      "latex": "D",
+      "meaning": "Pochodna pola po magnetyzacji zredukowanej",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "m",
+      "latex": "m",
+      "meaning": "Jednostkowa magnetyzacja równowagowa",
+      "si_unit": "1"
+    },
+    {
+      "id": "Ba",
+      "latex": "B_a",
+      "meaning": "Jednorodne pole przyłożone",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "B",
+      "latex": "B_i",
+      "meaning": "Lokalne pole efektywne pomnożone przez przenikalność próżni",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "tau",
+      "latex": "\\tau",
+      "meaning": "Maksymalna norma momentu pola",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "E",
+      "latex": "E",
+      "meaning": "Baza styczna",
+      "si_unit": "1"
+    },
+    {
+      "id": "K",
+      "latex": "K",
+      "meaning": "Sztywność na płaszczyznach stycznych",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "J",
+      "latex": "J",
+      "meaning": "Obrót styczny o kąt prosty",
+      "si_unit": "1"
+    },
+    {
+      "id": "I",
+      "latex": "I",
+      "meaning": "Identyczność styczna",
+      "si_unit": "1"
+    },
+    {
+      "id": "q",
+      "latex": "q",
+      "meaning": "Zespolony wektor styczny",
+      "si_unit": "1"
+    },
+    {
+      "id": "dm",
+      "latex": "\\delta m",
+      "meaning": "Zespolony profil kartezjański",
+      "si_unit": "1"
+    },
+    {
+      "id": "imaginary",
+      "latex": "\\mathrm i",
+      "meaning": "Jednostka urojona",
+      "si_unit": "1"
+    },
+    {
+      "id": "b",
+      "latex": "b",
+      "meaning": "Częstość przeliczona na pole",
+      "si_unit": "\\mathrm T"
+    },
+    {
+      "id": "gamma0",
+      "latex": "\\gamma_0",
+      "meaning": "Dodatni współczynnik żyromagnetyczny dla pola H",
+      "si_unit": "\\mathrm{m/(A\\,s)}"
+    },
+    {
+      "id": "omega",
+      "latex": "\\omega",
+      "meaning": "Częstość kołowa",
+      "si_unit": "\\mathrm{rad/s}"
+    },
+    {
+      "id": "t",
+      "latex": "t",
+      "meaning": "Czas",
+      "si_unit": "\\mathrm s"
+    },
+    {
+      "id": "f",
+      "latex": "f",
+      "meaning": "Częstotliwość",
+      "si_unit": "\\mathrm{Hz}"
+    },
+    {
+      "id": "r",
+      "latex": "r",
+      "meaning": "Względne residuum",
+      "si_unit": "1"
+    },
+    {
+      "id": "mode",
+      "latex": "\\nu",
+      "meaning": "Numer modu",
+      "si_unit": "1"
+    },
+    {
+      "id": "nactive",
+      "latex": "N_\\mathrm{a}",
+      "meaning": "Liczba komórek magnetycznych",
+      "si_unit": "1"
+    },
+    {
+      "id": "weight",
+      "latex": "W_\\nu",
+      "meaning": "Udział jednorodnej składowej w osi y",
+      "si_unit": "1"
+    },
+    {
+      "id": "fmode",
+      "latex": "f_\\nu",
+      "meaning": "Częstotliwość własna modu",
+      "si_unit": "\\mathrm{Hz}"
+    },
+    {
+      "id": "width",
+      "latex": "\\Delta f",
+      "meaning": "Pełna szerokość w połowie maksimum",
+      "si_unit": "\\mathrm{Hz}"
+    },
+    {
+      "id": "line",
+      "latex": "S",
+      "meaning": "Suma poszerzonych linii",
+      "si_unit": "1"
+    }
+  ],
+  "sources": [
+    {
+      "id": "newell",
+      "path": "crates/fullmag-fdm-demag/src/newell.rs",
+      "symbol": "try_compute_periodic_xy_newell_kernels_with_pz",
+      "responsibility": "Obrazy w płaszczyźnie i otwarta oś z"
+    },
+    {
+      "id": "planner",
+      "path": "crates/fullmag-plan/src/fdm.rs",
+      "symbol": "plan_fdm_bloch_slab_eigen",
+      "responsibility": "Ograniczenia istniejącego etapu"
+    },
+    {
+      "id": "tensor",
+      "path": "examples/validation/fdm_antidot_gamma/solve_gamma.py",
+      "symbol": "periodic_tensor",
+      "responsibility": "Tensor FFT"
+    },
+    {
+      "id": "gamma",
+      "path": "examples/validation/fdm_antidot_gamma/solve_gamma.py",
+      "symbol": "class GammaOperator",
+      "responsibility": "Sztywność i pola"
+    },
+    {
+      "id": "modes",
+      "path": "examples/validation/fdm_antidot_gamma/solve_gamma.py",
+      "symbol": "solve_modes",
+      "responsibility": "Widmo i mody"
+    },
+    {
+      "id": "oracle",
+      "path": "scripts/verify_fdm_multilayer_independent_oracle.py",
+      "symbol": "independent_newell_tensor",
+      "responsibility": "Całka dla pary komórek"
+    },
+    {
+      "id": "exchange",
+      "path": "examples/validation/fdm_antidot_gamma/solve_gamma.py",
+      "symbol": "exchange_matrix",
+      "responsibility": "Wymiana z maską"
+    },
+    {
+      "id": "input",
+      "path": "examples/validation/fdm_antidot_gamma/solve_gamma.py",
+      "symbol": "read_equilibrium",
+      "responsibility": "Kontrola klatki i pól końcowych"
+    },
+    {
+      "id": "preconditioner",
+      "path": "examples/validation/fdm_antidot_gamma/solve_gamma.py",
+      "symbol": "film_preconditioner",
+      "responsibility": "Wstępne uwarunkowanie"
+    },
+    {
+      "id": "output",
+      "path": "examples/validation/fdm_antidot_gamma/solve_gamma.py",
+      "symbol": "write_outputs",
+      "responsibility": "Profile, widmo i udziały"
+    },
+    {
+      "id": "lines",
+      "path": "examples/validation/fdm_antidot_gamma/solve_gamma.py",
+      "symbol": "spectrum_line",
+      "responsibility": "Linia widma do analizy tabelarycznej"
+    }
+  ],
+  "public_api": {
+    "parameters": []
+  }
+}

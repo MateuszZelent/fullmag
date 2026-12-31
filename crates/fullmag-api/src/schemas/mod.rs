@@ -15,6 +15,7 @@ pub mod diagnostics;
 pub mod display;
 pub mod domain;
 pub mod fields;
+pub mod fdm_bloch;
 #[allow(dead_code)]
 pub mod frozen_spins;
 pub mod gpu;

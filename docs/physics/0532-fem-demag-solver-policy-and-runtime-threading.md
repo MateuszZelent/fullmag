@@ -403,6 +403,27 @@ solver kind, iteration count, residual, relative/absolute tolerance, and
 maximum iterations. Last-attempt iteration/residual telemetry remains
 available for diagnosis, but the failed field is never current solver state.
 
+The reduced periodic FEM CPU solver starts CG from the last accepted
+potential when available. MFEM compares a preconditioned residual with
+the initial residual of that call. Fullmag independently checks the
+Euclidean norm of the reduced residual against the current reduced load.
+For a zero load the solver compares the absolute residual directly with
+the requested threshold. A large decrease in load can make a warm start
+pass MFEM's stopping test while failing the independent check.
+
+In this case only, a finite candidate with reported convergence can be
+discarded and CG restarted once at zero using the remaining iterations.
+Both attempts count towards the same `max_iterations`. The external
+relative and absolute tolerances and the acceptance test stay unchanged.
+If the restart fails, the last accepted potential is restored. The rejected
+candidate is never lifted. A nonfinite residual, a solver error or an
+exhausted iteration budget cannot trigger this restart. The CPU test
+`periodic_demag_reuses_warm_start_and_resets_after_failure` checks both a
+decrease of load and preservation of the accepted state after rejection.
+This change applies only to reduced periodic FEM CPU Poisson. It leaves
+the field equations, Python and ProblemIR parameters, FDM and FEM CUDA
+unchanged.
+
 The CPU Fredkin–Koehler (FK) implementation calls the same sparse solver
 for the gauged Neumann system and the Dirichlet correction. The HYPRE
 branch recomputes the Euclidean residual on the host for both systems.
@@ -1152,6 +1173,7 @@ managed-runtime qualification.
 | General strict GPU default test | `crates/fullmag-runner/src/native_fem.rs` | `unresolved_gpu_demag_policy_uses_public_amg_default_for_non_pgbb` | Checks that the omitted-policy non-PGBB strict GPU Poisson default is CG/AMG. | FEM GPU | Resolver regression test, renamed from `unresolved_gpu_demag_policy_prefers_jacobi_preconditioner_for_non_pgbb` in update 2026-11-23; not compiled or run for this change. The link shows that predecessor at the reviewed revision. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/crates/fullmag-runner/src/native_fem.rs#L8641) |
 | PGBB strict GPU default test | `crates/fullmag-runner/src/native_fem.rs` | `unresolved_gpu_demag_policy_prefers_amg_preconditioner_for_pgbb` | Checks the omitted-policy PGBB strict GPU default. | FEM GPU | Existing resolver regression test; not run for this documentation change. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/crates/fullmag-runner/src/native_fem.rs#L8654) |
 | CPU Poisson solver | `backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp` | `solve_demag_poisson_hypre` | Configures Hypre solver/preconditioner and validates the attempted solve. | FEM CPU | Source-visible; this page does not claim a fresh CPU runtime qualification. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp#L211) |
+| Periodic CPU Poisson restart | `backends/fem/cpu/mfem/interactions/demag_poisson_periodic.cpp` | `solve_demag_periodic_poisson_reduced` | Certifies each candidate and shares one iteration limit between both initial guesses. | FEM CPU | `periodic_demag_reuses_warm_start_and_resets_after_failure` in `backends/fem/tests/demag_poisson_contract.cpp` | [source](../../backends/fem/cpu/mfem/interactions/demag_poisson_periodic.cpp) |
 | GPU Poisson residual validation | `backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp` | `validate_demag_poisson_hypre_device_solve` | Independently certifies Euclidean RHS and residual norms after every device-HYPRE solve. | FEM GPU | Native RED/GREEN and seven-step full-Zarr OFF parity passed; see section 5.1. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp#L452) |
 | Shared GPU HYPRE policy owner | `backends/fem/gpu/cuda/runtime/hypre_device_policy.cpp` | `configure_hypre_cuda_device_policy` | Configures checked device/vendor setters once per process and shares a snapshot. | Native FEM GPU consumers | Source contract; not a new runtime or speedup qualification. | [source](https://github.com/MateuszZelent/fullmag/blob/70d35b84dae4e840e8cc881c35ef45014c604284/backends/fem/gpu/cuda/runtime/hypre_device_policy.cpp#L151) |
 | Shared GPU HYPRE readiness | `backends/fem/gpu/cuda/runtime/hypre_device_policy.cpp` | `hypre_cuda_device_policy_is_available` | Requires configured device memory/execution and all vendor sparse flags without an error. | Native FEM GPU consumers | Source contract; setter success does not prove full GPU residency. | [source](https://github.com/MateuszZelent/fullmag/blob/70d35b84dae4e840e8cc881c35ef45014c604284/backends/fem/gpu/cuda/runtime/hypre_device_policy.cpp#L103) |

@@ -1,7 +1,24 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 
-import { readStableViewportPngReference, readViewportInspectorState } from "./viewport-export-browser-qa.mjs";
+import {
+  matchesExportQualityRoute,
+  readStableViewportPngReference,
+  readViewportInspectorState,
+} from "./viewport-export-browser-qa.mjs";
+
+test("export visits Quality without changing the session, selection, API pin or other panels", () => {
+  const path = "http://127.0.0.1:3100/session/S~disk/3dview/airbox/visualization";
+  const before = path + "?fullmag_api_instance=a&right=export&hide=left&hide=right#test";
+  const quality = path + "?fullmag_api_instance=a&right=view%3Aquality&hide=left#test";
+  assert.ok(matchesExportQualityRoute(path, path + "?right=view%3Aquality"));
+  assert.ok(matchesExportQualityRoute(before, quality));
+  for (const changed of [
+    quality.replace("S~disk", "B~disk"), quality.replace("airbox", "objects/film"),
+    quality.replace("instance=a", "instance=b"), quality.replace("hide=left", "hide=right"),
+    quality.replace("quality", "appearance"), quality.replace("#test", "&right=export#test"),
+  ]) assert.equal(matchesExportQualityRoute(before, changed), false, changed);
+});
 
 function makePage({ context, open, selectedTab }) {
   const button = {

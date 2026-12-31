@@ -191,7 +191,7 @@ class DockerDevUpReconciliationTests(unittest.TestCase):
                     "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard", "fem-cpu-pgbb-reuse",
                     "fem-cuda-object-average", "fem-cpu-threads", "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
                     "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                    "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"}
+                    "fem-cudss-poisson-budget", "fdm-distributed-demag-fft", "cpu-mpi"}
         for command_name in ("build", "up", "recreate-volume"):
             with self.subTest(command=command_name):
                 command = commands[command_name]
@@ -566,6 +566,55 @@ class DockerDevUpReconciliationTests(unittest.TestCase):
         group.control.read.return_value = None
         with self.assertRaises(docker_dev_up.BuildInputUnknown):
             self._build_input_match_impl(group)
+
+    def test_invalid_preview_blocks_even_an_independent_image_recreation(self):
+        from docker_build_control import BuildControlError
+        group = _group()
+        with patch.dict("os.environ", {"FULLMAG_DEV_SHARED_GC_PREVIEW": "typo"}), \
+                patch.object(docker_dev_up, "_discover_group", return_value=group), \
+                patch.object(docker_dev_up, "_build_inputs_match", side_effect=docker_dev_up.BuildInputDrift("image")), \
+                patch.object(docker_dev_up, "_recreate_after_drift") as recreate:
+            with self.assertRaisesRegex(BuildControlError, "preview"):
+                docker_dev_up.ensure_up(_args())
+            recreate.assert_not_called()
+
+    def test_reference_index_requires_explicit_recreation_even_on_warm_resume(self):
+        group = _group(backend_running=False, frontend_running=False)
+        with patch.dict("os.environ", {"FULLMAG_DEV_PACKAGE_REFERENCES": "1"}), \
+                patch.object(docker_dev_up, "_discover_group", return_value=group), \
+                patch.object(docker_dev_up, "_build_inputs_match"), \
+                patch.object(docker_dev_up, "_script_output_mapping_matches", return_value=True), \
+                patch.object(docker_dev_up, "_image_helpers_match", return_value=True), \
+                patch.object(docker_dev_up, "_recreate_after_drift") as recreate, \
+                patch("docker_volume_dev.resume") as resume:
+            docker_dev_up.ensure_up(_args())
+            resume.assert_not_called()
+            recreate.assert_called_once()
+
+    def test_index_reuse_change_cannot_resume_a_strict_service(self):
+        group = _group(backend_running=False, frontend_running=False)
+        with patch.dict("os.environ", {"FULLMAG_DEV_GIT_INDEX_REUSE": "1"}), \
+                patch.object(docker_dev_up, "_discover_group", return_value=group), \
+                patch.object(docker_dev_up, "_build_inputs_match"), \
+                patch.object(docker_dev_up, "_script_output_mapping_matches", return_value=True), \
+                patch.object(docker_dev_up, "_image_helpers_match", return_value=True), \
+                patch.object(docker_dev_up, "_recreate_after_drift") as recreate, \
+                patch("docker_volume_dev.resume") as resume:
+            docker_dev_up.ensure_up(_args())
+            resume.assert_not_called()
+            recreate.assert_called_once()
+
+    def test_shared_preview_never_resumes_an_applying_group(self):
+        group = _group(backend_running=False, frontend_running=False)
+        with patch.dict("os.environ", {"FULLMAG_DEV_SHARED_GC_PREVIEW": "1"}), \
+                patch.object(docker_dev_up, "_discover_group", return_value=group), \
+                patch.object(docker_dev_up, "_script_output_mapping_matches", return_value=True), \
+                patch.object(docker_dev_up, "_image_helpers_match", return_value=True), \
+                patch.object(docker_dev_up, "_recreate_after_drift") as recreate, \
+                patch("docker_volume_dev.resume") as resume:
+            docker_dev_up.ensure_up(_args())
+            resume.assert_not_called()
+            recreate.assert_called_once()
 
     def test_healthy_unchanged_group_is_reused_without_restart(self):
         group = _group()
@@ -1027,6 +1076,30 @@ class DockerDevUpReconciliationTests(unittest.TestCase):
 
 
 class RetainedSemanticBuildReceiptTests(unittest.TestCase):
+    def test_only_the_ordered_podman_cdi_override_is_an_admissible_duplicate(self):
+        env = ["NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_VISIBLE_DEVICES=void"]
+        group = SimpleNamespace(backend={"Config": {"Env": env}},
+                                document={"services": {"backend": {"devices": ["nvidia.com/gpu=all"]}}})
+        with patch.object(docker_dev_up, "current_engine", return_value=SimpleNamespace(engine="podman")):
+            self.assertEqual(docker_dev_up._backend_environment(group), {"NVIDIA_VISIBLE_DEVICES": "void"})
+            for bad in (env[::-1], env + env[1:], env + ["A=1", "A=1"], ["NVIDIA_VISIBLE_DEVICES=0", env[1]]):
+                group.backend["Config"]["Env"] = bad
+                with self.assertRaises(docker_dev_up.BuildInputUnknown):
+                    docker_dev_up._backend_environment(group)
+            group.backend["Config"]["Env"] = env
+            group.document["services"]["backend"]["devices"] = []
+            with self.assertRaises(docker_dev_up.BuildInputUnknown):
+                docker_dev_up._backend_environment(group)
+        group.document["services"]["backend"]["devices"] = ["nvidia.com/gpu=all"]
+        with self.assertRaises(docker_dev_up.BuildInputUnknown):
+            docker_dev_up._backend_environment(group)
+
+    def test_reconciliation_includes_the_same_podman_ignore_file_as_the_builder(self):
+        with patch.object(docker_dev_up, "current_engine", return_value=SimpleNamespace(engine="podman")), \
+                patch("bootstrap_docker_toolchain.read_input", return_value=b"context"):
+            manifest = docker_dev_up._image_input_manifest(Path("/repo"), (("a", "helper"),), "Dockerfile.dockerignore")
+        self.assertEqual([entry["path"] for entry in manifest], [".dockerignore", "Dockerfile.dockerignore", "helper"])
+
     def fixtures(self):
         token='9c4bc6be2de043d1b87c56648fa2f189'
         payloads={

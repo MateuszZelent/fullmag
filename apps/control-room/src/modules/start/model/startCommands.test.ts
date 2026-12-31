@@ -8,6 +8,8 @@ import { homeView } from "@/kernel/layout/homeView";
 import { microLabModule } from "@/kernel/remote/microLabModule";
 import { SHELL_COMMANDS } from "@/kernel/layout/shellCommands";
 
+import { openAboutPage, openSettingsPage } from "../sections/SettingsSection.navigation";
+
 import {
   START_COMMANDS,
   registerMicroLabNavigation,
@@ -107,6 +109,23 @@ describe("start commands", () => {
     expect(startScreenStore.getSnapshot().section).toBe("analyze");
     await registry.execute("start.section.home", WITH_PROJECTS);
     expect(startScreenStore.getSnapshot().section).toBe("home");
+  });
+
+  it("honors page shortcuts across remounts and returns to the section root for rail and Help commands", async () => {
+    const registry = registryWithShellAndStart();
+    openSettingsPage("compute");
+    const detach = startScreenStore.attach(hostFor(registry));
+    expect(startScreenStore.getSnapshot().section).toBe("settings");
+    detach();
+    startScreenStore.attach(hostFor(registry));
+    expect(homeView.getSnapshot().page).toBe("compute");
+
+    await registry.execute("start.section.settings", WITH_PROJECTS);
+    expect(homeView.getSnapshot()).toMatchObject({ section: "settings", page: null });
+    openAboutPage("toolchain");
+    expect(homeView.getSnapshot()).toMatchObject({ section: "about", page: "toolchain" });
+    await registry.execute("workspace.about-help", WITH_PROJECTS);
+    expect(homeView.getSnapshot()).toMatchObject({ open: true, section: "about", page: null });
   });
 
   it("acts on the selected project only when one is selected", async () => {

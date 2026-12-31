@@ -61,6 +61,7 @@ describe("AnalyzeSection and Start entry points", () => {
     );
 
     expect(html).toContain("Result preview");
+    expect(html).toContain("Open in Analyze");
     expect(html).toContain("Analyze Studio");
     expect(html.match(/Empty session/g)).toHaveLength(1);
     expect(html).toContain('data-start-open-analyze-path="true"');

@@ -1946,7 +1946,15 @@ pub async fn restore_authoring_script(
                 ));
             }
         }
-        entry.clone()
+        // Script history owns the physical scene and script. Results definitions
+        // are independently edited and must survive an older script restore.
+        let current_scene = snapshot.scene_document.as_ref()
+            .ok_or_else(|| ApiError::not_found("no active local scene"))?;
+        let mut restored = entry.clone();
+        restored.scene_document = restore_scene_with_current_analysis(
+            restored.scene_document, current_scene,
+        );
+        restored
     };
 
     // 4. Atomic restore of S3 + verified S2_applied through the shared scene-mutation
@@ -2903,4 +2911,37 @@ fn resolve_save_target_with_anchor(
         .map(PathBuf::from)
         .ok_or_else(|| ApiError::bad_request("script save target has no parent directory"))?;
     Ok((resolved, parent, false))
+}
+
+/// Results definitions are edited independently of the paired script history.
+fn restore_scene_with_current_analysis(mut historical: SceneDocument, current: &SceneDocument) -> SceneDocument {
+    historical.analysis = current.analysis.clone();
+    historical
+}
+
+#[cfg(test)]
+mod scene_analysis_restore_tests {
+    use super::*;
+
+    #[test]
+    fn paired_restore_keeps_current_texture_analysis_including_explicit_clear() {
+        let historical: SceneDocument = serde_json::from_value(serde_json::json!({
+            "version": "scene.v2", "revision": 1,
+            "analysis": {"postprocessing_definitions": [{
+                "definition_id": "old", "revision": 1, "module_id": "analysis.test",
+                "module_version": "1", "definition_schema": "analysis.test.v1",
+                "node_kind": "analysis.test.recipe", "label": "Old",
+                "data_ref": {"run_id": "run", "dataset_id": "data", "dataset_revision": "1"},
+                "settings": {"value": 1}
+            }]}
+        })).unwrap();
+        let mut current = historical.clone();
+        current.revision = 2;
+        current.analysis.postprocessing_definitions[0].definition_id = "new".into();
+        let restored = restore_scene_with_current_analysis(historical.clone(), &current);
+        assert_eq!(restored.revision, 1);
+        assert_eq!(restored.analysis, current.analysis);
+        current.analysis = Default::default();
+        assert!(restore_scene_with_current_analysis(historical, &current).analysis.is_empty());
+    }
 }

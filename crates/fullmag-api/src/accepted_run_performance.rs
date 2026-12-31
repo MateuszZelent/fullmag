@@ -287,7 +287,20 @@ pub(crate) fn load(
     allow_terminal_fallback: bool,
 ) -> Result<RunPerformanceResource> {
     let _elapsed = crate::live_accepted_projection::ProjectionPhaseTimer::new("performance_load");
-    let deadline = std::time::Instant::now() + OBSERVATION_BUSY_RETRY_BUDGET;
+    load_with_clock(
+        root, run_id, stages, allow_terminal_fallback, std::time::Instant::now, std::thread::sleep,
+    )
+}
+
+fn load_with_clock(
+    root: &Path,
+    run_id: &str,
+    stages: &[(u32, String)],
+    allow_terminal_fallback: bool,
+    now: impl Fn() -> std::time::Instant,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<RunPerformanceResource> {
+    let deadline = now() + OBSERVATION_BUSY_RETRY_BUDGET;
     let mut busy_retries = 0_u32;
     loop {
         match load_verified(root, run_id, stages, allow_terminal_fallback) {
@@ -298,12 +311,12 @@ pub(crate) fn load(
             // live telemetry; never read around the fence or reuse an
             // unverified partial observation.
             Err(error) if is_observation_busy(&error)
-                && std::time::Instant::now() < deadline =>
+                && now() < deadline =>
             {
                 let delay_ms = (5_u64 << busy_retries.min(2)).min(20);
                 busy_retries = busy_retries.saturating_add(1);
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms)
-                    .min(deadline.saturating_duration_since(std::time::Instant::now())));
+                wait(std::time::Duration::from_millis(delay_ms)
+                    .min(deadline.saturating_duration_since(now())));
             }
             // A busy read observed no new authority. Once the short retry
             // budget expires, resource-hook error semantics retain the
@@ -891,23 +904,31 @@ mod tests {
 
     #[test]
     fn performance_read_retries_a_short_store_writer_lease_without_dropping_the_fence() {
+        use std::{cell::Cell, time::{Duration, Instant}};
+
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::open(directory.path().join("store")).unwrap();
-        let root = store.root().to_path_buf();
-        let writer_root = root.clone();
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let writer = std::thread::spawn(move || {
-            let writer_store = SessionStore::open_existing(&writer_root).unwrap();
-            let lease = writer_store.write_transaction().unwrap();
-            held_tx.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(35));
-            drop(lease);
-        });
-        held_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        let mut writer = Some(store.write_transaction().unwrap());
+        // Keep the real exclusive lease across three reads. Advance only the
+        // retry clock so a descheduled CI worker cannot outlive this budget.
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let mut delays = Vec::new();
+        let resource = load_with_clock(
+            store.root(), "run", &[], false,
+            || now.get(),
+            |delay| {
+                delays.push(delay.as_millis());
+                now.set(now.get() + delay);
+                if now.get() >= start + Duration::from_millis(35) {
+                    drop(writer.take());
+                }
+            },
+        ).unwrap();
 
-        let resource = load(&root, "run", &[], false).unwrap();
+        assert_eq!(delays, [5, 10, 20]);
+        assert!(writer.is_none());
         assert_eq!(resource.state, "unavailable");
-        writer.join().unwrap();
     }
 
     #[test]

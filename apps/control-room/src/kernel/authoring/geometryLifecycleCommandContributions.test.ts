@@ -425,23 +425,24 @@ describe("geometry lifecycle command contributions", () => {
       mesh_reason: "selected-object",
       mesh_target: { kind: "object_mesh", object_id: "box" },
     });
-    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(1);
+    const expectedObjectToken = "object-mesh-completion:cmd-1:box:1";
+    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(expectedObjectToken);
     expect(resources.getRevision(SIMULATION_PREPARATION_PATH)).toBe("mesh:1");
     expect(
       resources.getRevision(
         MESHING_OBJECT_TOPOLOGY_PATH.replace("{object_id}", "box"),
       ),
-    ).toBe(1);
+    ).toBe(expectedObjectToken);
     expect(
       resources.getRevision(
         MESHING_OBJECT_REPORT_PATH.replace("{object_id}", "box"),
       ),
-    ).toBe(1);
+    ).toBe(expectedObjectToken);
     expect(
       resources.getRevision(
         MESHING_OBJECT_QUALITY_PATH.replace("{object_id}", "box"),
       ),
-    ).toBe(1);
+    ).toBe(expectedObjectToken);
     expect(meshEvents).toEqual([
       {
         requestId: expect.stringMatching(/^mesh-confirm-/),
@@ -498,7 +499,9 @@ describe("geometry lifecycle command contributions", () => {
       mesh_reason: "shared-domain",
       mesh_target: { kind: "study_domain" },
     });
-    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(2);
+    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(
+      "mesh-completion:cmd-shared:2",
+    );
     expect(meshEvents).toEqual([
       {
         requestId: expect.stringMatching(/^mesh-confirm-/),
@@ -788,19 +791,20 @@ describe("geometry lifecycle command contributions", () => {
       mesh_reason: "quality_threshold_refinement",
       mesh_target: { kind: "study_domain" },
     });
-    expect(resources.getRevision(MESHING_BUILDS_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SUMMARY_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SEMANTICS_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(3);
+    const expectedToken = "mesh-completion:cmd-refine:3";
+    expect(resources.getRevision(MESHING_BUILDS_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SUMMARY_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SEMANTICS_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(expectedToken);
     expect(resources.getRevision(SIMULATION_PREPARATION_PATH)).toBe("mesh:3");
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_REPORT_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH)).toBe(3);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_REPORT_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH)).toBe(expectedToken);
     expect(
       resources.getRevision(MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH),
-    ).toBe(3);
+    ).toBe(expectedToken);
   });
 
   it.each([undefined, "gen-obsolete"])("blocks an unbound or stale quality refinement (%s)", async (generation_id) => {
@@ -1959,6 +1963,148 @@ describe("geometry lifecycle command contributions", () => {
     expect(detail).toHaveBeenCalledWith("cmd-B", { sessionScopeKey: "session=B&epoch=2" });
   });
 
+  it.each(["queued", "accepted", "dispatched", "running"])("publishes a slow %s mesh without a second Build or manual observation", async (status) => {
+    vi.useFakeTimers();
+    try {
+      const registry = registryWithLifecycleCommands();
+      const bus = new EventBus<KernelEventMap>();
+      const resources = new ResourceInvalidationController(bus);
+      resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, 1);
+      const submit = vi.fn(async () => ({ accepted: true, command_id: "cmd-slow" }));
+      const detail = vi.fn().mockResolvedValue({ command_id: "cmd-slow", status });
+      const result = registry.execute("mesh.build-shared-domain", {
+        api: { commands: { submit, detail } } as never, bus, resources, resourceData: sessionStatus("fem"),
+        source: "test", sessionScopeKey: "session=A&epoch=1", isCurrentSessionScope: () => true,
+      });
+      await vi.advanceTimersByTimeAsync(470_000);
+      expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(1);
+      detail.mockResolvedValue({
+        command_id: "cmd-slow", status: "completed", seq: 90,
+        resource_invalidations: [{ resource_key: "data/domain/topology", revision: 3 }],
+      });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await result).toEqual({ commandId: "cmd-slow", status: "completed" });
+      expect(submit).toHaveBeenCalledOnce();
+      expect(detail).toHaveBeenLastCalledWith("cmd-slow", { sessionScopeKey: "session=A&epoch=1" });
+      expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe("mesh-completion:cmd-slow:3");
+      expect(resources.getRevision(DATA_DOMAIN_TOPOLOGY_PATH)).toBe("mesh-completion:cmd-slow:3");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops a long mesh watch before polling an obsolete session again", async () => {
+    vi.useFakeTimers();
+    try {
+      let current = true;
+      const registry = registryWithLifecycleCommands();
+      const submit = vi.fn(async () => ({ accepted: true, command_id: "cmd-slow-A" }));
+      const detail = vi.fn().mockResolvedValue({ command_id: "cmd-slow-A", status: "running" });
+      const result = registry.execute("mesh.build-shared-domain", {
+        api: { commands: { submit, detail } } as never, resourceData: sessionStatus("fem"),
+        source: "test", sessionScopeKey: "session=A&epoch=1", isCurrentSessionScope: () => current,
+      });
+      await vi.advanceTimersByTimeAsync(470_000);
+      const polls = detail.mock.calls.length;
+      current = false;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await result).toMatchObject({ status: "cancelled" });
+      expect(detail).toHaveBeenCalledTimes(polls);
+      expect(submit).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses a long watch on workspace suspension and resumes the same command", async () => {
+    vi.useFakeTimers();
+    try {
+      const registry = registryWithLifecycleCommands();
+      const controller = new AbortController();
+      registry.attachWorkspaceAbortSignal(controller.signal);
+      const submit = vi.fn(async () => ({ accepted: true, command_id: "cmd-suspended" }));
+      const detail = vi.fn().mockResolvedValue({ command_id: "cmd-suspended", status: "accepted" });
+      const context: CommandContext = {
+        api: { commands: { submit, detail } } as never, resourceData: sessionStatus("fem"),
+        source: "test", sessionScopeKey: "session=A&epoch=1", isCurrentSessionScope: () => true,
+      };
+      const result = registry.execute("mesh.build-shared-domain", context);
+      await vi.advanceTimersByTimeAsync(470_000);
+      const polls = detail.mock.calls.length;
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(await result).toMatchObject({ commandId: "cmd-suspended", status: "pending" });
+      expect(detail).toHaveBeenLastCalledWith("cmd-suspended", {
+        sessionScopeKey: context.sessionScopeKey, signal: controller.signal,
+      });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(detail).toHaveBeenCalledTimes(polls);
+      detail.mockResolvedValue({
+        command_id: "cmd-suspended", status: "completed", seq: 5,
+        resource_invalidations: [{ resource_key: "data/domain/topology", revision: 3 }],
+      });
+      expect(await resumeMeshBuildObservation(context)).toEqual({ commandId: "cmd-suspended", status: "completed" });
+      expect(submit).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("releases the build when the backend finishes a command with a cancelled outcome", async () => {
+    const registry = registryWithLifecycleCommands();
+    const submit = vi.fn().mockResolvedValueOnce({ accepted: true, command_id: "cancelled" })
+      .mockResolvedValue({ accepted: true, command_id: "next" });
+    const detail = vi.fn().mockResolvedValueOnce({
+      command_id: "cancelled", status: "completed", completion_status: "cancelled",
+      error: "Mesh build cancelled.", seq: 1, resource_invalidations: [],
+    }).mockResolvedValue({
+      command_id: "next", status: "completed", completion_status: "completed", seq: 2,
+      resource_invalidations: [{ resource_key: "data/domain/topology", revision: 3 }],
+    });
+    const context: CommandContext = {
+      api: { commands: { submit, detail } } as never, resourceData: sessionStatus("fem"), source: "test",
+    };
+    expect(await registry.execute("mesh.build-shared-domain", context)).toMatchObject({
+      commandId: "cancelled", status: "cancelled", message: "Mesh build cancelled.",
+    });
+    expect(await registry.execute("mesh.build-shared-domain", context)).toEqual({ commandId: "next", status: "completed" });
+    expect(submit).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["same", 7, 4, "completed"],
+    ["older", 7, 4, "pending"],
+    ["same", 6, 4, "pending"],
+    ["same", 7, 3, "pending"],
+  ] as const)("checks build ownership at unchanged revision (%s, %i, %i)", async (commandId, revision, scene, expected) => {
+    const registry = registryWithLifecycleCommands();
+    const data = sessionStatus("fem");
+    const submit = vi.fn().mockResolvedValue({ accepted: true, command_id: "same" });
+    const detail = vi.fn().mockResolvedValue({
+      command_id: "same", status: "completed", completion_status: "completed", seq: 98,
+      precondition: { mesh_revision: 7, scene_revision: 4 }, mesh_target: { kind: "study_domain" },
+      resource_invalidations: [{ resource_key: "data/domain/topology", revision: 7 }],
+    });
+    const current = vi.fn().mockResolvedValue({ provenance: {
+      command_id: commandId, build_id: "b-98", mesh_revision: revision, source_scene_revision: scene,
+    } });
+    const context: CommandContext = {
+      api: { commands: { submit, detail }, meshing: { builds: { current } } } as never, source: "test",
+      sessionScopeKey: "session=A&epoch=1", isCurrentSessionScope: () => true,
+      resourceData: { [SESSION_STATUS_RESOURCE_KEY]: {
+        ...data[SESSION_STATUS_RESOURCE_KEY], resources: { mesh_revision: 7, scene_revision: 4 },
+      } },
+    };
+    const result = await registry.execute("mesh.build-shared-domain", context);
+    expect(result).toMatchObject({ commandId: "same", status: expected });
+    if (expected === "pending") expect(result).toMatchObject({ observation: "publication-unconfirmed" });
+    expect(current).toHaveBeenCalledWith({ sessionScopeKey: context.sessionScopeKey });
+    expect(submit).toHaveBeenCalledOnce();
+  });
+
   it("resumes a disconnected command without another confirmation or POST", async () => {
     const registry = registryWithLifecycleCommands();
     const bus = new EventBus<KernelEventMap>();
@@ -1991,9 +2137,11 @@ describe("geometry lifecycle command contributions", () => {
     });
     expect(submit).toHaveBeenCalledOnce();
     expect(confirmations).toHaveBeenCalledOnce();
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(8);
     expect(resources.getRevision(DATA_DOMAIN_META_PATH)).toBe("mesh-completion:cmd-resume:8");
     expect(resources.getRevision(DATA_DOMAIN_TOPOLOGY_PATH)).toBe("mesh-completion:cmd-resume:8");
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(
+      "mesh-completion:cmd-resume:8",
+    );
   });
 
   it("preserves mesh resource generations after an authoritative failed build", async () => {
@@ -2322,7 +2470,9 @@ describe("geometry lifecycle command contributions", () => {
       precondition: { scene_revision: 9, mesh_revision: 14 },
       reason: "test_policy_commit",
     });
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(14);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(
+      "mesh-completion:cmd-fdm-grid:14",
+    );
   });
 
   it("builds the committed FDM grid through an explicit command", async () => {
@@ -2472,7 +2622,9 @@ describe("geometry lifecycle command contributions", () => {
     await expect(
       restoreMeshBuildObservation(context, "cmd-fdm-reload"),
     ).resolves.toEqual({ commandId: "cmd-fdm-reload", status: "completed" });
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(15);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(
+      "mesh-completion:cmd-fdm-reload:15",
+    );
   });
 
   it("routes geometry.commit-object-draft through the active Inspector edit session for builder.primitive and object.geometry (P0-FE-01)", async () => {
@@ -2686,6 +2838,48 @@ describe("geometry lifecycle command contributions", () => {
     expect(typeof resources.getRevision(SIMULATION_COMMANDS_PATH)).toBe("string");
     expect(typeof resources.getRevision(SESSION_STATUS_RESOURCE_KEY)).toBe("string");
     expect(typeof resources.getRevision(MESHING_BUILDS_PATH)).toBe("string");
+  });
+
+  it("completes and releases currentMeshOperation on same-revision deterministic FEM mesh builds and invalidates queue + quality + fields (B3-3, B5-4, B5-5)", async () => {
+    const registry = registryWithLifecycleCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const submit = vi
+      .fn()
+      .mockResolvedValueOnce({ accepted: true, command_id: "cmd-same-1" })
+      .mockResolvedValueOnce({ accepted: true, command_id: "cmd-same-2" });
+    const detail = vi.fn(async (id: string) => ({
+      command_id: id,
+      status: "completed",
+      seq: 12,
+      // Same mesh revision as sessionStatus("fem") (mesh_revision: 8)
+      resource_invalidations: [{ resource_key: "data/domain/topology", revision: 8 }],
+    }));
+
+    const context: CommandContext = {
+      api: { commands: { submit, detail } } as never,
+      bus,
+      resources,
+      resourceData: sessionStatus("fem"),
+      source: "test",
+    };
+
+    const first = await registry.execute("mesh.build-shared-domain", context);
+    expect(first).toEqual({ commandId: "cmd-same-1", status: "completed" });
+    expect(typeof resources.getRevision(SIMULATION_COMMANDS_PATH)).toBe("string");
+    expect(typeof resources.getRevision(SESSION_STATUS_RESOURCE_KEY)).toBe("string");
+    expect(typeof resources.getRevision(MODEL_GEOMETRY_DIAGNOSTICS_PATH)).toBe("string");
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_PATH)).toBe(
+      "mesh-completion:cmd-same-1:8",
+    );
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH)).toBe(
+      "mesh-completion:cmd-same-1:8",
+    );
+
+    // Must not deadlock currentMeshOperation on the next build.
+    const second = await registry.execute("mesh.build-shared-domain", context);
+    expect(second).toEqual({ commandId: "cmd-same-2", status: "completed" });
+    expect(submit).toHaveBeenCalledTimes(2);
   });
 
 });

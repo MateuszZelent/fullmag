@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KernelContext } from "../KernelContext";
 import { remoteBackends } from "../remote/remoteBackends";
 import type { KernelApi } from "../types";
+import { analyzeSessionTabs } from "./analyzeSessionTabs";
+import { homeView } from "./homeView";
 import { InstanceTabStrip } from "./InstanceTabStrip";
 import { resetNewProblemDialogRequestForTests } from "./NewProblemDialog";
 
@@ -15,11 +17,16 @@ vi.mock("../resources/instanceDiscoveryResources", () => ({
   useInstanceDiscovery: () => ({ data: { instances: [] }, status: "ready" }),
 }));
 
+const live = vi.hoisted(() => ({ id: null as string | null }));
+
 vi.mock("../resources/useSessionCollection", () => ({
-  useActiveSessionId: () => null,
+  useActiveSessionId: () => live.id,
   useSessionCollection: () => ({
-    resource: { data: { sessions: [] }, status: "ready" },
-    state: "no-session",
+    resource: {
+      data: { sessions: live.id ? [{ session_id: live.id, name: "FEM", status: "ready" }] : [] },
+      status: "ready",
+    },
+    state: live.id ? "ready" : "no-session",
   }),
 }));
 
@@ -70,9 +77,39 @@ describe("InstanceTabStrip + New session menu", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    live.id = null;
+    analyzeSessionTabs.resetForTests();
+    homeView.resetForTests();
     resetNewProblemDialogRequestForTests();
     remoteBackends.setDialogOpen(false);
     vi.restoreAllMocks();
+  });
+
+  it("keeps the live session selected when closing an inactive Analyze tab", async () => {
+    live.id = "session-fem";
+    analyzeSessionTabs.openNew({ mode: "empty-session" });
+    analyzeSessionTabs.deactivate();
+    await act(async () => {
+      root.render(
+        <KernelContext.Provider value={makeKernel()}>
+          <InstanceTabStrip />
+        </KernelContext.Provider>,
+      );
+    });
+    const session = container.querySelector<HTMLButtonElement>('[data-tab-kind="session"]')!;
+    expect(session.getAttribute("aria-selected")).toBe("true");
+    for (const tab of container.querySelectorAll<HTMLButtonElement>('[role="tab"]')) {
+      // jsdom returns no client rects even for visible tab controls.
+      vi.spyOn(tab, "getClientRects").mockReturnValue([new DOMRect()] as unknown as DOMRectList);
+    }
+    const close = container.querySelector<HTMLButtonElement>('[aria-label^="Close Analyze tab"]')!;
+    await act(async () => close.click());
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+
+    expect(analyzeSessionTabs.getSnapshot().tabs).toHaveLength(0);
+    expect(homeView.isOpen()).toBe(false);
+    expect(session.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(session);
   });
 
   it("replaces the standalone + Remote button with a + New session dropdown offering Local and Remote choices", async () => {

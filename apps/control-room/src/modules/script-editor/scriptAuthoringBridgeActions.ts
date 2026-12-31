@@ -8,6 +8,7 @@ import {
 import type {
   SceneResource,
   ScriptSourceResponse,
+  SessionFileEntryResource,
 } from "@/kernel/api/apiTypes";
 import {
   isScriptDiskConflictError,
@@ -542,6 +543,89 @@ export async function executeSaveScript(
       message: errorMessageOf(error),
     };
   }
+}
+
+/** Attach the file to the session, then stage its bytes for review. Bind alone
+ * changes the save target, while the applied source still describes the scene. */
+export async function bindSessionScript(
+  api: ControlRoomApi,
+  entry: Pick<SessionFileEntryResource, "absolute_path" | "relative_path">,
+  sessionId: string,
+  sessionScopeKey: string,
+  authoringPin: string | null,
+  onBindingStart: () => void,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const options = { sessionScopeKey };
+  const editor = () => {
+    const current = scriptEditorStore.getSnapshot();
+    if (!isCurrent() || !current.hydrated || current.sessionId !== sessionId || current.runLocked) {
+      throw new Error("Wait for the current session's script editor to be ready.");
+    }
+    if (current.bufferSource !== current.appliedSource || current.diskConflict) {
+      throw new Error("Review pending script changes in Code before binding another file.");
+    }
+    return current;
+  };
+
+  const initial = editor();
+  if (initial.unsavedToDisk && initial.diskSha256 && initial.scriptPath !== entry.absolute_path) {
+    throw new Error("Save the current script before binding another file.");
+  }
+  const file = await api.sessionFiles.readText(entry.relative_path, options);
+  if (file.truncated || !file.sha256 || file.absolute_path !== entry.absolute_path || file.relative_path !== entry.relative_path) {
+    throw new Error("The selected script could not be read in full. No file was bound.");
+  }
+  const before = editor();
+  if (before.bufferRevision !== initial.bufferRevision ||
+      before.bindingRevision !== initial.bindingRevision || before.scriptRevision !== initial.scriptRevision) {
+    throw new Error("The active script changed. Refresh the session files and try again.");
+  }
+  onBindingStart();
+  const bound = await api.model.bindScript(
+    { server_path: entry.absolute_path },
+    { ...options, authoringPin: resolveLocalAuthoringPin(api, authoringPin) },
+  ).catch(async (error) => {
+    // The server can commit a rebind even if the response is lost. Reconcile
+    // only the immediate successor for this exact path and file digest.
+    const fresh = await api.model.getScript(options);
+    if (fresh.script_path !== file.absolute_path || fresh.disk_sha256 !== file.sha256 ||
+        fresh.binding_revision !== before.bindingRevision + 1 ||
+        fresh.script_revision !== before.scriptRevision + 1 || !fresh.script_binding_id) {
+      throw error;
+    }
+    return {
+      script_binding_id: fresh.script_binding_id,
+      binding_revision: fresh.binding_revision,
+      script_revision: fresh.script_revision,
+      disk_sha256: fresh.disk_sha256,
+    };
+  });
+  const applied = await api.model.getScript(options);
+  const current = editor();
+  if (
+    current.bufferRevision !== initial.bufferRevision ||
+    applied.disk_drift ||
+    applied.script_path !== file.absolute_path ||
+    file.sha256 !== bound.disk_sha256 ||
+    file.sha256 !== applied.disk_sha256 ||
+    applied.script_binding_id !== bound.script_binding_id ||
+    applied.binding_revision !== bound.binding_revision ||
+    applied.script_revision !== bound.script_revision ||
+    current.scriptRevision > bound.script_revision ||
+    current.bindingRevision > bound.binding_revision
+  ) {
+    throw new Error("The bound script changed. Review the file and bind it again before saving.");
+  }
+  scriptEditorStore.resolveDiskConflict({
+    action: "reload_disk_into_buffer",
+    diskSource: file.content,
+    diskSha256: file.sha256,
+    appliedPayload: buildHydrationPayloadFromResponse(applied, {
+      sessionId,
+      liveSceneRevision: current.liveSceneRevision,
+    }),
+  });
 }
 
 export async function executeReloadScript(deps: {

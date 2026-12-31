@@ -95,8 +95,10 @@ export function hasKernelResourceRuntime(
 
 export function serializeStageEnabled(
   stageEnabled: boolean,
-  base?: { stageEnabled?: boolean },
+  base?: { stageEnabled?: boolean; pipelineNodeEnabled?: boolean },
 ): boolean | undefined {
+  // A pipeline patch keeps the original node when enabled is omitted.
+  if (base?.pipelineNodeEnabled !== undefined) return stageEnabled;
   if (!stageEnabled) return false;
   return base?.stageEnabled === true ? true : undefined;
 }

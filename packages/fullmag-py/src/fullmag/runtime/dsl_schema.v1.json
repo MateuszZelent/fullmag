@@ -56188,7 +56188,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2236",
+      "description": "Enum choices from fullmag/model/problem.py:2261",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56244,7 +56244,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2430",
+      "description": "Enum choices from fullmag/model/problem.py:2455",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56274,7 +56274,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:2230",
+      "description": "Enum choices from fullmag/model/problem.py:2255",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -56288,7 +56288,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:2243",
+      "description": "Enum choices from fullmag/model/problem.py:2268",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -56316,7 +56316,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:2248",
+      "description": "Enum choices from fullmag/model/problem.py:2273",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -56356,7 +56356,7 @@
       ]
     },
     "MESH_SIZE_CALIBRATIONS": {
-      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:531",
+      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:537",
       "id": "MESH_SIZE_CALIBRATIONS",
       "labels": {
         "general_physics": "General Physics",
@@ -56376,7 +56376,7 @@
       ]
     },
     "MESH_SIZE_PRESETS": {
-      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:539",
+      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:545",
       "id": "MESH_SIZE_PRESETS",
       "labels": {
         "coarse": "Coarse",
@@ -57659,6 +57659,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "b02b823b3687f841ed298bf9a1b897bc1ea285f5ef1d1088254bd42288eb9859",
+  "schema_sha256": "18597e3db8b32c8eac4be2f99b705031e16a37b7785a9fa095b00a65e6d7feba",
   "schema_version": "dsl_schema.v1"
 }

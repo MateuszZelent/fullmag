@@ -863,6 +863,103 @@ class StorageTests(unittest.TestCase):
         for key in ("total_bytes", "used_bytes", "free_bytes", "free_gib", "used_percent", "low_disk_warning"):
             self.assertIn(key, result["disk"])
 
+    def test_legacy_scientific_evidence_blocks_cleanup_before_any_ephemera_change(self):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)
+        wt_path = self.project / "worktrees" / "task-results"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--quiet", "-b",
+                        "codex/task-results", str(wt_path)], check=True)
+        layout = storage.resolve_layout(wt_path, profile="test", environ={})
+        storage.initialize(layout)
+        scratch = Path(layout["temp_root"])/"transient"
+        scratch.write_bytes(b"keep until preflight passes")
+        for namespace in (Path("a"*32)/"nf-common-volume", Path("boris-runtime")):
+            root = Path(layout["runs_root"])/namespace
+            root.mkdir(parents=True)
+            report = root/"unfinished.json"
+            report.write_bytes(b'{"only-copy":true}')
+            for dry_run in (True, False):
+                with self.subTest(namespace=namespace, dry_run=dry_run), \
+                        self.assertRaisesRegex(storage.StorageError, "scientific"):
+                    storage.cleanup_worktree_ephemera(layout, dry_run=dry_run)
+                self.assertEqual(report.read_bytes(), b'{"only-copy":true}')
+                self.assertTrue(scratch.exists())
+            root.rename(self.project/namespace.name)
+        receipt = Path(layout["storage_root"])/"results"/layout["worktree_id"]/("b"*32)/"nf-common-volume"/"receipt.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_bytes(b"retained")
+        storage.cleanup_worktree_ephemera(layout)
+        self.assertEqual(receipt.read_bytes(), b"retained")
+        self.assertFalse(scratch.exists())
+
+    def test_worktree_start_and_close_are_serialized_across_generations(self):
+        from docker_compose_identity import compose_project_identity
+        from docker_build_control import BuildControlError, _startup_gate
+        from types import SimpleNamespace
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)
+        wt = self.project / "worktrees" / "task-gate"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--quiet",
+                        "-b", "codex/task-gate", str(wt)], check=True)
+        layout = storage.resolve_layout(wt, "test", environ={})
+        instance = SimpleNamespace(identity=compose_project_identity(layout))
+        record = storage.register(layout, "task-gate", "codex", "start")
+        close = dict(state="succeeded", mode="no-docker-state")
+        with patch.object(storage, "resolve_layout", return_value=layout), patch(
+                "docker_worktree_finish.finish", return_value=close):
+            with _startup_gate(instance):
+                with self.assertRaisesRegex(storage.StorageError, "busy"):
+                    storage.register(layout, "task-gate", "codex", "close", state="completed")
+            storage.register(layout, "task-gate", "codex", "close", state="completed")
+            with self.assertRaisesRegex(BuildControlError, "registry"):
+                with _startup_gate(instance):
+                    self.fail("completed worktree started")
+            next_record = storage.register(layout, "task-gate", "codex", "reopen")
+            self.assertNotEqual(record["generation"], next_record["generation"])
+            with self.assertRaisesRegex(BuildControlError, "generation"):
+                with _startup_gate(instance):
+                    self.fail("old control instance reused")
+            with _startup_gate(SimpleNamespace(identity=instance.identity)):
+                pass
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "rootless Podman startup")
+    def test_frontend_cli_allows_backend_preparation_but_excludes_close(self):
+        import docker_volume_checks as checks
+        import docker_build_control as ctl
+        import docker_engine_inventory as engine
+        from types import SimpleNamespace
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)
+        wt = self.project / "worktrees" / "task-frontend"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--quiet",
+                        "-b", "codex/task-frontend", str(wt)], check=True)
+        layout = storage.resolve_layout(wt, "test", environ={})
+        storage.register(layout, "task-frontend", "codex", "start")
+        helper = "sha256:" + "a" * 64
+        spec = {"services": {"fem-gpu-toolchain": {"build": {"args": {"FULLMAG_CUDA_BASE_IMAGE": helper}}}}}
+
+        def verify(control, selected, identity, scope):
+            other = ctl.BuildControl(identity, helper)
+            other.prepare()
+            self.assertEqual(other._worktree_generation, control._worktree_generation)
+            with self.assertRaisesRegex(storage.StorageError, "busy"):
+                storage.register(layout, "task-frontend", "codex", "end", state="completed")
+            return 0
+
+        with patch.object(storage, "resolve_layout", return_value=layout), \
+                patch.object(engine, "resolve_engine", return_value=SimpleNamespace(engine="podman")), \
+                patch("docker_control_namespace.resolve_namespace"), \
+                patch.object(ctl, "toolchain_configuration", return_value=spec), \
+                patch.object(ctl.BuildControl, "_prepare_volume", return_value={}) as prepare, \
+                patch.object(checks, "frontend_import_checks", side_effect=verify), \
+                patch.object(sys, "argv", ["checks", "--source-root", str(wt), "--scope", "frontend-antenna"]):
+            self.assertEqual(checks.main(), 0)
+            self.assertEqual(prepare.call_count, 2)
+            with storage.build_lock(layout):
+                with self.assertRaisesRegex(storage.StorageError, "busy"):
+                    ctl.BuildControl(checks.compose_project_identity(layout), helper).prepare()
+            self.assertEqual(prepare.call_count, 2)
+
     def test_cleanup_worktree_ephemera_removes_only_target_worktree_artifacts(self):
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
                         "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)
@@ -908,9 +1005,14 @@ class StorageTests(unittest.TestCase):
         self.assertTrue((storage_root / "builds" / wt_id).exists())
         self.assertTrue((wt_path / "target").exists())
 
+        with self.assertRaisesRegex(storage.StorageError, "Cargo target requires"):
+            storage.cleanup_worktree_ephemera(wt_layout, dry_run=False)
+        self.assertTrue((storage_root / "builds" / wt_id).exists())
+        self.assertEqual((stray_target / "blob.rlib").read_bytes(), b"t" * 64)
+        (wt_path / "target").rename(wt_path / "owner-retained-target")
         actual = storage.cleanup_worktree_ephemera(wt_layout, dry_run=False)
         self.assertFalse(actual["dry_run"])
-        self.assertEqual(actual["reclaimed_bytes"], 128 * 4 + 32 + 64)
+        self.assertEqual(actual["reclaimed_bytes"], 128 * 4 + 32)
         for category in ("builds", "runtimes", "runs", "tmp"):
             self.assertFalse((storage_root / category / wt_id).exists())
             self.assertTrue((storage_root / category / sibling_id / "keep.bin").exists())

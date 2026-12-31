@@ -245,7 +245,8 @@ assert ir["dynamics"]["integrator"] == "rk45"
 (python-api-studies-time-evolution-limitations)=
 ## 11. Known limitations and operational constraints
 
-- Snapshot and table sampling intervals are evaluated at accepted step boundaries; set `dt_max` at or below the finest sampling interval when exact uniform temporal spacing is required without interpolation.
+- Snapshots and tables use accepted solver states. The table includes the last state even when the last interval is shorter than the sampling period.
+- For [FFT and PSD analysis](../outputs/index.md), choose a duration that is a multiple of the period or omit the short final interval from the analysis. Check that the remaining timestamps are uniformly spaced.
 
 (python-api-studies-time-evolution-scientific-bibliography)=
 ## 12. Scientific bibliography
@@ -304,3 +305,5 @@ Frontend source owners: `apps/control-room/src/modules/inspector/inspectors/stud
 | Python DSL | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L6439) | [`class StudyBuilder`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L6439) | Stage-workflow `.stages.add_run(...)` and `.solver(...)` authoring |
 | Native FEM CPU | [`backends/fem/cpu/mfem/integrators/rk_explicit_step.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/integrators/rk_explicit_step.cpp#L126) | [`context_step_explicit_rk_mfem`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/integrators/rk_explicit_step.cpp#L126) | Native FEM CPU explicit RK step execution |
 | Native FEM GPU | [`backends/fem/gpu/cuda/integrators/rk/rk_step.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/integrators/rk/rk_step.cu#L24) | [`gpu_rk_device_resident_step`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/integrators/rk/rk_step.cu#L24) | Native FEM GPU device-resident explicit RK step execution |
+| Table output | [`crates/fullmag-runner/src/table_autosave.rs`](https://github.com/MateuszZelent/fullmag/blob/630b5a01bcde2edc7cb32923aeac30c07e8cda1b/crates/fullmag-runner/src/table_autosave.rs#L227) | [`append_final_if_needed`](https://github.com/MateuszZelent/fullmag/blob/630b5a01bcde2edc7cb32923aeac30c07e8cda1b/crates/fullmag-runner/src/table_autosave.rs#L227) | Include the final accepted state once. |
+| Python analysis | [`packages/fullmag-py/src/fullmag/analysis/spectrum.py`](https://github.com/MateuszZelent/fullmag/blob/630b5a01bcde2edc7cb32923aeac30c07e8cda1b/packages/fullmag-py/src/fullmag/analysis/spectrum.py#L28) | [`_prepare_uniform_trace`](https://github.com/MateuszZelent/fullmag/blob/630b5a01bcde2edc7cb32923aeac30c07e8cda1b/packages/fullmag-py/src/fullmag/analysis/spectrum.py#L28) | Check time intervals before FFT or PSD analysis. |

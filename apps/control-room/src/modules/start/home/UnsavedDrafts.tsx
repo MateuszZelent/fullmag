@@ -1,5 +1,6 @@
 "use client";
 
+import { RefreshWarning } from "../ui/RefreshWarning";
 import { FilePen, Loader2 } from "lucide-react";
 import { useRef, useState } from "react";
 
@@ -34,7 +35,7 @@ function draftDetail(draft: WorkspaceDraft): string {
 
 /** Unsaved edits of closed sessions. Draws nothing when there are none. */
 export function UnsavedDrafts({ sessionsKey, onRestored }: UnsavedDraftsProps) {
-  const { drafts, error: loadError, restore, discard } = useWorkspaceDrafts(sessionsKey);
+  const { drafts, retry, error: loadError, restore, discard } = useWorkspaceDrafts(sessionsKey);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [target, setTarget] = useState<WorkspaceDraft | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -57,12 +58,14 @@ export function UnsavedDrafts({ sessionsKey, onRestored }: UnsavedDraftsProps) {
     }
   };
 
-  const message = error ?? loadError;
-  if (!drafts.length && !message) return null;
+  const message = error ?? (retry ? null : loadError);
+  const missing = target && !drafts.some(entry => entry.id === target.id);
+  if (!drafts.length && !message && !target && !retry) return null;
 
   return (
     <section aria-labelledby="fm-start-drafts-title" className="fm-start-section fm-overview-drafts">
       <SectionHeader id="fm-start-drafts-title" title="Unsaved changes" />
+      <RefreshWarning label={loadError ?? "Could not refresh unsaved changes."} retry={retry} />
       {drafts.length ? (
         <ul aria-labelledby="fm-start-drafts-title" className="fm-start-list fm-start-list--drafts">
           {drafts.map((draft) => {
@@ -144,8 +147,8 @@ export function UnsavedDrafts({ sessionsKey, onRestored }: UnsavedDraftsProps) {
           <DialogHeader>
             <DialogTitle>Discard changes to {target ? draftName(target) : ""}?</DialogTitle>
             <DialogDescription>
-              The unsaved changes are deleted and cannot be recovered. Saved projects, scripts and
-              results stay.
+              {missing ? "This draft was opened or discarded elsewhere." :
+                "The unsaved changes are deleted and cannot be recovered. Saved projects, scripts and results stay."}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -158,9 +161,9 @@ export function UnsavedDrafts({ sessionsKey, onRestored }: UnsavedDraftsProps) {
               Cancel
             </Button>
             <Button
-              disabled={busyId !== null}
+              disabled={busyId !== null || Boolean(missing) || Boolean(retry)}
               onClick={() => {
-                if (target) void run(target, () => discard(target.id));
+                if (target && !missing && !retry) void run(target, () => discard(target.id));
               }}
               type="button"
               variant="danger"

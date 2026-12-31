@@ -379,10 +379,12 @@ pub(crate) fn deadline_after(next: f64, period: f64, through: f64) -> f64 {
 }
 
 /// Producers and stage autosave must admit the same accepted states.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum FieldScheduleClock {
     Solver,
     Mechanics(f64),
+    // Keep the absolute stage origin across pauses. Interactive times are relative to the segment.
+    Fem { origin: f64, offset: f64, end: f64 },
 }
 
 impl FieldScheduleClock {
@@ -394,6 +396,7 @@ impl FieldScheduleClock {
         match self {
             Self::Solver => Self::Solver,
             Self::Mechanics(_) => Self::Mechanics(origin_s),
+            Self::Fem { .. } => self,
         }
     }
 
@@ -407,17 +410,23 @@ impl FieldScheduleClock {
         Self::for_mechanics(plan.elastodynamics.is_some() || plan.mel_uniform_strain.is_some())
     }
 
-    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-    pub(crate) fn for_fem(plan: &fullmag_ir::FemPlanIR) -> Self {
-        Self::for_mechanics(
-            plan.relaxation.is_none() && (plan.mechanics.is_some() || plan.magnetoelastic.is_some()),
-        ).at_origin(plan.time_stage.start_time_s)
+    pub(crate) fn for_fem(plan: &fullmag_ir::FemPlanIR, end: f64) -> Self {
+        let origin = plan.time_stage.start_time_s;
+        if plan.relaxation.is_some() {
+            Self::Solver
+        } else if plan.mechanics.is_some() || plan.magnetoelastic.is_some() {
+            Self::Mechanics(origin)
+        } else if plan.time_stage.study_kind == fullmag_ir::StudyKindIR::TimeEvolution {
+            Self::Fem { origin, offset: 0.0, end }
+        } else {
+            Self::Solver
+        }
     }
 
     pub(crate) fn output_due(self, schedule: &OutputSchedule, time_s: f64) -> bool {
         match self {
             Self::Solver => is_due(time_s, schedule.next_time),
-            Self::Mechanics(_) => elastic_due_through(time_s, schedule.every_seconds) >= schedule.next_time,
+            _ => self.due_through(time_s, schedule.every_seconds) >= schedule.next_time,
         }
     }
 
@@ -437,12 +446,15 @@ impl FieldScheduleClock {
         match self {
             Self::Solver => time_s + autosave_time_tolerance(period_s),
             Self::Mechanics(_) => elastic_due_through(time_s, period_s),
+            Self::Fem { offset, .. } => crate::time_events::physical_time_upper_bound(time_s + offset) - offset,
         }
     }
 
     pub(crate) fn next_deadline(self, cursor: f64, period: f64, through: f64) -> f64 {
-        let Self::Mechanics(origin) = self else {
-            return deadline_after(cursor, period, through);
+        let origin = match self {
+            Self::Solver => return deadline_after(cursor, period, through),
+            Self::Mechanics(origin) => origin,
+            Self::Fem { origin, offset, .. } => origin - offset,
         };
         if period <= 0.0 {
             return f64::INFINITY;
@@ -451,7 +463,21 @@ impl FieldScheduleClock {
         // Division can round across an integral quotient in either direction.
         // Each candidate is relative to the original grid, even after coalescing.
         for n in [intervals, intervals + 1.0, intervals + 2.0] {
-            let at = n.mul_add(period, origin);
+            let at = if let Self::Fem { origin, offset, end } = self {
+                // Match the separate multiply and add in the FEM event schedule.
+                let tick = origin + n * period;
+                // Group the terminal tick first to avoid applying the tolerance twice.
+                let target = if tick > origin && tick < end
+                    && crate::time_events::same_physical_time(tick, end)
+                {
+                    end
+                } else {
+                    tick
+                };
+                target - offset
+            } else {
+                n.mul_add(period, origin)
+            };
             if at.is_finite() && at > through {
                 return at;
             }
@@ -547,6 +573,38 @@ mod tests {
                 .iter()
                 .all(|schedule| schedule.every_seconds == period)
         );
+    }
+
+    #[test]
+    fn fem_samples_follow_the_stage_grid_and_reject_an_early_terminal_step() {
+        let period = 1.5e-12;
+        let start = 40e-12;
+        for offset in [0.0, start] {
+            let origin = start - offset;
+            let clock = FieldScheduleClock::Fem { origin: start, offset, end: start + 1000.0 * period };
+            let mut field = OutputSchedule {
+                name: "m".into(),
+                every_seconds: period,
+                next_time: origin,
+                last_sampled_time: None,
+            };
+            clock.advance_outputs(std::slice::from_mut(&mut field), origin);
+            assert!(!clock.output_due(&field, origin + 0.522e-12));
+            for index in 1..=1000 {
+                let tick = start + index as f64 * period;
+                let early = tick.next_down().next_down().next_down() - offset;
+                assert!(!clock.output_due(&field, early));
+                assert!(clock.output_due(&field, tick.next_down().next_down() - offset));
+                clock.advance_outputs(std::slice::from_mut(&mut field), tick - offset);
+            }
+        }
+        let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0, end: 2e-9 };
+        let mut next = 0.0;
+        for i in 0..100 {
+            assert!(clock.advance_autosave_if_due(&mut next, 20e-12, i as f64 * 20e-12));
+        }
+        assert!(!clock.advance_autosave_if_due(&mut next, 20e-12, 1.9999999999999976e-9));
+        assert!(clock.advance_autosave_if_due(&mut next, 20e-12, 2e-9));
     }
 
     #[test]

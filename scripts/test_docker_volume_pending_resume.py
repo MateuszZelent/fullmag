@@ -19,6 +19,32 @@ import docker_volume_dev as docker_dev  # noqa: E402
 
 class RecreateResumeCallerGateTests(unittest.TestCase):
 
+    def test_podman_absence_requires_both_engines_and_exact_identity(self):
+        ids = {"backend": "b" * 64, "frontend": "f" * 64}
+        info = {"recreate_operation": {"absence": {
+            name: {"container_id": cid} for name, cid in ids.items()}}}
+
+        def reply(*args, **kwargs):
+            if args[0] == "ps":
+                return SimpleNamespace(returncode=0, stdout=listed, stderr=b"")
+            self.assertEqual(args[:2], ("container", "inspect"))
+            error = f'Error response from daemon: no container with name or ID "{foreign or args[2]}" found: no such container'
+            return SimpleNamespace(returncode=1, stdout=b"[]", stderr=error.encode())
+
+        with patch.object(docker_dev, "current_engine") as engine, \
+                patch.object(docker_dev, "bounded_capture") as native, \
+                patch.object(docker_dev, "docker_capture", side_effect=reply):
+            engine.return_value.engine = "podman"
+            foreign, listed = None, b""
+            native.return_value.returncode = 1
+            docker_dev._assert_post_build_removed_namespace_absent(info)
+            self.assertEqual(native.call_count, 2)
+            for code, foreign, listed in ((0, None, b""), (125, None, b""),
+                                          (1, "a" * 64, b""), (1, None, b"present")):
+                with self.assertRaises(docker_dev.BuildControlError):
+                    native.return_value.returncode = code
+                    docker_dev._assert_post_build_removed_namespace_absent(info)
+
     def test_native_metadata_only_resume_keeps_native_route(self):
         route = pending._classify_recreate_resume(
             {

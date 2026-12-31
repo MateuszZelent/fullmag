@@ -35,8 +35,12 @@ measure.
   explains when to use a driven response, nonlinear orbit or stability calculation.
 - {doc}`control-room-spin-wave-dispersion` uses a pulse and an FFT to measure
   dispersion in a Permalloy waveguide.
+- {doc}`control-room-bdmm-antidot` calculates Bloch bands and inspects
+  mode profiles and Fourier weights in a perforated FEM bar.
 - {doc}`control-room-magnonic-crystal-fmr` compares two time-domain spectra
   with FEM eigenfrequencies at $k=0$.
+- {doc}`track-magnetic-textures` follows two skyrmions during a simulation
+  and checks their positions against the saved magnetization.
 - {doc}`skyrmion-fege` follows a single Bloch skyrmion during a current pulse
   and after switch-off, then compares its displacement with microscopy.
 - {doc}`vortex-mtj-inl-vpw34` builds a multilayer magnetic tunnel junction
@@ -59,7 +63,9 @@ control-room-pbc-hysteresis-supervisor
 control-room-pyramid-hysteresis
 eigensolve
 control-room-spin-wave-dispersion
+control-room-bdmm-antidot
 control-room-magnonic-crystal-fmr
+track-magnetic-textures
 skyrmion-fege
 control-room-perforated-film
 control-room-3d-transforms

@@ -84,6 +84,10 @@ export interface TextureOverlaySpec {
   readonly overlayId: string;
   /** Source identity guard: overlay renders ONLY when matching `ActiveResultFieldRef.sourceId`. */
   readonly sourceId: string;
+  /** Source-scoped identity for explicit marker selection. */
+  readonly interactionKey?: string | null;
+  /** Hide a marker when this time has no measurement for the track. */
+  readonly requireExactTime?: boolean;
   /** Optional field/dataset revision guard: mismatches suppress stale overlay rendering. */
   readonly expectedRevision?: string | null;
   readonly support: TextureSupportTransform;
@@ -126,6 +130,7 @@ export interface TextureOverlaySpec {
 
 export interface TextureMarkerModel {
   readonly trackId: string;
+  readonly timeS: number;
   readonly label: string;
   readonly objectId?: string;
   readonly textureClass?: string;
@@ -158,8 +163,10 @@ export interface TexturePolylineSegmentModel {
 export interface TextureOverlayModel {
   readonly overlayId: string;
   readonly sourceId: string;
+  readonly interactionKey?: string | null;
   readonly support: ResolvedSupportBasis;
   readonly markers: readonly TextureMarkerModel[];
+  readonly showLabels?: boolean;
   readonly trackSegments: readonly TexturePolylineSegmentModel[];
   readonly contourSegmentsUvM: readonly IsoContourSegment[];
   readonly contourSegmentsWorld: readonly (readonly [
@@ -690,6 +697,10 @@ export function buildTextureOverlayModel(
       }
     }
 
+    if (spec.requireExactTime && spec.activeTimeS != null && currentSample &&
+        Math.abs(currentSample.timeS - spec.activeTimeS) > Math.max(1e-18, Math.abs(spec.activeTimeS) * 1e-12)) {
+      currentSample = null;
+    }
     if (currentSample?.wrappedUvM) {
       const [u, v] = currentSample.wrappedUvM;
       const insideCrop =
@@ -725,6 +736,7 @@ export function buildTextureOverlayModel(
 
         markers.push({
           trackId: track.trackId,
+          timeS: currentSample.timeS,
           label: track.label ?? track.trackId,
           objectId: track.objectId,
           textureClass: track.textureClass,
@@ -807,7 +819,9 @@ export function buildTextureOverlayModel(
   return {
     overlayId: spec.overlayId,
     sourceId: spec.sourceId,
+    ...(spec.interactionKey ? {interactionKey:spec.interactionKey} : {}),
     support: basis,
+    showLabels: spec.showLabels !== false,
     markers,
     trackSegments,
     contourSegmentsUvM,
@@ -819,6 +833,12 @@ export function buildTextureOverlayModel(
     hasPbcBreaks,
     hasGapBreaks,
   };
+}
+
+/** Keep the complete identity for selection and assistive technology. */
+export function compactTextureLabel(label: string): string {
+  const match = /^trk_([0-9a-f]{16,})$/i.exec(label);
+  return match ? match[1]!.slice(0, 6) : label;
 }
 
 /**
@@ -1004,7 +1024,7 @@ export function renderTextureOverlay2DToCanvas(
 
   // 5. Core markers, uncertainty circles, velocity arrows, and non-color polarity glyphs (+ / x / diamond)
   const labelIndices =
-    options.showLabels !== false
+    options.showLabels !== false && model.showLabels !== false
       ? selectNonOverlappingLabelIndices(model.markers, viewportBoundsUvM, { width, height })
       : new Set<number>();
 
@@ -1099,7 +1119,7 @@ export function renderTextureOverlay2DToCanvas(
     }
 
     if (labelIndices.has(index)) {
-      const text = marker.label;
+      const text = compactTextureLabel(marker.label);
       const textW = ctx.measureText(text).width;
       const padX = 4;
       const boxH = 14;

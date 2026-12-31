@@ -25,7 +25,7 @@ settings can only be authored in Python.
 | Area | Where to find it | Status and limits | Main source |
 |---|---|---|---|
 | Start screen, templates, imports and recent work | **Home** | `implemented`. FullMag archives, self-contained Python scripts, STL and a subset of MuMax3 are supported. Opening a local script depends on the desktop script host. | `StartScreen`, `LaunchTiles` |
-| MicroLab | **Home → Settings → Integrations**, then **MicroLab** | `inspection-only`. View your active sessions and tasks after signing in. | `MicroLabSection` |
+| MicroLab | **Home → Settings → Integrations**, then **MicroLab** | `implemented`. Sign in, manage a saved login on a trusted local host, and view sessions and tasks. Queuing jobs requires a verified FullMag release. | `MicroLabAccountSettings`, `MicroLabSection` |
 | Workspace navigation | Top bar, ribbon, Explorer and Command Search (`Ctrl+Shift+P`) | `implemented`. The `Definitions` and `Automation` ribbon tabs remain hidden. | `AppMenuBar`, `RibbonModule`, `EXPLORER_TABS` |
 | Geometry | **Model → Objects → Geometry** | `implemented`. Create primitives, import STL, combine shapes, make arrays, and edit placement. Rotate and Scale ribbon buttons are disabled. | `GeometryObjectInspectorPanel`, `GeometryStackEditor` |
 | Materials and physics modules | Object **Material** and **Physics** inspectors; Material Library | `partial`. Common magnetic, elastic, magnetoelastic, finite-strain and piezoelectric settings have editors. Callable spatial fields remain Python-only. | `ObjectMaterialInspectorPanel`, `ElasticityModuleCard`, `PiezoelectricModuleCard` |

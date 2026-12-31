@@ -75,6 +75,7 @@ class SharedBackendIntegrationTests(unittest.TestCase):
             manifest_path, manifest = fixture._live_manifest(root)
             toolchain = fixture._toolchain_fixture()
             receipt = fixture._receipt_for_manifest(records, manifest, toolchain)
+            receipt["operation"] = "direct-compose-build"
             group = "groups/" + "a" * 64
             package = store_root / group
             package.mkdir(parents=True)
@@ -100,6 +101,21 @@ class SharedBackendIntegrationTests(unittest.TestCase):
                 self.assertEqual((candidate / "bin/fullmag-api").stat().st_ino, (producer / "bin/fullmag-api").stat().st_ino)
                 self.assertEqual((candidate / "backend-build-receipt.json").stat().st_nlink, 1)
                 backend._validate_candidate_marker(candidate, package, build_root, state="ready")
+                # The same sealed payload may be found outside artifacts only
+                # by an opted-in reader. No change of the immutable key.
+                self.assertEqual(store.collect(max_entries=0, bounded=True)["indexed"], [shared.key_for(identity)])
+                trial = Path(tempfile.mkdtemp(prefix=".backend-package-candidate-",
+                                               dir=control / backend.PACKAGE_CANDIDATES_DIRNAME))
+                backend._write_candidate_marker(trial, package, build_root, state="building")
+                with patch.dict(os.environ, {"FULLMAG_DEV_PACKAGE_REFERENCES": "0"}), \
+                        self.assertRaisesRegex(AssertionError, "must not compile"):
+                    backend._prepare_with_shared_package(argparse.Namespace(manifest=manifest_path), build_root,
+                                                         trial, 2, toolchain, trial)
+                with patch.dict(os.environ, {"FULLMAG_DEV_PACKAGE_REFERENCES": "1"}):
+                    result = backend._prepare_with_shared_package(argparse.Namespace(manifest=manifest_path), build_root,
+                                                                  trial, 2, toolchain, trial)
+                self.assertEqual(result, 0)
+                self.assertTrue((trial / "bin/fullmag-api").samefile(producer / "bin/fullmag-api"))
 
     def test_shared_key_changes_with_compiled_commit_cuda_and_compiler_flags(self):
         fixture = fixtures.BackendPackageTests()
@@ -129,6 +145,52 @@ class SharedBackendIntegrationTests(unittest.TestCase):
             self.assertEqual(result["retained"], ["current", "direct-rollback"])
             self.assertEqual((package / "backend-build-receipt.json").read_bytes(), before)
             self.assertEqual(len(list((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir())), 1)
+
+    def test_shared_preview_keeps_group_retention_and_fails_closed_on_ambiguous_mode(self):
+        fixture = fixtures.BackendPackageTests()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package, control, _ = fixture._rotated_package_fixture(root, versions=3)
+            build = root / "build"
+            build.mkdir(exist_ok=True)
+            shared.Store(root)
+            with patch.object(backend, "PACKAGE_ROOT", package), patch.object(backend, "BUILD_ROOT", build), \
+                    patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(root),
+                                            "FULLMAG_DEV_SHARED_GC_PREVIEW": "invalid"}), \
+                    patch.object(shared, "ROOT", root), patch.object(shared.Store, "collect",
+                        return_value={"state": "no-op", "preview": {}}) as collect, redirect_stdout(io.StringIO()):
+                backups = control / backend.PACKAGE_BACKUPS_DIRNAME
+                before = set(backups.iterdir())
+                self.assertGreater(len(before), 1)
+                self.assertEqual(backend.main(["maintain-packages"]), 2)
+                collect.assert_not_called()
+                self.assertEqual(set(backups.iterdir()), before)
+                os.environ["FULLMAG_DEV_SHARED_GC_PREVIEW"] = "1"
+                self.assertEqual(backend.main(["maintain-packages"]), 0)
+                collect.assert_called_once_with(max_entries=8, max_bytes=64 * 1024**3, bounded=True, preview=True)
+                self.assertEqual(len(list((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir())), 1)
+
+    def test_shared_contention_is_deferred_without_repeating_retention(self):
+        fixture = fixtures.BackendPackageTests()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package, _, _ = fixture._rotated_package_fixture(root, versions=3)
+            build = root / "build"
+            build.mkdir(exist_ok=True)
+            with patch.object(backend, "PACKAGE_ROOT", package), patch.object(backend, "BUILD_ROOT", build), \
+                    patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(root)}), \
+                    patch.object(shared, "ROOT", root), patch.object(shared.Store, "collect",
+                        side_effect=[shared.StoreBusy("busy"), {"evicted": []}, {"evicted": []}]), \
+                    patch.object(backend, "_retain_package_backups", wraps=backend._retain_package_backups) as retain, \
+                    redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(backend.main(["maintain-packages"]), 75)
+                partial = json.loads(output.getvalue().splitlines()[-1])
+                self.assertEqual(partial["state"], "deferred-busy")
+                digest = partial["current_receipt_sha256"]
+                self.assertEqual(backend.main(["maintain-packages", "--retry-current", digest]), 0)
+                self.assertEqual(retain.call_count, 1)
+                self.assertEqual(backend.main(["maintain-packages", "--retry-current", "e"*64]), 0)
+                self.assertEqual(retain.call_count, 2)
 
     def test_retention_accepts_cuda_target_changes_in_the_verified_rotation_chain(self):
         fixture = fixtures.BackendPackageTests()

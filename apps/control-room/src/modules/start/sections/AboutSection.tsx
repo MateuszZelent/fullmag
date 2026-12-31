@@ -132,7 +132,12 @@ export function AboutSection({ compute, index, apiBuild, onBuildDetails }: About
           </select>
         </label>
         <TabsList aria-label="About section categories" className="fm-prefs-tabs" presentation="line">
-          {TAB_ITEMS.map(([key, title]) => <TabsTrigger key={key} value={key}>{title}</TabsTrigger>)}
+          {/* Explicitly choosing the active default page also gives it an address. */}
+          {TAB_ITEMS.map(([key, title]) => (
+            <TabsTrigger key={key} value={key} onClick={() => openAboutPage(key)}>
+              {title}
+            </TabsTrigger>
+          ))}
         </TabsList>
         <TabsContent className="fm-prefs-stack" value="overview">
           <section className="fm-prefs-panel fm-prefs-hero">
