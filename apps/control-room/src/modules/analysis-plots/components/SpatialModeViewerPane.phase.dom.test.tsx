@@ -9,6 +9,7 @@ import {
   createAnalysisContextStore,
   type ActiveResultFieldRef,
 } from "@/kernel/analysis";
+import { instanceTabVisibility } from "@/kernel/layout/instanceTabVisibility";
 import { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
 
 const probes = vi.hoisted(() => ({
@@ -164,6 +165,7 @@ describe("SpatialModeViewerPane phase playback", () => {
     fieldRef: ActiveResultFieldRef = FIELD_REF,
     primaryData: SpatialRegularGridFieldData = PRIMARY,
     strictStore?: ReturnType<typeof createAnalysisContextStore>,
+    dispersionDirection?: string,
   ) {
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -173,6 +175,7 @@ describe("SpatialModeViewerPane phase playback", () => {
     const element: ReactElement = (
       <SpatialModeViewerPane
         mode={mode}
+        dispersionDirection={dispersionDirection}
         phaseClock={phaseClock}
         primaryData={primaryData}
         primaryFieldRef={fieldRef}
@@ -336,6 +339,74 @@ describe("SpatialModeViewerPane phase playback", () => {
     first.onFrameRendered!();
     playFrames(1);
     expect(probes.planar.at(-1)!.sampleIdentity).not.toBe(first.sampleIdentity);
+  });
+
+  it.each([
+    ["2d", 1], ["2d", -1], ["3d", 1], ["3d", -1],
+  ] as const)("moves the %s crest of a signed dispersion mode (sign %i) with positive time", (mode, sign) => {
+    const clock = new AnalysisFieldOverlayPhaseClock();
+    const field = uniformMode();
+    const reX = Float64Array.from({ length: NX * NX }, (_, i) => Math.cos(i * Math.PI / 2));
+    const imX = Float64Array.from({ length: NX * NX }, (_, i) => -sign * Math.sin(i * Math.PI / 2));
+    const container = mount(mode, clock, {
+      ...FIELD_REF, sourceKind: "trajectory-mode-slice", representation: "phase", phasorConvention: "exp_plus_i_omega_t",
+    }, { ...field, vector: { ...field.vector, reX, imX } }, undefined, sign > 0 ? "+X" : "−X");
+    const toolbar = container.querySelector('[aria-label="Wave playback"]');
+    expect(toolbar?.textContent).toContain(sign > 0 ? "+X" : "−X");
+    expect(container.querySelectorAll('[aria-label="Harmonic phase"]')).toHaveLength(1);
+    expect(clock.getLivePhaseRad()).toBeNull();
+    const scalar = () => mode === "2d" ? probes.planar.at(-1)!.scalar : probes.volume.at(-1)!.scalarValues;
+    const click = (label: string) => act(() => toolbar!.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click());
+    click("Advance phase by 90 degrees");
+    expect(clock.uniform.value).toBeCloseTo(Math.PI / 2);
+    expect(scalar()[sign > 0 ? 1 : 3]).toBeCloseTo(1);
+    expect(scalar()[sign > 0 ? 3 : 1]).toBeCloseTo(-1);
+    click("Reset phase");
+    expect(scalar()[0]).toBeCloseTo(1);
+    act(() => Array.from(toolbar!.querySelectorAll("button")).find((b) => b.textContent === "2×")!.click());
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    play(container);
+    const before = probes.paneRenders;
+    playFrames(1);
+    expect(clock.uniform.value).toBeCloseTo(2 * Math.PI * 0.016, 5);
+    expect(scalar()[1] * sign).toBeGreaterThan(0);
+    expect(probes.paneRenders).toBe(before);
+    if (mode === "2d") {
+      const current = probes.planar.at(-1)!;
+      playFrames(2);
+      expect(probes.planar.at(-1)).toBe(current);
+      current.onFrameRendered!();
+    }
+    playFrames(1);
+    const pausedAt = clock.uniform.value;
+    click("Pause phase animation");
+    playFrames(4);
+    expect(clock.uniform.value).toEqual(pausedAt);
+    expect(clock.getLivePhaseRad()).toBeNull();
+    expect(frames).toHaveLength(0);
+  });
+
+  it("suspends a running wave in a hidden instance tab and resumes from the same phase", () => {
+    const clock = new AnalysisFieldOverlayPhaseClock();
+    const container = mount("3d", clock, FIELD_REF, PRIMARY, undefined, "k · +X");
+    play(container);
+    playFrames(3);
+    const previous = clock.uniform.value;
+    try {
+      act(() => instanceTabVisibility.setVisible(false));
+      expect(frames).toHaveLength(0);
+      playFrames(10);
+      expect(clock.uniform.value).toBe(previous);
+      expect(clock.getLivePhaseRad()).toBeNull();
+    } finally {
+      act(() => instanceTabVisibility.setVisible(true));
+    }
+    playFrames(1);
+    expect(clock.uniform.value).toBeGreaterThan(previous);
+    const phase = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Phase")!;
+    act(() => phase.click());
+    expect(frames).toHaveLength(0);
+    expect(clock.getLivePhaseRad()).toBeNull();
   });
 
   it("animates the 3D field without rendering the pane", () => {

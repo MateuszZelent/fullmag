@@ -6,7 +6,9 @@ import hashlib
 import inspect
 import json
 import math
+import os
 import re
+import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -41,6 +43,19 @@ try:
         print("backend build lock is busy, no checks were run for this command. "
               "Retry after package build or maintenance finishes.", file=sys.stderr)
         sys.exit(75)
+    if sys.argv[1] == '--microlab-attempt':
+        # The Docker client may outlive its host observer. Serialize even a late
+        # exec with terminal publication under this same backend lock.
+        import json
+        control = pathlib.Path('/opt/fullmag/control')
+        attempt = sys.argv[2]
+        folder = control / 'verification' / 'attempts' / attempt
+        receipt = json.loads((folder / 'receipt.json').read_bytes())
+        if ((control / 'active').read_bytes() != (attempt + '\n').encode()
+                or receipt['attempt'] != attempt or receipt['state'] != 'running'
+                or receipt['scope'] != 'microlab-runner-contracts' or (folder / 'terminal.json').exists()):
+            raise RuntimeError('inactive MicroLab verification')
+        del sys.argv[1:3]
     environment = dict(os.environ)
     apply_qa_environment(root, environment)
     environment["CARGO_BUILD_JOBS"] = "2"
@@ -49,6 +64,13 @@ finally:
     os.close(fd)
 sys.exit(result)
 '''
+
+
+def microlab_observer():
+    """Record the host process and the exact guest admission check before dispatch."""
+    return dict(boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                pid_namespace=os.readlink('/proc/self/ns/pid'), pid=os.getpid(),
+                script_sha256=hashlib.sha256(CHECK_SCRIPT.encode()).hexdigest())
 
 
 def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False,
@@ -1235,13 +1257,18 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
             qualification = 'Native FEM exchange at t=0 on four coupon meshes, ' + WOODPILE_CONVERGENCE[scope]
         if scope in WOODPILE_R3:
             qualification = 'Bounded CPU reconstruction only, no publication reproduction: ' + WOODPILE_R3[scope]
+        admission = ()
+        if scope == 'microlab-runner-contracts' and sys.platform.startswith('linux') and not control.namespace:
+            operation['receipt']['host_observer'] = microlab_observer()
+            admission = ('--microlab-attempt', operation['receipt']['attempt'])
         operation['receipt'].update(inputs, state='running', qualification=qualification)
         control.write(root + '/receipt.json', operation['receipt'])
         outputs = []
         exit_code = 0
         harness_error = None
         for command in commands:
-            result = _run_guest(operation, backend, cargo_home, command, _check_timeout(scope, command))
+            result = _run_guest(operation, backend, cargo_home, (*admission, *command),
+                                _check_timeout(scope, command))
             outputs.append((result.stdout, result.stderr))
             if result.returncode:
                 exit_code = result.returncode

@@ -109,6 +109,12 @@ class InterruptedCheck(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.run_check(preview["plan_sha256"])
 
+    def test_observer_must_share_guest_kernel_boot(self):
+        self.pin["observer"] = {"boot": "not-the-guest-boot"}
+        with self.assertRaises(RuntimeError):
+            self.run_check()
+        self.assertEqual((self.attempt / "receipt.json").read_bytes(), self.raw)
+
     def test_busy_or_absent_lock_and_foreign_marker_rejected(self):
         with (self.build / ".fullmag-backend-runtime.lock").open("rb") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
@@ -246,6 +252,181 @@ class RecipeDispatch(unittest.TestCase):
                 result = dispatch(text)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), shlex.split(text)[2:])
+            interrupted = recipe.replace("--timed-out-microlab", "--interrupted-microlab")
+            for text in (interrupted, interrupted + apply):
+                result = dispatch(text)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), shlex.split(text)[2:])
             for bad in (recipe + " --apply", recipe.replace("3"*64, "3"*12),
                         recipe + apply + " extra", recipe.replace("--backend-id", "--helper-id")):
                 self.assertEqual(dispatch(bad).returncode, 2)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux host observer")
+class InterruptedObserver(unittest.TestCase):
+    def setUp(self):
+        self.token = "a" * 32
+        self.hashes = {recovery.HARNESS: sha(Path(recovery.checks.__file__).read_bytes()),
+                       recovery.DISPATCH: "2" * 64}
+        inputs = dict(scope="microlab-runner-contracts", commands=[recovery.COMMAND],
+                      container_id="b" * 12, image_id="sha256:" + "5" * 64,
+                      diagnostic_source_admission=None, runtime_qualification="NOT VERIFIED",
+                      backend_container_id="b" * 64, cargo_home="/build/cargo",
+                      qa_target=recovery.checks.QA_TARGET,
+                      controller_sha256=sha(recovery.checks.CHECK_SCRIPT.encode()),
+                      source_hashes=self.hashes)
+        self.receipt = dict(schema="fullmag.docker-build-operation.v1", phase="verification",
+                            attempt=self.token, state="running", compose_project="project",
+                            control_volume="volume", helper_container="fullmag-control-" + self.token,
+                            qualification="source tests only", build_data_qualification="NOT VERIFIED",
+                            inputs=inputs, host_observer=recovery.checks.microlab_observer(),
+                            started_at=2000, attempt_limit=256,
+                            log_byte_limit=33554432, minimum_free_bytes=34359738368,
+                            filesystem_before={"available_bytes": 100000000000}, **inputs)
+
+    def verify(self, receipt, *, replay=False):
+        recovery.validate_interrupted_receipt(receipt, self.token, "project", "volume", "b" * 64,
+                                              "sha256:" + "5" * 64, self.hashes, replay=replay)
+
+    def test_running_receipt_is_only_an_unknown_result(self):
+        self.verify(self.receipt)
+        final = json.loads(recovery.failed_receipt(canonical(self.receipt), "d" * 64))
+        self.assertEqual(final["state"], "failed-confirmed")
+        self.assertEqual(final["reconciliation"]["command_result"], "unknown")
+        self.assertEqual(final["reconciliation"]["failure"], "verification-observer-interrupted")
+        self.assertNotIn("exit_code", final)
+
+    def test_reject_other_states_inputs_and_terminal_fields(self):
+        for key, value in (("state", "starting"), ("phase", "iteration"), ("scope", "other"),
+                           ("attempt", "f" * 32), ("helper_container", "other"), ("exit_code", 0),
+                           ("finished_at", 3000), ("source_hashes", {}), ("image_id", "other")):
+            with self.subTest(key=key), self.assertRaises(BuildControlError):
+                record = copy.deepcopy(self.receipt)
+                record[key] = value
+                self.verify(record)
+        record = copy.deepcopy(self.receipt)
+        record["inputs"]["commands"] = [["true"]]
+        with self.assertRaises(BuildControlError):
+            self.verify(record)
+
+    def test_rejects_changed_qa_execution_even_with_matching_top_level_fields(self):
+        for key, value in (("backend_container_id", "d" * 64), ("cargo_home", "/other"),
+                           ("qa_target", "/other"), ("controller_sha256", "d" * 64)):
+            with self.subTest(field=key), self.assertRaises(BuildControlError):
+                record = copy.deepcopy(self.receipt)
+                record[key] = record["inputs"][key] = value
+                self.verify(record)
+
+    def test_pre_qa_metadata_can_only_confirm_a_previously_published_terminal(self):
+        old = copy.deepcopy(self.receipt)
+        for key in ("backend_container_id", "cargo_home", "qa_target", "controller_sha256"):
+            del old["inputs"][key], old[key]
+        with self.assertRaises(BuildControlError):
+            self.verify(old)
+        self.verify(old, replay=True)
+
+    def test_requires_original_boot_pid_namespace_and_verified_guest_script(self):
+        for field in ("boot_id", "pid_namespace", "script_sha256", "pid"):
+            with self.subTest(field=field), self.assertRaises(BuildControlError):
+                record = copy.deepcopy(self.receipt)
+                record["host_observer"][field] = "changed"
+                self.verify(record)
+        unbound = dict(self.receipt)
+        del unbound["host_observer"]
+        with self.assertRaises(BuildControlError):
+            self.verify(unbound)
+        self.verify(unbound, replay=True)  # Only an already published result can be acknowledged.
+        self.hashes[recovery.HARNESS] = "0" * 64
+        with self.assertRaises(BuildControlError):
+            self.verify(self.receipt)
+
+    def test_hidden_or_live_original_observer_blocks_recovery(self):
+        observer = self.receipt["host_observer"]
+        with self.assertRaises(BuildControlError):
+            recovery.require_observer_exit(observer)
+        with patch.object(os, "pidfd_open", side_effect=PermissionError, create=True):
+            with self.assertRaises(BuildControlError):
+                recovery.require_observer_exit(observer)
+        with patch.object(os, "pidfd_open", side_effect=ProcessLookupError, create=True) as lookup:
+            recovery.require_observer_exit(observer)
+            lookup.assert_called_once_with(os.getpid())
+
+    def test_late_exec_cannot_start_after_interrupted_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt = root / "verification" / "attempts" / self.token
+            attempt.mkdir(parents=True)
+            active, receipt = root / "active", attempt / "receipt.json"
+            active.write_text(self.token + "\n")
+            receipt.write_bytes(canonical(self.receipt))
+            check = recovery.checks.CHECK_SCRIPT.replace("pathlib.Path('/build')", f"pathlib.Path({directory!r})")
+            check = check.replace("pathlib.Path('/opt/fullmag/control')", f"pathlib.Path({directory!r})")
+            check = check.replace("cwd='/opt/fullmag/source'", "cwd=str(root)")
+
+            def invoke():
+                return subprocess.run(
+                    [sys.executable, "-IB", "-c", check, "--microlab-attempt", self.token,
+                     sys.executable, "-IB", "-c", "print('command ran')"],
+                    env={"CARGO_HOME": "/build/cargo", "FULLMAG_TOOLCHAIN_IMAGE_ID": "sha256:" + "5" * 64},
+                    text=True, capture_output=True, timeout=5)
+
+            ok = invoke()
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout.strip(), "command ran")
+            for marker, changed in ((active, b"different\n"), (receipt, recovery.failed_receipt(
+                    canonical(self.receipt), "d" * 64)), (attempt / "terminal.json", b"{}")):
+                with self.subTest(marker=marker.name):
+                    marker.write_bytes(changed)
+                    stopped = invoke()
+                    self.assertNotEqual(stopped.returncode, 0)
+                    self.assertIn("inactive MicroLab verification", stopped.stderr)
+                    self.assertNotIn("command ran", stopped.stdout)
+                    active.write_text(self.token + "\n")
+                    receipt.write_bytes(canonical(self.receipt))
+
+    def test_host_scan_resolves_nested_relative_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "selected"
+            source.mkdir()
+            cwd = root / "nested" / "child"
+            cwd.mkdir(parents=True)
+            row = root / "proc" / "123"
+            row.mkdir(parents=True)
+            (row / "cwd").symlink_to(cwd, target_is_directory=True)
+            (row / "cmdline").write_bytes(
+                b"python3\0scripts/docker_volume_checks.py\0--source-root=../../selected\0")
+            with self.assertRaises(BuildControlError):
+                recovery.host_inactive(source, proc=row.parent)
+
+    def test_running_receipt_authenticates_original_helper(self):
+        helper = "c" * 64
+        row = dict(Id=helper, Image="sha256:" + "5" * 64, RestartCount=0,
+                   State=dict(Status="running", StartedAt="2026-01-01T10:00:00Z",
+                              Pid=123, OOMKilled=False))
+        replies = [SimpleNamespace(stdout=canonical([row])), SimpleNamespace(stdout=b"2128:123\n")]
+        control = SimpleNamespace(_inspect_operation_helper=lambda *args, **kwargs: None)
+        with patch.object(recovery, "docker_capture", side_effect=replies):
+            with patch.object(recovery, "_validate_helper_logged", return_value="READY\nLOGGED\n"):
+                with patch.object(recovery, "timestamp", return_value=2001):
+                    owner, lease = recovery.owner_identity(control, self.receipt, helper)
+        self.assertEqual(owner["Id"], helper)
+        self.assertEqual(lease, "2128:123")
+
+    def test_host_scan_rejects_live_selected_observer_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "selected"
+            source.mkdir()
+            proc = root / "proc"
+            row = proc / "123"
+            row.mkdir(parents=True)
+            (row / "cmdline").write_bytes(b"python3\0scripts/docker_volume_checks.py\0--source-root\0/other\0")
+            self.assertEqual(recovery.host_inactive(source, proc=proc)["state"], "no-exact-manager")
+            (row / "cmdline").write_bytes(
+                b"python3\0scripts/docker_volume_checks.py\0--source-root\0" + os.fsencode(source) + b"\0")
+            with self.assertRaises(BuildControlError):
+                recovery.host_inactive(source, proc=proc)
+            (row / "cmdline").unlink()
+            with self.assertRaises(BuildControlError):
+                recovery.host_inactive(source, proc=proc)

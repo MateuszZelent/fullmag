@@ -6,6 +6,8 @@ import type {
 import type { RemoteTab } from "./microLabResume";
 import { remoteBackends } from "../remote/remoteBackends";
 import { copyFile } from "./microLabCopy";
+import { checkedSolve, type CpuMpiSolveCommand } from "./microLabCpuMpiSolve";
+export { parseCpuMpiBox, type CpuMpiBox, type CpuMpiSolveCommand, type CpuMpiSolveReply } from "./microLabCpuMpiSolve";
 import type { MicroLabClient } from "./useMicroLabSession";
 
 export type CpuMpiCommand = Extract<MicroLabCommand, {
@@ -283,6 +285,10 @@ export class MicroLabQueue {
     if (!("reservations" in reply) || reply.request_id !== command.request_id)
       throw new Error("Incorrect CPU MPI reservation");
     return reply;
+  }
+
+  async cpuMpiSolve(command: CpuMpiSolveCommand, signal?: AbortSignal) {
+    return checkedSolve(command, await this.#command(command, signal));
   }
 
   async readLog(target: "session" | "task", id: number, slurm: string | null) {

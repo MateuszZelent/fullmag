@@ -39000,6 +39000,44 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    expected_attempt_id: string;
+                    expected_slurm_job_id: string;
+                    /** @description Restricted regular box RK4; total cells <= 1048576 (FDM) or 131072 (FEM), unit m0 within 1e-10. */
+                    model: {
+                        aex_j_m: number;
+                        alpha: number;
+                        cells: number[];
+                        demag: boolean;
+                        dt_s: number;
+                        /** @enum {string} */
+                        engine: "fdm" | "fem";
+                        field_a_m: number[];
+                        gamma0_m_a_s: number;
+                        m0: number[];
+                        ms_a_m: number;
+                        /** @enum {string} */
+                        schema: "fullmag.cpu_mpi.box.v1";
+                        spacing_m: number[];
+                        steps: number;
+                    };
+                    /** @enum {string} */
+                    operation: "solve_cpu_mpi";
+                    /** Format: uuid */
+                    request_id: string;
+                    /** Format: uuid */
+                    solve_id: string;
+                    task_id: number;
+                } | {
+                    expected_attempt_id: string;
+                    expected_slurm_job_id: string;
+                    /** @enum {string} */
+                    operation: "status_cpu_mpi_solve";
+                    /** Format: uuid */
+                    request_id: string;
+                    /** Format: uuid */
+                    solve_id: string;
+                    task_id: number;
+                } | {
                     duration_minutes: number;
                     /** @enum {string} */
                     operation: "reserve_cpu_mpi";
@@ -39125,6 +39163,31 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        /** @enum {string} */
+                        engine: "fdm" | "fem";
+                        expected_attempt_id: string;
+                        expected_slurm_job_id: string;
+                        nodes: number;
+                        /** @enum {string} */
+                        operation: "solve_cpu_mpi" | "status_cpu_mpi_solve";
+                        ranks: number;
+                        /** Format: uuid */
+                        request_id: string;
+                        /** Format: uuid */
+                        solve_id: string;
+                        /** @enum {string} */
+                        state: "running" | "succeeded" | "failed";
+                        summary: {
+                            energy_j: number;
+                            max_unit_error: number;
+                            mean_m: number[];
+                            peak_rss_kib: number;
+                            solve_seconds: number;
+                            steps: number;
+                            time_s: number;
+                        } | null;
+                        task_id: number;
+                    } | {
                         allocation_sha256: string;
                         /** @enum {boolean} */
                         can_submit: false;
@@ -39219,6 +39282,8 @@ export interface operations {
                             temporary_engine?: boolean;
                             time_limit: string;
                         }[];
+                        /** @description Enables restricted Box RK4 submissions to an existing CPU MPI reservation. */
+                        cpu_mpi_box_solve_enabled?: boolean;
                         /** @description Per-owner node ceiling for explicit CPU reservations. Zero disables new requests. */
                         cpu_mpi_max_nodes?: number;
                         /** @description Open CPU MPI reservation requests owned by the current account, newest first. */

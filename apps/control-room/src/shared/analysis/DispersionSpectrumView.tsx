@@ -183,6 +183,8 @@ export function DispersionSpectrumView({ output, producer, parent, linked, child
               field && "Spatial Fourier profile at this frequency, including all wavevectors."}
           </div>
           <FftSpatialModeView
+            key={singleK ? JSON.stringify([parent.id, profile.sampleId, field?.recipe.spec.component]) : undefined}
+            axisAngleDeg={field?.recipe.spec.axis_angle_deg ?? 0}
             view={profile} sourceId={parent.parentSourceId}
             payload={field ? registry.getPayload<FftSpatialPayload>(field.payloadLeaseId) : null}
             leaseId={field?.payloadLeaseId}

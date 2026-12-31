@@ -32,6 +32,7 @@ jobs:
           --commit-sha "${{ github.event.pull_request.head.sha || github.sha }}"
           --output fullmagvalid-reports/contract-guard-storage.json
           --env PYTHONPATH=scripts
+          --cmd "python -B -m unittest -v test_docker_verification_timeout"
           --cmd "python -B -m unittest -v test_fullmag_storage"
           --cmd "python -B -m unittest -v test_docker_storage_inventory test_docker_engine_inventory test_docker_worktree_images test_docker_disk_budget test_podman_admission test_podman_storage_watch"
           --cmd "python -B -m unittest -v test_windows_storage_preflight"
