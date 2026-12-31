@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -30,9 +32,138 @@ pub struct ApiSidecar {
         Option<fullmag_runtime_control::application_attach::BackgroundApplicationAttach>,
 }
 
+#[derive(Default)]
+struct SidecarHostState {
+    shutting_down: bool,
+    active_tree: Option<Arc<crate::script_run_process::ProcessTree>>,
+    live: Option<ApiSidecar>,
+}
+
+/// Thread-safe owner of both the in-flight spawning `fullmag-api` child tree
+/// and the live `ApiSidecar`, synchronized with application shutdown so
+/// quitting/closing the splash mid-boot can never leak an orphaned sidecar.
+#[derive(Clone, Default)]
+pub(crate) struct SidecarHost {
+    state: Arc<Mutex<SidecarHostState>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl SidecarHost {
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+            || self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .shutting_down
+    }
+
+    pub(crate) fn register_pending_tree(
+        &self,
+        tree: crate::script_run_process::ProcessTree,
+    ) -> Result<(), String> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.shutting_down || self.cancel.load(Ordering::Acquire) {
+            drop(guard);
+            tree.kill();
+            drop(tree);
+            return Err("application is shutting down".to_string());
+        }
+        let previous = guard.active_tree.replace(Arc::new(tree));
+        drop(guard);
+        if let Some(old) = previous {
+            old.kill();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_live(&self, sidecar: ApiSidecar) -> Result<(), String> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.shutting_down || self.cancel.load(Ordering::Acquire) {
+            let tree = guard.active_tree.take();
+            drop(guard);
+            if let Some(tree) = tree {
+                tree.kill();
+            }
+            drop(sidecar);
+            return Err("application is shutting down".to_string());
+        }
+        let previous = guard.live.replace(sidecar);
+        drop(guard);
+        drop(previous);
+        Ok(())
+    }
+
+    /// Clean up any in-flight or partially initialized sidecar after a boot
+    /// error without marking the application as shutting down (allowing Retry).
+    pub(crate) fn clear_failed_boot(&self) {
+        let (live, tree) = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (guard.live.take(), guard.active_tree.take())
+        };
+        drop(live);
+        if let Some(tree) = tree {
+            tree.kill();
+        }
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        !guard.shutting_down
+            && guard
+                .live
+                .as_mut()
+                .is_some_and(ApiSidecar::is_running)
+    }
+
+    /// Permanently mark shutdown and terminate any in-flight or live sidecar.
+    pub(crate) fn shutdown(&self) {
+        self.cancel.store(true, Ordering::Release);
+        let (live, tree) = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.shutting_down = true;
+            (guard.live.take(), guard.active_tree.take())
+        };
+        drop(live);
+        if let Some(tree) = tree {
+            tree.kill();
+        }
+    }
+}
+
+/// Boot milestones reported by `ApiSidecar::start_with_progress`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SidecarBootEvent {
+    StartingApi,
+    LogReady(PathBuf),
+    HealthCheck,
+    WindowBridge,
+}
+
 impl ApiSidecar {
     /// Find the `fullmag-api` binary, pick a free port, spawn, and wait for health.
+    #[allow(dead_code)]
     pub fn start() -> Result<Self, String> {
+        let host = SidecarHost::default();
+        Self::start_with_host(&host, |_| {})
+    }
+
+    /// Find the `fullmag-api` binary, pick a free port, spawn, and wait for health,
+    /// registering the spawned child tree immediately with `host` and aborting
+    /// promptly if `host` begins shutting down.
+    pub(crate) fn start_with_host<F>(host: &SidecarHost, mut on_event: F) -> Result<Self, String>
+    where
+        F: FnMut(SidecarBootEvent),
+    {
+        let cancel = host.cancel_flag();
+        if host.is_shutting_down() {
+            return Err("application is shutting down".to_string());
+        }
+        on_event(SidecarBootEvent::StartingApi);
         let api_exe = find_api_binary().ok_or_else(|| {
             "fullmag-api binary not found; build it with `cargo build -p fullmag-api`".to_string()
         })?;
@@ -54,11 +185,17 @@ impl ApiSidecar {
         std::fs::create_dir_all(&log_dir)
             .map_err(|e| format!("failed to create API log directory: {e}"))?;
 
-        let stdout_file = std::fs::File::create(log_dir.join("fullmag-api.log"))
+        let log_path = log_dir.join("fullmag-api.log");
+        let stdout_file = std::fs::File::create(&log_path)
             .map_err(|e| format!("failed to create api log: {e}"))?;
         let stderr_file = stdout_file
             .try_clone()
             .map_err(|e| format!("failed to clone log handle: {e}"))?;
+        on_event(SidecarBootEvent::LogReady(log_path));
+
+        if host.is_shutting_down() {
+            return Err("application is shutting down".to_string());
+        }
 
         let mut cmd = build_sidecar_api_command(
             &api_exe,
@@ -72,6 +209,7 @@ impl ApiSidecar {
         cmd.stdin(Stdio::null())
             .stdout(stdout_file)
             .stderr(stderr_file);
+        crate::script_run_process::configure(&mut cmd);
 
         let child = cmd
             .spawn()
@@ -86,7 +224,16 @@ impl ApiSidecar {
             prepared_attach: None,
             runtime_attach: None,
         };
-        sidecar.wait_healthy(&expected_api_instance_id)?;
+        let tree = crate::script_run_process::ProcessTree::adopt(&sidecar.child)
+            .map_err(|e| format!("failed to track fullmag-api process tree: {e}"))?;
+        host.register_pending_tree(tree)?;
+
+        on_event(SidecarBootEvent::HealthCheck);
+        sidecar.wait_healthy(&expected_api_instance_id, &cancel)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("application is shutting down".to_string());
+        }
+        on_event(SidecarBootEvent::WindowBridge);
         let auth_token = api_auth_token_from_env();
         let target =
             fullmag_runtime_control::application_attach::ApiConnectionTarget::loopback_http(port)
@@ -99,6 +246,9 @@ impl ApiSidecar {
                 target,
             )
             .map_err(|error| format!("API authoring binding failed: {error:#}"))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("application is shutting down".to_string());
+        }
         if binding.api_instance_id() != expected_api_instance_id {
             return Err(format!(
                 "API authoring binding instance '{}' did not match launcher-generated '{}'",
@@ -119,10 +269,16 @@ impl ApiSidecar {
             .map_err(|error| {
                 format!("local authorized window bridge failed to start: {error:#}")
             })?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("application is shutting down".to_string());
+            }
             if !bridge.verify_static_root_ready(Duration::from_secs(20)) {
                 return Err(format!(
                     "Control Room static root did not become ready through local authorized window bridge for http://127.0.0.1:{port}"
                 ));
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err("application is shutting down".to_string());
             }
             sidecar.window_bridge = Some(bridge);
         }
@@ -171,9 +327,16 @@ impl ApiSidecar {
         )
     }
 
-    fn wait_healthy(&mut self, expected_instance_id: &str) -> Result<(), String> {
+    fn wait_healthy(
+        &mut self,
+        expected_instance_id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
         let deadline = Instant::now() + HEALTH_TIMEOUT;
         while Instant::now() < deadline {
+            if cancel.load(Ordering::Acquire) {
+                return Err("application is shutting down".to_string());
+            }
             if let Some(status) = self.child.try_wait().ok().flatten() {
                 return Err(format!("fullmag-api exited early with status {status}"));
             }
@@ -395,7 +558,61 @@ fn resolve_web_static_dir(repo_root: &std::path::Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{packaged_install_root, sidecar_state_root};
+    use super::{packaged_install_root, sidecar_state_root, SidecarHost};
+
+    #[test]
+    fn sidecar_host_shutdown_cancels_in_flight_tree_and_blocks_late_install() {
+        let host = SidecarHost::default();
+        assert!(!host.is_shutting_down());
+        assert!(!host.is_running());
+
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        crate::script_run_process::configure(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let tree = crate::script_run_process::ProcessTree::adopt(&child).unwrap();
+        host.register_pending_tree(tree).unwrap();
+
+        // Shutdown terminates the in-flight child immediately and flips the cancel flag.
+        host.shutdown();
+        assert!(host.is_shutting_down());
+        assert!(host.cancel_flag().load(std::sync::atomic::Ordering::Acquire));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "in-flight sidecar child must be terminated immediately on shutdown"
+        );
+
+        // Registering another pending tree or installing a live sidecar after shutdown is rejected.
+        let mut cmd2 = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        crate::script_run_process::configure(&mut cmd2);
+        let mut child2 = cmd2.spawn().unwrap();
+        let tree2 = crate::script_run_process::ProcessTree::adopt(&child2).unwrap();
+        assert!(host.register_pending_tree(tree2).is_err());
+        let _ = child2.wait();
+    }
 
     #[test]
     fn explicit_state_root_is_shared_with_the_api() {

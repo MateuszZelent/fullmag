@@ -1078,6 +1078,7 @@ impl Supervisor {
             let build_res = crate::desktop_window::build(
                 WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(blank_url))
                     .on_navigation(navigation)
+                    .background_color(crate::desktop_window::APP_DARK_BG)
                     .title(format!("Fullmag - {}", self.shared.script.name)),
                 &self.app,
                 Some(&label),
@@ -1105,6 +1106,7 @@ impl Supervisor {
             crate::desktop_window::build(
                 WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
                     .on_navigation(navigation)
+                    .background_color(crate::desktop_window::APP_DARK_BG)
                     .title(format!("Fullmag - {}", self.shared.script.name)),
                 &self.app,
                 Some(&label),

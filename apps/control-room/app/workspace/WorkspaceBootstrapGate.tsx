@@ -4,11 +4,14 @@ import { useCallback, useEffect, useState, type ComponentType } from "react";
 
 import { SessionAssembly } from "@/kernel/layout/SessionAssembly";
 import { isEmbeddedInstanceTab, useEmbeddedInstanceTab } from "@/kernel/layout/instanceTabs";
-import { Button } from "@/shared/ui/Button";
 import {
+  isDesktopSplashHosted,
   startupSplashBridge,
+  useDesktopSplashHosted,
   useStartupSplashState,
 } from "@/kernel/layout/startupSplashBridge";
+import { revealDesktopWindow } from "@/kernel/runtime/useDesktopWindow";
+import { Button } from "@/shared/ui/Button";
 
 interface GlobalSplashHandle {
   whenFirstFramePresented?: (timeoutMs?: number) => Promise<void>;
@@ -56,6 +59,8 @@ async function waitForSplashFirstFrame(maxWaitMs = 400): Promise<void> {
 export function WorkspaceBootstrapGate() {
   const splash = useStartupSplashState();
   const embedded = useEmbeddedInstanceTab();
+  const desktopSplash = useDesktopSplashHosted();
+  const bypassInlineSplash = embedded || desktopSplash;
   const [AppRoot, setAppRoot] = useState<ComponentType | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
 
@@ -65,14 +70,18 @@ export function WorkspaceBootstrapGate() {
 
   useEffect(() => {
     const unmount = startupSplashBridge.mountHost();
-    if (isEmbeddedInstanceTab()) startupSplashBridge.markPresented();
+    if (isEmbeddedInstanceTab() || isDesktopSplashHosted()) {
+      startupSplashBridge.markPresented();
+    }
     return unmount;
   }, []);
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      if (!isEmbeddedInstanceTab()) await waitForSplashFirstFrame(400);
+      if (!isEmbeddedInstanceTab() && !isDesktopSplashHosted()) {
+        await waitForSplashFirstFrame(400);
+      }
       if (cancelled) return;
       try {
         const mod = await import("./WorkspaceAppRoot");
@@ -82,6 +91,9 @@ export function WorkspaceBootstrapGate() {
       } catch {
         if (!cancelled) {
           startupSplashBridge.publishBootstrapError(retryLoad);
+          if (isDesktopSplashHosted()) {
+            void revealDesktopWindow();
+          }
         }
       }
     })();
@@ -92,7 +104,7 @@ export function WorkspaceBootstrapGate() {
 
   return (
     <div className="fm-startup-root">
-      {splash.visible && !embedded && (
+      {splash.visible && !bypassInlineSplash && (
         <SessionAssembly
           target={splash.target}
           checking={splash.checking}
@@ -102,8 +114,8 @@ export function WorkspaceBootstrapGate() {
           onPresented={startupSplashBridge.markPresented}
         />
       )}
-      <div className="fm-startup-app" inert={(splash.visible && !embedded) || undefined}>
-        {AppRoot ? <AppRoot /> : embedded ? (
+      <div className="fm-startup-app" inert={(splash.visible && !bypassInlineSplash) || undefined}>
+        {AppRoot ? <AppRoot /> : bypassInlineSplash ? (
           <div
             className="grid h-full place-content-center gap-3 p-8 text-center"
             role={splash.error ? "alert" : "status"}

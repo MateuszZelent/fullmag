@@ -2,9 +2,8 @@
 
 // Tauri treats the loopback UI as remote. Grant the desktop host only to
 // the main webview of the API whose process and instance we have verified.
-use crate::api_sidecar::ApiSidecar;
+use crate::api_sidecar::SidecarHost;
 use crate::script_run::ScriptRunHost;
-use std::sync::Mutex;
 use tauri::ipc::{CapabilityBuilder, Invoke};
 use tauri::Manager;
 use url::Url;
@@ -81,6 +80,34 @@ pub(crate) fn is_workspace_navigation(ui: &Url, target: &Url) -> bool {
         && instance_pin(ui).is_some_and(|expected| instance_pin(target) == Some(expected))
 }
 
+pub(crate) fn is_splash_origin(url: &Url) -> bool {
+    if url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or_default();
+    (scheme == "tauri" && host == "localhost")
+        || ((scheme == "http" || scheme == "https") && host == "tauri.localhost")
+}
+
+pub(crate) fn is_splash_command(command: &str) -> bool {
+    matches!(
+        command,
+        "desktop_splash_ready"
+            | "desktop_splash_retry"
+            | "desktop_splash_quit"
+            | "desktop_splash_open_log"
+            | "desktop_splash_start_dragging"
+            | "desktop_splash_close_complete"
+    )
+}
+
+fn splash_window_command(command: &str, label: &str, current_url: Option<&Url>) -> bool {
+    label == crate::splash::SPLASH_WINDOW_LABEL
+        && is_splash_command(command)
+        && current_url.is_some_and(is_splash_origin)
+}
+
 fn script_window_command(command: &str, label: &str, active: impl FnOnce(&str) -> bool) -> bool {
     command == "desktop_window"
         && label
@@ -93,6 +120,17 @@ fn script_window_command(command: &str, label: &str, active: impl FnOnce(&str) -
 pub(crate) fn with_live_sidecar(handler: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
     move |invoke| {
         let view = invoke.message.webview_ref();
+        // The local startup splash window must work BEFORE the sidecar is ready
+        // and AFTER a boot failure, strictly limited to its own splash commands
+        // and bundled Tauri local origin.
+        let current_url = view.url().ok();
+        if splash_window_command(
+            invoke.message.command(),
+            view.label(),
+            current_url.as_ref(),
+        ) {
+            return handler(invoke);
+        }
         // A script has its own verified API and can only handle its own frame.
         // Its ACL never grants access to main's workspace or bridge commands.
         if script_window_command(invoke.message.command(), view.label(), |id| {
@@ -102,13 +140,10 @@ pub(crate) fn with_live_sidecar(handler: impl Fn(Invoke) -> bool) -> impl Fn(Inv
             return handler(invoke);
         }
         let live = view.label() == "main"
+            && !is_splash_command(invoke.message.command())
             && view
-                .try_state::<Mutex<Option<ApiSidecar>>>()
-                .is_some_and(|state| {
-                    state
-                        .lock()
-                        .is_ok_and(|mut api| api.as_mut().is_some_and(ApiSidecar::is_running))
-                });
+                .try_state::<SidecarHost>()
+                .is_some_and(|host| host.is_running());
         if !live {
             // Recover a usable system close button if the sidecar exits unexpectedly.
             if view.label() == "main"
@@ -134,6 +169,76 @@ mod tests {
     use super::*;
     use tauri::ipc::RuntimeCapability;
     use tauri::utils::acl::capability::CapabilityFile;
+
+    #[test]
+    fn splash_commands_are_strictly_scoped_to_local_splash_webview() {
+        let linux_local = Url::parse("tauri://localhost/splash.html").unwrap();
+        let windows_local = Url::parse("http://tauri.localhost/splash.html").unwrap();
+        let windows_https = Url::parse("https://tauri.localhost/splash.html").unwrap();
+        let loopback_remote = Url::parse("http://127.0.0.1:8081/workspace/").unwrap();
+        let evil_remote = Url::parse("https://evil.example/splash.html").unwrap();
+
+        for local in [&linux_local, &windows_local, &windows_https] {
+            assert!(is_splash_origin(local), "{local}");
+            for cmd in [
+                "desktop_splash_ready",
+                "desktop_splash_retry",
+                "desktop_splash_quit",
+                "desktop_splash_open_log",
+                "desktop_splash_start_dragging",
+                "desktop_splash_close_complete",
+            ] {
+                assert!(splash_window_command(cmd, "splash", Some(local)), "{cmd}");
+                // Non-splash labels must never pass the splash command gate.
+                assert!(!splash_window_command(cmd, "main", Some(local)), "{cmd}");
+                assert!(
+                    !splash_window_command(cmd, "script-run-1", Some(local)),
+                    "{cmd}"
+                );
+            }
+            // Splash window must never access workspace, updates, script, or main window commands.
+            for forbidden in [
+                "workspace_list",
+                "desktop_window",
+                "desktop_updates",
+                "script_run",
+                "local_window_bridge_capability",
+                "local_compute_operator_capability",
+                "reveal_in_file_manager",
+            ] {
+                assert!(
+                    !splash_window_command(forbidden, "splash", Some(local)),
+                    "{forbidden}"
+                );
+            }
+        }
+
+        // Loopback/remote/ported/userinfo/missing origins must never be granted splash commands.
+        let ported_http = Url::parse("http://tauri.localhost:9999/splash.html").unwrap();
+        let ported_https = Url::parse("https://tauri.localhost:8443/splash.html").unwrap();
+        let ported_tauri = Url::parse("tauri://localhost:1234/splash.html").unwrap();
+        let userinfo_http = Url::parse("http://evil@tauri.localhost/splash.html").unwrap();
+        let userpass_http = Url::parse("http://user:pass@tauri.localhost/splash.html").unwrap();
+        let userinfo_tauri = Url::parse("tauri://evil@localhost/splash.html").unwrap();
+        for non_local in [
+            &loopback_remote,
+            &evil_remote,
+            &ported_http,
+            &ported_https,
+            &ported_tauri,
+            &userinfo_http,
+            &userpass_http,
+            &userinfo_tauri,
+        ] {
+            assert!(!is_splash_origin(non_local), "{non_local}");
+            assert!(!splash_window_command(
+                "desktop_splash_ready",
+                "splash",
+                Some(non_local)
+            ));
+        }
+        assert!(!splash_window_command("desktop_splash_ready", "splash", None));
+    }
 
     #[test]
     fn a_script_can_only_control_its_window_while_its_run_is_active() {

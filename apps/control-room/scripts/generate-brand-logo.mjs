@@ -5,7 +5,7 @@
  * and 20px compact AppBar marks) directly from `fullmagLogoGeometry.ts`.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,10 +20,15 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(scriptDir, "..");
 const repoRoot = path.resolve(appRoot, "../..");
 const publicBrandDir = path.join(appRoot, "public/brand");
+const desktopFrontendBrandDir = path.join(
+  repoRoot,
+  "apps/desktop/src-tauri/frontend/brand",
+);
 const docsDir = path.join(repoRoot, "docs");
 const publicDocsStaticDir = path.join(repoRoot, "public_docs/site/_static");
 
 mkdirSync(publicBrandDir, { recursive: true });
+mkdirSync(desktopFrontendBrandDir, { recursive: true });
 mkdirSync(docsDir, { recursive: true });
 mkdirSync(publicDocsStaticDir, { recursive: true });
 
@@ -76,6 +81,23 @@ const outputs = [
     path.join(publicBrandDir, "fullmag-mark-compact-light.svg"),
     buildCompactMarkSvg("light"),
   ],
+  // Synced desktop Tauri splash copies (byte-identical to public/brand)
+  [
+    path.join(desktopFrontendBrandDir, "fullmag-logo-vector.svg"),
+    buildStandaloneLogoSvg(darkScene, false, "mark-dark"),
+  ],
+  [
+    path.join(desktopFrontendBrandDir, "fullmag-logo-mark-light.svg"),
+    buildStandaloneLogoSvg(lightScene, false, "mark-light"),
+  ],
+  [
+    path.join(desktopFrontendBrandDir, "fullmag-mark-compact-dark.svg"),
+    buildCompactMarkSvg("dark"),
+  ],
+  [
+    path.join(desktopFrontendBrandDir, "fullmag-mark-compact-light.svg"),
+    buildCompactMarkSvg("light"),
+  ],
   // Tight-cropped squircle SVG favicon (94% optical fill for browser tabs, docs, website)
   [
     path.join(publicBrandDir, "fullmag-favicon.svg"),
@@ -104,6 +126,21 @@ for (const [targetPath, content] of outputs) {
   writeFileSync(targetPath, content, "utf8");
   const kb = (Buffer.byteLength(content, "utf8") / 1024).toFixed(1);
   console.log(`Generated ${path.relative(repoRoot, targetPath)} (${kb} KB)`);
+}
+
+const hybridRendererSource = path.join(
+  publicBrandDir,
+  "hybrid-assembly-renderer.mjs",
+);
+if (existsSync(hybridRendererSource)) {
+  const desktopHybridRenderer = path.join(
+    desktopFrontendBrandDir,
+    "hybrid-assembly-renderer.mjs",
+  );
+  copyFileSync(hybridRendererSource, desktopHybridRenderer);
+  console.log(
+    `Synced ${path.relative(repoRoot, desktopHybridRenderer)} from ${path.relative(repoRoot, hybridRendererSource)}`,
+  );
 }
 
 console.log(

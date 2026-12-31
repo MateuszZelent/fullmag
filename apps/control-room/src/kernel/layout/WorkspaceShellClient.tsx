@@ -20,7 +20,16 @@ import { ToastHost } from "@/shared/ui/Toast";
 import { createCommandContext } from "../commands/commandContext";
 import { useKernel } from "../KernelContext";
 import { SessionAssembly } from "./SessionAssembly";
-import { startupSplashBridge, useStartupSplashState } from "./startupSplashBridge";
+import {
+  isDesktopSplashHosted,
+  startupSplashBridge,
+  useDesktopSplashHosted,
+  useStartupSplashState,
+} from "./startupSplashBridge";
+import {
+  notifyDesktopStartupStage,
+  revealDesktopWindow,
+} from "../runtime/useDesktopWindow";
 import { StlImportLimitDialogHost } from "./StlImportLimitDialogHost";
 import { WorkspaceRenderProfiler } from "../performance/reactRenderProfiler";
 import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
@@ -293,6 +302,7 @@ export function WorkspaceShellClient() {
     !homeOpen && sessionTabAddress !== false && sessionState !== "no-session";
   const homeState = sessionState === "ready" ? "loading" : sessionState;
   const externallyHostedSplash = startupSplashBridge.isExternallyHosted();
+  const desktopSplashHosted = useDesktopSplashHosted();
   const externalSplash = useStartupSplashState();
   const [localPresented, setLocalPresented] = useState(false);
   const [initialSessionCheckDone, setInitialSessionCheckDone] = useState(false);
@@ -300,7 +310,8 @@ export function WorkspaceShellClient() {
     setInitialSessionCheckDone(true);
   }
   const reveal = useCallback(() => setLocalPresented(true), []);
-  const presented = externallyHostedSplash ? externalSplash.presented : localPresented;
+  const presented =
+    desktopSplashHosted || (externallyHostedSplash ? externalSplash.presented : localPresented);
   const connecting = startOwnsPage && awaitingSession;
   const splashTarget = connecting ? "session" : startOwnsPage ? "home" : "workspace";
   const splashChecking = startOwnsPage && homeState === "loading" && !initialSessionCheckDone;
@@ -328,9 +339,56 @@ export function WorkspaceShellClient() {
     splashTarget,
   ]);
 
+  useEffect(() => {
+    if (!isDesktopSplashHosted()) return;
+    void notifyDesktopStartupStage("mounting-ui", 80, "Mounting Control Room…");
+  }, []);
+
+  const readyToRevealDesktop = (!splashChecking && !connecting) || Boolean(splashError);
+  useEffect(() => {
+    if (!isDesktopSplashHosted() || !readyToRevealDesktop) return;
+    if (typeof document === "undefined") {
+      void revealDesktopWindow();
+      return;
+    }
+    const hasPendingSlot = () => Boolean(document.querySelector("[data-fm-slot-loading]"));
+    if (!hasPendingSlot()) {
+      void revealDesktopWindow();
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      observer?.disconnect();
+      window.clearTimeout(fallbackTimer);
+      void revealDesktopWindow();
+    };
+    const observer =
+      typeof MutationObserver !== "undefined" && document.body
+        ? new MutationObserver(() => {
+            if (!hasPendingSlot()) finish();
+          })
+        : null;
+    if (observer && document.body) {
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data-fm-slot-loading"],
+      });
+    }
+    const fallbackTimer = window.setTimeout(finish, 1500);
+    return () => {
+      settled = true;
+      observer?.disconnect();
+      window.clearTimeout(fallbackTimer);
+    };
+  }, [readyToRevealDesktop]);
+
   return (
     <StageRecoveryResourceContext.Provider value={stageRecovery}>
-      {!externallyHostedSplash && !presented && (
+      {!externallyHostedSplash && !desktopSplashHosted && !presented && (
         <SessionAssembly
           target={splashTarget}
           collectionReady={splashCollectionReady}
