@@ -489,7 +489,13 @@ finally:
 
 
 def _inspect(kind, identity):
-    rows = json.loads(docker_capture("inspect", "--type", kind, identity, timeout=60).stdout)
+    from docker_engine_inventory import current_engine, inspect_consumers
+
+    binding = current_engine()
+    if kind == "container" and binding is not None and binding.engine == "podman":
+        rows = list(inspect_consumers(binding, [identity]).documents)
+    else:
+        rows = json.loads(docker_capture("inspect", "--type", kind, identity, timeout=60).stdout)
     _require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict),
              "Docker identity is ambiguous: " + kind)
     _require(rows[0].get("Id") == identity, "Docker identity changed: " + kind)

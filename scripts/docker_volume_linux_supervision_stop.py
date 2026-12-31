@@ -744,6 +744,29 @@ def readonly_mount(actual, target):
     from docker_volume_capture_failure_reconcile import _mount_arg
     mount = _mount_arg(actual, target)
     rows = [m for m in actual.get('HostConfig', {}).get('Mounts', []) if m.get('Target') == target]
+    if not rows:
+        from docker_engine_inventory import current_engine, inspect_consumers
+        binding = current_engine()
+        if binding is not None and binding.engine == 'podman':
+            # Podman's compatibility API may omit HostConfig.Mounts. Never
+            # reconstruct a volume from its name alone or widen a subpath.
+            identifier = actual.get('Id')
+            require(isinstance(identifier, str) and re.fullmatch('[a-f0-9]{64}', identifier),
+                    'missing immutable Podman ID')
+            fresh, = inspect_consumers(binding, [identifier]).documents
+            started = actual.get('State', {}).get('StartedAt')
+            require(fresh.get('Id') == identifier and started
+                    and fresh['State'].get('StartedAt') == started, 'Podman incarnation changed')
+            observed = [m for m in actual['Mounts'] if m.get('Destination') == target]
+            verified = [m for m in fresh['Mounts'] if m.get('Destination') == target]
+            require(len(verified) == 1 and observed == verified, 'Podman mount changed: ' + target)
+            value = verified[0]
+            if value['Type'] == 'bind':
+                return mount
+            require(value['Type'] == 'volume' and isinstance(value.get('SubPath'), str),
+                    'Podman volume subpath is unknown')
+            rows = [{'Type': 'volume', 'Source': value['Name'],
+                     'VolumeOptions': {'Subpath': value['SubPath']}}]
     require(len(rows) == 1, 'mount request is missing/ambiguous: ' + target)
     row = rows[0]
     if row.get('Type') == 'volume':

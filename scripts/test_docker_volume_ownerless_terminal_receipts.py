@@ -56,6 +56,20 @@ class OwnerlessTerminalReceiptTests(unittest.TestCase):
         with self.assertRaises(BuildControlError):
             callback(*args)
 
+    def test_diagnostic_stop_uses_native_podman_volume_subpaths(self):
+        from unittest.mock import Mock, patch
+        import docker_engine_inventory as engine
+
+        identifier = "a" * 64
+        row = {"Id": identifier, "Mounts": [{"SubPath": "private/backend"}]}
+        with patch.object(engine, "current_engine", return_value=Mock(engine="podman")), \
+                patch.object(engine, "inspect_consumers", return_value=Mock(documents=(row,))) as read, \
+                patch.object(preowner, "docker_capture", side_effect=AssertionError):
+            self.assertEqual(preowner._inspect("container", identifier), row)
+            read.assert_called_once()
+            row["Id"] = "b" * 64
+            self.assertRejected(preowner._inspect, "container", identifier)
+
     def test_api_instance_is_canonical_and_preserved_through_diagnostic_stop(self):
         before = dict(valid_pre_receipt(), api_instance_id="12345678-1234-4234-8234-123456789abc")
         after = valid_shutdown_receipt(before)
