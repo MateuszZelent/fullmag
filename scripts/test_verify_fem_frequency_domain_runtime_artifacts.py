@@ -4786,6 +4786,36 @@ def test_validator_rejects_ambiguous_owned_response_links(tmp_path: Path) -> Non
         assert result.returncode != 0 and key in result.stderr, result.stderr
 
 
+def test_validator_preserves_spatial_excitation_and_checks_all_point_phases(tmp_path: Path) -> None:
+    write_owned_gpu_cudss_fixture(tmp_path)
+    path = tmp_path / "frequency_domain/manifest.v1.json"
+    manifest = json.loads(path.read_text())
+    manifest["excitation"].update(kind="spatial_rf_profile", has_spatial_profile=True)
+    path.write_text(json.dumps(manifest))
+    for version in (1, 2):
+        path = tmp_path / f"response/magnetic_response_sweep.v{version}.json"
+        sweep = json.loads(path.read_text())
+        if version == 1:
+            sweep["excitation_kind"] = "spatial_rf_profile"
+        for point in sweep["points"]:
+            point["excitation_provenance"].update(kind="spatial_rf_profile", phase_rad=0.25)
+        path.write_text(json.dumps(sweep))
+    for path in (tmp_path / "response/frequency_points").glob("*.json"):
+        point = json.loads(path.read_text())
+        point["excitation_provenance"].update(kind="spatial_rf_profile", phase_rad=0.25)
+        path.write_text(json.dumps(point))
+
+    # The first nonzero tangent component can include a spatial phase shift.
+    result = run_validator(tmp_path, require_production_gpu=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+    path = tmp_path / "response/magnetic_response_sweep.v1.json"
+    sweep = json.loads(path.read_text())
+    sweep["points"][-1]["excitation_provenance"]["phase_rad"] = 0.26
+    path.write_text(json.dumps(sweep))
+    result = run_validator(tmp_path, require_production_gpu=True)
+    assert result.returncode != 0 and "excitation_provenance" in result.stderr, result.stderr
+
+
 def test_validator_rejects_cudss_excitation_disagreement(tmp_path: Path) -> None:
     write_owned_gpu_cudss_fixture(tmp_path)
     path = tmp_path / "frequency_domain/manifest.v1.json"

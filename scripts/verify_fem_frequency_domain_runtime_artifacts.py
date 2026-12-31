@@ -545,7 +545,7 @@ def require_excitation_provenance(point: dict, point_name: str, kind: str) -> No
         )
     require_equal(provenance.get("kind"), kind, f"{point_name}.excitation_provenance.kind")
     phase_rad = provenance.get("phase_rad")
-    if not isinstance(phase_rad, (int, float)) or not math.isfinite(float(phase_rad)):
+    if type(phase_rad) not in (int, float) or not math.isfinite(float(phase_rad)):
         raise SystemExit(
             "invalid frequency-domain runtime artifacts:\n"
             f"{point_name}.excitation_provenance.phase_rad must be a finite number"
@@ -5310,6 +5310,21 @@ def main() -> int:
         else sweep_model
     )
 
+    # Raw native output predating the runner's excitation metadata uses
+    # "field" on points and "uniform_field" on the sweep.
+    excitation_kind = "field"
+    if "excitation" in manifest:
+        excitation = manifest["excitation"]
+        if not isinstance(excitation, dict):
+            raise SystemExit("manifest.excitation must be an object")
+        excitation_kind = excitation.get("kind")
+        if excitation_kind not in ("uniform_field", "spatial_rf_profile"):
+            raise SystemExit("manifest.excitation.kind is unsupported")
+        has_profile = excitation.get("has_spatial_profile")
+        if type(has_profile) is not bool or (excitation_kind == "spatial_rf_profile" and not has_profile):
+            raise SystemExit("manifest.excitation.has_spatial_profile contradicts the excitation kind")
+        require_finite_number(excitation.get("phase_rad"), "manifest.excitation.phase_rad")
+
     expected = {
         "sweep_v1.schema_version": (
             sweep_v1.get("schema_version"),
@@ -5337,7 +5352,7 @@ def main() -> int:
         ),
         "sweep_v1.excitation_kind": (
             sweep_v1.get("excitation_kind"),
-            "uniform_field",
+            "uniform_field" if excitation_kind == "field" else excitation_kind,
         ),
         "sweep_v1.si_units.frequency": (
             sweep_v1.get("si_units", {}).get("frequency"),
@@ -5725,16 +5740,7 @@ def main() -> int:
     if not sweep_v1_points and expected_completed_frequency_points != 0:
         raise SystemExit("invalid frequency-domain runtime artifacts:\nsweep_v1.points is empty")
     residual_sources = set()
-    # The native linearization records excitation on CPU and GPU.
-    # Older writers used "field" without a manifest excitation object.
-    excitation_kind = "field"
-    if "excitation" in manifest:
-        excitation = manifest["excitation"]
-        if not isinstance(excitation, dict):
-            raise SystemExit("manifest.excitation must be an object")
-        require_equal(excitation.get("kind"), sweep_v1["excitation_kind"], "manifest.excitation.kind")
-        require_equal(excitation.get("has_spatial_profile"), False, "manifest.excitation.has_spatial_profile")
-        excitation_kind = excitation["kind"]
+    require_equal(len(sweep_v1_points), expected_completed_frequency_points, "sweep_v1.points length")
     rf_phase = manifest["physics"]["phase_convention"] if require_production_gpu or "excitation" in manifest else None
     for index, point in enumerate(sweep_v1_points):
         if not isinstance(point, dict):
@@ -5970,6 +5976,11 @@ def main() -> int:
             )
         require_finite_number(point_value.get("phase_rad"), f"sweep.points[{index}].phase_rad")
         require_excitation_provenance(point_value, f"sweep.points[{index}]", excitation_kind)
+        # The tangent drive can include a spatial phase shift. Compare its
+        # recorded phase across copies, separately from the authored RF phase.
+        if not json_values_close(sweep_v1_points[index]["excitation_provenance"],
+                                 point_value["excitation_provenance"]):
+            raise SystemExit(f"sweep.points[{index}].excitation_provenance differs from sweep_v1")
         point_artifact = load_json(root / expected_point_path)
         require_equal(
             point_artifact.get("schema_version"),

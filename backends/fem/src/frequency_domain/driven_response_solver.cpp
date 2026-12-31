@@ -7082,6 +7082,14 @@ const char *resolved_excitation_kind_label(
     return "field";
 }
 
+const char *sweep_excitation_kind_label(
+    const DrivenFrequencyResponseSolveRequest &request) noexcept
+{
+    const char *label = resolved_excitation_kind_label(request);
+    // Keep the original sweep spelling for legacy unlabelled field drives.
+    return std::strcmp(label, "field") == 0 ? "uniform_field" : label;
+}
+
 ResponsePointObservableJson build_response_point_observable_json(
     const double *response_real,
     const double *response_imag,
@@ -8759,13 +8767,14 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
         "\"damping_policy\":\"linearized_llg_tangent\","
         "\"lane_classification\":\"%s\","
         "\"matrix_layout\":\"%s\","
-        "\"excitation_kind\":\"uniform_field\","
+        "\"excitation_kind\":\"%s\","
         "\"si_units\":{\"frequency\":\"Hz\",\"angular_frequency\":\"rad/s\"},"
         "\"point_count\":%llu,"
         "\"points\":%s}",
         solver_model,
         lane_classification,
         matrix_layout,
+        escape_json_string(sweep_excitation_kind_label(request)).c_str(),
         static_cast<unsigned long long>(validation_result.completed_frequency_count),
             points_json.c_str())) {
         return FrequencyDomainStatus::artifact_error;
@@ -11054,13 +11063,14 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
             "\"damping_policy\":\"linearized_llg_tangent\","
             "\"lane_classification\":\"%s\","
             "\"matrix_layout\":\"%s\","
-            "\"excitation_kind\":\"uniform_field\","
+            "\"excitation_kind\":\"%s\","
             "\"si_units\":{\"frequency\":\"Hz\",\"angular_frequency\":\"rad/s\"},"
             "\"point_count\":%llu,"
             "\"points\":%s}",
             sweep_solver_model,
             lane_classification,
             sweep_matrix_layout,
+            escape_json_string(sweep_excitation_kind_label(request)).c_str(),
             static_cast<unsigned long long>(validation_result.completed_frequency_count),
             points_json.c_str()) ||
         !append_format(

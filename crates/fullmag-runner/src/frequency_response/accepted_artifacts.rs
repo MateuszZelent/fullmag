@@ -477,6 +477,27 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         "native v2 sweep",
     )?;
     validate_sweeps(&sweep_v1, &sweep_v2, &point_paths, frequencies)?;
+    let expected_kind = if matches!(
+        plan.excitation.spatial_profile.as_ref(),
+        Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot { .. })
+    ) {
+        "spatial_rf_profile"
+    } else {
+        "uniform_field"
+    };
+    if sweep_v1.excitation_kind != expected_kind
+        || manifest.get("excitation").is_some_and(|excitation| {
+            excitation["kind"] != expected_kind
+                || excitation["phase_rad"].as_f64().is_none_or(|phase| {
+                    !same_reported_float(phase, plan.excitation.phase_rad)
+                })
+                || excitation.get("has_spatial_profile").is_some_and(|present| {
+                    present.as_bool() != Some(plan.excitation.spatial_profile.is_some())
+                })
+        })
+    {
+        return Err(invalid("native excitation differs from the accepted plan"));
+    }
     let cudss = native_exec.executed_realization == CUDSS_METHOD;
     if cudss != (sweep_v1.solver_model == CUDSS_METHOD)
         || (cudss
@@ -493,6 +514,15 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         .ok_or_else(|| invalid("native solver diagnostics omit solver_relative_tolerance"))?;
     if !solver_relative_tolerance.is_finite() || solver_relative_tolerance <= 0.0 {
         return Err(invalid("native solver relative tolerance is not finite and positive"));
+    }
+    // Only an explicit RF tolerance is pinned by the accepted plan. Without
+    // it the native request can use an environment override or its default.
+    if let Some(requested) = plan.solver_policy.as_ref().and_then(|policy| policy.rtol) {
+        if !requested.is_finite() || requested <= 0.0
+            || !same_reported_float(solver_relative_tolerance, requested)
+        {
+            return Err(invalid("native solver tolerance differs from the accepted plan"));
+        }
     }
     let m0_bytes = encode_m0_le(&plan.equilibrium_magnetization, descriptor.full_node_count)?;
     let map_bytes = encode_indices_le(&descriptor.magnetic_node_indices)?;
@@ -679,6 +709,21 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             || native_point.frequency_hz.to_bits() != expected_frequency.to_bits()
         {
             return Err(invalid(format!("native point frequency order mismatch at index {index}")));
+        }
+        if manifest.get("excitation").is_some() && !plan.is_lagrange_consistent() {
+            // The tangent drive includes basis and spatial phase shifts. Its
+            // phase must match the two sweep copies, not the global RF phase.
+            let drive = native_point.excitation_provenance.as_ref()
+                .ok_or_else(|| invalid(format!("missing native excitation at point {index}")))?;
+            if drive.kind != expected_kind
+                || [&sweep_v1.points[index], &sweep_v2.points[index]].iter().any(|point| {
+                    point.excitation_provenance.as_ref().is_none_or(|copy| {
+                        copy.kind != drive.kind || !same_reported_float(copy.phase_rad, drive.phase_rad)
+                    })
+                })
+            {
+                return Err(invalid(format!("native excitation metadata mismatch at point {index}")));
+            }
         }
         if cudss {
             // Only the standalone point carries the runner's solver provenance.
@@ -1462,7 +1507,15 @@ impl NativeMomentResidual {
 }
 
 #[derive(Debug, Deserialize)]
+struct NativeDrive {
+    kind: String,
+    phase_rad: f64,
+}
+
+#[derive(Debug, Deserialize)]
 struct NativePoint {
+    #[serde(default)]
+    excitation_provenance: Option<NativeDrive>,
     #[serde(default)]
     schema_version: Option<String>,
     frequency_index: u64,
@@ -1786,6 +1839,12 @@ fn parse_hashed_json<T: DeserializeOwned>(
     }
     let digest = reader.finish();
     Ok((parsed, digest))
+}
+
+// The C++ and Rust JSON readers may round the same decimal one ULP apart.
+fn same_reported_float(left: f64, right: f64) -> bool {
+    left.is_finite() && right.is_finite()
+        && (left == right || left.to_bits().abs_diff(right.to_bits()) <= 1)
 }
 
 fn validate_sweeps(
@@ -3854,6 +3913,79 @@ mod output_publication_tests {
             point["solver_fallback_reason"] = json!("vram_budget_exceeded");
         });
         expect_error_contains(&native, &published, "cuDSS", default_limits());
+        assert!(!published.exists());
+    }
+
+    #[test]
+    fn rejects_cudss_tolerance_relaxed_in_both_native_reports() {
+        let (_temp, native, published) = temp_roots();
+        let mut plan = fixture_plan();
+        plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+            method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect),
+            preconditioner: None,
+            preconditioner_workspace_bytes: None,
+            rtol: Some(1.0e-8),
+            max_iterations: None,
+            restart_iterations: None,
+        });
+        use_native_gpu_cudss(&native, "gpu_sparse_direct");
+        for (file, key) in [
+            ("frequency_domain/manifest.v1.json", "/diagnostics/solver_relative_tolerance"),
+            ("response/diagnostics/solver.v1.json", "/solver_relative_tolerance"),
+        ] {
+            rewrite_json(&native.join(file), |doc| *doc.pointer_mut(key).unwrap() = json!(1.0e-3));
+        }
+        let error = collect_publish_accepted_frequency_response_artifacts(
+            &plan, &fixture_identity(), &native, &published, default_limits(),
+        ).expect_err("matching native reports must not override the requested tolerance");
+        assert!(error.message.contains("tolerance differs from the accepted plan"), "{error:?}");
+        assert!(!published.exists());
+    }
+
+    #[test]
+    fn accepts_the_projected_phase_but_rejects_drift_between_native_copies() {
+        for drift in [false, true] {
+            let (_temp, native, published) = temp_roots();
+            let plan = fixture_plan();
+            rewrite_json(&native.join("frequency_domain/manifest.v1.json"), |doc| {
+                doc["excitation"] = json!({
+                    "kind": "uniform_field", "phase_rad": plan.excitation.phase_rad,
+                    "has_spatial_profile": false
+                });
+            });
+            let drive = json!({"kind": "uniform_field", "phase_rad": 0.25});
+            for file in POINT_PATHS {
+                rewrite_json(&native.join(file), |doc| doc["excitation_provenance"] = drive.clone());
+            }
+            for version in [1, 2] {
+                let file = format!("response/magnetic_response_sweep.v{version}.json");
+                rewrite_json(&native.join(file), |doc| {
+                    for point in doc["points"].as_array_mut().unwrap() {
+                        point["excitation_provenance"] = drive.clone();
+                    }
+                    if drift && version == 1 {
+                        doc["points"][1]["excitation_provenance"]["phase_rad"] = json!(0.26);
+                    }
+                });
+            }
+            if drift {
+                expect_error_contains(&native, &published, "excitation", default_limits());
+                assert!(!published.exists());
+            } else {
+                collect_publish_accepted_frequency_response_artifacts(
+                    &plan, &fixture_identity(), &native, &published, default_limits(),
+                ).expect("the tangent frame may shift the phase relative to the authored field");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_sweep_excitation_that_differs_from_the_accepted_plan() {
+        let (_temp, native, published) = temp_roots();
+        rewrite_json(&native.join("response/magnetic_response_sweep.v1.json"), |sweep| {
+            sweep["excitation_kind"] = json!("spatial_rf_profile");
+        });
+        expect_error_contains(&native, &published, "excitation", default_limits());
         assert!(!published.exists());
     }
 
