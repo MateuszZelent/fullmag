@@ -10,6 +10,12 @@ export function fftFieldViewId(sampleId: string, volume = false, channel?: Traje
   return `mode:${sampleId}${volume ? ":volume" : ""}${channel ? `:${channel}` : ""}`;
 }
 
+/** A field is reconstructed from the original recording, so apply the parent passband before lookup. */
+export function canExtractFftFrequency(parent: DerivedDataset, hz: number): boolean {
+  const { f_min_hz: lower, f_max_hz: upper } = parent.recipe.spec;
+  return Number.isFinite(hz) && hz > 0 && (lower == null || hz >= lower) && (upper == null || hz <= upper);
+}
+
 export function readFftField(
   registry: DerivedDatasetRegistry,
   parent: DerivedDataset,
@@ -62,6 +68,9 @@ export async function extractFftFieldView(
   const spatial = parent.datasetKind === "dsf_1d" || parent.datasetKind === "dsf_3d";
   if (parent.outputId !== (spatial ? "dsf" : "spectrum")) {
     throw new Error("Choose a frequency from a computed spectrum.");
+  }
+  if (!canExtractFftFrequency(parent, sample.frequencyHz)) {
+    throw new Error("Choose a positive frequency within the computed frequency band.");
   }
   // Recover the complex coefficient at each spatial sample from the original trajectory.
   // S(k, f) is power only. This profile retains all wavevectors at the selected frequency.

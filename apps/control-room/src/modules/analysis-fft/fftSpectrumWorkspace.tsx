@@ -15,6 +15,7 @@ import {
   Square,
 } from "lucide-react";
 import {
+  Fragment,
   useCallback,
   useContext,
   useEffect,
@@ -104,7 +105,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 import { cn } from "@/shared/utils/className";
 
 import { ModeSetupButton } from "@/shared/analysis/ModeSetupButton";
-import { extractFftFieldView, fftFieldViewId, readFftField } from "@/shared/analysis/fftFieldOutput";
+import { canExtractFftFrequency, extractFftFieldView, fftFieldViewId, readFftField } from "@/shared/analysis/fftFieldOutput";
 import { FftSpatialModeView, type FftSpatialPayload } from "@/shared/analysis/FftSpatialModeView";
 import { FFT_SPECTRUM_ACCEPTED_REFERENCE_QUANTITIES } from "./fftMetadata";
 
@@ -1729,32 +1730,33 @@ export function WorkspaceBoundFftSpectrumCenter({
                 {hasCachedModeForCurrentRev && (
                   <Badge variant="success">Mode field ready (rev {workspaceInstance.resultRevision})</Badge>
                 )}
-                {spectrum && [preferVolume, ...(supportsVolume ? [!preferVolume] : [])].map((volume, index) => {
+                {spectrum && canExtractFftFrequency(spectrum, selectedPeak.frequencyHz) &&
+                  [preferVolume, ...(supportsVolume ? [!preferVolume] : [])].map((volume, index) => {
                   const viewId = fftFieldViewId(selectedPeak.sampleId, volume);
-                  if (modeDatasets.has(viewId)) {
-                    return (
-                      <Button key={viewId} size="sm" variant="secondary"
-                        onClick={() => workspace.selectInstanceView(workspaceInstance.instanceId, viewId)}>
-                        {volume ? "Open 3D volume" : `Open cached Mode · ${(selectedPeak.frequencyHz / 1e9).toFixed(2)} GHz`}
-                      </Button>
-                    );
-                  }
-                  return (
+                  const open = modeDatasets.has(viewId) && (
+                    <Button key={viewId} size="sm" variant="secondary"
+                      onClick={() => workspace.selectInstanceView(workspaceInstance.instanceId, viewId)}>
+                      {volume ? "Open 3D volume" : `Open cached Mode · ${(selectedPeak.frequencyHz / 1e9).toFixed(2)} GHz`}
+                    </Button>
+                  );
+                  if (open && (index !== 0 || isFemNodal)) return open;
+                  return <Fragment key={`${spectrum.id}:${viewId}`}>
+                    {open}
                     <ModeSetupButton
-                      key={`${spectrum.id}:${viewId}`}
                       parent={spectrum} frequencyHz={selectedPeak.frequencyHz}
                       fem={isFemNodal} supportsVolume={supportsVolume} initialVolume={volume}
-                      primary={index === 0} disabled={extractingPeakId !== null || !!extractionDisabledReason}
+                      primary={index === 0 && !open} disabled={extractingPeakId !== null || !!extractionDisabledReason}
                       disabledReason={extractionDisabledReason}
                       onCompute={(showVolume, component) =>
                         void handleExtractSpatialMode(selectedPeak.sampleId, showVolume, component)}
                     >
                       <Sparkles size={12} data-icon="inline-start" aria-hidden="true" />
                       {extractingPeakId === selectedPeak.sampleId ? "Extracting Spatial Mode…"
+                        : open ? "Mode settings"
                         : index === 0 ? (volume ? "＋ Extract Spatial Mode · 3D" : "＋ Extract Spatial Mode")
                         : volume ? "Extract 3D volume" : "Extract 2D profile"}
                     </ModeSetupButton>
-                  );
+                  </Fragment>;
                 })}
               </div>
             ) : null}

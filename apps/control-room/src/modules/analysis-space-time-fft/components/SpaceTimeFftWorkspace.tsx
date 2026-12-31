@@ -11,7 +11,7 @@ import {
 } from "@/kernel/analysis";
 import { useOptionalKernel } from "@/kernel/KernelContext";
 import { ModeSetupButton } from "@/shared/analysis/ModeSetupButton";
-import { extractFftFieldView, fftFieldViewId, readFftField } from "@/shared/analysis/fftFieldOutput";
+import { canExtractFftFrequency, extractFftFieldView, fftFieldViewId, readFftField } from "@/shared/analysis/fftFieldOutput";
 import { FftSpatialModeView, type FftSpatialPayload } from "@/shared/analysis/FftSpatialModeView";
 import { createTrajectoryPostprocessingClient, type TrajectoryComponent } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
@@ -55,6 +55,7 @@ export function SpaceTimeFftWorkspace({
   const renderProfileAction = (bin: number) => {
     if (!instance || !kernel?.api || !data || !parent || instance.status !== "ready") return null;
     const frequencyHz = data.frequenciesHz[bin];
+    if (!canExtractFftFrequency(parent, frequencyHz)) return null;
     const sampleId = `frequency-bin:${bin}`;
     const extract = async (volume: boolean, component?: TrajectoryComponent) => {
       setProfileError(null);
@@ -75,19 +76,21 @@ export function SpaceTimeFftWorkspace({
       const saved = instance.views.find((view) => view.viewId === viewId);
       const cached = saved && readFftField(registry, parent, instance, saved);
       const label = volume ? "3D volume" : "profile";
-      if (cached) {
-        return <Button disabled={extracting} size="sm" variant="secondary"
-          onClick={() => workspace.selectInstanceView(instance.instanceId, viewId)}>Open {label} · all k</Button>;
-      }
-      return (
+      const open = cached && (
+        <Button disabled={extracting} size="sm" variant="secondary"
+          onClick={() => workspace.selectInstanceView(instance.instanceId, viewId)}>Open {label} · all k</Button>
+      );
+      if (open && volume !== preferVolume) return open;
+      return <>
+        {open}
         <ModeSetupButton
           key={`${parent.id}:${viewId}`} parent={parent} frequencyHz={frequencyHz}
           supportsVolume={volumeAvailable} initialVolume={volume} disabled={extracting}
           onCompute={(showVolume, component) => void extract(showVolume, component)}
         >
-          {extracting ? "Extracting…" : `Extract ${label}`} · all k
+          {extracting ? "Extracting…" : open ? "Mode settings" : `Extract ${label} · all k`}
         </ModeSetupButton>
-      );
+      </>;
     };
     const volumeAvailable = (data.result.effective_grid_shape?.[2] ?? 0) > 1;
     const preferVolume = volumeAvailable && instance.committedSnapshot?.params.extractMode3d === true;

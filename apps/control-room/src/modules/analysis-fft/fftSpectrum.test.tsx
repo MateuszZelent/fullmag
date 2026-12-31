@@ -635,6 +635,11 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       expect(fields[1]?.sampleId).toBe(mode.sampleId);
       expect(fields[1]?.datasetId).not.toBe(mode.datasetId);
       await click("Peaks");
+      // Both default profiles are cached. A different component must remain selectable.
+      await click("Mode settings");
+      expect(container.textContent).toContain("Mode profile");
+      await click("Cancel");
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(4);
       await click("Open 3D volume");
       expect(runTrajectoryPipeline).toHaveBeenCalledTimes(4);
 
@@ -713,6 +718,7 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       outputRevision: 1, datasetKind: "dsf_1d", recipe: { kind: "single-trajectory", spec: {
         path: "wave.h5", operation: "dispersion_1d", component: "mz", baseline: "mean",
         t_start_s: 2e-10, window: "hann", zero_pad_factor: 2, roi_crop_absorber: false,
+        f_min_hz: 8e9, f_max_hz: 12e9,
         persist_to_results: false,
       } },
     });
@@ -722,6 +728,11 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
     const client = { runTrajectoryPipeline } as unknown as TrajectoryPostprocessingClient;
     const current = () => workspace.get().instances[0]!;
     const sample = { sampleId: "frequency-bin:1", frequencyHz: 8e9 };
+    for (const frequencyHz of [0, Number.NaN, 7e9, 13e9]) {
+      await expect(extractFftFieldView(workspace, registry, current(), parent, client,
+        { ...sample, frequencyHz }, false, false, "mx")).rejects.toThrow("frequency band");
+    }
+    expect(runTrajectoryPipeline).not.toHaveBeenCalled();
     await extractFftFieldView(workspace, registry, current(), parent, client, sample, false);
     expect(runTrajectoryPipeline.mock.calls[0]?.[0]).toMatchObject({
       path: "wave.h5", operation: "temporal_fft", component: "mz", t_start_s: 2e-10, focus_frequency_hz: 8e9,
