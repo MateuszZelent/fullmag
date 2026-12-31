@@ -209,12 +209,22 @@ def recover_ready(b, output, control_root, build_root):
         records = receipt["artifacts"]
         if marker["artifact_inventory_sha256"] != b._sha256_bytes(b._canonical(records)):
             b._fail("ready shared candidate marker inventory differs")
-        b._assert_direct_candidate_inventory(candidate, records, include_receipt=True)
         alias = store.private_alias(output, candidate, b.os.environ.get("FULLMAG_SHARED_BACKEND_GROUP", ""))
         try:
-            with store.claim(inputs) as entry:
-                cached = entry.read()
+            # Keep old proofs readable for consumers. A recovered producer must
+            # also be visible to the next start with its configured read mode.
+            publisher_store = store
+            if (binding.get("reuse") == "publisher" and not b._package_references()):
+                publisher_store = shared.Store(Path(configured), existing_only=True, reference_index=False)
+            with publisher_store.claim(inputs) as entry:
+                import backend_package_aliases
+                backend_package_aliases.transact(b, output, build_root, candidate, receipt, recover=True)
+                b._assert_direct_candidate_inventory(candidate, records, include_receipt=True)
+                cached = entry.lookup_exact()
                 if cached is None:
+                    if (receipt.get("operation") != "direct-compose-build"
+                            or binding.get("reuse") != "publisher"):
+                        b._fail("missing original shared publisher proof, ready restore retained")
                     # GC may have evicted this key since the interrupted start.
                     # Re-publish the validated ready payload before retiring it.
                     entry.publish(alias, receipt)

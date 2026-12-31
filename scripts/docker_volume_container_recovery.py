@@ -3622,6 +3622,7 @@ def recover(args: argparse.Namespace) -> None:
     from docker_dev import _compose_identity, _select_source, _resolve_gpu_access, _verify_docker_gpu_access
     from docker_volume_dev import (
         _operator_probe_record_from_retained,
+        _recovery_cache_inputs,
         _pin_private_group_storage,
         _validate_recovery_metadata,
         start,
@@ -3781,6 +3782,7 @@ def recover(args: argparse.Namespace) -> None:
         "gpu_access_requested": policy,
         "device_access": device_access,
         "gpu_preflight": "PASS" if device_access == "gpu" else "NOT_REQUIRED",
+        **_recovery_cache_inputs(args, compose),
         **({"native_contracts": list(retained_native_contracts)} if retained_native_contracts else {}),
         **operator_probe,
         **({"network_failure": network_failure} if network_failure is not None else {}),

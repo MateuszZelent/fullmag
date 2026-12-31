@@ -71,6 +71,45 @@ class AutomaticMaintenanceTests(unittest.TestCase):
         self.await_done(handle)
         self.assertEqual(self.receipts[-1]["state"], "deferred-busy")
 
+    def test_legacy_partial_success_retries_only_the_busy_scope_after_restart(self):
+        handle = self.make()
+        handle.writer = lambda path, value, name: path.write_text(json.dumps(value))
+        partial = dict(SUCCESS, shared_cache={"state": "deferred-busy"}, current_receipt_sha256="b"*64)
+        with mock.patch.object(maintenance.time, "time", return_value=1000):
+            self.child(handle, "print(" + repr(json.dumps(partial)) + ")")
+            self.await_done(handle)
+            self.assertEqual(handle.receipt["state"], "deferred-busy")
+            due = handle.receipt["retry_at"]
+            self.assertTrue(1005 <= due <= 1006)
+            recovered = self.make()
+            self.addCleanup(recovered.stop)
+            with mock.patch.object(maintenance.subprocess, "Popen") as spawn:
+                recovered.start()
+                recovered.poll()
+                spawn.assert_not_called()
+                with self.assertRaisesRegex(RuntimeError, "supervisor"):
+                    self.make().start()
+                self.assertEqual(recovered.receipt["ticket"], handle.receipt["ticket"])
+                with mock.patch.object(maintenance.time, "time", return_value=due), \
+                        mock.patch.object(recovered, "launch") as launch:
+                    recovered.poll()
+                    launch.assert_called_once()
+                    self.assertEqual(recovered.receipt["retry_current"], "b"*64)
+            recovered.stop()
+            with mock.patch.object(recovered, "launch") as launch:
+                recovered.poll()
+                launch.assert_not_called()
+
+    def test_untrusted_or_truncated_receipt_is_preserved(self):
+        for doc in ("{", json.dumps({"schema": maintenance.SCHEMA, "unit_key": "x"*64})):
+            handle = self.make()
+            handle.path.write_text(doc)
+            with mock.patch.object(maintenance.subprocess, "Popen") as spawn:
+                with self.assertRaises((RuntimeError, ValueError)):
+                    handle.start()
+                spawn.assert_not_called()
+            self.assertEqual(handle.path.read_text(), doc)
+
     def test_nonzero_or_invalid_receipt_is_never_success(self):
         for code in ("print('broken'); raise SystemExit(2)", "print('{}')"):
             with self.subTest(code=code):

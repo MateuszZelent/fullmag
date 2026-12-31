@@ -6,7 +6,7 @@ network, Docker socket, host writes, or application execution responsibility.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections.abc import Mapping
 import errno
 import hashlib
@@ -26,16 +26,13 @@ import uuid
 from docker_dev_host import (
     docker_argv, local_volume, require_host, validate_host_path, validate_linux_mounts,
 )
+from docker_engine_inventory import command_scope, current_engine, managed_engine, native_helper
+from docker_storage_writers import (
+    CONTROL_WRITERS, MAX_ATTEMPTS, MAX_DOCUMENT_BYTES, MAX_ITERATION_ATTEMPTS,
+    MAX_ACTIVATION_ATTEMPTS, MAX_LOG_BYTES, MAX_TOOLCHAIN_ATTEMPTS, MAX_VERIFICATION_ATTEMPTS, begin_write, finish_write,
+)
 
 
-MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
-MAX_LOG_BYTES = 32 * 1024 * 1024
-MAX_ATTEMPTS = 64
-MAX_ITERATION_ATTEMPTS = 128
-MAX_TOOLCHAIN_ATTEMPTS = 128
-MAX_VERIFICATION_ATTEMPTS = 256
-# Retain a full multi-frequency control sweep and its refinement runs.
-MAX_ACTIVATION_ATTEMPTS = 128
 MIN_FREE_BUILD_BYTES = 32 * 1024**3
 # A cache-only operation can retain one bounded log and up to six bounded
 # control documents per attempt. Keep room for a conservative retry window,
@@ -45,19 +42,38 @@ CACHE_CONTROL_DOCUMENTS_PER_ATTEMPT = 6
 MIN_FREE_CONTROL_BYTES = CACHE_CONTROL_ATTEMPT_WINDOW * (
     MAX_LOG_BYTES + CACHE_CONTROL_DOCUMENTS_PER_ATTEMPT * MAX_DOCUMENT_BYTES
 )
+# Per attempt allow one directory, a log, the bounded control documents
+# and an equal number of temporary entries during atomic publication.
+MIN_IDLE_STOP_INODES = CACHE_CONTROL_ATTEMPT_WINDOW * (CACHE_CONTROL_DOCUMENTS_PER_ATTEMPT + 2) * 2
 CACHE_ONLY_PHASES = frozenset(("toolchain", "image-dev", "image-backend", "cache-maintenance", "cache-retirement"))
 LABEL_SCHEMA = "fullmag.build-control.v1"
 
 
+def _idle_stop_request(phase, inputs):
+    fields = {"source_root", "image_id", "ui_mode", "attempt", "config_sha256", "idle_stop_only"}
+    probe = {"operator_probe_environment_schema", "operator_probe_environment", "operator_probe_environment_sha256"}
+    return (phase == "iteration" and isinstance(inputs, Mapping) and inputs.get("idle_stop_only") is True
+            and set(inputs) in (fields, fields | probe)
+            and inputs.get("ui_mode") in ("headless", "gui")
+            and isinstance(inputs.get("source_root"), str) and bool(inputs["source_root"])
+            and all(isinstance(inputs.get(k), str) and re.fullmatch(pattern, inputs[k])
+                    for k, pattern in (("attempt", "[a-f0-9]{32}"), ("config_sha256", "[a-f0-9]{64}"),
+                                       ("image_id", "sha256:[a-f0-9]{64}"))))
+
+
+def _idle_stop_headroom(control):
+    sample = control.space(count_inodes=True)
+    _assert_free_space(sample, MIN_FREE_CONTROL_BYTES, "idle stop journal unavailable")
+    if type(sample.get("available_inodes")) is not int or sample["available_inodes"] < MIN_IDLE_STOP_INODES:
+        raise BuildControlError("Insufficient free inodes for the idle stop journal")
+    return dict(sample, minimum_free_bytes=MIN_FREE_CONTROL_BYTES, minimum_free_inodes=MIN_IDLE_STOP_INODES)
+
+
 def _attempt_limit(phase: str) -> int:
-    # Each phase owns its journal. Verification includes both contract checks
-    # and scientific runs, often before and after each solver correction.
-    return {
-        "toolchain": MAX_TOOLCHAIN_ATTEMPTS,
-        "iteration": MAX_ITERATION_ATTEMPTS,
-        "verification": MAX_VERIFICATION_ATTEMPTS,
-        "activation": MAX_ACTIVATION_ATTEMPTS,
-    }.get(phase, MAX_ATTEMPTS)
+    # Recovery authenticates old helper scripts byte for byte. Only operation()
+    # admits new writers. Keep the historical default for script reconstruction.
+    spec = CONTROL_WRITERS.get(phase)
+    return spec.max_generations if spec else MAX_ATTEMPTS
 
 
 def cache_publication_lock(attempt_path):
@@ -114,6 +130,23 @@ def _assert_free_space(space, minimum, detail):
         raise BuildControlError(
             f"Docker build filesystem has less than {label} free; {detail}"
         )
+
+
+def _check_podman_graph_space(detail, *, measurement=None):
+    binding = current_engine()
+    if binding is None or binding.engine != "podman":
+        return None
+    from docker_engine_inventory import EngineError, podman_graph_capacity
+    try:
+        sample = podman_graph_capacity(binding)
+    except EngineError as error:
+        raise BuildControlError(f"Cannot confirm Podman graph storage. {detail}") from error
+    if measurement is not None:
+        measurement["podman_graph_root"] = sample
+    _assert_free_space(sample, MIN_FREE_BUILD_BYTES, detail)
+    if sample["available_inodes"] < MIN_IDLE_STOP_INODES:
+        raise BuildControlError(f"Insufficient free inodes on Podman graph storage. {detail}")
+    return sample
 
 
 def _exact_local_image_id(reference, expected):
@@ -292,6 +325,17 @@ def bounded_capture(command, *, data=None, timeout=90, env=None, maximum=MAX_DOC
 
 def docker_capture(*args, data=None, timeout=90, allow_failure=False, env=None):
     result = bounded_capture(docker_argv(*args), data=data, timeout=timeout, env=env)
+    binding = current_engine()
+    if (binding is not None and binding.engine == "podman" and not result.returncode
+            and args in (("info", "--format", "{{.ID}}"), ("info", "--format", "{{json .}}"))):
+        # Podman's Docker-compatible server ID can rotate while the graph
+        # root stays put. All ledger and certificate consumers use this ID.
+        binding.recheck()
+        identifier = "podman-v1-" + binding.store_sha256
+        if args[-1] == "{{.ID}}":
+            result.stdout = (identifier + "\n").encode()
+        else:
+            result.stdout = canonical({**json.loads(result.stdout), "ID": identifier}) + b"\n"
     if result.returncode and not allow_failure:
         raise BuildControlError(result.stderr.decode("utf-8", "replace").strip()
                                 or result.stdout.decode("utf-8", "replace").strip())
@@ -456,6 +500,102 @@ def toolchain_configuration(repo, identity, *, direct_dev=False, cuda_target=Non
     return document
 
 
+@contextmanager
+def _startup_gate(control):
+    """Use the same lock inode as register/close, without inheriting a CLI token."""
+    import fullmag_storage as storage
+    from docker_compose_identity import compose_project_identity
+
+    identity = control.identity
+    layout = storage.resolve_layout(identity["source_root"])
+    root = Path(layout["storage_root"])
+    key = layout["worktree_id"]
+    path = storage.validate_path(root / "index" / (key + ".json"), root, "worktree registry")
+    lock = storage.validate_path(root / "locks" / (key + ".lock"), root, "worktree lock")
+    if not path.is_file() or path.is_symlink() or lock.is_symlink():
+        raise BuildControlError("Worktree registry or lock is unavailable")
+    with storage.file_lock(lock, key, shared=True):
+        current = compose_project_identity(layout)
+        record = json.loads(path.read_bytes())
+        if (any(identity.get(k) != current[k] for k in ("project_name", "source_root", "worktree_id"))
+                or record.get("schema") != storage.SCHEMA or record.get("worktree_id") != key
+                or record.get("repo_root") != layout["repo_root"]
+                or record.get("state") not in {"active", "blocked", "review"}
+                or any(k in record for k in ("docker_cache_retirement", "ephemera_cleanup", "group_close"))):
+            raise BuildControlError("Worktree registry is closing, completed or belongs to a different checkout")
+        generation = record.get("generation")
+        if generation is None:
+            generation = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()[:32]
+        if (not re.fullmatch("[a-f0-9]{32}", generation)
+                or getattr(control, "_worktree_generation", generation) != generation):
+            raise BuildControlError("Worktree generation changed before dispatch")
+        control._worktree_generation = generation
+        yield
+
+
+def _worktree_writer(control):
+    identity = getattr(control, "identity", None)
+    if not isinstance(identity, dict) or identity.get("checkout_kind") != "worktree":
+        return False
+    binding = current_engine(for_command=True)
+    return binding is not None and binding.engine == "podman"
+
+
+# Read the capacity of the volume containing the actual VHDX, including
+# Desktop's custom WSL location. A drive inferred from LOCALAPPDATA can be
+# unrelated to the data disk. No paths or daemon output enter the command.
+_DESKTOP_SPACE_PROBE = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$docker = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
+$id = & $docker --context desktop-linux info --format '{{.ID}}'
+if ($LASTEXITCODE -ne 0 -or $id -isnot [string] -or !$id) { throw 'Desktop daemon unavailable' }
+$path = Join-Path $env:APPDATA 'Docker\settings-store.json'
+$raw = [IO.File]::ReadAllText($path)
+$settings = ConvertFrom-Json -InputObject $raw
+if ($settings.WslEngineEnabled -ne $true -or $settings.DiskImageLocation) { throw 'Unknown Desktop storage' }
+$root = $settings.CustomWslDistroDir
+if (!$root) { $root = Join-Path $env:LOCALAPPDATA 'Docker\wsl' }
+if ($root -isnot [string] -or $root -notmatch '^[A-Za-z]:\\') { throw 'Invalid Desktop WSL path' }
+$disk = Get-Item -LiteralPath (Join-Path $root 'disk\docker_data.vhdx') -Force
+if ($disk.PSIsContainer -or $disk.Length -le 0) { throw 'Missing Desktop disk' }
+$volumes = @(Get-Volume -FilePath $disk.FullName)
+if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 'Fixed' -or
+    $volumes[0].FileSystem -notin @('NTFS','ReFS') -or [IO.File]::ReadAllText($path) -cne $raw) {
+    throw 'Ambiguous or changing Desktop storage'
+}
+$v = $volumes[0]
+@{daemon_id=$id; data_disk_root=$disk.DirectoryName; filesystem=$v.FileSystem;
+  volume_serial=$v.UniqueId; capacity_bytes=$v.Size; available_bytes=$v.SizeRemaining} | ConvertTo-Json -Compress
+"""
+
+
+def _desktop_backing_space(daemon_id):
+    root = os.environ.get("SystemRoot", "") if os.name == "nt" else "/mnt/c/Windows"
+    if not root or not Path(root).is_absolute():
+        raise BuildControlError("Windows system directory unavailable for Desktop space observation")
+    shell = Path(root) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        result = bounded_capture([str(shell), "-NoProfile", "-NonInteractive", "-Command",
+                                  _DESKTOP_SPACE_PROBE], timeout=30, maximum=16384)
+        if result.returncode:
+            raise BuildControlError("Cannot identify the Windows volume containing Docker Desktop data")
+        sample = json.loads(result.stdout)
+        if (not isinstance(sample, dict) or sample.get("daemon_id") != daemon_id
+                or sample.get("filesystem") not in ("NTFS", "ReFS")
+                or not all(isinstance(sample.get(k), str) and sample[k].strip()
+                           for k in ("data_disk_root", "volume_serial"))
+                or any(type(sample.get(k)) is not int for k in ("capacity_bytes", "available_bytes"))
+                or not 0 <= sample["available_bytes"] <= sample["capacity_bytes"]
+                or sample["capacity_bytes"] == 0):
+            raise BuildControlError("Docker Desktop backing volume or daemon identity is inconsistent")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise BuildControlError("Cannot observe Docker Desktop backing volume") from error
+    sample["used_bytes"] = sample["capacity_bytes"] - sample["available_bytes"]
+    del sample["daemon_id"]
+    return sample
+
+
 class BuildControl:
     def __init__(self, identity, helper_image, *, pending_namespace_read=None):
         self.identity = dict(identity)
@@ -498,11 +638,19 @@ class BuildControl:
         # must not invalidate an existing canonical volume.
         return {key: value for key, value in self.labels.items() if key.startswith("com.fullmag.")}
 
-    def prepare(self, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES):
+    def prepare(self, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES, existing_only=False, retirement=False):
+        with command_scope(), ExitStack() as stack:
+            if not existing_only and not retirement and _worktree_writer(self):
+                stack.enter_context(_startup_gate(self))
+            return BuildControl._prepare_volume(self, minimum_free_bytes, existing_only)
+
+    def _prepare_volume(self, minimum_free_bytes, existing_only):
         if type(minimum_free_bytes) is not int or minimum_free_bytes < MIN_FREE_CONTROL_BYTES:
             raise BuildControlError("Invalid build-space admission for control preparation")
         observed = docker_capture("volume", "inspect", self.volume, allow_failure=True)
         if observed.returncode:
+            if existing_only:
+                raise BuildControlError("Cannot confirm the original control volume for recovery")
             # An absent exact volume is the only creation case. A daemon error
             # must not be interpreted as permission to replace existing data.
             names = docker_capture("volume", "ls", "--format", "{{.Name}}").stdout.decode().splitlines()
@@ -521,6 +669,11 @@ class BuildControl:
                 or volume.get("Options") or any((volume.get("Labels") or {}).get(k) != v
                                                 for k, v in self.shared_labels.items())):
             raise BuildControlError("Control volume ownership/driver differs; existing data retained")
+        if existing_only:
+            # A previous helper may still hold the lease. Do not initialize
+            # permissions or change the protected records while recovering.
+            _assert_free_space(self.space(), minimum_free_bytes, "existing data retained")
+            return volume
         initialize = ("test $(stat -c %u /control) = 0 -o $(stat -c %u /control) = 65532; "
             "chown 65532:65532 /control; chmod 0750 /control; "
             "for namespace in toolchain image-dev image-backend development iteration recreate-services resume verification frontend; do "
@@ -537,41 +690,33 @@ class BuildControl:
 
     @staticmethod
     def _windows_backing_volume():
-        if os.name != "nt":
+        binding = current_engine()
+        if binding is None and os.name == "nt":
+            from docker_engine_inventory import resolve_engine
+            binding = resolve_engine()
+        if binding is None or binding.engine != "docker" or not binding.windows_desktop_id:
             return None
-        # Docker Desktop exposes its actual data disk here, including an
-        # operator-configured junction; sparse VHDX capacity is not host space.
-        data_disk = (Path(os.environ["LOCALAPPDATA"]) / "Docker/wsl/disk").resolve(strict=True)
-        from windows_folder_host import local_volume
-        native = local_volume(data_disk)
-        usage = shutil.disk_usage(data_disk)
-        return {"data_disk_root": str(data_disk),
-                "capacity_bytes": usage.total, "used_bytes": usage.used,
-                "available_bytes": usage.free, "filesystem": native["host_filesystem"],
-                "volume_serial": native["host_volume_serial"]}
+        return _desktop_backing_space(binding.windows_desktop_id)
 
     @staticmethod
     def assert_windows_pre_pull_space():
-        """Guard physical Docker Desktop storage before a cold helper pull.
-
-        Linux/WSL cannot observe the Docker VM filesystem before its first
-        helper image exists; the existing cold pull order is retained there.
-        """
+        """Measure the physical parent before a cold pull has a VM helper."""
         backing = BuildControl._windows_backing_volume()
         if backing is not None:
             _assert_free_space({"available_bytes": backing["available_bytes"]},
                                MIN_FREE_BUILD_BYTES, "cold helper pull admission refused")
 
-    def space(self):
+    def space(self, *, count_inodes=False):
+        script = "df -Pk /control" + ("; df -Pi /control" if count_inodes else "")
         operation = self._active_operation
         if operation is None:
-            result = bounded_capture(self.helper_args("df -Pk /control"), data=b"", timeout=60)
+            result = bounded_capture(self.helper_args(script), data=b"", timeout=60)
         else:
             # The pinned helper already mounts the exact filesystem. Starting
             # another container here can stall both admission and finalization.
             identifier = self._assert_live_operation_helper(operation)
             command = [*docker_argv("exec"), "--user", "65532:65532", identifier,
-                       "/bin/bash", "-euo", "pipefail", "-c", self._namespace_guard("df -Pk /control")]
+                       "/bin/bash", "-euo", "pipefail", "-c", self._namespace_guard(script)]
             try:
                 result = bounded_capture(command, timeout=60)
             finally:
@@ -579,7 +724,10 @@ class BuildControl:
                     raise ControlOutcomeUnknown("Control helper changed during space observation; resources retained")
         if result.returncode:
             raise BuildControlError("Cannot measure Docker build filesystem")
-        fields = result.stdout.decode("utf-8").strip().splitlines()[-1].split()
+        lines = result.stdout.decode("utf-8").strip().splitlines()
+        if not lines or count_inodes and len(lines) < 4:
+            raise BuildControlError("Docker filesystem measurement is incomplete")
+        fields = lines[-3 if count_inodes else -1].split()
         if len(fields) < 6:
             raise BuildControlError("Docker filesystem measurement is incomplete")
         measurement = {"capacity_bytes": int(fields[-5]) * 1024,
@@ -587,6 +735,13 @@ class BuildControl:
                        "available_bytes": int(fields[-3]) * 1024,
                        "minimum_free_bytes": MIN_FREE_BUILD_BYTES,
                        "scope": "Docker VM filesystem; not a per-volume quota or Windows VHDX allocation"}
+        if count_inodes:
+            nodes = lines[-1].split()
+            if (len(nodes) < 6 or nodes[:-5] != fields[:-5] or nodes[-1] != fields[-1]
+                    or not all(re.fullmatch("[0-9]+", value) for value in nodes[-5:-2])
+                    or int(nodes[-3]) > int(nodes[-5])):
+                raise BuildControlError("Control filesystem inode measurement is inconsistent")
+            measurement["available_inodes"] = int(nodes[-3])
         backing = self._windows_backing_volume()
         if backing is not None:
             measurement["windows_backing_volume"] = backing
@@ -663,8 +818,22 @@ class BuildControl:
                 or name != "fullmag-control-" + attempt):
             raise ControlOutcomeUnknown("Active operation has no exact control-helper identity")
         target = expected_id or name
+        import docker_retirement_podman as retirement_podman
+        binding = current_engine()
+        native_retirement = receipt.get("phase") == "cache-retirement" and retirement_podman.selected()
+        # Retirement compares both observations by immutable ID. Other DEV
+        # operations consume the native image and subpaths directly.
+        podman = binding is not None and binding.engine == "podman" and not native_retirement
         try:
-            rows = json.loads(docker_capture("inspect", target, timeout=60).stdout)
+            if podman:
+                rows = [native_helper(binding, target)]
+                images = json.loads(docker_capture("image", "inspect", self.image, timeout=60).stdout)
+                if (not isinstance(images, list) or len(images) != 1
+                        or not re.fullmatch(r"sha256:[0-9a-f]{64}", images[0]["Id"])
+                        or rows[0].get("Image") not in {images[0]["Id"], images[0]["Id"][7:]}):
+                    raise ControlOutcomeUnknown("Podman control helper image differs")
+            else:
+                rows = json.loads(docker_capture("inspect", target, timeout=60).stdout)
         except Exception as error:
             raise ControlOutcomeUnknown(
                 "Active operation control-helper observation failed; resources retained"
@@ -683,13 +852,11 @@ class BuildControl:
             **self.labels,
         }
         from docker_compose_identity import source_labels
-        import docker_retirement_podman as podman
-        native_retirement = receipt.get("phase") == "cache-retirement" and podman.selected()
         expected_labels.update(source_labels(self.identity))
         if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{64}", identifier)
                 or (expected_id is not None and identifier != expected_id)
-                or row.get("Name") != "/" + name
-                or not isinstance(config, dict) or (not native_retirement and config.get("Image") != self.image)
+                or row.get("Name") != (name if podman else "/" + name)
+                or not isinstance(config, dict) or (not podman and not native_retirement and config.get("Image") != self.image)
                 or config.get("Entrypoint") != ["/bin/bash"]
                 or config.get("User") != "65532:65532"
                 or not isinstance(labels, dict)
@@ -732,18 +899,28 @@ class BuildControl:
             )
         if native_retirement:
             try:
-                podman.verify_helper(row, self.image, self.namespace)
+                retirement_podman.verify_helper(row, self.image, self.namespace)
             except Exception as error:
                 raise ControlOutcomeUnknown(
                     "Podman could not confirm the retirement helper identity; resources retained"
                 ) from error
             return identifier
-        host_mounts = host.get("Mounts")
-        if not isinstance(host_mounts, list) or len(host_mounts) != expected_mount_count:
+        # Docker carries the requested subpath in HostConfig. Libpod reports
+        # effective subpaths directly and canonicalizes the configured image.
+        if podman:
+            if (host.get("Privileged") is not False or host.get("ReadonlyRootfs") is not True
+                    or row.get("EffectiveCaps") not in (None, [])
+                    or control_mounts[0].get("SubPath", "") != self.namespace
+                    or (self.namespace and registry_mounts[0].get("SubPath", "") != "")):
+                raise ControlOutcomeUnknown("Podman helper exceeds the pinned mount or privilege scope")
+            host_mounts = []
+        else:
+            host_mounts = host.get("Mounts")
+        if not podman and (not isinstance(host_mounts, list) or len(host_mounts) != expected_mount_count):
             raise ControlOutcomeUnknown(
                 "Active operation helper HostConfig mounts are incomplete; resources retained"
             )
-        if host.get("Binds") not in (None, []) or host.get("Tmpfs") not in (None, {}):
+        if (not podman and host.get("Binds") not in (None, [])) or host.get("Tmpfs") not in (None, {}):
             raise ControlOutcomeUnknown(
                 "Active operation helper has an unexpected additional mount; resources retained"
             )
@@ -988,22 +1165,49 @@ class BuildControl:
                 f"until test -f '{path}/terminal.json'; do sleep 1; done; "
                 "rm /control/active; sync /control")
 
+    def _reserve(self, operation, *, image_miss=False):
+        binding = current_engine()
+        if binding is None or binding.engine != "podman":
+            return
+        import podman_admission as admission
+        try:
+            admission.begin(binding, operation, control=self, image_miss=image_miss)
+            if "disk_grant" in operation:
+                admission.recheck(operation)
+                self.write(operation["root"] + "/receipt.json", operation["receipt"])
+        except (RuntimeError, ValueError, OSError) as error:
+            raise BuildControlError(f"Podman disk admission refused. {error}") from error
+
     def require_build_space(self, *, operation=None):
         """Take a fresh full-reserve measurement immediately before BuildKit."""
-        space = self.space()
+        space = dict(self.space())
         if operation is not None:
             operation["receipt"]["filesystem_before_build"] = space
+        _check_podman_graph_space("image build admission refused", measurement=space)
         _assert_free_space(space, MIN_FREE_BUILD_BYTES, "admission refused")
+        if operation is not None:
+            self._reserve(operation, image_miss=True)
         return space
 
     @contextmanager
     def operation(self, phase, inputs, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES):
-        if not re.fullmatch(r"[a-z][a-z0-9-]+", phase):
-            raise BuildControlError("Invalid build phase")
+        # Direct QA and recovery entry points also use this path. A decorator on
+        # the generator alone would release the binding before its first IO.
+        with command_scope(), ExitStack() as gate:
+            if phase != "cache-retirement" and _worktree_writer(self):
+                gate.enter_context(_startup_gate(self))
+            with BuildControl._operation(self, phase, inputs, minimum_free_bytes, gate) as operation:
+                yield operation
+
+    @contextmanager
+    def _operation(self, phase, inputs, minimum_free_bytes, gate):
+        if not isinstance(phase, str) or phase not in CONTROL_WRITERS:
+            raise BuildControlError("Unregistered build phase")
+        idle_stop = _idle_stop_request(phase, inputs) and minimum_free_bytes == MIN_FREE_CONTROL_BYTES
         if (type(minimum_free_bytes) is not int
                 or minimum_free_bytes < MIN_FREE_CONTROL_BYTES
                 or (minimum_free_bytes < MIN_FREE_BUILD_BYTES
-                    and phase not in CACHE_ONLY_PHASES)):
+                    and phase not in CACHE_ONLY_PHASES and not idle_stop)):
             raise BuildControlError("Invalid build-space admission for operation phase")
         console_id = os.environ.get("FULLMAG_CONSOLE_SESSION_ID")
         if console_id is not None:
@@ -1021,7 +1225,7 @@ class BuildControl:
         # The advisory lease and durable active marker cover the entire daemon
         # operation. An interrupted host cannot silently free an unknown build.
         script = self.operation_script(phase, token)
-        space_before = self.space()
+        space_before = _idle_stop_headroom(self) if idle_stop else self.space()
         _assert_free_space(space_before, minimum_free_bytes, "admission refused")
         logger = subprocess.Popen(self.helper_args(script, name=name), stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -1038,6 +1242,13 @@ class BuildControl:
             receipt.update(control_namespace=self.namespace,
                            namespace_registry_sha256=self.namespace_registry_sha256)
         operation = {"receipt": receipt, "root": root, "logger": logger, "daemon_pending": False, "lease_ready": False}
+        # A refused retry has its own durable terminal but must not supersede
+        # the pinned start until its read-only handoff has passed under lease.
+        continuation = inputs.get("completed_recreation")
+        if (phase == "development" and isinstance(continuation, dict)
+                and "failed_start_sha256" in continuation and "terminal_observation" in inputs):
+            operation["terminal_retry_pending"] = True
+        writer = None
         try:
             try:
                 first = self._line(logger)
@@ -1061,12 +1272,29 @@ class BuildControl:
             operation["helper_container_id"] = self._pin_operation_helper(operation)
             if self._active_operation is not None:
                 raise ControlOutcomeUnknown("A control operation is already active on this BuildControl")
+            try:
+                writer = begin_write(CONTROL_WRITERS[phase], token, operation)
+            except ValueError as error:
+                raise ControlOutcomeUnknown("Control writer could not bind its lease") from error
+            operation["writer_lease"] = writer
             self._active_operation = operation
-            self.write(root + "/receipt.json", receipt)
+            # The pinned control helper now owns the operation lease. Never
+            # hold the host registry lock during allocation or compilation.
+            gate.close()
+            if idle_stop:
+                receipt["idle_stop_headroom"] = _idle_stop_headroom(self)
+            if not idle_stop and current_engine() is not None:
+                self._reserve(operation)
+            if "disk_grant" not in operation:
+                self.write(root + "/receipt.json", receipt)
             yield operation
+            if operation.get("disk_producer_pending"):
+                raise ControlOutcomeUnknown("Detached Podman producer termination has not been observed")
         except BaseException as error:
             receipt.update(error=str(error), finished_at=time.time())
-            if receipt.get("state") not in {"succeeded", "failed-confirmed"}:
+            if operation.get("disk_producer_pending"):
+                receipt["state"] = "outcome-unknown-resources-retained"
+            elif receipt.get("state") not in {"succeeded", "failed-confirmed"}:
                 receipt["state"] = ("outcome-unknown-resources-retained" if operation["daemon_pending"] or isinstance(error, (ControlOutcomeUnknown, KeyboardInterrupt, SystemExit))
                                     else "failed-confirmed")
             if logger.stdin and not logger.stdin.closed:
@@ -1077,20 +1305,40 @@ class BuildControl:
             raise
         finally:
             try:
-                if operation["lease_ready"] and receipt.get("state") in {"succeeded", "failed-confirmed"}:
+                if writer is not None and receipt.get("state") in {"succeeded", "failed-confirmed"}:
                     if logger.stdin and not logger.stdin.closed:
                         logger.stdin.close()
                     if self._line(logger) != "LOGGED":
                         raise BuildControlError("Build log was not durably acknowledged")
                     receipt["finished_at"] = time.time()
                     receipt["filesystem_after"] = self.space()
+                    if idle_stop:
+                        receipt["filesystem_after"] = dict(receipt["filesystem_after"], minimum_free_bytes=minimum_free_bytes)
+                    if "disk_grant" in operation:
+                        receipt["disk_dispatch_confirmed"] = not operation["daemon_pending"]
+                    try:
+                        evidence = finish_write(writer, receipt["state"], receipt)
+                    except ValueError as error:
+                        raise ControlOutcomeUnknown("Control writer terminal differs from its lease") from error
                     self.write(root + "/receipt.json", receipt)
                     self.write(root + "/terminal.json", receipt)
-                    self.write(phase + "/current.json", receipt)
+                    if receipt["state"] == "succeeded" or not operation.get("terminal_retry_pending"):
+                        self.write(phase + "/current.json", receipt)
                     if receipt["state"] == "succeeded":
                         self.write(phase + "/verified.json", receipt)
                     if logger.wait(timeout=30) != 0:
                         raise BuildControlError("Control lease finalization failed")
+                    operation["writer_receipt"] = evidence
+                    if "disk_grant" in operation:
+                        import podman_admission as admission
+                        try:
+                            # wait() has confirmed the helper observed terminal.json
+                            # and released the lease. Never exec into it again.
+                            if hashlib.sha256(canonical(receipt) + b"\n").hexdigest() != evidence.sha256:
+                                raise BuildControlError("Changed terminal writer evidence")
+                            admission.finish(current_engine(), operation, receipt)
+                        except (RuntimeError, ValueError, OSError) as error:
+                            raise ControlOutcomeUnknown("Podman reservation settlement not confirmed") from error
                 summary = {key: receipt[key] for key in ("phase", "state", "attempt", "compose_project",
                            "control_volume", "image_id", "cache_hit", "backend_package_cache_hit", "config_sha256", "url", "error") if key in receipt}
                 mirror_console(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
@@ -1099,11 +1347,24 @@ class BuildControl:
                     self._active_operation = None
 
     def build(self, operation, document, service):
+        if operation.get("receipt", {}).get("inputs", {}).get("idle_stop_only") is True:
+            raise BuildControlError("An idle stop lease cannot build an image")
         command = [*docker_argv("compose"), "--project-name",
                    self.project, "-f", "-", "build", service]
         operation["daemon_pending"] = True
+        binding = current_engine()
+        options = {}
+        if binding and binding.engine == "podman":
+            # Use Compose's engine build endpoint. A nested Docker BuildKit
+            # daemon would require privileges outside the rootless cgroup.
+            options["env"] = dict(os.environ, DOCKER_BUILDKIT="0", COMPOSE_BAKE="false")
+            operation["receipt"]["image_builder"] = "podman"
+        elif binding and operation["receipt"].get("toolchain_source") == "producer":
+            builder = "desktop-linux" if binding.endpoint.startswith("npipe://") else "default"
+            options["env"] = dict(os.environ, BUILDX_BUILDER=builder, COMPOSE_BAKE="false", DOCKER_BUILDKIT="1")
+            operation["receipt"]["image_builder"] = builder
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT)
+                                   stderr=subprocess.STDOUT, **options)
         process.stdin.write(canonical(document))
         process.stdin.close()
         console_open = True
@@ -1118,8 +1379,10 @@ class BuildControl:
             # Terminating this client would not prove BuildKit stopped. Retain
             # the durable active marker and lease for explicit reconciliation.
             raise
-        operation["daemon_pending"] = False
         operation["receipt"]["exit_code"] = code
+        if code and binding and binding.engine == "podman":
+            raise ControlOutcomeUnknown(f"Podman build client exited {code}, engine outcome unknown")
+        operation["daemon_pending"] = False
         if code:
             operation["receipt"]["state"] = "failed-confirmed"
             raise BuildControlError(f"Compose build failed (exit {code}); Docker data retained")
@@ -1134,6 +1397,7 @@ def _volume_build_tag(project, repository, digest):
     return f"fullmag/{prefix}{repository}:inputs-{digest[:24]}"
 
 
+@managed_engine
 def build_volume_toolchain(repo):
     """Build the canonical dependency Dockerfile without host staging/receipts."""
     import fullmag_storage as storage
@@ -1161,16 +1425,35 @@ def build_volume_toolchain(repo):
     probe_spec = {"name": identity["project_name"], "services": {"build-control": {
         "image": helper, "runtime": "runc", "environment": {"NVIDIA_VISIBLE_DEVICES": "void"}}}}
     helper_present = not docker_capture("image", "inspect", helper, allow_failure=True).returncode
+    graph_before_pull = None
+    cold_generation = None
     if not helper_present:
-        if os.name == "nt":
+        binding = current_engine()
+        if os.name == "nt" or (binding and binding.engine == "docker" and binding.windows_desktop_id):
             BuildControl.assert_windows_pre_pull_space()
-        # Linux/WSL has no Docker-VM measurement before this image exists; the
-        # established cold ordering is retained and documented as such.
-        compose_capture(probe_spec, "pull", "build-control", timeout=1800)
+        else:
+            graph_before_pull = _check_podman_graph_space("cold helper pull admission refused")
+        binding = current_engine()
+        if binding and binding.engine == "podman":
+            import podman_admission
+            from types import SimpleNamespace
+            with ExitStack() as cold:
+                if identity.get("checkout_kind") == "worktree":
+                    opening = SimpleNamespace(identity=identity)
+                    cold.enter_context(_startup_gate(opening))
+                    cold_generation = opening._worktree_generation
+                podman_admission.pull(binding, identity["project_name"], helper, probe_spec)
+        else:
+            compose_capture(probe_spec, "pull", "build-control", timeout=1800)
+    elif (binding := current_engine()) is not None and binding.engine == "podman":
+        import podman_admission
+        podman_admission.recover_pull(binding, identity["project_name"], helper)
     # Namespace authentication itself runs a --pull never helper. Resolve it
     # only after the pinned image exists, including when an existing group's
     # control volume survived an operator's image cleanup.
     control = BuildControl(identity, helper)
+    if cold_generation is not None:
+        control._worktree_generation = cold_generation
     control.prepare(minimum_free_bytes=(MIN_FREE_CONTROL_BYTES if helper_present
                                         else MIN_FREE_BUILD_BYTES))
 
@@ -1188,11 +1471,18 @@ def build_volume_toolchain(repo):
     cuda_target = receipt_dev_cuda_target({"inputs": source_identity}, required=True)
     digest = build_input_digest(source_identity)
     service["image"] = _volume_build_tag(control.project, "fem-gpu-toolchain", digest)
-    with control.operation("toolchain", source_identity,
-                           minimum_free_bytes=MIN_FREE_CONTROL_BYTES) as operation:
+    binding = current_engine()
+    if binding and binding.engine == "podman":
+        build.setdefault("labels", {})["com.docker.compose.project"] = control.project
+    from docker_toolchain_catalog import VerifiedImage, catalog_session
+    # Keep the digest gate through operation finalization. Waiting consumers
+    # cannot observe an anchor without its immutable terminal receipt.
+    with catalog_session(binding, control, source_identity, service) as catalog, \
+            control.operation("toolchain", source_identity, minimum_free_bytes=MIN_FREE_CONTROL_BYTES) as operation:
         operation["receipt"].update(state="building", source_commit=storage.git(repo, "rev-parse", "HEAD"),
                                     source_digest=digest)
-        control.write(operation["root"] + "/compose.json", configured)
+        if graph_before_pull is not None:
+            operation["receipt"]["podman_graph_before_pull"] = graph_before_pull
         previous = (control.read("toolchain/verified.json", optional=True)
                     or control.read("toolchain/current.json", optional=True))
         cached = (isinstance(previous, dict) and previous.get("state") == "succeeded"
@@ -1202,11 +1492,39 @@ def build_volume_toolchain(repo):
                   and re.fullmatch(r"sha256:[0-9a-f]{64}", previous.get("image_id", "")))
         if cached:
             cached = _exact_local_image_id(previous["image_id"], previous["image_id"])
+        sharing = False
+        if catalog is not None:
+            hit = catalog.select(operation)
+            if isinstance(hit, VerifiedImage):
+                previous = {"image_id": hit.image_id}
+                cached = sharing = True
+                operation["receipt"]["toolchain_source"] = "catalog"
+            elif cached and "toolchain_pin" not in previous:
+                # A warm private v1 image has no independently verifiable
+                # producer labels. Never promote it by retagging.
+                operation["receipt"]["toolchain_source"] = "legacy-private"
+            else:
+                cached, sharing = False, True
+                build.setdefault("labels", {}).update(catalog.labels(operation))
+                operation["receipt"]["toolchain_source"] = "producer"
+        elif cached and "toolchain_pin" in previous:
+            # A disabled pilot cannot convert a shared ID to a private grant.
+            cached = False
+        parent_attempt = os.environ.get("FULLMAG_DEV_TOOLCHAIN_PARENT_ATTEMPT")
+        plan, extension = configured, None
+        if not cached and parent_attempt is not None:
+            if not binding or binding.engine != "podman" or catalog is not None:
+                raise BuildControlError("A private toolchain extension requires Podman without catalog sharing")
+            import docker_toolchain_extension
+            plan, extension = docker_toolchain_extension.prepare(
+                repo, control, source_identity, previous, parent_attempt, configured)
+            operation["receipt"]["private_extension"] = extension
+        control.write(operation["root"] + "/compose.json", plan)
         operation["receipt"]["cache_hit"] = bool(cached)
         if not cached:
             control.require_build_space(operation=operation)
-            control.build(operation, configured, "fem-gpu-toolchain")
-        if inputs() != manifest:
+            control.build(operation, plan, "fem-gpu-toolchain")
+        if inputs() != manifest or {path.as_posix() for path in input_files(repo)} != eligible:
             raise BuildControlError("Dependency inputs changed during BuildKit build")
         # A cached pre-isolation image may never have had the new project tag.
         reference = previous["image_id"] if cached else service["image"]
@@ -1216,7 +1534,14 @@ def build_volume_toolchain(repo):
         # The image-owned manifest is observed through an isolated helper;
         # its only durable copy outside the image belongs to the control volume.
         args = control.helper_args("cat '" + DEPENDENCY_MANIFEST + "'")
+        if cached and image[0]["Id"] != reference:
+            raise BuildControlError("Dependency image changed before manifest observation")
+        if sharing:
+            catalog.preflight(operation, image[0])
         args[args.index(control.image)] = image[0]["Id"]
+        for index, value in enumerate(args[:-1]):
+            if value == "--mount" and ",readonly" not in args[index + 1]:
+                args[index + 1] += ",readonly"
         installed_run = bounded_capture(args, data=b"", timeout=90)
         if installed_run.returncode or len(installed_run.stdout) > MAX_DOCUMENT_BYTES:
             raise BuildControlError("Built toolchain dependency manifest could not be read")
@@ -1232,14 +1557,31 @@ def build_volume_toolchain(repo):
                 or declared.get("petsc", {}).get("cuda_architectures") != expected_cuda["FULLMAG_PETSC_CUDA_ARCHITECTURES"]
                 or declared.get("libceed", {}).get("cuda_architecture") != expected_cuda["FULLMAG_LIBCEED_CUDA_ARCHITECTURE"]):
             raise BuildControlError("Built dependency manifest does not attest the selected DEV CUDA target")
+        manifest_sha256 = hashlib.sha256(installed_run.stdout).hexdigest()
+        if extension is not None:
+            if (plan, extension) != docker_toolchain_extension.prepare(
+                    repo, control, source_identity, previous, parent_attempt, configured, create_alias=False):
+                raise BuildControlError("Private toolchain parent or recipe changed during build")
+            docker_toolchain_extension.verify(extension, image[0], installed)
+        if sharing:
+            catalog.confirm(operation, image[0], manifest_sha256)
         control.write("toolchain/dependency-versions.json", installed)
         operation["receipt"].update(state="succeeded", image=reference, image_id=image[0]["Id"],
-                                    installed_manifest_sha256=hashlib.sha256(installed_run.stdout).hexdigest(),
+                                    installed_manifest_sha256=manifest_sha256,
                                     manifest_path="toolchain/dependency-versions.json",
                                     source_digest=digest, compose_project=identity["project_name"])
     return operation["receipt"]
 
 
+def runtime_context_paths(inventory, dockerignore, binding):
+    """The builder and the warm-start check must fingerprint exactly the same files."""
+    names = {relative for _, relative in inventory} | {dockerignore}
+    if binding and binding.engine == "podman":
+        names.add(".dockerignore")
+    return sorted(names)
+
+
+@managed_engine
 def build_volume_runtime_images(repo, control, toolchain, *, helper_source_binding=None):
     """Prepare trusted wrapper layers through this project's BuildKit only."""
     from docker_dev import BASE_CONTEXT_FILES, RUNTIME_IMAGE_CONTEXT_FILES
@@ -1261,13 +1603,16 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
             )
         except (OSError, helper_source.HelperSourceError) as error:
             raise BuildControlError("Pinned helper source is unavailable before runtime image build: " + str(error)) from error
+    binding = current_engine(for_command=True)
+    if "toolchain_pin" in toolchain:
+        from docker_toolchain_catalog import verify_consumer
+        verify_consumer(binding, control, toolchain)
     parent = toolchain["image_id"]
     results = {}
     for kind, inventory in (("dev", BASE_CONTEXT_FILES), ("backend", RUNTIME_IMAGE_CONTEXT_FILES)):
         if any((repo / name).exists() for name, _ in inventory):
             raise BuildControlError("Unexpected flat helper at checkout root; DEV context must use canonical helper paths")
-        names = sorted({relative for _, relative in inventory}
-                       | {f"docker/all-in-one/Dockerfile.{kind}.dockerignore"})
+        names = runtime_context_paths(inventory, f"docker/all-in-one/Dockerfile.{kind}.dockerignore", binding)
         def inputs():
             return [{"path": name, "sha256": hashlib.sha256(read_input(repo, name)).hexdigest()}
                     for name in names]
@@ -1287,6 +1632,8 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
             arguments["DEV_BASE"] = parent_ref
         labels = {"org.fullmag.compose.project": control.project,
                   "org.fullmag.build.input-digest": digest}
+        if binding and binding.engine == "podman":
+            labels["com.docker.compose.project"] = control.project
         if helper_source_binding is not None:
             labels.update(helper_source.image_labels(helper_source_binding))
         document = {"name": control.project, "services": {"image-" + kind: {

@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,6 +109,103 @@ def source_identity_for(receipt: dict) -> dict:
 
 
 class MtjQualificationVerifierTests(unittest.TestCase):
+    def test_selected_services_are_admitted_before_attempt_and_failed_runs_do_not_publish(self):
+        import run_mtj_qualification as runner
+        import docker_qualification as qa
+
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            source = {"source": {"git_dirty": False, "git_sha": "1" * 40}, "source_snapshot_id": "sha256:" + "a" * 64}
+            args = ["run_mtj", "--repo-root", str(ROOT), "--output-dir", str(output),
+                    "--backend-container", "wrong-backend", "--frontend-container", "wrong-frontend"]
+            with patch.object(runner.sys, "argv", args), patch.object(runner, "capture_source_identity", return_value=source), \
+                    patch.object(qa, "qualification", side_effect=qa.BuildControlError("foreign")), \
+                    patch.object(runner, "_probe_runtime_and_hardware", side_effect=AssertionError("not admitted")), \
+                    patch.object(runner, "publish_attempt", side_effect=AssertionError("publication attempted")):
+                with self.assertRaisesRegex(qa.BuildControlError, "foreign"):
+                    runner.main()
+            self.assertFalse(any(output.iterdir()))
+
+    def test_default_verifier_checks_the_published_snapshot_without_writing_the_ledger(self):
+        import capture_mtj_source_identity as identity
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            output = root / "artifacts" / "qualification" / "mtj"
+            attempt = MODULE.start_attempt(output, "a" * 32)
+            path, receipt = make_receipt(attempt / "receipts")
+            source = source_identity_for(receipt)
+            (attempt / "source-baseline.json").write_text(json.dumps(source))
+            MODULE.publish_attempt(output, attempt, source, scope_document())
+            ledger = attempt / "evidence-ledger.jsonl"
+            stamp = ledger.stat().st_mtime_ns
+            with patch.object(MODULE, "ROOT", root), patch.object(identity, "capture", return_value=source) as capture, \
+                    patch.object(MODULE.sys, "argv", ["verify", "--scope", str(ROOT / "docs/validation/mtj-v1-scope.yaml")]):
+                self.assertEqual(MODULE.main(), 0)
+                capture.return_value = {**source, "source_snapshot_id": "sha256:" + "1" * 64}
+                self.assertNotEqual(MODULE.main(), 0)
+                self.assertEqual(ledger.stat().st_mtime_ns, stamp)
+            self.assertEqual(json.loads(path.read_text()), receipt)
+
+    def test_dirty_source_never_touches_existing_receipts_or_baseline(self):
+        import run_mtj_qualification as runner
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            path, receipt = make_receipt(output / "receipts")
+            baseline = output / "source-baseline.json"
+            baseline.write_text("original")
+            args = ["run_mtj", "--repo-root", str(ROOT), "--output-dir", str(output),
+                    "--backend-container", "backend", "--frontend-container", "frontend"]
+            with patch.object(runner.sys, "argv", args), \
+                    patch.object(runner, "capture_source_identity", return_value={"source": {"git_dirty": True}}), \
+                    patch.object(runner.subprocess, "run", side_effect=AssertionError("unexpected external call")):
+                self.assertEqual(runner.main(), 2)
+            self.assertEqual(json.loads(path.read_text()), receipt)
+            self.assertEqual(baseline.read_text(), "original")
+
+    def test_failed_mtj_attempt_keeps_prior_publication_and_ledger(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp).resolve()
+            self.assertEqual(MODULE.published_attempt(output), output)
+            first = output / "attempts" / ("a" * 32)
+            path, receipt = make_receipt(first / "receipts")
+            source = source_identity_for(receipt)
+            (first / "source-baseline.json").write_text(json.dumps(source))
+            MODULE.publish_attempt(output, first, source, scope_document())
+            self.assertEqual(MODULE.published_attempt(output), first)
+            ledger = (first / "evidence-ledger.jsonl").read_bytes()
+            second = output / "attempts" / ("b" * 32)
+            pending, _ = make_receipt(second / "receipts")
+            (second / "source-baseline.json").write_text(json.dumps(source))
+            pending.write_text("{}")
+            with self.assertRaises(ValueError):
+                MODULE.publish_attempt(output, second, source, scope_document())
+            self.assertEqual(MODULE.published_attempt(output), first)
+            self.assertEqual((first / "evidence-ledger.jsonl").read_bytes(), ledger)
+            self.assertEqual(json.loads(path.read_text()), receipt)
+            make_receipt(second / "receipts")
+            MODULE.publish_attempt(output, second, source, scope_document())
+            self.assertEqual(MODULE.published_attempt(output), second)
+            self.assertEqual((first / "evidence-ledger.jsonl").read_bytes(), ledger)
+            (second / "evidence-ledger.jsonl").write_text("changed")
+            with self.assertRaises(ValueError):
+                MODULE.published_attempt(output)
+
+    def test_unsafe_publication_pointer_and_linked_attempts_never_fall_back_to_legacy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp).resolve()
+            pointer = output / "current-qualification.json"
+            for attempt in ("../../other", "a" * 32):
+                pointer.write_text(json.dumps({"attempt": attempt, "schema": MODULE.PUBLICATION_SCHEMA}))
+                with self.assertRaises((ValueError, OSError)):
+                    MODULE.published_attempt(output)
+            if hasattr(Path, "symlink_to"):
+                try:
+                    (output / "attempts").symlink_to(output, target_is_directory=True)
+                except OSError:
+                    self.skipTest("directory symlinks unavailable")
+                with self.assertRaises(ValueError):
+                    MODULE.start_attempt(output, "a" * 32)
+
     def test_valid_receipt_covering_scope_passes(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path, receipt = make_receipt(Path(temp))

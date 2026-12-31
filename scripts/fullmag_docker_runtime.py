@@ -636,10 +636,11 @@ def _runtime_ready_timeouts(inputs, startup):
 
 
 def docker(*args, combined=False, timeout=60, environment=None):
-    # Windows talks directly to Desktop; Linux uses its active Linux socket.
-    command = ["docker"]
-    if os.name == "nt":
-        command += ["--context", "desktop-linux"]
+    from docker_dev_host import container_engine, docker_argv
+    if args in (("info", "--format", "{{.ID}}"), ("info", "--format", "{{json .}}")) and container_engine() == "podman":
+        from docker_build_control import docker_text
+        return docker_text(*args, timeout=timeout).strip()
+    command = docker_argv()
     try:
         result = subprocess.run([*command, *args], text=True, capture_output=True, timeout=timeout,
                                 env=None if environment is None else {**os.environ, **environment})

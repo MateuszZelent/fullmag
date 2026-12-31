@@ -120,6 +120,15 @@ install-cli-static: FULLMAG_BUILD_INCREMENTAL=0
 
 install-cli install-cli-dev install-cli-static:
 	@set -e; \
+	case "$${FULLMAG_INTERNAL_PACKAGE_PROFILE:-baseline-v1}" in \
+		baseline-v1) ;; \
+		link-zlib-v1) \
+			if [ "$@" != "install-cli-dev" ] || [ "$${FULLMAG_DIRECT_COMPOSE:-0}" != "1" ] || [ "$${FULLMAG_BACKEND_CARGO_PROFILE:-}" != "backend-dev" ] || [ "$$(command -v patchelf)" != "/usr/bin/patchelf" ]; then \
+				echo "Compressed diagnostics require the qualified direct backend-dev toolchain" >&2; exit 2; \
+			fi ;; \
+		*) echo "Unknown internal package profile" >&2; exit 2 ;; \
+	esac
+	@set -e; \
 	native_contracts="$${FULLMAG_INTERNAL_NATIVE_CONTRACTS:-}"; \
 	case "$$native_contracts" in \
 		"") ;; \

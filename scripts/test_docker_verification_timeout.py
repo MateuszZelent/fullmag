@@ -271,6 +271,9 @@ class InterruptedObserver(unittest.TestCase):
         inputs = dict(scope="microlab-runner-contracts", commands=[recovery.COMMAND],
                       container_id="b" * 12, image_id="sha256:" + "5" * 64,
                       diagnostic_source_admission=None, runtime_qualification="NOT VERIFIED",
+                      backend_container_id="b" * 64, cargo_home="/build/cargo",
+                      qa_target=recovery.checks.QA_TARGET,
+                      controller_sha256=sha(recovery.checks.CHECK_SCRIPT.encode()),
                       source_hashes=self.hashes)
         self.receipt = dict(schema="fullmag.docker-build-operation.v1", phase="verification",
                             attempt=self.token, state="running", compose_project="project",
@@ -305,6 +308,22 @@ class InterruptedObserver(unittest.TestCase):
         record["inputs"]["commands"] = [["true"]]
         with self.assertRaises(BuildControlError):
             self.verify(record)
+
+    def test_rejects_changed_qa_execution_even_with_matching_top_level_fields(self):
+        for key, value in (("backend_container_id", "d" * 64), ("cargo_home", "/other"),
+                           ("qa_target", "/other"), ("controller_sha256", "d" * 64)):
+            with self.subTest(field=key), self.assertRaises(BuildControlError):
+                record = copy.deepcopy(self.receipt)
+                record[key] = record["inputs"][key] = value
+                self.verify(record)
+
+    def test_pre_qa_metadata_can_only_confirm_a_previously_published_terminal(self):
+        old = copy.deepcopy(self.receipt)
+        for key in ("backend_container_id", "cargo_home", "qa_target", "controller_sha256"):
+            del old["inputs"][key], old[key]
+        with self.assertRaises(BuildControlError):
+            self.verify(old)
+        self.verify(old, replay=True)
 
     def test_requires_original_boot_pid_namespace_and_verified_guest_script(self):
         for field in ("boot_id", "pid_namespace", "script_sha256", "pid"):
@@ -348,7 +367,8 @@ class InterruptedObserver(unittest.TestCase):
                 return subprocess.run(
                     [sys.executable, "-IB", "-c", check, "--microlab-attempt", self.token,
                      sys.executable, "-IB", "-c", "print('command ran')"],
-                    env={"CARGO_HOME": "/build/cargo"}, text=True, capture_output=True, timeout=5)
+                    env={"CARGO_HOME": "/build/cargo", "FULLMAG_TOOLCHAIN_IMAGE_ID": "sha256:" + "5" * 64},
+                    text=True, capture_output=True, timeout=5)
 
             ok = invoke()
             self.assertEqual(ok.returncode, 0, ok.stderr)

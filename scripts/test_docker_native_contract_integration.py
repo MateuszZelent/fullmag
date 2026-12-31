@@ -26,6 +26,102 @@ class NativeContractIntegrationTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
+    def test_shared_preview_requires_both_image_support_and_compose_environment(self):
+        service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
+        with patch.dict(os.environ, {"FULLMAG_DEV_SHARED_GC_PREVIEW": "1"}):
+            volume._pin_shared_gc_preview(service, volume.shared_gc_preview())
+            self.assertEqual(service["environment"]["FULLMAG_DEV_SHARED_GC_PREVIEW"], "1")
+            self.assertEqual(service["command"], ["start", "--preview-shared-gc"])
+            with patch.object(backend, "_start", return_value=0) as start:
+                self.assertEqual(backend.main(["start"]), 2)
+                start.assert_not_called()
+                self.assertEqual(backend.main(service["command"]), 0)
+                start.assert_called_once()
+                os.environ.pop("FULLMAG_DEV_SHARED_GC_PREVIEW")
+                self.assertEqual(backend.main(service["command"]), 2)
+                start.assert_called_once()
+        with patch.dict(os.environ, {"FULLMAG_DEV_SHARED_GC_PREVIEW": "typo"}):
+            with self.assertRaises(volume.BuildControlError):
+                volume.shared_gc_preview()
+        with self.assertRaises(volume.BuildControlError):
+            volume._pin_shared_gc_preview(service, False)
+
+    def test_recovery_freezes_cache_modes_before_replacing_services(self):
+        backend_service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
+        document = {"services": {"backend": backend_service}}
+        args = SimpleNamespace()
+        both = {"package_references": True, "shared_gc_preview": True}
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(volume._recovery_cache_inputs(args, document), {})
+            os.environ[volume.PACKAGE_REFERENCES_ENV] = "1"
+            os.environ[volume.SHARED_PREVIEW_ENV] = "1"
+            inputs = volume._recovery_cache_inputs(args, document)
+            self.assertEqual(inputs, both)
+            volume._validate_existing_operation_inputs({"inputs": inputs}, both)
+            volume._pin_shared_gc_preview(backend_service, True)
+            volume._pin_package_references(backend_service, True)
+            os.environ.clear()
+            self.assertEqual(volume._recovery_cache_inputs(args, document), both)
+            self.assertTrue(volume.package_references(args.retained_package_references))
+            self.assertTrue(volume.shared_gc_preview(args.retained_shared_preview))
+            os.environ[volume.PACKAGE_REFERENCES_ENV] = "0"
+            self.assertEqual(volume._recovery_cache_inputs(args, document), {"shared_gc_preview": True})
+            backend_service["command"].remove("--package-references")
+            with self.assertRaises(volume.BuildControlError):
+                volume._recovery_cache_inputs(args, document)
+
+    def test_reference_index_is_opt_in_independently_of_preview(self):
+        name = "FULLMAG_DEV_PACKAGE_REFERENCES"
+        service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
+        document = {"services": {"backend": service}}
+        with patch.dict(os.environ, {}, clear=True), patch.object(backend, "_start", return_value=0) as start:
+            self.assertFalse(volume.package_references())
+            self.assertFalse(backend._package_references())
+            self.assertFalse(volume.retained_package_references(document))
+            os.environ[name] = "typo"
+            with self.assertRaises(volume.BuildControlError):
+                volume.package_references()
+            os.environ[name] = "1"
+            self.assertEqual(backend.main(["start"]), 2)
+            start.assert_not_called()
+            volume._pin_package_references(service, volume.package_references())
+            self.assertTrue(volume.retained_package_references(document))
+            self.assertEqual(service["environment"][name], "1")
+            self.assertEqual(backend.main(service["command"]), 0)
+            start.assert_called_once()
+            os.environ.pop(name)
+            self.assertTrue(volume.package_references(volume.retained_package_references(document)))
+            self.assertEqual(backend.main(service["command"]), 2)
+            service["environment"].pop(name)
+            with self.assertRaises(volume.BuildControlError):
+                volume.retained_package_references(document)
+
+    def test_git_index_reuse_requires_an_explicit_matching_group_pin(self):
+        service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
+        document = {"services": {"backend": service}}
+        name = "FULLMAG_DEV_GIT_INDEX_REUSE"
+        with patch.dict(os.environ, {}, clear=True), patch.object(backend, "_start", return_value=0) as start:
+            self.assertFalse(volume.git_index_reuse())
+            self.assertFalse(volume.retained_git_index_reuse(document))
+            os.environ[name] = "typo"
+            with self.assertRaises(volume.BuildControlError):
+                volume.git_index_reuse()
+            os.environ[name] = "1"
+            self.assertEqual(backend.main(["start"]), 2)
+            start.assert_not_called()
+            volume._pin_git_index_reuse(service, volume.git_index_reuse())
+            self.assertTrue(volume.retained_git_index_reuse(document))
+            self.assertEqual(service["environment"][name], "1")
+            self.assertEqual(backend.main(service["command"]), 0)
+            start.assert_called_once()
+            os.environ.clear()
+            self.assertEqual(backend.main(service["command"]), 2)
+            self.assertTrue(volume.git_index_reuse(volume.retained_git_index_reuse(document)))
+            self.assertEqual(volume._recovery_cache_inputs(SimpleNamespace(), document), {"git_index_reuse": True})
+            service["environment"].pop(name)
+            with self.assertRaises(volume.BuildControlError):
+                volume.retained_git_index_reuse(document)
+
     def test_current_ungated_package_cannot_bypass_requested_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

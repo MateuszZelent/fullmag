@@ -1378,6 +1378,71 @@ else:
             self.assertTrue((root / "cache" / "node_modules").is_symlink())
             self.assertFalse((root / "node_modules").exists())
 
+    @skipIf(os.name == "nt", "runtime alias checks require Linux symlinks")
+    def test_indirect_next_alias_is_rejected_without_touching_live_cache(self):
+        with isolated(self.module) as (root, workspace, inputs):
+            self.module._prepare_state_directories()
+            self.module._prepare_managed_frontend(inputs)
+            alias = workspace / "apps" / "control-room" / self.module.NEXT_DIST_DIR
+            live = alias / "live"
+            live.write_bytes(b"hmr")
+            relay = root / "relay"
+            relay.symlink_to(alias.readlink(), target_is_directory=True)
+            alias.unlink()
+            alias.symlink_to(relay, target_is_directory=True)
+            for check in (self.module._prepare_managed_frontend, self.module._validate_managed_frontend_layout):
+                with self.assertRaisesRegex(self.module.FrontendDevError, "link mismatch"):
+                    check(inputs)
+                self.assertEqual(live.read_bytes(), b"hmr")
+                self.assertEqual(alias.readlink(), relay)
+
+    @skipIf(os.name == "nt", "dependency fingerprint checks require Linux symlinks")
+    def test_dependency_fingerprint_matches_only_frozen_profile_lock_and_effective_tool_versions(self):
+        module = self.module
+        with isolated(module) as (_, _, inputs):
+            tools = dict(node=module.EXPECTED_NODE_VERSION, pnpm=module.EXPECTED_PNPM_VERSION)
+            fingerprint = module._dependency_fingerprint(inputs, tools)
+            for change in (dict(node="v20"), dict(pnpm="9.0.0")):
+                self.assertNotEqual(module._dependency_fingerprint(inputs, {**tools, **change}), fingerprint)
+            with patch.dict(os.environ, {module.SHARED_PNPM_STORE_ENV: module.SHARED_PNPM_STORE_VALUE}):
+                self.assertNotEqual(module._dependency_fingerprint(inputs, tools), fingerprint)
+            replace = module.dataclasses.replace
+            for relative in ("pnpm-lock.yaml", "apps/control-room/package.json"):
+                changed = replace(inputs, files=tuple(replace(seed, sha256="d"*64) if seed.relative == relative
+                                                     else seed for seed in inputs.files))
+                self.assertNotEqual(module._dependency_fingerprint(changed, tools), fingerprint)
+            self.assertEqual(module._dependency_fingerprint(replace(inputs, source_commit="f"*40), tools), fingerprint)
+
+    @skipIf(os.name == "nt", "runtime lock requires Linux")
+    def test_start_reuses_matching_fingerprint_and_reconciles_old_generations(self):
+        module = self.module
+        for generation in ("matching", "legacy", "stale"):
+            with self.subTest(generation=generation), isolated(module) as (_, _, inputs):
+                tools = dict(node=module.EXPECTED_NODE_VERSION, pnpm=module.EXPECTED_PNPM_VERSION)
+                history = {"schema": module.RECEIPT_SCHEMA, "state": "stopped",
+                           "dependency_install": "ready", "tool_versions": tools}
+                if generation != "legacy":
+                    history["dependency_fingerprint"] = (module._dependency_fingerprint(inputs, tools)
+                        if generation == "matching" else "0"*64)
+                module._atomic_json(module.DIAGNOSTIC_RECEIPT_PATH, history, "test receipt")
+                with (
+                    patch.dict(os.environ, {"FULLMAG_DOCKER_FRONTEND":"dev"}),
+                    patch.object(module, "_tool_version", side_effect=list(tools.values())),
+                    patch.object(module, "_log_stream", return_value=io.BytesIO()),
+                    patch.object(module, "_start_log_tailer", return_value=None),
+                    patch.object(module, "_dependency_tree_ready", return_value=True),
+                    patch.object(module, "_next_binary", return_value=Path("next")),
+                    patch.object(module, "_run_pnpm_install") as install,
+                    patch.object(module, "_start_next") as start,
+                ):
+                    module.start(threading.Event())
+                    try:
+                        self.assertEqual(install.call_count, int(generation != "matching"))
+                        receipt = start.call_args.args[4]
+                        self.assertEqual(receipt["dependency_fingerprint"], module._dependency_fingerprint(inputs, tools))
+                    finally:
+                        module._release_runtime_lock(start.call_args.args[5])
+
     @skipIf(os.name == "nt", "dependency readiness regression uses Linux symlink semantics")
     def test_dependency_ready_does_not_trust_an_old_receipt_over_empty_cache(self):
         with isolated(self.module) as (_root, workspace, inputs):

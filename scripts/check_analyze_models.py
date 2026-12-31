@@ -13,8 +13,10 @@ import unittest
 def main() -> None:
     target = Path("/build/verification/authoring-contracts/target")
     source = Path("/opt/fullmag/source")
+    home = os.environ.get("FULLMAG_SHARED_CARGO_HOME") or "/build/cargo"
     if (Path.cwd() != source or os.environ.get("CARGO_TARGET_DIR") != str(target)
-            or os.environ.get("CARGO_HOME") != "/build/cargo"):
+            or home not in ("/build/cargo", "/opt/fullmag/shared-cargo")
+            or os.environ.get("CARGO_HOME") != home):
         raise RuntimeError("Run via the selected Compose backend and its verification target")
     subprocess.run([
         "/root/.cargo/bin/cargo", "build", "--locked", "--profile", "backend-dev",

@@ -25,6 +25,7 @@ from docker_volume_activation_reconcile import (
 )
 from docker_volume_toolchain_reconcile import host_clients, potential_build_client
 from docker_dev_host import docker_argv
+from docker_engine_inventory import current_engine, managed_engine
 
 SCHEMA = "fullmag.docker-development-interrupted.v1"
 STARTING_SERVICES_SCHEMA = "fullmag.docker-development-starting-services-interrupted.v1"
@@ -534,6 +535,37 @@ def validate_publication_evidence(actual, r, state):
                              hash_only=True) == failure["binary_sha256"], "Retained binary/image differs")
 
 
+def _service_inspect(ids):
+    binding = current_engine()
+    if binding is not None and binding.engine == "podman":
+        from docker_engine_inventory import inspect_consumers
+        return inspect_consumers(binding, ids).documents
+    return json.loads(docker_capture("inspect", *ids).stdout)
+
+
+def _podman_reboot(original):
+    """Prove a different host boot and the exact durable grant, never a successful exit."""
+    import podman_admission
+    binding = current_engine()
+    prior = original.get("engine_binding")
+    require(binding is not None and binding.engine == "podman" and isinstance(prior, dict)
+            and original.get("state") == "starting-services", "Expected a Podman start checkpoint")
+    live = binding.to_record()
+    require(isinstance(prior.get("session_sha256"), str) and SHA.fullmatch(prior["session_sha256"])
+            and prior["session_sha256"] != live["session_sha256"]
+            and {**prior, "session_sha256": live["session_sha256"]} == live,
+            "Interrupted operation requires the same store and a new Podman session")
+    boot, = (int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+             if line.startswith("btime "))
+    require(0 < original["started_at"] < boot <= time.time(), "Development did not precede this boot")
+    podman_admission.validate_reservation(binding, original, running=True)
+    require(original["disk_helper_id"] not in podman_admission._helpers(binding),
+            "Original Podman helper ID still present")
+    binding.recheck()
+    return dict(boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                boot_time=boot, session_sha256=live["session_sha256"])
+
+
 def validate_request(r):
     resume = isinstance(r, dict) and r.get("schema") in RESUME_SCHEMAS
     gate_failure = isinstance(r, dict) and r.get("schema") == GATE_FAILURE_SCHEMA
@@ -552,6 +584,17 @@ def validate_request(r):
         expected.add("gate_failure")
     if starting_services:
         expected.add("storage_identity")
+        if "podman_reboot" in r:
+            expected.add("podman_reboot")
+            boot = r["podman_reboot"]
+            require(isinstance(boot, dict) and set(boot) == {"boot_id", "boot_time", "session_sha256"}
+                    and isinstance(boot["boot_id"], str)
+                    and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", boot["boot_id"])
+                    and uuid.UUID(boot["boot_id"]).int and type(boot["boot_time"]) is int
+                    and type(r.get("observed_at")) in (float, int)
+                    and 0 < boot["boot_time"] <= r["observed_at"]
+                    and isinstance(boot["session_sha256"], str) and SHA.fullmatch(boot["session_sha256"]),
+                    "Invalid Podman reboot evidence")
     if isinstance(r, dict) and r.get("schema") == PUBLICATION_SCHEMA:
         expected.add("observation_failure")
     if active_helper_gate:
@@ -1038,12 +1081,14 @@ def fresh_starting_services_certificate(control, previous, document, actual, sta
     original = json.loads(original_raw)
     require(set(actual) == set(r["containers"]), "Interrupted service inventory differs")
     for service, observed in actual.items():
-        validate_container(observed, r["containers"][service], service, control.project)
+        validate_container(observed, r["containers"][service], service, control.project,
+                           podman_reboot=r.get("podman_reboot"))
         validate_starting_service(observed, service, original)
     return validate_starting_storage(state, document, r, original)
 
 
-def validate_container(actual, pin, service, project, *, interrupted_resume=False, gate_failure=False):
+def validate_container(actual, pin, service, project, *, interrupted_resume=False, gate_failure=False,
+                       podman_reboot=None):
     state = actual.get("State", {})
     require(actual.get("Id") == pin["id"] and actual.get("Image") == pin["image"]
         and fingerprint(actual) == pin["fingerprint"] and digest(canonical(state)) == pin["state_sha256"],
@@ -1053,6 +1098,14 @@ def validate_container(actual, pin, service, project, *, interrupted_resume=Fals
         "Service ownership differs")
     expected_exit = ({"backend": {2}, "frontend": {255}}[service] if gate_failure
                      else ({1, 255} if interrupted_resume and service == "frontend" else {255}))
+    if podman_reboot is not None:
+        # Podman clears transient boot state and can report the zero time and
+        # default zero code. Neither is evidence of a clean shutdown.
+        require(state.get("FinishedAt") == "0001-01-01T00:00:00Z"
+                and isinstance(state.get("StartedAt"), str)
+                and 0 < _docker_timestamp_ns(state["StartedAt"]) < podman_reboot["boot_time"] * 10**9
+                and type(state.get("ExitCode")) is int, "No prior-boot Podman interruption")
+        expected_exit = {0}
     require(state.get("Status") == "exited" and state.get("Pid") == 0 and state.get("ExitCode") in expected_exit
         and all(state.get(k) is False for k in ("Running", "Paused", "Restarting", "Dead", "OOMKilled"))
         and not state.get("Error"), "Only stopped interrupted services are supported")
@@ -1094,6 +1147,9 @@ def failure_result(raw, document, r, request_sha):
             storage_identity=r["storage_identity"], native_storage_readmission_required=True)
     elif r["schema"] == STARTING_SERVICES_SCHEMA:
         result["reconciliation"]["storage_identity"] = r["storage_identity"]
+        if "podman_reboot" in r:
+            result["reconciliation"].update(podman_reboot=r["podman_reboot"], service_exit_codes=None)
+            result["disk_dispatch_confirmed"] = True
     elif gate_failure:
         state_root = _compose_state_root(document)
         backend_volumes = {role: _compose_volume_name(document, "backend", target) for role, target in (
@@ -1285,6 +1341,8 @@ def observe(control, source, r, result=None, helper_name=None, *, lease_control=
     require(digest(document_raw) == r["compose_sha256"], "Compose changed")
     original, document = json.loads(raw), json.loads(document_raw)
     validate_original(original, document, r, control, source)
+    if "podman_reboot" in r:
+        require(_podman_reboot(original) == r["podman_reboot"], "Podman reboot proof changed")
     attempt_root = "development/attempts/" + (r["base_attempt"] if r["schema"] in RESUME_SCHEMAS else r["attempt"])
     for name, sha in r["attempt_documents"].items():
         require(digest(read_raw(control, attempt_root + "/" + name)) == sha, "Attempt document changed: " + name)
@@ -1351,7 +1409,7 @@ def observe(control, source, r, result=None, helper_name=None, *, lease_control=
     if active_helper_gate:
         require(len(group_ids) == 3 and len(set(group_ids)) == 3,
                 "Active-helper gate recovery requires exactly both services and the original helper")
-    actuals = json.loads(docker_capture("inspect", *group_ids).stdout) if group_ids else []
+    actuals = _service_inspect(group_ids) if group_ids else []
     app_ids = set()
     lease_helper_ids = set()
     publication_cache = None
@@ -1371,7 +1429,7 @@ def observe(control, source, r, result=None, helper_name=None, *, lease_control=
         else:
             validate_container(actual, r["containers"][service], service, control.project,
                                interrupted_resume=r["schema"] == RESUME_SCHEMA,
-                               gate_failure=gate_failure)
+                               gate_failure=gate_failure, podman_reboot=r.get("podman_reboot"))
         if r["schema"] == SCHEMA:
             validate_service_started_at(actual, service, original)
         if r["schema"] == STARTING_SERVICES_SCHEMA:
@@ -1423,7 +1481,7 @@ def observe(control, source, r, result=None, helper_name=None, *, lease_control=
     if r["schema"] in {SCHEMA, STARTING_SERVICES_SCHEMA}:
         for filename in ("backend-build-receipt.json", "provenance.json", "handoff-log.json"):
             require(read_raw(control, root + "/" + filename, optional=True) is None, "Package handoff was observed")
-    if active_helper_gate:
+    if active_helper_gate or "podman_reboot" in r:
         for filename in ("backend-build-receipt.json", "provenance.json", "handoff-log.json",
                          "storage-probe-log.json", "worker-cgroup-compose.json", "worker-cgroup-log.json"):
             require(read_raw(control, root + "/" + filename, optional=True) is None,
@@ -1441,6 +1499,8 @@ def observe(control, source, r, result=None, helper_name=None, *, lease_control=
         validate_gate_log(raw_logs)
     elif r["schema"] not in RESUME_SCHEMAS:
         validate_no_handoff_or_api(raw_logs)
+        if "podman_reboot" in r:
+            require(b"phase=make state=start" in raw_logs, "Missing pre-runtime build log")
     running = docker_capture("ps", "--no-trunc", "--format", "{{.ID}}").stdout.decode().split()
     retained_volumes, retained_state_root = _protected_retained_mounts(
         original, document, r, volumes, state_root=state if gate_failure else None)
@@ -1449,7 +1509,7 @@ def observe(control, source, r, result=None, helper_name=None, *, lease_control=
                                        PUBLICATION_SCHEMA, STARTING_SERVICES_SCHEMA} else None)
     known_live_ids = ({r["containers"]["frontend"]["id"], r["lease_helper"]["id"]}
                       if active_helper_gate else set())
-    for actual in (json.loads(docker_capture("inspect", *running).stdout) if running else []):
+    for actual in (_service_inspect(running) if running else []):
         if helper_name and actual.get("Name") == "/" + helper_name:
             continue
         if active_helper_gate and actual.get("Id") in known_live_ids:
@@ -1487,7 +1547,7 @@ def transaction_script(control, r, request_path, request_sha, result_path, resul
     if r["schema"] == PUBLICATION_SCHEMA:
         documents.update({path: r["observation_failure"]["runtime_documents"][key]
                           for key, path in PUBLICATION_CONTROL_FILES.items()})
-    if r["schema"] == PUBLICATION_SCHEMA:
+    if r["schema"] == PUBLICATION_SCHEMA or "podman_reboot" in r:
         for filename in ("backend-build-receipt.json", "provenance.json", "storage-probe-log.json",
                          "worker-cgroup-compose.json", "worker-cgroup-log.json", "docker_worker_cgroup.py"):
             checks.append("observe " + q(control.path(root + "/" + filename)) + "; test \"$observed\" = absent")
@@ -1904,7 +1964,7 @@ def build_interrupted_request(control, source, attempt):
                          "--format", "{{.ID}}").stdout.decode().split()
     require(len(ids) == 2 and len(set(ids)) == 2,
             "Exactly two application service containers required")
-    actuals = json.loads(docker_capture("inspect", *ids).stdout)
+    actuals = _service_inspect(ids)
     actual = {}
     for row in actuals:
         service = row.get("Config", {}).get("Labels", {}).get("com.docker.compose.service")
@@ -1956,6 +2016,12 @@ def build_interrupted_request(control, source, attempt):
             )
         },
     }
+    if original.get("engine_binding", {}).get("engine") == "podman":
+        certificate = json.loads(certificate_raw)
+        r.update(schema=STARTING_SERVICES_SCHEMA, podman_reboot=_podman_reboot(original),
+                 storage_identity=dict(root_inode=state.stat().st_ino,
+                                       retained_device=certificate["host_device"],
+                                       observed_device=state.stat().st_dev))
     logs = docker_capture("logs", actual["backend"]["Id"])
     r["backend_log_sha256"] = digest(logs.stdout + logs.stderr)
     validate_request(r)
@@ -2024,6 +2090,7 @@ def reconcile(args):
     print(json.dumps({"state": "failed-confirmed", "result_sha256": digest(result), "services_started": False}))
 
 
+@managed_engine
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", required=True)

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import copy
 from io import StringIO
 from types import SimpleNamespace
@@ -118,6 +118,12 @@ class FakeControl:
     def write(self, path, value):
         self.records[path] = copy.deepcopy(value)
 
+    def read_bytes(self, path, *, optional=False):
+        if path not in self.records and optional:
+            return None
+        value = self.records[path]
+        return value if isinstance(value, bytes) else retirement._canonical(value) + b"\n"
+
     @contextmanager
     def operation(self, phase, inputs, *, minimum_free_bytes):
         assert phase == "cache-retirement"
@@ -142,9 +148,11 @@ class PodmanRetirementTests(unittest.TestCase):
         import docker_build_control as builds
         from docker_compose_identity import source_labels
 
+        stack = ExitStack()
+        self.addCleanup(stack.close)
         self.builds = builds
-        self.enterContext(mock.patch("docker_retirement_podman.os", SimpleNamespace(name="posix", environ=os.environ)))
-        self.enterContext(mock.patch.dict(os.environ, {
+        stack.enter_context(mock.patch("docker_retirement_podman.os", SimpleNamespace(name="posix", environ=os.environ)))
+        stack.enter_context(mock.patch.dict(os.environ, {
             "FULLMAG_CONTAINER_ENGINE": "podman", "DOCKER_HOST": "unix:///run/test.sock", "DOCKER_CONTEXT": "",
         }))
         identity = {"project_name": "fullmag-worktree-test", "worktree_id": "test",
@@ -176,8 +184,8 @@ class PodmanRetirementTests(unittest.TestCase):
                        "image": [self.image], "inspect": [self.row]}
             return Completed(stdout=json.dumps(payload[args[0]]).encode())
 
-        self.enterContext(mock.patch.object(builds, "docker_capture", side_effect=docker))
-        self.native_cli = self.enterContext(mock.patch.object(builds, "bounded_capture", side_effect=lambda *a, **k:
+        stack.enter_context(mock.patch.object(builds, "docker_capture", side_effect=docker))
+        self.native_cli = stack.enter_context(mock.patch.object(builds, "bounded_capture", side_effect=lambda *a, **k:
             Completed(stdout=json.dumps([self.native]).encode())))
 
     def verify(self):
@@ -195,6 +203,19 @@ class PodmanRetirementTests(unittest.TestCase):
         with mock.patch.dict(self.operation["receipt"], phase="verification"), \
                 self.assertRaises(self.builds.ControlOutcomeUnknown):
             self.verify()
+
+    def test_retirement_honors_the_selected_endpoint_and_native_command(self):
+        from docker_engine_inventory import EngineBinding, engine_scope
+
+        binding = EngineBinding(Path("/main"), "podman", "unix:///chosen", ("docker",),
+                                "a" * 64, "b" * 64, "1000", ("native-inspect",))
+        with mock.patch("docker_engine_inventory.resolve_engine", return_value=binding), engine_scope():
+            self.assertEqual(self.verify(), HELPER_ID)
+            self.assertEqual(self.native_cli.call_args.args[0],
+                             binding.native_argv("container", "inspect", HELPER_ID))
+            with mock.patch.dict(self.native["Config"], Cmd=["other"]), \
+                    self.assertRaises(self.builds.ControlOutcomeUnknown):
+                self.verify()
 
     def test_podman_rejects_spoofed_identity_capabilities_mounts_and_command(self):
         for obj, key, value in (
@@ -264,6 +285,22 @@ class PodmanRetirementTests(unittest.TestCase):
 
 
 class RetirementTests(unittest.TestCase):
+    def test_frontend_checks_block_close_before_inventory_and_again_under_lease(self):
+        marker = "verification/frontend-active.json"
+        for raw in (b"", b"null\n", b'{"state":"outcome-unknown"}'):
+            with self.subTest(raw=raw):
+                self.control.records[marker] = raw
+                with self.assertRaisesRegex(retirement.CacheRetirementError, "frontend verification"):
+                    self._retire(lambda keys, op: self.fail("retirement callback reached"))
+                self.assertEqual(self.control.operations, 0)
+        del self.control.records[marker]
+        self.control.on_operation = lambda: self.control.records.update({marker: b'{"state":"running"}'})
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "frontend verification"):
+            self._retire(lambda keys, op: self.fail("retirement callback reached"))
+        self.assertEqual(self.docker.removed, [])
+        self.assertNotIn(retirement.PLAN_PATH, self.control.records)
+        self.assertNotIn(retirement.CLOSING_PATH, self.control.records)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name).resolve(strict=True)
@@ -322,6 +359,63 @@ class RetirementTests(unittest.TestCase):
     def _retire(self, callback=None):
         return retirement.retire(self.control, self.layout, "task-1", "owner-1",
                                  retire_namespaces=callback, docker=self.docker)
+
+    def _preserving_close(self, capture):
+        def retire(keys, operation):
+            return {"state": "succeeded", "unit_keys": keys}
+        return retirement.retire(self.control, self.layout, "task-1", "owner-1", docker=self.docker,
+                                 retire_namespaces=retire, preserve_control=capture)
+
+    def test_control_pin_is_written_before_deletion_and_checked_on_every_replay(self):
+        import docker_group_preservation as preserve
+        observed = {"schema": preserve.SCHEMA, "state": "control_preserved",
+                    "reason": preserve.REASON, "pin": {"control_volume": self.control.volume,
+                    "ledger_sha256": "a" * 64}, "allocated_bytes": 100}
+        probe = mock.Mock(return_value=copy.deepcopy(observed))
+        result = self._preserving_close(probe)
+        self.assertEqual(self.control.records[preserve.BEFORE]["pin"], observed["pin"])
+        self.assertEqual(result["control_preservation"], observed)
+        self.assertEqual([call.kwargs["measure"] for call in probe.call_args_list], [False, True])
+        self.assertEqual(self._preserving_close(probe), result)
+        self.assertIsNone(probe.call_args.args[1])
+        deleted = list(self.docker.removed)
+        probe.return_value["pin"]["ledger_sha256"] = "b" * 64
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "control or ledger"):
+            self._preserving_close(probe)
+        self.assertEqual(self.docker.removed, deleted)
+
+    def test_replaced_control_or_missing_preflight_never_certifies_retirement(self):
+        import docker_group_preservation as preserve
+        before = {"pin": {"control_volume": self.control.volume}}
+        after = {"pin": {"control_volume": "different"}}
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "control or ledger"):
+            self._preserving_close(mock.Mock(side_effect=[before, after]))
+        self.assertNotIn(retirement.RESULT_PATH, self.control.records)
+        self.assertIn(preserve.BEFORE, self.control.records)
+        del self.control.records[preserve.BEFORE]
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "control or ledger"):
+            self._preserving_close(mock.Mock(return_value=before))
+        self.assertNotIn(retirement.RESULT_PATH, self.control.records)
+
+    def test_replay_blocks_a_foreign_reference_to_the_retained_control(self):
+        import docker_group_preservation as preserve
+        observed = {"schema": preserve.SCHEMA, "state": "control_preserved",
+                    "reason": preserve.REASON, "pin": {"control_volume": self.control.volume}}
+        probe = mock.Mock(return_value=observed)
+        self._preserving_close(probe)
+        self.docker.containers["a" * 64] = {
+            "Id": "a" * 64, "Name": "/foreign", "Config": {"Labels": {}},
+            "Mounts": [{"Type": "volume", "Name": self.control.volume, "Destination": "/foreign"}]}
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "protected group control"):
+            self._preserving_close(probe)
+
+    def test_unavailable_ledger_blocks_before_first_destructive_step(self):
+        probe = mock.Mock(side_effect=retirement.CacheRetirementError("active ledger"))
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "active ledger"):
+            self._preserving_close(probe)
+        self.assertEqual(self.docker.removed, [])
+        self.assertNotIn(retirement.CLOSING_PATH, self.control.records)
+        self.assertNotIn(retirement.PLAN_PATH, self.control.records)
 
     def test_target_identity_accepts_the_resolver_leading_underscore_worktree_id(self):
         worktree_id = "_codex_ci_fix-43689414c43ecd3c"
@@ -471,6 +565,40 @@ class RetirementTests(unittest.TestCase):
         self.assertIsNone(clear.call_args.kwargs["resumed_private_raw"])
         callback.assert_called_once()
 
+    def test_recovered_legacy_preplan_does_not_weaken_the_next_lease(self):
+        import docker_group_preservation as preservation
+
+        identity, plan, inputs, root, receipt, pin = self._unstarted_retirement()
+        original = retirement._run
+        proof = {"state": "control_preserved", "pin": {"control_volume": self.control.volume}}
+
+        def publish(control, helper_id, token, path, terminal, pins, docker):
+            self.assertEqual(terminal["inputs"], inputs)
+            control.write(path, terminal)
+            del control.records["active"]
+            del docker.containers[helper_id]
+
+        with mock.patch.object(retirement, "_run", side_effect=lambda args, docker: (
+                "READY\nLOGGED\n" if args == ("logs", HELPER_ID) else original(args, docker)
+        )), mock.patch.object(retirement, "_publish_interrupted_terminal", side_effect=publish) as write, \
+                mock.patch.object(retirement, "_clear_private_group_cache", return_value={"state": "succeeded"}) as clear:
+            def recover():
+                return retirement.retire(self.control, self.layout, "task-1", "owner-1", docker=self.docker,
+                    resume=pin(), preserve_control=lambda *args, **kwargs: proof,
+                    retire_namespaces=lambda keys, op: {"state": "succeeded", "unit_keys": keys})
+
+            with mock.patch.dict(receipt, inputs={**inputs, "plan_sha256": "0" * 64}):
+                with self.assertRaises(retirement.CacheRetirementError):
+                    recover()
+            write.assert_not_called()
+            clear.assert_not_called()
+            self.assertEqual(recover()["state"], "succeeded")
+        new = self.control.records[retirement.PLAN_PATH]
+        self.assertEqual(new, {**plan, "control_observation_schema": preservation.SCHEMA})
+        self.assertNotEqual(inputs["plan_sha256"], self.control.records[preservation.BEFORE]["plan_sha256"])
+        self.assertIsNone(clear.call_args.kwargs["resumed_private_raw"])
+        write.assert_called_once()
+
     def test_preplan_never_adopts_an_unproven_or_later_operation(self):
         identity, plan, inputs, root, receipt, pin = self._unstarted_retirement()
         records = self.control.records
@@ -508,7 +636,8 @@ class RetirementTests(unittest.TestCase):
         (self.root / retirement.PLAN_PATH).unlink()
         with (self.root / "operation.lock").open("wb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            for relative in (retirement.PLAN_PATH, retirement.CLOSING_PATH, retirement.PRIVATE_GROUP_RESULT_PATH):
+            for relative in (retirement.PLAN_PATH, retirement.CLOSING_PATH, retirement.PRIVATE_GROUP_RESULT_PATH,
+                             "cache-retirement/control-before.json", "cache-retirement/image-result.json"):
                 late = self.root / relative
                 late.write_bytes(b"unexpected")
                 with self.assertRaises(retirement.CacheRetirementError):
@@ -869,17 +998,18 @@ class RetirementTests(unittest.TestCase):
             retirement._recheck_empty_group_intents(self.control, {}, docker)
 
     def _group_cache_profile(self, *, source_root=None, worktree_id=WORKTREE_ID,
-                             compose_project=None, control=None):
+                             compose_project=None, control=None, prepared_group=False):
         source_root = source_root or self.source
         control = control or self.control
         compose_project = compose_project or control.project
         prepared = backend_cache._plan(
-            {"storage_root": str(self.storage_root), "project_id": self.cache_project_id,
+            {**self.layout, "storage_root": str(self.storage_root), "project_id": self.cache_project_id,
              "worktree_id": worktree_id, "compose_project": compose_project},
             source_root, RUNTIME_IMAGE, self.storage_root,
             source_root=source_root, toolchain_image=TOOLCHAIN_IMAGE,
             cargo_profile="backend-dev", control_volume_name=control.volume,
-            control_namespace="", shared_packages=True, group_volume=True,
+            control_namespace=control.namespace, shared_packages=True, group_volume=True,
+            prepared_group_owner=group_storage.owner_manifest(control, source_root) if prepared_group else None,
         )
         build_labels = backend_cache.volume_labels(prepared, backend_cache.BUILD_VOLUME_ROLE)
         self.docker.add_volume(control.volume, build_labels)
@@ -1416,6 +1546,27 @@ class RetirementTests(unittest.TestCase):
                                                   {"name": self.shared_name, "labels": {},
                                                    "mountpoint": self.docker.volumes[self.shared_name]["Mountpoint"]}
                                               )["volumes"]])
+
+    def test_namespaced_ready_profile_is_derived_from_the_independent_owner_and_live_lease(self):
+        self.control.namespace = "namespaces/" + "d" * 32
+        self.control.namespace_registry_sha256 = "e" * 64
+        self.layout["env"] = {"FULLMAG_PROJECT_ID": PROJECT_ID}
+        profile = self._group_cache_profile(prepared_group=True)
+        identity = retirement._identity(self.control, self.layout)
+        def read():
+            return retirement._private_group_registry(self.control, self.layout, identity, self.docker)
+        self.assertEqual(read()["unit_key"], profile["unit_key"])
+        self.control._active_operation = {"receipt": {"phase": "iteration", "compose_project": "foreign"}}
+        with self.assertRaises(retirement.CacheRetirementError):
+            read()
+        self.control._active_operation = None
+        self.layout["env"]["FULLMAG_PROJECT_ID"] = "foreign-project"
+        with self.assertRaises(retirement.CacheRetirementError):
+            read()
+        self.layout["env"]["FULLMAG_PROJECT_ID"] = PROJECT_ID
+        self.control.records[retirement.GROUP_STORAGE_REGISTRY_PATH]["profile"]["prepared_group_owner"]["source_root"] = "/foreign"
+        with self.assertRaises(retirement.CacheRetirementError):
+            read()
 
     def test_private_group_registry_rejects_wrong_source_or_unit(self):
         profile = self._group_cache_profile()

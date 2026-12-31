@@ -546,6 +546,22 @@ void periodic_demag_reuses_warm_start_and_resets_after_failure() {
     check(solved != nullptr && ctx.poisson_demag.fresh_zero_guess_count == 2u,
           "periodic recovery reuses the retained solution without a fresh zero guess");
 
+    // CG scales its internal tolerance by the initial residual. A previously
+    // valid potential is now many orders of magnitude larger than the solution.
+    rhs *= 1.0e-20;
+    solved = nullptr;
+    error.clear();
+    check_result(
+        fullmag::fem::solve_demag_periodic_poisson_reduced(
+            ctx, rhs, solved, solve_wall_time_ns, error),
+        error,
+        "periodic CG certifies a much smaller load after a warm start");
+    check(solved != nullptr && relative_residual() <= ctx.demag.solver.relative_tolerance,
+          "a smaller load must pass the independent relative residual test");
+    check(ctx.poisson_demag.last_iterations > 0 &&
+              static_cast<unsigned>(ctx.poisson_demag.last_iterations) <= ctx.demag.solver.max_iterations,
+          "the periodic CG attempts must share one iteration limit");
+
     fullmag::fem::destroy_demag_periodic_poisson_reduction(ctx);
     ctx.poisson_demag.poisson_bc_op = nullptr;
 }

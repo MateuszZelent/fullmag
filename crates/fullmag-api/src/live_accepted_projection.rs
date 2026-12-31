@@ -1850,7 +1850,7 @@ fn load_durable_projection_with_journal_and_revision(
         None
     };
     let transport_fields_root = durable_changed.then(|| {
-        completed_transport_fields_root(&store, &run_catalog, &task_order)
+        completed_transport_fields_root(&store, &accepted, &run_catalog, &task_order)
     }).flatten();
     let hysteresis_root = active_or_completed_hysteresis_root(
         &store,
@@ -4289,6 +4289,7 @@ fn active_or_completed_hysteresis_root(
 
 fn completed_transport_fields_root(
     store: &fullmag_session::SessionStore,
+    accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
     run: &fullmag_session::FmsRunCatalog,
     task_order: &std::collections::BTreeMap<String, usize>,
 ) -> Option<std::path::PathBuf> {
@@ -4302,10 +4303,24 @@ fn completed_transport_fields_root(
             let root = crate::accepted_study_worker::existing_private_attempt_output_dir_for_identity(
                 store, &run.run_id, &task.task_id, task.attempt_id.as_deref()?, task.ownership_epoch?,
             ).ok()?;
-            ["spin_current_tensor", "torque_stt"].iter().any(|quantity| {
+            let charge_only = accepted.lowered.steps.get(order)?.execution_plan.as_ref()
+                .and_then(|plan| crate::accepted_study_worker::fdm_gpu_charge::module_id(&plan.backend_plan))
+                .is_some();
+            let quantities = if charge_only {
+                ["V_electric", "J_charge"]
+            } else {
+                ["spin_current_tensor", "torque_stt"]
+            };
+            let available = |quantity: &str| {
                 crate::router_v2::handlers::data::fields::transport_artifact_frame(&root, quantity)
                     .is_ok_and(|frame| frame.is_some())
-            }).then_some((order, root))
+            };
+            let complete = if charge_only {
+                quantities.iter().all(|quantity| available(quantity))
+            } else {
+                quantities.iter().any(|quantity| available(quantity))
+            };
+            complete.then_some((order, root))
         })
         .max_by_key(|(order, _)| *order)
         .map(|(_, root)| root)

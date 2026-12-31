@@ -12,6 +12,7 @@ import uuid
 import docker_backend_volume_cache as cache_adapter
 from docker_build_control import BuildControl, canonical, docker_capture, toolchain_configuration
 from docker_dev_host import require_host, validate_compose_binds
+from docker_engine_inventory import current_engine, managed_engine
 import docker_volume_dev as dev
 from docker_volume_reconcile import (SHA, TOKEN, claim_script, digest, fingerprint,
                                      require, validate_original_owner, write_immutable)
@@ -21,6 +22,10 @@ SCHEMA = "fullmag.docker-development-observe-pending.v1"
 
 
 def check_pending(control, args, selected, receipt, document, log):
+    binding = current_engine()
+    if binding is not None and (binding.engine == "podman" or "engine_binding" in receipt):
+        require(receipt.get("engine_binding") == binding.to_record(),
+                "The pending development engine binding has changed")
     require(log == b"READY\nLOGGED\n", "Original launcher has not closed its logging channel")
     require(receipt.get("schema") == "fullmag.docker-build-operation.v1"
             and receipt.get("phase") == "development"
@@ -85,6 +90,7 @@ def _services(control, args, receipt, document, cache):
     return {key: fingerprint(row) for key, row in actual.items()}
 
 
+@managed_engine
 def observe(args):
     from docker_dev import _select_source, _compose_identity
 

@@ -7,9 +7,7 @@
  * - Registers every prepared worktree via `scripts/fullmag_storage.py register`.
  * - Launches services exclusively via `scripts/docker_dev.py up` (`--headless` when `!needsUi`,
  *   or full stack during UI runs and `WARM_IDLE -> PROMOTING_FRONTEND` promotion).
- * - Enforces `< 20 GiB` / `>= 90%` disk headroom preflight before `EMPTY -> PREPARING`, evicting
- *   `warm_idle` slots and running `scripts/worktree_lifecycle.py trim-cache --apply` before failing
- *   closed with `DISK_PRESSURE_ABORT`.
+ * - Disk pressure blocks new preparation. Healthy warm slots and all shared resources are preserved.
  * - Evicts slots exclusively via `scripts/worktree_lifecycle.py close --remove-worktree --allow-unmerged`
  *   (NEVER `git worktree remove --force`), quarantining blocked slots as `quarantined_blocked`.
  */
@@ -376,6 +374,45 @@ export function defaultDiskProbe(targetPath) {
 }
 
 /**
+ * A slot needs space for the checkout and the engine. A healthy sample is
+ * never a grant. docker_dev.py retains its independent check before writing.
+ */
+export async function managedDiskProbe(mainRepo, projectRoot, execCommand = defaultExecCommand, hostProbe = defaultDiskProbe) {
+  const unknown = () => new SlotPoolError("DISK_PROBE_UNKNOWN", "Brak wiarygodnego pomiaru miejsca dla silnika.");
+  const result = await execCommand("python3", ["-B", "scripts/docker_storage_inventory.py", "--engine-capacity"],
+    { cwd: mainRepo, timeoutMs: 30_000 });
+  if (result?.exitCode !== 0 || result.stdoutTruncated || typeof result.stdout !== "string" ||
+      result.stdout.length > 4096) throw unknown();
+  let report;
+  try {
+    report = JSON.parse(result.stdout);
+  } catch {
+    throw unknown();
+  }
+  if (report?.schema !== "fullmag.engine-capacity.v1" || report.authorizes_writes !== false ||
+      typeof report.store_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(report.store_sha256)) throw unknown();
+  const host = await hostProbe(projectRoot);
+  if (!Number.isSafeInteger(host?.freeBytes) || host.freeBytes < 0 ||
+      !Number.isFinite(host.usedPct) || host.usedPct < 0 || host.usedPct > 100) throw unknown();
+  const graph = report.graph;
+  // A Docker VM is measured inside the launcher, never by starting a probe
+  // container or executing commands in a slot running a benchmark.
+  if (report.engine === "docker" && graph === "deferred-to-launcher") return host;
+  if (report.engine !== "podman" || graph?.quality !== "observed" || graph.scope !== "podman-graph-filesystem" ||
+      graph.additive !== false || graph.authorizes_writes !== false || graph.store_sha256 !== report.store_sha256 ||
+      ![graph.available_bytes, graph.capacity_bytes, graph.available_inodes, report.minimum_bytes,
+        report.minimum_inodes].every((v) => Number.isSafeInteger(v) && v >= 0) ||
+      graph.capacity_bytes === 0 || graph.available_bytes > graph.capacity_bytes ||
+      report.minimum_bytes < 32 * 1024 ** 3 || report.minimum_inodes < 256) throw unknown();
+  return {
+    freeBytes: Math.min(host.freeBytes, graph.available_bytes),
+    usedPct: Math.max(host.usedPct, Math.ceil(100 * (1 - graph.available_bytes / graph.capacity_bytes))),
+    engineShortBytes: Math.max(0, report.minimum_bytes - graph.available_bytes),
+    engineShortInodes: Math.max(0, report.minimum_inodes - graph.available_inodes),
+  };
+}
+
+/**
  * Default asynchronous subprocess runner without shell interpolation.
  *
  * @param {string} bin
@@ -573,7 +610,8 @@ export class SlotPoolManager {
     this.containerLogTailer =
       typeof options.containerLogTailer === "function" ? options.containerLogTailer : null;
     this.diskProbe =
-      typeof options.diskProbe === "function" ? options.diskProbe : () => defaultDiskProbe(this.projectRoot);
+      typeof options.diskProbe === "function" ? options.diskProbe
+        : () => managedDiskProbe(this.mainRepo, this.projectRoot, this.execCommand);
     this.checkReadiness =
       typeof options.checkReadiness === "function"
         ? options.checkReadiness
@@ -818,7 +856,10 @@ export class SlotPoolManager {
     // Serialize slot selection & disk preflight so concurrent acquireSlot calls never race on the same slot,
     // while releasing the lock before running long `docker_dev.py up` builds.
     const reservation = await this.#withAllocationLock(async () => {
+      // Even forced rebuilds need capacity before closing a known-good slot.
+      let diskAfterPreflight;
       if (forceRebuild) {
+        diskAfterPreflight = await this.#ensureDiskHeadroomBeforePreparing();
         const matchingWarm = this.#slots.filter(
           (slot) => slot.state === "warm_idle" && slot.currentCommitSha === rawSha,
         );
@@ -879,6 +920,7 @@ export class SlotPoolManager {
           }
 
           // needsUi === true && (!candidate.frontendReady || !probe.frontendHttpOk) -> PROMOTING_FRONTEND
+          await this.#ensureDiskHeadroomBeforePreparing();
           candidate.idleSinceMs = null;
           await this.#transitionSlot(candidate, {
             state: "promoting_frontend",
@@ -891,7 +933,7 @@ export class SlotPoolManager {
       }
 
       // Need EMPTY -> PREPARING: always run disk preflight (< 20 GiB or >= 90%) first.
-      const diskAfterPreflight = await this.#ensureDiskHeadroomBeforePreparing();
+      diskAfterPreflight ??= await this.#ensureDiskHeadroomBeforePreparing();
 
       let targetSlot = this.#slots.find((slot) => slot.state === "empty") ?? null;
       if (!targetSlot) {
@@ -967,7 +1009,7 @@ export class SlotPoolManager {
 
   /**
    * Releases a leased slot through `RESETTING -> WARM_IDLE` (or `RESETTING -> EVICTING` if dirty,
-   * unhealthy, under disk pressure, or `forceEvict` is requested).
+   * unhealthy, or `forceEvict` is requested).
    *
    * @param {{
    *   slotId: string;
@@ -1119,10 +1161,6 @@ export class SlotPoolManager {
     try {
       const disk = await this.diskProbe();
       freeDiskBytes = disk.freeBytes;
-      if (this.#isDiskUnderPressure(disk)) {
-        slot.freeDiskBytes = freeDiskBytes;
-        return this.#evictSlotInternal(slot, "disk_pressure_after_attempt");
-      }
     } catch {
       // Keep previous disk telemetry if best-effort post-run probe fails.
     }
@@ -1531,37 +1569,26 @@ export class SlotPoolManager {
   }
 
   async #ensureDiskHeadroomBeforePreparing() {
-    const initial = await this.diskProbe();
-    this.#updateKnownFreeDiskBytes(initial.freeBytes);
-    if (!this.#isDiskUnderPressure(initial)) {
-      return initial;
+    const disk = await this.diskProbe();
+    if (!Number.isSafeInteger(disk?.freeBytes) || disk.freeBytes < 0 ||
+        !Number.isFinite(disk?.usedPct) || disk.usedPct < 0 || disk.usedPct > 100) {
+      throw new SlotPoolError("DISK_PROBE_UNKNOWN", "Brak wiarygodnego pomiaru wolnego miejsca.");
     }
-
-    const warmSlots = this.#slots
-      .filter((slot) => slot.state === "warm_idle")
-      .sort((a, b) => a.lastUsedSeq - b.lastUsedSeq);
-    for (const slot of warmSlots) {
-      await this.#evictSlotInternal(slot, "disk_pressure_preflight");
-    }
-
-    await this.execCommand(
-      "python3",
-      ["-B", "scripts/worktree_lifecycle.py", "trim-cache", "--repo-root", this.mainRepo, "--apply"],
-      { cwd: this.mainRepo },
-    );
-
-    const afterReclaim = await this.diskProbe();
-    this.#updateKnownFreeDiskBytes(afterReclaim.freeBytes);
-    if (this.#isDiskUnderPressure(afterReclaim)) {
-      const freeGib = (afterReclaim.freeBytes / 1024 ** 3).toFixed(2);
-      const minGib = (this.minFreeBytes / 1024 ** 3).toFixed(2);
+    this.#updateKnownFreeDiskBytes(disk.freeBytes);
+    if (disk.engineShortBytes > 0 || disk.engineShortInodes > 0) {
       throw new SlotPoolError(
         "DISK_PRESSURE_ABORT",
-        `Zbyt mało wolnego miejsca na dysku po zwolnieniu slotów WARM_IDLE i trim-cache: ${freeGib} GiB wolne (wymagane >= ${minGib} GiB), zajętość ${afterReclaim.usedPct}% (limit < ${this.maxUsedPct}%).`,
+        `W magazynie Podmana brakuje ${disk.engineShortBytes} B i ${disk.engineShortInodes} inode do minimum.`,
       );
     }
-
-    return afterReclaim;
+    if (this.#isDiskUnderPressure(disk)) {
+      const missing = Math.max(0, this.minFreeBytes - disk.freeBytes);
+      throw new SlotPoolError(
+        "DISK_PRESSURE_ABORT",
+        `Wymagany ponowny przydział miejsca. Brakuje ${missing} B do minimum ${this.minFreeBytes} B, zajętość ${disk.usedPct}% (limit < ${this.maxUsedPct}%).`,
+      );
+    }
+    return disk;
   }
 
   async #evictSlotInternal(slot, reason) {
@@ -1590,7 +1617,6 @@ export class SlotPoolManager {
           `fullmagvalid-${slot.slotId}`,
           "--remove-worktree",
           "--allow-unmerged",
-          "--remove-retired-control-volume",
         ],
         { cwd: this.mainRepo },
       );

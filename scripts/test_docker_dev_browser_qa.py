@@ -658,6 +658,106 @@ def _mock_browser_qa_reconciliation(qa, case):
 
 
 class DockerDevBrowserQaContractTests(unittest.TestCase):
+    def test_podman_browser_proves_expanded_drops_in_both_engine_views(self):
+        from unittest.mock import Mock
+        qa = self.qa
+        caps = "CHOWN DAC_OVERRIDE FOWNER FSETID KILL NET_BIND_SERVICE SETFCAP SETGID SETPCAP SETUID SYS_CHROOT".split()
+        host = dict(CapDrop=caps, CapAdd=[], SecurityOpt=["no-new-privileges"], Privileged=False, ReadonlyRootfs=True)
+        doc = dict(Id="d"*64, Image="sha256:"+"e"*64, HostConfig=host, State=dict(Running=False, ExitCode=1))
+        peer = dict(Id=doc["Id"], Image="e"*64, EffectiveCaps=None, BoundingCaps=None, State=doc["State"],
+                    HostConfig=dict(host, CapDrop=["CAP_"+k for k in caps]), Mounts=[])
+        engine = Mock(engine="podman")
+        with patch.object(qa.inventory, "current_engine", return_value=engine), patch.object(
+                qa.inventory, "native_helper", return_value=peer):
+            self.assertEqual(qa._browser_privileges(doc), peer)
+            for key, value in (("EffectiveCaps", ["CAP_KILL"]), ("BoundingCaps", ["CAP_SYS_ADMIN"]),
+                               ("Id", "a"*64), ("Image", "f"*64), ("State", {"Running": True, "ExitCode": 1})):
+                with self.subTest(field=key), self.assertRaises(qa.ControlOutcomeUnknown):
+                    qa._browser_privileges(doc, dict(peer, **{key: value}))
+            for key, value in (("CapAdd", ["KILL"]), ("CapDrop", caps[1:]), ("SecurityOpt", []),
+                               ("Privileged", True), ("ReadonlyRootfs", False)):
+                with self.subTest(field=key), self.assertRaises(qa.ControlOutcomeUnknown):
+                    qa._browser_privileges(dict(doc, HostConfig=dict(host, **{key: value})), peer)
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._browser_privileges(doc, {k:v for k,v in peer.items() if k != "BoundingCaps"})
+        with patch.object(qa.inventory, "current_engine", return_value=None):
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._browser_privileges(doc)
+
+    def test_only_podman_can_render_an_absent_image_entrypoint_as_an_empty_list(self):
+        same = self.qa._same_browser_entrypoint
+        self.assertTrue(same(None, [], podman=True))
+        self.assertTrue(same(["node"], ["node"], podman=True))
+        self.assertFalse(same(None, [], podman=False))
+        for value in (["sh"], [""], "", False, {}):
+            self.assertFalse(same(None, value, podman=True))
+        self.assertFalse(same(["node"], [], podman=True))
+
+    def test_auto_removed_podman_lease_requires_exact_terminal_and_both_absences(self):
+        from unittest.mock import Mock
+        import docker_volume_activation_reconcile as activation
+        qa = self.qa
+        control = Mock()
+        helper = "1" * 64
+        root = "browser-qa/attempts/" + "a" * 32
+        payload = b"terminal"
+        with patch.object(qa.inventory, "current_engine", return_value=Mock(engine="podman")), patch.object(
+                activation, "_wait_for_helper_exit", side_effect=AssertionError("wait races --rm")), patch.object(
+                activation, "_probe_helper_absence") as absent:
+            control.read_bytes.return_value = payload
+            absent.side_effect = ("id", "name")
+            qa._confirm_browser_lease_exit(control, helper, root, payload)
+            control.read_bytes.assert_called_once_with(root + "/terminal.json")
+            self.assertEqual([c.args[0] for c in absent.call_args_list], [helper, "fullmag-control-" + "a"*32])
+            absent.side_effect = ("id", None)
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._confirm_browser_lease_exit(control, helper, root, payload)
+            absent.side_effect = ("id", "name")
+            control.read_bytes.return_value = b"changed"
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._confirm_browser_lease_exit(control, helper, root, payload)
+
+    def test_browser_recovery_rechecks_captured_output_instead_of_reporting_loss(self):
+        qa = self.qa
+        root = "browser-qa/attempts/" + "a"*32
+        raw = qa.canonical({"schema": "fullmag.docker-dev-browser-qa-runner-output.v1", "exit_code": 1,
+                            "stdout": "partial", "stderr_tail": "failed"}) + b"\n"
+        digest = hashlib.sha256(raw).hexdigest()
+        receipt = {"retained_control_sha256": {root+"/runner-output.json":digest}}
+        self.assertEqual(qa._captured_runner(receipt, root, raw, 1), digest)
+        for data, code in ((raw+b"x", 1), (raw, 0), (None, 1)):
+            with self.assertRaises(qa.BuildControlError):
+                qa._captured_runner(receipt, root, data, code)
+        self.assertIsNone(qa._captured_runner({}, root, None, 1))
+        with self.assertRaises(qa.BuildControlError):
+            qa._captured_runner({}, root, raw, 1)
+
+    def test_podman_browser_uses_native_subpaths_only_with_an_identical_compatibility_mount(self):
+        import docker_engine_inventory as inventory
+        from unittest.mock import Mock
+        qa = self.qa
+        binding = Mock(engine="podman")
+        identifier = "b" * 64
+        volume = dict(Mountpoint="/store/v/_data")
+        control = SimpleNamespace(volume="v")
+        mount = dict(Type="volume", Name="v", Destination="/state/development",
+                     Source=volume["Mountpoint"], Driver="local", RW=False)
+        doc = dict(Id=identifier, HostConfig={}, Mounts=[mount])
+        expected = {"/state/development": ("private/frontend", True)}
+        native = dict(Id=identifier, Mounts=[dict(mount, SubPath="private/frontend")])
+        with patch.object(inventory, "current_engine", return_value=binding), patch.object(
+                inventory, "native_helper", return_value=native) as observe:
+            qa._validate_group_volume_mounts(doc, control, volume, expected)
+            observe.assert_called_once_with(binding, identifier)
+            for changed in (dict(SubPath="private/backend"), dict(SubPath=""), dict(RW=True),
+                            dict(Name="other"), dict(Source="/elsewhere"), dict(Destination="/other")):
+                native["Mounts"] = [dict({**mount, "SubPath": "private/frontend"}, **changed)]
+                with self.subTest(changed=changed), self.assertRaises(qa.BuildControlError):
+                    qa._validate_group_volume_mounts(doc, control, volume, expected)
+            native.update(Id="a" * 64, Mounts=[dict(mount, SubPath="private/frontend")])
+            with self.assertRaises(qa.BuildControlError):
+                qa._validate_group_volume_mounts(doc, control, volume, expected)
+
     def test_magnetic_textures_require_real_live_and_replay_observations(self):
         qa = _load_qa_module()
         zarr = "/opt/fullmag/script-output/magnetic_textures/two_cores.zarr"
@@ -2593,10 +2693,32 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
                 self.assertFalse(qa._source_mount_matches_selected(wire, foreign))
                 self.assertFalse(qa._source_mount_matches_selected(wire, expected.parent))
 
+    def test_lost_evidence_write_keeps_browser_helper_pending(self):
+        qa = self.qa
+        operation = {"root": "browser-qa/attempts/" + "a"*32,
+                     "receipt": {"attempt": "a"*32}, "daemon_pending":False}
+        records = {}
+        control = SimpleNamespace(
+            project="fullmag-worktree-fixture", write=lambda path,value: records.update({path:value}),
+            read_bytes=lambda path: b"{}" if path.endswith("/runner-output.json")
+            else qa.canonical(records[path])+b"\n")
+        with patch.object(qa, "_probe_public_loopback", return_value={"state":"passed"}), \
+                patch.object(qa, "docker_capture", return_value=SimpleNamespace(
+                    returncode=0, stdout=b"{}", stderr=b"")), \
+                patch.object(qa, "_inspect") as inspect, patch.object(qa, "_remove_helper") as remove, \
+                self.assertRaisesRegex(qa.ControlOutcomeUnknown, "readback"):
+            qa._run(operation, control, {"services":{"browser-qa":{"command":["node"]}}},
+                    {"project_name":control.project}, ROOT, "frontend-volume", "sha256:"+"c"*64,
+                    "http://127.0.0.1:3242", "http://frontend:8080", 180)
+        self.assertTrue(operation["daemon_pending"])
+        inspect.assert_not_called()
+        remove.assert_not_called()
+
     def test_runner_output_survives_failed_helper_identity_validation_without_parsing(self):
         qa = self.qa
         writes = []
         control = SimpleNamespace(project="fullmag-worktree-fixture",
+                                  read_bytes=lambda path: qa.canonical(dict(writes)[path]) + b"\n",
                                   write=lambda path, value: writes.append((path, deepcopy(value))))
         operation = {"root": "browser-qa/attempts/" + "a" * 32,
                      "receipt": {"attempt": "a" * 32}, "daemon_pending": False}
@@ -2614,6 +2736,9 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0]["stdout"], result.stdout.decode())
         self.assertEqual(saved[0]["exit_code"], 1)
+        path = operation["root"] + "/runner-output.json"
+        self.assertEqual(operation["receipt"]["retained_control_sha256"][path],
+                         hashlib.sha256(control.read_bytes(path)).hexdigest())
         parse.assert_not_called()
         self.assertTrue(operation["daemon_pending"])
         self.assertEqual([call.args[0] for call in daemon.call_args_list], ["compose"])
@@ -3468,6 +3593,9 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
             def write(self, path, value):
                 writes.append((path, deepcopy(value)))
 
+            def read_bytes(self, path):
+                return qa.canonical(dict(writes)[path]) + b"\n"
+
         browser_id = "sha256:" + "b" * 64
         browser_command = ["node", "browser-qa.mjs"]
         observed = {"Id": browser_id, "Config": {"Cmd": browser_command}}
@@ -3514,6 +3642,10 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
         self.assertEqual(operation["receipt"]["browser_container_id"], browser_id)
         self.assertEqual(operation["receipt"]["state"], "failed-confirmed")
         self.assertEqual(operation["receipt"]["error"], "invalid canvas evidence")
+        for name in ("runner-output.json", "result.json", "compose.json", "public-loopback-probe.json"):
+            path = operation["root"] + "/" + name
+            self.assertEqual(operation["receipt"]["retained_control_sha256"][path],
+                             hashlib.sha256(FakeControl().read_bytes(path)).hexdigest())
         self.assertEqual([call[:2] for call in daemon_calls if call[0] in {"rm", "inspect"}], [("rm", browser_id), ("inspect", browser_id)])
         self.assertTrue(any(path.endswith("/result.json") for path, _value in writes))
         receipts = [value for path, value in writes if path.endswith("/receipt.json")]
@@ -5306,6 +5438,31 @@ process.stdout.write(JSON.stringify(r.studyStagePreparedGridSummary(JSON.parse(p
             parse(original, None)
 
 
+    def test_fdm_grid_resume_checks_result_pins_before_using_a_new_receipt(self):
+        qa = self.qa
+        control, attempt, identity, current, sources = self.fdm_grid_resume_parent_documents(qa)
+        root = f"browser-qa/attempts/{attempt}/"
+        parent = json.loads(control.documents[root+"receipt.json"])
+        parent["retained_control_sha256"] = {
+            root+name: hashlib.sha256(control.documents[root+name]).hexdigest()
+            for name in ("runner-output.json", "result.json")
+        }
+        for name in ("receipt.json", "terminal.json"):
+            control.documents[root+name] = qa.canonical(parent)+b"\n"
+        def resume():
+            return qa._load_fdm_grid_resume_evidence(
+                control, attempt, selected=ROOT, current=current, identity=identity,
+                frontend_id="frontend-1", frontend_volume="frontend-state",
+                public_url="http://127.0.0.1:3242", browser_url="http://frontend:8080",
+                expected_sources=sources)
+        resume()
+        for name in ("runner-output.json", "result.json"):
+            original = control.documents[root+name]
+            control.documents[root+name] += b" "
+            with self.subTest(name=name), self.assertRaisesRegex(qa.BuildControlError, "retained"):
+                resume()
+            control.documents[root+name] = original
+
     def test_fdm_grid_resume_requires_one_pinned_failed_no_solve_parent_and_consumes_it_once(self):
         qa = self.qa
         control, attempt, identity, current, sources = self.fdm_grid_resume_parent_documents(qa)
@@ -5993,6 +6150,14 @@ class TerminalFooterSampleClockTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.qa._validate_terminal_footer_sample_step(self.sample(label), "0")
 
+    def test_reload_without_query_skips_strict_parser_on_older_guest_python(self):
+        with patch.object(self.qa, "parse_qs", side_effect=ValueError("empty query")) as parse:
+            self.assertTrue(self.qa._session_reload_target("/session/s~ring/script", "s", "r"))
+            parse.assert_not_called()
+            self.assertFalse(self.qa._session_reload_target("/session/s~ring/script?", "s", "r"))
+            self.assertFalse(self.qa._session_reload_target("/session/s~ring/script?malformed", "s", "r"))
+            parse.assert_called_once()
+
     def test_reload_binds_the_complete_workspace_address_to_the_observed_session_and_run(self):
         qa = self.qa
         origin = "http://127.0.0.1:3242"
@@ -6065,11 +6230,35 @@ class MagneticReviewPreparationTests(unittest.TestCase):
         path.chmod(0o640)
         return path, value
 
+    def read_config(self, path, *, gid=None):
+        # The managed QA image runs as a reserved service group. Model only
+        # the caller's host group. Exercise real open, mode, owner and data checks.
+        qa = self.qa
+        if gid is None and path.stat().st_gid not in (0, 65532):
+            return qa._read_magnetic_review_config(path)
+        import stat
+        fstat = qa.os.fstat
+
+        def host_group(fd):
+            fields = list(fstat(fd))
+            fields[stat.ST_GID] = 1000 if gid is None else gid
+            return qa.os.stat_result(fields)
+
+        with patch.object(qa.os, "fstat", side_effect=host_group):
+            return qa._read_magnetic_review_config(path)
+
+    def test_reserved_host_groups_are_never_admitted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.config(directory)
+            for gid in (0, 65532):
+                with self.subTest(gid=gid), self.assertRaises(self.qa.BuildControlError):
+                    self.read_config(path, gid=gid)
+
     def test_private_config_and_no_identity_in_compose_environment(self):
         qa = self.qa
         with tempfile.TemporaryDirectory() as directory:
             path, value = self.config(directory)
-            config = qa._read_magnetic_review_config(path)
+            config = self.read_config(path)
             self.assertEqual(config["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
             self.assertNotIn(value["scope"], json.dumps(config["identity_hashes"]))
             identity = {"project_name": "fullmag-worktree-test", "project_id": "fullmag",
@@ -6087,7 +6276,7 @@ class MagneticReviewPreparationTests(unittest.TestCase):
             self.assertEqual(service["logging"]["driver"], "none")
             path.chmod(0o644)
             with self.assertRaises(qa.BuildControlError):
-                qa._read_magnetic_review_config(path)
+                self.read_config(path)
 
     def test_bad_scope_slot_symlink_and_other_scenarios_fail_closed(self):
         qa = self.qa
@@ -6101,7 +6290,7 @@ class MagneticReviewPreparationTests(unittest.TestCase):
                            {"baseline_session_id": "slot-1"}, {"extra": "secret"}):
                 path.write_text(json.dumps({**value, **change}))
                 with self.assertRaises(qa.BuildControlError):
-                    qa._read_magnetic_review_config(path)
+                    self.read_config(path)
         qa._review_mode_exclusive()
         for change in ({"canvas_only": False}, {"magnetic_object_id": "x"}, {"study_stage_rerun": "study"},
                        {"saved_playback_item_id": "1"}, {"woodpile": True}):
@@ -6112,7 +6301,7 @@ class MagneticReviewPreparationTests(unittest.TestCase):
         qa = self.qa
         with tempfile.TemporaryDirectory() as directory:
             path, _ = self.config(directory)
-            config = qa._read_magnetic_review_config(path)
+            config = self.read_config(path)
             payload = {"schema": qa.MAGNETIC_REVIEW_SCHEMA, "state": "passed", "scenario": "magnetic-review-prepare",
                        "public_url": "http://127.0.0.1:3197", "probe_url": "http://frontend:8080",
                        "config_sha256": config["sha256"], **config["identity_hashes"],

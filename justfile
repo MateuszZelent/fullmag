@@ -361,6 +361,9 @@ docker-dev-recreate-native-terminal attempt config_sha256 source_root stop_attem
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" recreate-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --fresh-state --native-terminal-stop {{quote(stop_attempt)}} --native-terminal-stop-sha256 {{quote(stop_sha256)}}
 
 # Recreate the pinned group and restore the exact capture from the stop receipt.
+docker-dev-continue-terminal attempt config_sha256 source_root recreation_attempt recreation_sha256 failed_start_sha256 port="3197":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" recreate-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --completed-recreation-attempt {{quote(recreation_attempt)}} --completed-recreation-sha256 {{quote(recreation_sha256)}} --failed-terminal-start-sha256 {{quote(failed_start_sha256)}}
+
 docker-dev-restore-terminal attempt config_sha256 source_root stop_attempt port="3197":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" recreate-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --terminal-observation-stop {{quote(stop_attempt)}}
 
@@ -688,18 +691,23 @@ worktree-finish task_id owner purpose state="completed" retirement_resume="" cle
 worktree-cleanup-ephemera dry_run="false":
     @{{storage_python}} "{{repo_root}}/scripts/fullmag_storage.py" cleanup-ephemera --repo-root "{{repo_root}}"{{if dry_run == "true" { " --dry-run" } else { "" } }}
 
-# One-command worktree closeout: stop/rm this worktree's Compose containers,
-# retire private Docker volumes & worktree image tags, and clean host ephemera.
+# Close the integrated, drained worktree. Verify service IDs and preserve control and ledger.
 worktree-close task_id owner purpose remove_worktree="false":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" close --repo-root "{{repo_root}}" --task-id {{quote(task_id)}} --owner {{quote(owner)}} --purpose {{quote(purpose)}}{{if remove_worktree == "true" { " --remove-worktree" } else { "" } }}
 
-# Safe audit (default dry-run) or cleanup (apply="true") of merged clean
-# worktrees and orphaned fullmag-worktree-* containers/volumes/images/ephemera.
+# Inventory only. Unqualified targets block apply and require targeted close.
 worktree-gc apply="false":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" gc --repo-root "{{repo_root}}"{{if apply == "true" { " --apply" } else { "" } }}
 
-# Safe audit (default dry-run) or Fullmag-scoped trim (apply="true") of old
-# unused fullmag/development-*:inputs-* tags and BuildKit cache cap.
+# Read volume metadata via attested services or inspect image and service sizes with deep layers.
+docker-storage-inventory mode="fast" scope="packages":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_storage_inventory.py" --mode {{quote(mode)}} --scope {{quote(scope)}}
+
+# Explicitly re-read the payload of one selected group's current DEV package.
+docker-package-metrics project:
+    @{{storage_python}} "{{repo_root}}/scripts/docker_storage_inventory.py" --measure-project {{quote(project)}}
+
+# Inventory old image tags. Shared builders and unverified tags are retained.
 docker-cache-trim apply="false" keep_images="2" keep_buildkit="25GB":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" trim-cache --repo-root "{{repo_root}}" --keep-images {{quote(keep_images)}} --keep-buildkit {{quote(keep_buildkit)}}{{if apply == "true" { " --apply" } else { "" } }}
 
@@ -7998,6 +8006,10 @@ docker-dev-cancel-preclaim source_root backend_container_id image_id candidate_b
 # Explicit maintenance outside startup, bound to the successful DEV receipt.
 docker-dev-maintain-cache attempt config_sha256 source_root:
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" maintain-cache --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}}
+
+# Measure a private copy without publishing a package or changing the running API.
+docker-package-trial attempt config_sha256 source_root profile="baseline-v1":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" measure-package --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --profile {{quote(profile)}}
 
 # Prepare one frozen junction-refinement input through the public CLI; no Submit or Solve.
 docker-dev-gsg-mesh-prepare source_root attempt config_sha256 level:
