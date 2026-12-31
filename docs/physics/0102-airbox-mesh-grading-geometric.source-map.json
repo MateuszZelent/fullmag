@@ -262,6 +262,41 @@
   ],
   "sources": [
     {
+      "id": "air-interface-target",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py",
+      "symbol": "_component_interface_size_targets",
+      "responsibility": "Resolve the interface target separately for each body.",
+      "evidence_status": "source"
+    },
+    {
+      "id": "air-interface-regression",
+      "path": "packages/fullmag-py/tests/test_meshing.py",
+      "symbol": "test_growth_rate_warns_only_when_no_air_cell_can_grow",
+      "responsibility": "Compare nodes and cell connectivity with an explicit air minimum.",
+      "evidence_status": "source"
+    },
+    {
+      "id": "air-grading-cache",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "_air_grading_cache_contract",
+      "responsibility": "Reject earlier mesh cache keys for implicit air grading.",
+      "evidence_status": "source"
+    },
+    {
+      "id": "air-grading-binding",
+      "path": "crates/fullmag-api/src/live_geometry_mesh_build.rs",
+      "symbol": "mesh_input_sha256",
+      "responsibility": "Reject earlier geometry mesh bindings with the same rule.",
+      "evidence_status": "source"
+    },
+    {
+      "id": "air-grading-stl",
+      "path": "packages/fullmag-py/tests/test_stl_coordinate_conditioning.py",
+      "symbol": "test_air_grading_uses_the_study_target_in_stl_work_coordinates",
+      "responsibility": "Check the body target in both STL coordinate systems.",
+      "evidence_status": "source"
+    },
+    {
       "id": "study-default-body-clamp",
       "path": "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py",
       "symbol": "_study_default_body_clamp_fields",

@@ -577,6 +577,7 @@ def generate_box_mesh(
             emit_progress("Gmsh: adding airbox domain")
             airbox_field = _add_airbox_and_fragment(
                 gmsh, [(3, 1)], resolved_scaled, hmax * SCALE,
+                geometry_name=geometry_name, mesh_options=opts, hscale=SCALE,
             )
             if airbox_field is not None:
                 airbox_field_ids.append(airbox_field)
@@ -640,6 +641,7 @@ def generate_cylinder_mesh(
             emit_progress("Gmsh: adding airbox domain")
             airbox_field = _add_airbox_and_fragment(
                 gmsh, [(3, 1)], resolved_scaled, hmax * SCALE,
+                geometry_name=geometry_name, mesh_options=opts, hscale=SCALE,
             )
             if airbox_field is not None:
                 airbox_field_ids.append(airbox_field)
@@ -781,6 +783,7 @@ def _generate_csg_mesh(
             emit_progress("Gmsh: adding airbox domain")
             airbox_field = _add_airbox_and_fragment(
                 gmsh, mag_tags, airbox_scaled, hmax * SCALE,
+                geometry_name=geometry.geometry_name, mesh_options=opts, hscale=SCALE,
             )
             if airbox_field is not None:
                 airbox_field_ids.append(airbox_field)
@@ -1213,7 +1216,11 @@ def _mesh_cad_file(
         if has_airbox:
             emit_progress("Gmsh: adding airbox domain")
             volumes = gmsh.model.getEntities(dim=3)
-            airbox_field = _add_airbox_and_fragment(gmsh, volumes, airbox, hmax)
+            airbox_field = _add_airbox_and_fragment(
+                gmsh, volumes, airbox, hmax,
+                geometry_name=geometry_name, mesh_options=opts,
+                hscale=_source_hmax_from_scale(1.0, scale_xyz),
+            )
             if airbox_field is not None:
                 airbox_field_ids.append(airbox_field)
             owner_volumes = _physical_group_volume_tags(gmsh, 1)
@@ -1379,6 +1386,8 @@ def _mesh_stl_surface_once(
                 gmsh,body_vols,body_surfs,airbox,hmax,
                 component_volume_groups={geometry_name or path.stem:body_vols},
                 component_surface_groups={geometry_name or path.stem:body_surfs},
+                mesh_options=stl_opts if airbox.minimum_element_size is None else None,
+                hscale=_source_hmax_from_scale(1.0, scale_xyz),
                 shell_topology=shell_topology,
             )
             if airbox_field is not None:
@@ -1661,6 +1670,7 @@ def _generate_shared_domain_mesh_from_components_once(
                 component_volume_groups=component_volume_tags,
                 component_surface_groups=component_surface_tags,
                 mesh_options=shared_stl_opts,
+                hscale=coordinate_scale,
                 shell_topology=shell_topology,
             )
             if airbox_field is not None:

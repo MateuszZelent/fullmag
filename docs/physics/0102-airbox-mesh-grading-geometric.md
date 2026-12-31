@@ -1,7 +1,7 @@
 # Airbox mesh grading
 
 - Status: geometric/legacy field generation implemented; scoped exact-layer candidate implemented; full 0105 production and managed-runtime evidence **NOT VERIFIED**
-- Last updated: 2026-10-15
+- Last updated: 2026-12-29
 - Governing ADR: `docs/adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md`
 
 (airbox-grading-problem-statement)=
@@ -267,6 +267,20 @@ edges, and covered area are checked before the chordal volume bound is used.
 `_resolve_airbox_boundary_transition_span` resolves object-to-boundary spans.
 `_study_default_body_clamp_fields` keeps bodies without a per-object recipe
 at the study target on the conformal and single-geometry OCC routes.
+
+For a generated OCC or component-aware STL air domain, an omitted air
+minimum starts the grading profile at the target size of each adjacent
+body. Use the study target for a body without an override. A smaller
+interface target still applies. Limit the start size to the outer air
+target. An explicit air minimum retains its previous effect. Automatic
+sizing and swept layers keep their own rules. A derived grading size
+must not become a lower bound for curvature or narrow-gap refinement.
+Keep the omitted value in the authored model.
+
+For a uniform body without extra refinements, compare the nodes and cells
+with an explicit air minimum equal to the body target. Vary only the growth
+rate between pairs. Reject cache entries and geometry mesh bindings
+that use the old implicit grading rule. Keep explicit air minima reusable.
 
 (airbox-grading-validation)=
 ## 10. Validation
@@ -567,6 +581,11 @@ production criteria, not claims about the current partial report.
 | Plane-projected graded descriptors | `packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py` | `_PLANE_PROJECTED_UPPER_KINDS` | allowlist consumed by the exact-plane cap and swept source-face route for graded Box/Cylinder/Sphere descriptors; unsupported exact-cap projections are rejected | FEM meshing | focused real-Gmsh graded checks passed; mesh runtime and density **NOT VERIFIED** |
 | Public CAD/air guard | `scripts/test_box_layered_airbox_mesh.py` | `_assert_public_box_planes` | requires CAD boundaries, exact magnetic `L+1`, nonempty intervals, no CAD-crossing tetrahedra, positive cells and incident exterior-air planes while allowing extra air levels | FEM meshing | interpreted Gmsh regression passed; runtime/0105 **NOT VERIFIED** |
 | Exact-layer airbox target resolution | `packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py` | `_resolve_box_airbox_layer_sizes` | derives interface and finite outer cap for the exact-layer Box/ring generator | FEM meshing | implemented |
+| Air interface target | `packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py` | `_component_interface_size_targets` | Resolve the interface target separately for each body. | FEM meshing | Source and mesh regression |
+| Air grading regression | `packages/fullmag-py/tests/test_meshing.py` | `test_growth_rate_warns_only_when_no_air_cell_can_grow` | Compare nodes and cell connectivity with an explicit air minimum. | FEM meshing | Source and mesh regression |
+| Air mesh cache | `packages/fullmag-py/src/fullmag/model/problem.py` | `_air_grading_cache_contract` | Reject earlier mesh cache keys for implicit air grading. | FEM meshing | Source |
+| Air mesh binding | `crates/fullmag-api/src/live_geometry_mesh_build.rs` | `mesh_input_sha256` | Reject earlier geometry mesh bindings with the same rule. | FEM meshing | Source |
+| STL scale regression | `packages/fullmag-py/tests/test_stl_coordinate_conditioning.py` | `test_air_grading_uses_the_study_target_in_stl_work_coordinates` | Check the body target in both STL coordinate systems. | FEM meshing | Source |
 | Study-default body clamp | `packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py` | `_study_default_body_clamp_fields` | adds `ComponentVolumeConstant` at the study $h_\max$ for bodies without a recipe or body field when the air policy raised the background size | FEM meshing | interpreted Gmsh regression passed; managed runtime **NOT VERIFIED** |
 | Body-target regression | `packages/fullmag-py/tests/test_shared_domain_body_hmax.py` | `SharedDomainBodyHmaxTests` | two spheres with `airbox_hmax` above the body target realize the body size and refine with it | FEM meshing | interpreted Gmsh regression passed |
 | Effective-target report | `packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py` | `_resolve_effective_shared_domain_targets` | reports resolved airbox intent, not yet the exact-layer generator's implicit cap | FEM meshing | report limitation |

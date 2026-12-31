@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/meshing/fem/airbox/grading.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "d35bd71a3e40e1f2f8415f96f6fbb2287740a06e"
   },
   "backend_matrix": [
     {
@@ -93,6 +93,36 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py",
       "symbol": "_add_airbox_grading_field",
       "responsibility": "Combines local distance grading and the airbox envelope."
+    },
+    {
+      "id": "air-start",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py",
+      "symbol": "_component_interface_size_targets",
+      "responsibility": "Combine each body size with the interface target."
+    },
+    {
+      "id": "air-policy",
+      "path": "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py",
+      "symbol": "_realize_fem_domain_mesh_asset_from_components_impl",
+      "responsibility": "Resolve body targets before the outer air size changes the background."
+    },
+    {
+      "id": "air-warning",
+      "path": "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py",
+      "symbol": "_warn_if_air_cannot_grow",
+      "responsibility": "Warn when the air profile starts at its outer size."
+    },
+    {
+      "id": "air-cache",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "_air_grading_cache_contract",
+      "responsibility": "Keep the old implicit air mesh out of the cache lookup."
+    },
+    {
+      "id": "air-cad",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_cad_fields.py",
+      "symbol": "_plans",
+      "responsibility": "Reject an explicit air minimum that conflicts with a local CAD target."
     }
   ],
   "public_api": {
@@ -102,20 +132,20 @@
         "type": "`float | None`",
         "default": "`None`",
         "si_unit": "$\\mathrm{m}$",
-        "validation": "positive",
-        "meaning": "size near bodies",
+        "validation": "positive, at most the maximum",
+        "meaning": "inner target, default from the adjacent body",
         "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
-        "problem_ir": "`mesh_workflow`"
+        "problem_ir": "`study_universe.airbox_hmin`"
       },
       {
         "python": "hmin",
         "type": "`float | None`",
         "default": "`None`",
         "si_unit": "$\\mathrm{m}$",
-        "validation": "positive",
-        "meaning": "size near bodies",
+        "validation": "positive, at most the maximum",
+        "meaning": "inner target, default from the adjacent body",
         "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
-        "problem_ir": "`mesh_workflow`"
+        "problem_ir": "`study_universe.airbox_hmin`"
       },
       {
         "python": "maximum_element_size",
@@ -125,7 +155,7 @@
         "validation": "positive",
         "meaning": "size far from bodies",
         "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
-        "problem_ir": "`mesh_workflow`"
+        "problem_ir": "`study_universe.airbox_hmax`"
       },
       {
         "python": "hmax",
@@ -135,37 +165,37 @@
         "validation": "positive",
         "meaning": "size far from bodies",
         "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
-        "problem_ir": "`mesh_workflow`"
+        "problem_ir": "`study_universe.airbox_hmax`"
       },
       {
         "python": "maximum_element_growth_rate",
         "type": "`float | None`",
         "default": "`None`",
         "si_unit": "$1$",
-        "validation": "positive",
-        "meaning": "maximum growth rate",
+        "validation": "finite, above 1 and at most 2.5",
+        "meaning": "growth control",
         "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
-        "problem_ir": "`mesh_workflow`"
+        "problem_ir": "`study_universe.airbox_growth_rate`"
       },
       {
         "python": "growth_rate",
         "type": "`float | None`",
         "default": "`None`",
         "si_unit": "$1$",
-        "validation": "positive",
-        "meaning": "maximum growth rate",
+        "validation": "finite, above 1 and at most 2.5",
+        "meaning": "growth control",
         "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
-        "problem_ir": "`mesh_workflow`"
+        "problem_ir": "`study_universe.airbox_growth_rate`"
       },
       {
         "python": "grading",
         "type": "`str | None`",
         "default": "`None`",
         "si_unit": "$1$",
-        "validation": "`\"geometric\"`, `\"linear\"`",
+        "validation": "`\"auto\"`, `\"geometric\"`, `\"linear\"`",
         "meaning": "grading type",
         "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
-        "problem_ir": "`mesh_workflow`"
+        "problem_ir": "`study_universe.airbox_grading`"
       }
     ]
   }

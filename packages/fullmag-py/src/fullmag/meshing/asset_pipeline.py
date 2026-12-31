@@ -2106,7 +2106,7 @@ def _warn_if_air_cannot_grow(
     airbox: AirboxOptions, hmax: float, options: MeshOptions, geometries: Sequence[Geometry]
 ) -> None:
     """Warn when the growth rate changes nothing: the air is at its outer size at every interface."""
-    from ._gmsh_occ import _component_interface_size_targets
+    from ._airbox_grading import _component_interface_size_targets
 
     # Without a maximum air size, Gmsh limits every element to hmax.
     outer = airbox.maximum_element_size or hmax
@@ -4525,6 +4525,27 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             planned_build_mode = "component_aware"
         if planned_build_mode in _AIRBOX_FEATURE_UNSUPPORTED_BUILD_MODES:
             require_no_airbox_feature_refinement(airbox, route=planned_build_mode)
+        if (
+            airbox is not None
+            and airbox.minimum_element_size is None
+            and not (mesh_workflow or {}).get("automatic")
+            and planned_build_mode in {
+                "conformal_occ",
+                "conformal_occ_multi_object_mixed",
+                "single_geometry_occ",
+                "component_aware",
+            }
+        ):
+            # Resolve the grading start before the air policy raises the background size.
+            # Do not impose a new lower bound on local refinement or on the body.
+            mesh_options = _dc_replace(
+                mesh_options,
+                _airbox_body_sizes=tuple(
+                    (name, float(target["hmax"]))
+                    for name, target in effective_per_object_targets.items()
+                    if target["hmax"] is not None
+                ),
+            )
         if planned_build_mode in {
             "conformal_occ",
             "conformal_occ_multi_object_mixed",
@@ -5398,6 +5419,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                         # refinement fields do not depend on recovered component tags.
                         # This preserves per-object hmax behavior (Box/Bounds thresholds)
                         # even when component-aware tagging fails.
+                        air_body_sizes = mesh_options._airbox_body_sizes
                         mesh_options = _mesh_options_from_runtime_metadata(
                             mesh_workflow,
                             geometries=geometries,
@@ -5454,6 +5476,16 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                         )
                         surface_path = Path(tmp_dir) / "shared_domain_surface.stl"
                         _export_surface_for_gmsh(combined_surface, surface_path)
+                        if air_body_sizes:
+                            # Several bodies are one unnamed surface here, which the mesher
+                            # names after the file. Start the air at the smallest body target.
+                            mesh_options = _dc_replace(
+                                mesh_options,
+                                _airbox_body_sizes=(
+                                    *air_body_sizes,
+                                    (surface_path.stem, min(size for _, size in air_body_sizes)),
+                                ),
+                            )
                         from .gmsh_bridge import generate_mesh_from_file
                         fallback_geometry_binding = (
                             {"geometry_name": geometries[0].geometry_name}
