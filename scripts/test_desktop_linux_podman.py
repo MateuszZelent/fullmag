@@ -353,6 +353,93 @@ class PodmanDesktopScriptsTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("requires --gui-diag", result.stderr)
 
+    def _installer(self):
+        payload = self.tmp / "payload"
+        for name in ("bin", "share", "web", ".fullmag/local"):
+            (payload / name).mkdir(parents=True)
+        (payload / "bin/fullmag-ui").write_bytes(b"ui")
+        (payload / "share/version.json").write_text('{"external_ui_required": false}')
+        (payload / "share/fullmag.desktop").write_text('Exec="__INSTALL_PREFIX__/bin/fullmag-ui"\n')
+        (payload / "web/index.html").write_text("page")
+        (payload / ".fullmag/local/web").symlink_to("../../web")
+        installer = payload / "install.sh"
+        shutil.copyfile(SCRIPTS_DIR / "install_podman_desktop.sh", installer)
+
+        def install(prefix):
+            return subprocess.run(
+                ["bash", installer], cwd=self.tmp, input=f"{prefix}\n",
+                capture_output=True, text=True, env=_clean_env(self.bin_dir, HOME=str(self.tmp)),
+            )
+        return install
+
+    def test_installer_refuses_existing_prefix_and_preserves_user_files(self):
+        install = self._installer()
+        data = self.tmp / "data"
+        data.mkdir()
+        (data / "notes").write_text("mine")
+        link = self.tmp / "link"
+        link.symlink_to(data)
+        for prefix in (data, link, Path("relative")):
+            result = install(prefix)
+            self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(data.iterdir()), [data / "notes"])
+        target = self.tmp / "local apps" / "Fullmag"
+        result = install(target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'"{target}/bin/fullmag-ui"', (target / "share/fullmag.desktop").read_text())
+        self.assertEqual((target / ".fullmag/local/web/index.html").read_text(), "page")
+        self.assertNotEqual(install(target).returncode, 0)
+        (target / ".fullmag/user.session").write_text("session")
+        (target / "web/index.html").write_text("customized")
+        (target / "bin").rename(data / "copy")
+        (target / "bin").symlink_to(data / "copy")
+        subprocess.run(["bash", target / "uninstall.sh"], cwd=self.tmp, check=True, capture_output=True)
+        self.assertEqual((target / "web/index.html").read_text(), "customized")
+        self.assertEqual((target / ".fullmag/user.session").read_text(), "session")
+        self.assertEqual((data / "copy/fullmag-ui").read_bytes(), b"ui")
+        self.assertTrue((target / "bin").is_symlink())
+        self.assertFalse((target / "share/version.json").exists())
+        self.assertFalse((target / ".fullmag/local/web").is_symlink())
+
+    def test_uninstaller_removes_only_a_matching_installation(self):
+        install = self._installer()
+        prefix = self.tmp / "clean"
+        self.assertEqual(install(prefix).returncode, 0)
+        other = self.tmp / "copy"
+        shutil.copytree(prefix, other, symlinks=True)
+        result = subprocess.run(["bash", other / "uninstall.sh"], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((other / "bin/fullmag-ui").exists())
+        subprocess.run(["bash", prefix / "uninstall.sh"], check=True, capture_output=True)
+        self.assertFalse(prefix.exists())
+
+    def test_installable_bundle_stages_cpu_runtime_and_marks_diagnostic_variants(self):
+        script = ENTRYPOINT_SCRIPTS[2]
+        for extra in ([], ["--ui-only"], ["--skip-frontend"], ["--skip-frontend", "--ui-only"]):
+            result = self._invoke(script, "--dry-run", *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("install_podman_desktop.sh", result.stdout)
+            self.assertIn("stage_release_runtime.py", result.stdout)
+            self.assertIn("--packs-only", result.stdout)
+            self.assertIn(f"external_ui_required={int(bool(extra))}", result.stdout)
+            self.assertNotIn('rm -rf "', result.stdout.split("install_podman_desktop.sh")[-1])
+
+    def test_only_the_local_reference_pack_is_staged_with_the_cli(self):
+        bundle = self.tmp / "bundle"
+        (bundle / "bin").mkdir(parents=True)
+        cli = bundle / "bin/fullmag"
+        cli.write_text("test binary")
+        subprocess.run(
+            ["python3", "-B", SCRIPTS_DIR / "ci/stage_release_runtime.py", bundle, "local-abc123", "--packs-only"],
+            env=_clean_env(self.bin_dir, DESKTOP_MPI="0"), check=True,
+        )
+        manifest = bundle / "runtimes/cpu-reference/manifest.json"
+        pack = json.loads(manifest.read_text())
+        self.assertEqual((manifest.parent / pack["worker"]).resolve(strict=True), cli)
+        self.assertEqual([(e["backend"], e["device"]) for e in pack["engines"]], [("fdm", "cpu")])
+        self.assertFalse((bundle / "readme.md").exists())
+        self.assertFalse((bundle / "examples").exists())
+
     def test_installer_script_dry_run_builds_three_named_bins_and_excludes_install_sh_from_tarball(self):
         out_dir = self.tmp / "out-installer"
         result = subprocess.run(

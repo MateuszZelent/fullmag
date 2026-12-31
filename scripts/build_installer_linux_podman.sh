@@ -18,16 +18,17 @@ requiring the `docker` CLI and without writing into `<repo>/target` or
 By default builds the three reference binaries (`fullmag`, `fullmag-api`,
 `fullmag-ui`) and Control Room static web export inside a read-only source
 mount + persistent Podman named volumes, exporting final artifacts to
-`--output-dir`. Note: this is a lightweight local Linux package (it does not
-embed a CPython runtime, `runtimes/cpu-reference/manifest.json`, or a GitHub
-Actions `release-manifest.json`; official release archives are produced by
-`.github/workflows/release.yml`).
+`--output-dir`. This local FDM CPU reference package requires a writable
+per-user directory, Python 3 for installation, and the system GTK/WebKit
+libraries. It omits bundled Python, native/GPU solvers and the official
+release manifest. Both partial variants require a running Control Room
+and FULLMAG_UI_URL when launching the desktop application.
 
 Options:
   --source-root <path>   Git checkout or worktree to package (default: repo containing this script)
   --output-dir <path>    Export directory outside repo (default: $XDG_CACHE_HOME/fullmag/desktop-podman/<slug>/installer)
-  --ui-only              Build and package only `fullmag-ui` (skip `fullmag` CLI and `fullmag-api`)
-  --skip-frontend        Skip building the Control Room static web export
+  --ui-only              Diagnostic build without CLI/API (requires FULLMAG_UI_URL)
+  --skip-frontend        Omit Control Room (requires FULLMAG_UI_URL)
   --skip-image-build     Use existing Podman image without building
   --rebuild-image        Force rebuilding the Podman builder image
   --dry-run              Print planned Podman commands and paths without executing them
@@ -99,7 +100,11 @@ podman_desktop_init_engine "$SOURCE_ROOT" "$DRY_RUN"
 
 podman_desktop_log "engine=${PODMAN_ENGINE_MODE}${PODMAN_ENGINE_URL:+ (${PODMAN_ENGINE_URL})}"
 podman_desktop_log "source_root=${SOURCE_ROOT} (mounted :ro)"
-podman_desktop_log "ui_only=${UI_ONLY} skip_frontend=${SKIP_FRONTEND}"
+EXTERNAL_UI_REQUIRED=$(( UI_ONLY || SKIP_FRONTEND ))
+podman_desktop_log "ui_only=${UI_ONLY} skip_frontend=${SKIP_FRONTEND} external_ui_required=${EXTERNAL_UI_REQUIRED}"
+if [[ "$EXTERNAL_UI_REQUIRED" == "1" ]]; then
+  podman_desktop_log "Diagnostic package only. Set FULLMAG_UI_URL to a running Control Room before launch."
+fi
 podman_desktop_log "image=${IMAGE_TAG} (stage=builder)"
 podman_desktop_log "output_dir=${OUTPUT_DIR}"
 
@@ -149,7 +154,8 @@ CONTAINER_SCRIPT+="$(cat <<EOF
 echo "=== Staging Linux portable bundle and makeself installer ==="
 STAGE_ROOT="\$(mktemp -d /tmp/fm-installer-stage.XXXXXX)"
 trap 'rm -rf "\${STAGE_ROOT}"' EXIT
-BUNDLE_NAME="fullmag-linux-x86_64-portable"
+ARCH="\$(uname -m)"
+BUNDLE_NAME="fullmag-linux-\${ARCH}-portable"
 BUNDLE_DIR="\${STAGE_ROOT}/\${BUNDLE_NAME}"
 mkdir -p "\${BUNDLE_DIR}/bin" "\${BUNDLE_DIR}/share/licenses" "\${BUNDLE_DIR}/.fullmag/local"
 
@@ -178,12 +184,16 @@ fi
 
 GIT_SHA="\${FULLMAG_INSTALLER_GIT_SHA:-unknown}"
 GIT_SHORT="\${FULLMAG_INSTALLER_GIT_SHORT:-dev}"
+if [[ "${UI_ONLY}" == "0" ]]; then
+  python3 -B scripts/ci/stage_release_runtime.py "\${BUNDLE_DIR}" "local-\${GIT_SHORT}" --packs-only
+fi
 BUILT_AT="\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 cat >"\${BUNDLE_DIR}/share/version.json" <<VJSON
 {
   "product": "fullmag",
   "artifact": "\${BUNDLE_NAME}",
   "builder": "podman",
+  "external_ui_required": $([[ "$EXTERNAL_UI_REQUIRED" == "1" ]] && echo true || echo false),
   "ui_only": $([[ "$UI_ONLY" == "1" ]] && echo true || echo false),
   "git_sha": "\${GIT_SHA}",
   "git_short": "\${GIT_SHORT}",
@@ -191,53 +201,23 @@ cat >"\${BUNDLE_DIR}/share/version.json" <<VJSON
 }
 VJSON
 
+if [[ "${EXTERNAL_UI_REQUIRED}" == "0" ]]; then
 cat >"\${BUNDLE_DIR}/share/fullmag.desktop" <<'DESKTOP'
 [Desktop Entry]
 Name=Fullmag
 Comment=Micromagnetic simulation environment
-Exec=__INSTALL_PREFIX__/bin/fullmag-ui
+Exec="__INSTALL_PREFIX__/bin/fullmag-ui"
 Icon=__INSTALL_PREFIX__/share/icons/fullmag.png
 Terminal=false
 Type=Application
 Categories=Science;Physics;Simulation;
 DESKTOP
-
-cat >"\${BUNDLE_DIR}/install.sh" <<'INSTALLER'
-#!/usr/bin/env bash
-set -euo pipefail
-
-DEFAULT_PREFIX="\${HOME}/.local/fullmag"
-read -r -p "Installation directory [\${DEFAULT_PREFIX}]: " PREFIX
-PREFIX="\${PREFIX:-\$DEFAULT_PREFIX}"
-mkdir -p "\${PREFIX}"
-
-for entry in bin web share .fullmag; do
-  if [[ -e "\${entry}" ]]; then
-    cp -a "\${entry}" "\${PREFIX}/"
-  fi
-done
-
-if [[ -f "\${PREFIX}/share/fullmag.desktop" ]]; then
-  sed -i "s|__INSTALL_PREFIX__|\${PREFIX}|g" "\${PREFIX}/share/fullmag.desktop"
 fi
 
-cat >"\${PREFIX}/uninstall.sh" <<UNEOF
-#!/usr/bin/env bash
-set -euo pipefail
-rm -rf "\${PREFIX}"
-echo "Removed \${PREFIX}"
-UNEOF
-chmod +x "\${PREFIX}/uninstall.sh"
-
-echo
-echo "Fullmag installed to \${PREFIX}"
-echo "Run:"
-echo "  \${PREFIX}/bin/fullmag-ui"
-INSTALLER
-chmod +x "\${BUNDLE_DIR}/install.sh"
+install -m 0755 scripts/install_podman_desktop.sh "\${BUNDLE_DIR}/install.sh"
 
 TARBALL_PATH="/out/\${BUNDLE_NAME}.tar.zst"
-RUN_PATH="/out/fullmag-\${GIT_SHORT}-linux-x86_64.run"
+RUN_PATH="/out/fullmag-\${GIT_SHORT}-linux-\${ARCH}.run"
 tar --zstd --exclude="\${BUNDLE_NAME}/install.sh" -cf "\${TARBALL_PATH}" -C "\${STAGE_ROOT}" "\${BUNDLE_NAME}"
 makeself --zstd "\${BUNDLE_DIR}" "\${RUN_PATH}" "Fullmag \${GIT_SHORT} Installer" ./install.sh
 install -m 0755 "\${BUNDLE_DIR}/bin/fullmag-ui" /out/fullmag-ui

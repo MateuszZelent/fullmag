@@ -152,7 +152,20 @@ Etap `builder` dostarcza Node 24.18.0, pnpm 10.8.1 i Rust stable. Etap
 | `just diag-desktop-linux-podman [url] [flagi]` | `scripts/test_desktop_linux_podman.sh --gui-diag` | Uruchamia zbudowane `fullmag-ui` w etapie `gui-diag` pod `Xvfb` + `Fluxbox` + `dbus-run-session`, mierzy czas mapowania okna, geometrię X11, logi WebKitGTK/EGL oraz opcjonalne zrzuty PNG (`--screenshots`, `--disable-dmabuf`, `--software-gl`, `--output-dir`). Akceptuje zarówno flagi (`--dry-run`), jak i goły adres `http(s)://...`. |
 | `just build-installer-linux-podman` | `scripts/build_installer_linux_podman.sh` | Buduje minimalną lokalną paczkę linuksową (`.tar.zst` i samowypakowujący instalator `makeself` `.run` bez osadzonego Pythona ani `release-manifest.json` z CI) poza drzewem źródeł (`--output-dir`). |
 
-Przykłady bezpośredniego wywołania:
+Paczka domyślna zawiera `fullmag-ui`, `fullmag-api`, `fullmag`, statyczny
+Control Room i manifest silnika referencyjnego FDM CPU. Wymaga systemowych
+bibliotek GTK i WebKitGTK. Nie zawiera środowiska Pythona dla symulacji,
+usług zarządzanych ani solverów natywnych i GPU. Warianty `--ui-only`
+i `--skip-frontend` służą do diagnostyki z działającym Control Room.
+Przed ich uruchomieniem ustaw `FULLMAG_UI_URL`. Wymóg ten zapisuje się
+w polu `external_ui_required` w `share/version.json`.
+
+Instalator `.run` wymaga Pythona 3. Wskaż nowy, bezwzględny katalog w swoim
+profilu z prawem zapisu. Aplikacja używa w nim `.fullmag` na stan lokalny.
+Skrypt `uninstall.sh` sprawdza katalog i sumy kontrolne plików z instalacji.
+Zostawia pliki dodane lub zmienione, w tym zapisane sesje.
+
+Przykładowe polecenia
 
 ```sh
 # Testy jednostkowe Rust fullmag-desktop (z --dry-run do podglądu komend Podmana)
@@ -168,8 +181,7 @@ scripts/test_desktop_linux_podman.sh --skip-rust-tests --gui-diag \
   --output-dir "$HOME/.cache/fullmag/desktop-podman/gui-diag"
 ```
 
-Inspekcja i ewentualne ręczne wyczyszczenie dedykowanych wolumenów cache (bez
-naruszania `fullmag-shared-*`):
+Lista wolumenów używanych przez skrypty paczki desktopowej
 
 ```sh
 podman volume ls --filter name=fullmag-podman-desktop-
