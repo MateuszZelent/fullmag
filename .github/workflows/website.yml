@@ -36,10 +36,14 @@ on:
         description: Deploy the website after documentation domain migration
         type: boolean
         default: false
-      enable_forum:
-        description: Enable live links to forum.fullmag.mzelent.pl after verifying Discourse health
-        type: boolean
-        default: false
+      forum_state:
+        description: "Forum links state (auto follows repo variable FULLMAG_FORUM_URL)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - hidden
+          - live
 
 permissions:
   contents: read
@@ -55,7 +59,7 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
-      - name: Validate forum deployment package and ORCID plugin
+      - name: Validate forum deployment package, theme, and ORCID plugin
         run: |
           python -B -m unittest discover -s forum/tests -p 'test_*.py' -v
           ruby -c forum/plugins/discourse-fullmag-orcid/plugin.rb
@@ -74,6 +78,8 @@ jobs:
           node --check apps/control-room/public/brand/hybrid-assembly-renderer.mjs
           node --check website/site/intro.worker.mjs
           node --check public_docs/site/_static/fullmag-theme-preference.js
+          node --check website/tests/browser.mjs
+          node --check website/tests/theme_sync.mjs
           node --test website/tests/*.test.mjs
       - name: Package website previews (hidden and live forum states)
         run: |
@@ -87,14 +93,17 @@ jobs:
           server_pid=$!
           trap 'kill "$server_pid" 2>/dev/null || true' EXIT
           curl --fail --silent --retry 5 --retry-connrefused http://127.0.0.1:4180/ -o /dev/null
-          FULLMAG_WEBSITE_PREVIEW_DIR="$PWD/website/dist" npm run --prefix website test:browser
+          FULLMAG_EXPECT_FORUM_STATE=hidden \
+            FULLMAG_WEBSITE_PREVIEW_DIR="$PWD/website/dist" \
+            npm run --prefix website test:browser
           kill "$server_pid"
           wait "$server_pid" 2>/dev/null || true
 
           python -m http.server 4181 --bind 127.0.0.1 --directory website/dist-forum-live &
           server_pid=$!
           curl --fail --silent --retry 5 --retry-connrefused http://127.0.0.1:4181/ -o /dev/null
-          FULLMAG_WEBSITE_PREVIEW_URL=http://127.0.0.1:4181 \
+          FULLMAG_EXPECT_FORUM_STATE=live \
+            FULLMAG_WEBSITE_PREVIEW_URL=http://127.0.0.1:4181 \
             FULLMAG_WEBSITE_PREVIEW_DIR="$PWD/website/dist-forum-live" \
             npm run --prefix website test:browser
       - uses: actions/upload-artifact@v7
@@ -115,6 +124,25 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+      - name: Resolve effective forum cutover state
+        id: forum-state
+        shell: bash
+        env:
+          INPUT_FORUM_STATE: ${{ inputs.forum_state }}
+          REPO_FORUM_URL: ${{ vars.FULLMAG_FORUM_URL }}
+        run: |
+          set -euo pipefail
+          if [[ "$INPUT_FORUM_STATE" == "auto" ]]; then
+            if [[ -n "${REPO_FORUM_URL}" ]]; then
+              effective="live"
+            else
+              effective="hidden"
+            fi
+          else
+            effective="$INPUT_FORUM_STATE"
+          fi
+          echo "value=${effective}" >> "$GITHUB_OUTPUT"
+          echo "Resolved forum state: ${effective}"
       - name: Confirm the new documentation domain
         run: |
           set -euo pipefail
@@ -123,14 +151,14 @@ jobs:
           curl --fail --silent --show-error --max-time 30 https://docs.fullmag.mzelent.pl/python-api/index.html -o /tmp/fullmag-python-api.html
           grep -q 'Python API' /tmp/fullmag-python-api.html
       - name: Confirm live forum availability when enabling forum cutover
-        if: inputs.enable_forum
+        if: steps.forum-state.outputs.value == 'live'
         run: |
           set -euo pipefail
           status="$(curl --fail --silent --show-error --max-time 30 https://forum.fullmag.mzelent.pl/srv/status)"
           test "$status" = "ok"
       - name: Package production website
         env:
-          FORUM_STATE: ${{ inputs.enable_forum && 'live' || 'hidden' }}
+          FORUM_STATE: ${{ steps.forum-state.outputs.value }}
         run: python -B website/build.py --docs-base https://docs.fullmag.mzelent.pl --forum-state "$FORUM_STATE"
       - name: Deploy to Cloudflare Workers
         uses: cloudflare/wrangler-action@v4.1.3

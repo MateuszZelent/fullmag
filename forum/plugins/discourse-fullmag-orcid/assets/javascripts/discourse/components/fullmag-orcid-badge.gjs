@@ -1,4 +1,5 @@
 import Component from "@glimmer/component";
+import { i18n } from "discourse-i18n";
 
 export default class FullmagOrcidBadge extends Component {
   get orcidId() {
@@ -13,6 +14,14 @@ export default class FullmagOrcidBadge extends Component {
     return Boolean(this.args.compact);
   }
 
+  get linkTitle() {
+    return i18n("fullmag_orcid.profile_link_title", { orcid_id: this.orcidId });
+  }
+
+  get ariaLabel() {
+    return `${i18n("fullmag_orcid.badge_label")}: ${this.orcidId}`;
+  }
+
   <template>
     {{#if this.orcidId}}
       {{#if this.orcidUrl}}
@@ -21,8 +30,8 @@ export default class FullmagOrcidBadge extends Component {
           href={{this.orcidUrl}}
           target="_blank"
           rel="noopener noreferrer"
-          title="Verified ORCID iD: {{this.orcidId}}"
-          aria-label="Verified ORCID profile {{this.orcidId}}"
+          title={{this.linkTitle}}
+          aria-label={{this.ariaLabel}}
         >
           <svg
             class="fm-orcid-badge__icon"

@@ -23,7 +23,7 @@ export default apiInitializer("1.30.0", (api) => {
           return;
         }
         metadata.add("fullmag-orcid-badge", PostOrcidBadge, {
-          after: metaDataInfoKeys?.USERNAME,
+          before: metaDataInfoKeys.DATE,
         });
       }
     );

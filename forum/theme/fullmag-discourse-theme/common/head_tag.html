@@ -3,10 +3,12 @@
     const parentDomain = "fullmag.mzelent.pl";
     const cookieName = "__Secure-fullmag-theme";
     const allowed = ["light", "dark", "system"];
+    const darkMediaQuery = "(prefers-color-scheme: dark)";
     const onPublicHost =
       window.top === window &&
       location.protocol === "https:" &&
       location.hostname === "forum." + parentDomain;
+    const media = window.matchMedia(darkMediaQuery);
 
     function readSharedTheme() {
       if (!onPublicHost) return null;
@@ -37,15 +39,165 @@
       }
     }
 
-    const shared = readSharedTheme();
-    if (shared === "light" || shared === "dark") {
-      document.documentElement.dataset.fullmagSharedTheme = shared;
-      document.documentElement.style.colorScheme = shared;
+    function darkSchemeLinks() {
+      return [...document.querySelectorAll("link.dark-scheme")];
     }
+
+    function preferenceFromMedia(mediaValue) {
+      if (mediaValue === "all") return "dark";
+      if (mediaValue === "none") return "light";
+      return "system";
+    }
+
+    function mediaFromPreference(preference) {
+      if (preference === "dark") return "all";
+      if (preference === "light") return "none";
+      return darkMediaQuery;
+    }
+
+    function resolvedScheme(preference) {
+      if (preference === "dark" || preference === "light") return preference;
+      return media.matches ? "dark" : "light";
+    }
+
+    let currentPreference = readSharedTheme() || "system";
+    let applyingShared = false;
+
+    function syncToggleUi() {
+      const button = document.querySelector("[data-fullmag-forum-theme-toggle]");
+      if (!button) return;
+      const effective = resolvedScheme(currentPreference);
+      const target = effective === "dark" ? "light" : "dark";
+      const label = "Switch to " + target + " theme";
+      button.title = label;
+      const sr = button.querySelector(".sr-only");
+      if (sr) sr.textContent = label;
+      button.querySelectorAll("[data-theme-icon]").forEach((icon) => {
+        icon.toggleAttribute("hidden", icon.dataset.themeIcon !== target);
+      });
+      button.hidden = false;
+    }
+
+    function applySharedTheme(preference) {
+      if (!allowed.includes(preference)) return;
+      currentPreference = preference;
+      const targetMedia = mediaFromPreference(preference);
+      const effective = resolvedScheme(preference);
+      applyingShared = true;
+      try {
+        for (const link of darkSchemeLinks()) {
+          if (link.media !== targetMedia) {
+            link.media = targetMedia;
+          }
+        }
+        document.documentElement.dataset.fullmagSharedTheme = preference;
+        document.documentElement.dataset.theme = effective;
+        document.documentElement.style.colorScheme =
+          preference === "system" ? "light dark" : preference;
+        syncToggleUi();
+      } finally {
+        applyingShared = false;
+      }
+    }
+
+    function toggleTheme() {
+      const effective = resolvedScheme(currentPreference);
+      const target = effective === "dark" ? "light" : "dark";
+      const system = media.matches ? "dark" : "light";
+      const next = target === system ? "system" : target;
+      writeSharedTheme(next);
+      applySharedTheme(next);
+    }
+
+    function syncFromCookie() {
+      const shared = readSharedTheme();
+      applySharedTheme(shared !== null ? shared : currentPreference);
+    }
+
+    function wireHeaderControls() {
+      const header = document.querySelector(".fm-product-header");
+      if (header && !header.dataset.fmWired) {
+        header.dataset.fmWired = "1";
+        const menu = header.querySelector(".menu-toggle");
+        const nav = header.querySelector("#fm-forum-navigation");
+        const closeMenu = () => {
+          if (!nav || !menu) return;
+          nav.removeAttribute("data-open");
+          menu.setAttribute("aria-expanded", "false");
+        };
+        if (menu && nav) {
+          menu.addEventListener("click", () => {
+            if (nav.hasAttribute("data-open")) closeMenu();
+            else {
+              nav.setAttribute("data-open", "");
+              menu.setAttribute("aria-expanded", "true");
+            }
+          });
+          nav.querySelectorAll("a").forEach((link) => {
+            link.addEventListener("click", closeMenu);
+          });
+          document.addEventListener("keydown", (event) => {
+            if (event.key === "Escape" && nav.hasAttribute("data-open")) {
+              closeMenu();
+              menu.focus();
+            }
+          });
+        }
+        const toggleButton = header.querySelector("[data-fullmag-forum-theme-toggle]");
+        if (toggleButton) {
+          toggleButton.addEventListener("click", toggleTheme);
+        }
+      }
+      syncToggleUi();
+    }
+
+    function observeDiscourseThemeLinks() {
+      if (typeof MutationObserver !== "function") return;
+      const observer = new MutationObserver((mutations) => {
+        if (applyingShared) return;
+        for (const mutation of mutations) {
+          if (
+            mutation.type === "attributes" &&
+            mutation.attributeName === "media" &&
+            mutation.target.matches?.("link.dark-scheme")
+          ) {
+            const next = preferenceFromMedia(mutation.target.media);
+            writeSharedTheme(next);
+            applySharedTheme(next);
+            break;
+          }
+        }
+      });
+      for (const link of darkSchemeLinks()) {
+        observer.observe(link, { attributes: true, attributeFilter: ["media"] });
+      }
+    }
+
+    applySharedTheme(currentPreference);
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => {
+        syncFromCookie();
+        wireHeaderControls();
+        observeDiscourseThemeLinks();
+      });
+    } else {
+      wireHeaderControls();
+      observeDiscourseThemeLinks();
+    }
+
+    media.addEventListener("change", syncFromCookie);
+    window.addEventListener("pageshow", syncFromCookie);
+    window.addEventListener("focus", syncFromCookie);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) syncFromCookie();
+    });
 
     window.FullMagForumThemeSync = {
       readSharedTheme,
       writeSharedTheme,
+      applySharedTheme,
+      syncFromCookie,
+      toggleTheme,
     };
   })();
 </script>

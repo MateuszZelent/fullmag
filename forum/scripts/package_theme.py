@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Package the FullMag Discourse theme together with canonical Inter font and brand mark."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import shutil
+import zipfile
+
+
+FORUM_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = FORUM_DIR.parent
+THEME_SRC = FORUM_DIR / "theme/fullmag-discourse-theme"
+CANONICAL_ASSETS = {
+    "InterVariable-v4.1.woff2": REPO_ROOT / "apps/control-room/public/fonts/InterVariable-v4.1.woff2",
+    "LICENSE-Inter-OFL.txt": REPO_ROOT / "apps/control-room/public/fonts/LICENSE-Inter-OFL.txt",
+    "fullmag-favicon.svg": REPO_ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
+}
+
+
+def populate_theme_dir(destination: Path) -> None:
+    if destination.exists():
+        shutil.rmtree(destination)
+    shutil.copytree(THEME_SRC, destination)
+    assets_dir = destination / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    for name, src in CANONICAL_ASSETS.items():
+        if not src.is_file():
+            raise FileNotFoundError(f"Canonical theme asset missing: {src}")
+        shutil.copyfile(src, assets_dir / name)
+
+
+def build_theme_zip(output_zip: Path) -> None:
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for file_path in sorted(THEME_SRC.rglob("*")):
+            if file_path.is_file():
+                rel = file_path.relative_to(THEME_SRC)
+                archive.write(file_path, arcname=str(rel))
+        for name, src in CANONICAL_ASSETS.items():
+            if not src.is_file():
+                raise FileNotFoundError(f"Canonical theme asset missing: {src}")
+            archive.write(src, arcname=f"assets/{name}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--output-dir", type=Path, help="Output directory for assembled theme")
+    group.add_argument("--output-zip", type=Path, help="Output .zip archive importable in Discourse Admin")
+    args = parser.parse_args(argv)
+
+    if args.output_dir:
+        populate_theme_dir(args.output_dir)
+        print(f"Assembled FullMag Discourse theme directory at {args.output_dir}")
+    else:
+        build_theme_zip(args.output_zip)
+        print(f"Packaged FullMag Discourse theme archive at {args.output_zip}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

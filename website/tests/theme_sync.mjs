@@ -11,6 +11,11 @@ const cookieName = "__Secure-fullmag-theme";
 const source = resolve(
   fileURLToPath(new URL("../../public_docs/site/_static/", import.meta.url)),
 );
+const forumThemeRoot = resolve(
+  fileURLToPath(new URL("../../forum/theme/fullmag-discourse-theme/", import.meta.url)),
+);
+const forumHeadTag = await readFile(resolve(forumThemeRoot, "common/head_tag.html"), "utf8");
+const forumHeaderHtml = await readFile(resolve(forumThemeRoot, "common/header.html"), "utf8");
 const websiteRoot = resolve(
   process.env.FULLMAG_WEBSITE_PREVIEW_DIR ||
     fileURLToPath(new URL("../dist/", import.meta.url)),
@@ -85,16 +90,12 @@ async function makeContext(browser, colorScheme = "light") {
       return route.fulfill({ contentType: "text/html", body: docsFixture });
     }
     if (url.origin === forum) {
-      if (url.pathname.startsWith("/_static/")) {
-        return serveFile(route, source, url.pathname.slice("/_static".length));
+      if (url.pathname === "/dark-scheme.css") {
+        return route.fulfill({ contentType: "text/css", body: "" });
       }
       return route.fulfill({
         contentType: "text/html",
-        body: `<!doctype html><html><head><script src="/_static/fullmag-theme-preference.js"></script><script>
-          window.forumTheme = FullMagThemePreference.connect("fullmag-forum-scheme", (scheme) => {
-            document.documentElement.dataset.theme = scheme;
-          });
-        </script></head><body><button type="button" id="forum-toggle" onclick="forumTheme.toggle()">Toggle</button></body></html>`,
+        body: `<!doctype html><html><head><link class="dark-scheme" rel="stylesheet" media="(prefers-color-scheme: dark)" href="/dark-scheme.css">${forumHeadTag}</head><body>${forumHeaderHtml}</body></html>`,
       });
     }
     // Ignore external fonts, math or search services in the offline preview.
@@ -340,13 +341,24 @@ try {
   await assertDocs(page, "dark");
   await page.goto(forum);
   await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
-  await page.locator("#forum-toggle").click();
+  assert.equal(
+    await page.locator("link.dark-scheme").getAttribute("media"),
+    "(prefers-color-scheme: dark)",
+  );
+  await page.locator("[data-fullmag-forum-theme-toggle]").click();
   await assertCookie(context, "light");
+  assert.equal(await page.locator("link.dark-scheme").getAttribute("media"), "none");
   await page.goto(website);
   await assertWebsite(page, "light");
   await page.goto(forum);
-  await page.locator("#forum-toggle").click();
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+  assert.equal(await page.locator("link.dark-scheme").getAttribute("media"), "none");
+  await page.locator("[data-fullmag-forum-theme-toggle]").click();
   await assertCookie(context, "system");
+  assert.equal(
+    await page.locator("link.dark-scheme").getAttribute("media"),
+    "(prefers-color-scheme: dark)",
+  );
   await context.close();
 
   // Existing documentation preferences are also migrated when it is visited first.

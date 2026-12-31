@@ -1,9 +1,11 @@
 ## FullMag Discourse standalone container configuration (rendered from app.standalone.yml.tmpl)
 ## Intended for a dedicated Linux VM behind Cloudflare Proxy (SSL/TLS mode: Full (strict))
+## Firewall host ports 80/443 to Cloudflare IP ranges only so clients cannot bypass Cloudflare.
 ## Place Cloudflare Origin CA certificate and private key on the host at:
 ##   /var/discourse/shared/standalone/ssl/ssl.crt
 ##   /var/discourse/shared/standalone/ssl/ssl.key
-## OpenID Connect (ORCID) is bundled in Discourse core — do NOT clone legacy discourse-openid-connect.
+## OpenID Connect, discourse-math, discourse-solved, and discourse-ai are bundled in Discourse core
+## (Discourse 3.5+) — do NOT git clone them here or container bootstrap will fail.
 
 templates:
   - "templates/postgres.template.yml"
@@ -57,9 +59,6 @@ hooks:
         cd: $home/plugins
         cmd:
           - git clone https://github.com/discourse/docker_manager.git
-          - git clone https://github.com/discourse/discourse-math.git
-          - git clone https://github.com/discourse/discourse-solved.git
-__OPTIONAL_PLUGINS_BLOCK__
           - rm -rf $home/plugins/discourse-fullmag-orcid
           - cp -r /shared/fullmag/plugins/discourse-fullmag-orcid $home/plugins/discourse-fullmag-orcid
 

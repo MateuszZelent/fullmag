@@ -131,6 +131,14 @@ def _forum_replacements(forum_state: str, forum_url: str) -> dict[str, str]:
             "@@FORUM_HOME_SECTION@@": "",
             "@@PRIVACY_UPDATED_ISO@@": "2026-12-22",
             "@@PRIVACY_UPDATED_HUMAN@@": "22 December 2026",
+            "@@PRIVACY_META_DESC@@": (
+                "How the FullMag project website and documentation use personal data, "
+                "cookies and external services, and how you can manage your choices."
+            ),
+            "@@PRIVACY_HERO_LEAD@@": (
+                "How the FullMag public website and documentation handle your information "
+                "and how you can control your preferences."
+            ),
             "@@FORUM_PRIVACY_NAV@@": "",
             "@@FORUM_PRIVACY_SCOPE@@": ' and <a href="https://docs.fullmag.mzelent.pl/">docs.fullmag.mzelent.pl</a>',
             "@@FORUM_PRIVACY_ACCOUNT_SUMMARY@@": (
@@ -139,12 +147,21 @@ def _forum_replacements(forum_state: str, forum_url: str) -> dict[str, str]:
             ),
             "@@FORUM_PRIVACY_SECTION@@": "",
             "@@FORUM_PRIVACY_PROVIDERS@@": "",
+            "@@FORUM_PRIVACY_TRANSFERS@@": (
+                "Cloudflare and GitHub describe their use of the EU–US Data Privacy Framework where it applies, "
+                "and the European Commission's standard contractual clauses and other safeguards for restricted transfers."
+            ),
             "@@FORUM_PRIVACY_RETENTION@@": "The project site itself has no visitor account database.",
             "@@FORUM_PRIVACY_THEME_COOKIE@@": (
                 "Shared by the website and documentation, stored for up to one year. Remembers the light, "
                 "dark or system theme you explicitly select, so the appearance follows you between the two sites."
             ),
             "@@FORUM_PRIVACY_COOKIES@@": "",
+            "@@FORUM_PRIVACY_TERMS@@": (
+                "FullMag is an open-source research project. This public site provides information, "
+                "scientific documentation, browser demonstrations and links to the project's software and publications. "
+                "Access is free and does not require an account or a contract for paid services."
+            ),
         }
 
     return {
@@ -154,6 +171,14 @@ def _forum_replacements(forum_state: str, forum_url: str) -> dict[str, str]:
         "@@FORUM_HOME_SECTION@@": _render_forum_home_section(forum_url),
         "@@PRIVACY_UPDATED_ISO@@": "2026-12-31",
         "@@PRIVACY_UPDATED_HUMAN@@": "31 December 2026",
+        "@@PRIVACY_META_DESC@@": (
+            "How the FullMag website, documentation and ORCID community forum use personal data, "
+            "cookies and external services, and how you can manage your choices."
+        ),
+        "@@PRIVACY_HERO_LEAD@@": (
+            "How the FullMag public website, documentation and community forum handle your information "
+            "and how you can control your preferences."
+        ),
         "@@FORUM_PRIVACY_NAV@@": '\n          <a href="#forum">Community forum &amp; ORCID</a>',
         "@@FORUM_PRIVACY_SCOPE@@": (
             ', <a href="https://docs.fullmag.mzelent.pl/">docs.fullmag.mzelent.pl</a> and '
@@ -164,11 +189,11 @@ def _forum_replacements(forum_state: str, forum_url: str) -> dict[str, str]:
             "and their interactive scientific illustrations run in your browser. The separate community forum at "
             f'<a href="{forum_url}/">forum.fullmag.mzelent.pl</a> is public to read without an account and '
             'uses researcher sign-in via ORCID for posting and moderation, as described in '
-            '<a href="#forum">Community forum &amp; ORCID</a> below.'
+            '<a href="#forum">section 2a (Community forum &amp; ORCID)</a> below.'
         ),
         "@@FORUM_PRIVACY_SECTION@@": (
             '\n          <section id="forum">\n'
-            '            <h2>Community forum &amp; ORCID sign-in</h2>\n'
+            '            <h2>2a. Community forum &amp; ORCID sign-in</h2>\n'
             '            <p>The FullMag community forum at '
             f'<a href="{forum_url}/">forum.fullmag.mzelent.pl</a> runs on self-hosted Discourse. '
             'Public categories can be read without signing in. Creating topics, posting tutorials, commenting and voting require authentication via ORCID OpenID Connect; local password sign-up is disabled.</p>\n'
@@ -185,8 +210,13 @@ def _forum_replacements(forum_state: str, forum_url: str) -> dict[str, str]:
             '          </section>'
         ),
         "@@FORUM_PRIVACY_PROVIDERS@@": (
-            '\n              <li><strong>ORCID, Inc.</strong> provides OpenID Connect authentication for researcher sign-in on <code>forum.fullmag.mzelent.pl</code>. See the <a href="https://info.orcid.org/privacy-policy/">ORCID privacy policy</a>.</li>'
-            '\n              <li><strong>Self-hosted forum server &amp; transactional SMTP provider</strong> host the Discourse database, uploaded forum attachments and outgoing account verification or notification emails for <code>forum.fullmag.mzelent.pl</code>.</li>'
+            '\n              <li><strong>ORCID, Inc.</strong> (United States) provides OpenID Connect authentication for researcher sign-in on <code>forum.fullmag.mzelent.pl</code>. See the <a href="https://info.orcid.org/privacy-policy/">ORCID privacy policy</a>.</li>'
+            '\n              <li><strong>Self-hosted forum infrastructure &amp; transactional SMTP relay</strong> operated for FullMag store the Discourse database, forum attachments and deliver account activation and reply notifications for <code>forum.fullmag.mzelent.pl</code> (specific infrastructure/SMTP processor details are available on request from the controller).</li>'
+        ),
+        "@@FORUM_PRIVACY_TRANSFERS@@": (
+            "Cloudflare, GitHub and ORCID, Inc. process technical or authentication data in the United States and "
+            "describe their use of the EU–US Data Privacy Framework where applicable, European Commission standard "
+            "contractual clauses and other transfer safeguards (and the same applies if a non-EEA SMTP relay is used)."
         ),
         "@@FORUM_PRIVACY_RETENTION@@": (
             "The main website and documentation have no visitor account database. On the community forum, "
@@ -200,7 +230,15 @@ def _forum_replacements(forum_state: str, forum_url: str) -> dict[str, str]:
         ),
         "@@FORUM_PRIVACY_COOKIES@@": (
             '\n              <dt><code>_t</code> and <code>_forum_session</code> (forum cookies)</dt>'
-            '\n              <dd>Set only on <code>forum.fullmag.mzelent.pl</code> when you interact with or sign in to Discourse. These strictly necessary session and CSRF-protection cookies maintain your authenticated ORCID session and protect form submissions.</dd>'
+            '\n              <dd>Set only on <code>forum.fullmag.mzelent.pl</code> when you interact with or sign in to Discourse. <code>_t</code> (stored for up to 60 days while signed in) keeps your authenticated ORCID session active; <code>_forum_session</code> (browser session cookie) provides CSRF and session state protection. Both are strictly necessary for forum sign-in and security.</dd>'
+        ),
+        "@@FORUM_PRIVACY_TERMS@@": (
+            "FullMag is an open-source research project. The public website, documentation and public forum categories "
+            "are free to read without an account or contract for paid services. Posting tutorials, comments or topics "
+            "on <code>forum.fullmag.mzelent.pl</code> requires signing in with your own ORCID account; by posting "
+            "public contributions you grant FullMag and readers permission to display and share them as part of the "
+            "public scientific archive, and you agree to respect moderation decisions and refrain from spam, "
+            "impersonation or unlawful content."
         ),
     }
 

@@ -1,7 +1,11 @@
 ## FullMag Discourse reverse-proxy container configuration (rendered from app.reverse-proxy.yml.tmpl)
-## Intended for a Linux VM that already terminates TLS on ports 80/443 via Nginx or Caddy.
+## Intended for a Linux VM that terminates TLS on ports 80/443 via host Nginx or Caddy.
 ## Discourse listens on /var/discourse/shared/standalone/nginx.http.sock.
-## OpenID Connect (ORCID) is bundled in Discourse core — do NOT clone legacy discourse-openid-connect.
+## NOTE: Do NOT include templates/cloudflare.template.yml here — the host reverse proxy validates
+## Cloudflare source CIDRs and forwards the verified client IP via X-Forwarded-For / X-Real-IP to
+## web.socketed.template.yml (preventing direct-origin CF-Connecting-IP spoofing).
+## OpenID Connect, discourse-math, discourse-solved, and discourse-ai are bundled in Discourse core
+## (Discourse 3.5+) — do NOT git clone them here or container bootstrap will fail.
 
 templates:
   - "templates/postgres.template.yml"
@@ -9,7 +13,6 @@ templates:
   - "templates/web.template.yml"
   - "templates/web.ratelimited.template.yml"
   - "templates/web.socketed.template.yml"
-  - "templates/cloudflare.template.yml"
 
 expose: []
 
@@ -53,9 +56,6 @@ hooks:
         cd: $home/plugins
         cmd:
           - git clone https://github.com/discourse/docker_manager.git
-          - git clone https://github.com/discourse/discourse-math.git
-          - git clone https://github.com/discourse/discourse-solved.git
-__OPTIONAL_PLUGINS_BLOCK__
           - rm -rf $home/plugins/discourse-fullmag-orcid
           - cp -r /shared/fullmag/plugins/discourse-fullmag-orcid $home/plugins/discourse-fullmag-orcid
 

@@ -92,9 +92,27 @@ jobs:
           FULLMAG_DOCS_VERSION: ${{ github.ref_name }}
           FULLMAG_DOCS_BUILD_TIME: ${{ steps.build-time.outputs.value }}
           FULLMAG_FORUM_URL: ${{ vars.FULLMAG_FORUM_URL }}
-        run: >-
-          sphinx-build -b html -W -n --keep-going
-          public_docs/site public_docs/site/_build/html
+        run: |
+          set -euo pipefail
+          sphinx-build -b html -W -n --keep-going \
+            public_docs/site public_docs/site/_build/html
+          ! grep -rn "@@FORUM_NAV@@" public_docs/site/_build/html
+
+      - name: Verify live forum templates in Sphinx
+        env:
+          FULLMAG_DOCS_VERSION: ${{ github.ref_name }}
+          FULLMAG_DOCS_BUILD_TIME: ${{ steps.build-time.outputs.value }}
+          FULLMAG_FORUM_URL: https://forum.fullmag.mzelent.pl
+        run: |
+          set -euo pipefail
+          tmp_out="$(mktemp -d)"
+          trap 'rm -rf "$tmp_out"' EXIT
+          sphinx-build -b html -W -n --keep-going \
+            public_docs/site "$tmp_out"
+          grep -q 'href="https://forum.fullmag.mzelent.pl/"' "$tmp_out/index.html"
+          grep -q 'fm-doc-forum-callout' "$tmp_out/tutorials/vortex-mtj-inl-vpw34.html"
+          ! grep -q 'fm-doc-forum-callout' "$tmp_out/tutorials/index.html"
+          ! grep -rn "@@FORUM_NAV@@" "$tmp_out"
 
       - name: Build Sphinx version-change index
         env:

@@ -75,19 +75,22 @@ forum/
 ├── plugins/
 │   └── discourse-fullmag-orcid/               # Lekki plugin: walidacja ORCID ISO 7064, pole RO, badge i etykiety
 │       ├── plugin.rb
+│       ├── lib/fullmag_orcid/identifier.rb
 │       ├── config/
 │       │   ├── settings.yml
 │       │   └── locales/{client.en.yml, server.en.yml}
 │       └── assets/
-│           ├── javascripts/discourse/initializers/fullmag-orcid-badge.js
+│           ├── javascripts/discourse/{api-initializers,components,connectors}/
 │           └── stylesheets/fullmag-orcid.scss
 ├── theme/
-│   └── fullmag-discourse-theme/               # Komponent motywu Discourse spójny z website/site/theme.css
-│       ├── about.json
-│       ├── common/{head_tag.html, common.scss, color_definitions.scss}
+│   └── fullmag-discourse-theme/               # Komponent motywu Discourse spójny z website/ i public_docs/
+│       ├── about.json                         # Paleta FullMag Light/Dark + self-hosted Inter + logo FullMag
+│       ├── common/{head_tag.html, header.html, footer.html, common.scss, color_definitions.scss}
 │       └── locales/en.yml
 ├── scripts/
-│   ├── render_app_yml.py                      # Generator i walidator containers/app.yml z .env (fail-closed)
+│   ├── render_app_yml.py                      # Generator i walidator containers/app.yml z .env (fail-closed, 0600)
+│   ├── package_theme.py                       # Pakowanie motywu Discourse (.zip) z kanonicznym fontem Inter i logo
+│   ├── sync_forum_assets.sh                   # Synchronizacja pluginu, motywu i skryptów na host Discourse
 │   └── provision.rb                           # Idempotentny skrypt rails runner konfigurujący OIDC, kategorie i polityki
 └── tests/
     ├── test_forum_package.py                  # Testy generatora app.yml, manifestu, szablonów, JSON/YAML i sekretów
@@ -107,8 +110,8 @@ forum/
   3. `questions` — **Questions & Problems** (włączone `discourse-solved`, szablon zgłoszenia problemu z minimalnym reproduktorem).
   4. `ideas` — **Ideas & Roadmap** (dyskusje funkcjonalne i architektoniczne).
   5. `showcase` — **Showcase & Publications** (publikacje, benchmarki, linki DOI/Zenodo/arXiv).
-- **Wtyczki naukowe:** `discourse-math` (provider `katex`, brak zewnętrznego CDN dla wzorów), `discourse-solved`, nasz `discourse-fullmag-orcid` oraz opcjonalna flaga `--enable-ai-plugin` w `render_app_yml.py` dołączająca oficjalny `discourse-ai` (gdy operator zdecyduje się włączyć automatyczną moderację AI).
-- **Synchronizacja motywu w `fullmag-discourse-theme`:** Skrypt w `common/head_tag.html` odczytuje i aktualizuje ciasteczko `__Secure-fullmag-theme` (`Domain=fullmag.mzelent.pl; Path=/; Max-Age=31536000; SameSite=Lax; Secure`), mapując wybór jasny/ciemny pomiędzy FullMag Website, Docs i Discourse.
+- **Wtyczki naukowe (wbudowane w rdzeń Discourse 3.5+):** `discourse-openid-connect`, `discourse-math` (provider `katex`, brak zewnętrznego CDN dla wzorów), `discourse-solved` oraz opcjonalna moderacja AI (`ENABLE_AI_MODERATION=true` → `discourse_ai_enabled`) nie są klonowane w `app.yml`, aby nie łamać bootstrapu kontenera. Klonowany jest wyłącznie `docker_manager`, a lokalny `discourse-fullmag-orcid` jest kopiowany z `/shared/fullmag/plugins`.
+- **Spójność wizualna i synchronizacja motywu (`fullmag-discourse-theme`):** Motyw pakuje lokalnie kanoniczną czcionkę `InterVariable-v4.1.woff2` i logo FullMag (`package_theme.py`), renderuje identyczny pasek nawigacji `.fm-product-header` (z podświetlonym aktywnym linkiem `Forum` i przełącznikiem motywu) oraz stopkę `.fm-doc-footer`, odwzorowuje wszystkie tokeny kolorów z `website/site/theme.css` przez `dark-light-choose()`, a skrypt w `common/head_tag.html` synchronizuje dwukierunkowo ciasteczko `__Secure-fullmag-theme` z atrybutem `media` arkusza `<link class="dark-scheme">` w Discourse.
 
 ### 5.2. Integracja z witryną publiczną (`website/`)
 - **Przełącznik cutoveru w `website/build.py`:**

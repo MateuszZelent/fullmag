@@ -23,30 +23,48 @@ after_initialize do
     end
 
     def self.ensure_user_field!
-      field = UserField.find_by(name: USER_FIELD_NAME)
-      if field.nil?
-        field = UserField.create!(
-          name: USER_FIELD_NAME,
-          description: "Verified ORCID researcher identifier populated automatically on ORCID sign-in.",
-          field_type: "text",
-          editable: false,
-          required: false,
-          show_on_profile: true,
-          show_on_user_card: true,
-          searchable: true
-        )
-      elsif field.editable
-        # Enforce read-only invariant so users cannot spoof ORCID values.
-        field.update!(editable: false, show_on_profile: true, show_on_user_card: true)
+      create_or_enforce = lambda do
+        field = UserField.find_by(name: USER_FIELD_NAME)
+        if field.nil?
+          field = UserField.create!(
+            name: USER_FIELD_NAME,
+            description: "Verified ORCID researcher identifier populated automatically on ORCID sign-in.",
+            field_type: "text",
+            editable: false,
+            required: false,
+            # Displayed via clickable Glimmer ORCID badge connectors to avoid duplicate display.
+            show_on_profile: false,
+            show_on_user_card: false,
+            searchable: true
+          )
+        elsif field.editable || field.show_on_profile || field.show_on_user_card
+          field.update!(
+            editable: false,
+            show_on_profile: false,
+            show_on_user_card: false,
+            searchable: true
+          )
+        end
+        field
       end
-      field
+
+      if defined?(::DistributedMutex)
+        ::DistributedMutex.synchronize("fullmag_orcid_user_field", &create_or_enforce)
+      else
+        create_or_enforce.call
+      end
+    end
+
+    def self.extract_from_custom_fields(custom_fields)
+      return nil unless custom_fields.is_a?(Hash)
+
+      Identifier.extract(custom_fields[CUSTOM_FIELD_NAME], allow_sandbox: sandbox_mode?)
     end
 
     def self.verified_orcid_for_user(user)
       return nil unless user
 
-      raw = user.custom_fields[CUSTOM_FIELD_NAME]
-      Identifier.extract(raw, allow_sandbox: sandbox_mode?)
+      extract_from_custom_fields(user.custom_fields)
     end
 
     def self.sync_user_orcid!(user)
@@ -56,23 +74,37 @@ after_initialize do
         user_id: user.id,
         provider_name: OIDC_PROVIDER_NAME
       )
-      return nil unless associated
 
-      orcid_id = Identifier.extract(
-        associated.provider_uid.to_s,
-        allow_sandbox: sandbox_mode?
-      )
-      if orcid_id.nil? && associated.info.is_a?(Hash)
+      orcid_id = nil
+      if associated
         orcid_id = Identifier.extract(
-          associated.info["sub"].to_s,
+          associated.provider_uid.to_s,
           allow_sandbox: sandbox_mode?
         )
+        if orcid_id.nil? && associated.extra.is_a?(Hash)
+          raw_sub = associated.extra.dig("raw_info", "sub")
+          orcid_id = Identifier.extract(raw_sub.to_s, allow_sandbox: sandbox_mode?)
+        end
       end
-      return nil unless orcid_id
 
       field = ensure_user_field!
+      field_key = "user_field_#{field.id}"
+      current_verified = user.custom_fields[CUSTOM_FIELD_NAME]
+      current_user_field = user.custom_fields[field_key]
+
+      if orcid_id.nil?
+        return nil if current_verified.nil? && current_user_field.nil?
+
+        user.custom_fields.delete(CUSTOM_FIELD_NAME)
+        user.custom_fields.delete(field_key)
+        user.save_custom_fields(true)
+        return nil
+      end
+
+      return orcid_id if current_verified == orcid_id && current_user_field == orcid_id
+
       user.custom_fields[CUSTOM_FIELD_NAME] = orcid_id
-      user.custom_fields["user_field_#{field.id}"] = orcid_id
+      user.custom_fields[field_key] = orcid_id
       user.save_custom_fields(true)
       orcid_id
     rescue StandardError => e
@@ -94,28 +126,22 @@ after_initialize do
 
   reloadable_patch do
     UserAssociatedAccount.class_eval do
-      after_commit :fullmag_sync_orcid_field, on: %i[create update]
+      after_commit :fullmag_sync_orcid_field, on: %i[create update destroy]
 
       private
 
       def fullmag_sync_orcid_field
         return unless provider_name == ::FullmagOrcid::OIDC_PROVIDER_NAME
-        return unless user
 
-        ::FullmagOrcid.sync_user_orcid!(user)
+        target_user = user || User.find_by(id: user_id)
+        return unless target_user
+
+        ::FullmagOrcid.sync_user_orcid!(target_user)
       end
     end
   end
 
-  add_to_serializer(:user, :orcid_id, respect_plugin_enabled: true) do
-    ::FullmagOrcid.verified_orcid_for_user(object)
-  end
-
-  add_to_serializer(:user, :orcid_url, respect_plugin_enabled: true) do
-    orcid_id = ::FullmagOrcid.verified_orcid_for_user(object)
-    orcid_id ? ::FullmagOrcid::Identifier.profile_url(orcid_id, sandbox: ::FullmagOrcid.sandbox_mode?) : nil
-  end
-
+  # UserSerializer inherits from UserCardSerializer, so adding to :user_card covers both.
   add_to_serializer(:user_card, :orcid_id, respect_plugin_enabled: true) do
     ::FullmagOrcid.verified_orcid_for_user(object)
   end
@@ -125,12 +151,24 @@ after_initialize do
     orcid_id ? ::FullmagOrcid::Identifier.profile_url(orcid_id, sandbox: ::FullmagOrcid.sandbox_mode?) : nil
   end
 
+  # Read from TopicView's preloaded user_custom_fields batch map to avoid N+1 queries on topic streams.
   add_to_serializer(:post, :user_orcid_id, respect_plugin_enabled: true) do
-    ::FullmagOrcid.verified_orcid_for_user(object.user)
+    preloaded = @topic_view&.user_custom_fields&.[](object.user_id)
+    if preloaded.is_a?(Hash)
+      ::FullmagOrcid.extract_from_custom_fields(preloaded)
+    else
+      ::FullmagOrcid.verified_orcid_for_user(object.user)
+    end
   end
 
   add_to_serializer(:post, :user_orcid_url, respect_plugin_enabled: true) do
-    orcid_id = ::FullmagOrcid.verified_orcid_for_user(object.user)
+    preloaded = @topic_view&.user_custom_fields&.[](object.user_id)
+    orcid_id =
+      if preloaded.is_a?(Hash)
+        ::FullmagOrcid.extract_from_custom_fields(preloaded)
+      else
+        ::FullmagOrcid.verified_orcid_for_user(object.user)
+      end
     orcid_id ? ::FullmagOrcid::Identifier.profile_url(orcid_id, sandbox: ::FullmagOrcid.sandbox_mode?) : nil
   end
 end
