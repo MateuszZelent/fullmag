@@ -20,6 +20,7 @@ import os
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -675,6 +676,25 @@ class MicroLabRemoteEngine:
                 raise MicroLabPoolError("MicroLab returned an incompatible CPU MPI policy.")
         self._synced_policy = deepcopy(policy)
         return response
+
+    def compute(
+        self, problem: Any, *, engine: str, steps: int, result: str, checkpoint: str | Path,
+        timeout_s: float = 900, poll_interval_s: float = 5, reconcile: bool = False,
+    ) -> dict[str, Any]:
+        """Run or resume an on-demand CPU MPI time evolution through MicroLab.
+
+        The current worker supports only the strict FEM/FDM RK4 box contract.
+        Set result="summary" explicitly. No field archive or Zarr is returned.
+        Use a new private checkpoint directory for each independent run. After
+        a timeout, call again with the same directory and unchanged problem.
+        The wait limit bounds polling, not the Slurm allocation or an in-flight
+        HTTP call. Default recovery only queries status. After inspecting the
+        queue, reconcile=True permits replaying the same request IDs against
+        MicroLab's idempotency checks if delivery could not be confirmed.
+        """
+        from .remote_engine_mpi import compute
+
+        return compute(self, problem, engine, steps, result, Path(checkpoint), timeout_s, poll_interval_s, reconcile)
 
     def reserve(
         self,
