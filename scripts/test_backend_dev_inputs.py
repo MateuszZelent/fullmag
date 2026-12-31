@@ -238,6 +238,11 @@ class ShadowTests(unittest.TestCase):
         store = self.root / "shared"
         store.mkdir()
         events = []
+        def publish(output, *, recovering, previous):
+            self.assertEqual(output, self.package)
+            self.assertTrue(recovering)
+            self.assertEqual(previous, b"existing bound runtime evidence\n")
+            events.append("publish")
         def comparison(*args):
             events.append("compare")
             raise OSError("no space")
@@ -247,13 +252,13 @@ class ShadowTests(unittest.TestCase):
               patch.object(backend, "_toolchain_identity", return_value=("image", self.toolchain)),
               patch.object(backend, "_backend_cache_receipt"),
               patch.object(backend, "_prepare_locked", side_effect=AssertionError("unexpected build")),
-              patch.object(backend, "_publish_runtime_provenance", side_effect=lambda *a, **kw: events.append("publish")) as publish,
+              patch.object(backend, "_publish_runtime_provenance", autospec=True, side_effect=publish),
               patch.object(backend, "_serve", side_effect=lambda *a: events.append("serve") or 0),
               patch.object(shadow, "record", side_effect=comparison)):
             result = backend.main(["start", "--output", str(self.package), "--build-root", str(self.root / "build")])
         self.assertEqual(result, 0)
-        publish.assert_called_once_with(self.package, recovering=True, previous=self.provenance.read_bytes())
         self.assertEqual(events, ["publish", "compare", "serve"])
+        self.assertEqual(self.provenance.read_bytes(), b"existing bound runtime evidence\n")
         self.assertEqual((self.package / "backend-build-receipt.json").read_bytes(), raw)
 
     def test_changed_cuda_and_unknown_producer_are_strict_even_on_identical_files(self):
