@@ -223,6 +223,30 @@ class EventGcTests(unittest.TestCase):
             self.store.collect(bounded=True, max_entries=0)
             self.assertEqual(stamp.call_count, 2)
 
+    def test_event_paths_still_reject_links_at_every_depth(self):
+        nested = self.root / "one" / "two" / "three"
+        nested.mkdir(parents=True)
+        for directory in (nested, nested.parent, nested.parent.parent):
+            alias = directory.with_name("alias")
+            alias.symlink_to(directory, target_is_directory=True)
+            with self.assertRaises(shared.StoreError):
+                shared.safe_path(alias / nested.relative_to(directory), directory=True)
+        (self.root / "maintenance-v1").symlink_to(nested, target_is_directory=True)
+        with self.assertRaises(shared.StoreError):
+            self.run_gc(preview=True)
+
+    def test_completed_retry_probe_cannot_replay_or_overlook_a_journal(self):
+        self.assertTrue(self.run_gc()["gc_recorded"])
+        def probe():
+            return self.store.completed_automatic(max_entries=8, max_bytes=64 * 1024**3, preview=False)
+        self.assertEqual(probe()["gc_action"], "coalesced")
+        journal = shared._intent_path(self.root)
+        for path in (journal, journal.with_suffix(".pending"), self.root / "staging" / "unknown"):
+            path.write_bytes(b"evidence")
+            self.assertIsNone(probe())
+            self.assertEqual(path.read_bytes(), b"evidence")
+            path.unlink()
+
     def test_partial_batch_and_busy_claim_do_not_complete_the_event(self):
         self.publish(1)
         self.publish(2)

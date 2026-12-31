@@ -170,6 +170,22 @@ class SharedBackendIntegrationTests(unittest.TestCase):
                     self.assertEqual(result["shared_cache"]["gc_action"], expected)
                     self.assertEqual((package / "backend-build-receipt.json").read_bytes(), before)
                     self.assertEqual(len(list((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir())), 1)
+                digest = result["current_receipt_sha256"]
+                retry = ["maintain-packages", "--automatic", "--retry-current", digest]
+                with patch.object(backend, "_validated_package", side_effect=AssertionError("duplicate hash")):
+                    with shared._gc_leader(root):
+                        self.assertEqual(backend.main(retry), 75)
+                    self.assertEqual(backend.main(retry), 0)
+                    repeated = json.loads(output.getvalue().splitlines()[-1])
+                    self.assertFalse(repeated["local_rechecked"])
+                    self.assertEqual(repeated["shared_cache"]["gc_action"], "coalesced")
+                shared.links_changed(root)
+                with patch.object(backend, "_validated_package", wraps=backend._validated_package) as verify:
+                    self.assertEqual(backend.main(retry), 0)
+                    self.assertTrue(verify.called)
+                    verify.reset_mock()
+                    self.assertEqual(backend.main([*retry[:-1], "0" * 64]), 0)
+                    self.assertTrue(verify.called)
 
     def test_shared_preview_keeps_group_retention_and_fails_closed_on_ambiguous_mode(self):
         fixture = fixtures.BackendPackageTests()

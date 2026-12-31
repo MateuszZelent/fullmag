@@ -42,11 +42,14 @@ def safe_path(path, *, directory=False):
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts:
         raise StoreError("shared cache path must be absolute without traversal")
-    for item in (*reversed(path.parents), path):
-        metadata = item.lstat()
+    # Inspect the same prefixes from the root, without reconstructing
+    # every parent Path or querying the final inode twice.
+    item = ""
+    for part in path.parts:
+        item = os.path.join(item, part)
+        metadata = os.lstat(item)
         if stat.S_ISLNK(metadata.st_mode):
             raise StoreError(f"shared cache path contains a link: {item}")
-    metadata = path.lstat()
     if directory and not stat.S_ISDIR(metadata.st_mode):
         raise StoreError(f"shared cache path is not a directory: {path}")
     if not directory and not stat.S_ISREG(metadata.st_mode):
@@ -465,9 +468,11 @@ def _gc_pressure(root):
 
 def _directory_event(path):
     try:
-        row = safe_path(path, directory=True)
+        row = path.lstat()
     except FileNotFoundError:
         return None
+    if not stat.S_ISDIR(row.st_mode):
+        raise StoreError("invalid shared GC event directory")
     return row.st_dev, row.st_ino, row.st_nlink, row.st_mtime_ns, row.st_ctime_ns
 
 
@@ -477,6 +482,7 @@ class _GcEvent:
     def __init__(self, store, fd, entries, size, preview):
         self.root = store.root
         self.fd = fd
+        self.preview = preview
         self.policy = (entries, size, store.reference_index, preview)
         self.name = f"user.fullmag.gc-v1-{int(store.reference_index)}-{int(preview)}"
         self.links = os.fstat(fd).st_mtime_ns
@@ -484,22 +490,29 @@ class _GcEvent:
 
     def digest(self):
         # Directory generation also sees publications by older producers.
+        # The coordinator has checked the ancestry of root. Check the
+        # optional intermediate directory before inspecting its child.
+        index = _index(self.root)
+        has_parent = _directory_event(index.parent) is not None
         inputs = [self.policy, self.pressure, self.links,
                   *(_directory_event(self.root / name) for name in ("artifacts", "staging")),
-                  _directory_event(_index(self.root))]
+                  _directory_event(index) if has_parent else None]
         return hashlib.sha256(canonical(inputs)).hexdigest()
 
     def completed(self):
         try:
             raw = os.getxattr(self.fd, self.name)
         except OSError:
-            return False
+            return None
         # A missing, old, malformed or future marker only costs a fresh scan.
         if not re.fullmatch(rb"[0-9]{1,20}:[a-f0-9]{64}", raw):
-            return False
+            return None
         finished, digest = raw.split(b":")
-        return (0 <= time.time_ns() - int(finished) < 86_400 * 10**9
-                and digest == self.digest().encode())
+        if (0 <= time.time_ns() - int(finished) < 86_400 * 10**9
+                and digest == self.digest().encode()):
+            return {"schema": SCHEMA, "state": "no-op", "gc_action": "coalesced",
+                    "preview_only": self.preview, "evicted": [], "indexed": [], "released_references": []}
+        return None
 
     def finish(self):
         # Do not absorb a concurrent release or pressure transition into
@@ -553,6 +566,15 @@ class Store:
             raise StoreError("package and shared-volume aliases differ")
         return target
 
+    def completed_automatic(self, *, max_entries, max_bytes, preview):
+        """Read-only shortcut for an already validated local retry. Never replay here."""
+        with _gc_leader(self.root) as fd, locked(self.root / ".gc.lock", timeout=0, existing_only=True):
+            intent = _intent_path(self.root)
+            if (any(p.exists() or p.is_symlink() for p in (intent, intent.with_suffix(".pending")))
+                    or any((self.root / "staging").iterdir())):
+                return None
+            return _GcEvent(self, fd, max_entries, max_bytes, preview).completed()
+
     def collect(self, *, max_entries=8, max_bytes=64 * 1024**3, bounded=False, preview=False,
                 automatic=False):
         if automatic and not bounded:
@@ -579,9 +601,9 @@ class Store:
                     mkdir(path)
             if leader is not None:
                 event = _GcEvent(self, leader, max_entries, max_bytes, preview)
-                if event.completed():
-                    return {"schema": SCHEMA, "state": "no-op", "gc_action": "coalesced",
-                            "preview_only": preview, "evicted": [], "indexed": [], "released_references": []}
+                completed = event.completed()
+                if completed is not None:
+                    return completed
         with locked(lock, exclusive=False, timeout=0, existing_only=preview):
             before = _gc_stamp(self.root)
             entries = []

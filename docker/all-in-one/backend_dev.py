@@ -7576,6 +7576,25 @@ def _shared_gc_preview() -> bool:
     return value == "1"
 
 
+def _shared_maintenance(args, references, preview, *, retry_probe=False):
+    configured = os.environ.get("FULLMAG_SHARED_BACKEND_STORE")
+    if not configured:
+        return None
+    import backend_shared_store as shared
+    if configured != str(shared.ROOT):
+        _fail("shared package maintenance requires the fixed managed volume")
+    try:
+        store = shared.Store(shared.ROOT, existing_only=preview or retry_probe, reference_index=references)
+        limits = dict(max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes, preview=preview)
+        if retry_probe:
+            return store.completed_automatic(**limits)
+        return store.collect(bounded=True, automatic=args.automatic, **limits)
+    except shared.StoreBusy as error:
+        return {"state": "deferred-busy", "reason": str(error)}
+    except shared.StoreError as error:
+        _fail(str(error))
+
+
 def _maintain_packages(args) -> int:
     """Explicit maintenance: preserve current/direct rollback, never gate startup."""
     references = _package_references()
@@ -7589,38 +7608,35 @@ def _maintain_packages(args) -> int:
         control = _ensure_package_development_root(output)
         if (control / PACKAGE_ROTATION_JOURNAL_NAME).exists():
             _fail("package rotation is pending; retention refused")
-        receipt, raw, _ = _validated_package(output, "current backend package", exclude_development_control=True)
-        current = _sha256_bytes(raw)
-        retry_shared = args.retry_current == current
-        compiler_result = None
-        if not retry_shared:
-            cache_identity = (
-                _backend_cache_receipt()
-                if os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") == "group-volume-v1"
-                else None
-            )
-            _retain_package_backups(output, control, receipt, raw, cache_identity=cache_identity)
-            from backend_compiler_cache import BackendCompilerCacheError, collect as collect_compiler_cache
-            try:
-                compiler_result = collect_compiler_cache(build_root / "workspace")
-            except BackendCompilerCacheError as error:
-                _fail(str(error))
+        # A retry may only defer or acknowledge already completed work based
+        # on the old receipt. Any replay, scan or change still requires a
+        # full validation of current under the build lock.
         shared_result = None
-        configured = os.environ.get("FULLMAG_SHARED_BACKEND_STORE", "")
-        if configured:
-            import backend_shared_store as shared
-            if configured != str(shared.ROOT):
-                _fail("shared package maintenance requires the fixed managed volume")
-            try:
-                shared_result = shared.Store(
-                    Path(configured), existing_only=preview, reference_index=references
-                ).collect(
-                    max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes,
-                    bounded=True, preview=preview, automatic=args.automatic)
-            except shared.StoreBusy as error:
-                shared_result = {"state": "deferred-busy", "reason": str(error)}
-            except shared.StoreError as error:
-                _fail(str(error))
+        if args.automatic and args.retry_current:
+            raw, _ = _read_regular(output / "backend-build-receipt.json", "current receipt", 8 * 1024**2)
+            if args.retry_current == _sha256_bytes(raw):
+                shared_result = _shared_maintenance(args, references, preview, retry_probe=True)
+        compiler_result = None
+        if shared_result is None:
+            receipt, raw, _ = _validated_package(output, "current backend package", exclude_development_control=True)
+            current = _sha256_bytes(raw)
+            retry_shared = args.retry_current == current
+            if not retry_shared:
+                cache_identity = (
+                    _backend_cache_receipt()
+                    if os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") == "group-volume-v1"
+                    else None
+                )
+                _retain_package_backups(output, control, receipt, raw, cache_identity=cache_identity)
+                from backend_compiler_cache import BackendCompilerCacheError, collect as collect_compiler_cache
+                try:
+                    compiler_result = collect_compiler_cache(build_root / "workspace")
+                except BackendCompilerCacheError as error:
+                    _fail(str(error))
+            shared_result = _shared_maintenance(args, references, preview)
+        else:
+            current = args.retry_current
+            retry_shared = True
         deferred = (shared_result or {}).get("state") == "deferred-busy"
         print(json.dumps({"schema": "fullmag.package-maintenance.v1",
                   "state": "deferred-busy" if deferred else "succeeded",

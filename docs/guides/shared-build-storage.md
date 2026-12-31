@@ -136,7 +136,11 @@ i sprawdź lease. Nie kasuj znacznika aktywnej operacji.
 
 Po gotowości API każda grupa nadal sprawdza pakiet bieżący, rollback i prywatny
 cache. Przy ponowieniu odroczonej kontroli wspólnej ten sam skrót zweryfikowanego
-pakietu pozwala pominąć lokalną retencję. Nie ma procesu skanującego co 5 sekund.
+pakietu pozwala pominąć lokalną retencję. Przy ponowieniu automatycznym
+i zgodnym skrócie receiptu worker może odroczyć zajętą operację albo potwierdzić
+wcześniej ukończony skan bez ponownego czytania plików pakietu. Ta ścieżka
+nie zmienia danych. Nowy skan, odzyskanie dziennika albo zmiana receiptu
+wymagają pełnej walidacji. Nie ma procesu skanującego co 5 sekund.
 Ręczne `maintain-packages` wymusza sprawdzenie także bez zmian.
 
 Na jednym wolumenie pakietów Podmana tylko jeden proces na raz uzyskuje
