@@ -69,6 +69,7 @@ vi.mock("@/shared/ui/Resizable", () => {
     inert?: boolean;
   }) => <div className={className} id={id} inert={inert}>{children}</div>;
   return {
+    readStoredPanelLayout: () => undefined,
     ResizablePanelGroup: Container,
     ResizablePanel: Container,
     ResizableHandle: () => <div data-testid="resize-handle" />,
