@@ -236,6 +236,26 @@ class FemMagnetizationOrderTest(unittest.TestCase):
             self.assertEqual(rf["study"]["solver_policy"]["method"], "lagrange_direct_fp32")
             self.assertEqual(rf["study"]["solver_policy"]["preconditioner_workspace_bytes"], 28 << 30)
 
+    def test_lagrange_rf_preserves_frequency_indices_through_both_script_exports(self):
+        frequencies = [14.263e9, 14.163e9, 14.363e9, 14.263e9]
+        source = self.consistent_model().replace("[14.26e9]", repr(frequencies))
+        loaded = self.load(source)
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        for index, script in enumerate((
+            source, render_scene_document_as_script(scene), render_loaded_problem_as_script(loaded),
+        )):
+            restored = self.load(script, f"sweep{index}.py")
+            relax, rf = (s.problem.to_ir(include_geometry_assets=False) for s in restored.stages)
+            self.assertEqual(relax["study"]["algorithm"], "tangent_newton")
+            self.assertEqual(rf["study"]["equilibrium"]["kind"], "relaxed_initial_state")
+            self.assertEqual(rf["study"]["solver_policy"]["method"], "lagrange_direct_fp32")
+            self.assertEqual(rf["study"]["frequencies_hz"]["values_hz"], frequencies)
+
+    def test_lagrange_rf_rejects_empty_or_invalid_frequency_lists(self):
+        for values in ("[]", "[14.263e9, 0]", "[14.263e9, -1]", "[14.263e9, 1e999]", "[14.263e9, float('nan')]"):
+            with self.subTest(values=values), self.assertRaisesRegex(ValueError, "frequencies_hz"):
+                self.load(self.consistent_model().replace("[14.26e9]", values))
+
     def test_newton_budget_survives_both_script_exports_independently_of_rf(self):
         source = self.consistent_model().replace(
             "study.exchange()", "study.exchange()\nstudy.fem_demag_solver(rtol=1e-12, newton_workspace_bytes=34359738368)"
@@ -327,7 +347,6 @@ class FemMagnetizationOrderTest(unittest.TestCase):
             ("14.26e9],", "14.26e9], excitation_phase_rad=1.0,"),
             ("lagrange_direct_fp32", "cpu_sparse_direct"),
             ('equilibrium_source="relax"', 'equilibrium_source="provided"'),
-            ('frequencies_hz=[14.26e9]', 'frequencies_hz=[14.26e9, 15e9]'),
             ('solver_method="lagrange_direct_fp32",', 'solver_method="lagrange_direct_fp32", solver_restart_iterations=64,'),
             ('solver_method="lagrange_direct_fp32",', 'solver_method="lagrange_direct_fp32", solver_preconditioner="bernstein_poisson_fp32",'),
         ):
