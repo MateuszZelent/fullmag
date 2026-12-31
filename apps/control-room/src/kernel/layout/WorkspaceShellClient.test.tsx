@@ -61,7 +61,7 @@ const ACTIVE_IDLE_LIFECYCLE = {
 } as const;
 
 // This custom DOM checks shell lifetime; browser layout and gestures need a browser.
-vi.mock("@/shared/ui/Resizable", () => {
+vi.mock("@/shared/ui/Resizable", async (importOriginal) => {
   const Container = ({ children, className, id, inert }: {
     children?: ReactNode;
     className?: string;
@@ -69,7 +69,7 @@ vi.mock("@/shared/ui/Resizable", () => {
     inert?: boolean;
   }) => <div className={className} id={id} inert={inert}>{children}</div>;
   return {
-    readStoredPanelLayout: () => undefined,
+    ...await importOriginal<typeof import("@/shared/ui/Resizable")>(),
     ResizablePanelGroup: Container,
     ResizablePanel: Container,
     ResizableHandle: () => <div data-testid="resize-handle" />,
