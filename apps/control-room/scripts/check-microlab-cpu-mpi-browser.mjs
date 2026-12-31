@@ -26,6 +26,8 @@ try {
   const errors = [];
   const requests = new Map();
   const released = new Set();
+  const solves = new Map();
+  const checked = new Set();
   page.on("pageerror", error => errors.push(error.message));
 
   // Run the real UI. No session, queue command or credential may reach a server.
@@ -56,7 +58,7 @@ try {
     const data = req.postDataJSON();
     const { operation, request_id: id } = data;
     if (operation === "catalog") return reply({
-      operation, enabled: true, cpu_mpi_max_nodes: 6, partitions: ["standard", "proxima-cpu"],
+      operation, enabled: true, cpu_mpi_max_nodes: 6, cpu_mpi_box_solve_enabled: true, partitions: ["standard", "proxima-cpu"],
       workers: [], projects: [{ id: 12, name: "Thin films" }], activity: [], cpu_mpi_open_requests: [],
     });
     if (operation === "plan_cpu_mpi") {
@@ -78,6 +80,28 @@ try {
     }
     const receipt = requests.get(id);
     if (receipt && operation === "status_cpu_mpi") return reply({ ...receipt, operation });
+    if (receipt && operation === "solve_cpu_mpi" && !solves.has(data.solve_id)) {
+      const [row] = receipt.reservations;
+      const { nodes, ranks_per_node: perNode } = receipt.spec.allocation;
+      if (row.status === "RUNNING" && row.task_id === data.task_id && row.attempt_id === data.expected_attempt_id &&
+          row.slurm_job_id === data.expected_slurm_job_id && data.model?.schema === "fullmag.cpu_mpi.box.v1") {
+        const { model, ...identity } = data;
+        solves.set(data.solve_id, { identity, model });
+        return reply({ ...identity, engine: model.engine, nodes, ranks: nodes * perNode, state: "running", summary: null });
+      }
+    }
+    const previous = solves.get(data.solve_id);
+    if (receipt && previous && operation === "status_cpu_mpi_solve") {
+      const { identity, model } = previous;
+      const { nodes, ranks_per_node: perNode } = receipt.spec.allocation;
+      if (Object.keys(data).length === Object.keys(identity).length &&
+          Object.keys(identity).every(k => k === "operation" || data[k] === identity[k])) {
+        checked.add(data.solve_id);
+        return reply({ ...identity, operation, engine: model.engine, nodes, ranks: nodes * perNode,
+          state: "succeeded", summary: { steps: model.steps, time_s: model.dt_s * model.steps,
+            solve_seconds: 1, peak_rss_kib: 2048, mean_m: [1, 0, 0], energy_j: 0, max_unit_error: 0 } });
+      }
+    }
     if (receipt && operation === "release_cpu_mpi") {
       const [row] = receipt.reservations;
       if (row.task_id === data.task_id && row.attempt_id === data.expected_attempt_id &&
@@ -117,6 +141,28 @@ try {
       await button(partition).click();
       assert.equal(requests.size, task - 100, "Planning must not reserve nodes");
       await button("Reserve " + nodes + " nodes").click();
+      await button("Solve CPU #" + task).click();
+      const dialog = page.getByRole("dialog", { name: "CPU MPI solve" });
+      for (const engine of ["fdm", "fem"]) {
+        const model = { schema: "fullmag.cpu_mpi.box.v1", engine, cells: [8, 8, 8], spacing_m: [3e-9, 3e-9, 3e-9],
+          steps: 4, dt_s: 2e-14, ms_a_m: 800000, aex_j_m: 1.3e-11, alpha: 0.02, gamma0_m_a_s: 221100,
+          m0: [1, 0, 0], field_a_m: [0, 0, 0], demag: false };
+        const before = solves.size;
+        await dialog.locator("input[type=file]").setInputFiles({
+          name: engine + ".json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(model)),
+        });
+        await dialog.getByText(engine.toUpperCase() + " · 8 × 8 × 8 cells", { exact: false }).waitFor();
+        assert.equal(solves.size, before, "Preview must not start a Solve");
+        await button("Confirm Solve CPU").click();
+        await dialog.getByText("running", { exact: true }).waitFor();
+        assert.equal(solves.size, before + 1);
+        assert.deepEqual([...solves.values()].at(-1).model, model);
+        await button("Check solve").click();
+        await dialog.getByText("succeeded", { exact: true }).waitFor();
+        assert.equal(await button("Confirm Solve CPU").isDisabled(), true);
+        assert.equal(checked.size, solves.size);
+      }
+      await dialog.getByRole("button", { name: "Close", exact: true }).click();
       await button("Release #" + task).click();
       await page.getByText("#" + task + " · CANCELLED", { exact: true }).waitFor();
       const { spec } = [...requests.values()].at(-1);
@@ -125,10 +171,11 @@ try {
       await button("New request").click();
     }
   }
+  assert.equal(solves.size, 28);
   assert.equal(requests.size, 14);
   assert.equal(released.size, requests.size);
   assert.deepEqual(errors, []);
-  console.log("MicroLab CPU MPI: 14 browser reservation and release cases passed (simulated queue).");
+  console.log("MicroLab CPU MPI: 14 reservations, 28 Solve and status checks, 14 releases passed (simulated queue).");
 } finally {
   await browser.close();
 }
