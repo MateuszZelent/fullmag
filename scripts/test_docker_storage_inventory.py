@@ -101,6 +101,10 @@ class InventoryTests(unittest.TestCase):
         path.write_text(json.dumps(proof))
         self.assertTrue(status()["shared_preview"])
         self.assertNotIn("hidden", json.dumps(status()))
+        proof["result"]["shared_cache"] = {"state": "no-op", "gc_action": "coalesced", "preview_only": True}
+        path.write_text(json.dumps(proof))
+        self.assertTrue(status()["shared_preview"])
+        self.assertEqual(status()["shared_gc_action"], "coalesced")
         os.link(path, self.root / "extra")
         self.assertEqual(status()["state"], "unknown")
         path.unlink()

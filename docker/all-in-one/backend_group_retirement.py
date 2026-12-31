@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import stat
 
-from backend_shared_store import StoreBusy, StoreError, HEX, canonical, locked, publish_record, safe_path
+from backend_shared_store import StoreBusy, StoreError, HEX, canonical, links_changed, locked, publish_record, safe_path
 
 SCHEMA = 'fullmag.shared-group-retirement.v2'
 MARKER = Path('.development/cache-maintenance/.fullmag-backend-cache-owner.json')
@@ -276,6 +276,9 @@ def retire(root, unit_keys, volume_name, archive, *, plan_sha256=None):
                 _publish(folder, key, intent)
             if not os.path.samestat(os.stat(key, dir_fd=groups, follow_symlinks=False), os.fstat(group)):
                 raise StoreError('group directory changed before removal')
+            # The shared fence prevents GC from acknowledging this signal
+            # before the unlink finishes, including partial retirement.
+            links_changed(root)
             _remove(group, '', entries, mount)
             if not os.path.samestat(os.stat(key, dir_fd=groups, follow_symlinks=False), os.fstat(group)):
                 raise StoreError('group directory changed during removal')

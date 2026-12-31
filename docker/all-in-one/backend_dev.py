@@ -5441,8 +5441,11 @@ def _resume_retirement_intent(
         )
     elif document["state"] != "retiring":
         _fail(f"prepared backend package retirement lost its tombstone: {backup_name}")
+    if target_kind == "backup" and os.environ.get("FULLMAG_SHARED_BACKEND_STORE"):
+        import backend_shared_store as shared
+        if os.environ["FULLMAG_SHARED_BACKEND_STORE"] == str(shared.ROOT):
+            shared.links_changed(shared.ROOT)
     _remove_retirement_intent(intents_root, backup_name, target_kind)
-
 
 
 def _validate_orphan_retirement_temp(
@@ -7591,7 +7594,7 @@ def _maintain_packages(args) -> int:
                     Path(configured), existing_only=preview, reference_index=references
                 ).collect(
                     max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes,
-                    bounded=True, preview=preview)
+                    bounded=True, preview=preview, automatic=args.automatic)
             except shared.StoreBusy as error:
                 shared_result = {"state": "deferred-busy", "reason": str(error)}
             except shared.StoreError as error:
@@ -7648,6 +7651,7 @@ def _parser() -> argparse.ArgumentParser:
                        choices=tuple(sorted(backend_native_contracts.ALLOWED_CONTRACTS)),
                        help="require an allowlisted native contract before package publication and API start")
     maintenance = subparsers.add_parser("maintain-packages", help="retain current/direct rollback and bound shared package cache")
+    maintenance.add_argument("--automatic", action="store_true", help=argparse.SUPPRESS)
     maintenance.add_argument("--retry-current", help=argparse.SUPPRESS)
     maintenance.add_argument("--max-shared-entries", type=int, default=8)
     maintenance.add_argument("--max-shared-bytes", type=int, default=64 * 1024**3)
