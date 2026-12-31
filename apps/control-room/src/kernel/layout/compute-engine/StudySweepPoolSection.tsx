@@ -125,6 +125,7 @@ export function StudySweepPoolSection({
   initialLocal = false,
 }: StudySweepPoolSectionProps) {
   const projectPickerId = useId();
+  const bandHintId = useId();
   const [local, setLocal] = useState(initialLocal);
   const [activeRunLocal, setActiveRunLocal] = useState(false);
   const [resumeId, setResumeId] = useState("");
@@ -726,10 +727,11 @@ export function StudySweepPoolSection({
           )}
           <label className="fm-ce__field">
             Maximum frequencies per band
-            <input type="number" min={1} max={252} step={1} value={maxBandSize} placeholder="Automatic"
+            <input type="number" min={1} max={252} step={1} value={maxBandSize} placeholder="Automatic" aria-describedby={bandHintId}
               onChange={event => setMaxBandSize(event.target.value)} />
           </label>
-          <p>Each field visit relaxes once. Frequency bands reuse that equilibrium. Smaller bands reduce peak memory and increase shard count. Stored equilibrium fields grow with mesh size and field count.</p>
+          <p>Each field visit relaxes once. All bands reuse that equilibrium. Smaller bands use less peak memory and create more tasks. Larger meshes and more visits need more storage.</p>
+          <p id={bandHintId}>Band boundaries can affect power near weak peaks. Compare a pilot with two band sizes at the same solver tolerance before launching the full map.</p>
         </fieldset>
       )}
 

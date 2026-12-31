@@ -411,6 +411,11 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
       await mountDialog();
       await act(async () => { await vi.advanceTimersByTimeAsync(200); });
       expect(document.body.textContent).toContain("Mesh size is unknown");
+      const bandSize = document.querySelector<HTMLInputElement>('input[max="252"]');
+      const hint = document.getElementById(bandSize?.getAttribute("aria-describedby") ?? "");
+      expect(hint?.textContent).toContain("weak peaks");
+      expect(hint?.textContent).toContain("solver tolerance");
+      expect(mockLaunchStudySweep).not.toHaveBeenCalled();
       expect(findButtonByText("Launch Sweep Pool").disabled).toBe(false);
       expect(mockPlanStudySweep).toHaveBeenCalledTimes(1);
       expect(mockPlanStudySweep.mock.calls[0][0].fmr_mesh_nodes).toBeUndefined();
