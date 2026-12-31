@@ -30,6 +30,7 @@ import {
   buildFdmMeshPolicyNode,
   buildMeshPolicyNode,
   buildUnresolvedMeshPolicyNode,
+  meshFreshnessState,
   resolveExplorerDomainLane,
 } from "./meshExplorerNodes";
 import {
@@ -123,6 +124,9 @@ export function buildModelTree(
     (node) => node.kind !== "object.physics.scope",
   );
 
+  const sharedDomainFreshness =
+    domainLane === "fem" ? meshFreshnessState(snapshot?.mesh ?? null) : undefined;
+
   const sessionChildren: ExplorerNode[] = [
     buildDefinitionsNode(resources),
     buildUniverseNode(universe, universeChildren),
@@ -130,6 +134,7 @@ export function buildModelTree(
       objects,
       resources,
       physicsGraph,
+      sharedDomainFreshness,
     ),
   ];
 

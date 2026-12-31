@@ -1,0 +1,194 @@
+{
+  "document": {
+    "path": "docs/physics/0412-fem-cpu-mpi-poisson-dirichlet.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "Separate implementation; this note covers the internal FEM CPU operator."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "Separate implementation; this note covers the internal FEM CPU operator."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "Separate implementation; this note covers the internal FEM CPU operator."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-fem-cpu-mpi-poisson-weak",
+      "symbols": [
+        "u",
+        "v",
+        "m",
+        "Ms",
+        "domain",
+        "mag",
+        "dV",
+        "grad"
+      ],
+      "sources": [
+        "solve"
+      ]
+    },
+    {
+      "id": "eq-fem-cpu-mpi-poisson-field",
+      "symbols": [
+        "H",
+        "u",
+        "grad"
+      ],
+      "sources": [
+        "recovery"
+      ]
+    },
+    {
+      "id": "eq-fem-cpu-mpi-poisson-energy",
+      "symbols": [
+        "E",
+        "mu",
+        "u",
+        "m",
+        "Ms",
+        "domain",
+        "mag",
+        "dV",
+        "grad"
+      ],
+      "sources": [
+        "solve"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "u",
+      "latex": "u",
+      "meaning": "Scalar magnetic potential",
+      "si_unit": "\\mathrm{A}"
+    },
+    {
+      "id": "v",
+      "latex": "v",
+      "meaning": "Scalar test function",
+      "si_unit": "1"
+    },
+    {
+      "id": "m",
+      "latex": "\\mathbf m",
+      "meaning": "Reduced magnetization",
+      "si_unit": "1"
+    },
+    {
+      "id": "Ms",
+      "latex": "M_s",
+      "meaning": "Saturation magnetization",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "H",
+      "latex": "\\mathbf H_{\\rm d}",
+      "meaning": "Demagnetizing field",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "mu",
+      "latex": "\\mu_0",
+      "meaning": "Vacuum permeability",
+      "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "E",
+      "latex": "E_{\\rm d}",
+      "meaning": "Demagnetization energy",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "domain",
+      "latex": "\\Omega",
+      "meaning": "Airbox and magnetic domain",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "mag",
+      "latex": "\\Omega_m",
+      "meaning": "Magnetic subdomain",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "dV",
+      "latex": "dV",
+      "meaning": "Volume measure",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "grad",
+      "latex": "\\nabla",
+      "meaning": "Spatial derivative",
+      "si_unit": "\\mathrm{m^{-1}}"
+    }
+  ],
+  "sources": [
+    {
+      "id": "solve",
+      "path": "backends/fem/cpu/mfem/distributed/poisson.cpp",
+      "symbol": "solve_poisson_dirichlet",
+      "responsibility": "Assemble and solve distributed Poisson"
+    },
+    {
+      "id": "recovery",
+      "path": "backends/fem/cpu/mfem/distributed/field_recovery.cpp",
+      "symbol": "recover_parallel_demag",
+      "responsibility": "Recover magnetic field"
+    },
+    {
+      "id": "test",
+      "path": "backends/fem/tests/mpi_poisson.cpp",
+      "symbol": "run_poisson_contract",
+      "responsibility": "Compare with serial MFEM"
+    },
+    {
+      "id": "spaces",
+      "path": "backends/fem/cpu/mfem/distributed/mesh.hpp",
+      "symbol": "current",
+      "responsibility": "Reject stale mesh and space revisions"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "StudyBuilder.demag.model",
+        "type": "str",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "airbox, fredkin_koehler or bem",
+        "meaning": "Demag model",
+        "backend_support": "Shared physics",
+        "problem_ir": "energy_terms[kind=demag]"
+      },
+      {
+        "python": "StudyBuilder.demag.variant",
+        "type": "str",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "airbox variant, including dirichlet",
+        "meaning": "Boundary variant",
+        "backend_support": "Shared physics",
+        "problem_ir": "energy_terms[kind=demag].boundary"
+      }
+    ]
+  }
+}

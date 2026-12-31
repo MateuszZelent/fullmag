@@ -46,6 +46,7 @@ import {
 } from "./NoDivergenceFenceDialog";
 import { canUseLocalDesktopFs } from "@/kernel/runtime/runtimeContext";
 import {
+  bindSessionScript,
   buildHydrationPayloadFromResponse,
   clearSessionExecutionConsent,
   errorMessageOf,
@@ -82,6 +83,7 @@ import {
 } from "./scriptEditorStore";
 
 const ANALYZE_DEBOUNCE_MS = 100;
+const PATCH_SYNC_DEBOUNCE_MS = 120;
 
 interface PendingFencePrompt {
   readonly pendingActionLabel: string;
@@ -183,6 +185,7 @@ export function ScriptAuthoringSessionBridge() {
   const [pendingFormOwner] = useState<symbol>(() => Symbol("scriptBuffer"));
   const lastSessionIdRef = useRef<string | null>(null);
   const authoringPinRef = useRef<string | null>(null);
+  const bindingRef = useRef<{ scope: string; busy: boolean; unverified: boolean } | null>(null);
   const consentedExactKeysRef = useRef<Set<string>>(new Set());
   const consentedBindingKeysRef = useRef<Set<string>>(new Set());
   const lastHydratedScriptRef = useRef<LastHydratedScriptSnapshot | null>(null);
@@ -395,6 +398,7 @@ export function ScriptAuthoringSessionBridge() {
       incomingBindingRev === prevHydrated.bindingRevision &&
       !hasNewDiskDriftSignal;
 
+    if (sameSession && incomingBindingRev < storeSnap.bindingRevision) return;
     if (isStaleRevision || isDuplicateRevision) {
       return;
     }
@@ -434,6 +438,7 @@ export function ScriptAuthoringSessionBridge() {
     scriptEditorStore.hydrateFromServer(
       buildHydrationPayloadFromResponse(scriptData, {
         sessionId,
+        preserveDirtyBufferAcrossRebind: bindingChanged,
         liveSceneRevision: liveSceneRevisionRef.current,
       }),
     );
@@ -557,129 +562,165 @@ export function ScriptAuthoringSessionBridge() {
       return;
     }
 
-    lastSyncedSceneRevRef.current = liveSceneRevision;
-    pendingRebaseAfterSceneRevRef.current = null;
-    const expectedBufferRevision = snap.bufferRevision;
-    const sourceToPatch = shouldCommit ? snap.appliedSource : snap.bufferSource;
     const controller = new AbortController();
+    const timer = setTimeout(() => {
+      if (controller.signal.aborted) return;
+      const latestSnap = scriptEditorStore.getSnapshot();
+      if (
+        !latestSnap.hydrated ||
+        latestSnap.appliedSceneRevision === null ||
+        liveSceneRevision <= latestSnap.appliedSceneRevision ||
+        lastSyncedSceneRevRef.current === liveSceneRevision ||
+        isApplyingOrRestoringRef.current
+      ) {
+        return;
+      }
+      const latestApprovedRebase =
+        pendingRebaseAfterSceneRevRef.current !== null &&
+        liveSceneRevision > pendingRebaseAfterSceneRevRef.current;
+      const latestCleanBuffer = latestSnap.bufferSource === latestSnap.appliedSource;
+      const latestCleanInSync =
+        latestCleanBuffer &&
+        (!latestSnap.unpatchedSceneDrift ||
+          latestSnap.origin === "generated" ||
+          latestSnap.origin === "none");
+      const latestShouldCommit = latestCleanInSync && latestSnap.scriptRevision > 0;
+      if (!latestShouldCommit && !latestApprovedRebase) {
+        return;
+      }
 
-    void kernel.api.model
-      .patchScript(
-        {
-          mode: "preview",
-          ...(shouldCommit ? { commit: true } : {}),
-          source: sourceToPatch,
-          base_scene_revision: snap.appliedSceneRevision,
-          target_scene_revision: liveSceneRevision,
-        },
-        {
-          signal: controller.signal,
-          sessionScopeKey: sessionScopeKeyRef.current ?? undefined,
-        },
-      )
-      .then(async (response) => {
-        if (controller.signal.aborted) return;
-        const unpatchable = response.result.unpatchable ?? [];
-        if (approvedRebase && !cleanInSync) {
-          if (unpatchable.length > 0) {
-            scriptEditorStore.markUnpatchedSceneDrift(unpatchable);
+      lastSyncedSceneRevRef.current = liveSceneRevision;
+      pendingRebaseAfterSceneRevRef.current = null;
+      const expectedBufferRevision = latestSnap.bufferRevision;
+      const sourceToPatch = latestShouldCommit
+        ? latestSnap.appliedSource
+        : latestSnap.bufferSource;
+
+      void kernel.api.model
+        .patchScript(
+          {
+            mode: "preview",
+            ...(latestShouldCommit ? { commit: true } : {}),
+            source: sourceToPatch,
+            base_scene_revision: latestSnap.appliedSceneRevision,
+            target_scene_revision: liveSceneRevision,
+          },
+          {
+            signal: controller.signal,
+            sessionScopeKey: sessionScopeKeyRef.current ?? undefined,
+          },
+        )
+        .then(async (response) => {
+          if (controller.signal.aborted) return;
+          const unpatchable = response.result.unpatchable ?? [];
+          if (latestApprovedRebase && !latestCleanInSync) {
+            if (unpatchable.length > 0) {
+              scriptEditorStore.markUnpatchedSceneDrift(unpatchable);
+              return;
+            }
+            if (
+              scriptEditorStore.getSnapshot().bufferRevision !== expectedBufferRevision
+            ) {
+              return;
+            }
+            scriptEditorStore.applyRebasedBufferPatch({
+              expectedBufferRevision,
+              edits: response.result.edits,
+              rebasedSceneRevision: liveSceneRevision,
+            });
+            return;
+          }
+
+          // Clean IN_SYNC auto-sync (`commit: true`): never claim IN_SYNC unless
+          // the backend persisted S2_applied (`response.committed === true`) cleanly.
+          if (
+            response.unpatched_scene_drift === true ||
+            unpatchable.length > 0 ||
+            response.committed !== true
+          ) {
+            scriptEditorStore.markUnpatchedSceneDrift(
+              unpatchable,
+              response.script_revision,
+            );
+            if (
+              typeof response.script_revision === "number" &&
+              Number.isFinite(response.script_revision)
+            ) {
+              kernel.authoringHistory?.syncScriptRevision(response.script_revision);
+            }
             return;
           }
           if (
             scriptEditorStore.getSnapshot().bufferRevision !== expectedBufferRevision
           ) {
+            if (
+              typeof response.script_revision === "number" &&
+              Number.isFinite(response.script_revision)
+            ) {
+              kernel.authoringHistory?.syncScriptRevision(response.script_revision);
+            }
+            refetchScript();
             return;
           }
-          scriptEditorStore.applyRebasedBufferPatch({
-            expectedBufferRevision,
+          const nextSha =
+            response.patched_source_sha256 ??
+            (response.result.edits.length === 0 && response.source_sha256
+              ? response.source_sha256
+              : await computeUtf8Sha256Hex(
+                  response.result.patched_source ?? sourceToPatch,
+                ));
+          if (controller.signal.aborted) return;
+          if (
+            scriptEditorStore.getSnapshot().bufferRevision !== expectedBufferRevision
+          ) {
+            if (
+              typeof response.script_revision === "number" &&
+              Number.isFinite(response.script_revision)
+            ) {
+              kernel.authoringHistory?.syncScriptRevision(response.script_revision);
+            }
+            refetchScript();
+            return;
+          }
+          const patchResult = scriptEditorStore.applySurgicalPatchFromServer({
             edits: response.result.edits,
-            rebasedSceneRevision: liveSceneRevision,
+            expectedBufferRevision,
+            newAppliedSourceSha256: nextSha,
+            newScriptRevision: response.script_revision,
+            newSceneRevision: liveSceneRevision,
+            unsavedToDisk:
+              response.result.edits.length > 0
+                ? true
+                : scriptEditorStore.getSnapshot().unsavedToDisk,
           });
-          return;
-        }
-
-        // Clean IN_SYNC auto-sync (`commit: true`): never claim IN_SYNC unless
-        // the backend persisted S2_applied (`response.committed === true`) cleanly.
-        if (
-          response.unpatched_scene_drift === true ||
-          unpatchable.length > 0 ||
-          response.committed !== true
-        ) {
-          scriptEditorStore.markUnpatchedSceneDrift(
-            unpatchable,
-            response.script_revision,
-          );
-          if (
-            typeof response.script_revision === "number" &&
-            Number.isFinite(response.script_revision)
-          ) {
-            kernel.authoringHistory?.syncScriptRevision(response.script_revision);
+          if (patchResult) {
+            kernel.authoringHistory?.attachCommittedScriptForSceneRevision({
+              sceneRevision: liveSceneRevision,
+              scriptAfter: patchResult.text,
+              scriptAfterSha256: nextSha,
+              scriptRevision: response.script_revision,
+            });
           }
-          return;
-        }
-        if (
-          scriptEditorStore.getSnapshot().bufferRevision !== expectedBufferRevision
-        ) {
-          if (
-            typeof response.script_revision === "number" &&
-            Number.isFinite(response.script_revision)
-          ) {
-            kernel.authoringHistory?.syncScriptRevision(response.script_revision);
+          kernel.authoringHistory?.syncScriptRevision(response.script_revision);
+        })
+        .catch((error: unknown) => {
+          if (!controller.signal.aborted) {
+            if (lastSyncedSceneRevRef.current === liveSceneRevision) {
+              lastSyncedSceneRevRef.current = null;
+            }
+            const status =
+              error && typeof error === "object" && "status" in error
+                ? (error as { status?: unknown }).status
+                : null;
+            if (status === 409) {
+              refetchScript();
+            }
           }
-          refetchScript();
-          return;
-        }
-        const nextSha =
-          response.patched_source_sha256 ??
-          (response.result.edits.length === 0 && response.source_sha256
-            ? response.source_sha256
-            : await computeUtf8Sha256Hex(
-                response.result.patched_source ?? sourceToPatch,
-              ));
-        if (controller.signal.aborted) return;
-        if (
-          scriptEditorStore.getSnapshot().bufferRevision !== expectedBufferRevision
-        ) {
-          if (
-            typeof response.script_revision === "number" &&
-            Number.isFinite(response.script_revision)
-          ) {
-            kernel.authoringHistory?.syncScriptRevision(response.script_revision);
-          }
-          refetchScript();
-          return;
-        }
-        const patchResult = scriptEditorStore.applySurgicalPatchFromServer({
-          edits: response.result.edits,
-          expectedBufferRevision,
-          newAppliedSourceSha256: nextSha,
-          newScriptRevision: response.script_revision,
-          newSceneRevision: liveSceneRevision,
-          unsavedToDisk:
-            response.result.edits.length > 0
-              ? true
-              : scriptEditorStore.getSnapshot().unsavedToDisk,
         });
-        if (patchResult) {
-          kernel.authoringHistory?.attachCommittedScriptForSceneRevision({
-            sceneRevision: liveSceneRevision,
-            scriptAfter: patchResult.text,
-            scriptAfterSha256: nextSha,
-            scriptRevision: response.script_revision,
-          });
-        }
-        kernel.authoringHistory?.syncScriptRevision(response.script_revision);
-      })
-      .catch(() => {
-        if (
-          !controller.signal.aborted &&
-          lastSyncedSceneRevRef.current === liveSceneRevision
-        ) {
-          lastSyncedSceneRevRef.current = null;
-        }
-      });
+    }, PATCH_SYNC_DEBOUNCE_MS);
 
     return () => {
+      clearTimeout(timer);
       controller.abort();
     };
   }, [liveSceneRevision, kernel.api, kernel.authoringHistory, refetchScript]);
@@ -715,6 +756,12 @@ export function ScriptAuthoringSessionBridge() {
 
   const applyToScene = useCallback(
     (input?: ScriptApplyActionInput): Promise<ScriptEditorActionResult> => {
+      if (bindingRef.current?.scope === sessionScopeKeyRef.current) {
+        return Promise.resolve({
+          status: "failed",
+          message: "Verify the session script with Bind script before applying it.",
+        });
+      }
       const localPinAllowed =
         typeof kernel.api?.isLocalAuthoringPinAllowed === "function"
           ? kernel.api.isLocalAuthoringPinAllowed()
@@ -750,6 +797,13 @@ export function ScriptAuthoringSessionBridge() {
 
   const saveToDisk = useCallback(
     (input: ScriptSaveActionInput): Promise<ScriptEditorActionResult> => {
+      // A server-side bind changes the save target before the file has been reviewed.
+      if (input.target === "session_script" && bindingRef.current?.scope === sessionScopeKeyRef.current) {
+        return Promise.resolve({
+          status: "failed",
+          message: "Verify the session script with Bind script before saving. You can export a copy.",
+        });
+      }
       const localPinAllowed =
         typeof kernel.api?.isLocalAuthoringPinAllowed === "function"
           ? kernel.api.isLocalAuthoringPinAllowed()
@@ -918,6 +972,34 @@ export function ScriptAuthoringSessionBridge() {
   // 10. Register live host actions.
   useEffect(() => {
     return registerScriptEditorHostActions({
+      bindSessionScript: async (entry, id, scope) => {
+        const isCurrent = () => sessionScopeKeyRef.current === scope && sessionIdRef.current === id;
+        if (!isCurrent() || isApplyingRef.current || bindingRef.current?.busy) {
+          return { status: "failed", message: "Wait for the active script and refresh the session files." };
+        }
+        const attempt = {
+          scope,
+          busy: true,
+          unverified: bindingRef.current?.scope === scope && bindingRef.current.unverified,
+        };
+        bindingRef.current = attempt;
+        try {
+          await bindSessionScript(kernel.api, entry, id, scope, authoringPinRef.current, () => {
+            attempt.unverified = true;
+            if (isCurrent()) {
+              clearSessionExecutionConsent(consentedExactKeysRef.current, consentedBindingKeysRef.current);
+            }
+          }, isCurrent);
+          attempt.unverified = false;
+          kernel.authoringHistory?.syncScriptRevision(scriptEditorStore.getSnapshot().scriptRevision);
+          return { status: "completed" };
+        } catch (error) {
+          return { status: "failed", message: errorMessageOf(error) };
+        } finally {
+          attempt.busy = false;
+          if (!attempt.unverified) bindingRef.current = null;
+        }
+      },
       applyToScene,
       saveToDisk,
       reloadFromDisk,
@@ -947,6 +1029,7 @@ export function ScriptAuthoringSessionBridge() {
     syncUnpatchedScript,
     reviewUnpatchedInScript,
     kernel.api,
+    kernel.authoringHistory,
   ]);
 
   // 11. Register persistent `"scriptBuffer"` owner in `PendingFormRegistry` (Review Focus #3).

@@ -14,16 +14,69 @@ use tauri_plugin_dialog::DialogExt;
 
 const MAX_PROJECT_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
     pub api_base: String,
     pub ui_url: String,
     pub launch_intent: String,
 }
 
+/// Interior-mutable host state for `AppConfig` managed once at startup so
+/// async sidecar boot retries update configuration in place instead of being
+/// ignored by repeated `app.manage(...)` calls.
+#[derive(Debug, Clone, Default)]
+pub struct AppConfigState {
+    inner: std::sync::Arc<std::sync::Mutex<Option<AppConfig>>>,
+}
+
+impl AppConfigState {
+    pub fn set(&self, config: AppConfig) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(config);
+    }
+
+    pub fn clear(&self) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    pub fn get(&self) -> Option<AppConfig> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// Ephemeral capability held by the native desktop process for its API sidecar.
 #[derive(Debug, Clone, Default)]
-pub struct LocalComputeOperatorCapability(pub Option<String>);
+pub struct LocalComputeOperatorCapability {
+    token: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl LocalComputeOperatorCapability {
+    pub fn set(&self, token: Option<String>) {
+        *self
+            .token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = token;
+    }
+
+    pub fn clear(&self) {
+        self.set(None);
+    }
+
+    pub fn get(&self) -> Option<String> {
+        self.token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
 
 /// Rust-only managed registry mapping each bridged Tauri WebView window label
 /// (e.g. `"main"`, `"script-run-<id>"`) to its private `WindowBridgeSessionBootstrap`.
@@ -895,8 +948,10 @@ pub async fn reveal_in_file_manager(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn get_app_config(app: AppHandle) -> AppConfig {
-    app.state::<AppConfig>().inner().clone()
+pub fn get_app_config(config: State<'_, AppConfigState>) -> Result<AppConfig, String> {
+    config
+        .get()
+        .ok_or_else(|| "Application configuration is not ready yet".to_string())
 }
 
 fn normalized_api_origin(raw: &str) -> Result<(String, String, u16), String> {
@@ -944,28 +999,27 @@ fn verify_local_sidecar_target_api_base(
 #[tauri::command]
 pub fn local_compute_operator_capability(
     window: WebviewWindow,
-    config: State<'_, AppConfig>,
+    config: State<'_, AppConfigState>,
     capability: State<'_, LocalComputeOperatorCapability>,
     target_api_base: Option<String>,
 ) -> Result<Option<String>, String> {
     if window.label() != "main" {
         return Ok(None);
     }
+    let Some(config) = config.get() else {
+        return Ok(None);
+    };
     let Ok(current) = window.url() else {
         return Ok(None);
     };
     let Ok(expected) = url::Url::parse(&config.ui_url) else {
         return Ok(None);
     };
-    if current.scheme() != expected.scheme()
-        || current.host_str() != expected.host_str()
-        || current.port_or_known_default() != expected.port_or_known_default()
-        || current.path() != expected.path()
-    {
+    if !crate::desktop_acl::is_workspace_navigation(&expected, &current) {
         return Ok(None);
     }
     verify_local_sidecar_target_api_base(&config.api_base, target_api_base.as_deref())?;
-    Ok(capability.0.clone())
+    Ok(capability.get())
 }
 
 fn resolve_local_window_bridge_capability(
@@ -1436,5 +1490,40 @@ mod tests {
         // Removal clears the window entry cleanly.
         registry.remove("main");
         assert!(registry.get("main").is_none());
+    }
+
+    #[test]
+    fn mutable_app_config_and_operator_capability_replace_and_clear_cleanly_across_retries() {
+        let cfg_state = super::AppConfigState::default();
+        let cap_state = super::LocalComputeOperatorCapability::default();
+        assert!(cfg_state.get().is_none());
+        assert!(cap_state.get().is_none());
+
+        let first = super::AppConfig {
+            api_base: "http://127.0.0.1:8081/".into(),
+            ui_url: "http://127.0.0.1:8081/workspace/?fullmag_api_instance=11111111-1111-4111-8111-111111111111".into(),
+            launch_intent: "hub".into(),
+        };
+        cfg_state.set(first.clone());
+        cap_state.set(Some("cap-attempt-1".into()));
+        assert_eq!(cfg_state.get(), Some(first));
+        assert_eq!(cap_state.get().as_deref(), Some("cap-attempt-1"));
+
+        // Rollback on late boot failure clears both slots.
+        cfg_state.clear();
+        cap_state.clear();
+        assert!(cfg_state.get().is_none());
+        assert!(cap_state.get().is_none());
+
+        // Retry updates both slots in place with fresh attempt #2 values.
+        let second = super::AppConfig {
+            api_base: "http://127.0.0.1:8082/".into(),
+            ui_url: "http://127.0.0.1:8082/workspace/?fullmag_api_instance=22222222-2222-4222-8222-222222222222".into(),
+            launch_intent: "hub".into(),
+        };
+        cfg_state.set(second.clone());
+        cap_state.set(Some("cap-attempt-2".into()));
+        assert_eq!(cfg_state.get(), Some(second));
+        assert_eq!(cap_state.get().as_deref(), Some("cap-attempt-2"));
     }
 }

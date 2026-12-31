@@ -1445,7 +1445,7 @@
     "function_anchor": "read_prescribed_mel_layer@36be83fe6c23b416",
     "api": "cudaMemcpyAsync",
     "api_ordinal": 1,
-    "call_hash": "37561c44e05df171",
+    "call_hash": "e37ea7ef714bfa83",
     "direction_classifier": "D2H",
     "reason": "read_prescribed_mel_layer:cudaMemcpyAsync#1",
     "category": "control_scalar",

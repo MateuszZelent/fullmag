@@ -25,6 +25,7 @@ import type {
 import type { TextureOverlaySpec } from "@/shared/domain/analysis/textureOverlay";
 
 export const MAX_PINNED_COMPARE_SOURCES = 4;
+export const ANALYZE_NODE_INSPECTOR_TOOL_ID = "__analyze-node-inspector__";
 export const ANALYZE_SPATIAL_INSPECTOR_TOOL_ID = "__analyze-spatial-visualization__";
 export const DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE =
   "No simulated spatial eigenmode for this point — showing analytic model";
@@ -83,7 +84,8 @@ export const DEFAULT_ANALYSIS_CONTEXT_STATE: AnalysisContextState = {
   spatialVisualization: { ...DEFAULT_ANALYZE_SPATIAL_VISUALIZATION },
   spatialOverlay: null,
   textureSelection: null,
-  analyticOverlayEnabled: true,
+  /** Spec 36 §6: never attach or auto-render analytical overlays without explicit user action. */
+  analyticOverlayEnabled: false,
   analyticOnlyNotice: false,
   analyticOnlyNoticeMessage: null,
 };

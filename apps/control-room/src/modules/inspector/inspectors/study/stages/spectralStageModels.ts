@@ -9,6 +9,7 @@ import {
   validateStudyStageDraft,
   type StudyStageDraft,
 } from "../../../panels/StudyStageAuthoringModel";
+import { directP2PredecessorIssue } from "../../../panels/stages/studyWorkflowState";
 import { serializeStageEnabled } from "../../../panels/stages/StageSharedControls";
 import {
   SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS,
@@ -374,7 +375,8 @@ export interface FrequencyResponseStageSpecDraft {
   kGridCountX: number;
   kGridMaxRadPerM: number;
   kSamplingJson: string;
-  solverMethod: FrequencyResponseSolverMethod;
+  // Direct P2 is imported from Python and is not a generic solver choice.
+  solverMethod: FrequencyResponseSolverMethod | "lagrange_direct_fp32";
   solverPreconditioner?: string;
   solverPreconditionerWorkspaceBytes?: string;
   normalization: "unit_l2" | "unit_max_amplitude";
@@ -482,20 +484,18 @@ export function buildHydratedFrequencyResponseBaseline({
         : `freq_${selectedStageIndex + 1}`);
     const precision: "double" | "single" =
       globalDraft.requestedPrecision === "single" ? "single" : "double";
-    const hasPrecedingRelax = stageDrafts
-      .slice(0, Math.max(0, selectedStageIndex))
-      .some((s) => s.kind === "relax");
+    const hasPrecedingRelax = d.solverMethod === "lagrange_direct_fp32"
+      ? directP2PredecessorIssue(stageDrafts, selectedStageIndex) === null
+      : stageDrafts.slice(0, Math.max(0, selectedStageIndex)).some((s) => s.kind === "relax");
     const hasAuthoredSweep = Boolean(d.frequenciesHz?.trim());
     const parsedExplicit = hasAuthoredSweep
       ? parseExplicitFrequencySweepHz(d.frequenciesHz ?? "")
       : { frequenciesHz: [], error: null };
     const freqs = parsedExplicit.frequenciesHz;
     const kGridMeta = parseKGridMetadata(d.kSampling);
-    const solverMethod = (
-      SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS as readonly string[]
-    ).includes(d.solverMethod ?? "")
-      ? (d.solverMethod as FrequencyResponseSolverMethod)
-      : "auto";
+    const solverMethod = d.solverMethod === "lagrange_direct_fp32"
+      ? d.solverMethod
+      : SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS.find((method) => method === d.solverMethod) ?? "auto";
     const rawBc = d.bc?.trim() ?? "";
     const migratedBc =
       rawBc === "periodic_1d" || rawBc === "periodic_2d" ? "periodic" : rawBc;

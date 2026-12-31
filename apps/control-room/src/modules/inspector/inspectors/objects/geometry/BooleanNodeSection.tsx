@@ -16,7 +16,7 @@ import {
   Scissors,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import type { JsonObject, SceneResource } from "@/kernel/api/apiTypes";
 import {
@@ -244,22 +244,28 @@ export function BooleanNodeSection({
     return bounds?.size[2] ?? null;
   }, [parsed.operands]);
 
+  const busyRef = useRef(false);
+
   const commitOperandUpdate = useCallback(
     async (
       label: string,
       mutation: (rev: number) => Promise<{ committed_scene?: SceneResource; scene_revision?: number }>,
     ) => {
-      if (busy || baseRevision === null) return null;
+      if (busyRef.current || busy || baseRevision === null) return null;
+      busyRef.current = true;
       setBusy(true);
       setErrorMessage(null);
       try {
+        let flushedDraft = false;
         if (hasDirtyDraft && onFlushDraft) {
           const flushed = await onFlushDraft();
           if (!flushed) return null;
+          flushedDraft = true;
         }
         return await commitGeometryStackTransaction({
           kernel,
           label,
+          refetchSceneBeforeExecute: flushedDraft,
           sceneData,
           sessionScopeKey,
           execute: ({ baseRevision: historyRev }) =>
@@ -271,6 +277,7 @@ export function BooleanNodeSection({
         );
         return null;
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     },

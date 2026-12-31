@@ -50,7 +50,7 @@ function modeVisualizationSchema(moduleId: string): string | undefined {
 }
 
 function isDrivenPinnedVisualization(def: PostprocessingDefinition): boolean {
-  const fieldId = def.data_ref.field_id ?? "";
+  const fieldId = def.data_ref?.field_id ?? "";
   if (fieldId.startsWith("analysis:eigen:")) return false;
   if (fieldId.startsWith("analysis:frequency-response:")) return true;
   const settings =
@@ -65,11 +65,11 @@ function isDrivenPinnedVisualization(def: PostprocessingDefinition): boolean {
   ) {
     return true;
   }
-  const itemId = (def.data_ref.item_id ?? "").toLowerCase();
+  const itemId = (def.data_ref?.item_id ?? "").toLowerCase();
   if (itemId.startsWith("frequency") || itemId.startsWith("response")) {
     return true;
   }
-  const datasetId = def.data_ref.dataset_id.toLowerCase();
+  const datasetId = (def.data_ref?.dataset_id ?? "").toLowerCase();
   return (
     datasetId.includes("driven") ||
     datasetId.includes("frequency_response") ||
@@ -94,12 +94,12 @@ function resolvePinnedFrequencyIndex(def: PostprocessingDefinition): number | un
   ) {
     return settings.frequency_index;
   }
-  const itemMatch = def.data_ref.item_id?.match(/(\d+)$/);
+  const itemMatch = def.data_ref?.item_id?.match(/(\d+)$/);
   if (itemMatch?.[1] !== undefined) {
     const parsed = Number(itemMatch[1]);
     if (Number.isFinite(parsed)) return parsed;
   }
-  const fieldMatch = def.data_ref.field_id?.match(/(?:frequency|field|point)[-_](\d+)$/i);
+  const fieldMatch = def.data_ref?.field_id?.match(/(?:frequency|field|point)[-_](\d+)$/i);
   if (fieldMatch?.[1] !== undefined) {
     const parsed = Number(fieldMatch[1]);
     if (Number.isFinite(parsed)) return parsed;
@@ -156,7 +156,7 @@ function PinnedVisualizationsTemplateView({
     return definitions.filter(
       (definition) =>
         definition.module_id === group.moduleId &&
-        definition.data_ref.run_id === group.runId &&
+        definition.data_ref?.run_id === group.runId &&
         definition.node_kind === nodeKind &&
         definition.definition_schema === schema,
     );
@@ -170,7 +170,7 @@ function PinnedVisualizationsTemplateView({
 
   const activatePinnedIn3D = useCallback(
     (def: PostprocessingDefinition) => {
-      if (!kernel || !def.data_ref.field_id) return;
+      if (!kernel || !def.data_ref?.field_id) return;
       const isDriven = isDrivenPinnedVisualization(def);
       const frequencyIndex = isDriven ? resolvePinnedFrequencyIndex(def) : undefined;
       void kernel.commands.execute(
@@ -195,7 +195,7 @@ function PinnedVisualizationsTemplateView({
 
   const openPinnedPublishedTarget = useCallback(
     (def: PostprocessingDefinition) => {
-      if (!kernel) return;
+      if (!kernel || !def.data_ref) return;
       const dRef = def.data_ref;
       const isDispersion = def.module_id.includes("dispersion");
       const isDriven = isDrivenPinnedVisualization(def);
@@ -342,13 +342,13 @@ function PinnedVisualizationsTemplateView({
                       <div className="min-w-0">
                         <span className="block truncate font-medium">{def.label}</span>
                         <span className="block truncate text-fm-muted font-mono">
-                          {def.module_id} · {def.data_ref.field_id ?? def.definition_id}
+                          {def.module_id} · {def.data_ref?.field_id ?? def.definition_id}
                         </span>
                       </div>
                       <div className="flex items-center gap-1">
                         <Button
                           aria-label={`Activate ${def.label} in 3D`}
-                          disabled={!def.data_ref.field_id}
+                          disabled={!def.data_ref?.field_id}
                           disabledReason="Pinned definition has no published field ID"
                           size="sm"
                           type="button"

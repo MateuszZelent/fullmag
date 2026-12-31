@@ -142,6 +142,7 @@ pub struct TableStore {
     rows: Vec<TableRow>,
     last_sampled_step: Option<u64>,
     last_physical_time: Option<f64>,
+    segment_offset: f64,
     next_sample_t: Option<f64>,
     schema_revision: u64,
 }
@@ -153,6 +154,7 @@ impl TableStore {
             rows: Vec::new(),
             last_sampled_step: None,
             last_physical_time: None,
+            segment_offset: 0.0,
             next_sample_t: Some(0.0),
             schema_revision: 1,
         }
@@ -221,6 +223,10 @@ impl TableStore {
                 Some("accepted_step_cadence".to_string())
             }
         };
+        self.segment_offset = match clock {
+            FieldScheduleClock::Fem { offset, .. } => offset,
+            _ => 0.0,
+        };
         self.append(stats, sample_policy)
     }
 
@@ -228,7 +234,8 @@ impl TableStore {
     pub fn append_final_if_needed(&mut self, stats: &StepStats) -> Result<bool, String> {
         if self.last_sampled_step == Some(stats.step)
             || self.last_physical_time.is_some_and(|time| {
-                crate::time_events::same_physical_time(time, stats.time)
+                // Subtracting the segment origin changes the size of one ULP.
+                crate::time_events::same_physical_time(time, self.segment_offset + stats.time)
             })
         {
             return Ok(false);
@@ -251,7 +258,7 @@ impl TableStore {
         });
         self.last_sampled_step = Some(stats.step);
         if matches!(self.config.cadence, TableAutosaveCadence::SimulationTime { .. }) {
-            self.last_physical_time = Some(stats.time);
+            self.last_physical_time = Some(self.segment_offset + stats.time);
         }
         Ok(true)
     }
@@ -1067,8 +1074,8 @@ mod tests {
         assert!(!table.append_if_due_on_clock(&stats(12, early - offset), clock).unwrap());
         assert!(clock.due_through(early.next_up() - offset, period) >= field);
         assert!(clock.advance_autosave_if_due(&mut field, period, end - offset));
-        assert!(table.append_if_due_on_clock(&stats(13, end - offset), clock).unwrap());
-        assert!(!table.append_final_if_needed(&stats(13, end - offset)).unwrap());
+        assert!(table.append_if_due_on_clock(&stats(13, early.next_up() - offset), clock).unwrap());
+        assert!(!table.append_final_if_needed(&stats(14, end - offset)).unwrap());
         assert_eq!(table.revision(), 2);
     }
 

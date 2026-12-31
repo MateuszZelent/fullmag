@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { onDesktopReturn } from "./desktopReturn";
 import { canUseLocalDesktopFs } from "@/kernel/runtime/runtimeContext";
 import { useOptionalRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
 
@@ -29,7 +30,7 @@ import {
  * is derived state read from the host, a failure becomes a renderable state
  * and never an exception, and a failed action keeps the list that was showing.
  * The list is re-read on mount, when the window regains focus and after an
- * action; there is no timer.
+ * action. Quick returns share a trailing refresh.
  */
 export type WorkspaceScriptsState =
   | { readonly kind: "loading" }
@@ -45,9 +46,6 @@ export type WorkspaceScriptsState =
 
 /** The most scripts one read asks for; sorting and search then run on the client. */
 export const SCRIPT_LIST_LIMIT = 500;
-
-/** Re-reads triggered by focus events closer together than this are merged. */
-const FOCUS_REFRESH_MIN_MS = 750;
 
 const describe = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -125,18 +123,12 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
       };
     }
     void refresh();
-    const onFocus = () => {
-      if (Date.now() - lastRead.current >= FOCUS_REFRESH_MIN_MS) void refresh();
-    };
-    const onVisible = () => {
-      if (document.visibilityState === "visible") onFocus();
-    };
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisible);
+    const requests = generation;
+    const stop = onDesktopReturn(refresh, () => lastRead.current);
     return () => {
       alive.current = false;
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisible);
+      requests.current++;
+      stop();
     };
   }, [desktopBlocked, refresh]);
 

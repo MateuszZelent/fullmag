@@ -49,17 +49,19 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
  if response.status!=200 or value.get('status')!='ok' or value.get('active_session') is not False:raise RuntimeError('BORIS producer requires an empty idle API')
  print(json.dumps(value))
 """
-READ_RECEIPT=r"""import json,os,stat,sys
+READ_RECEIPT=r"""import os,re,stat,sys
 from pathlib import Path
+if not re.fullmatch('[a-f0-9]{32}',sys.argv[1]):raise RuntimeError('invalid producer attempt')
 root=Path('/build/external-reference-boris')/sys.argv[1]
 path=root/'build-receipt.json'
-fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+if path.resolve(strict=True)!=path:raise RuntimeError('redirected producer receipt')
+fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
 try:
  st=os.fstat(fd)
  if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or not 0<st.st_size<=8*1024*1024:raise RuntimeError('invalid retained producer receipt')
  data=os.read(fd,8*1024*1024+1)
- if len(data)>8*1024*1024:raise RuntimeError('producer receipt overflow')
- print(data.decode())
+ if len(data)!=st.st_size:raise RuntimeError('producer receipt changed')
+ sys.stdout.buffer.write(data)
 finally:os.close(fd)
 """
 
@@ -125,15 +127,46 @@ def _checked_worker_receipt(value,admission):
     return state=="native_build_and_abi_verified_not_benchmark"
 
 
-def copy_args(control, token, cache_profile):
+def _build_location(token, cache_profile):
     require(re.fullmatch(r"[a-f0-9]{32}", token), "invalid producer attempt")
     name = cache_profile["volume_names"]["build"]
     require(isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+", name), "invalid build volume")
-    mount = "type=volume,src="+name+",dst=/build,volume-nocopy"
+    subpath = ""
     if cache_profile.get("group_volume"):
         subpath = cache_profile.get("build_subpath")
         require(isinstance(subpath, str) and re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*", subpath),
                 "private build subpath required")
+    return name, subpath
+
+
+def retain_worker_evidence(control, operation, cache, raw):
+    """Bind the host terminal to the actual private file and its durable pointer."""
+    worker = json.loads(raw)
+    token = operation["receipt"]["attempt"]
+    volume, subpath = _build_location(token, cache)
+    root = "external-reference-boris/"+token
+    pointer = "verification/boris-volume-reference/"+token+".json"
+    data = control.read_bytes(pointer)
+    sha = hashlib.sha256(raw).hexdigest()
+    expected = dict(schema="fullmag.boris.volume-build-pointer.v2", compose_project=control.project,
+                    state=worker["state"], build_root="/build/"+root, build_receipt_sha256=sha,
+                    benchmark_executed=False, physics_qualified=False)
+    require(worker.get("attempt_id") == token and data == canonical(expected)+b"\n",
+            "worker control pointer differs")
+    copy = operation["root"]+"/producer-receipt.json"
+    require(control.read_bytes(copy, optional=True) is None, "producer receipt already exists")
+    control.write_bytes(copy, raw)
+    require(control.read_bytes(copy) == raw, "retained producer receipt differs")
+    relative = "/".join(part for part in (subpath, root, "build-receipt.json") if part)
+    operation["receipt"].update(
+        worker_receipt_sha256=sha, retained_build_receipt=dict(volume=volume, path=relative, sha256=sha),
+        retained_control_sha256={pointer:hashlib.sha256(data).hexdigest(), copy:sha})
+
+
+def copy_args(control, token, cache_profile):
+    name, subpath = _build_location(token, cache_profile)
+    mount = "type=volume,src="+name+",dst=/build,volume-nocopy"
+    if subpath:
         mount += ",volume-subpath="+subpath
     command = control.helper_args("", name="fullmag-boris-copy-"+token)
     point = command.index("--entrypoint")
@@ -231,10 +264,10 @@ def run(args):
             _assert_private_restart_network(fresh,ids,control.project)
             docker_capture("exec",backend_id,"/usr/local/bin/python3","-B","-c",HEALTH,timeout=15)
             known=True
-            control.write(operation["root"]+"/producer-receipt.json",worker)
+            retain_worker_evidence(control,operation,cache_profile,retained.stdout)
             operation["receipt"].update(state="restoring-owned-frontend",image_id=image,
                 config_sha256=args.config_sha256,backend_container=backend_id,frontend_container=frontend_id,
-                worker_receipt_sha256=hashlib.sha256(retained.stdout).hexdigest(),benchmark_executed=False,physics_qualified=False)
+                benchmark_executed=False,physics_qualified=False)
         finally:
             if frontend_stopped and known:
                 fresh={key:inspect(value) for key,value in ids.items()};_same_services(before,fresh,frontend_running=False)

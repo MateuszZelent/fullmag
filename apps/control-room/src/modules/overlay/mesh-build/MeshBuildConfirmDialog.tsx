@@ -1,14 +1,45 @@
-import { AlertTriangle, CheckCircle2, Info, Loader2, Play } from "lucide-react";
+import {
+  AlertTriangle,
+  Box,
+  CheckCircle2,
+  ChevronRight,
+  Grid3x3,
+  Info,
+  Layers,
+  Loader2,
+  Play,
+  RefreshCw,
+  Ruler,
+} from "lucide-react";
 
-import { Button } from "@/shared/ui/Button";
 import type { MeshBuildSnapshotRow } from "@/shared/domain/mesh/meshBuildSnapshots";
 import type { MeshPolicyDiffRow } from "@/shared/domain/mesh/meshPolicyDiff";
+import { Button } from "@/shared/ui/Button";
 
+import type {
+  MeshBuildHeroCard,
+  MeshBuildHeroIcon,
+  MeshBuildLiveProgress,
+  MeshBuildTechnicalDetail,
+} from "./meshBuildDialogPresentation";
 import { MeshBuildParameterDiff } from "./MeshBuildParameterDiff";
 
 export interface MeshBuildSummaryRow {
   label: string;
   value: string;
+}
+
+function renderHeroIcon(icon: MeshBuildHeroIcon) {
+  switch (icon) {
+    case "scope":
+      return <Box aria-hidden="true" size={13} />;
+    case "sizing":
+      return <Ruler aria-hidden="true" size={13} />;
+    case "topology":
+      return <Grid3x3 aria-hidden="true" size={13} />;
+    case "current":
+      return <Layers aria-hidden="true" size={13} />;
+  }
 }
 
 function compactTargetName(targetLabel: string): string {
@@ -24,7 +55,25 @@ function findSummaryValue(
   return found?.value ?? null;
 }
 
+function formatNumericDelta(currentStr: string, nextStr: string): string | null {
+  const parseNum = (s: string) => {
+    const cleaned = s.replace(/,/g, "").trim();
+    if (!cleaned || cleaned === "—") return NaN;
+    return Number(cleaned);
+  };
+  const a = parseNum(currentStr);
+  const b = parseNum(nextStr);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a === b) return null;
+  const delta = b - a;
+  const sign = delta > 0 ? "+" : "";
+  if (Number.isInteger(a) && Number.isInteger(b)) {
+    return `${sign}${delta.toLocaleString("en-US")}`;
+  }
+  return `${sign}${Number(delta.toFixed(4))}`;
+}
+
 export interface MeshBuildConfirmFooterProps {
+  isRebuild?: boolean;
   mode?: "pre-build" | "submitting" | "waiting" | "post-build" | "error";
   ready?: boolean;
   stale?: boolean;
@@ -36,6 +85,7 @@ export interface MeshBuildConfirmFooterProps {
 }
 
 export function MeshBuildConfirmFooter({
+  isRebuild = false,
   mode,
   onApplyBuild,
   onCancel,
@@ -47,7 +97,11 @@ export function MeshBuildConfirmFooter({
 }: MeshBuildConfirmFooterProps) {
   const phase = mode ?? "pre-build";
   const buildButtonLabel =
-    phase === "submitting" ? "Build in progress" : "Accept & Build";
+    phase === "submitting"
+      ? "Building…"
+      : isRebuild
+        ? "Rebuild Mesh"
+        : "Accept & Build";
 
   return (
     <>
@@ -94,6 +148,8 @@ export function MeshBuildConfirmFooter({
                 className="animate-spin"
                 size={13}
               />
+            ) : isRebuild ? (
+              <RefreshCw aria-hidden="true" size={12} />
             ) : (
               <Play aria-hidden="true" size={12} />
             )}
@@ -107,119 +163,182 @@ export function MeshBuildConfirmFooter({
 
 export function MeshBuildConfirmDialogContent({
   commandId,
+  currentElementCount,
   currentSummary,
   diffRows,
   errorMessage,
-  preflightBlockReason,
-  onConfigureAirbox,
   globalHmaxLabel,
+  heroCards,
   hideFooter = false,
+  isRebuild = false,
+  liveProgress,
   mode,
-  objectsCount,
-  ready = true,
-  sceneRevision,
-  stale = false,
-  onRefresh,
-  onResumeObservation,
-  rendered = false,
   newSummary,
+  objectsCount,
   onApplyBuild,
   onCancel,
+  onConfigureAirbox,
   onOpenMeshJobs,
+  onRefresh,
+  onResumeObservation,
   postBuildRows,
+  preflightBlockReason,
+  ready = true,
+  regionReasonSummary,
+  rendered = false,
+  sceneRevision,
+  stale = false,
   targetLabel,
+  technicalDetails,
 }: {
   commandId: string | null;
   commandStatus: string;
+  currentElementCount?: number | null;
   currentSummary: readonly MeshBuildSummaryRow[];
   diffRows: readonly MeshPolicyDiffRow[];
   errorMessage?: string | null;
-  preflightBlockReason?: string | null;
-  onConfigureAirbox?: () => void;
   globalHmaxLabel?: string | null;
+  heroCards?: readonly MeshBuildHeroCard[];
   hideFooter?: boolean;
+  isRebuild?: boolean;
+  liveProgress?: MeshBuildLiveProgress | null;
   mode?: "pre-build" | "submitting" | "waiting" | "post-build" | "error";
-  objectsCount?: number | null;
-  ready?: boolean;
-  sceneRevision?: number | null;
-  stale?: boolean;
-  onRefresh?: () => void;
-  onResumeObservation?: () => void;
-  rendered?: boolean;
   newSummary?: readonly MeshBuildSummaryRow[];
+  objectsCount?: number | null;
   onApplyBuild: () => void;
   onCancel: () => void;
+  onConfigureAirbox?: () => void;
   onOpenMeshJobs: () => void;
+  onRefresh?: () => void;
+  onResumeObservation?: () => void;
   postBuildRows?: readonly MeshBuildSnapshotRow[];
+  preflightBlockReason?: string | null;
+  ready?: boolean;
+  regionReasonSummary?: string | null;
+  rendered?: boolean;
+  sceneRevision?: number | null;
+  stale?: boolean;
   targetLabel: string;
+  technicalDetails?: readonly MeshBuildTechnicalDetail[];
 }) {
   const phase = mode ?? "pre-build";
   const requestsExactLayeredPrism = diffRows.some(
     (row) =>
-      (row.path === "topology" && row.draftValue === "prismatic") ||
-      (row.path === "mesh_strategy" && row.draftValue === "swept_prism"),
+      (row.path.endsWith("topology") && row.draftValue === "prismatic") ||
+      (row.path.endsWith("mesh_strategy") && row.draftValue === "swept_prism"),
   );
 
-  const changedCount = diffRows.filter((row) => row.state !== "unchanged").length;
-  const resolvedSceneRev =
-    sceneRevision != null
-      ? `Rev ${sceneRevision}`
-      : (() => {
-          const val = findSummaryValue(currentSummary, /^scene revision$/i);
-          return val ? `Rev ${val}` : "Baseline";
-        })();
-  const resolvedObjects =
-    objectsCount != null
-      ? String(objectsCount)
-      : findSummaryValue(currentSummary, /revision/i) ?? "—";
+  // Fallback hero cards when mounted standalone in unit tests without precomputed heroCards
+  const resolvedHeroCards: readonly MeshBuildHeroCard[] =
+    heroCards && heroCards.length > 0
+      ? heroCards
+      : [
+          {
+            icon: "scope",
+            id: "scope",
+            label: "Scope",
+            subline:
+              objectsCount != null
+                ? `${objectsCount} ${objectsCount === 1 ? "object" : "objects"}`
+                : "Target domain",
+            tone: "accent",
+            value: compactTargetName(targetLabel),
+          },
+          {
+            icon: "sizing",
+            id: "sizing",
+            label: "Effective Sizing",
+            subline: "Policy sizing",
+            value: globalHmaxLabel ?? "Auto",
+          },
+          {
+            icon: "topology",
+            id: "topology",
+            label: "Topology & Optimizer",
+            subline: "FEM tetrahedral",
+            value: "P1 Tet4 · Free tet",
+          },
+          {
+            icon: "current",
+            id: "current",
+            label: "Current Mesh",
+            subline:
+              sceneRevision != null ? `Scene rev ${sceneRevision}` : "Baseline",
+            tone: isRebuild ? "default" : "muted",
+            value:
+              findSummaryValue(currentSummary, /^mesh$/i) ??
+              (isRebuild ? "Active mesh" : "First build"),
+          },
+        ];
 
-  const kpis = [
-    { label: "Target", value: compactTargetName(targetLabel) },
-    {
-      label: "Global h_max",
-      value:
-        globalHmaxLabel ??
-        (changedCount > 0
-          ? `${changedCount} ${changedCount === 1 ? "change" : "changes"}`
-          : "Policy default"),
-    },
-    {
-      label: objectsCount != null ? "Objects" : "Mesh rev",
-      value: resolvedObjects,
-    },
-    { label: "Scene rev", value: resolvedSceneRev },
-  ] as const;
+  const resolvedTechnicalDetails: readonly MeshBuildTechnicalDetail[] =
+    technicalDetails && technicalDetails.length > 0
+      ? technicalDetails
+      : [
+          ...(commandId ? [{ label: "Command", value: commandId }] : []),
+          { label: "Target", value: targetLabel },
+          ...currentSummary
+            .filter((row) => row.value && row.value.toLowerCase() !== "unknown")
+            .map((row) => ({ label: row.label, value: row.value })),
+          ...(newSummary ?? [])
+            .filter(
+              (row) =>
+                row.label.toLowerCase() !== "command" &&
+                row.label.toLowerCase() !== "expected result" &&
+                row.value.toLowerCase() !== "unknown",
+            )
+            .map((row) => ({ label: row.label, value: row.value })),
+        ];
 
-  const filteredNewSummary = (newSummary ?? []).filter(
-    (row) => row.label.toLowerCase() !== "command",
-  );
+  const rebuildDescription =
+    currentElementCount != null && currentElementCount > 0
+      ? `Rebuilding replaces the current ${currentElementCount.toLocaleString("en-US")}-element mesh and clears cached solver field results.`
+      : "Rebuilding replaces the current mesh and clears cached solver field results.";
 
   return (
-    <div className="flex min-w-0 flex-col gap-3.5">
-      {/* Top 4-tile KPI summary strip */}
+    <div className="fm-mesh-build-confirm">
+      {/* Top 4-card Hero KPI Summary Grid */}
       <div
-        aria-label="Mesh build target"
-        className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+        aria-label="Mesh build overview"
+        className="fm-mesh-build-confirm__hero-grid"
       >
-        {kpis.map((kpi) => (
+        {resolvedHeroCards.map((card) => (
           <div
-            key={kpi.label}
-            className="flex min-w-0 flex-col gap-1 rounded-[var(--fm-radius-field)] border border-[var(--fm-border-subtle)] bg-[var(--fm-section-bg)] px-3 py-2.5"
+            className="fm-mesh-build-confirm__hero-card"
+            data-tone={card.tone ?? "default"}
+            key={card.id}
           >
-            <span className="truncate text-[var(--fm-font-size-2xs)] font-semibold uppercase tracking-wider text-[var(--fm-text-muted)]">
-              {kpi.label}
+            <div className="fm-mesh-build-confirm__hero-head">
+              <span className="fm-mesh-build-confirm__hero-icon">
+                {renderHeroIcon(card.icon)}
+              </span>
+              <span className="fm-mesh-build-confirm__hero-label">
+                {card.label}
+              </span>
+            </div>
+            <span
+              className="fm-mesh-build-confirm__hero-value"
+              title={card.value}
+            >
+              {card.value}
             </span>
-            <span className="truncate font-mono text-sm font-semibold tabular-nums text-[var(--fm-text-primary)]">
-              {kpi.value}
-            </span>
+            {card.subline ? (
+              <span
+                className="fm-mesh-build-confirm__hero-subline"
+                title={card.subline}
+              >
+                {card.subline}
+              </span>
+            ) : null}
           </div>
         ))}
       </div>
 
+      {/* Contextual Callout Strip */}
       {preflightBlockReason && phase === "pre-build" ? (
         <section
           aria-label="Required Airbox configuration"
-          className="flex items-start gap-2.5 rounded-md border border-[var(--fm-danger)] bg-[color-mix(in_srgb,var(--fm-danger)_10%,var(--fm-bg-panel))] px-3.5 py-2.5"
+          className="fm-mesh-build-confirm__callout fm-mesh-build-confirm__callout--danger"
           role="alert"
         >
           <AlertTriangle
@@ -235,7 +354,12 @@ export function MeshBuildConfirmDialogContent({
               {preflightBlockReason}
             </p>
             {onConfigureAirbox ? (
-              <Button size="sm" type="button" variant="secondary" onClick={onConfigureAirbox}>
+              <Button
+                size="sm"
+                type="button"
+                variant="secondary"
+                onClick={onConfigureAirbox}
+              >
                 Configure Airbox
               </Button>
             ) : null}
@@ -243,11 +367,11 @@ export function MeshBuildConfirmDialogContent({
         </section>
       ) : null}
 
-      {/* Status banners */}
       {(phase === "error" || phase === "waiting") && errorMessage ? (
         <section
           aria-label="Mesh build error"
-          className="flex items-start gap-2.5 rounded-md border border-[var(--fm-danger)] bg-[color-mix(in_srgb,var(--fm-danger)_10%,var(--fm-bg-panel))] px-3.5 py-2.5"
+          className="fm-mesh-build-confirm__callout fm-mesh-build-confirm__callout--danger"
+          role={phase === "error" ? "alert" : "status"}
         >
           <AlertTriangle
             aria-hidden="true"
@@ -256,7 +380,7 @@ export function MeshBuildConfirmDialogContent({
           />
           <div className="min-w-0 space-y-0.5">
             <h3 className="m-0 text-xs font-semibold text-[var(--fm-danger-text)]">
-              {phase === "error" ? "Build Error" : "Build observation paused"}
+              {phase === "error" ? "Build failed" : "Build observation paused"}
             </h3>
             <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
               {errorMessage}
@@ -265,28 +389,43 @@ export function MeshBuildConfirmDialogContent({
         </section>
       ) : null}
 
-      {phase === "post-build" ? (
-        <div className="flex flex-col gap-3">
-          <div className="flex items-start gap-2.5 rounded-md border border-[color-mix(in_srgb,var(--fm-success)_45%,var(--fm-border-subtle))] bg-[color-mix(in_srgb,var(--fm-success)_10%,var(--fm-bg-panel))] px-3.5 py-2.5">
-            <CheckCircle2
-              aria-hidden="true"
-              className="mt-0.5 shrink-0 text-[var(--fm-success-text)]"
-              size={15}
-            />
+      {isRebuild && phase === "pre-build" && !preflightBlockReason ? (
+        <section
+          aria-label="Rebuild impact notice"
+          className="fm-mesh-build-confirm__callout fm-mesh-build-confirm__callout--warning"
+        >
+          <RefreshCw
+            aria-hidden="true"
+            className="mt-0.5 shrink-0 text-[var(--fm-warning-text,var(--fm-warning))]"
+            size={14}
+          />
+          <div className="min-w-0 space-y-0.5">
             <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
-              {rendered
-                ? "Published mesh revision rendered in the viewport."
-                : "New mesh revision published. Viewport rendering has not been confirmed."}
+              {rebuildDescription}
+              {regionReasonSummary ? ` ${regionReasonSummary}.` : ""}
             </p>
           </div>
-          <MeshBuildPostBuildSummary rows={postBuildRows ?? []} />
-        </div>
+        </section>
+      ) : regionReasonSummary && phase === "pre-build" ? (
+        <section
+          aria-label="Region policy changes"
+          className="fm-mesh-build-confirm__callout fm-mesh-build-confirm__callout--info"
+        >
+          <Info
+            aria-hidden="true"
+            className="mt-0.5 shrink-0 text-[var(--fm-accent-text)]"
+            size={14}
+          />
+          <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
+            {regionReasonSummary}.
+          </p>
+        </section>
       ) : null}
 
-      {requestsExactLayeredPrism ? (
+      {requestsExactLayeredPrism && phase !== "post-build" ? (
         <section
           aria-label="Exact layered prism requirements"
-          className="flex items-start gap-2.5 rounded-md border border-[color-mix(in_srgb,var(--fm-accent)_40%,var(--fm-border-subtle))] bg-[color-mix(in_srgb,var(--fm-accent)_8%,var(--fm-bg-panel))] px-3.5 py-2.5"
+          className="fm-mesh-build-confirm__callout fm-mesh-build-confirm__callout--info"
         >
           <Info
             aria-hidden="true"
@@ -298,100 +437,139 @@ export function MeshBuildConfirmDialogContent({
               Strict no-fallback
             </h3>
             <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
-              The build must realize the requested prism, pyramid, and tetrahedra families exactly;
-              unsupported lanes reject before execution. A one-layer result still requires
-              layer-convergence evidence before scientific qualification.
+              The build must realize the requested prism, pyramid, and
+              tetrahedra families exactly; unsupported lanes reject before
+              execution. A one-layer result still requires layer-convergence
+              evidence before scientific qualification.
             </p>
           </div>
         </section>
       ) : null}
 
       {!ready && phase === "pre-build" && !preflightBlockReason ? (
-        <div className="flex items-center gap-2 rounded-md border border-[var(--fm-border-subtle)] bg-[var(--fm-bg-panel)] px-3.5 py-2 text-xs text-[var(--fm-text-muted)]">
+        <div className="fm-mesh-build-confirm__callout fm-mesh-build-confirm__callout--muted">
           <Loader2
             aria-hidden="true"
             className="shrink-0 animate-spin text-[var(--fm-accent-text)]"
             size={13}
           />
-          <span>
+          <span className="text-xs text-[var(--fm-text-muted)]">
             {stale
-              ? "The model changed after this confirmation was prepared. Review an updated preflight."
+              ? "The model changed after this confirmation was prepared. Refresh preflight to continue."
               : "Loading the target policy and current mesh baseline…"}
           </span>
         </div>
       ) : null}
 
-      <MeshBuildParameterDiff rows={diffRows} />
-
-      {/* Aligned Specification Cards */}
-      {currentSummary.length > 0 ? (
+      {/* Live Build Progress Strip when submitting */}
+      {phase === "submitting" ? (
         <section
-          aria-label="Current mesh summary"
-          className="overflow-hidden rounded-[var(--fm-radius-field)] border border-[var(--fm-border-subtle)] bg-[var(--fm-section-bg)]"
+          aria-label="Live mesh build progress"
+          className="fm-mesh-build-confirm__live-progress"
         >
-          <div className="border-b border-[var(--fm-border-subtle)] bg-[color-mix(in_oklab,var(--fm-raised-bg)_58%,transparent)] px-3.5 py-2">
-            <h3 className="m-0 text-xs font-semibold text-[var(--fm-text-primary)]">
-              Current Mesh Summary
-            </h3>
+          <div className="fm-mesh-build-confirm__live-head">
+            <div className="flex min-w-0 items-center gap-2">
+              <Loader2
+                aria-hidden="true"
+                className="shrink-0 animate-spin text-[var(--fm-accent-text)]"
+                size={14}
+              />
+              <span className="truncate text-xs font-semibold text-[var(--fm-text-primary)]">
+                {liveProgress?.activePhaseLabel ?? "Building mesh…"}
+              </span>
+            </div>
+            {liveProgress && liveProgress.totalCount > 0 ? (
+              <span className="shrink-0 font-mono text-xs tabular-nums text-[var(--fm-text-muted)]">
+                Step{" "}
+                {Math.min(
+                  liveProgress.completedCount + 1,
+                  liveProgress.totalCount,
+                )}{" "}
+                of {liveProgress.totalCount}
+              </span>
+            ) : null}
           </div>
-          <dl className="m-0 divide-y divide-[var(--fm-border-subtle)]">
-            {currentSummary.map((row) => (
-              <div
-                key={row.label}
-                className="flex items-center justify-between gap-4 px-3.5 py-2"
-              >
-                <dt className="shrink-0 text-xs text-[var(--fm-text-muted)]">
-                  {row.label}
-                </dt>
-                <dd className="m-0 text-right font-mono text-xs tabular-nums text-[var(--fm-text-primary)]">
-                  {row.value}
-                </dd>
-              </div>
-            ))}
-          </dl>
+          <div
+            aria-valuemax={100}
+            aria-valuemin={0}
+            aria-valuenow={liveProgress?.percent ?? undefined}
+            className="fm-mesh-build-confirm__progress-track"
+            role="progressbar"
+          >
+            <div
+              className={
+                liveProgress?.percent != null
+                  ? "fm-mesh-build-confirm__progress-fill"
+                  : "fm-mesh-build-confirm__progress-fill fm-mesh-build-confirm__progress-fill--indeterminate"
+              }
+              style={
+                liveProgress?.percent != null
+                  ? { width: `${Math.max(4, liveProgress.percent)}%` }
+                  : undefined
+              }
+            />
+          </div>
+          <p className="m-0 text-xs text-[var(--fm-text-muted)]">
+            {liveProgress?.detail ??
+              "Generating FEM topology. You can close this dialog or open Mesh Jobs to monitor in the background."}
+          </p>
         </section>
       ) : null}
 
-      {filteredNewSummary.length > 0 ? (
-        <section
-          aria-label="New mesh request"
-          className="overflow-hidden rounded-[var(--fm-radius-field)] border border-[var(--fm-border-subtle)] bg-[var(--fm-section-bg)]"
-        >
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--fm-border-subtle)] bg-[color-mix(in_oklab,var(--fm-raised-bg)_58%,transparent)] px-3.5 py-2">
-            <h3 className="m-0 text-xs font-semibold text-[var(--fm-text-primary)]">
-              New Mesh Request
-            </h3>
-            <span className="sr-only">Mesh Build Confirmation</span>
+      {/* Post-Build Comparison */}
+      {phase === "post-build" ? (
+        <div className="flex flex-col gap-3">
+          <div className="fm-mesh-build-confirm__callout fm-mesh-build-confirm__callout--success">
+            <CheckCircle2
+              aria-hidden="true"
+              className="mt-0.5 shrink-0 text-[var(--fm-success-text)]"
+              size={15}
+            />
+            <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
+              {rendered
+                ? "New mesh revision published and rendered in the 3D viewport."
+                : "New mesh revision published. Viewport synchronization is in progress."}
+            </p>
           </div>
-          <dl className="m-0 divide-y divide-[var(--fm-border-subtle)]">
-            {filteredNewSummary.map((row) => (
+          <MeshBuildPostBuildSummary rows={postBuildRows ?? []} />
+        </div>
+      ) : null}
+
+      {/* Parameter Changes (4-column semantic table) */}
+      {phase !== "submitting" && phase !== "post-build" ? (
+        <MeshBuildParameterDiff rows={diffRows} />
+      ) : null}
+
+      {/* Progressive Disclosure: Collapsed Technical Details */}
+      {resolvedTechnicalDetails.length > 0 ? (
+        <details className="fm-mesh-build-confirm__tech">
+          <summary className="fm-mesh-build-confirm__tech-summary">
+            <ChevronRight
+              aria-hidden="true"
+              className="fm-mesh-build-confirm__tech-chevron"
+              size={13}
+            />
+            <span>Technical details</span>
+          </summary>
+          <dl className="fm-mesh-build-confirm__tech-list">
+            {resolvedTechnicalDetails.map((item) => (
               <div
-                key={row.label}
-                className="flex items-center justify-between gap-4 px-3.5 py-2"
+                className="fm-mesh-build-confirm__tech-row"
+                key={item.label}
               >
-                <dt className="shrink-0 text-xs text-[var(--fm-text-muted)]">
-                  {row.label}
-                </dt>
-                <dd className="m-0 text-right font-mono text-xs tabular-nums text-[var(--fm-text-primary)]">
-                  {row.value}
-                </dd>
+                <dt>{item.label}</dt>
+                <dd>{item.value}</dd>
               </div>
             ))}
           </dl>
-        </section>
-      ) : (
-        <span className="sr-only">Mesh Build Confirmation</span>
-      )}
-
-      {/* Compact subtle command metadata line */}
-      <p className="m-0 px-0.5 font-mono text-xs tabular-nums text-[var(--fm-text-muted)]">
-        {commandId ?? "mesh.build"} · {targetLabel}
-      </p>
+        </details>
+      ) : null}
 
       {/* Inline footer fallback when rendered standalone outside DialogFooter */}
       {!hideFooter ? (
         <div className="mt-1 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--fm-border-subtle)] pt-3.5">
           <MeshBuildConfirmFooter
+            isRebuild={isRebuild}
             mode={mode}
             ready={ready}
             stale={stale}
@@ -413,7 +591,9 @@ function MeshBuildPostBuildSummary({
   rows: readonly MeshBuildSnapshotRow[];
 }) {
   const visibleRows = rows.filter(
-    (row) => row.currentValue !== "unknown" || row.nextValue !== "unknown",
+    (row) =>
+      (row.currentValue !== "—" && row.currentValue !== "unknown") ||
+      (row.nextValue !== "—" && row.nextValue !== "unknown"),
   );
 
   return (
@@ -421,47 +601,66 @@ function MeshBuildPostBuildSummary({
       aria-label="Mesh build result summary"
       className="fm-mesh-build-confirm__section"
     >
-      <h3 className="fm-mesh-build-confirm__section-title">Build Result Summary</h3>
+      <h3 className="fm-mesh-build-confirm__section-title">
+        Build Result Summary
+      </h3>
       {visibleRows.length === 0 ? (
         <p className="fm-mesh-build-confirm__empty">
           Mesh resources were published. Detailed metrics are not available.
         </p>
       ) : (
-        <table className="fm-mesh-build-confirm__diff fm-mesh-build-confirm__diff--summary">
-          <thead>
-            <tr className="fm-mesh-build-confirm__diff-row fm-mesh-build-confirm__diff-row--header">
-              <th scope="col">Metric</th>
-              <th scope="col">Current</th>
-              <th scope="col">New</th>
-              <th scope="col">Group</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visibleRows.map((row) => {
-              const hasChanged = row.currentValue !== row.nextValue;
-              return (
-                <tr
-                  key={row.id}
-                  className="fm-mesh-build-confirm__diff-row"
-                  data-state={hasChanged ? "changed" : "unchanged"}
-                >
-                  <td className="fm-mesh-build-confirm__metric">{row.label}</td>
-                  <td>{row.currentValue}</td>
-                  <td
-                    className={
-                      hasChanged ? "fm-mesh-build-confirm__metric--changed" : ""
-                    }
+        <div
+          aria-label="Mesh build comparison table"
+          className="fm-mesh-build-confirm__diff-wrap"
+          role="region"
+          tabIndex={0}
+        >
+          <table className="fm-mesh-build-confirm__diff-table fm-mesh-build-confirm__diff-table--summary">
+            <thead>
+              <tr>
+                <th scope="col">Metric</th>
+                <th scope="col">Before</th>
+                <th scope="col">After</th>
+                <th scope="col">Delta</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleRows.map((row) => {
+                const currentClean =
+                  row.currentValue === "unknown" ? "—" : row.currentValue;
+                const nextClean =
+                  row.nextValue === "unknown" ? "—" : row.nextValue;
+                const hasChanged = currentClean !== nextClean;
+                const delta = formatNumericDelta(currentClean, nextClean);
+                return (
+                  <tr
+                    data-state={hasChanged ? "changed" : "unchanged"}
+                    key={row.id}
                   >
-                    {row.nextValue}
-                  </td>
-                  <td className="fm-mesh-build-confirm__metric-group">
-                    {row.group}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+                    <td className="fm-mesh-build-confirm__td-param">
+                      {row.label}
+                    </td>
+                    <td className="fm-mesh-build-confirm__val-current">
+                      {currentClean}
+                    </td>
+                    <td
+                      className={
+                        hasChanged
+                          ? "fm-mesh-build-confirm__val-next"
+                          : "fm-mesh-build-confirm__val-current"
+                      }
+                    >
+                      {nextClean}
+                    </td>
+                    <td className="fm-mesh-build-confirm__td-delta">
+                      {delta ?? (hasChanged ? "Updated" : "—")}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
   );

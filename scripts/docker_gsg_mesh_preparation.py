@@ -740,10 +740,23 @@ def preflight_inputs(pins, level, source_sha):
     require(result.stdout.strip() == b"INPUTS_VERIFIED", "Preparation input preflight did not pass")
 
 
+def verify_prepared_requests(output, expected):
+    """Re-open both representations in the guest; either may exceed a control read."""
+    observed = {name: file_pin(output / name, MAX_STDOUT)["sha256"]
+                for name in ("request.pretty.json", "request.compact.json")}
+    require(observed == expected, "Prepared request files changed after validation")
+    return observed
+
+
 def guest(request_path, request_sha):
-    raw = Path(request_path).read_bytes(); require(digest(raw) == request_sha, "Guest request pin differs")
-    request = decode(raw); output = Path(request_path).parent
-    require(output.is_relative_to(Path("/opt/fullmag/control") / OUTPUTS) and output.name == request["operation_id"], "Guest output escaped operation")
+    path = Path(request_path)
+    output = path.parent
+    require(path.name == "request.json" and output.parent == Path("/opt/fullmag/control") / OUTPUTS
+            and len(output.name) == 32 and all(ch in "0123456789abcdef" for ch in output.name)
+            and path.resolve(strict=True) == path, "Guest output escaped operation")
+    raw = path.read_bytes(); require(digest(raw) == request_sha, "Guest request pin differs")
+    request = decode(raw)
+    require(output.name == request["operation_id"], "Guest output escaped operation")
     h_only = request["level"] == H_ONLY_LEVEL
     fine_retained = request["level"] == RETAINED_FINE_LEVEL
     retained = request["level"] == RETAINED_LEVEL or h_only or fine_retained
@@ -820,6 +833,10 @@ def guest(request_path, request_sha):
         for path, pin in proof["cache_pins"].items():
             require(file_pin(path, 8*1024*1024) == pin, "Readonly capture changed produced cache")
         require(inputs() == before, "Preparation inputs changed during result validation")
+        proof["retained_request_sha256"] = verify_prepared_requests(output, {
+            "request.pretty.json": proof["pretty_request_sha256"],
+            "request.compact.json": proof["compact_request_sha256"],
+        })
     except Exception as error:
         proof.update(status="REFUSED / NOT PREPARED", exit_code=2, error=type(error).__name__ + ": " + str(error))
     publish(output / "result.json", proof)
@@ -850,6 +867,8 @@ def run(args):
         raw = canonical(request) + b"\n"; pin = digest(raw)
         reference.immutable(control, root + "/controller.py", source)
         reference.immutable(control, root + "/request.json", raw)
+        retained = {root + "/controller.py": source_sha, root + "/request.json": pin}
+        operation["receipt"]["retained_control_sha256"] = retained
         bootstrap = "import hashlib,sys;sys.path.insert(0,'/opt/fullmag/source/scripts');p=sys.argv[1];b=open(p,'rb').read();assert hashlib.sha256(b).hexdigest()==sys.argv[2];n={'__name__':'gsg_mesh_worker','__file__':p};exec(compile(b,p,'exec'),n);sys.exit(n['guest'](sys.argv[3],sys.argv[4]))"
         operation["daemon_pending"] = True
         result = docker_capture("exec", pins["backend_container_id"], "/usr/local/bin/python3", "-B", "-c", bootstrap,
@@ -859,6 +878,7 @@ def run(args):
             data = getattr(result, stream, b"")
             require(isinstance(data, bytes) and len(data) <= MAX_METADATA, "Bootstrap output exceeds byte bound")
             reference.immutable(control, root + "/bootstrap." + stream + ".log", data)
+            retained[root + "/bootstrap." + stream + ".log"] = digest(data)
         proof_raw = control.read_bytes(root + "/result.json", optional=True)
         require(proof_raw is not None, "Child completion is unknown; resources retained")
         proof = decode(proof_raw)
@@ -866,6 +886,14 @@ def run(args):
                 proof.get("child_reaped") is True and proof.get("new_solve") is False and proof.get("exit_code") == result.returncode,
                 "CLI/client completion differs; resources retained")
         operation["daemon_pending"] = False
+        retained[root + "/result.json"] = digest(proof_raw)
+        if result.returncode == 0:
+            requests = {"request.pretty.json": proof.get("pretty_request_sha256"),
+                        "request.compact.json": proof.get("compact_request_sha256")}
+            require(proof.get("retained_request_sha256") == requests and
+                    all(isinstance(pin, str) and reference.SHA.fullmatch(pin) for pin in requests.values()),
+                    "Guest prepared request hashes are missing or inconsistent")
+            retained.update({root + "/" + name: pin for name, pin in requests.items()})
         require(Path(__file__).read_bytes() == source and reference.qualified_backend(control, selected, identity, args.attempt, args.config_sha256, **admission) == pins,
                 "Source/backend changed during preparation")
         operation["receipt"].update(state="succeeded" if result.returncode == 0 else "failed-confirmed", exit_code=result.returncode,

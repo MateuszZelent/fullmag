@@ -354,9 +354,9 @@ steps when possible. This keeps the final sample at the measured end.
 RK45 must still integrate any positive remainder, even when it is only
 one ULP. Keep the measured time for the next stage.
 
-An absolute pulse that starts one or two ULPs after a later stage starts
-can still use the old field for its first derivative. For a pulse that
-starts with a stage, use the stage-local clock and an onset of zero.
+Keep distinct interior pulse edges even when they are only one or two
+ULPs apart. The same applies to a pulse immediately after the stage start.
+Reject an interior interval if the adaptive lower bound cannot be met.
 
 For two output ticks within two ULPs, target the later tick. A step that
 ends two ULPs before this target is due for both outputs. Group earlier

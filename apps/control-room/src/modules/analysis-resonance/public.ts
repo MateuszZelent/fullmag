@@ -29,3 +29,9 @@ export { FieldFrequencyMapCard } from "./components/FieldFrequencyMapCard";
 export { GilbertLinewidthCard } from "./components/GilbertLinewidthCard";
 export { ResonanceLeftPanel } from "./components/ResonanceLeftPanel";
 export { RESONANCE_RIGHT_TOOL_PANELS } from "./components/ResonanceRightToolPanels";
+export {
+  evaluateFmrResonancePeakFit,
+  FMR_RESONANCE_MODULE_DESCRIPTOR,
+  type FmrPeakFitAssessment,
+  type FmrResonanceInputSpectrum,
+} from "./fmrResonanceInstanceModel";

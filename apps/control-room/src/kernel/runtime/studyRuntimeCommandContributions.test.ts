@@ -39,6 +39,8 @@ import { ControlRoomApi, ControlRoomApiError } from "../api/ControlRoomApi";
 import { PendingFormRegistry } from "../authoring/PendingFormRegistry";
 import { ObjectEditSessionController } from "../authoring/object-edit/ObjectEditSessionController";
 import type { GeometryObjectDraft } from "../authoring/object-edit/objectEditTypes";
+import type { CommandQueueStatusResource } from "../api/apiTypes";
+import { CommandFeedbackController } from "../commands/CommandFeedbackController";
 import { CommandRegistry } from "../commands/CommandRegistry";
 import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
@@ -573,6 +575,10 @@ describe("study runtime command contributions", () => {
     ["run", true, 500],
     ["relax", true, 500],
     ["relax", false, 503],
+    ["solve", true, 408],
+    ["solve", false, 408],
+    ["run", false, 408],
+    ["relax", true, 408],
   ] as const)("reconciles a lost %s submission response without sending the command again (record found: %s, HTTP status: %s)", async (kind, published, status) => {
     const registry = registryWithStudyRuntimeCommands();
     const sessionScopeKey = "session=A&epoch=A%401&request_scope_epoch=api%3A1";
@@ -591,6 +597,9 @@ describe("study runtime command contributions", () => {
           kind: request.kind,
         };
       }
+      if (status === 408) {
+        throw new ControlRoomApiError("Fullmag API request timed out", 408, "request-a", "REQUEST_TIMEOUT");
+      }
       throw status === 0
         ? new ControlRoomApiError("Connection lost", 0, null, "API_UNAVAILABLE")
         : new ControlRoomApiError("Response publication failed", status, "request-a", "INTERNAL_ERROR");
@@ -598,19 +607,20 @@ describe("study runtime command contributions", () => {
     const list = vi.fn(async () => ({ commands: entry ? [entry] : [] }));
     const detail = vi.fn(async () => entry);
 
-    const result = await registry.execute("study.execute-stage", {
+    const wholeStudy = kind === "solve";
+    const result = await registry.execute(wholeStudy ? "study.run" : "study.execute-stage", {
       api: { commands: { submit, list, detail } } as never,
       bus,
-      input: { stageId: "chosen-stage" },
+      input: wholeStudy ? undefined : { stageId: "chosen-stage" },
       resourceData: {
         ...runtimeResourceData({ sceneRevision: 9, meshRevision: 4 }),
         [MODEL_SCENE_PATH]: {
           scene_revision: 9,
-          study: { stages: [{ kind, stage_id: "chosen-stage" }] },
+          study: { stages: [{ kind: wholeStudy ? "relax" : kind, stage_id: "chosen-stage" }] },
         },
       },
       sessionScopeKey,
-      source: "explorer",
+      source: wholeStudy ? "ribbon" : "explorer",
     });
 
     expect(submit).toHaveBeenCalledTimes(1);
@@ -633,6 +643,7 @@ describe("study runtime command contributions", () => {
 
   it.each([
     [409, "command_current_run_changed"],
+    [408, "command_precondition_expired"],
     [503, "accepted_preparation_pending"],
     [503, "accepted_execution_store_unavailable"],
     [503, "accepted_held_supersession_pending"],
@@ -666,6 +677,57 @@ describe("study runtime command contributions", () => {
     expect(submit).toHaveBeenCalledOnce();
     expect(list).not.toHaveBeenCalled();
     expect(detail).not.toHaveBeenCalled();
+  });
+
+  it("reports a later stage failure after an Inspector submission times out", async () => {
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    registry.attach(bus);
+    const sessionScopeKey = "session=A&epoch=A%401&request_scope_epoch=api%3A1";
+    const controller = new CommandFeedbackController(bus, {
+      getSessionScopeKey: () => sessionScopeKey,
+      subscribeSessionScope: () => vi.fn(),
+    });
+    const submit = vi.fn(async () => {
+      throw new ControlRoomApiError("Fullmag API request timed out", 408, "request-a", "REQUEST_TIMEOUT");
+    });
+
+    try {
+      const result = await registry.execute("study.execute-stage", {
+        api: { commands: { submit, list: async () => ({ commands: [] }), detail: vi.fn() } } as never,
+        bus,
+        feedback: "foreground",
+        input: { stageId: "chosen-stage" },
+        resourceData: {
+          ...runtimeResourceData({ sceneRevision: 9, meshRevision: 4 }),
+          [MODEL_SCENE_PATH]: {
+            scene_revision: 9,
+            study: { stages: [{ kind: "relax", stage_id: "chosen-stage" }] },
+          },
+        },
+        sessionScopeKey,
+        source: "inspector",
+      });
+      expect(result.status).toBe("pending");
+      expect(controller.getSnapshot()).toMatchObject([
+        { status: "pending", clientIntentId: result.clientIntentId },
+      ]);
+      controller.observeCommandQueue({
+        commands: [{
+          client_intent_id: result.clientIntentId,
+          command_id: "delayed-relax",
+          kind: "relax",
+          status: "failed",
+          error: "Relaxation stopped.",
+        }],
+      } as CommandQueueStatusResource, sessionScopeKey);
+      expect(controller.getSnapshot()).toMatchObject([
+        { status: "failed", message: "Relaxation stopped." },
+      ]);
+      expect(submit).toHaveBeenCalledOnce();
+    } finally {
+      controller.dispose();
+    }
   });
 
   it("retains the submitted intent when the pinned API instance changes", async () => {
@@ -997,7 +1059,7 @@ describe("study runtime command contributions", () => {
     });
   });
 
-  it("adds relax stages with mumax-compatible torque tolerance stored in A/m", async () => {
+  it("adds relax stages with the Python default torque tolerance stored in A/m", async () => {
     const registry = registryWithStudyRuntimeCommands();
     const bus = new EventBus<KernelEventMap>();
     const resources = new ResourceInvalidationController(bus);
@@ -1029,7 +1091,7 @@ describe("study runtime command contributions", () => {
     expect(stage).not.toHaveProperty("energy_tolerance_j");
     expect(stage).not.toHaveProperty("fixed_timestep");
     expect(stage).not.toHaveProperty("max_relaxation_time_s");
-    expect(stage?.torque_tolerance_apm).toBeCloseTo(1e-4, 12);
+    expect(stage?.torque_tolerance_apm).toBeCloseTo(0.7957747154594767, 12);
     expect(stage).toMatchObject({
       adaptive_timestep: {
         atol: 1e-5,
@@ -6003,6 +6065,49 @@ describe("study runtime command contributions", () => {
     expect(registry.get("study.run")?.disabledReason?.(context)).toBe(
       "Model readiness is stale for the current scene.",
     );
+  });
+
+  it.each(["waiting_for_compute", "waiting_for_solve", "awaiting_command"])(
+    "holds Compute while the session's command queue catches up in %s",
+    (runtimeState) => {
+      const registry = registryWithStudyRuntimeCommands();
+      const resourceData = runtimeResourceData({
+        commandsRevision: 2,
+        commands: [{ command_id: "cmd-preparing", kind: "solve", status: "accepted" }],
+        runtimeControls: [
+          { enabled: false, kind: "solve", reason: "A runtime command is already active." },
+        ],
+        runtimeState,
+        stageRevision: 36,
+      });
+      const context = { api: {} as never, resourceData, source: "test" as const };
+      expect(registry.isEnabled("study.run", context)).toBe(false);
+      expect(registry.get("study.run")?.disabledReason?.(context)).toBe("Checking Compute status.");
+      resourceData[SIMULATION_COMMANDS_PATH] = null;
+      expect(registry.isEnabled("study.run", context)).toBe(false);
+      resourceData[SIMULATION_COMMANDS_PATH] = { revision: 2, commands: [], runtime_controls: [] };
+      expect(registry.isEnabled("study.run", context)).toBe(true);
+      const manual = runtimeResourceData({ commandsRevision: 0, runtimeState });
+      manual[SIMULATION_COMMANDS_PATH] = null;
+      expect(registry.isEnabled("study.run", { ...context, resourceData: manual })).toBe(true);
+    },
+  );
+
+  it("keeps a current accepted Compute active when the solver revision advances separately", () => {
+    const registry = registryWithStudyRuntimeCommands();
+    const context = {
+      api: {} as never,
+      resourceData: runtimeResourceData({
+        commandsRevision: 1,
+        commands: [{ command_id: "cmd-preparing", kind: "solve", status: "accepted" }],
+        runtimeState: "waiting_for_compute",
+        stageRevision: 36,
+      }),
+      source: "test" as const,
+    };
+    expect(registry.isEnabled("study.run", context)).toBe(false);
+    expect(registry.isActive("study.run", context)).toBe(true);
+    expect(registry.get("study.run")?.disabledReason?.(context)).toBe("A runtime command is already active.");
   });
 
   it("does not let stale active command queue block a newer inactive lifecycle state", () => {

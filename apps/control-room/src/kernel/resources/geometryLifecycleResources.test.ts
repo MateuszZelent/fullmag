@@ -13,6 +13,7 @@ import {
   MESHING_BUILDS_CURRENT_PATH,
   MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
   MESHING_HISTOGRAM_BIN_ELEMENTS_PATH,
+  MESHING_SHARED_DOMAIN_REPORT_PATH,
   MESHING_OBJECT_QUALITY_PATH,
   MESHING_OBJECT_POLICY_PATH,
   MESHING_OBJECT_REPORT_PATH,
@@ -35,6 +36,8 @@ import {
   createStudyGlobalDraft,
 } from "@/modules/inspector/panels/StudyGlobalAuthoringModel";
 import { ResourceInvalidationController } from "./ResourceInvalidationController";
+import { SESSION_STATUS_RESOURCE_KEY } from "./useSessionStatus";
+import { sessionScopedResourceKey } from "./sessionResourceIdentity";
 import { ResourceRuntimeStore } from "./ResourceRuntimeStore";
 import { resourceRuntimeKeyForClientScope } from "./resourceClientScope";
 
@@ -46,6 +49,8 @@ import {
   FDM_REGION_MEMBERSHIP_BINARY_RESOURCE_KEY,
   MESH_BUILD_CURRENT_RESOURCE_KEY,
   MESH_BUILD_LATEST_SUCCESSFUL_RESOURCE_KEY,
+  MESH_SUMMARY_RESOURCE_KEY,
+  MESH_SEMANTICS_RESOURCE_KEY,
   MESH_UNIVERSE_POLICY_RESOURCE_KEY,
   MESH_REGION_MEMBERSHIPS_RESOURCE_KEY,
   MODEL_REGION_DIAGNOSTICS_RESOURCE_KEY,
@@ -53,6 +58,7 @@ import {
   SCENE_RESOURCE_KEY,
   VISUALIZATION_STATE_RESOURCE_KEY,
   resolveJsonResourceRevision,
+  refreshPublishedMesh,
   resolveRegionCoefficientsRevision,
   resolveRegionRealizationRevision,
   resolveFdmRegionMembershipBinaryResourceKey,
@@ -170,6 +176,44 @@ async function assertPendingSceneRefreshSurvivesAck({
 }
 
 describe("geometry lifecycle resources", () => {
+  it("refreshes stale status and the scoped mesh after returning to a completed build", () => {
+    const resources = new ResourceInvalidationController(new EventBus<KernelEventMap>());
+    const active = { sessionId: "ni", sessionEpoch: "12", requestScopeEpoch: "4" };
+    const other = { ...active, sessionId: "other" };
+    const dependents = [
+      MESHING_SHARED_DOMAIN_REPORT_PATH,
+      MESHING_OBJECT_QUALITY_PATH.replace("{object_id}", "ni"),
+      MESHING_OBJECT_REPORT_PATH.replace("{object_id}", "ni"),
+      MESH_BUILD_LATEST_SUCCESSFUL_RESOURCE_KEY,
+      MESH_SUMMARY_RESOURCE_KEY,
+      MESH_SEMANTICS_RESOURCE_KEY,
+    ];
+    let statusUpdates = 0;
+    let reports = 0;
+    let unrelated = 0;
+    resources.subscribe(SESSION_STATUS_RESOURCE_KEY, () => { statusUpdates++; });
+    for (const key of dependents) {
+      resources.subscribe(sessionScopedResourceKey(active, key), () => { reports++; });
+      resources.subscribe(sessionScopedResourceKey(other, key), () => { unrelated++; });
+    }
+    for (const key of [MESH_BUILD_CURRENT_RESOURCE_KEY, MESHING_OBJECT_POLICY_PATH]) {
+      resources.subscribe(sessionScopedResourceKey(active, key), () => { unrelated++; });
+    }
+    for (const published of [null, 0, 1, NaN, 1.5]) {
+      refreshPublishedMesh(resources, active, 1, published);
+    }
+    refreshPublishedMesh(resources, null, 1, 3);
+    refreshPublishedMesh(resources, active, null, 3);
+    expect([statusUpdates, reports, unrelated]).toEqual([0, 0, 0]);
+    // The D100K publication advances mesh 1 to 3 while the UI is in another session.
+    refreshPublishedMesh(resources, active, 1, 3);
+    refreshPublishedMesh(resources, active, 1, 3);
+    refreshPublishedMesh(resources, active, 3, 3);
+    expect([statusUpdates, reports, unrelated]).toEqual([1, dependents.length, 0]);
+    refreshPublishedMesh(resources, active, 3, 4);
+    expect([statusUpdates, reports, unrelated]).toEqual([2, 2 * dependents.length, 0]);
+  });
+
   it("session-scopes model and geometry resource hooks", () => {
     const source = readFileSync(
       new URL("./geometryLifecycleResources.ts", import.meta.url),

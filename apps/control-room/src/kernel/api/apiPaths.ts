@@ -208,6 +208,19 @@ export const SESSION_CLIENT_PATH = openApiV2Path(
 /** Fullmag instances on this host, one per Control Room origin (ADR 0069). */
 export const PLATFORM_INSTANCES_PATH = openApiV2Path("/v2/platform/instances");
 
+export const ANALYSIS_FDM_BLOCH_JOBS_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/fdm-bloch/jobs",
+);
+export const ANALYSIS_FDM_BLOCH_JOB_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}",
+);
+export const ANALYSIS_FDM_BLOCH_CANCEL_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/cancel",
+);
+export const ANALYSIS_FDM_BLOCH_MODE_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/modes/{sample_index}/{mode_index}",
+);
+
 export const ANALYSIS_FREQUENCY_RESPONSE_MAGNETIC_SWEEP_V1_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-response/magnetic-sweep.v1",
 );
@@ -274,6 +287,26 @@ export const ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH = openApiV2Path(
 
 export const ANALYSIS_MFM_LIFT_SCAN_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/extensions/mfm-lift-scan",
+);
+
+export const ANALYSIS_RUN_MFM_LIFT_SCAN_PATH = openApiV2Path(
+  "/v2/analysis/runs/{run_id}/mfm-lift-scans/{scan_id}",
+);
+
+export const ANALYSIS_ANALYTICAL_MODEL_INSPECT_RECORD_PATH = openApiV2Path(
+  "/v2/analysis/analytical-models/inspect-record",
+);
+
+export const ANALYSIS_ANALYTICAL_MODEL_EVALUATE_PATH = openApiV2Path(
+  "/v2/analysis/analytical-models/{model_id}/evaluate",
+);
+
+export const ANALYSIS_ANALYTICAL_MODEL_FIT_PATH = openApiV2Path(
+  "/v2/analysis/analytical-models/{model_id}/fit",
+);
+
+export const ANALYSIS_ANALYTICAL_MODEL_VALIDATE_PATH = openApiV2Path(
+  "/v2/analysis/analytical-models/{model_id}/validate",
 );
 
 export const ANALYSIS_FREQUENCY_DOMAIN_MANIFEST_V1_PATH = openApiV2Path(
@@ -1643,6 +1676,8 @@ export const WORKSPACE_MATERIAL_LIBRARY_PATH = openApiV2Path("/v2/workspace/mate
 export const WORKSPACE_MATERIAL_LIBRARY_ENTRY_PATH = openApiV2Path("/v2/workspace/material-library/{id}");
 export const WORKSPACE_MATERIAL_LIBRARY_VERSIONS_PATH = openApiV2Path("/v2/workspace/material-library/versions");
 export const WORKSPACE_MATERIAL_LIBRARY_VERSION_PATH = openApiV2Path("/v2/workspace/material-library/versions/{family}/{version}");
+export const WORKSPACE_ANALYTICAL_MODELS_PATH = openApiV2Path("/v2/workspace/analytical-models");
+export const WORKSPACE_ANALYTICAL_MODEL_ENTRY_PATH = openApiV2Path("/v2/workspace/analytical-models/{id}");
 
 export const PROJECT_SAVED_PLANAR_META_PATH = openApiV2Path(
   "/v2/persistence/projects/{project_id}/runs/{run_id}/solution-sets/{solution_set_id}/revisions/{revision}/members/{member_id}/artifacts/{artifact_id}/saved-planar/meta",

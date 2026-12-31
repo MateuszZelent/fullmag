@@ -216,3 +216,36 @@ Nie ma wyjątków dla store z przyjętym runem ani dla niepustych rezerwacji.
 Implementacja: docker_volume_empty_quarantine.py i walidator namespace.
 Rollback nie odtwarza starego unknown; wymaga osobnej kanonicznej procedury.
 NOT VERIFIED do rzeczywistego wykonania i kontroli zachowania dowodów.
+
+### Wspólny obraz zależności w obrębie jednego magazynu
+
+Pilotaż P2.1 włącza się dla wybranego procesu przez
+`FULLMAG_DEV_SHARED_TOOLCHAIN=1 just docker-dev-toolchain`. Przy uruchomieniu
+`just docker-dev` trzeba przekazać tę samą zmienną. Domyślna wartość `0`
+pozostawia prywatny eksport. Przejście z przypiętego obrazu współdzielonego
+na prywatny może wymagać nowego buildu. Ciepły obraz starszej generacji bez
+dowodu producenta zachowuje status `legacy-private`.
+
+Zakres wspólnego wpisu obejmuje projekt źródeł, silnik, jego magazyn, wersję
+buildera, platformę, rzeczywiste ID i warstwy bazy CUDA, jej digest, pełne
+wejścia Dockerfile i zależności, argumenty, target oraz architekturę CUDA.
+Producent buduje w swojej grupie. Nazwa krótkotrwałego helpera wiąże
+wyłączność eksportu z pełnym skrótem. Inne grupy czekają tylko na ten sam
+skrót. Po utracie klienta helper pozostaje do czasu rozstrzygnięcia stanu
+`active` przez istniejący protokół BuildControl.
+
+Tag `fullmag/toolchain-catalog-v1:sha256-<skrót>` służy do odszukania
+kandydata. Oryginalny producent zachowuje swój zapis
+`toolchain/attempts/<attempt>/terminal.json` w chronionym wolumenie control.
+Odczyt tego zapisu przez innego konsumenta jest tylko do odczytu. Przed
+użyciem wymagane są zgodne pełne ID obrazu, etykiety, udany terminal i
+skrót manifestu z wnętrza obrazu. Konsument zapisuje `toolchain_pin`
+w swoim receipcie przed próbą odczytu manifestu. Brak lub zmiana dowodu
+blokuje użycie. Zamknięcie producenta zachowuje jego control i wspólny tag.
+
+Obrazy `development-dev` i `development-backend` oraz etykiety, kontenery,
+sieci i ledger pozostają własnością swoich grup. Nie przepisujemy etykiet
+producenta na konsumenta. Do kwalifikacji potrzeba zimnego eksportu,
+równoległego użycia w trzech grupach, odmowy dla innych wejść i próby
+zamknięcia producenta przy zachowanych konsumentach. Wynik runtime każdego
+silnika do czasu tej próby pozostaje **NOT VERIFIED**.

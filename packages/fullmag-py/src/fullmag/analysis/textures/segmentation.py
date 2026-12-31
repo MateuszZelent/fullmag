@@ -311,57 +311,71 @@ def _check_skyrmionium_ring_component(
     If so, absorbs the enclosed inner hole triangles (with coherent periodic seam shifts!) into
     the ring's topological basin so ``Q_local = Q_inner + Q_outer ~= 0``.
     """
+    if not comp_tris:
+        return False, comp_tris, shifts, None
     comp_set = set(comp_tris)
+    visited = set(comp_tris)
     n_tri = len(triangulation.triangles)
-    visited = np.zeros(n_tri, dtype=bool)
-    for t in comp_tris:
-        visited[t] = True
-
     neighbors = triangulation.triangle_neighbors
     b_mask = triangulation.boundary_triangle_mask
+    pdom = triangulation.periodic_domain
     h = triangulation.support.characteristic_cell_size_m
     tris = triangulation.triangles
-    tri_mn = np.mean(unit_m_uvn[tris, 2], axis=1)
-
+    _, _, component_corners, _ = _unwrap_component_geometry(comp_tris, shifts, triangulation)
+    low = np.min(component_corners, axis=(0, 1))
+    high = np.max(component_corners, axis=(0, 1))
+    tol = max(float(np.max(high - low)), h, 1e-30) * 1e-10
     enclosed_holes: list[tuple[list[int], dict[int, tuple[int, int]]]] = []
 
-    # Check complement components adjacent to comp_tris
+    def exterior(t: int, shift: tuple[int, int]) -> bool:
+        # A hole enclosed by this component cannot extend beyond its bounding
+        # box in the same unwrapped chart. Stop as soon as exterior is reached.
+        if b_mask[t]:
+            return True
+        center = triangulation.triangle_centroids_uv_m[t]
+        dx, dy = pdom.shift_to_uv(shift) if pdom.is_periodic else (0.0, 0.0)
+        x, y = float(center[0]) + dx, float(center[1]) + dy
+        return x < low[0] - tol or x > high[0] + tol or y < low[1] - tol or y > high[1] + tol
+
     for c_tri in comp_tris:
         c_s0, c_s1 = shifts[c_tri]
         for nb, (ds0, ds1) in neighbors[c_tri]:
-            if visited[nb]:
+            if nb in visited:
                 continue
-            # Flood-fill this complement component; if it stays small and doesn't hit physical boundary
-            # or span the whole periodic box, it is an enclosed interior island!
-            visited[nb] = True
+            initial_shift = (c_s0 + ds0, c_s1 + ds1)
+            visited.add(nb)
             hole_tris = [nb]
-            hole_shifts: dict[int, tuple[int, int]] = {nb: (c_s0 + ds0, c_s1 + ds1)}
-            touches_bnd = bool(b_mask[nb])
-            q_hole = deque([nb])
+            hole_shifts = {nb: initial_shift}
+            queue = deque([nb])
+            outside = exterior(nb, initial_shift)
             max_hole_tris = max(int(0.45 * n_tri), 16)
-            aborted_large = False
-            while q_hole:
-                curr = q_hole.popleft()
+            while queue and not outside:
+                curr = queue.popleft()
                 hs0, hs1 = hole_shifts[curr]
                 for h_nb, (hds0, hds1) in neighbors[curr]:
-                    if h_nb in comp_set or visited[h_nb]:
+                    if h_nb in comp_set:
                         continue
-                    visited[h_nb] = True
-                    if b_mask[h_nb]:
-                        touches_bnd = True
-                    hole_shifts[h_nb] = (hs0 + hds0, hs1 + hds1)
-                    hole_tris.append(h_nb)
-                    if len(hole_tris) > max_hole_tris:
-                        aborted_large = True
+                    next_shift = (hs0 + hds0, hs1 + hds1)
+                    if h_nb in hole_shifts:
+                        if hole_shifts[h_nb] != next_shift:
+                            outside = True
+                            break
+                        continue
+                    if h_nb in visited:
+                        # An earlier search reached exterior in this component.
+                        outside = True
                         break
-                    q_hole.append(h_nb)
-                if aborted_large:
-                    break
+                    visited.add(h_nb)
+                    hole_shifts[h_nb] = next_shift
+                    hole_tris.append(h_nb)
+                    if len(hole_tris) > max_hole_tris or exterior(h_nb, next_shift):
+                        outside = True
+                        break
+                    queue.append(h_nb)
 
-            if not touches_bnd and not aborted_large and len(hole_tris) >= 2:
-                # Verify the interior island genuinely returns toward the background polarity (+bg_sign)
+            if not outside and len(hole_tris) >= 2:
                 hole_idx = np.asarray(hole_tris, dtype=np.int64)
-                peak_inner_bg = float(np.max(bg_sign * tri_mn[hole_idx]))
+                peak_inner_bg = float(np.max(bg_sign * np.mean(unit_m_uvn[tris[hole_idx], 2], axis=1)))
                 hole_area = float(np.sum(triangulation.triangle_areas_m2[hole_idx]))
                 if peak_inner_bg > 0.35 and hole_area >= 1.5 * h * h:
                     enclosed_holes.append((hole_tris, hole_shifts))
@@ -380,6 +394,113 @@ def _check_skyrmionium_ring_component(
         float(np.sum(hole_centroids[:, 1] * hole_areas) / ha_sum),
     )
     return True, merged_tris, merged_shifts, center_uv
+
+
+def _expand_proven_nonperiodic_watershed(
+    seed_owner: NDArray[np.int64],
+    tail_mask: NDArray[np.bool_],
+    neighbors: tuple[tuple[tuple[int, tuple[int, int]], ...], ...],
+    centroids: NDArray[np.float64],
+    peaks: list[tuple[float, float]],
+) -> NDArray[np.int64] | None:
+    """Certify nearest ownership where possible, then run the exact queue elsewhere.
+
+    A unique nearest owner is certified only if there is a path from one of
+    its immutable seed triangles with strictly increasing distances. Every
+    nonseed on this path is therefore released at its own nearest distance
+    in the original priority queue. Only certified triangles adjacent to an
+    unresolved triangle need a release event in the reduced queue.
+    """
+    if len(peaks) < 2:
+        return None
+    peak_array = np.asarray(peaks, dtype=np.float64)
+    if not np.all(np.isfinite(centroids)) or not np.all(np.isfinite(peak_array)):
+        return None
+    try:
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import breadth_first_order
+        from scipy.spatial import cKDTree
+    except ImportError:
+        return None
+
+    n = len(seed_owner)
+    target = (seed_owner < 0) & tail_mask
+    if not np.any(target):
+        return seed_owner.copy()
+    distances, indices = cKDTree(peak_array).query(centroids, k=2)
+    if not np.all(np.isfinite(distances[target])):
+        return None
+    nearest = indices[:, 0].astype(np.int64)
+    tolerance = 64.0 * np.finfo(np.float64).eps
+    # Tree distances square coordinate differences. Avoid certifying any
+    # ordering where underflow could make them disagree with math.hypot.
+    unique = (distances[:, 1] - distances[:, 0]) > tolerance * distances[:, 1]
+    unique &= distances[:, 0] >= math.sqrt(np.finfo(np.float64).tiny)
+    # The original seed ownership is immutable even when not nearest.
+    nearest[seed_owner >= 0] = seed_owner[seed_owner >= 0]
+    distance = distances[:, 0]
+    lengths = np.fromiter(map(len, neighbors), dtype=np.int64, count=n)
+    source = np.repeat(np.arange(n, dtype=np.int64), lengths)
+    try:
+        # A nonzero image shift belongs to the general periodic algorithm.
+        dest = np.fromiter((j for row in neighbors for j, sh in row if sh == (0, 0)),
+                           dtype=np.int64, count=len(source))
+    except ValueError:
+        return None
+
+    # Edges are directed from a proven predecessor to a new triangle.
+    # A seed can release any adjacent triangle belonging to its owner.
+    same_owner = nearest[source] == nearest[dest]
+    margin = tolerance * np.maximum(distance[source], distance[dest])
+    increasing = distance[dest] - distance[source] > margin
+    can_release = (seed_owner[source] >= 0) | (target[source] & unique[source] & increasing)
+    edge = target[dest] & unique[dest] & same_owner & can_release
+    seeds = np.flatnonzero(seed_owner >= 0)
+    graph_source = np.concatenate((source[edge], np.full(len(seeds), n, dtype=np.int64)))
+    graph_dest = np.concatenate((dest[edge], seeds))
+    graph = coo_matrix((np.ones(len(graph_source), dtype=np.uint8), (graph_source, graph_dest)),
+                       shape=(n + 1, n + 1)).tocsr()
+    reached = breadth_first_order(graph, n, directed=True, return_predecessors=False)
+    proven = np.zeros(n, dtype=bool)
+    proven[reached[reached < n]] = True
+    proven &= target
+    if not np.any(proven):
+        return None
+    unresolved = target & ~proven
+    boundary = proven[source] & unresolved[dest]
+    release = np.unique(source[boundary])
+    owners = np.where(proven, nearest, seed_owner).tolist()
+    is_proven = proven.tolist()
+    is_unresolved = unresolved.tolist()
+    # The graph and edge arrays are no longer needed during the residual queue.
+    del graph, graph_source, graph_dest, source, dest, lengths
+    del same_owner, margin, increasing, can_release, edge, boundary, distances, indices
+    queue: list[tuple[float, int, int]] = []
+
+    def enqueue_neighbors(current: int, owner: int) -> None:
+        u, v = peaks[owner]
+        for neighbor, _shift in neighbors[current]:
+            if not is_unresolved[neighbor] or owners[neighbor] >= 0:
+                continue
+            x, y = centroids[neighbor]
+            heapq.heappush(queue, (math.hypot(float(x) + 0.0 - u, float(y) + 0.0 - v), owner, neighbor))
+
+    for t in seeds:
+        enqueue_neighbors(int(t), owners[int(t)])
+    for t in release:
+        t = int(t)
+        owner = owners[t]
+        x, y = centroids[t]
+        u, v = peaks[owner]
+        heapq.heappush(queue, (math.hypot(float(x) + 0.0 - u, float(y) + 0.0 - v), owner, t))
+    while queue:
+        _distance, owner, current = heapq.heappop(queue)
+        if is_proven[current]:
+            enqueue_neighbors(current, owner)
+        elif owners[current] < 0:
+            owners[current] = owner
+            enqueue_neighbors(current, owner)
+    return np.asarray(owners, dtype=np.int64)
 
 
 def segment_texture_basins(
@@ -633,40 +754,62 @@ def segment_texture_basins(
                 tri_shift[t, 0] = sh[0]
                 tri_shift[t, 1] = sh[1]
 
-    for b_idx, (c_tris, c_shifts, _pol, _ring, _amb, peak_uv, _pmn) in enumerate(seed_specs):
-        for t in c_tris:
-            if tri_owner[t] != b_idx:
+    accelerated = None
+    # Bound temporary edge storage in the live worker. For larger meshes
+    # and under memory pressure use the original queue directly.
+    if (not pdom.is_periodic and 50_000 <= n_tri <= 1_048_576
+            and len(seed_specs) >= 8 and not np.any(tri_shift)):
+        try:
+            accelerated = _expand_proven_nonperiodic_watershed(
+                tri_owner, tail_mask, neighbors, triangulation.triangle_centroids_uv_m,
+                [spec[5] for spec in seed_specs],
+            )
+        except MemoryError:
+            accelerated = None
+    if accelerated is not None:
+        tri_owner = accelerated
+    else:
+        for b_idx, (c_tris, c_shifts, _pol, _ring, _amb, peak_uv, _pmn) in enumerate(seed_specs):
+            for t in c_tris:
+                if tri_owner[t] != b_idx:
+                    continue
+                sh = (int(tri_shift[t, 0]), int(tri_shift[t, 1]))
+                for nb, (ds0, ds1) in neighbors[t]:
+                    if tri_owner[nb] != -1 or not tail_mask[nb]:
+                        continue
+                    nxt_sh = (sh[0] + ds0, sh[1] + ds1)
+                    sx, sy = pdom.shift_to_uv(nxt_sh) if pdom.is_periodic else (0.0, 0.0)
+                    nb_c = triangulation.triangle_centroids_uv_m[nb]
+                    dist = math.hypot(float(nb_c[0]) + sx - peak_uv[0], float(nb_c[1]) + sy - peak_uv[1])
+                    heapq.heappush(expand_pq, (dist, b_idx, nb, nxt_sh))
+
+        while expand_pq:
+            dist, b_idx, curr_t, curr_sh = heapq.heappop(expand_pq)
+            if tri_owner[curr_t] != -1:
                 continue
-            sh = (int(tri_shift[t, 0]), int(tri_shift[t, 1]))
-            for nb, (ds0, ds1) in neighbors[t]:
+            tri_owner[curr_t] = b_idx
+            tri_shift[curr_t, 0] = curr_sh[0]
+            tri_shift[curr_t, 1] = curr_sh[1]
+            peak_uv = seed_specs[b_idx][5]
+            for nb, (ds0, ds1) in neighbors[curr_t]:
                 if tri_owner[nb] != -1 or not tail_mask[nb]:
                     continue
-                nxt_sh = (sh[0] + ds0, sh[1] + ds1)
+                nxt_sh = (curr_sh[0] + ds0, curr_sh[1] + ds1)
                 sx, sy = pdom.shift_to_uv(nxt_sh) if pdom.is_periodic else (0.0, 0.0)
                 nb_c = triangulation.triangle_centroids_uv_m[nb]
-                dist = math.hypot(float(nb_c[0]) + sx - peak_uv[0], float(nb_c[1]) + sy - peak_uv[1])
-                heapq.heappush(expand_pq, (dist, b_idx, nb, nxt_sh))
+                nxt_d = math.hypot(float(nb_c[0]) + sx - peak_uv[0], float(nb_c[1]) + sy - peak_uv[1])
+                heapq.heappush(expand_pq, (nxt_d, b_idx, nb, nxt_sh))
 
-    while expand_pq:
-        dist, b_idx, curr_t, curr_sh = heapq.heappop(expand_pq)
-        if tri_owner[curr_t] != -1:
-            continue
-        tri_owner[curr_t] = b_idx
-        tri_shift[curr_t, 0] = curr_sh[0]
-        tri_shift[curr_t, 1] = curr_sh[1]
-        peak_uv = seed_specs[b_idx][5]
-        for nb, (ds0, ds1) in neighbors[curr_t]:
-            if tri_owner[nb] != -1 or not tail_mask[nb]:
-                continue
-            nxt_sh = (curr_sh[0] + ds0, curr_sh[1] + ds1)
-            sx, sy = pdom.shift_to_uv(nxt_sh) if pdom.is_periodic else (0.0, 0.0)
-            nb_c = triangulation.triangle_centroids_uv_m[nb]
-            nxt_d = math.hypot(float(nb_c[0]) + sx - peak_uv[0], float(nb_c[1]) + sy - peak_uv[1])
-            heapq.heappush(expand_pq, (nxt_d, b_idx, nb, nxt_sh))
-
+    # Stable grouping preserves the ascending triangle order used by each
+    # basin without rescanning the entire mesh once per seed.
+    assigned_indices = np.flatnonzero(tri_owner >= 0)
+    assigned_owners = tri_owner[assigned_indices]
+    counts = np.bincount(assigned_owners, minlength=len(seed_specs))
+    grouped = assigned_indices[np.argsort(assigned_owners, kind="stable")]
+    cuts = np.concatenate(([0], np.cumsum(counts)))
     basins: list[SegmentedCoreBasin] = []
     for b_idx, (c_tris, _c_shifts, pol, is_ring, is_ambig, peak_uv, peak_mn) in enumerate(seed_specs):
-        b_tris_list = np.flatnonzero(tri_owner == b_idx).tolist()
+        b_tris_list = grouped[cuts[b_idx]:cuts[b_idx + 1]].tolist()
         if not b_tris_list:
             continue
         b_shifts_dict = {t: (int(tri_shift[t, 0]), int(tri_shift[t, 1])) for t in b_tris_list}

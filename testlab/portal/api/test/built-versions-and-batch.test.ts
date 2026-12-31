@@ -204,7 +204,8 @@ describe("Built versions inventory, admin cleanup/evict, and batch runs API", ()
       });
       assert.equal(getRes.status, 200);
       const body = (await getRes.json()) as ProvisionerBuildsResponse;
-      assert.equal(body.max_built_versions_default, 3);
+      assert.equal(body.max_built_versions_default, 8);
+      assert.equal(body.inventories[0]?.max_built_versions, 3, "preserve a legacy client's own inventory");
       assert.equal(body.slots.length, 2);
       assert.equal(body.inventories.length, 1);
       const inv = body.inventories[0]!;
@@ -352,7 +353,7 @@ describe("Built versions inventory, admin cleanup/evict, and batch runs API", ()
       });
       assert.equal(leasedEvict.status, 409);
 
-      // Admin session can enqueue warm_idle evict & cleanup_build_cache; duplicate requests deduplicate
+      // Slot eviction still deduplicates. No legacy collector may be dispatched.
       const okEvict = await fetch(`${base}/api/provisioner/slots/valid-slot-1/evict`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Cookie: `fmv_session=${adminCookie}` },
@@ -370,34 +371,24 @@ describe("Built versions inventory, admin cleanup/evict, and batch runs API", ()
       assert.equal(dupEvictBody.deduplicated, true);
       assert.equal(dupEvictBody.job.job_id, okEvictBody.job.job_id);
 
-      const okCleanup = await fetch(`${base}/api/provisioner/builds/cleanup`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Cookie: `fmv_session=${adminCookie}` },
-        body: JSON.stringify({ node_id: "eos", max_built_versions: 3 }),
-      });
-      assert.equal(okCleanup.status, 202);
-      const okCleanupBody = (await okCleanup.json()) as { job: { job_id: string } };
-      const dupCleanup = await fetch(`${base}/api/provisioner/builds/cleanup`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Cookie: `fmv_session=${adminCookie}` },
-        body: JSON.stringify({ node_id: "eos", max_built_versions: 3 }),
-      });
-      assert.equal(dupCleanup.status, 202);
-      const dupCleanupBody = (await dupCleanup.json()) as { deduplicated?: boolean; job: { job_id: string } };
-      assert.equal(dupCleanupBody.deduplicated, true);
-      assert.equal(dupCleanupBody.job.job_id, okCleanupBody.job.job_id);
-
-      // Verify security_audit_log recorded both admin actions
+      for (const payload of [{ node_id: "eos" }, { node_id: "eos", max_built_versions: 3 }]) {
+        const refused = await fetch(`${base}/api/provisioner/builds/cleanup`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `fmv_session=${adminCookie}` },
+          body: JSON.stringify(payload),
+        });
+        assert.equal(refused.status, 409);
+      }
+      assert.equal(store.findActiveAdminCleanupProvisionJob("eos", "cleanup_build_cache"), null);
       const auditRows = store.listSecurityAuditLog({ limit: 20 });
       assert.ok(auditRows.some((r) => r.action === "provisioner.slot.evict_requested"));
-      assert.ok(auditRows.some((r) => r.action === "provisioner.build_cache.cleanup_requested"));
+      assert.ok(auditRows.some((r) => r.action === "provisioner.build_cache.cleanup_blocked"));
 
-      // Claim both jobs and expire their leases -> MUST NOT spawn reconcile jobs!
-      const c1 = store.claimNextProvisionJob({ node_id: "eos", lanes: ["cleanup"], claimed_by: "prov-eos", lease_ttl_s: 1 });
-      const c2 = store.claimNextProvisionJob({ node_id: "eos", lanes: ["cleanup"], claimed_by: "prov-eos", lease_ttl_s: 1 });
-      assert.ok(c1 && c2);
+      const claim = { node_id: "eos", lanes: ["cleanup"] as const, claimed_by: "prov-eos", lease_ttl_s: 1 };
+      assert.equal(store.claimNextProvisionJob(claim)?.job_id, okEvictBody.job.job_id);
+      assert.equal(store.claimNextProvisionJob(claim), null);
       const expired = store.expireStaleProvisionLeases(new Date(Date.now() + 60_000).toISOString());
-      assert.equal(expired.expired_jobs.length, 2);
+      assert.equal(expired.expired_jobs.length, 1);
       assert.equal(expired.spawned_reconcile_jobs.length, 0);
 
       // Admin-only reset-history requires explicit confirmation and preserves users & scenarios
@@ -460,7 +451,7 @@ describe("Built versions inventory, admin cleanup/evict, and batch runs API", ()
       assert.equal(okReset.status, 200);
       const resetBody = (await okReset.json()) as { ok: boolean; report: { deleted_counts: Record<string, number> } };
       assert.equal(resetBody.ok, true);
-      assert.ok((resetBody.report.deleted_counts.provision_jobs ?? 0) >= 2);
+      assert.equal(resetBody.report.deleted_counts.provision_jobs, 1, "only slot eviction entered the queue");
       assert.ok(store.listUsers().length >= 1, "users must be preserved by resetExecutionHistory");
       assert.ok(
         store.listSecurityAuditLog({ limit: 20 }).some((r) => r.action === "admin.maintenance.reset_history"),

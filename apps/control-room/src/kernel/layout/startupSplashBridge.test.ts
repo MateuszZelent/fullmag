@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { startupSplashBridge } from "./startupSplashBridge";
+import { isDesktopSplashHosted, startupSplashBridge } from "./startupSplashBridge";
 
 afterEach(() => {
   startupSplashBridge.resetForTests();
+  if (typeof window !== "undefined") {
+    delete (window as Window & { __FULLMAG_DESKTOP_SPLASH__?: unknown }).__FULLMAG_DESKTOP_SPLASH__;
+  }
 });
 
 describe("startupSplashBridge", () => {
@@ -96,5 +99,24 @@ describe("startupSplashBridge", () => {
       onRetry: retry,
     });
     unmount();
+  });
+
+  it("detects when the Tauri host owns a standalone native splash window", () => {
+    const previousWindow = globalThis.window;
+    const fakeWindow: Record<string, unknown> = {};
+    vi.stubGlobal("window", fakeWindow);
+    try {
+      expect(isDesktopSplashHosted()).toBe(false);
+      fakeWindow.__FULLMAG_DESKTOP_SPLASH__ = true;
+      expect(isDesktopSplashHosted()).toBe(true);
+      fakeWindow.__FULLMAG_DESKTOP_SPLASH__ = false;
+      expect(isDesktopSplashHosted()).toBe(false);
+    } finally {
+      if (previousWindow === undefined) {
+        vi.unstubAllGlobals();
+      } else {
+        vi.stubGlobal("window", previousWindow);
+      }
+    }
   });
 });

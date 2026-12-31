@@ -508,6 +508,120 @@ class CompletedRecreationContinuationTests(unittest.TestCase):
             return completed_raw if path.startswith('recreate-services/') else previous_raw
         with patch.object(stop_unadmitted,'_control_bytes',side_effect=read),patch.object(recovery,'docker_capture',return_value=self.absence),patch.object(dev,'_validate_removed_recreation_proof',return_value=({}, {}, self.recovery)),patch.object(dev,'_operator_probe_record_from_retained',return_value={}),patch.object(dev,'_session_host',return_value=host):
             return dev._completed_recreation_start_context(self.control,self.args,self.selected,{'runtime_root':self.root})
+    def _failed_observation(self):
+        from docker_volume_terminal_observation import CONTEXT_SCHEMA
+        self.control.volume = "fixture-volume"
+        self.completed["finished_at"] = 20
+        self.completed["terminal_observation"] = {
+            "schema": CONTEXT_SCHEMA, "stop_attempt": "4" * 32, "stop_sha256": "5" * 64,
+            "proof_sha256": "6" * 64, "request_sha256": "7" * 64,
+        }
+        self.recovery = {}
+        self.cert.update(image_id="sha256:" + "d" * 64, restart_verified=False)
+        failed = dict(self.previous, attempt="3" * 32, state="failed-confirmed",
+                      schema=self.completed["schema"], started_at=21, finished_at=30,
+                      control_volume=self.control.volume,
+                      terminal_observation=self.completed["terminal_observation"],
+                      error="Cannot safely admit the opted-in script-output directory to backend UID 65532: denied")
+        for key in ("frontend_container", "backend_container", "config_sha256"):
+            del failed[key]
+        failed["inputs"] = dict(self.previous["inputs"], image_id=self.cert["image_id"],
+                                terminal_observation=failed["terminal_observation"])
+        import podman_admission
+        failed.update(dict.fromkeys(podman_admission.RECEIPT_FIELDS, True))
+        for name in ("_terminal_output_grant", "_prepare_script_output_permissions"):
+            check = patch.object(dev, name, return_value="")
+            check.start()
+            self.addCleanup(check.stop)
+        return failed
+
+    def _pin_failure(self, failed):
+        current = dev.canonical(failed) + b"\n"
+        self.args.failed_terminal_start_sha256 = hashlib.sha256(current).hexdigest()
+        self.drift["development/current.json"] = current
+        root = "development/attempts/" + "3" * 32
+        self.drift[root + "/receipt.json"] = self.drift[root + "/terminal.json"] = current
+        self.drift[root + "/compose.json"] = None
+
+    def test_exact_terminal_prestart_failure_rechecks_run_and_preserves_observation(self):
+        self._pin_failure(self._failed_observation())
+        with patch.object(dev, "current_engine", return_value=Mock(engine="podman")), \
+                patch("podman_admission.validate_reservation"), \
+                patch("docker_volume_fresh_runtime._assert_exact_absence"), \
+                patch("docker_volume_terminal_observation.revalidate_context", return_value=None) as verify:
+            result = self.invoke()
+            self.assertEqual(result["reuse_state"]["receipt"]["image_id"], self.cert["image_id"])
+            self.assertEqual(result["terminal_observation"]["metadata"], self.completed["terminal_observation"])
+            verify.assert_called_once()
+            self.control.write.assert_not_called()
+            self.drift["development/attempts/" + "3" * 32 + "/compose.json"] = b"{}"
+            with self.assertRaises(dev.BuildControlError):
+                self.invoke()
+
+    def test_rejects_unpinned_superseded_or_already_launched_terminal_continuation(self):
+        failed = self._failed_observation()
+        with patch.object(dev, "current_engine", return_value=Mock(engine="podman")), \
+                patch("podman_admission.validate_reservation"), \
+                patch("docker_volume_fresh_runtime._assert_exact_absence"):
+            for key, value in (("backend_container", "f" * 64), ("config_sha256", "d" * 64),
+                               ("error", "unrelated"), ("started_at", 1), ("control_volume", "foreign"),
+                               ("state_root", "other"), ("terminal_observation", {}), ("phase", "other"),
+                               ("state", "unknown"), ("inputs", {})):
+                self._pin_failure(dict(failed, **{key: value}))
+                with self.subTest(key=key), self.assertRaises(dev.BuildControlError):
+                    self.invoke()
+            for digest in (None, "0" * 64):
+                self._pin_failure(failed)
+                self.args.failed_terminal_start_sha256 = digest
+                with self.assertRaises(dev.BuildControlError):
+                    self.invoke()
+
+    def test_second_acl_refusal_requires_bound_prior_terminal_and_same_removal(self):
+        failed = self._failed_observation()
+        self._pin_failure(failed)
+        for suffix in ("receipt.json", "terminal.json", "compose.json"):
+            self.drift["development/attempts/" + "8" * 32 + "/" + suffix] = self.drift[
+                "development/attempts/" + "3" * 32 + "/" + suffix]
+        digest = hashlib.sha256(json.dumps(self.completed, sort_keys=True).encode()).hexdigest()
+        link = {"attempt": self.completed["attempt"], "terminal_sha256": digest,
+                "failed_start_attempt": failed["attempt"], "failed_start_sha256": self.args.failed_terminal_start_sha256}
+        repeated = dict(failed, attempt="8" * 32, started_at=35, finished_at=50,
+                        inputs=dict(failed["inputs"], completed_recreation=link))
+        root = "development/attempts/" + "8" * 32
+        with patch.object(dev, "current_engine", return_value=Mock(engine="podman")), \
+                patch("podman_admission.validate_reservation"), \
+                patch("docker_volume_terminal_observation.revalidate_context", return_value=None):
+            for bad in (False, True):
+                if bad:
+                    link["failed_start_sha256"] = "0" * 64
+                current = dev.canonical(repeated) + b"\n"
+                self.drift["development/current.json"] = current
+                self.drift[root + "/receipt.json"] = self.drift[root + "/terminal.json"] = current
+                self.args.failed_terminal_start_sha256 = hashlib.sha256(current).hexdigest()
+                if bad:
+                    with self.assertRaises(dev.BuildControlError):
+                        self.invoke()
+                else:
+                    self.assertEqual(self.invoke()["reuse_state"]["failed_start_attempt"], "8" * 32)
+
+    def test_retained_output_survives_absent_process_grant_and_rejects_drift(self):
+        import docker_script_output_mounts as outputs
+        resolver = patch("docker_dev_defaults._known_checkouts", return_value=[self.root])
+        resolver.start()
+        self.addCleanup(resolver.stop)
+        source = self.root / "source"
+        (source / "old").mkdir(parents=True)
+        (source / "new").mkdir()
+        backend = self.document["services"]["backend"]
+        backend["volumes"] = [{"target": "/opt/fullmag/source", "source": str(source),
+                               "type": "bind", "read_only": True}]
+        outputs.configure(self.document, source, configured="old")
+        with patch.dict("os.environ", {outputs.CONFIG_KEY: ""}):
+            self.assertEqual(dev._terminal_output_grant(self.document, source), "old")
+        with patch.dict("os.environ", {outputs.CONFIG_KEY: "new"}):
+            with self.assertRaises(dev.BuildControlError):
+                dev._terminal_output_grant(self.document, source)
+
     def test_completed_api_start_drained_context_matches_real_start_signature(self):
         import inspect
         self.recovery["api_start_with_drained_owner"] = True

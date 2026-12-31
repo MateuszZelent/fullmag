@@ -17,7 +17,8 @@ study.universe.mesh(
     minimum_element_size=20e-9,
     maximum_element_size=40e-9,
     growth_rate=1.5,
-    grading="linear",
+    # The scoped thin film requires the geometric air layers of note 0104.
+    grading="geometric",
 )
 study.objects.mesh.defaults(
     periodic_pair_ids=["x_faces"],
@@ -47,7 +48,6 @@ body.mesh.thin_film(
 )
 
 study.b_ext(10e-3, 0.0, 0.0)
-study.pbc(x=True, demag="periodic_airbox_k0")
 study.pbc(x=True, y=True, demag="periodic_airbox_k0")
 study.exchange()
 study.demag(realization="poisson_robin")

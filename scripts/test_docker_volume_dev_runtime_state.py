@@ -64,6 +64,21 @@ class DockerVolumeDevRuntimeStateTests(unittest.TestCase):
                         changed["document"], changed["actual"], "frontend", {}
                     )
 
+    def test_podman_frontend_owner_mount_keeps_the_same_effective_permissions(self):
+        actual = "rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700,rprivate"
+        with patch.object(docker_volume_dev, "container_engine", return_value="podman"):
+            for options, valid in ((actual, True), (actual.replace("uid=65532", "uid=0"), False)):
+                fixture = self._frontend_owner_service(options)
+                fixture["document"]["services"]["frontend"]["tmpfs"] = [docker_volume_dev._frontend_owner_tmpfs()]
+                fixture["actual"]["Mounts"] = []
+                if valid:
+                    docker_volume_dev._validate_retained_service(fixture["document"], fixture["actual"], "frontend", {})
+                else:
+                    with self.assertRaisesRegex(docker_volume_dev.BuildControlError, "tmpfs mount"):
+                        docker_volume_dev._validate_retained_service(
+                            fixture["document"], fixture["actual"], "frontend", {}
+                        )
+
     def test_native_contract_allowlist_keeps_one_contract_per_invocation(self):
         self.assertEqual(
             docker_volume_dev._native_contracts(["fem-cuda-mapped-exchange"]),

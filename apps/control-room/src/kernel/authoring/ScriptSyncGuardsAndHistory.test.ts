@@ -22,6 +22,7 @@ import {
 
 function makeScene(revision: number, marker: string): SceneResource {
   return {
+    analysis: {},
     editor: { marker },
     revision,
     scene: {

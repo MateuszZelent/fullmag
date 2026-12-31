@@ -1712,6 +1712,25 @@ kryterium relaksacji, rzeczywistą resztę i rozkład mieszanej precyzji.
 Sama zmiana macierzy dynamicznej przy zachowaniu stanu uzyskanego
 przez normowanie współczynników Bernsteina nie realizuje tego wariantu.
 
+Dla FEM CPU `lagrange_consistent` jeden etap RF może obejmować serię
+częstotliwości. `study.stages.add_frequency_response(frequencies_hz=...)`
+przyjmuje niepustą sekwencję dodatnich i skończonych wartości w Hz.
+Plan zachowuje kolejność `frequencies_hz.values_hz`. W każdym punkcie
+podstawiamy $\omega=2\pi f$ do równania {eq}`eq-rf-lagrange-driven`,
+gdzie $f$ jest częstotliwością w $\mathrm{Hz}$. Pole stałe, rzeczywiste
+jednorodne wymuszenie o zerowej fazie i stan po bezpośrednio poprzedzającym
+etapie Newtona pozostają wspólne. Każde rozwiązanie niezależnie sprawdza
+moment oraz resztę. Punkt RF nie zmienia stanu dla kolejnego punktu.
+Zmiana pola stałego wymaga osobnego wyznaczenia równowagi.
+
+Rozwiązania liczymy kolejno, ze zwalnianiem rozkładu po każdym punkcie.
+Pola zespolone są indeksowane od zera w `response/field_payloads.zarr`.
+Tylko ukończenie wszystkich punktów pozwala opublikować pełną serię.
+Przerwanie lub błąd nie uprawniają do interpretowania częściowych danych
+jako kompletnego widma. Test porównawczy wymaga zgodności pól zespolonych
+z osobnymi rozwiązaniami przy tym samym stanie, kolejności odczytu
+i pojedynczej częstotliwości w dotychczasowym układzie plików.
+
 W etapie równowagi parametr `study.fem_demag_solver(newton_workspace_bytes=...)`
 ogranicza pamięć roboczą sprzężonego rozwiązania Newtona i Poissona w bajtach.
 Rezerwacja obejmuje także rozkład potencjału utrzymywany między poprawkami.
@@ -2053,6 +2072,8 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 (source-code-index)=
 | Path | Symbol | Responsibility |
 |---|---|---|
+| `crates/fullmag-runner/src/frequency_response/lagrange.rs` | `execute` | Kolejne rozwiązania przy stałej równowadze FEM CPU. |
+| `crates/fullmag-runner/src/frequency_response/lagrange_artifacts.rs` | `write_point` | Indeksowany zapis zespolonych pól RF. |
 | `backends/fem/cpu/lagrange_p2/lagrange_p2.cpp` | `solve` | Wspólne obliczenia stanu węzłowego i wymuszonej odpowiedzi z pełną masą styczną. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class FrequencyResponse` | Validate public driven-response parameters. |
 | `packages/fullmag-py/src/fullmag/world.py` | `frequency_response_stage` | Lower stage-first authoring to the frequency-response IR. |

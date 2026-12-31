@@ -551,6 +551,14 @@
   display: none;
 }
 
+@container footer-pane (width < 640px) {
+  .fm-footer-toolbar {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    row-gap: var(--fm-space-1);
+  }
+}
+
 .fm-footer-toolbar__group {
   display: inline-flex;
   flex: 0 0 auto;

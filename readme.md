@@ -128,9 +128,13 @@ and [phonons and magnetoelastic coupling](https://docs.fullmag.mzelent.pl/exampl
 
 ## Quick guide — working with the containers on Windows and WSL
 
-Install Git, Docker with a Linux engine, Python and `just`. On WSL2, enable
-Docker Desktop integration and clone onto the Linux filesystem. For a Windows
-checkout use PowerShell and the `desktop-linux` Docker context.
+Install Git, Python, `just`, the Docker CLI and the Compose plugin.
+On Linux or WSL with rootless Podman 6.1+, set `FULLMAG_CONTAINER_ENGINE=podman`
+and `FULLMAG_PODMAN_SOCKET` to the local user socket in the main checkout's
+`.env`. The `docker-*` recipes use that service through its compatibility API
+and verify volume subpaths with the native Podman CLI. Keep the checkout
+on the Linux filesystem. For Docker Desktop, enable WSL integration or use
+PowerShell and the `desktop-linux` context on Windows.
 
 ```bash
 git clone https://github.com/MateuszZelent/fullmag
@@ -152,6 +156,11 @@ For local FEM mesh generation, install the matching Python extras with
 `python -m pip install "./packages/fullmag-py[meshing]"`.
 See [installation](https://docs.fullmag.mzelent.pl/getting-started/installation.html)
 for more options.
+
+For a read-only storage report use `just docker-storage-inventory fast all`.
+Run `just docker-storage-inventory deep packages` to count hard-linked files
+once per volume. See [storage and retention](docs/guides/shared-build-storage.md)
+for the managed shutdown and close procedure.
 
 ## Inspect saved results
 

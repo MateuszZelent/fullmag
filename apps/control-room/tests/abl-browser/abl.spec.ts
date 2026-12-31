@@ -82,6 +82,26 @@ test("ABL editor updates the live FDM damping field and canonical script", async
 
   let revision = (await readScene()).revision;
   expect((await readScene()).objects[0].absorbing_boundary ?? null).toBeNull();
+  // Inspector controls are optimistic. Wait for the persisted object settings
+  // before making another edit, including when a previous PATCH is in flight.
+  const waitForVisualization = async (expected: { surface_visible: boolean; active_quantity_id?: string }) => {
+    await expect.poll(async () => {
+      const response = await page.request.get(url("visualization/state"), { headers });
+      try {
+        expect(response.status()).toBe(200);
+        const state = await response.json();
+        const target = state.targets.objects.find(
+          (item: { scope_id: string }) => item.scope_id === fixture.object_id,
+        );
+        return {
+          surface_visible: target?.settings.surface_visible,
+          active_quantity_id: target?.settings.active_quantity_id,
+        };
+      } finally {
+        await response.dispose();
+      }
+    }, { timeout, message: "Wait for the object's committed surface and quantity" }).toMatchObject(expected);
+  };
   const objectUrl = url("model/objects/" + encodeURIComponent(fixture.object_id));
   const samplesUrl = url("data/fields/mat_alpha/samples/vector");
   const viewport = page.locator(".fm-viewport-3d");
@@ -248,13 +268,17 @@ test("ABL editor updates the live FDM damping field and canonical script", async
     const shaded = page.getByRole("radio", { name: "Shaded", exact: true });
     await page.getByRole("radio", { name: "Off", exact: true }).click();
     await expect(page.getByRole("radio", { name: "Off", exact: true })).toBeChecked();
+    await waitForVisualization({ surface_visible: false });
     await shaded.click();
     await expect(shaded).toBeChecked();
+    await waitForVisualization({ surface_visible: true });
     const quantity = page.getByRole("combobox", { name: "Quantity source", exact: true });
     await expect(quantity).toBeEnabled({ timeout });
     await quantity.click();
     await page.getByRole("option", { name: /material alpha|gilbert damping|α/i }).first().click();
     await expect(quantity).toContainText(/alpha|damping|α/i);
+    await waitForVisualization({ surface_visible: true, active_quantity_id: "mat_alpha" });
+    await expect(shaded).toBeChecked();
   });
   await page.screenshot({ path: info.outputPath("shaded-material-alpha.png") });
   const parentId = `model:object:${fixture.object_id}`;

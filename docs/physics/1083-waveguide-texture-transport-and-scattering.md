@@ -71,6 +71,47 @@ P_{\mathrm{sw},a}^\pm(\omega) = \left\lvert v_{g,a}(\omega)\right\rvert \mathcal
 
 Przypisanie fali „padającej” ($+$) i „odbitej” ($-$) opiera się **zawsze na znaku prędkości grupowej $v_{g,a}(\omega) = \partial\omega/\partial k_a$ (kierunku strumienia energii)**, a nie na samym znaku wektora falowego $k_a$ — co zapobiega zamianie transmisji z odbiciem w reżimie magnetostatycznych fal wstecznych (BVMSW, gdzie $v_{g,a} \cdot k_a < 0$). Częstotliwości, dla których odstęp sond trafia w osobliwość półfalową $\sin(k_a \Delta s_p) \approx 0$ (liczba uwarunkowania macierzy Vandermonde'a powyżej progu $\kappa_{V,\max}$) lub leżące poniżej odcięcia propagacji (mody zanikające), są jawnie maskowane.
 
+#### Pomiar zakresu propagacji w pustym torze
+
+Dla identycznych czasów i przekrojów odejmujemy przebieg bez wymuszenia od
+przebiegu z impulsem. W każdym dodatnim prążku dopasowujemy obie składowe
+równania kierunkowego, z tłumieniem przestrzennym wzdłuż drogi propagacji.
+Wykładniki mają postać $(-\alpha_k-\mathrm{i}k)\Delta s$ i
+$(\alpha_k+\mathrm{i}k)\Delta s$, gdzie $\alpha_k$ ma jednostkę m⁻¹.
+Kandydat na falę biegnącą musi przekroczyć próg amplitudy i pięciokrotne
+tło. W tej próbie względna norma reszty nie może przekraczać 0,25, a stosunek
+amplitudy wstecznej do padającej 0,30. Brak monotoniczności na trzech
+sąsiednich zaakceptowanych prążkach wyklucza oszacowanie prędkości grupowej.
+
+Dla niezależnego pomiaru harmonicznego dopasowujemy na każdym przekroju
+cosinus, sinus i stałą. Przy zespolonym współczynniku $c_p=A_p-\mathrm{i}B_p$
+opóźnienie fazy między kolejnymi sondami w zadanym kierunku wynosi
+$-\arg(c_{p+1}c_p^*)$. Dzieląc ten kąt przez częstość kołową, uzyskujemy
+opóźnienie fazowe w sekundach. Odróżniamy je od opóźnienia grupowego.
+Wymagamy czterech okresów, co najmniej pięciu próbek na okres, sygnału
+ponad progiem i co najmniej połowy wyjaśnionej wariancji na każdej sondzie.
+Weryfikacja obejmuje znak wobec niepewności oszacowanej z reszty i warunek
+$|k|_{\max}\Delta s < \pi$. Ograniczenie liczby falowej pochodzi z osobnej
+próby. Dla kierunku przeciwnego powtarzamy pomiar z anteną po prawej stronie.
+Empiryczny limit liczby falowej dotyczy mierzonego rzutu poprzecznego i pobliskich prążków. Skończone okno, odbicia i inne mody ograniczają jego wiarygodność. Znak fazy nie wyznacza samodzielnie znaku prędkości grupowej ani strumienia energii. Brak zaakceptowanego prążka w którymkolwiek kierunku nie potwierdza limitu. Dopasowanie nie wyznacza normalizacji strumienia ani siły.
+
+W próbach W4 i W5 stosujemy też porównanie harmoniczne w tym samym
+przekroju po drugiej stronie tekstury. Położenie portów zamieniamy przy
+odwróceniu kierunku. W każdej z dwóch końcowych, rozłącznych części zapisu
+o długości jednej czwartej całego szeregu dopasowujemy osobno współczynniki
+zespolone dla $m_\mathrm{z\,falą}-m_\mathrm{bez\,fali}$ w układzie z
+teksturą i w pustym torze. Iloraz tych współczynników
+$G_p=c_p^\mathrm{tekstura}/c_p^\mathrm{pusty}$ jest bezwymiarowy.
+Podajemy jego moduł i argument w radianach. Każde okno wymaga co najmniej
+czterech okresów, próbkowania co najwyżej co jedną piątą okresu i amplitudy
+skutecznej obu harmonicznych powyżej progu. Udział wyjaśnionej wariancji
+musi wynosić co najmniej połowę dla obu sygnałów. Przy braku tych warunków
+pozostają dostępne amplitudy i reszty dopasowania, bez ilorazu ani fazy.
+Zmiana $G_p$ między oknami mierzy zmienność lokalnej odpowiedzi. Porównanie
+nie oddziela fal powrotnych, nie określa strumienia energii i nie dowodzi
+stanu ustalonego. Zmieniając amplitudę pola w teslach albo częstość w Hz,
+wiążemy każdą serię z własną receptą i zachowujemy oddzielne kontrole.
+
 ### 2.4. Macierz rozpraszania, opóźnienie grupowe i domknięcie bilansu mocy
 
 Porównując zespolone elementy macierzy rozpraszania $S_{ba}(\omega)$ z biegiem referencyjnym pustego falowodu `W1` o amplitudach $S_{ba}^{(0)}(\omega)$ (kompensującym tłumienie Gilberta na odcinku propagacji między sondami), wyznaczamy wtrącone przesunięcie fazowe $\Delta\phi_{ba}(\omega)$, opóźnienie grupowe $\tau_{g,ba}(\omega)$ w spójnym paśmie fazowym, znormalizowane strumieniem energii współczynniki mocy transmisji $T_{ba}(\omega)$ i odbicia $R_{ba}(\omega)$ (wraz z konwersją międzygałęziową $b \neq a$) oraz resztę bilansu mocy $\mathcal{E}_{\mathrm{bal},a}(\omega)$:
@@ -90,7 +131,45 @@ R_{ba}(\omega) = \frac{P_{\mathrm{refl},b}^-(\omega)}{P_{\mathrm{in},a}^+(\omega
 
 Jeżeli kalibracja impedancji energetycznej $\mathcal{Z}_a(\omega)\lvert v_{g,a}(\omega)\rvert$ jest niedostępna (np. brak dyspersji odniesienia dla konwersji $b \neq a$), moduł blokuje publikację pozornych współczynników mocy $T_{ba}, R_{ba}$ i udostępnia wyłącznie stosunki zespolonych amplitud oraz przesunięcie fazowe $\Delta\phi_{ba}(\omega)$. Wielkość $\mathcal{E}_{\mathrm{bal},a}(\omega)$ może zostać zinterpretowana jako fizyczna absorpcja na teksturze wyłącznie w stanie ustalonym przy potwierdzonym braku ucieczki energii do niezebranych modów wyższych i braku odbić od absorberów końcowych.
 
+#### Warunkowy pomiar amplitud na portach
+
+Skrypt `measure_magnetic_waveguide_ports.py` stosuje rozkład wielopłaszczyznowy
+z §2.3 do projekcji jednej gałęzi pola. Fazory pochodzą ze wspólnego
+dopasowania sinusoid, cosinusów i stałej w rozłącznych oknach. Znak fazy
+odpowiada konwencji `Re[C exp(+iωt)]`. Kierunki wyznaczają znaki oszacowanej
+prędkości grupowej z niezależnych pomiarów pustego toru. Liczby falowe
+pochodzą z najbliższych zaakceptowanych prążków obu kierunków. Różnica
+częstotliwości i rozdzielczość są zapisywane w wyniku. Dopasowanie zakłada
+lokalnie jednorodny tor i dwie przeciwbieżne składowe tej samej projekcji.
+Wyższe mody i pola zanikające mogą naruszać to założenie.
+
+Co najmniej trzy płaszczyzny pozwalają sprawdzić resztę przestrzenną.
+Prześwit od oszacowanego kołowego konturu musi przekraczać promień rdzenia
+i osiągać zadany margines. Zapisane pole `H_drive` musi być zerowe na wszystkich
+komórkach użytych do interpolacji przekrojów. Brak zapisu pola napędu
+uniemożliwia tę kontrolę. Kontrolujemy też resztę czasową, uwarunkowanie, aliasing,
+przeciwną składową w pustych kontrolach oraz czułość rozdziału na liczby
+falowe z sąsiednich zaakceptowanych prążków. Ta ostatnia miara opisuje
+wrażliwość modelu i nie jest niepewnością fizyczną. Progi są kryteriami
+diagnostycznymi. Wynik zawiera powody odrzucenia okna i zachowuje pomiary
+diagnostyczne. Dodatkowe częstotliwości wymagają niezależnej kalibracji
+obu kierunków i rozdzielczości czasowej okna.
+
+Stosunki zespolonych amplitud porównują pola na tej samej płaszczyźnie
+z pustą kontrolą. Zestawienie W4 z W3 obejmuje zmianę pułapki, a W5
+odwraca stronę wymuszenia. Różnice tych pól nie ustalają samodzielnie
+przyczynowości. Bez kalibracji strumienia nie wyznaczamy z nich mocy,
+siły ani bilansu energii.
+
 ### 2.5. Sprzężenie zwrotne w układzie współporuszającym się (`W0`–`W5`) i pasma boczne
+
+Oś podłużna pozostaje skierowana od lewego końca falowodu do prawego,
+również po zmianie położenia anteny. Dla wzbudzenia z lewej strony jako
+sygnał wejściowy przyjmujemy przekrój o największej współrzędnej z grupy
+lewych sond. Dla W5 z anteną po prawej stronie używamy przekroju o najmniejszej
+współrzędnej z grupy prawych sond. Pomiar odniesienia korzysta z tej samej
+sondy. Znak różnicy przemieszczeń pozostaje w układzie laboratoryjnym.
+Przy braku kalibracji prędkości grupowej czas dotarcia fali pozostaje nieznany.
 
 Protokół przyczynowy zestawia sześć biegów: `W0` (pusty tor bez fali — dryf tła), `W1` (pusty tor z falą — kalibracja propagacji i absorberów), `W2` (tekstura bez fali — dryf własny i relaksacja brzegowa), `W3` (tekstura utrzymywana w miejscu z falą, z powtórzonym `W1` dla tej samej pułapki), `W4` (swobodna tekstura z falą) oraz `W5` (odwrócenie kierunku wymuszenia i skan częstotliwości/amplitudy). Wokół chwilowego położenia rdzenia $\mathbf{R}_c(t)$ przechodzimy do współrzędnych współporuszających się $\boldsymbol{\xi} = \mathbf{r} - \mathbf{R}_c(t)$ i odejmujemy profil sztywno przesuniętej tekstury $\mathbf{m}_{\mathrm{rigid}}(\boldsymbol{\xi})$, oddzielając rzeczywistą deformację wewnętrzną $\delta\mathbf{m}_{\mathrm{def}}(\boldsymbol{\xi}, t)$, przyrost prędkości indukowany falą $\Delta v_\parallel(t)$ oraz nieelastyczne pasma boczne $\omega_{\mathrm{out},l}$ generowane modulacją o częstości własnej tekstury $\Omega_{\mathrm{mod}}$:
 
@@ -106,8 +185,61 @@ Protokół przyczynowy zestawia sześć biegów: `W0` (pusty tor bez fali — dr
 ```
 
 Dla czystej sztywnej translacji $\mathbf{m}(\mathbf{r}, t) = \mathbf{m}_{\mathrm{rigid}}(\mathbf{r} - \mathbf{R}_c(t))$ zachodzi tożsamościowo $\delta\mathbf{m}_{\mathrm{def}}(\boldsymbol{\xi}, t) \equiv \mathbf{0}$, co eliminuje pozorny mod oddychający ($m = 0$) powstający w nieruchomym oknie laboratoryjnym. Okna czasowe, w których kontur tekstury wkracza w strefę przekrojów sondowych ($\lvert s(t) - s_p\rvert \le 2 r_{\mathrm{eq}}(t)$), są automatycznie odrzucane z estymacji stacjonarnego $T_{ba}(\omega), R_{ba}(\omega)$.
+Przypisanie siły magnonowej wymaga porównania trajektorii `W4` i `W2`,
+kalibracji padającej fali w `W1` z odniesieniem `W0`, kontroli bezpośredniego
+pola napędu przy rdzeniu i niezależnej weryfikacji bilansu strumienia pędu.
+Bez tych danych różnicę prędkości można raportować jako obserwablę kinematyczną.
+
+Dla W4/W5 można dołączyć W1 i W0 przez `incident_sources` w żądaniu
+analizy. API rozwiązuje źródła i przekazuje workerowi ich identyfikatory oraz
+odciski zawartości. Oś toru pozostaje skierowana w stronę +s. Dla W5 kontrola W1
+musi mieć odwrócone wymuszenie, a `incident_drive_direction` wynosi −1.
+Pole `group_velocity_m_s` ma znak kierunku propagacji i wymaga niezależnej
+kalibracji. Bez niego czas dotarcia pozostaje nieznany. Wartość przy sondzie
+jest różnicą pól W1 i W0 i może zawierać odbicia. Jej maksimum obwiedni daje
+jedynie przybliżony czas dotarcia po kalibracji prędkości grupowej.
+Okna odrzucone z powodu kolizji z sondą lub niepoprawnego rozdziału kierunków
+nie uczestniczą w estymacji mocy pasm bocznych. Gdy nie ma zaakceptowanych
+okien, moc i współczynnik pasm bocznych pozostają nieokreślone. Macierz
+transferu wymaga jawnego pasma wejściowego i normalizacji względem mocy
+padającej.
+
 
 ---
+
+
+Zapis pola i tor rdzenia mają odrębne kryteria kompletności. Dla każdej
+kontroli z teksturą porównujemy czasy wybranego ciągłego segmentu z czasami
+zapisanych pól. Jeżeli rdzeń zanika, ginie jego identyfikacja lub wybrany
+segment obejmuje tylko część zegara próbek, zachowujemy pomiar w dostępnym
+przedziale. Nie przedłużamy toru do końca pomiaru sond. Stacjonarne
+rozpraszanie W3 wymaga obecności wybranego rdzenia w całym analizowanym oknie.
+Dla W4 i W5 należy sprawdzić również niezależny tor odniesienia W2.
+Brak lokalizacji rdzenia w próbce sam w sobie nie rozstrzyga o anihilacji.
+
+### 2.6. Mapa podłużna i lokalne widmo
+
+Mapa laboratoryjna zachowuje oś $s$ także bez wykrytego rdzenia. Dla każdej
+pozycji próbkujemy równomiernie przekrój, odejmujemy jawnie wskazaną klatkę
+równowagi i uśredniamy wybraną składową. Pełny przekrój musi leżeć na
+aktywnym materiale. Brakująca próbka unieważnia odpowiednie okna.
+
+```{math}
+:label: eq-1083-waveguide-map-window-power
+d_i(s) = \frac{1}{M}\sum_{j=0}^{M-1}
+\left[m_c(s,u_j,t_i)-m_c(s,u_j,t_{\mathrm{eq}})\right],\qquad
+f_k=\frac{k}{N\Delta t},\qquad
+P_k(s)=\frac{g_k\left|\sum_{n=0}^{N-1} w_n d_{i+n}(s)
+\exp(-2\pi\mathrm{i}kn/N)\right|^2}{N\sum_{n=0}^{N-1}w_n^2}.
+```
+
+Współrzędne $s$ i $u$ opisują oś i kierunek poprzeczny falowodu. Czynnik
+$g_k$ wynosi 1 dla składowej stałej i częstotliwości Nyquista przy parzystym
+$N$, a 2 dla pozostałych prążków. Symbol $\mathrm{i}$ oznacza jednostkę
+urojoną ($1$). Suma mocy po prążkach odpowiada średniemu kwadratowi sygnału
+ważonemu kwadratem okna. Wynik ma jednostkę $1$ na prążek i nie jest gęstością
+widmową na herc. Średnia poprzeczna może wyzerować mod antysymetryczny.
+Mapa nie wyznacza kierunku przepływu energii ani macierzy rozpraszania.
 
 (symbols-and-si-units)=
 ## 3. Tabela symboli i jednostek SI
@@ -180,6 +312,23 @@ Dla czystej sztywnej translacji $\mathbf{m}(\mathbf{r}, t) = \mathbf{m}_{\mathrm
 ---
 
 (assumptions-and-validity)=
+| $d_i$ | Średnia poprzeczna składowej zaburzenia w próbce czasu | $1$ |
+| $m_c$ | Wybrana kartezjańska składowa jednostkowej magnetyzacji | $1$ |
+| $M$ | Liczba równomiernych punktów próbkowania przekroju | $1$ |
+| $u_j$ | Położenie poprzeczne punktu przekroju o indeksie $j$ | $\mathrm{m}$ |
+| $t_i$ | Czas fizyczny próbki o indeksie $i$ | $\mathrm{s}$ |
+| $t_{\mathrm{eq}}$ | Czas jawnie wybranego pomiaru równowagi | $\mathrm{s}$ |
+| $P_k$ | Jednostronna moc średniokwadratowa w prążku widma | $1$ |
+| $N$ | Liczba próbek w oknie czasowym | $1$ |
+| $w_n$ | Waga symetrycznego okna Hann dla próbki $n$ | $1$ |
+| $g_k$ | Czynnik widma jednostronnego dla prążka $k$ | $1$ |
+| $\Delta t$ | Odstęp czasu równomiernie próbkowanego sygnału | $\mathrm{s}$ |
+| $f_k$ | Częstotliwość prążka o indeksie $k$ | $\mathrm{Hz}$ |
+| $j$ | Indeks punktu przekroju od zera | $1$ |
+| $i$ | Indeks początku okna lub próbki czasu | $1$ |
+| $n$ | Indeks próbki w oknie od zera | $1$ |
+| $k$ | Indeks prążka widma od zera | $1$ |
+
 ## 4. Założenia i granice ważności
 
 1. **Jednoznaczność współrzędnych krzywoliniowych $(s, u)$:** rzut ortogonalny na oś $\boldsymbol{\Gamma}_{\mathrm{wg}}(s)$ jest dyfeomorfizmem wyłącznie w otoczeniu tubularnym spełniającym $1 - \kappa_{\mathrm{wg}}(s)u > 0$. W obszarach rozgałęzień typu Y/T lub ostrych załamań rzut zwraca status `ambiguous`, zachowując dokładne współrzędne kartezjańskie $(X_c, Y_c)$.
@@ -280,6 +429,16 @@ waveguide_analysis_spec = {
 }
 ```
 
+Mapa i widmo są opcjonalne. Żądanie operacji `waveguide` zawiera obiekt
+`parameters.waveguide_map`. Wymaga zakresu osi i indeksu równowagi.
+Okna odnoszą się do zwróconej osi czasu. Bloki FMTB przechowują wartości
+i osobne maski 0/1. Zapis przekracza budżet po przekroczeniu 8 MiB na blok,
+16 MiB łącznie lub 128 okien. Niepróbkowane miejsca pozostają nieważne.
+Czas musi być równomierny. Próbki leżą na płaszczyźnie XY. Dla FEM P1
+interpolacja korzysta z istniejących trójkątów przekroju i odrzuca
+periodyczne lub niekwalifikowane przekroje. Dostępność danych wejściowych
+zależy od czytnika źródła.
+
 ### 5.2. Wyczerpująca tabela parametrów publicznego API
 
 (contract-1083-curvilinear-waveguide-transport)=
@@ -288,6 +447,16 @@ waveguide_analysis_spec = {
 
 | Parametr | Typ | Domyślny | Jednostka SI | Walidacja | Znaczenie | Wsparcie backendów | Destynacja `ProblemIR` |
 |---|---|---|---|---|---|---|---|
+| `parameters.waveguide_map.s_range_m` | `list[float]` | `required` | $\mathrm{m}$ | Dwie skończone rosnące wartości | Zakres osi falowodu | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.s_range_m` |
+| `parameters.waveguide_map.s_samples` | `int` | `128` | $1$ | Liczba całkowita od 2 do 2048 | Liczba pozycji wzdłuż osi | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.s_samples` |
+| `parameters.waveguide_map.transverse_samples` | `int` | `16` | $1$ | Liczba całkowita od 2 do 256 | Liczba punktów przekroju | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.transverse_samples` |
+| `parameters.waveguide_map.component` | `str` | `z` | $1$ | Jedno z x, y, z | Składowa jednostkowej magnetyzacji | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.component` |
+| `parameters.waveguide_map.start_index` | `int` | `0` | $1$ | Nieujemny indeks istniejącej próbki | Początek przedziału źródła | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.start_index` |
+| `parameters.waveguide_map.sample_count` | `int` | `min(256, dostępne)` | $1$ | Od 4 do 4096 i w zakresie źródła | Liczba próbek czasu | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.sample_count` |
+| `parameters.waveguide_map.equilibrium_frame_index` | `int` | `required` | $1$ | Indeks w wybranym przedziale | Indeks zmierzonej równowagi | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.equilibrium_frame_index` |
+| `parameters.waveguide_map.window_samples` | `int` | `min(64, sample_count)` | $1$ | Od 4 do sample_count | Długość okna Hann | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.window_samples` |
+| `parameters.waveguide_map.hop_samples` | `int` | `window_samples // 2` | $1$ | Od 1 do window_samples | Krok okna czasowego | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.hop_samples` |
+| `parameters.waveguide_map.propagation_direction` | `Optional[int]` | `None` | $1$ | None, -1 lub +1 | Jawna deklaracja kierunku propagacji | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.propagation_direction` |
 | `RegionalFieldDrive.amplitude_B_T` | `float` | `required` | $\mathrm{T}$ | Skończona wartość `amplitude_B_T >= 0.0` | Amplituda indukcji lokalnego wymuszenia fali spinowej | FDM CPU (ref) / planowanie regionalne (`0920`) | `study.field_drives[].amplitude_B_T` |
 | `WaveguideTransportConfig.centerline_points_m` | `Sequence[tuple[float, float]]` | `required` | $\mathrm{m}$ | Co najmniej 2 punkty o dodatniej długości łuku i $1 - \kappa_{\mathrm{wg}}u > 0$ | Węzły gładkiej osi centralnej falowodu $\boldsymbol{\Gamma}_{\mathrm{wg}}(s)$ | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.textures.transport.centerline_points_m` |
 | `WaveguideTransportConfig.min_edge_clearance_m` | `float` | `16.0e-9` | $\mathrm{m}$ | `min_edge_clearance_m >= 0.0` | Minimalny dystans od brzegu dla kwalifikacji kąta Halla GLS `skyrmion_hall_angle.v1` | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.textures.transport.min_edge_clearance_m` |
@@ -339,8 +508,18 @@ Wymuszenia falowe (`RegionalFieldDrive` / `MaskFieldDrive`), regiony tłumiące 
 ## 9. Mapa implementacji i modułów docelowych
 
 - **Istniejące prymitywy w repozytorium:** `crates/fullmag-api/src/analysis/skyrmion_trajectory.rs` (`analyze_skyrmion_hall_angle_v1` — ważony estymator GLS i wszystkie 10 bramek kwalifikacyjnych), `crates/fullmag-runner/src/spin_wave_sampling.rs` (`build_p1_x_cross_section_operator`), `packages/fullmag-py/src/fullmag/analysis/spatial_fft.py` (`compute_core_local_energy`) oraz `skyrmion.py` (`track_skyrmion`).
+Dla `analyze_moving_texture_scattering` brak `wave_separation_valid`
+oznacza nieznaną separację. Wszystkie okna są wtedy odrzucone z estymacji
+transmisji i pasm bocznych. Jawna maska logiczna pochodzi od wywołującego.
+Pole `wave_separation_evidence` oznacza ją jako deklarację operatora.
+Samo przekazanie maski nie potwierdza rozdzielenia fal ani pochodzenia sond.
+Pozycje, promienie i współrzędne sond muszą być skończone. Ujemny promień
+rdzenia jest niedopuszczalny.
+
 - **Moduły Python `fullmag.analysis.textures`:** `transport.py` (rzut krzywoliniowy Freneta $(s, u)$, kinematyka na łuku $(1 - \kappa_{\mathrm{wg}} u)\dot{s}$, prześwit brzegowy, okna impulsu/relaksacji/stanu ustalonego, przedział odpięcia oraz integracja bramek GLS `skyrmion_hall_angle.v1`), `probes.py` i `scattering.py` (odjęcie równowagi, wielopłaszczyznowy rozkład kierunkowy ze znakiem strumienia energii, kontrola uwarunkowania, $T_{ba}, R_{ba}, \Delta\phi_{ba}, \tau_{g,ba}$ i bilans $\mathcal{E}_{\mathrm{bal},a}$) oraz `backaction.py` (wyrównanie czasów dotarcia pakietu, protokół `W0`–`W5`, układ współporuszający się bez sztucznego *breathing*, spektrogramy i macierz konwersji częstotliwości).
-- **API v2 i Control Room:** operacja `waveguide` w `POST /v2/analysis/textures/jobs` oraz zakładka **`Waveguide`** w module core `apps/control-room/src/modules/analysis-magnetic-textures/` (`order: 58`), łącząca mapę $x\text{–}t$, wykres $s\text{–}u$, widma sond i podgląd przekroju w `SpatialModeViewerPane` wspólnym kursorem czasu.
+- **Przekroje z zapisanych pól:** Operator `waveguide_sources.py` odczytuje fizyczne czasy i jawne położenia komórek z szeregów Zarr. Dla płaszczyzny FDM $xy$ bez odwrócenia normalnej próbuje przekroje proste lub odcinki jawnej polilinii przez interpolację biliniową. Odejmowana jest wskazana klatka równowagi tego samego źródła. Rzut na profil poprzeczny wymaga jawnego wyboru profili lub używa oznaczonej bazy analitycznej. Porównanie `W3/W1` wymaga zgodnych siatek i zegarów oraz zgodnego pułapkowania. Dyspersja prostej nie kwalifikuje rozpraszania w zakrzywionym torze. Dla polilinii potrzebna jest dyspersja wyznaczona dla tej geometrii. Różnica `W4/W2` opisuje ruch względny, a przypisanie siły wymaga niezależnego bilansu strumienia pędu. Pole FEM i ogólne przekroje przestrzenne pozostają poza tym operatorem.
+
+**API v2 i Control Room:** operacja `waveguide` w `POST /v2/analysis/textures/jobs` oraz zakładka **`Waveguide`** w module core `apps/control-room/src/modules/analysis-magnetic-textures/` (`order: 58`), łącząca mapę $x\text{–}t$, wykres $s\text{–}u$, widma sond i podgląd przekroju w `SpatialModeViewerPane` wspólnym kursorem czasu.
 
 ---
 
@@ -351,7 +530,9 @@ Wymuszenia falowe (`RegionalFieldDrive` / `MaskFieldDrive`), regiony tłumiące 
 2. **Syntetyczny test rozkładu kierunkowego i odbicia o znanej fazie (Zadanie 14):** superpozycja fal biegnących $+k_a$ i $-k_a$ na dwóch gałęziach poprzecznych z zadanym współczynnikiem odbicia $r_0 = \lvert r_0\rvert\mathrm{e}^{\mathrm{i}\phi_0}$ oraz przypadkiem dyspersji wstecznej ($v_{g,a} < 0$ przy $k_a > 0$) musi odzyskać dokładne $R_{aa} = \lvert r_0\rvert^2$, $T_{aa} = 1 - \lvert r_0\rvert^2$ i fazę $\phi_0$, a także zamaskować osobliwość półfalową $\sin(k_a \Delta s_p) = 0$.
 3. **Test zerowego pozornego *breathing* w układzie współporuszającym się (Zadanie 15):** sztywno przesuwający się skyrmion $\mathbf{m}(\mathbf{r}, t) = \mathbf{m}_0(\mathbf{r} - \mathbf{v}_0 t)$ bez fali i bez deformacji musi dać $\lVert\delta\mathbf{m}_{\mathrm{def}}\rVert_\infty \to 0$ (w granicach błędu interpolacji siatki) oraz brak fałszywego piku $m = 0$, podczas gdy nieruchome okno laboratoryjne wykazałoby silną modulację pozorną.
 4. **Protokół `W0`–`W5` i kolizja z sondą (Zadanie 15):** automatyczne odrzucenie okna czasowego, w którym rdzeń przekracza płaszczyznę sondy $s_p$, oraz odtworzenie pasm bocznych $\omega_{\mathrm{in}} \pm \Omega_{\mathrm{mod}}$ dla oscylującej tekstury.
-5. **Status kwalifikacji runtime:** testy kontraktowe i syntetyczne wykonywane są w `test_texture_transport.py`, `test_texture_waveguide.py` i `test_texture_backaction.py`; pełne przebiegi czasowe FDM/FEM GPU serii `W0`–`W5` w Docker DEV pozostają `NOT VERIFIED` (`docs/validation/magnetic-textures/README.md`).
+5. **Niezależna kontrola kierunku w pustym falowodzie:** impuls i bieg bez wymuszenia są powtarzane od prawej strony. Współrzędna laboratoryjna zachowuje znak $k_a$. Dopasowanie w osi skierowanej ku $-x$ jest przeliczane na ujemną liczbę falową w laboratorium. Porównanie sprawdza osobno oba kierunki w pobliżu zadanej częstotliwości i odrzuca zbyt słabe, źle dopasowane lub przekraczające zadany limit prążki. Wynik wiąże skrót recepty ze skrótami obu raportów.
+6. **Mapa i widmo:** `test_texture_waveguide_map.py` sprawdza sinusoidę, normalizację, maski, brakujące próbki, interpolację P1 i limity bloków. Test źródłowy nie kwalifikuje solvera GPU.
+7. **Status kwalifikacji runtime:** testy kontraktowe i syntetyczne wykonywane są w `test_texture_transport.py`, `test_texture_waveguide.py` i `test_texture_backaction.py`; pełne przebiegi czasowe FDM/FEM GPU serii `W0`–`W5` w Docker DEV pozostają `NOT VERIFIED` (`docs/validation/magnetic-textures/README.md`).
 
 ---
 
@@ -389,6 +570,20 @@ Wymuszenia falowe (`RegionalFieldDrive` / `MaskFieldDrive`), regiony tłumiące 
 | `packages/fullmag-py/src/fullmag/analysis/textures/transport.py` | `project_trajectory_to_waveguide` | Rzut krzywoliniowy Freneta $(s, u)$, kinematyka łukowa $(1 - \kappa_{\mathrm{wg}} u)\dot{s}$ i prześwit brzegowy | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/scattering.py` | `decompose_directional_waves` | Wielopłaszczyznowy rozkład kierunkowy $\pm k_a$ ze znakiem strumienia energii $v_{g,a}$ i kontrolą uwarunkowania | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/scattering.py` | `analyze_waveguide_scattering` | Macierz rozpraszania $T_{ba}(\omega), R_{ba}(\omega)$, przesunięcie fazy, opóźnienie grupowe i bilans mocy | Zaimplementowane |
+| `scripts/analysis/measure_magnetic_waveguide_ports.py` | `analyze` | Warunkowe porównanie amplitud portowych W0–W5 z kontrolą prześwitu i reszt | Testy źródłowe |
+| `scripts/test_magnetic_waveguide_ports.py` | `class PortTests` | Regresje rozdziału fal i odrzucania niewiarygodnych okien | Testy źródłowe |
+| `scripts/analysis/measure_magnetic_waveguide_dispersion.py` | `fit_dispersion` | Pomiar dyspersji w pustym torze po odjęciu tła | Zaimplementowane |
+| `scripts/analysis/prepare_magnetic_waveguide_reverse_dispersion.py` | `render_reverse` | Niezależny model impulsu i tła dla propagacji ku $-x$ | Zaimplementowane |
+| `scripts/analysis/measure_magnetic_waveguide_reverse_dispersion.py` | `compare_directional_reports` | Kontrola limitu $\lvert k_a\rvert$ dla obu kierunków w pobliżu zadanej częstotliwości | Zaimplementowane |
+| `scripts/analysis/verify_magnetic_waveguide_series.py` | `paired_harmonic_response` | Porównanie odpowiedzi przy jednakowym położeniu sond po obu stronach eksperymentu | Zaimplementowane |
+| `scripts/analysis/verify_magnetic_waveguide_series.py` | `texture_track_coverage` | Sprawdzenie obecności rdzenia w całym oknie W2–W5 | Zaimplementowane |
+| `scripts/analysis/verify_magnetic_waveguide_modes.py` | `independent_fields` | Niezależny odczyt pola W4 i dopasowanie fazorów metodą QR | Zaimplementowane |
+| `scripts/analysis/verify_magnetic_waveguide_series.py` | `phase_direction_measurement` | Pomiar opóźnienia fazowego w paśmie wymuszenia | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `_protocol_from_sources` | Wybór strony wejściowej i tych samych sond dla pomiaru i kontroli | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/backaction.py` | `align_waveguide_control_protocol` | Wyrównanie przyczynowego protokołu `W0`–`W5` względem czasu dotarcia pakietu fali spinowej | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/backaction.py` | `decompose_comoving_core_field` | Dekompozycja deformacji $\delta\mathbf{m}_{\mathrm{def}}$ w układzie współporuszającym się bez pozornego *breathing* | Zaimplementowane |
 | `crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs` | `submit_texture_analysis_job` | Endpoint OpenAPI v2 asynchronicznych zadań analizy falowodu i tekstur (`/v2/analysis/textures/jobs`) | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/waveguide_map.py` | `measure_waveguide_map` | Próbkowanie przekrojów, odejmowanie równowagi i widmo Hann z maską. | Testy źródłowe |
+| `packages/fullmag-py/src/fullmag/analysis/textures/waveguide_map.py` | `_fem_geometry` | Interpolacja barycentryczna na istniejącym przekroju P1. | Testy źródłowe |
+| `crates/fullmag-api/src/analysis/texture_binary_sidecar.rs` | `take_sidecar_blocks` | Walidacja rozmiaru, sum kontrolnych i kodowanie bloków FMTB. | Testy źródłowe |
+| `packages/fullmag-py/tests/test_texture_waveguide_map.py` | `test_measured_delta_and_window_power` | Test amplitudy, osi czasu i normalizacji mocy. | Testy źródłowe |

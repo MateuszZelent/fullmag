@@ -37,7 +37,7 @@ function fixture() {
   });
   const submit = vi.fn();
   const context: CommandContext = {
-    source: "shortcut",
+    source: "menu",
     api: {
       microLab: { remoteEngine: { state, createRun } },
       simulation: { commands: { submit } },
@@ -57,23 +57,29 @@ describe("Compute Engine command dispatch", () => {
     auth.handle = "handle";
   });
 
-  it("loads the committed scene once for a real toolbar or F5 context without the scene projection", async () => {
+  it("reserves F5 for browser reload and leaves Compute Study without a shortcut", () => {
+    expect(findShortcutCommand(STUDY_RUNTIME_COMMANDS, { key: "F5" })).toBeNull();
+    const compute = STUDY_RUNTIME_COMMANDS.find((command) => command.id === "study.run");
+    expect(compute).toBeDefined();
+    expect(compute?.shortcut).toBeUndefined();
+  });
+
+  it("loads the committed scene once for a toolbar context without the scene projection", async () => {
     const { context, createRun, submit } = fixture();
-    const command = findShortcutCommand(STUDY_RUNTIME_COMMANDS, { key: "F5" });
-    expect(command?.id).toBe("study.run");
+    const command = STUDY_RUNTIME_COMMANDS.find((c) => c.id === "study.run")!;
     const read = vi.fn().mockResolvedValue(scene);
     const toolbar = { ...context,
       resourceData: { [SESSION_STATUS_RESOURCE_KEY]: context.resourceData?.[SESSION_STATUS_RESOURCE_KEY] },
       api: { ...context.api, model: { scene: read } } as unknown as CommandContext["api"],
     };
-    await Promise.all([command!.run(toolbar), command!.run(toolbar)]);
+    await Promise.all([command.run(toolbar), command.run(toolbar)]);
     expect(read).toHaveBeenCalledOnce();
     expect(createRun).toHaveBeenCalledOnce();
     expect(createRun.mock.calls[0][1].current_study).toMatchObject({ session_id: sessionId, scene_revision: 12 });
     expect(submit).not.toHaveBeenCalled();
   });
 
-  it("uses the study.run command from the ribbon and F5, once for concurrent actions", async () => {
+  it("uses the study.run command from the ribbon and menu, once for concurrent actions", async () => {
     const { context, createRun, submit, policy } = fixture();
     const command = STUDY_RUNTIME_COMMANDS.find(c => c.id === "study.run")!;
     const responses = await Promise.all([

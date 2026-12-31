@@ -308,6 +308,11 @@ services:
       - "/tmp:rw,nosuid,nodev,size=512m"
       - "/run/fullmag/frontend-owner:rw,nosuid,nodev,noexec,size=1m,uid=65532,gid=65532,mode=0700"
     healthcheck:
+      # OCI image builders may omit image-level HEALTHCHECK instructions.
+      test: ["CMD", "/usr/local/bin/python3", "/opt/fullmag/healthcheck.py"]
+      interval: 5s
+      timeout: 10s
+      retries: 6
       # Two 120s tool probes + 60m frozen install + 60s Next startup margin.
       start_period: 3900s
     networks: [fullmag]

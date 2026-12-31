@@ -13,9 +13,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import stat
-import tempfile
 import time
 import uuid
 
@@ -62,6 +60,17 @@ def mkdir(path):
     safe_path(path, directory=True)
 
 
+def publish_record(directory, name, data):
+    """Make only a complete, synced record visible, never replacing an existing one."""
+    fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(fd)
+        os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=directory, follow_symlinks=True)
+    os.fsync(directory)
+
+
 def fsync_dir(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -71,14 +80,16 @@ def fsync_dir(path):
 
 
 @contextmanager
-def locked(path, *, exclusive=True, timeout=3600):
+def locked(path, *, exclusive=True, timeout=3600, existing_only=False):
     safe_path(path.parent, directory=True)
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    flags = os.O_RDONLY | os.O_NONBLOCK if existing_only else os.O_RDWR | os.O_CREAT
+    descriptor = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise StoreError("shared cache lock is not one regular file")
         deadline = time.monotonic() + timeout
+        delay = 0.001
         while True:
             try:
                 fcntl.flock(descriptor, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
@@ -86,7 +97,9 @@ def locked(path, *, exclusive=True, timeout=3600):
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise StoreBusy("shared cache is busy; lock wait expired")
-                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+                # GC rechecks are usually shorter than a long build's polling interval.
+                time.sleep(min(delay, max(0, deadline - time.monotonic())))
+                delay = min(0.2, delay * 2)
         yield
     finally:
         # Lock files are never removed: unlinking permits two distinct locks.
@@ -103,6 +116,19 @@ def _relative(value):
     return path
 
 
+def _payload_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns)
+
+
+def _links(info):
+    return info.st_nlink, info.st_ctime_ns
+
+
+def _sealed_mode(record):
+    return 0o555 if record["mode"] == "100755" else 0o444
+
+
 def _verify(path, record, *, sealed):
     before = safe_path(path)
     if (record.get("mode") not in {"100644", "100755"}
@@ -110,32 +136,99 @@ def _verify(path, record, *, sealed):
             or not isinstance(record.get("sha256"), str)
             or HEX.fullmatch(record["sha256"]) is None):
         raise StoreError("artifact record is malformed")
-    if sealed and before.st_mode & 0o222:
-        raise StoreError("shared artifact is writable")
+    if sealed and stat.S_IMODE(before.st_mode) != _sealed_mode(record):
+        raise StoreError("shared artifact is writable or has unexpected permissions")
+    if not sealed and (before.st_nlink != 1 or before.st_mode & 0o7000):
+        raise StoreError("unsealed artifact must be private")
     if bool(before.st_mode & 0o111) != (record["mode"] == "100755"):
         raise StoreError("artifact execute mode differs")
-    digest = hashlib.sha256()
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
-        with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        # A restore or GC can change nlink/ctime on an already sealed file.
+        # Require a full stable pass over the original fd before admission.
+        identity = _payload_identity(before)
+        if _payload_identity(os.fstat(descriptor)) != identity:
+            raise StoreError("shared artifact was replaced before verification")
+        for _ in range(3 if sealed else 1):
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: os.read(descriptor, 1024 * 1024), b""):
                 digest.update(chunk)
-        after = os.fstat(descriptor)
+            named = safe_path(path)
+            after = os.fstat(descriptor)
+            if (identity != _payload_identity(after) or identity != _payload_identity(named)
+                    or not after.st_nlink or after.st_size != record["size"]
+                    or digest.hexdigest() != record["sha256"]):
+                raise StoreError("shared artifact changed or failed its content hash")
+            if _links(before) == _links(after) == _links(named):
+                return after
+            before = after
+        raise StoreError("shared artifact link count or ctime did not stabilize")
     finally:
         os.close(descriptor)
-    # Other groups may remove a hardlink while this sealed payload is hashed.
-    # Mode+mtime+content remain binding; link-count ctime is not a byte change.
-    signature = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns,
-                              item.st_mode if sealed else item.st_ctime_ns)
-    if (signature(before) != signature(after) or before.st_size != record["size"]
-            or digest.hexdigest() != record["sha256"]):
-        raise StoreError("shared artifact changed or failed its content hash")
+
+
+def _seal_artifact(path, record):
+    """Seal a fresh private file once. Never chmod a linked or sealed inode."""
+    original = safe_path(path)
+    writable = bool(original.st_mode & 0o222)
+    verified = _verify(path, record, sealed=not writable)
+    if _payload_identity(original) != _payload_identity(verified):
+        raise StoreError("artifact changed before sealing")
+    if not writable:
+        return verified
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        current = os.fstat(descriptor)
+        if (_payload_identity(current) != _payload_identity(verified)
+                or _links(current) != _links(verified) or current.st_nlink != 1):
+            raise StoreError("private artifact changed before sealing")
+        os.fchmod(descriptor, _sealed_mode(record))
+        os.fsync(descriptor)
+        sealed = os.fstat(descriptor)
+        expected = (current.st_dev, current.st_ino, stat.S_IFREG | _sealed_mode(record),
+                    current.st_uid, current.st_gid, current.st_size, current.st_mtime_ns)
+        if (_payload_identity(sealed) != expected or sealed.st_nlink != 1
+                or _payload_identity(safe_path(path)) != _payload_identity(sealed)):
+            raise StoreError("private artifact changed while sealing")
+        return sealed
+    finally:
+        os.close(descriptor)
 
 
 # The budget applies only to the non-destructive EX recheck. An individual
 # filesystem call cannot be preempted safely. Never start a partial eviction
 # just because a metadata comparison exceeded its admission budget.
 GC_RECHECK_SECONDS = 2.0
+GC_BATCH = 2
+MAX_REFERENCES = 16
+MAX_REFERENCE_BYTES = 64 * 1024**3
+
+
+def _index(root):
+    return root / "maintenance-v1" / "references"
+
+
+def _publisher(manifest):
+    return manifest["receipt"].get("operation") == "direct-compose-build" and manifest["receipt"].get("shared_package") == {
+        "schema": SCHEMA, "key": manifest["key"], "inputs": manifest["inputs"], "reuse": "publisher"}
+
+
+def _allocation(path, manifest, stamp):
+    """External link counts are a scheduling hint, never permission to remove."""
+    inodes = {}
+    logical = 0
+    for row in manifest["receipt"]["artifacts"]:
+        target = path / _relative(row["path"])
+        info = stamp.get(target)
+        if info is None:
+            raise StoreBusy("artifact inventory changed before planning")
+        logical += info[6]
+        count, _, _ = inodes.get(info[:2], (0, 0, 0))
+        inodes[info[:2]] = (count + 1, info[5], info[9])
+    pinned = all(links > count for count, links, _ in inodes.values())
+    free = sum(blocks * 512 for count, links, blocks in inodes.values() if count == links)
+    return logical, pinned, free
 
 
 def _gc_stamp(root, *, deadline=None):
@@ -151,12 +244,14 @@ def _gc_stamp(root, *, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             raise StoreBusy("shared package metadata recheck exceeded its budget")
         stamp[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
-                       info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                       info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_blocks)
 
     lock = root / ".gc.lock"
     record(lock, safe_path(lock))
     record(root / "staging", safe_path(root / "staging", directory=True))
     pending = [root / "artifacts"]
+    if _index(root).exists() or _index(root).is_symlink():
+        pending.append(_index(root))
     while pending:
         directory = pending.pop()
         record(directory, safe_path(directory, directory=True))
@@ -172,12 +267,171 @@ def _gc_stamp(root, *, deadline=None):
     return stamp
 
 
+_DETACH = "gc-detach-v1.json"
+_DETACH_SCHEMA = "fullmag.shared-detach.v1"
+_INTENT_LIMIT = 8 * 1024**2
+
+
+def _intent_path(root):
+    return _index(root).parent / _DETACH
+
+
+def _detach_plan(item, retired, stamp):
+    """Reuse the already verified manifest. Never hash a multi-GB ELF under EX."""
+    path = item.path
+    digests = {record["path"]: record["sha256"]
+               for record in item.verified_manifest["receipt"]["artifacts"]}
+    digests["manifest.json"] = item.manifest_digest
+    entries = {}
+    for target, info in stamp.items():
+        if path not in target.parents:
+            continue
+        name = target.relative_to(path).as_posix()
+        directory = stat.S_ISDIR(info[2])
+        record = {"identity": list(info[:5]), "type": "directory" if directory else "file"}
+        if not directory:
+            if name not in digests:
+                raise StoreError("unverified entry in GC detach inventory")
+            record.update(size=info[6], mtime_ns=info[7], sha256=digests.pop(name),
+                          ctime_ns=info[8] if info[2] & 0o222 and info[5] == 1 else None)
+        entries[name] = record
+    if digests:
+        raise StoreError("incomplete GC detach inventory")
+    intent = dict(schema=_DETACH_SCHEMA, directory_identity=list(stamp[path][:5]),
+                  staging_identity=list(stamp[retired.parent][:5]), retired=retired.name, entries=entries)
+    data = canonical(dict(intent=intent, sha256=hashlib.sha256(canonical(intent)).hexdigest()))
+    if len(data) > _INTENT_LIMIT:
+        raise StoreError("GC detach inventory exceeds the journal capacity")
+    return intent, data
+
+
+def _publish_detach(root, data):
+    path = _intent_path(root)
+    mkdir(path.parent)
+    if path.exists() or path.is_symlink():
+        raise StoreError("unfinished shared GC detach")
+    temporary = path.with_suffix(".pending")
+    with temporary.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    fsync_dir(path.parent)
+
+
+def _read_detach(root, *, pending=False):
+    path = _intent_path(root)
+    if pending:
+        path = path.with_suffix(".pending")
+    info = safe_path(path)
+    if info.st_nlink != 1 or info.st_size > _INTENT_LIMIT or info.st_uid != os.geteuid():
+        raise StoreError("unsafe shared GC detach journal")
+    try:
+        doc = json.loads(path.read_bytes())
+    except ValueError as error:
+        raise StoreError("incomplete GC detach journal") from error
+    intent = doc.get("intent") if isinstance(doc, dict) else None
+    if (not isinstance(intent, dict) or intent.get("schema") != _DETACH_SCHEMA
+            or set(doc) != {"intent", "sha256"}
+            or set(intent) != {"schema", "directory_identity", "staging_identity", "retired", "entries"}
+            or doc.get("sha256") != hashlib.sha256(canonical(intent)).hexdigest()
+            or not isinstance(intent.get("entries"), dict)
+            or not re.fullmatch("evicted-[0-9a-f]{64}-[0-9a-f]{32}", str(intent.get("retired")))):
+        raise StoreError("untrusted shared GC detach journal")
+    return intent
+
+
+def _purge_gc(root, intent, *, verify_only=False, verified_ctimes=None):
+    # Reuse the same descriptor, mount and inode guards as group retirement.
+    import backend_group_retirement as retirement
+    folder = root / "staging"
+    name = intent["retired"]
+    with retirement._directory(folder) as parent:
+        if retirement._identity(os.fstat(parent)) != intent["staging_identity"]:
+            raise StoreError("GC staging directory changed")
+        mount = retirement._mount(parent)
+        if name in os.listdir(parent):
+            with retirement._entry(parent, name, mount, directory=True) as child:
+                if retirement._identity(os.fstat(child)) != intent["directory_identity"]:
+                    raise StoreError("replaced GC detach directory")
+                if verify_only:
+                    entries, _ = retirement._inventory(child, mount)
+                    if any(intent["entries"].get(k) != entry for k, entry in entries.items()):
+                        raise StoreError("GC staging changed after interruption")
+                    return
+                retirement._remove(child, "", intent["entries"], mount, verified_ctimes=verified_ctimes)
+                if not os.path.samestat(os.fstat(child), os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                    raise StoreError("GC detach directory changed before removal")
+                os.rmdir(name, dir_fd=parent)
+        if not verify_only:
+            os.fsync(parent)
+    if not verify_only:
+        path = _intent_path(root)
+        if _read_detach(root) != intent:
+            raise StoreError("changed GC detach journal")
+        path.unlink()
+        fsync_dir(path.parent)
+
+
+def _resume_pending(root, lock, path):
+    # Before replace() the source may never have moved. Authenticate the
+    # original source under SH. Discard only the redundant, unpublished intent.
+    pending = path.with_suffix(".pending")
+    with locked(lock, exclusive=False, timeout=0):
+        intent = _read_detach(root, pending=True)
+        if path.exists() or path.is_symlink() or any((root / "staging").iterdir()):
+            raise StoreError("ambiguous pending detach")
+        before = _gc_stamp(root)
+        key = intent["retired"].split("-")[1]
+        sources = [base / key for base in (root / "artifacts", _index(root))
+                   if base / key in before and list(before[base / key][:5]) == intent["directory_identity"]]
+        if len(sources) != 1:
+            raise StoreError("pending detach source changed")
+        item = Entry(Store(root, existing_only=True), key)
+        item.path, = sources
+        if not item.read() or _detach_plan(item, root / "staging" / intent["retired"], before)[0] != intent:
+            raise StoreError("pending detach inventory changed")
+    with locked(lock, timeout=0):
+        if (path.exists() or path.is_symlink() or _read_detach(root, pending=True) != intent
+                or any((root / "staging").iterdir())
+                or _gc_stamp(root, deadline=time.monotonic() + GC_RECHECK_SECONDS) != before):
+            raise StoreBusy("pending detach changed during recheck")
+        pending.unlink()
+        fsync_dir(path.parent)
+
+
+def _resume_gc(root, lock, preview):
+    path = _intent_path(root)
+    pending = path.with_suffix(".pending")
+    if pending.exists() or pending.is_symlink():
+        if preview:
+            raise StoreBusy("pending GC journal requires managed replay")
+        _resume_pending(root, lock, path)
+    if not path.exists() and not path.is_symlink():
+        return
+    if preview:
+        raise StoreBusy("unfinished GC detach requires managed replay")
+    with locked(lock, exclusive=False, timeout=0):
+        intent = _read_detach(root)
+        _purge_gc(root, intent, verify_only=True)
+    with locked(lock, timeout=0):
+        if _read_detach(root) != intent:
+            raise StoreBusy("GC detach changed during recheck")
+        _purge_gc(root, intent)
+
+
 class Store:
-    def __init__(self, root=ROOT):
+    def __init__(self, root=ROOT, *, existing_only=False, reference_index=True):
         self.root = Path(root)
+        if type(reference_index) is not bool:
+            raise StoreError("reference index mode must be explicit")
+        self.reference_index = reference_index
         safe_path(self.root, directory=True)
         for name in ("artifacts", "locks", "staging"):
-            mkdir(self.root / name)
+            if existing_only:
+                safe_path(self.root / name, directory=True)
+            else:
+                mkdir(self.root / name)
 
     @contextmanager
     def claim(self, identity, *, timeout=3600):
@@ -202,37 +456,93 @@ class Store:
             raise StoreError("package and shared-volume aliases differ")
         return target
 
-    def collect(self, *, max_entries=8, max_bytes=64 * 1024**3):
+    def collect(self, *, max_entries=8, max_bytes=64 * 1024**3, bounded=False, preview=False):
+        if preview and not bounded:
+            raise StoreError("preview requires bounded maintenance")
         if max_entries < 0 or max_bytes < 0:
             raise StoreError("cache limits must be nonnegative")
         lock = self.root / ".gc.lock"
-        # Preserve early deferral for an already active build. Each section
-        # opens a fresh descriptor on the same legacy lock, never an upgrade.
-        with locked(lock, timeout=0):
-            pass
-        with locked(lock, exclusive=False, timeout=0):
+        index = _index(self.root)
+        _resume_gc(self.root, lock, preview)
+        # A preview must acquire the final fence too. Defer immediately
+        # on an active reader, before walking or hashing any package.
+        with locked(lock, timeout=0, existing_only=preview):
+            if any((self.root / "staging").iterdir()):
+                raise StoreError("unclaimed staging data retained for recovery")
+            if bounded and self.reference_index and not preview:
+                for path in (index.parent, index):
+                    mkdir(path)
+        with locked(lock, exclusive=False, timeout=0, existing_only=preview):
             before = _gc_stamp(self.root)
             entries = []
-            for path in (self.root / "artifacts").iterdir():
-                if HEX.fullmatch(path.name) is None:
-                    raise StoreError("unknown shared package entry; retained")
-                manifest = Entry(self, path.name).read()
-                if manifest is None:
-                    raise StoreBusy("shared package disappeared during verification")
-                entries.append((path.stat().st_mtime_ns, path, sum(r["size"] for r in manifest["receipt"]["artifacts"])))
-            total = sum(item[2] for item in entries)
-            entries.sort(key=lambda item: (item[0], item[1].name))
+            releases = []
+            reference_bytes = 0
+            reference_count = 0
+            sources = [self.root / "artifacts"]
+            if bounded and self.reference_index and (not preview or index in before):
+                sources.append(index)
+            for source in sources:
+                for path in sorted(source.iterdir()):
+                    item = Entry(self, path.name)
+                    item.path = path
+                    manifest = item.read(verify=False) if bounded else item.read()
+                    if manifest is None:
+                        raise StoreBusy("shared package disappeared during verification")
+                    size, pinned, free = _allocation(path, manifest, before)
+                    if source == index:
+                        if not _publisher(manifest):
+                            raise StoreError("unrecognized package reference")
+                        # Legacy publishers can refill artifacts without consulting this index.
+                        if not pinned or (self.root / "artifacts" / path.name).exists():
+                            releases.append(item)
+                        reference_count += 1
+                        reference_bytes += size
+                    else:
+                        entries.append((free == 0, before[path][7], path.name, item, size,
+                                        pinned and _publisher(manifest)))
+            initial_bytes = total = sum(row[4] for row in entries)
+            entries.sort(key=lambda row: row[:3])
             evictions = []
-            for index, (_, path, size) in enumerate(entries):
-                if len(entries) - index <= max_entries and total <= max_bytes:
+            indexed = []
+            pending = False
+            if bounded:
+                pending = len(releases) > GC_BATCH
+                releases = releases[:GC_BATCH]
+                for item in releases:
+                    if item.read() is None:
+                        raise StoreBusy("package reference disappeared")
+            for n, (_, _, key, item, size, pinned) in enumerate(entries):
+                if len(entries) - n <= max_entries and total <= max_bytes:
                     break
-                retired = self.root / "staging" / ("evicted-" + path.name + "-" + uuid.uuid4().hex)
-                evictions.append((path, retired))
+                if bounded and len(releases) + len(evictions) >= GC_BATCH:
+                    pending = True
+                    break
+                if bounded and item.read() is None:
+                    raise StoreBusy("package disappeared before eviction")
+                # Keep the original sealed directory only while every inode is
+                # already shared. No new links, copies or access to group roots.
+                if (bounded and self.reference_index and pinned and reference_count < MAX_REFERENCES
+                        and reference_bytes + size <= MAX_REFERENCE_BYTES
+                        and not (index / key).exists()):
+                    retired = index / key
+                    indexed.append(key)
+                    reference_count += 1
+                    reference_bytes += size
+                else:
+                    retired = self.root / "staging" / ("evicted-" + key + "-" + uuid.uuid4().hex)
+                evictions.append((item.path, retired))
                 total -= size
+
+            detached = [(item.path, self.root / "staging" / ("evicted-" + item.key + "-" + uuid.uuid4().hex))
+                        for item in releases]
+            verified = {item.path: item for item in releases}
+            verified.update({row[3].path: row[3] for row in entries})
+            plans = {path: _detach_plan(verified[path], retired, before)
+                     for path, retired in detached + evictions if retired.parent != index and not preview}
 
         # A publisher may have appeared while SHA-256 verification was in
         # progress. Defer the whole batch before the first rename on any change.
-        with locked(lock, timeout=0):
+        with locked(lock, timeout=0, existing_only=preview):
             deadline = time.monotonic() + GC_RECHECK_SECONDS
             try:
                 after = _gc_stamp(self.root, deadline=deadline)
@@ -240,21 +550,39 @@ class Store:
                 raise StoreBusy("shared package inventory changed; retry maintenance") from error
             if before != after or time.monotonic() >= deadline:
                 raise StoreBusy("shared package inventory changed or recheck expired")
+            if preview:
+                # The recheck and selection are real. No new links, renames
+                # or payload unlinks, including superseded references.
+                return {"schema": SCHEMA, "state": "no-op", "evicted": [], "indexed": [],
+                        "released_references": [], "cache_logical_bytes": initial_bytes,
+                        "staging_retained": sorted(p.name for p in (self.root / "staging").iterdir()),
+                        "preview": {"evictions": [p.name for p, _ in evictions],
+                                    "index": indexed, "releases": [item.key for item in releases],
+                                    "remaining_bytes": total, "more": pending}}
             # A ready candidate may be a hardlink to the cache payload.
             # Legacy publishers compare ctime during recovery, so keep EX
             # through the final unlink, not just the namespace detach.
-            for path, retired in evictions:
+            for path, retired in detached + evictions:
+                if retired.parent != index:
+                    _publish_detach(self.root, plans[path][1])
                 os.rename(path, retired)
                 fsync_dir(path.parent)
                 fsync_dir(retired.parent)
                 info = safe_path(retired, directory=True)
                 if (info.st_dev, info.st_ino) != before[path][:2]:
                     raise StoreError("retired package identity changed; retained")
-                shutil.rmtree(retired)
-                fsync_dir(retired.parent)
+                if retired.parent == index:
+                    continue
+                intent = plans[path][0]
+                # Only this live SH verification + EX inventory comparison may
+                # skip a second digest. Never trust a journal for this shortcut.
+                ct = {name: before[path / name][8] for name in intent["entries"]}
+                _purge_gc(self.root, intent, verified_ctimes=ct)
             retained = sorted(path.name for path in (self.root / "staging").iterdir())
         return {"schema": SCHEMA, "evicted": [path.name for path, _ in evictions],
-                "cache_logical_bytes": total, "staging_retained": retained}
+                "cache_logical_bytes": total, "staging_retained": retained,
+                "indexed": indexed, "released_references": [item.key for item in releases],
+                **({"state": "deferred-busy", "reason": "verification batch exhausted"} if pending else {})}
 
 
 class Entry:
@@ -264,7 +592,26 @@ class Entry:
         self.store, self.key, self.identity = store, key, identity
         self.path = store.root / "artifacts" / key
 
-    def read(self):
+    def lookup_exact(self):
+        """Use only under claim(). The old GC fence also protects index reads."""
+        manifest = self.read()
+        if manifest is not None:
+            if not _publisher(manifest):
+                raise StoreError("missing exact publisher evidence")
+            return manifest
+        if not self.store.reference_index:
+            return None
+        reference = Entry(self.store, self.key, self.identity)
+        reference.path = _index(self.store.root) / self.key
+        manifest = reference.read()
+        if manifest is None:
+            return None
+        if not _publisher(manifest):
+            raise StoreError("missing exact publisher evidence")
+        self.path = reference.path
+        return manifest
+
+    def read(self, *, verify=True):
         if not self.path.exists() and not self.path.is_symlink():
             return None
         safe_path(self.path, directory=True)
@@ -272,7 +619,8 @@ class Entry:
         metadata = safe_path(manifest_path)
         if metadata.st_size > 8 * 1024**2 or metadata.st_nlink != 1:
             raise StoreError("invalid shared package manifest")
-        value = json.loads(manifest_path.read_bytes())
+        raw = manifest_path.read_bytes()
+        value = json.loads(raw)
         if (value.get("schema") != SCHEMA or value.get("key") != self.key
                 or key_for(value.get("inputs")) != self.key
                 or (self.identity is not None and value["inputs"] != self.identity)):
@@ -289,7 +637,14 @@ class Entry:
             if str(relative) in expected:
                 raise StoreError("duplicate shared artifact")
             expected.add(str(relative))
-            _verify(self.path / relative, record, sealed=True)
+            if verify:
+                _verify(self.path / relative, record, sealed=True)
+            else:
+                info = safe_path(self.path / relative)
+                if (record.get("mode") not in {"100644", "100755"}
+                        or record.get("size") != info.st_size or stat.S_IMODE(info.st_mode) != _sealed_mode(record)
+                        or not HEX.fullmatch(str(record.get("sha256")))):
+                    raise StoreError("unexpected shared payload metadata")
         actual = set()
         expected_dirs = {str(p) for name in expected for p in PurePosixPath(name).parents if str(p) != "."}
         actual_dirs = set()
@@ -304,6 +659,9 @@ class Entry:
                 actual.add(item.relative_to(self.path).as_posix())
         if actual != expected or actual_dirs != expected_dirs:
             raise StoreError("shared package has an unrecorded inventory")
+        if verify:
+            self.verified_manifest = value
+            self.manifest_digest = hashlib.sha256(raw).hexdigest()
         return value
 
     def restore(self, candidate, manifest):
@@ -327,36 +685,136 @@ class Entry:
                 path.unlink()
             raise
 
+    def require_publication_slot(self, *, replay=None):
+        """Under the key lock, reject a competing build before invoking Make."""
+        directory = self.store.root / "staging"
+        safe_path(directory, directory=True)
+        for item in directory.iterdir():
+            if item.name.startswith(("publishing-v1-" + self.key + "-", self.key + "-")) and item != replay:
+                raise StoreError("pending publication requires its original ready producer")
+
     def publish(self, candidate, receipt):
         if self.read() is not None:
             raise StoreError("shared package already published")
-        stage = Path(tempfile.mkdtemp(prefix=self.key + "-", dir=self.store.root / "staging"))
+        # The key lock serializes publishers. A ready producer may die during
+        # any link. Bind its exact private generation before the first link so
+        # recovery can finish that publication without adopting unknown data.
+        if (receipt.get("state") != "succeeded" or not isinstance(receipt.get("artifacts"), list)
+                or not receipt["artifacts"]):
+            raise StoreError("invalid publisher receipt")
+        owner = _payload_identity(safe_path(candidate, directory=True))[:5]
+        sealed = {}
+        for record in receipt["artifacts"]:
+            relative = _relative(record["path"])
+            if relative in sealed or relative.parts[0] == "manifest.json":
+                raise StoreError("duplicate or reserved artifact")
+            sealed[relative] = _payload_identity(_seal_artifact(candidate / relative, record))
+        directories = {p for name in sealed for p in name.parents if p != PurePosixPath(".")}
+        if directories.intersection(sealed):
+            raise StoreError("publisher path collision")
+        binding = dict(candidate=[str(candidate), *owner], inputs=self.identity, receipt=receipt,
+                       artifacts={str(name): values for name, values in sealed.items()})
+        digest = hashlib.sha256(canonical(binding)).hexdigest()
+        document = dict(schema=SCHEMA, key=self.key, inputs=self.identity, receipt=receipt,
+                        publication_sha256="0" * 64)
+        if len(canonical(document)) > 8 * 1024**2:
+            raise StoreError("publisher manifest too large")
+        stage = self.store.root / "staging" / ("publishing-v1-" + self.key + "-" + digest)
+        self.require_publication_slot(replay=stage)
         try:
-            for record in receipt["artifacts"]:
-                relative = _relative(record["path"])
-                source = candidate / relative
-                _verify(source, record, sealed=False)
-                target = stage / relative
-                for parent in reversed(target.parents):
-                    if parent != stage and stage in parent.parents:
-                        mkdir(parent)
-                os.chmod(source, 0o555 if record["mode"] == "100755" else 0o444)
+            stage.mkdir(mode=0o700)
+            fresh = True
+        except FileExistsError:
+            fresh = False
+        identity = _payload_identity(safe_path(stage, directory=True))[:5]
+        if identity[2] != stat.S_IFDIR | 0o700 or identity[3] != os.geteuid():
+            raise StoreError("invalid publisher staging ownership")
+        document["publication_sha256"] = hashlib.sha256(canonical([digest, identity])).hexdigest()
+        raw = canonical(document)
+        manifest = stage / "manifest.json"
+        if not any(stage.iterdir()):
+            # An anonymous inode cannot leave a partial manifest after ENOSPC
+            # or SIGKILL. An empty stage is already bound to this generation
+            # by its full digest and can safely retry the same operation.
+            directory = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if _payload_identity(os.fstat(directory))[:5] != identity:
+                    raise StoreError("publisher stage changed before manifest")
+                publish_record(directory, "manifest.json", raw)
+            finally:
+                os.close(directory)
+
+        def inspect_stage(*, complete):
+            if (_payload_identity(safe_path(stage, directory=True))[:5] != identity
+                    or _payload_identity(safe_path(candidate, directory=True))[:5] != owner):
+                raise StoreError("publisher directory changed")
+            if not manifest.exists():
+                raise StoreError("unclaimed publication without manifest")
+            info = safe_path(manifest)
+            if (info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_size != len(raw)
+                    or manifest.read_bytes() != raw):
+                raise StoreError("publisher staging proof differs")
+            pending = [stage]
+            present = set()
+            while pending:
+                for path in pending.pop().iterdir():
+                    relative = path.relative_to(stage)
+                    if path == manifest:
+                        continue
+                    if relative in directories:
+                        safe_path(path, directory=True)
+                        pending.append(path)
+                    elif relative in sealed and _payload_identity(safe_path(path)) == sealed[relative]:
+                        present.add(relative)
+                    else:
+                        raise StoreError("unrecorded publication staging content")
+            if complete and present != set(sealed):
+                raise StoreError("publisher payload is incomplete")
+            return present
+
+        present = inspect_stage(complete=False)
+        fsync_dir(stage.parent)
+        for directory in sorted(directories, key=lambda x: len(x.parts)):
+            mkdir(stage / directory)
+        for relative, expected in sealed.items():
+            source = candidate / relative
+            target = stage / relative
+            if relative not in present:
                 os.link(source, target, follow_symlinks=False)
-                descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
-            manifest = {"schema": SCHEMA, "key": self.key, "inputs": self.identity, "receipt": receipt}
-            with (stage / "manifest.json").open("xb") as stream:
-                stream.write(canonical(manifest))
-                stream.flush()
-                os.fsync(stream.fileno())
-            for base, _, _ in os.walk(stage, topdown=False):
-                fsync_dir(Path(base))
+            descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                if (_payload_identity(os.fstat(descriptor)) != expected
+                        or _payload_identity(safe_path(source)) != expected):
+                    raise StoreError("sealed artifact changed while linking")
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        children = sorted(directories, key=lambda x: -len(x.parts))
+        for directory in children:
+            fsync_dir(stage / directory)
+        fsync_dir(stage)
+        inspect_stage(complete=True)
+        if self.path.exists() or self.path.is_symlink():
+            raise StoreError("publisher destination appeared")
+        try:
             os.rename(stage, self.path)
-            fsync_dir(self.path.parent)
-            fsync_dir(self.store.root / "staging")
-        finally:
-            if stage.exists():
-                shutil.rmtree(stage)
+        except OSError:
+            # Only roll back our own just-created, fully verified links. A
+            # resumed or ambiguous transaction remains intact for recovery.
+            if fresh and stage.exists():
+                inspect_stage(complete=True)
+                for relative, expected in sealed.items():
+                    target = stage / relative
+                    if (_payload_identity(safe_path(target)) != expected
+                            or _payload_identity(safe_path(candidate / relative)) != expected):
+                        raise StoreError("publication changed before rollback")
+                    target.unlink()
+                for directory in children:
+                    (stage / directory).rmdir()
+                inspect_stage(complete=False)
+                manifest.unlink()
+                stage.rmdir()
+                fsync_dir(stage.parent)
+            raise
+        fsync_dir(self.path.parent)
+        fsync_dir(stage.parent)

@@ -24,7 +24,9 @@ import {
   fetchRunScopedMagneticResponseSweep,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
+import { ParentSpectrumWorkspace } from "@/shared/analysis/ParentSpectrumWorkspace";
 import { Button } from "@/shared/ui/Button";
+import { ParentResonanceView } from "./components/ParentResonanceView";
 import { FieldFrequencyMapCard } from "./components/FieldFrequencyMapCard";
 import { FmrSusceptibilityCard } from "./components/FmrSusceptibilityCard";
 import { GilbertLinewidthCard } from "./components/GilbertLinewidthCard";
@@ -36,7 +38,16 @@ import {
 } from "./resonanceModel";
 import { resonanceModuleStore, useResonanceSelector } from "./resonanceStore";
 
-function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
+function ResonanceCenterWorkspace({ instanceId }: AnalyzeModuleWorkspaceProps): JSX.Element {
+  if (instanceId === undefined) return <ResonanceSourceWorkspace />;
+  return (
+    <ParentSpectrumWorkspace moduleId="analysis.resonance" instanceId={instanceId} view={ParentResonanceView}>
+      <ResonanceSourceWorkspace />
+    </ParentSpectrumWorkspace>
+  );
+}
+
+function ResonanceSourceWorkspace(): JSX.Element {
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
   const analysisContext = useAnalysisContextStore();

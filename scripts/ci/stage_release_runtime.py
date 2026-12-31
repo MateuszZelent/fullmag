@@ -13,7 +13,7 @@ def engine(backend, device, stability, *, public=False, precision="double"):
     }
 
 
-def stage(root: Path, version: str, *, native=False, mpi=False, windows=os.name == "nt") -> None:
+def stage_packs(root: Path, version: str, *, native=False, mpi=False, windows=os.name == "nt") -> None:
     cli = root / "bin" / ("fullmag.exe" if windows else "fullmag")
     if not cli.is_file() or not cli.stat().st_size:
         raise ValueError(f"Missing packaged Fullmag CLI: {cli}")
@@ -44,6 +44,10 @@ def stage(root: Path, version: str, *, native=False, mpi=False, windows=os.name 
         pack.mkdir(parents=True)
         manifest = {"family": family, "version": version, "worker": f"../../bin/{cli.name}", "engines": engines}
         (pack / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
+def stage(root: Path, version: str, *, native=False, mpi=False, windows=os.name == "nt") -> None:
+    stage_packs(root, version, native=native, mpi=mpi, windows=windows)
     repo = Path(__file__).resolve().parents[2]
     guide = (repo / "docs/guides/desktop-release.md").read_text(encoding="utf-8")
     edition = "FDM and FEM with CPU and CUDA 12.8" if native else "FDM CPU reference only"
@@ -70,5 +74,7 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("version")
     parser.add_argument("--native", action="store_true")
+    parser.add_argument("--packs-only", action="store_true", help="Omit the official release guide and examples")
     args = parser.parse_args()
-    stage(args.root, args.version, native=args.native, mpi=os.environ.get("DESKTOP_MPI") == "1")
+    action = stage_packs if args.packs_only else stage
+    action(args.root, args.version, native=args.native, mpi=os.environ.get("DESKTOP_MPI") == "1")

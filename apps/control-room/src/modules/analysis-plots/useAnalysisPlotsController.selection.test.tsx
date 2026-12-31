@@ -19,7 +19,11 @@ const setActiveSubview = vi.fn();
 vi.mock("@/kernel/workspace/useAnalysisWorkspace", () => ({ useAnalysisWorkspaceSelector: (selector: (state: { activeSurface: string; hasChartState: boolean; selectedDatasetRef: string | null; selectedSeriesIds: string[]; sourceChartId: string | null; xAxisId: string | null }) => unknown) => selector({ activeSurface, hasChartState: false, selectedDatasetRef, selectedSeriesIds: [], sourceChartId: null, xAxisId: null }) }));
 vi.mock("@/kernel/workspace/useAnalysisViewPreferencesHydration", () => ({ useAnalysisViewPreferencesHydration: () => ({ isHydrated: false, preferences: { activeSubviews: { comparison: "comparison.sources", dispersion: "dispersion.modal", dynamics: "dynamics.time-traces", hysteresis: "hysteresis.loop", "resonance-fmr": "resonance.eigenmodes" }, descriptorPreferences, selectedDatasetRef: null }, setActiveSubview, setActiveSurface: vi.fn(), setDescriptorPreference, setSelectedDatasetRef: vi.fn() }) }));
 vi.mock("@/kernel/resources/spinWaveResources", () => ({ useDynamicStructureFactorResource: () => ({ data: null, status: "idle" }), useSpinWaveGammaResource: () => ({ data: null, status: "idle" }) }));
-vi.mock("@/kernel/selection/useSelection", () => ({ useSelectionSelector: () => null }));
+let selectedResultKind: string | null = null;
+vi.mock("@/kernel/selection/useSelection", () => ({
+  useSelectionSelector: (selector: (value: { kind: string; ref: null }) => unknown) =>
+    selectedResultKind ? selector({ kind: selectedResultKind, ref: null }) : null,
+}));
 vi.mock("./hooks/useAnalysisDatasetData", () => ({ useAnalysisDatasetData: () => ({ rows: { status: "idle" }, tableList: { data: null }, unsupportedReason: null, visibleRevision: null, visibleTable: null }) }));
 vi.mock("./hooks/useAnalysisFrequencyData", () => ({ useAnalysisFrequencyData: () => ({ frequencyDomainDispersionModel: { points: [] }, frequencyDomainPresentation: { kind: "ready", revision: "sha256:artifact-1", physicalContext: { classification: { kContext: { kind: "gamma" } }, equilibriumId: "equilibrium-1", kSampling: { kind: "single", vectorRadPerM: [0, 0, 0] }, normalization: "unit_l2", runId: "run-1", stageId: "stage-1", studyProduct: frequencyRouteMode === "free_modes" ? "modal_eigen" : "driven_response" } }, frequencyDomainResponseModel: { points: [{ fieldId: "response-field-7", frequencyHz: 12.5e9, frequencyIndex: 7, observableId: "mx" }] }, frequencyDomainRoute: { mode: frequencyRouteMode }, frequencyDomainSeries: [{ dataRevision: 1, id: "frequency:artifact://spectrum", label: "frequency", points: [{ rowIndex: 0, x: 1, y: 9 }], quantity: "frequency", source: { kind: "analysis.frequency_domain", resourceKey: "artifact://spectrum", tableId: "frequency" }, status: "ready", unit: "GHz", xUnit: "index" }], frequencyDomainSpectrumModel: { points: [{ frequencyHz: 9e9, modeFieldId: "mode-1", modeFieldResourceKey: "field://mode-1", modeId: "sample-0000/mode-0001", rawModeIndex: 1, sampleId: "sample-0000", sampleIndex: 0 }] }, frequencyDomainStatus: "ready", frequencyDomainTitle: "Eigen", frequencyDomainUnavailableReason: null }) }));
 
@@ -77,6 +81,31 @@ describe("Analysis controller frequency selection", () => {
     } finally {
       capturedController = null;
       await act(async () => root.unmount()); dom.restore();
+    }
+  });
+
+  it("switches between driven and modal results on the same resonance surface", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const root = createRoot(dom.document.createElement("div") as unknown as Element);
+    const selection = new SelectionController(new EventBus<KernelEventMap>());
+    const render = async (kind: string) => {
+      selectedResultKind = kind;
+      await act(async () => root.render(<FocusProbe kernel={{ selection }} />));
+    };
+    setActiveSubview.mockClear();
+    try {
+      await render("results.resonance.driven.field");
+      expect(setActiveSubview).toHaveBeenLastCalledWith("resonance-fmr", "resonance.frequency-response");
+      await render("results.resonance.modal.mode");
+      expect(setActiveSubview).toHaveBeenLastCalledWith("resonance-fmr", "resonance.eigenmodes");
+      await render("results.resonance.modal.mode");
+      await render("results.resonance.root");
+      expect(setActiveSubview).toHaveBeenCalledTimes(2);
+    } finally {
+      selectedResultKind = null;
+      await act(async () => root.unmount());
+      resetAnalysisWorkspaceForTests();
+      dom.restore();
     }
   });
 
