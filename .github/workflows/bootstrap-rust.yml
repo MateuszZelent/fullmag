@@ -13,6 +13,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -1106,3 +1108,8 @@ jobs:
           # test worker stack large enough for its nested serde traversal.
           RUST_MIN_STACK: 8388608
         run: ./scripts/ci/run_frontend3d_required_gate.sh rust-quantity-api-cli-contracts
+
+      - name: Test desktop startup and owned processes for desktop changes
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash scripts/ci/check_desktop_startup.sh
