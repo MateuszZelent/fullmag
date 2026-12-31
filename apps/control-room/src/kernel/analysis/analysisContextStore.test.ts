@@ -35,13 +35,13 @@ const makeFieldRef = (id: string, sourceId: string): ActiveResultFieldRef => ({
 });
 
 describe("AnalysisContextStore", () => {
-  it("defaults analyticOverlayEnabled to true (Decision 2B) and starts on analysis.runs", () => {
+  it("defaults analyticOverlayEnabled to false (Spec 36 §6 — zero auto analytical overlays) and starts on analysis.runs", () => {
     const store = createAnalysisContextStore();
     const state = store.get();
     expect(state.activeModuleId).toBe("analysis.runs");
     expect(state.viewSurface).toBe("charts");
     expect(state.splitMode).toBe("solo");
-    expect(state.analyticOverlayEnabled).toBe(true);
+    expect(state.analyticOverlayEnabled).toBe(false);
     expect(state.analyticOnlyNotice).toBe(false);
     expect(state.pinnedCompareSources).toEqual([]);
   });

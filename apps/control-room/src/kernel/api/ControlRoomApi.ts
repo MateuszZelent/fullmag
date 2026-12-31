@@ -19,9 +19,24 @@ import type {
 import { SESSION_LIMIT_APPROVALS_PATH, SESSION_LIMIT_APPROVAL_PATH } from "./apiPaths";
 import type { MaterialLibraryResource, MaterialLibraryMutationResource, MaterialLibraryWriteRequest, MaterialLibraryUpdateRequest, MaterialLibraryDeleteRequest, MaterialLibraryDeleteResource, SceneMaterialSource } from "./apiTypes";
 import type { MaterialVersionMutationResource, MaterialVersionPublishRequest, MaterialVersionUpdateRequest } from "./apiTypes";
+import type {
+  AnalyticalModelEvaluateRequest,
+  AnalyticalModelEvaluateResult,
+  AnalyticalModelFitRequest,
+  AnalyticalModelFitResult,
+  AnalyticalModelLibraryDeleteRequest,
+  AnalyticalModelLibraryDeleteResource,
+  AnalyticalModelLibraryResource,
+  AnalyticalModelLibraryUpdateRequest,
+  AnalyticalModelValidateRequest,
+  AnalyticalModelValidateResult,
+  UserAnalyticalModelMutationResource,
+  UserAnalyticalModelWriteRequest,
+} from "./apiTypes";
 import {
   WORKSPACE_MATERIAL_LIBRARY_PATH, WORKSPACE_MATERIAL_LIBRARY_ENTRY_PATH,
   WORKSPACE_MATERIAL_LIBRARY_VERSIONS_PATH, WORKSPACE_MATERIAL_LIBRARY_VERSION_PATH,
+  WORKSPACE_ANALYTICAL_MODELS_PATH, WORKSPACE_ANALYTICAL_MODEL_ENTRY_PATH,
 } from "./apiPaths";
 import { MODEL_OBJECT_SOURCE_SURFACE_PATH, MODEL_OBJECT_SOURCE_SURFACE_TOPOLOGY_PATH } from "./apiPaths";
 import type { ImportedSourceSurfaceResource, ImportedSourceSurfaceQuery } from "./apiTypes";
@@ -96,6 +111,10 @@ import {
   ANALYSIS_RUN_PARAMETRIC_CUBE_TENSOR_PATH,
   ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH,
   ANALYSIS_MFM_LIFT_SCAN_PATH,
+  ANALYSIS_RUN_MFM_LIFT_SCAN_PATH,
+  ANALYSIS_ANALYTICAL_MODEL_EVALUATE_PATH,
+  ANALYSIS_ANALYTICAL_MODEL_FIT_PATH,
+  ANALYSIS_ANALYTICAL_MODEL_VALIDATE_PATH,
   ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH,
   ANALYSIS_HYSTERESIS_POINTS_PATH,
   ANALYSIS_HYSTERESIS_METRICS_PATH,
@@ -1447,6 +1466,8 @@ export function normalizePptxExportRequestWire(
   return {
     ...(request.result_id != null ? { result_id: request.result_id } : {}),
     ...(source ? { source } : {}),
+    ...(request.expected_result_cache_key != null ? { expected_result_cache_key: request.expected_result_cache_key } : {}),
+    ...(request.expected_dataset_revision != null ? { expected_dataset_revision: request.expected_dataset_revision } : {}),
     output_filename: request.output_filename,
     ...(request.output_dir != null ? { output_dir: request.output_dir } : {}),
     theme: request.theme,
@@ -1792,6 +1813,8 @@ export function normalizeTextureResultManifestWire(
   return {
     schema_version: "fullmag.magnetic_textures.v1",
     result_id: String(rec.result_id ?? ""),
+    cache_key: typeof rec.cache_key === "string" ? rec.cache_key : null,
+    dataset_revision: typeof srcRec.dataset_revision === "string" ? srcRec.dataset_revision : null,
     revision: String(rec.revision ?? rec.cache_key ?? rec.result_id ?? "0"),
     source_id: String(rec.source_id ?? srcRec.source_id ?? ""),
     sourceIdentity: {kind:typeof srcRec.source_kind === "string" ? srcRec.source_kind : "",
@@ -2828,6 +2851,36 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       this.putJson<MaterialLibraryMutationResource, MaterialLibraryUpdateRequest>(WORKSPACE_MATERIAL_LIBRARY_ENTRY_PATH, input, options, { path: { id } }),
     deleteMaterial: (id: string, input: MaterialLibraryDeleteRequest, options?: RequestOptions) =>
       this.deleteJsonWithBody<MaterialLibraryDeleteResource, MaterialLibraryDeleteRequest>(WORKSPACE_MATERIAL_LIBRARY_ENTRY_PATH, input, options, { path: { id } }),
+    analyticalModels: {
+      list: (options?: RequestOptions) =>
+        this.requestJson<AnalyticalModelLibraryResource>(WORKSPACE_ANALYTICAL_MODELS_PATH, options),
+      create: (input: UserAnalyticalModelWriteRequest, options?: RequestOptions) =>
+        this.postJson<UserAnalyticalModelMutationResource, UserAnalyticalModelWriteRequest>(
+          WORKSPACE_ANALYTICAL_MODELS_PATH,
+          input,
+          options,
+        ),
+      update: (
+        id: string,
+        input: AnalyticalModelLibraryUpdateRequest,
+        options?: RequestOptions,
+      ) =>
+        this.putJson<UserAnalyticalModelMutationResource, AnalyticalModelLibraryUpdateRequest>(
+          WORKSPACE_ANALYTICAL_MODEL_ENTRY_PATH,
+          input,
+          options,
+          { path: { id } },
+        ),
+      remove: (
+        id: string,
+        input: AnalyticalModelLibraryDeleteRequest,
+        options?: RequestOptions,
+      ) =>
+        this.deleteJsonWithBody<
+          AnalyticalModelLibraryDeleteResource,
+          AnalyticalModelLibraryDeleteRequest
+        >(WORKSPACE_ANALYTICAL_MODEL_ENTRY_PATH, input, options, { path: { id } }),
+    },
     playback: (id: string, options?: RequestOptions) =>
       this.requestJson<SavedPlaybackResource>(WORKSPACE_ITEM_PLAYBACK_PATH, options, {path: {id}}),
     playbackGeometry: (id: string, revision: string, part: "topology"|"support", options?: BinaryRequestOptions) =>
@@ -3739,6 +3792,41 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           options,
         ),
     },
+    analyticalModels: {
+      evaluate: (
+        modelId: string,
+        request: AnalyticalModelEvaluateRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<AnalyticalModelEvaluateResult, AnalyticalModelEvaluateRequest>(
+          ANALYSIS_ANALYTICAL_MODEL_EVALUATE_PATH,
+          request,
+          options,
+          { path: { model_id: modelId } },
+        ),
+      fit: (
+        modelId: string,
+        request: AnalyticalModelFitRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<AnalyticalModelFitResult, AnalyticalModelFitRequest>(
+          ANALYSIS_ANALYTICAL_MODEL_FIT_PATH,
+          request,
+          options,
+          { path: { model_id: modelId } },
+        ),
+      validate: (
+        modelId: string,
+        request: AnalyticalModelValidateRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<AnalyticalModelValidateResult, AnalyticalModelValidateRequest>(
+          ANALYSIS_ANALYTICAL_MODEL_VALIDATE_PATH,
+          request,
+          options,
+          { path: { model_id: modelId } },
+        ),
+    },
     /** User-created Results nodes saved with the project (ADR 0054, spec 32 §8). */
     postprocessing: {
       fdmBloch: {
@@ -4293,6 +4381,20 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           ANALYSIS_MFM_LIFT_SCAN_PATH,
           request,
           options,
+        ),
+      savedMfmLiftScan: (
+        runId: string,
+        scanId: string,
+        query: { readonly folder_path?: string; readonly project_id?: string } = {},
+        options?: RequestOptions,
+      ) =>
+        this.requestJson<MfmLiftScanResource>(
+          ANALYSIS_RUN_MFM_LIFT_SCAN_PATH,
+          options,
+          {
+            path: { run_id: runId, scan_id: scanId },
+            query,
+          },
         ),
       objects: {
         topologicalCharge: (

@@ -24,7 +24,8 @@ const DOCK: readonly BottomPanelTabId[] = [
 const PANELS = ["left", "right", "bottom"] as const;
 const OWNED = [
   "context", "left", "right", "tree", "rev", "run", "selected", "tab", "section", "closed", "dock",
-  "split", "placement", "focus", "reversed", "hide", "collapsed", "drawer", "plugin", "tool",
+  "split", "placement", "focus", "reversed", "hide", "collapsed", "drawer", "plugin",
+  "analysisInstance", "analysisSource", "analysisModel", "analysisView", "analysisRev", "tool",
   "surface", "analysisSplit", "chart", "pane", "chartTab", "chartSection", "chartClosed", "ribbonBaseFor",
 ];
 
@@ -114,6 +115,11 @@ export function readWorkspaceLocation(pathname: string, search: string): Workspa
     panels: primary === "analysis-plots" || primary === "live-charts" ? {
       drawer: id("drawer"), plugin: primary === "analysis-plots" ? id("plugin") : null, tool: id("tool"),
       ...(primary === "analysis-plots" ? {
+        analysisInstance: id("analysisInstance"),
+        analysisSource: id("analysisSource"),
+        analysisModel: id("analysisModel"),
+        analysisView: id("analysisView"),
+        analysisRev: id("analysisRev"),
         surface: id("surface"), analysisSplit: id("analysisSplit"),
       } : {
         chart: id("chart"), pane: id("pane"),
@@ -170,6 +176,11 @@ export function workspaceHref(base: string, location: WorkspaceLocation): string
     write("drawer", location.panels.drawer);
     if (analyze) {
       write("plugin", location.panels.plugin);
+      write("analysisInstance", location.panels.analysisInstance);
+      write("analysisSource", location.panels.analysisSource);
+      write("analysisModel", location.panels.analysisModel);
+      write("analysisView", location.panels.analysisView);
+      write("analysisRev", location.panels.analysisRev);
       write("surface", location.panels.surface, "charts");
       write("analysisSplit", location.panels.analysisSplit, "solo");
     } else {
@@ -208,7 +219,10 @@ export function workspaceHistoryKey(view?: WorkspaceLocation) {
     view.layout.activeViewportMainModuleId, view.layout.viewportCompanion?.moduleId, view.layout.activeModuleTab,
     view.ribbonBaseFor,
     view.nodeId, view.selected.length > 1 ? view.selected : [], view.explorer.left, view.explorer.run ?? null,
-    view.panels.drawer, view.panels.plugin, view.panels.surface ?? "charts", view.panels.analysisSplit ?? "solo",
+    view.panels.drawer, view.panels.plugin, view.panels.analysisInstance ?? null,
+    view.panels.analysisSource ?? null, view.panels.analysisModel ?? null,
+    view.panels.analysisView ?? null, view.panels.analysisRev ?? null,
+    view.panels.surface ?? "charts", view.panels.analysisSplit ?? "solo",
     view.panels.chart ?? "overview", view.panels.pane ?? "mag",
     view.inspector.right === "live-chart-tool" && view.panels.tool === "inspector" ? view.panels.chartInspector?.tab : null,
     view.inspector.right.endsWith("-tool") ? view.panels.tool : null,

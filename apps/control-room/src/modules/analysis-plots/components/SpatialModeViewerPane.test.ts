@@ -450,11 +450,38 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
     expect(isCircularNanodiskGeometry(square, sliceComplexMode2D(toComplexMode3DSource(square)))).toBe(false);
   });
 
+  it("reconstructs complex transverse channels in the recorded frame", () => {
+    const volume = {
+      nx: 1, ny: 1, nz: 1, focus_frequency_hz: 5e9, cell_size_m: [1, 1, 1] as [number, number, number],
+      components: ["e1", "e2"], re: [1, 0], im: [0, 1],
+    };
+    const rotated = spatialRegularGridFromModeVolume3D({ ...volume, m0_dir: [1, 0, 0] }).vector;
+    expect(rotated.reX[0]).toBeCloseTo(0);
+    expect(rotated.reY[0]).toBeCloseTo(1);
+    expect(rotated.imZ[0]).toBeCloseTo(1);
+    const polar = spatialRegularGridFromModeVolume3D({ ...volume, m0_dir: [0, 0, 1] }).vector;
+    expect(polar.reY[0]).toBeCloseTo(-1);
+    expect(polar.imX[0]).toBeCloseTo(1);
+    const slice = spatialRegularGridFromModeSlice2D({
+      nx: 1, ny: 1, focus_frequency_hz: 5e9, component: "transverse_2", m0_dir: [1, 0, 0],
+      amplitude: [2], phase: [-Math.PI / 2],
+    });
+    expect(slice.vector.imZ[0]).toBeCloseTo(-2);
+    expect(slice.vector.reZ[0]).toBeCloseTo(0);
+    for (const m0_dir of [undefined, [0, 0, 0], [NaN, 0, 0]]) {
+      expect(resolveSpatialFieldDataFromPayload({ ...volume, m0_dir })).toBeNull();
+    }
+    for (const components of [["e3", "e2"], ["mx", "e2"], ["x", "mx"]]) {
+      expect(resolveSpatialFieldDataFromPayload({ ...volume, components, m0_dir: [1, 0, 0] })).toBeNull();
+    }
+  });
+
   it("renders regular FDM/Zarr 2D slice, Marching Squares nodal lines, 1D chord cut, and all 4 scalar representations", () => {
     const fdm = spatialRegularGridFromModeSlice2D({
       nx: 12,
       ny: 12,
       focus_frequency_hz: 9.8e9,
+      component: "mx",
       amplitude: Array.from({ length: 144 }, (_, i) => {
         const x = (i % 12) / 11 - 0.5;
         return Math.abs(Math.sin(Math.PI * 2 * x));

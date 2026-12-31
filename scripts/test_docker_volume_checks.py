@@ -882,6 +882,24 @@ class FrontendImportCheckTests(unittest.TestCase):
         self.assertEqual(logs['verification/frontend-import-checks/typecheck.stdout.log'], b'compiler diagnostic')
         self.assertEqual(logs['verification/frontend-import-checks/typecheck.stderr.log'], b'wrapper failure')
 
+    def test_analyze_settings_check_pins_the_forms_and_actual_workspace_tests(self):
+        for name in checks.ANALYZE_FILES:
+            path = self.root / 'apps/control-room' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('fixture')
+        result, receipt = self.run_checks('frontend-analyze')
+        self.assertEqual(result, 0)
+        self.assertEqual([x['name'] for x in receipt['commands']],
+                         ['prepare', 'typecheck', 'vitest', 'eslint', 'architecture', 'api-hygiene'])
+        tests = receipt['commands'][2]['arguments']
+        self.assertIn('--maxWorkers=1', tests)
+        self.assertIn('src/modules/analysis-fft/fftSpectrum.test.tsx', tests)
+        self.assertIn('src/shared/analysis/ModeSetupButton.tsx', receipt['selected_frontend_input_hashes'])
+        self.assertIn('/attempts/', receipt['receipt_path'])
+        self.assertEqual(receipt['services_before'], receipt['services_after'])
+        _, retry = self.run_checks('frontend-analyze')
+        self.assertNotEqual(receipt['receipt_path'], retry['receipt_path'])
+
     def test_telemetry_source_scope_runs_gates_without_unit_builds(self):
         result, receipt = self.run_checks('frontend-telemetry-source')
         self.assertEqual(result, 0)
@@ -1475,6 +1493,52 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                                                 'frontend-field-map-source-extra'))
         self.assertEqual(rejected.returncode, 2)
         self.assertFalse(rejected.stdout.strip())
+
+    def test_dispatches_only_the_fixed_analyze_models_suite(self):
+        recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
+                  "--source-root '/selected' --scope 'analyze-model-contracts'")
+        self.assertEqual(self.dispatch(recipe).returncode, 0)
+        self.assertEqual(self.dispatch(recipe + " --cargo 'extra'").returncode, 2)
+        self.assertEqual(self.dispatch(recipe + "; true").returncode, 2)
+
+    def test_analyze_models_requires_rust_and_real_python_api_parity(self):
+        import docker_authoring_contract_checks as authoring
+
+        backend = {'Image': 'image', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
+                              for path in ('/build', '/opt/fullmag/control')]}
+        for report, success in ((b'Ran 8 tests in 0.1s\nOK', True),
+                                (b'Ran 8 tests in 0.1s\nOK (skipped=1)', False),
+                                (b'Ran 0 tests in 0.1s\nOK', False)):
+            with self.subTest(report=report):
+                control = mock.MagicMock(project='selected', volume='control')
+                receipt = {}
+                control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
+                runs = [
+                    subprocess.CompletedProcess([], 0, stdout=b'test result: ok. 37 passed; 0 failed; 0 ignored;', stderr=b''),
+                    subprocess.CompletedProcess([], 0, stdout=b'', stderr=report),
+                ]
+                with mock.patch.object(authoring.codegen, '_running_service', return_value=('backend', backend)), \
+                        mock.patch.object(authoring, '_source_hashes', return_value={}), \
+                        mock.patch.object(authoring, '_analyze_package', return_value={'commit': 'a' * 40}) as binding, \
+                        mock.patch.object(authoring, 'docker_capture', side_effect=runs) as capture, \
+                        mock.patch('builtins.print'):
+                    self.assertEqual(authoring.run(control, Path('.'), {}, scope='analyze-model-contracts'),
+                                     0 if success else 1)
+                    self.assertEqual(binding.call_count, 2)
+                    self.assertIn('fullmag-analytical-models', capture.call_args_list[0].args)
+                    self.assertIn('/opt/fullmag/source/scripts/check_analyze_models.py',
+                                  capture.call_args_list[1].args)
+                    self.assertEqual(receipt['state'], 'succeeded' if success else 'failed-confirmed')
+                    self.assertEqual(receipt['runtime_qualification'] == 'NOT VERIFIED', not success)
+
+    def test_dispatches_only_fixed_frontend_analyze_suite(self):
+        recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
+                  "--source-root '/selected' --scope 'frontend-analyze'")
+        self.assertEqual(self.dispatch(recipe).returncode, 0)
+        for invalid in (recipe + " --files 'extra.ts'", recipe + "; true",
+                        recipe.replace('frontend-analyze', 'frontend-analyze-extra')):
+            self.assertEqual(self.dispatch(invalid).returncode, 2)
 
     def test_dispatches_only_exact_telemetry_source_scope(self):
         recipe = ('python "/ignored/scripts/docker_volume_checks.py" '

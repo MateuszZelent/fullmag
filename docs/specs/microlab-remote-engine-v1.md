@@ -146,6 +146,10 @@ stan aktywnego przydziału co 30 sekund i po powrocie na kartę.
 `placement_unconfirmed` oznacza brak pełnego potwierdzenia listy węzłów.
 Po `submission_unknown` sprawdź ten sam przydział, zanim zgłosisz kolejne
 żądanie. Niepewnego wyniku nie należy traktować jako zwolnienia zasobów.
+Po utracie odpowiedzi na **Release** następne zwolnienie wymaga udanego
+odczytu stanu. Jeżeli rezerwacja nie została potwierdzona, samo HTTP 404
+nie wystarczy do rozpoczęcia nowego żądania. Dla brakującego UUID odpowiedź
+na `status_cpu_mpi` zawiera kod `microlab_mpi_reservation_not_found`.
 
 W środowisku testowym z Playwright można sprawdzić formularz względem
 działającej grupy DEV. Podaj w `CONTROL_ROOM_URL` lokalny adres jej strony
@@ -153,7 +157,105 @@ działającej grupy DEV. Podaj w `CONTROL_ROOM_URL` lokalny adres jej strony
 `node apps/control-room/scripts/check-microlab-cpu-mpi-browser.mjs`.
 Próba używa nowego profilu przeglądarki i symuluje odpowiedzi MicroLaba.
 Sprawdza wybór partycji, liczbę węzłów, zakres projektu oraz zwolnienie
-przydziału w 14 kombinacjach. Nie składa zadań na PCSS.
+przydziału w 14 kombinacjach. Dla każdej przechodzi także przez import modelu,
+potwierdzenie Solve i odczyt stanu FDM oraz FEM. Nie składa zadań na PCSS.
+
+### Solve CPU MPI na zarezerwowanych węzłach
+
+Osobna operacja `solve_cpu_mpi` uruchamia ograniczone badanie RK4 na istniejącej
+rezerwacji. Plan i rezerwacja zachowują `can_submit=false`. Ogólne
+kierowanie dowolnych etapów Fullmaga na MPI pozostaje niedostępne. Serwer
+sprawdza właściciela, identyfikator zadania, próbę i numer Slurma. Klient
+przesyła wyłącznie parametry modelu. Brama odrzuca skrypty, ścieżki i polecenia.
+
+Obsługiwany jest jeden osiowy `Box`, jeden jednorodny materiał, jednorodna
+magnetyzacja początkowa, wymiana, stałe pole Zeemana i opcjonalne odmagnesowanie.
+Wymagane są LLG, `rk4`, stały krok, CPU i podwójna precyzja. Liczbę kroków podaje
+się jawnie. Brak dodatkowych etapów, wyjść pól, ograniczeń, anizotropii,
+prądów, sprzężeń i własnych siatek. `StudyBuilder` bez zadeklarowanych etapów
+może mieć ręczny obszar dokładnie pokrywający pudełko, bez marginesów.
+Eksport wyznacza wektor jednostkowy z kierunku `texture.uniform` tak samo
+jak lokalny model. Przykładowo kierunek `(3, 4, 0)` daje `m0 = (0.6, 0.8, 0)`.
+Zerowy kierunek jest niedozwolony. Liczba wątków i wykonawców wynika z
+rezerwacji. Eksport odrzuca jawne `cpu_threads` oraz niestandardowe
+`parallel_execution` w modelu.
+MicroLab sprawdza możliwość podziału przed wywołaniem bramy. Dla FDM musi
+istnieć podział liczby rang na iloczyn `px * py` z `px <= nx` i `py <= ny`.
+Oś Z pozostaje lokalna. Dla FEM liczba rang nie może przekraczać liczby
+komórek magnetycznych. Warunki te sprawdza też panel przed potwierdzeniem.
+
+W widoku CPU nodes przy aktywnej rezerwacji i włączonej bramie panel
+może przekazać model JSON do ograniczonej operacji Solve. Eksport korzysta z
+tego samego sprawdzania modelu co SDK. Zawiera wyłącznie model, bez
+identyfikatorów żądania, rezerwacji i Solve, ścieżek oraz poleceń. Poniższy
+przykład uruchom z katalogu głównego repozytorium i wybierz własny plik wynikowy.
+
+~~~python
+from pathlib import Path
+
+import fullmag as fm
+from examples.microlab_cpu_mpi_box import box_problem
+
+model_json = fm.export_microlab_cpu_mpi_problem(box_problem("fdm"), engine="fdm", steps=10)
+Path("box.json").write_text(model_json, encoding="utf-8")
+~~~
+
+FDM używa jawnej komórki `FDM.cell` i rozproszonego FFTW dla demag. Dla FEM
+`FEM.maximum_element_size` w tym trybie wyznacza dokładną, jednakową długość
+krawędzi komórki regularnej siatki. Każda komórka ma sześć tetraedrów liniowych.
+Demag FEM używa jednej warstwy powietrza i warunku Dirichleta. Rozmiary pudełka
+muszą być całkowitymi wielokrotnościami komórek. Nie można przekazać pliku
+siatki. Dla FDM należy użyć `Demag()`, dla FEM
+`Demag(model="airbox", variant="dirichlet")`. Pole `Zeeman.B` jest w teslach
+i jest przeliczane na `H` w A/m przez `mu0 = 4*pi*1e-7`. Dodatnia stała
+żyromagnetyczna jest podana w m/(A s); precesja jest włączona.
+
+Limity: 1–512 komórek na oś, maksymalnie 1 048 576 komórek FDM lub 131 072
+FEM, 1–100 000 kroków, odstęp 1e-12–1e-3 m, krok czasu 1e-21–1e-9 s,
+`0 < Ms <= 1e8` A/m, `0 <= A <= 1e-6` J/m, `0 <= alpha <= 10`,
+`0 < gamma0 <= 1e9` m/(A s), każda składowa pola do 1e9 A/m. Norma `m0`
+musi różnić się od 1 najwyżej o 1e-10. Limity nie gwarantują stabilności
+numerycznej. Dobierz krok do modelu.
+
+Po rezerwacji pobierz aktualnego wykonawcę i zapisz UUID obliczenia przed
+wysłaniem. [Przykładowy skrypt](../../examples/microlab_cpu_mpi_box.py) tworzy
+kanoniczny `Problem` dla obu metod. Przed wywołaniem ustaw
+`FULLMAG_MICROLAB_SESSION` i uruchom lokalne API.
+
+```bash
+python examples/microlab_cpu_mpi_box.py submit REQUEST_ID TASK_ID SOLVE_ID --engine fdm --reservation-snapshot reservation.json
+python examples/microlab_cpu_mpi_box.py status REQUEST_ID TASK_ID SOLVE_ID --reservation-snapshot reservation.json
+# Dla osobnego obliczenia wybierz nowy SOLVE_ID i --engine fem.
+```
+
+Można też przekazać `reservation=worker` i `confirmed_reservation=confirmed`
+do `fm.solve_microlab_cpu_mpi` oraz `fm.microlab_cpu_mpi_solve_status`.
+`confirmed` jest pełną odpowiedzią `microlab_cpu_mpi_status` zapisaną podczas
+pracy wykonawcy z potwierdzonymi hostami. SDK sprawdza identyfikator żądania,
+zadanie, próbę, numer Slurma, przydział oraz dokładną liczbę węzłów i rang
+wynikającą ze specyfikacji. Po zakończeniu rezerwacji bieżący wykonawca może
+nie mieć hostów. Do odczytu stanu Solve można użyć zapisanego wykonawcy i
+pełnej odpowiedzi, także po wygaśnięciu przydziału. Zachowaj plik w zaufanej
+lokalizacji wraz z identyfikatorem Solve. Nowe obliczenie wymaga potwierdzonych
+hostów i stanu `RUNNING`. Dotychczasowe wywołanie ze zweryfikowanym aktywnym
+wykonawcą pozostaje dostępne. Bez pełnej odpowiedzi SDK sprawdza dopuszczalny
+zakres rang, ponieważ sam wpis wykonawcy nie zawiera liczby rang na węzeł.
+Po utracie odpowiedzi najpierw sprawdź stan tego samego `solve_id`.
+Jeżeli ręczne sprawdzenie nie rozstrzyga stanu i nadal masz uprawnienia,
+`Retry same solve` ponawia wyłącznie potwierdzone wcześniej żądanie z tym samym
+identyfikatorem i modelem. Karta przeglądarki zachowuje identyfikatory
+w `sessionStorage`, a pełny model do czasu potwierdzenia. Do weryfikacji
+kolejnych odpowiedzi zachowuje metodę, liczbę kroków, krok czasu oraz liczbę
+węzłów i rang. Weryfikacja działa także po zamknięciu i ponownym otwarciu okna.
+Panel blokuje zwolnienie węzłów dla danej próby, gdy wynik Solve pozostaje
+niepotwierdzony lub trwa obliczenie. Użyj **Check solve**, aby odczytać wynik.
+Odpowiedź zawiera stan
+`running`, `succeeded` lub `failed`. Tylko `succeeded` zawiera podsumowanie
+liczby kroków, czasu fizycznego i obliczeń, maksymalnego RSS wykonawcy,
+całkowitej energii, średniej magnetyzacji i maksymalnego błędu normy.
+Wersja v1 zwraca podsumowanie, bez map pól i checkpointów. Wykonanie wymaga
+zgodnego obrazu i kwalifikacji konkretnego przydziału. Samo planowanie lub
+rezerwacja nie potwierdza wykonania solvera.
 
 ### Wybór solvera na wspólnym węźle
 

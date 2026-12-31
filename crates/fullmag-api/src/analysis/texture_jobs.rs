@@ -1686,6 +1686,34 @@ impl TextureJobSupervisor {
             ));
         }
 
+        // Bind the receipt and rendered notes to the same scoped, measured result.
+        let manifest = &source_result.manifest;
+        let provenance_binding = TopologicalPptxProvenanceBindingV2 {
+            result_id: Some(manifest.result_id.clone()),
+            result_cache_key: Some(manifest.cache_key.clone()),
+            source_id: manifest.source.source_id.clone(),
+            run_id: manifest.source.run_id.clone(),
+            stage_id: manifest.source.stage_id.clone(),
+            dataset_revision: manifest.source.dataset_revision.clone(),
+            requested_execution: manifest.provenance.requested_execution.clone(),
+            resolved_execution: manifest.provenance.resolved_execution.clone(),
+            requested_analysis_device: manifest.provenance.requested_analysis_device,
+            resolved_analysis_device: manifest.provenance.resolved_analysis_device,
+        };
+        for (expected, actual, label) in [
+            (req.expected_result_cache_key.as_deref(), Some(manifest.cache_key.as_str()), "result_cache_key"),
+            (req.expected_dataset_revision.as_deref(), manifest.source.dataset_revision.as_deref(), "dataset_revision"),
+        ] {
+            if let Some(expected) = expected {
+                if Some(expected.trim()) != actual {
+                    return Err(ApiError::conflict_with_code(
+                        "pptx_revision_conflict",
+                        format!("PPTX export expected {label} '{expected}', actual {actual:?}"),
+                    ));
+                }
+            }
+        }
+
         if req.comparison_result_ids.len() > MAX_REPORT_COMPARISONS {
             return Err(ApiError::bad_request("Too many report comparisons"));
         }
@@ -1709,7 +1737,8 @@ impl TextureJobSupervisor {
             }
             // Avoid copying full field data or spectral matrices into the control payload.
             comparisons.push(serde_json::json!({
-                "result_id": other.result_id, "source": other.source, "support": other.support,
+                "result_id": other.result_id, "cache_key": other.cache_key,
+                "source": other.source, "support": other.support, "provenance": other.provenance,
                 "operation": other.operation, "algorithm_version": other.algorithm_version,
                 "completeness": other.completeness, "track_count": other.track_count,
                 "detection_count": other.detection_count, "event_count": other.event_count,
@@ -1726,6 +1755,7 @@ impl TextureJobSupervisor {
         let policy = self.current_policy();
         let req_clone = req.clone();
         let staging_clone = staging_path.clone();
+        let provenance_binding_worker = provenance_binding.clone();
 
         let render_meta = tokio::task::spawn_blocking(move || {
             generate_and_verify_staged_pptx(
@@ -1734,6 +1764,7 @@ impl TextureJobSupervisor {
                 &req_clone,
                 &source_result,
                 &comparisons,
+                &provenance_binding_worker,
                 &verified_ui_captures,
                 &policy,
             )
@@ -1776,6 +1807,7 @@ impl TextureJobSupervisor {
                 data_render_count: render_meta.data_render_count,
                 ui_capture_count: render_meta.ui_capture_count,
             },
+            provenance_binding: Some(provenance_binding),
             warnings: render_meta.warnings,
         };
 
@@ -3080,6 +3112,7 @@ struct TextureReportSpec<'a, M: ?Sized, S> {
     selected_mode_ids: &'a [String],
     comparison_results: &'a [serde_json::Value],
     report_preview: serde_json::Value,
+    provenance_binding: Option<&'a TopologicalPptxProvenanceBindingV2>,
     ui_captures: &'a [serde_json::Value],
 }
 
@@ -3089,6 +3122,7 @@ fn generate_and_verify_staged_pptx(
     req: &TopologicalPptxExportRequestV2,
     result: &StoredTextureResult,
     comparisons: &[serde_json::Value],
+    provenance_binding: &TopologicalPptxProvenanceBindingV2,
     verified_ui_captures: &[(String, String, Vec<u8>)],
     policy: &TextureJobSupervisorPolicy,
 ) -> Result<VerifiedStagedPptxMeta, ApiError> {
@@ -3121,6 +3155,7 @@ fn generate_and_verify_staged_pptx(
         selected_mode_ids: &req.selected_mode_ids,
         comparison_results: comparisons,
         report_preview: report_preview(result, &req.selected_mode_ids),
+        provenance_binding: Some(provenance_binding),
         ui_captures: &ui_files,
     };
     let mut spec_file = std::io::BufWriter::new(File::create(&spec_json_path)?);
@@ -3322,6 +3357,7 @@ mod magnetic_textures_contracts {
             selected_mode_ids: &[],
             comparison_results: &[],
             report_preview: serde_json::json!({}),
+            provenance_binding: None,
             ui_captures: &[],
         };
         let mut bytes = Vec::new();
@@ -3691,6 +3727,7 @@ mod texture_job_realtime_tests {
                 data_render_count: 0,
                 ui_capture_count: 0,
             },
+            provenance_binding: None,
             warnings: Vec::new(),
         };
         supervisor.reports_by_id.write().unwrap().insert(
@@ -3866,6 +3903,7 @@ mod texture_report_session_routing_tests {
             plot_provenance_summary: PlotProvenanceSummaryV2 {
                 data_render_count: 0, ui_capture_count: 0,
             },
+            provenance_binding: None,
             warnings: Vec::new(),
         };
         other.texture_jobs.reports_by_id.write().unwrap().insert(

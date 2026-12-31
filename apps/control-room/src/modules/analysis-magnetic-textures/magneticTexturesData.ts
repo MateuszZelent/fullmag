@@ -1,6 +1,6 @@
 import type { ComplexModeSlice2D } from "@/shared/domain/analysis/modeDiagnostics";
 import type { EquilibriumSlice2D } from "@/shared/domain/analysis/topologicalModes";
-import type { TextureTrackSampleWireV2, TopologicalModeRecordWireV2, ThreeMagnonBicoherenceResourceV2 } from "@/kernel/api/apiTypes";
+import type { TextureTrackSampleWireV2, TopologicalModeRecordWireV2 } from "@/kernel/api/apiTypes";
 import type { ClassifiedTopologicalMode, CylindricalRadialProfile } from "@/shared/domain/analysis/topologicalModes";
 import type { PhasorConvention } from "@/shared/domain/analysis/phasorConventionAdapter";
 import type { MagneticTextureTrackSeries } from "./magneticTexturesTypes";
@@ -98,16 +98,7 @@ export function measuredModeSlices(parameters: Readonly<Record<string, unknown>>
   return {equilibrium,slices};
 }
 
-/** Bicoherence and selection rules identify candidates, not a proven interaction. */
-export function threeMagnonChannelLabel(
-  channel: ThreeMagnonBicoherenceResourceV2["detected_channels"][number],
-): string {
-  if (channel.channel_kind === "driven_harmonic_artifact") return "Drive harmonic rejected";
-  if (channel.channel_kind === "spontaneous_3ms_candidate" && channel.confirmed_3ms &&
-      channel.angular_momentum_conserved === true) return "Selection-rule candidate";
-  if (channel.channel_kind === "phase_coupled_candidate") return "Phase-coupled candidate";
-  return "Unverified candidate";
-}
+export { threeMagnonChannelLabel } from "@/shared/domain/analysis/threeMagnonChannels";
 
 type ModeProfileDescriptor = import("@/kernel/api/apiTypes").TextureResultManifestResourceV2["blocks"][number];
 type ModeProfileBlock = import("@/kernel/api/apiTypes").DecodedTextureBlockPayload;

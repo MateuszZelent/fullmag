@@ -33,7 +33,7 @@ const CORE_ANALYZE_MANIFESTS = [
   { id: "analysis.eigensolve" as const, label: "Eigensolve" },
   { id: "analysis.hysteresis" as const, label: "Hysteresis" },
   { id: "analysis.time-tables" as const, label: "Time & Tables" },
-  { id: "analysis.postprocess" as const, label: "Postprocess" },
+  { id: "analysis.fft-spectrum" as const, label: "FFT Spectrum" },
 ];
 
 describe("WorkspaceSideRail 3-zone / 2-zone contextual logic (Call D)", () => {
@@ -65,13 +65,13 @@ describe("WorkspaceSideRail 3-zone / 2-zone contextual logic (Call D)", () => {
     expect(zones.showAnalyzeAddPopover).toBe(false);
   });
 
-  it("swaps ONLY Left Rail Zone 2 to Mauve Analyze modules + (+) popover when Analyze is active", () => {
+  it("swaps ONLY Left Rail Zone 2 to EXACTLY 2 fixed Mauve Analyze icons (Analyze Tree & Add Analysis) when Analyze is active", () => {
     const zones = buildLeftRailZones({
       isAnalyze: true,
       sessionMode: "empty-session",
       explorerTabs: LIVE_EXPLORER_TABS,
       activeExplorerTab: "model",
-      leftDrawerView: "analyze-module",
+      leftDrawerView: "analyze-tree",
       activeAnalyzeModuleId: "analysis.dispersion",
       visibleAnalyzeManifests: CORE_ANALYZE_MANIFESTS,
       sessionErrorCount: 0,
@@ -82,19 +82,14 @@ describe("WorkspaceSideRail 3-zone / 2-zone contextual logic (Call D)", () => {
     expect(zones.zone1[0]?.disabled).toBe(true);
     expect(zones.zone1[0]?.disabledReason).toBeTruthy();
 
-    // Zone 2 swaps to Mauve ANALYZE_MODULE_REGISTRY manifests + (+) popover.
+    // Spec 36 §2: Zone 2 swaps to EXACTLY 2 fixed Mauve icons (never per-module icons or (+) popover).
     expect(zones.zone2.map((i) => i.id)).toEqual([
-      "analysis.runs",
-      "analysis.dispersion",
-      "analysis.resonance",
-      "analysis.eigensolve",
-      "analysis.hysteresis",
-      "analysis.time-tables",
-      "analysis.postprocess",
+      "analyze-tree",
+      "analyze-catalog",
     ]);
     expect(zones.zone2.every((i) => i.tone === "mauve")).toBe(true);
-    expect(zones.zone2.find((i) => i.id === "analysis.dispersion")?.active).toBe(true);
-    expect(zones.showAnalyzeAddPopover).toBe(true);
+    expect(zones.zone2.find((i) => i.id === "analyze-tree")?.active).toBe(true);
+    expect(zones.showAnalyzeAddPopover).toBe(false);
 
     // Zone 3 stays global across Live and Analyze.
     expect(zones.zone3.map((i) => i.id)).toEqual(["jobs", "diagnostics", "errors"]);
@@ -149,17 +144,18 @@ describe("WorkspaceSideRail 3-zone / 2-zone contextual logic (Call D)", () => {
     // Selection remains pinned in Zone 1 with dirty badge preserved!
     expect(analyzeRight.zone1[0]?.id).toBe("selection");
     expect(analyzeRight.zone1[0]?.dirtyCount).toBe(2);
-    // Zone 2 swaps to Mauve active plugin RightToolPanels[].
+    // Zone 2 swaps to Mauve unified Analyze Inspector + active plugin RightToolPanels[].
     expect(analyzeRight.zone2.map((i) => i.id)).toEqual([
+      "analyze-tool:__analyze-node-inspector__",
       "analyze-tool:ks",
       "analyze-tool:ifc",
       "analyze-tool:mode",
       "analyze-tool:export",
     ]);
     expect(analyzeRight.zone2.every((i) => i.tone === "mauve")).toBe(true);
-    expect(analyzeRight.zone2[1]?.active).toBe(true);
+    expect(analyzeRight.zone2[2]?.active).toBe(true);
 
-    // When Analyze 2D or 3D is visible, Right Rail Zone 2 prepends the shared 2D/3D Visualization tool
+    // When Analyze 2D or 3D is visible, Right Rail Zone 2 includes Analyze Inspector + shared 2D/3D Visualization tool
     const analyze2DRight = buildRightRailZones({
       isAnalyze: true,
       sessionMode: "standalone-folder",
@@ -174,8 +170,9 @@ describe("WorkspaceSideRail 3-zone / 2-zone contextual logic (Call D)", () => {
       activeDatasetKinds: [],
       spatialVisualMode: "2d",
     });
-    expect(analyze2DRight.zone2[0]?.label).toBe("2D Visualization");
-    expect(analyze2DRight.zone2[0]?.active).toBe(true);
+    expect(analyze2DRight.zone2[0]?.label).toBe("Analyze Inspector");
+    expect(analyze2DRight.zone2[1]?.label).toBe("2D Visualization");
+    expect(analyze2DRight.zone2[1]?.active).toBe(true);
 
     const analyze3DRight = buildRightRailZones({
       isAnalyze: true,
@@ -191,8 +188,9 @@ describe("WorkspaceSideRail 3-zone / 2-zone contextual logic (Call D)", () => {
       activeDatasetKinds: [],
       spatialVisualMode: "3d",
     });
-    expect(analyze3DRight.zone2[0]?.label).toBe("3D Visualization");
-    expect(analyze3DRight.zone2[0]?.active).toBe(true);
+    expect(analyze3DRight.zone2[0]?.label).toBe("Analyze Inspector");
+    expect(analyze3DRight.zone2[1]?.label).toBe("3D Visualization");
+    expect(analyze3DRight.zone2[1]?.active).toBe(true);
   });
 
   it("supports vertical toolbar roving focus wrap-around (ArrowDown/ArrowUp/Home/End)", () => {
@@ -330,7 +328,7 @@ describe("Unified WorkspaceShell session mode & static shell/inspector contracts
 
     const registry = readSrc("modules/registry.ts");
     expect(registry).not.toContain("resultsNavigatorManifest");
-    expect(registry).toContain("OPTIONAL_ANALYZE_MANIFESTS");
+    expect(registry).not.toContain("OPTIONAL_ANALYZE_MANIFESTS");
 
     const viewportTabsCss = readSrc("design/styles/viewport-tabs.css");
     expect(viewportTabsCss).not.toContain('[data-state="active"]');

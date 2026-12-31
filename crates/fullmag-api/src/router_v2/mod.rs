@@ -551,9 +551,14 @@ fn build_sessionless_analysis_routes() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_sessionless_hysteresis_supervisor_log),
         )
         .route(
+            "/v2/analysis/runs/:run_id/mfm-lift-scans/:scan_id",
+            get(handlers::analysis::get_sessionless_mfm_lift_scan),
+        )
+        .route(
             "/v2/analysis/persistence/sidecar",
             get(handlers::analysis::get_analysis_sidecar)
-                .put(handlers::analysis::put_analysis_sidecar),
+                .put(handlers::analysis::put_analysis_sidecar)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
 }
 
@@ -1610,6 +1615,32 @@ fn build_visualization_and_workspace_routes() -> Router<Arc<AppState>> {
         .route(
             "/v2/workspace/material-library/versions/:family/:version",
             patch(handlers::material_library::patch_version),
+        )
+        .route(
+            "/v2/workspace/analytical-models",
+            get(handlers::analytical_models::list_analytical_models)
+                .post(handlers::analytical_models::create_analytical_model),
+        )
+        .route(
+            "/v2/workspace/analytical-models/:id",
+            axum::routing::put(handlers::analytical_models::update_analytical_model)
+                .delete(handlers::analytical_models::delete_analytical_model),
+        )
+        .route(
+            "/v2/analysis/analytical-models/inspect-record",
+            post(handlers::analytical_models::inspect_saved_analytical_model_record),
+        )
+        .route(
+            "/v2/analysis/analytical-models/:model_id/evaluate",
+            post(handlers::analytical_models::evaluate_analytical_model),
+        )
+        .route(
+            "/v2/analysis/analytical-models/:model_id/fit",
+            post(handlers::analytical_models::fit_analytical_model),
+        )
+        .route(
+            "/v2/analysis/analytical-models/:model_id/validate",
+            post(handlers::analytical_models::validate_analytical_model),
         )
         .route(
             "/v2/workspace/archived-results",

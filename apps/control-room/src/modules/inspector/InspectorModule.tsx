@@ -16,8 +16,12 @@ import { PanelRightClose } from "lucide-react";
 
 import {
   ANALYZE_MODULE_REGISTRY,
+  ANALYZE_NODE_INSPECTOR_TOOL_ID,
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
   buildDerivedDatasetOwnerKey,
+  selectActiveInstance,
+  spectrumViewInput,
+  useAnalyzeWorkspaceSelector,
   useAnalysisContextSelector,
   useDerivedDatasetRegistry,
   type AnalyzeModuleId,
@@ -75,6 +79,7 @@ import {
   publishInspectorTabs,
 } from "./InspectorTabState";
 import { LiveChartsStudioInspector } from "./inspectors/visualizations/LiveChartsStudioInspector";
+import { AnalyzeStudioInspector } from "./inspectors/results/analyze-studio/AnalyzeStudioInspector";
 import {
   InspectorHostProvider,
   type InspectorHostBreadcrumbSelection,
@@ -466,6 +471,14 @@ export function AnalyzeRightToolOutlet() {
     );
   }, [activeSource, datasetKinds, loadedPlugin]);
 
+  const linkedSpectrum = useAnalyzeWorkspaceSelector(
+    (state) => Boolean(spectrumViewInput(selectActiveInstance(state))),
+    { store: kernel.analyzeWorkspace },
+  );
+  const showingNodeInspector =
+    linkedSpectrum || activeToolId === ANALYZE_NODE_INSPECTOR_TOOL_ID ||
+    (activeToolId === null && spatialVisualMode === null);
+
   const showingSpatialInspector =
     spatialVisualMode !== null &&
     (activeToolId === ANALYZE_SPATIAL_INSPECTOR_TOOL_ID || activeToolId === null);
@@ -480,21 +493,29 @@ export function AnalyzeRightToolOutlet() {
   return (
     <section
       aria-label={
-        showingSpatialInspector
-          ? `${spatialVisualMode === "3d" ? "3D" : "2D"} Visualization Analyze tool`
-          : activePanel
-            ? `${activePanel.label} Analyze tool`
-            : "Analyze tool inspector"
+        showingNodeInspector
+          ? "Analyze Studio Inspector"
+          : showingSpatialInspector
+            ? `${spatialVisualMode === "3d" ? "3D" : "2D"} Visualization Analyze tool`
+            : activePanel
+              ? `${activePanel.label} Analyze tool`
+              : "Analyze tool inspector"
       }
       className="fm-inspector-view fm-analyze-left-drawer"
       data-analyze-module-id={activeModuleId}
       data-analyze-right-tool-id={
-        showingSpatialInspector
-          ? ANALYZE_SPATIAL_INSPECTOR_TOOL_ID
-          : (activePanel?.id ?? "none")
+        showingNodeInspector
+          ? ANALYZE_NODE_INSPECTOR_TOOL_ID
+          : showingSpatialInspector
+            ? ANALYZE_SPATIAL_INSPECTOR_TOOL_ID
+            : (activePanel?.id ?? "none")
       }
     >
-      {showingSpatialInspector && spatialVisualMode ? (
+      {showingNodeInspector ? (
+        <AnalyzeRightToolBoundary panelKey="analyze-studio-node-inspector">
+          <AnalyzeStudioInspector workspaceStore={kernel.analyzeWorkspace} />
+        </AnalyzeRightToolBoundary>
+      ) : showingSpatialInspector && spatialVisualMode ? (
         <AnalyzeRightToolBoundary
           panelKey={`${activeModuleId}:${ANALYZE_SPATIAL_INSPECTOR_TOOL_ID}:${spatialVisualMode}`}
         >

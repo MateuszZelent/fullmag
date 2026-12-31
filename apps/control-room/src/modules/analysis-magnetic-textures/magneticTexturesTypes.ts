@@ -280,6 +280,7 @@ export interface MagneticTexturesModuleState {
   readonly spatialResultId: string | null;
   readonly spatialResultRevision: string | null;
   readonly reportResults: readonly {readonly id:string; readonly operation:string; readonly complete:boolean;
+    readonly resultCacheKey?:string | null; readonly datasetRevision?:string | null;
     readonly modeIds:readonly string[]; readonly populationWindow?:TexturePopulationWindow | null}[];
   readonly activeDomain: MagneticTexturesDomainId;
   readonly coreSubView: CoreSubViewId;

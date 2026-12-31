@@ -66,6 +66,12 @@ jobs:
       - name: Verify MicroLab shared runner geometry validation
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::remote_engine::shared::frozen::tests::woodpile_dimensions_are_not_shell_commands -- --exact
 
+      - name: Verify pinned CPU MPI solve and status contracts
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::tests::only_explicit_cpu_mpi_status_not_found_gets_reservation_code -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::solve::tests::validates_solve_and_status_identity_and_result -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::queue::cpu_mpi::solve::tests::rejects_invalid_models_and_unknown_fields -- --exact
+
       - name: Verify MicroLab saved login and explicit removal across local instances
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::microlab::tests::saved_profile_rejects_temporary_and_implicit_login_before_authentication -- --exact
@@ -485,6 +491,10 @@ jobs:
           # The folder discovery check measures a 150 ms endpoint budget.
           # Keep concurrent fixture setup and router construction out of that interval.
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::sessionless_data::tests:: -- --test-threads=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::trajectory_postprocessing::tests::stage_domain_metadata_shadows_root_even_when_unreadable_or_unsupported -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::trajectory_postprocessing::tests::dispersion_y_only_recovers_the_signed_fft_bin -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::trajectory_postprocessing::tests::selected_wavevector_separates_counterpropagating_modes_before_thickness_average -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::trajectory_postprocessing::tests::single_k_projection_preserves_the_mask_and_rejects_bad_selection -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::fields::tests::eigen_mode_metadata_returns_404_for_spectrum_only_mode_and_500_for_orphaned_payload -- --exact
 
       - name: Run shared accepted-inspection read contracts
@@ -617,7 +627,9 @@ jobs:
       - name: Run desktop script publication and close contracts
         run: |
           cargo test --locked -p fullmag-api --bin fullmag-api live_publisher_epoch_tests:: --no-fail-fast
-          cargo test --locked -p fullmag-runtime-control --lib -- desktop_release_disables_bytecode_for_probe_and_helper command_carries_utf8_flags packaged_probe_allows_a_slow_start_without_trying_host_python packaged_command_is_isolated_and_rejects_changed_configuration
+          # Both interpreter probes write and execute temporary scripts. A
+          # concurrent fork can inherit the other writer until exec (ETXTBSY).
+          cargo test --locked -p fullmag-runtime-control --lib -- --test-threads=1 desktop_release_disables_bytecode_for_probe_and_helper command_carries_utf8_flags packaged_probe_allows_a_slow_start_without_trying_host_python packaged_command_is_isolated_and_rejects_changed_configuration
           cargo test --locked -p fullmag-cli --bin fullmag -- script_mode_ terminal_publication::tests mark_closed_drops_provider_and_mutable_caches_but_retains_terminal_observations
 
       - name: Run native container recovery capability CLI contracts

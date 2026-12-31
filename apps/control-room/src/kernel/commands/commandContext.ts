@@ -13,6 +13,7 @@ export function createCommandContext(
   return {
     api: kernel.api,
     analysisContext: patch.analysisContext ?? kernel.analysisContext,
+    analyzeWorkspace: patch.analyzeWorkspace ?? kernel.analyzeWorkspace,
     derivedDatasets: patch.derivedDatasets ?? kernel.derivedDatasets,
     analysisFieldOverlay: kernel.analysisFieldOverlay,
     authoringHistory: kernel.authoringHistory,

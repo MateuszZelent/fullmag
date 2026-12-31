@@ -219,3 +219,32 @@ def test_requested_lattice_coordinates_are_rendered(tmp_path: Path):
         "summary": {"positions_m": [[0., 1e-9], [1e-9, 2e-9]], "coordination_numbers": [1, 1]},
     })
     assert result["data_render_count"] == 1
+
+def test_bound_provenance_is_written_to_notes_and_mismatches_are_rejected(tmp_path: Path):
+    result = _result()
+    manifest = result["manifest"]
+    manifest["cache_key"] = "a" * 64
+    manifest["source"].update(run_id="run-1", stage_id="stage-1", dataset_revision="rev-3")
+    manifest["provenance"] = {
+        "requested_execution": {"backend": "auto"},
+        "resolved_execution": {"backend": "fdm"},
+        "requested_analysis_device": "auto", "resolved_analysis_device": "cpu",
+    }
+    binding = {
+        "result_id": manifest["result_id"], "result_cache_key": manifest["cache_key"],
+        **{key: manifest["source"].get(key) for key in ("source_id", "run_id", "stage_id", "dataset_revision")},
+        **manifest["provenance"],
+    }
+    path = tmp_path / "bound.pptx"
+    export_texture_report({**result, "output_path": str(path), "provenance_binding": binding})
+    with zipfile.ZipFile(path) as deck:
+        notes = deck.read("ppt/notesSlides/notesSlide1.xml").decode()
+    for value in ("run-1", "stage-1", "rev-3", "requested_execution",
+                  "resolved_execution", "requested_analysis_device", "resolved_analysis_device", "a" * 64):
+        assert value in notes
+    for key in binding:
+        bad_path = tmp_path / ("bad-" + key + ".pptx")
+        with pytest.raises(ValueError, match="provenance"):
+            export_texture_report({**result, "output_path": str(bad_path),
+                                   "provenance_binding": {**binding, key: "wrong"}})
+        assert not bad_path.exists()

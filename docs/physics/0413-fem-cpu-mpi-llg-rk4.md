@@ -85,6 +85,10 @@ uses the shared `LLG-TD-ATTEMPT-V1` decision with order estimate four.
 | $a_{\rm tol}$ | Absolute tolerance | $1$ |
 | $r_{\rm tol}$ | Relative tolerance | $1$ |
 | $\widetilde{\mathbf m}_{n+1}$ | Unprojected high-order candidate | $1$ |
+| $\overline{\mathbf m}$ | Volume-weighted mean reduced magnetization | $1$ |
+| $w_j$ | Lumped magnetic volume at an owned true DOF | $\mathrm{m^3}$ |
+| $\mathbf m_j$ | Reduced magnetization at a true DOF | $1$ |
+| $j$ | Magnetic true-DOF index | $1$ |
 
 (assumptions-and-validity)=
 ## Assumptions and validity
@@ -175,6 +179,31 @@ An accepted attempt refreshes endpoint fields before publishing the state
 and updating the controller history. The caller owns retry limits and
 physical event boundaries. No FSAL derivative is retained across calls.
 
+### Reserved CPU qualification driver
+
+The internal driver constructs a Cartesian Tet4/P1 box with a rectangular
+magnet centered in a shell one cell thick on every side. The exterior potential
+has homogeneous Dirichlet conditions. The initial magnetization is uniform,
+the external field is constant, and precession is enabled. Exchange and
+optional demagnetization are evaluated at every RK stage using the distributed
+operators. Each accepted endpoint supplies the global energies and maxima.
+The volume mean is computed using only owned magnetic true DOFs, so shared
+vertices are counted once.
+
+```{math}
+:label: eq-fem-cpu-mpi-llg-volume-mean
+
+\overline{\mathbf m} = \frac{\sum_j w_j \mathbf m_j}{\sum_j w_j}
+```
+
+The driver partitions magnetic cells in deterministic x slabs when the rank
+count permits, and subdivides transverse planes when needed. Air cells follow
+the nearest magnetic slab. Final magnetic vertices carry x-fastest IDs in the
+original $(n_x+1)\times(n_y+1)\times(n_z+1)$ grid, excluding air-only
+vertices. The fixed-step timing covers the step loop and global metrics.
+This finite-airbox experiment is an internal qualification case. It does not
+establish open-boundary accuracy or production dispatch support.
+
 (implementation-mapping)=
 ## Implementation mapping
 
@@ -224,3 +253,4 @@ Multi-host execution and production trajectory qualification remain separate gat
 | backends/fem/cpu/mfem/distributed/llg.cpp | prepare | Validate operators collectively | Internal source |
 | backends/fem/cpu/mfem/distributed/llg.cpp | rk45 | Collective embedded attempt and atomic endpoint publication | Internal source |
 | backends/fem/tests/mpi_adaptive.cpp | run_adaptive_contract | Acceptance, retry and failure contracts | Qualification test |
+| native/mpi/solve_fem.cpp | solve_fem | Construct the reserved CPU qualification mesh and advance RK4 | Internal source; runtime qualification pending |

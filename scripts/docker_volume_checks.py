@@ -753,6 +753,70 @@ VISUALIZATION_COMMANDS = (
 )
 
 
+ANALYZE_FILES = (
+    'src/shared/domain/analysis/threeMagnonChannels.ts',
+    'src/modules/analysis-topological-modes/components/TopologicalModesWorkspace.tsx',
+    'src/modules/analysis-topological-modes/topologicalModesInstanceModel.ts',
+    'src/modules/analysis-topological-modes/topologicalModesInstanceModel.test.ts',
+    'src/modules/inspector/inspectorArchitectureGuard.test.ts',
+    'src/modules/analysis-report-export/reportExportInstanceModel.ts',
+    'src/modules/analysis-report-export/reportExportInstanceModel.test.ts',
+    'src/shared/domain/analysis/magneticTextureInstances.ts',
+    'src/shared/domain/analysis/magneticTextureInstances.test.ts',
+    'src/kernel/api/ControlRoomApi.ts',
+    'src/kernel/api/apiTypes.ts',
+    'src/kernel/resources/textureResources.test.ts',
+    'src/modules/analysis-fft/fftSpectrum.test.tsx',
+    'src/modules/analysis-fft/fftSpectrumWorkspace.tsx',
+    'src/modules/analysis-plots/components/AnalyzeStudioHost.explorer.test.tsx',
+    'src/modules/analysis-plots/components/AnalyzeStudioHost.tsx',
+    'src/modules/analysis-plots/components/workspace/AnalyzeCatalogPanel.tsx',
+    'src/modules/analysis-plots/components/workspace/AnalyzeCenterFallbackStage.test.tsx',
+    'src/modules/analysis-plots/components/workspace/AnalyzeCenterFallbackStage.tsx',
+    'src/modules/analysis-plots/components/workspace/AnalyzeTreePanel.tsx',
+    'src/modules/analysis-plots/components/workspace/SignalSetupDialog.tsx',
+    'src/modules/analysis-plots/components/workspace/SolverResultStageWorkspace.tsx',
+    'src/modules/analysis-plots/components/workspace/catalogSpectrumInputs.test.ts',
+    'src/modules/analysis-space-time-fft/components/SpaceTimeFftWorkspace.tsx',
+    'src/modules/analysis-space-time-fft/components/SpaceTimeSpectrum.test.tsx',
+    'src/modules/analysis-space-time-fft/computeSpaceTimeInstance.test.ts',
+    'src/modules/analysis-space-time-fft/computeSpaceTimeInstance.ts',
+    'src/modules/analysis-space-time-fft/spaceTimeFftModel.test.ts',
+    'src/modules/analysis-space-time-fft/spaceTimeFftModel.ts',
+    'src/modules/analysis-stft/components/StftWorkspace.tsx',
+    'src/modules/analysis-stft/stftModel.test.ts',
+    'src/modules/explorer/builders/resultsExplorerNodes.test.ts',
+    'src/modules/explorer/builders/resultsExplorerNodes.ts',
+    'src/modules/inspector/inspectors/results/analyze-studio/AnalyzeInstanceInspector.copy.test.tsx',
+    'src/modules/inspector/inspectors/results/analyze-studio/AnalyzeInstanceInspectorSpec.tsx',
+    'src/modules/inspector/inspectors/results/analyze-studio/AnalyzeStudioInspector.test.tsx',
+    'src/modules/inspector/inspectors/results/analyze-studio/AnalyzeStudioInspector.tsx',
+    'src/modules/inspector/inspectors/results/analyze-studio/analyzeStudioInspectorHelpers.ts',
+    'src/shared/analysis/AnalysisTargetScopeSection.test.tsx',
+    'src/shared/analysis/AnalysisTargetScopeSection.tsx',
+    'src/shared/analysis/ModeSetupButton.tsx',
+    'src/shared/analysis/ParentSpectrumWorkspace.test.tsx',
+    'src/shared/analysis/SignalRecordingField.tsx',
+    'src/shared/analysis/SignalSettingsFields.tsx',
+    'src/shared/analysis/SpaceTimeSpectrum.tsx',
+    'src/shared/analysis/fftFieldOutput.ts',
+    'src/shared/analysis/spaceTimeSpectrumMap.ts',
+    'src/shared/domain/analysis/fftSpectrumModel.ts',
+    'src/shared/domain/analysis/signalRecording.test.ts',
+    'src/shared/domain/analysis/signalRecording.ts',
+    'src/shared/domain/analysis/signalSettings.ts',
+    'src/shared/domain/analysis/stage2SignalPipeline.test.ts',
+    'src/shared/domain/analysis/stage2SignalPipeline.ts',
+)
+ANALYZE_COMMANDS = (
+    *FRONTEND_COMMANDS[:2],
+    ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
+                *(file for file in ANALYZE_FILES if '.test.' in file), '--pool=threads', '--maxWorkers=1')),
+    ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint', *ANALYZE_FILES, '--max-warnings=0')),
+    ('architecture', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:architecture-hygiene')),
+    ('api-hygiene', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:api-hygiene')),
+)
+
 TELEMETRY_FILES = (
     'src/modules/footer/FooterTelemetry.tsx',
     'src/modules/footer/FooterTelemetry.test.ts',
@@ -999,6 +1063,7 @@ MATERIAL_FULL_COMMANDS = (
 
 
 MICROLAB_PROFILE_TESTS = (
+    'src/kernel/resources/microLabQueue.test.ts',
     'src/modules/start/sections/MicroLabCpuMpi.test.tsx',
     'src/kernel/api/ControlRoomApi.microLab.test.ts',
     'src/kernel/remote/microLabModule.test.ts',
@@ -1007,6 +1072,8 @@ MICROLAB_PROFILE_TESTS = (
     'src/modules/start/sections/MicroLabSection.test.tsx',
 )
 MICROLAB_PROFILE_FILES = (
+    'src/kernel/resources/microLabCpuMpiSolve.ts',
+    'src/modules/start/sections/MicroLabCpuMpiSolve.tsx',
     'src/kernel/resources/microLabQueue.ts',
     'src/modules/start/sections/MicroLabCpuMpi.tsx',
     'src/kernel/api/ControlRoomApi.ts',
@@ -1091,7 +1158,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                     *texture_history_tests, *texture_overlay_tests, '--pool=threads', '--maxWorkers=1')),
         ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint',
                     *(name for name in texture_files if not name.endswith('.json')), '--max-warnings=0')))
-    if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
+    if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
         raise BuildControlError('Unknown frontend verification scope')
     source_files, commands = {
         'frontend-woodpile': (WOODPILE_FILES, WOODPILE_COMMANDS),
@@ -1109,6 +1176,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         'frontend-camera': (CAMERA_FILES, CAMERA_COMMANDS),
         'frontend-visualization': (VISUALIZATION_FILES, VISUALIZATION_COMMANDS),
         'frontend-telemetry': (TELEMETRY_FILES, TELEMETRY_COMMANDS),
+        'frontend-analyze': (ANALYZE_FILES, ANALYZE_COMMANDS),
         'frontend-telemetry-source': (TELEMETRY_FILES, TELEMETRY_SOURCE_COMMANDS),
         'frontend-performance-source': (PERFORMANCE_FILES, PERFORMANCE_SOURCE_COMMANDS),
         'frontend-performance': (PERFORMANCE_TEST_FILES, PERFORMANCE_COMMANDS),
@@ -1125,7 +1193,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         receipt.update(runtime_qualification='NOT VERIFIED',
                        qualification='source-only; no API or runtime commands or proof')
     root = f'verification/{scope}-checks'
-    if scope in ('frontend-woodpile', 'frontend-stl', 'frontend-bdmm', 'frontend-magnetic-textures', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile'):
+    if scope in ('frontend-woodpile', 'frontend-stl', 'frontend-bdmm', 'frontend-magnetic-textures', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-analyze'):
         # Keep every failed/passed attempt and its logs; retries must not
         # overwrite the evidence they are intended to explain.
         import uuid
@@ -1270,7 +1338,7 @@ def main():
     parser.add_argument('--offline', action='store_true', help='Run interpreted checks in a private group helper when backend is stopped')
     parser.add_argument('--initial-attempt', help='Pinned pre-service development attempt for offline checks')
     parser.add_argument('--modules', nargs='+', help='Explicit unittest modules (offline mode only)')
-    parser.add_argument('--scope', choices=(*woodpile_backend_checks, FEM_LAGRANGE_CPU_SCOPE, 'frontend-woodpile', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'), default='all')
+    parser.add_argument('--scope', choices=(*woodpile_backend_checks, FEM_LAGRANGE_CPU_SCOPE, 'frontend-woodpile', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'), default='all')
     args = parser.parse_args()
     if args.initial_attempt is not None and not args.offline:
         raise BuildControlError('--initial-attempt requires --offline')
@@ -1292,10 +1360,10 @@ def main():
     helper = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper)
     control.prepare()
-    if args.scope in (*woodpile_backend_checks, FEM_LAGRANGE_CPU_SCOPE, 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
+    if args.scope in (*woodpile_backend_checks, FEM_LAGRANGE_CPU_SCOPE, 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'analyze-model-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'magnetic-textures-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
         from docker_authoring_contract_checks import run
         return run(control, selected, identity, scope=args.scope)
-    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
+    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-analyze', 'frontend-performance-source', 'frontend-performance'):
         return frontend_import_checks(control, selected, identity, scope=args.scope)
     if args.initial_attempt is not None:
         return _offline_checks(control, selected, None, args.modules, initial_attempt=args.initial_attempt)

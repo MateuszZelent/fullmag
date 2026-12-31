@@ -60,7 +60,10 @@ import { useAnalysisFieldOverlay } from "@/kernel/visualization/AnalysisFieldOve
 import {
   ANALYZE_MODULE_REGISTRY,
   ANALYZE_VIEWPORT_MODULE_ID,
+  selectActiveInstance,
+  spectrumViewInput,
   useAnalysisContextSelector,
+  useAnalyzeWorkspaceSelector,
 } from "@/kernel/analysis";
 import {
   EMPTY_OBJECT_VISUALIZATION_SNAPSHOT,
@@ -458,15 +461,19 @@ export default function RibbonModule({ kernel }: ModuleProps) {
     () => ANALYZE_MODULE_REGISTRY.getLoadedPlugin(activeAnalyzeModuleId) ?? null,
     () => null,
   );
+  const linkedSpectrum = useAnalyzeWorkspaceSelector(
+    (state) => Boolean(spectrumViewInput(selectActiveInstance(state))),
+    { store: kernel.analyzeWorkspace },
+  );
   const activeAnalyzeModule = useMemo(() => {
     if (!isAnalyzeViewportActive) return null;
     const manifest = ANALYZE_MODULE_REGISTRY.getManifest(activeAnalyzeModuleId);
     return {
       id: activeAnalyzeModuleId,
       label: loadedAnalyzePlugin?.label ?? manifest?.label ?? activeAnalyzeModuleId,
-      commands: loadedAnalyzePlugin?.commands ?? [],
+      commands: linkedSpectrum ? [] : loadedAnalyzePlugin?.commands ?? [],
     };
-  }, [activeAnalyzeModuleId, isAnalyzeViewportActive, loadedAnalyzePlugin]);
+  }, [activeAnalyzeModuleId, isAnalyzeViewportActive, linkedSpectrum, loadedAnalyzePlugin]);
 
   // Contextual tab of the active Analyze module or selected Results node.
   // In the default live-session Analyze Runs workbench (`activeSource === null`),

@@ -911,6 +911,10 @@ pub struct TopologicalPptxExportRequestV2 {
     pub result_id: Option<String>,
     #[serde(default)]
     pub source: Option<TextureJobSourceSpecV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_result_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_dataset_revision: Option<String>,
     pub output_filename: String,
     #[serde(default)]
     pub output_dir: Option<String>,
@@ -928,6 +932,25 @@ pub struct TopologicalPptxExportRequestV2 {
     pub ui_capture_attachments: Vec<PptxUiCaptureAttachmentV2>,
     #[serde(default)]
     pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TopologicalPptxProvenanceBindingV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_cache_key: Option<String>,
+    pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_revision: Option<String>,
+    pub requested_execution: TextureExecutionLaneProvenanceV2,
+    pub resolved_execution: TextureExecutionLaneProvenanceV2,
+    pub requested_analysis_device: TextureAnalysisDeviceV2,
+    pub resolved_analysis_device: TextureAnalysisDeviceV2,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -951,6 +974,8 @@ pub struct TopologicalPptxExportReceiptV2 {
     pub verified_zip_integrity: bool,
     pub theme: PptxReportThemeV2,
     pub plot_provenance_summary: PlotProvenanceSummaryV2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_binding: Option<TopologicalPptxProvenanceBindingV2>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }

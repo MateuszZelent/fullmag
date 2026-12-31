@@ -1480,6 +1480,24 @@ pub(crate) fn dir_has_direct_result_artifacts(dir: &Path) -> bool {
             }
         }
     }
+    for mfm_root in [
+        dir.join("analysis").join("mfm_lift_scans"),
+        dir.join("mfm_lift_scans"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&mfm_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
     if dir.join("fullmag-study-manifest.v1.json").is_file() {
         return true;
     }

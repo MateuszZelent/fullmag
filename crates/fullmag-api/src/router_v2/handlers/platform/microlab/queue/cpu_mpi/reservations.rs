@@ -46,13 +46,13 @@ pub(in super::super) fn valid_id(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
 }
 
-fn valid_attempt(s: &str) -> bool {
+pub(super) fn valid_attempt(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
 }
 
-fn valid_job(job: &Option<String>) -> bool {
+pub(super) fn valid_job(job: &Option<String>) -> bool {
     job.as_deref().is_none_or(|s| {
         (1..=19).contains(&s.len()) && !s.starts_with('0') && s.bytes().all(|c| c.is_ascii_digit())
     })

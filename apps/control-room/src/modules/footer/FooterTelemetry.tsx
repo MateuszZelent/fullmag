@@ -539,7 +539,8 @@ function FrequencyDomainProgressStrip({
         ? `${progress.modesLabel.replace(/ requested$/, "")} modes requested`
         : `${progress.modesLabel} modes`
     : null;
-  const chips = [
+  // A single-point sweep reports the same current frequency and range.
+  const chips = Array.from(new Set([
     progress.solutionLabel ?? progress.pointLabel,
     progress.subwindowLabel && progress.subwindowLabel !== progress.pointLabel
       ? progress.subwindowLabel
@@ -549,7 +550,7 @@ function FrequencyDomainProgressStrip({
       ? progress.frequencyLabel
       : null,
     progress.modeLabel ?? progress.rangeLabel,
-  ].filter((l): l is string => Boolean(l));
+  ].filter((label): label is string => Boolean(label))));
   const ariaValueText =
     progress.percent === null
       ? `${progress.phaseLabel ?? progress.title} (${progress.percentLabel})`

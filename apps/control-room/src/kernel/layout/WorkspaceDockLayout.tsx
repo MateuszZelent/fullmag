@@ -244,7 +244,7 @@ export function WorkspaceDockLayout() {
   );
   const isAnalyze = isAnalyzeViewportModule(activeViewportId);
   const isLiveCharts = isLiveChartsViewportModule(activeViewportId);
-  const showAnalyzeLeftPanel = isAnalyze && leftDrawerView === "analyze-module";
+  const showAnalyzeLeftPanel = isAnalyze && leftDrawerView !== "explorer";
   const showLiveChartsLeftPanel =
     isLiveCharts && liveChartsLeftDrawerMode === "live-charts";
   const surfaceTone = workspaceSurfaceForViewportModule(activeViewportId);

@@ -96,7 +96,7 @@ export function buildFooterTelemetryModel(
     const frequencyDomainProgress = buildFrequencyDomainProgress({
       responseProgress,
       responseSweep,
-      solverStageKind: solverStatus?.stage_kind ?? eigensolveStage.kind,
+      solverStageKind: eigensolveStage.kind,
       stageExecution,
       stageRecord: eigensolveStage.record,
     });
@@ -779,7 +779,9 @@ function buildEigensolveTelemetry(
   nowMs: number | null,
   resolvedDevice: string | null = null,
 ) {
-  const { record } = stage;
+  const record = isFrequencyResponseStageKind(stage.kind) && isTerminalFooterSolverState(stage.record.status)
+    ? { ...stage.record, progress_label: null, progress_detail: null, progress_percent: null }
+    : stage.record;
   const state = record.status;
   const label = state.charAt(0).toUpperCase() + state.slice(1);
   const reason = record.state_transition_reason ?? record.reason ?? null;
@@ -1061,6 +1063,9 @@ function buildFrequencyDomainProgress({
     null;
   const stageIsFrequencyResponse = isFrequencyResponseStageKind(stageKind);
   const stageIsEigenmodes = isEigenmodesStageKind(stageKind);
+  if (stageIsFrequencyResponse && activeStage && isTerminalFooterSolverState(activeStage.status)) {
+    return terminalSweepProgress(activeStage, stageExecution, responseSweep);
+  }
   const responseHasProgress =
     responseProgress &&
     (responseProgress.total_frequency_points > 0 ||
@@ -1227,6 +1232,78 @@ function buildFrequencyDomainProgress({
         ? "Demag frequency sweep"
         : "Frequency response",
   };
+}
+
+// A stage can finish before the progress resource refreshes. The latter
+// carries no run or stage identity, so only use the published sweep here.
+function terminalSweepProgress(
+  stage: StageExecutionResource["stages"][number],
+  execution: StageExecutionResource | null | undefined,
+  sweep: unknown,
+): FooterFrequencyDomainProgress {
+  const state = stage.status;
+  const complete = state === "completed";
+  const published = complete ? completedSweepPoints(sweep, execution, stage.stage_id) : null;
+  const count = published?.frequencies_hz.length;
+  const rangeLabel = frequencyRangeLabel(published);
+  const frequencyLabel = published && count === 1
+    ? formatFrequencyGHz(published.frequencies_hz[0])
+    : null;
+  const pointLabel = count
+    ? `point ${count}/${count}`
+    : complete ? null : interruptedPointCount(stage.progress_detail);
+  const solutionLabel = frequencyProgressSolutionLabel(pointLabel);
+  const label = complete ? "Completed" : state === "cancelled" ? "Cancelled" : "Failed";
+  return {
+    detail: [label, solutionLabel ?? pointLabel, rangeLabel].filter(Boolean).join(" · "),
+    frequencyLabel,
+    modeLabel: null,
+    percent: complete ? 100 : null,
+    percentLabel: complete ? "100%" : label,
+    phaseLabel: null,
+    pointLabel,
+    rangeLabel,
+    residualLabel: null,
+    solutionLabel,
+    solveLabel: null,
+    solverLabel: null,
+    state,
+    title: "Frequency response",
+  };
+}
+
+function interruptedPointCount(detail: string | null | undefined): string | null {
+  // The live point index is an attempt, not a count of successful solves.
+  const total = Number(detail?.match(/frequency point\s+\d+\/(\d+)/i)?.[1]);
+  const done = Number(detail?.match(/\bcompleted=(\d+)\b/i)?.[1]);
+  return Number.isSafeInteger(done) && Number.isSafeInteger(total) && done < total
+    ? `${done}/${total} completed`
+    : null;
+}
+
+function completedSweepPoints(
+  sweep: unknown,
+  execution: StageExecutionResource | null | undefined,
+  stageId: string | null | undefined,
+) {
+  const resource = asRecord(sweep);
+  if (!execution?.run_id || !execution.session_id || !stageId ||
+      resource?.status !== "ready" || resource.session_id !== execution.session_id ||
+      resource.run_id !== execution.run_id || resource.stage_id !== stageId) {
+    return null;
+  }
+  const payload = asRecord(resource.payload);
+  if (payload?.complete !== true || !Array.isArray(payload.points) ||
+      !payload.points.length || payload.point_count !== payload.points.length) {
+    return null;
+  }
+  const frequencies: number[] = [];
+  for (const point of payload.points) {
+    const hz = asRecord(point)?.frequency_hz;
+    if (typeof hz !== "number" || !Number.isFinite(hz)) return null;
+    frequencies.push(hz);
+  }
+  return { frequencies_hz: frequencies };
 }
 
 export function activeStageRecord(

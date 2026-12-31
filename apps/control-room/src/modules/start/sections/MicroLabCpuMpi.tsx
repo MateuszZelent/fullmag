@@ -14,6 +14,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { safeRandomUuid } from "@/shared/utils/safeRandomUuid";
 
 import type { Catalog } from "./microLabActivity";
+import {
+  hasPendingSolve, MicroLabCpuMpiSolve, MicroLabCpuMpiSolveHistory, solveHistory, type SolveSelection, type SolveTarget,
+} from "./MicroLabCpuMpiSolve";
 
 type Props = { catalog: Catalog; queue: MicroLabQueue; user: number };
 type Receipt = Awaited<ReturnType<MicroLabQueue["cpuMpiReservation"]>>;
@@ -36,12 +39,12 @@ export function MicroLabCpuMpi(props: Props) {
           <Network aria-hidden="true" size={14} /> CPU nodes
         </Button>
       </DialogTrigger>
-      <DialogContent className="fm-home-dialog fm-ml-launch-sheet">
+      <DialogContent className="fm-home-dialog fm-ml-launch-sheet fm-ml-reserve">
         <DialogHeader className="fm-ml-launch-sheet__head">
           <DialogTitle>Reserve CPU nodes</DialogTitle>
           <DialogDescription>
             This reservation uses your PCSS quota until you release it or time runs out.
-            This reserves nodes only. Distributed Solve is unavailable.
+            Reserve nodes first, then select a confirmed worker to run a CPU MPI solve when available.
           </DialogDescription>
           <DialogClose asChild><Button className="fm-ml-launch-close" type="button" size="sm" variant="ghost">Close</Button></DialogClose>
         </DialogHeader>
@@ -57,7 +60,14 @@ function lastId(key: string) {
 
 function reservationError(operation: CpuMpiCommand["operation"], cause: unknown) {
   return operation === "status_cpu_mpi" && cause instanceof ControlRoomApiError
-    && cause.status === 404 && cause.code === "microlab_queue_error" ? "missing" : "unconfirmed";
+    && cause.status === 404 && cause.code === "microlab_mpi_reservation_not_found" ? "missing" : "unconfirmed";
+}
+
+function solveTarget(requestId: string, row: Receipt["reservations"][number]): SolveTarget | undefined {
+  if (row.status !== "RUNNING" || !row.control_host || !row.allocated_hosts.length
+    || !row.slurm_job_id || !row.attempt_id) return;
+  return { request_id: requestId, task_id: row.task_id, expected_attempt_id: row.attempt_id,
+    expected_slurm_job_id: row.slurm_job_id };
 }
 
 export function CpuMpiDraft({ queue, user, catalog }: Props) {
@@ -68,6 +78,8 @@ export function CpuMpiDraft({ queue, user, catalog }: Props) {
   const [error, setError] = useState<ReturnType<typeof reservationError> | null>(null);
   const sending = useRef(false);
   const [recent, setRecent] = useState<string[]>([]);
+  const [solve, setSolve] = useState<SolveSelection>();
+  const [, setSolveRevision] = useState(0);
   const finished = receipt?.reservations.every(row => settled.has(row.status)) ?? false;
   const restoring = !receipt && !error;
 
@@ -133,6 +145,25 @@ export function CpuMpiDraft({ queue, user, catalog }: Props) {
     }
   }
 
+  const history = solveHistory(user);
+  const canSolve = catalog.cpu_mpi_box_solve_enabled === true;
+  const allocation = receipt?.spec.allocation;
+  const selectedActive = Boolean(canSolve && !error && !busy && receipt && solve && allocation && receipt.reservations.some(row => {
+    const target = solveTarget(receipt.request_id, row);
+    return target && row.allocated_hosts.length === allocation.nodes && target.request_id === solve.target.request_id && target.task_id === solve.target.task_id
+      && target.expected_attempt_id === solve.target.expected_attempt_id
+      && target.expected_slurm_job_id === solve.target.expected_slurm_job_id;
+  }));
+  const solveUi = <>
+    <MicroLabCpuMpiSolveHistory records={history} open={setSolve} />
+    {solve && <MicroLabCpuMpiSolve key={JSON.stringify(solve)} queue={queue} user={user} selection={solve}
+      allocation={selectedActive && allocation ? {
+        nodes: allocation.nodes, ranks: allocation.nodes * allocation.ranks_per_node,
+      } : undefined}
+      close={() => setSolve(undefined)}
+      changed={() => setSolveRevision(value => value + 1)} />}
+  </>;
+
   if (!id) {
     const ids = Array.from(new Set([...recent, ...(catalog.cpu_mpi_open_requests ?? [])]));
     return (
@@ -148,11 +179,14 @@ export function CpuMpiDraft({ queue, user, catalog }: Props) {
             ))}
           </details>
         )}
+        {solveUi}
         <Sizing queue={queue} catalog={catalog} reserve={send} />
       </>
     );
   }
   return (
+    <>
+    {solveUi}
     <div className="fm-queue-form" aria-busy={busy}>
       <fieldset disabled={busy}>
         <p className="fm-ml-note">Request ID <code>{id}</code></p>
@@ -160,25 +194,35 @@ export function CpuMpiDraft({ queue, user, catalog }: Props) {
           ? "Request ID not found. Check the ID before requesting more nodes."
           : "No confirmation. Check this ID before requesting more nodes."}</p>}
         {receipt && <p>{modes[receipt.spec.mode]} · {receipt.spec.partition} · {receipt.duration_minutes} min</p>}
-        {receipt?.reservations.map(row => (
-          <section className="fm-ml-line" key={row.task_id}>
+        {receipt?.reservations.map(row => {
+          const pending = !!row.attempt_id && !!row.slurm_job_id && hasPendingSolve(history, {
+            request_id: receipt.request_id, task_id: row.task_id, expected_attempt_id: row.attempt_id,
+            expected_slurm_job_id: row.slurm_job_id,
+          });
+          return <section className="fm-ml-line" key={row.task_id}>
             <div>
               <strong>#{row.task_id} · {row.status}</strong>
               <p>{row.slurm_job_id ? "Slurm " + row.slurm_job_id : "Awaiting Slurm ID"}</p>
               <p>{row.control_host ? "Control host " + row.control_host + " · " + row.allocated_hosts.join(", ")
                 : "Placement unconfirmed"}</p>
+              {pending && <p>Check solve before releasing these nodes.</p>}
             </div>
-            <Button type="button" variant="secondary" disabled={releaseBlocked.has(row.status)}
+            {canSolve && solveTarget(receipt.request_id, row) && <Button type="button" variant="primary"
+              onClick={() => {
+                const target = solveTarget(receipt.request_id, row);
+                if (target) setSolve({ target });
+              }}>Solve CPU #{row.task_id}</Button>}
+            <Button type="button" variant="secondary" disabled={!!error || pending || releaseBlocked.has(row.status)}
               onClick={() => void send({ operation: "release_cpu_mpi", request_id: id,
                 task_id: row.task_id, expected_attempt_id: row.attempt_id, expected_slurm_job_id: row.slurm_job_id })}>
               Release #{row.task_id}
             </Button>
-          </section>
-        ))}
+          </section>;
+        })}
         <div className="fm-prefs-actions">
           <Button type="button" variant="secondary"
             onClick={() => void send({ operation: "status_cpu_mpi", request_id: id })}>Check status</Button>
-          <Button type="button" variant="ghost" disabled={!receipt && error !== "missing"} onClick={() => {
+          <Button type="button" variant="ghost" disabled={error ? error !== "missing" : !receipt} onClick={() => {
             if (!finished) setRecent(old => [id, ...old.filter(other => other !== id)].slice(0, 100));
             remember("");
             setError(null);
@@ -190,6 +234,7 @@ export function CpuMpiDraft({ queue, user, catalog }: Props) {
         <p className="fm-ml-hint">Keep the ID for recovery. Closing this dialog leaves reservations active.</p>
       </fieldset>
     </div>
+    </>
   );
 }
 

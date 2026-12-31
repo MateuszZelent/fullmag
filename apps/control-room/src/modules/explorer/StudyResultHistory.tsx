@@ -4,16 +4,9 @@ import { useState } from "react";
 
 import { useKernel } from "@/kernel/KernelContext";
 import {
-  buildSavedStudyStageResultFieldRef,
-  hasStudyResultProjectsApi,
-  loadSavedStudyStageResultIntoCache,
+  buildSavedStudyResultTarget,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
-  SAVED_STUDY_MAGNETIZATION_QUANTITY,
-  savedStudyStageResultIdentityKey,
-  useDerivedDatasetRegistry,
-  type ActiveResultFieldRef,
-  type OpenAnalyzeForSourceInput,
 } from "@/kernel/analysis";
 import type { StudyStageResult } from "@/kernel/api/apiTypes";
 import { createCommandContext } from "@/kernel/commands/commandContext";
@@ -28,7 +21,6 @@ import { Button } from "@/shared/ui/Button";
 
 export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; onPreviewRun: (runId: string) => void }) {
   const kernel = useKernel();
-  const derivedRegistry = useDerivedDatasetRegistry(kernel.derivedDatasets);
   const selection = useSavedResultsPlaybackSelection();
   const selected = selection?.studyResult;
   const sceneRevision = useSessionStatusSelector(({ data }) => data?.resources.scene_revision ?? null);
@@ -41,39 +33,7 @@ export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; on
   const next = catalog?.next_cursor;
 
   async function openResultInAnalyze(result: StudyStageResult): Promise<void> {
-    const stageLabel = result.authored_stage_id ?? result.source.step_id;
-    const stageResultKey = savedStudyStageResultIdentityKey(result);
-    let activeResultFieldRef: ActiveResultFieldRef =
-      buildSavedStudyStageResultFieldRef(result);
-    if (hasStudyResultProjectsApi(kernel.api)) {
-      try {
-        const loaded = await loadSavedStudyStageResultIntoCache(
-          kernel.api,
-          result,
-          { datasetRegistry: derivedRegistry },
-        );
-        activeResultFieldRef = loaded.fieldRef;
-      } catch {
-        // Fall through with studyStageResult fieldRef so Analyze 3D surfaces the load error.
-      }
-    }
-    const input: OpenAnalyzeForSourceInput = {
-      source: {
-        kind: "saved-run",
-        id: `saved-run:${result.source.run_id}:${stageResultKey}`,
-        runId: result.source.run_id,
-        projectId: result.project_id,
-        stageResultId: stageResultKey,
-        studyStageResult: structuredClone(result),
-        discretization: activeResultFieldRef.discretization === "fem" ? "fem" : "fdm",
-        label: `${stageLabel} · ${result.source.case_id} · ${result.source.run_id}`,
-      },
-      moduleId: "analysis.postprocess",
-      focus: { stageId: stageLabel },
-      viewSurface: "analyze-3d",
-      activeResultFieldRef,
-      availableSpatialQuantities: [SAVED_STUDY_MAGNETIZATION_QUANTITY],
-    };
+    const input = buildSavedStudyResultTarget(result, "charts");
     if (kernel.commands?.get?.(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID)) {
       await kernel.commands.execute(
         OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
@@ -82,7 +42,8 @@ export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; on
     } else {
       await openAnalyzeForSource(input, {
         analysisContext: kernel.analysisContext,
-        derivedRegistry,
+        analyzeWorkspace: kernel.analyzeWorkspace,
+        derivedRegistry: kernel.derivedDatasets,
         api: kernel.api,
         layout: kernel.layout,
       });
