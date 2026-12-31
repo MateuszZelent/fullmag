@@ -3848,6 +3848,7 @@ fn execute_accepted_worker_start_with_snapshot(
     let charge_module = fdm_gpu_charge::module_id(&execution_plan.backend_plan);
     if let Some(module_id) = charge_module {
         fdm_gpu_charge::validate_module_id(module_id)?;
+        fdm_gpu_charge::validate_charge_graph(&accepted_step.problem)?;
         if accepted_step.resolved_input.frozen_stage_context.is_some()
             || single_grid.is_some_and(|plan| plan.frozen_spins.is_some())
         {
@@ -6041,6 +6042,9 @@ fn collect_runner_study_outputs_with_lifecycle(
         }
     }
 
+    if let Some(check) = charge_snapshot.as_deref() {
+        check.verify_result(&result.final_magnetization)?;
+    }
     Ok(outputs)
 }
 
@@ -7222,6 +7226,14 @@ mod completion_receipt_tests {
             let err = recover_changed_final(&other_snapshot).err().unwrap();
             assert!(err.to_string().contains("different CUDA snapshots"));
         }
+        // The committed CUDA identity alone cannot authenticate a changed M payload.
+        let mut changed_m = state.clone();
+        changed_m["values"][0] = json!([0.0, 1.0, 0.0]);
+        let error = recover_changed_final(&changed_m).err().unwrap();
+        assert!(error.to_string().contains("magnetization"), "{error:#}");
+        let mut changed_time = state.clone();
+        changed_time["time"] = json!(1.0);
+        assert!(recover_changed_final(&changed_time).is_err());
         let explicit = StudyOutputPort { port_id: "total_energy".into(), data_kind: StudyPortDataKind::Scalar };
         assert!(expected_output_binding_for_contract(&explicit, contract).is_err());
         assert!(collect_runner_study_outputs(&[explicit], "default", &result, &attempt, 1 << 20).is_err());

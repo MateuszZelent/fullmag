@@ -3739,6 +3739,13 @@ fn prepare_live_accepted_with_session_dir(
             }
         }
         if crate::accepted_study_worker::fdm_gpu_charge::module_id(&execution_plan.backend_plan).is_some() {
+            let problem = entries.iter().find(|entry| entry.step_id() == execution_step.step_id)
+                .map(|entry| entry.problem())
+                .ok_or_else(|| ApiError::internal("missing FDM charge problem"))?;
+            crate::accepted_study_worker::fdm_gpu_charge::validate_charge_graph(problem)
+                .map_err(|error| ApiError::unprocessable_with_code(
+                    "accepted_fdm_gpu_charge_graph_required", error.to_string(),
+                ))?;
             let step = study.steps.iter_mut().find(|step| step.step_id == execution_step.step_id)
                 .ok_or_else(|| ApiError::internal("missing FDM charge step for output binding"))?;
             outputs_derived |= bind_live_fdm_gpu_charge_outputs(step, &defaulted_observations)?;

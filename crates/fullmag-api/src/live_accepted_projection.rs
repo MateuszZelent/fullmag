@@ -4311,10 +4311,16 @@ fn completed_transport_fields_root(
             } else {
                 ["spin_current_tensor", "torque_stt"]
             };
-            quantities.iter().any(|quantity| {
+            let available = |quantity: &str| {
                 crate::router_v2::handlers::data::fields::transport_artifact_frame(&root, quantity)
                     .is_ok_and(|frame| frame.is_some())
-            }).then_some((order, root))
+            };
+            let complete = if charge_only {
+                quantities.iter().all(|quantity| available(quantity))
+            } else {
+                quantities.iter().any(|quantity| available(quantity))
+            };
+            complete.then_some((order, root))
         })
         .max_by_key(|(order, _)| *order)
         .map(|(_, root)| root)

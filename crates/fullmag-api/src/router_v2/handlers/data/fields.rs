@@ -767,13 +767,10 @@ pub(crate) fn resolved_fdm_multilayer_airbox_field(
     Ok(field)
 }
 
-#[path = "transport_charge_zarr.rs"]
-mod transport_charge_zarr;
-
-pub(crate) enum TransportArtifactFrame {
-    Json { relative_path: String, latest_step: Option<u64> },
-    ChargeZarr { relative_path: String, attrs: serde_json::Value, expected: usize },
-}
+use crate::accepted_study_worker::fdm_gpu_charge::charge_fields::{
+    self as transport_charge_zarr, interleaved_vectors, validate_stationary_charge_field,
+    TransportArtifactFrame,
+};
 
 fn invalid_charge_series(error: anyhow::Error) -> ApiError {
     ApiError::internal(format!("invalid stationary CUDA charge series: {error:#}"))
@@ -865,6 +862,12 @@ fn canonical_transport_field_artifact(
             (relative_path, Some(0), attrs, values)
         }
     };
+    if matches!(quantity_id, "V_electric" | "J_charge")
+        && artifact["provenance"]["execution_engine"] == "cuda_fdm_charge_only"
+    {
+        let zarr = relative_path.contains(".zarr/");
+        validate_stationary_charge_field(quantity_id, &artifact, &values, zarr).map_err(invalid_charge_series)?;
+    }
     if latest_step.is_some() && artifact.get("step").and_then(serde_json::Value::as_u64) != latest_step {
         return Err(ApiError::internal("saved transport field step differs from the frame index"));
     }
@@ -8183,17 +8186,6 @@ fn load_run_scoped_plain_field_values(
         "run-scoped field '{quantity_id}' was not found in '{}'",
         artifact_dir.display()
     )))
-}
-
-/// Vectors stored as x.., y.., z.. or already as x, y, z per point.
-fn interleaved_vectors(stored: Vec<f64>, component_major: bool) -> Vec<f64> {
-    if !component_major {
-        return stored;
-    }
-    let points = stored.len() / 3;
-    (0..points * 3)
-        .map(|index| stored[(index % 3) * points + index / 3])
-        .collect()
 }
 
 /// `.h5` files that the run left in its artifact directory, in name order.

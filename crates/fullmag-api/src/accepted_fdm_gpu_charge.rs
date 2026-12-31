@@ -2,8 +2,12 @@
 
 use anyhow::{bail, Context, Result};
 use fullmag_ir::{BackendPlanIR, ExecutionDevice};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
+
+#[path = "accepted_charge_fields.rs"]
+pub(crate) mod charge_fields;
 
 /// Inspect the lowered, active transport graph. A coupled spin solve still has
 /// magnetic steps and uses the ordinary output and receipt contracts.
@@ -20,7 +24,32 @@ pub(crate) fn module_id(plan: &BackendPlanIR) -> Option<&str> {
 /// published first and rejected only when reopening its receipt.
 pub(super) struct SnapshotCheck<'a> {
     module_id: &'a str,
-    expected: Option<(u64, String)>,
+    expected: Option<SnapshotBinding>,
+}
+
+struct SnapshotBinding {
+    sequence: u64,
+    digest: String,
+    state_digest: [u8; 32],
+    time_bits: u64,
+    layout: serde_json::Value,
+}
+
+fn magnetization_digest(values: &[[f64; 3]]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    for component in values.iter().flatten() {
+        digest.update(component.to_bits().to_le_bytes());
+    }
+    digest.finalize().into()
+}
+
+/// The runner clears observed module IDs without a physics graph. This route
+/// requires the exact graph module identity in its completed receipt.
+pub(crate) fn validate_charge_graph(problem: &fullmag_ir::ProblemIR) -> Result<()> {
+    if problem.physics_graph.is_none() {
+        bail!("stationary FDM GPU charge requires an explicit physics graph for its module receipt");
+    }
+    Ok(())
 }
 
 impl<'a> SnapshotCheck<'a> {
@@ -29,10 +58,27 @@ impl<'a> SnapshotCheck<'a> {
     }
 
     pub(super) fn observe(&mut self, decoded: &fullmag_application::DecodedStudyArtifact) -> Result<()> {
-        let (sequence, digest) = validate_stationary_state(decoded, self.module_id)?;
-        let expected = self.expected.get_or_insert_with(|| (sequence, digest.to_owned()));
-        if expected.0 != sequence || expected.1 != digest {
+        let (state, sequence, digest) = validate_stationary_state(decoded, self.module_id)?;
+        let state_digest = magnetization_digest(&state.values);
+        let expected = self.expected.get_or_insert_with(|| SnapshotBinding {
+            sequence, digest: digest.to_owned(), state_digest,
+            time_bits: state.time_s.to_bits(), layout: state.layout.clone(),
+        });
+        if expected.sequence != sequence || expected.digest != digest {
             bail!("stationary charge outputs reference different CUDA snapshots");
+        }
+        if expected.state_digest != state_digest || expected.time_bits != state.time_s.to_bits()
+            || expected.layout != state.layout
+        {
+            bail!("stationary charge outputs contain different magnetization or state identity");
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_result(&self, values: &[[f64; 3]]) -> Result<()> {
+        let expected = self.expected.as_ref().context("missing verified charge output")?;
+        if expected.state_digest != magnetization_digest(values) {
+            bail!("stationary charge output differs from runner magnetization");
         }
         Ok(())
     }
@@ -57,7 +103,7 @@ impl<'a> SnapshotCheck<'a> {
         )?;
         if metadata.status != fullmag_runner::RunStatus::Completed
             || metadata.scalar_rows != 0 || metadata.accepted_solver_steps != 0
-            || metadata.field_snapshots != 2 || expected.0 != sequence || expected.1 != digest
+            || metadata.field_snapshots != 2 || expected.sequence != sequence || expected.digest != digest
             || auxiliary["execution"] != metadata.execution_provenance["charge_transport"]
         {
             bail!("charge project metadata differs from the completed CUDA snapshot");
@@ -69,14 +115,15 @@ impl<'a> SnapshotCheck<'a> {
 fn validate_stationary_state<'a>(
     decoded: &'a fullmag_application::DecodedStudyArtifact,
     module_id: &str,
-) -> Result<(u64, &'a str)> {
+) -> Result<(&'a fullmag_application::MagnetizationStateArtifact, u64, &'a str)> {
     let fullmag_application::DecodedStudyArtifact::MagnetizationState(state) = decoded else {
         bail!("stationary FDM GPU charge receipt requires an unchanged magnetic state");
     };
     if state.step != 0 || state.solver_dt_s != 0.0 || state.layout["backend"] != "fdm" {
         bail!("stationary FDM GPU charge receipt has an invalid magnetic clock or layout");
     }
-    validate_charge_provenance(&state.provenance, module_id)
+    let (sequence, digest) = validate_charge_provenance(&state.provenance, module_id)?;
+    Ok((state, sequence, digest))
 }
 
 /// The CUDA commit sequence is also the field revision on this stationary route.
@@ -165,6 +212,10 @@ pub(super) fn stage_artifacts(attempt: &Path, project: &Path, check: &SnapshotCh
             _ => bail!("unsupported FDM GPU charge field storage"),
         }
     }
+    let expected = check.expected.as_ref().context("missing verified charge output")?;
+    charge_fields::validate_stationary_charge_publication(
+        root, check.module_id, expected.sequence, &expected.digest, &expected.layout,
+    )?;
     fs::rename(root, destination)?;
     let _ = staging.keep();
     Ok(())
@@ -173,9 +224,14 @@ pub(super) fn stage_artifacts(attempt: &Path, project: &Path, check: &SnapshotCh
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
 
-    fn publication_fixture(attempt: &Path) -> SnapshotCheck<'static> {
-        use serde_json::json;
+    fn write_json(path: &Path, value: &Value) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    }
+
+    fn publication_fixture(attempt: &Path, storage: &str) -> SnapshotCheck<'static> {
         let transport = json!({
             "schema_version": "fullmag.fdm.gpu_charge_execution.v1", "module_id": "strip",
             "requested_backend": "fdm", "requested_execution_mode": "strict",
@@ -184,39 +240,79 @@ mod tests {
             "resolved_engine": "cuda_fdm_charge_only", "fallbacks_triggered": [],
             "accepted_sequence": 7, "snapshot_content_digest": "a".repeat(64),
         });
-        let metadata = json!({
-            "status": "completed", "scalar_rows": 0, "accepted_solver_steps": 0,
-            "field_snapshots": 2, "execution_provenance": {
-                "execution_engine": "cuda_fdm_charge_only", "lossy_fallback_used": false,
-                "executed_physics_module_ids": ["strip"], "charge_transport": transport,
-            },
+        let provenance = json!({
+            "execution_engine": "cuda_fdm_charge_only", "precision": "double",
+            "lossy_fallback_used": false, "executed_physics_module_ids": ["strip"],
+            "charge_transport": transport,
         });
-        fs::create_dir_all(attempt.join("transport/strip")).unwrap();
-        fs::write(attempt.join("transport/strip/fdm_gpu_charge_v1.json"),
-            json!({"execution": transport}).to_string()).unwrap();
-        fs::write(attempt.join("metadata.json"), metadata.to_string()).unwrap();
-        SnapshotCheck { module_id: "strip", expected: Some((7, "a".repeat(64))) }
+        let layout = json!({
+            "backend": "fdm", "grid_cells": [2, 1, 1], "origin_m": [0., 0., 0.],
+            "cell_size": [1., 1., 1.], "grid_fingerprint": "c".repeat(64),
+            "total_cell_count": 2,
+        });
+        write_json(&attempt.join("metadata.json"), &json!({
+            "status": "completed", "scalar_rows": 0, "accepted_solver_steps": 0,
+            "field_snapshots": 2, "execution_provenance": provenance,
+        }));
+        write_json(&attempt.join("transport/strip/fdm_gpu_charge_v1.json"), &json!({"execution": transport}));
+        write_json(&attempt.join("field-storage.v1.json"), &json!({
+            "schema_version": "fullmag_field_storage.v1", "storage": storage, "authoritative": true,
+        }));
+        write_json(&attempt.join("frames.json"), &json!({
+            "schema": "fullmag.frames_index.v1", "truncated": false,
+            "frames": [{"index": 0, "step": 0, "time_s": 0., "quantity_ids": ["V_electric", "J_charge"], "path": "fields"}],
+        }));
+        for (quantity, unit, components, values) in [
+            ("V_electric", "V", 1, vec![0.025_f64, 0.075]),
+            ("J_charge", "A/m^2", 3, vec![1., 2., 3., 4., 5., 6.]),
+        ] {
+            if storage == "json_snapshot_files" {
+                write_json(&attempt.join(format!("fields/{quantity}/step_000000.json")), &json!({
+                    "observable": quantity, "unit": unit, "step": 0, "time": 0., "solver_dt": 0.,
+                    "component_count": components, "component_order": if components == 1 { "scalar" } else { "xyz" },
+                    "location": "cell", "scope": "module:strip", "revision": 7,
+                    "layout": layout, "provenance": provenance, "values": values,
+                }));
+            } else {
+                let dir = attempt.join(format!("fields/{quantity}.zarr"));
+                fs::create_dir_all(&dir).unwrap();
+                write_json(&dir.join(".zattrs"), &json!({
+                    "observable": quantity, "unit": unit, "component_count": components,
+                    "component_order": if components == 1 { json!(["scalar"]) } else { json!(["x","y","z"]) },
+                    "axes": ["sample", "component", "cell"], "storage_layout": "soa_component_major",
+                    "location": "cell", "scope": "module:strip", "sample_index_file": "samples.csv",
+                    "layout": layout, "provenance": provenance,
+                }));
+                write_json(&dir.join(".zarray"), &json!({
+                    "zarr_format": 2, "shape": [1, components, 2], "chunks": [1, components, 2],
+                    "dtype": "<f8", "order": "C", "dimension_separator": ".", "compressor": null, "filters": null,
+                }));
+                fs::write(dir.join("samples.csv"), concat!(
+                    "sample,step,time,solver_dt,chunk_key,dtype,scalar_bytes,cell_count\n",
+                    "0,0,0.000000000000000e0,0.000000000000000e0,0.0.0,<f8,8,2\n",
+                )).unwrap();
+                let stored = if components == 3 { vec![1., 4., 2., 5., 3., 6.] } else { values };
+                fs::write(dir.join("0.0.0"), stored.into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>()).unwrap();
+            }
+        }
+        SnapshotCheck { module_id: "strip", expected: Some(SnapshotBinding {
+            sequence: 7, digest: "a".repeat(64), state_digest: [0; 32], time_bits: 0, layout,
+        }) }
     }
 
     #[test]
     fn fdm_gpu_charge_rejects_unverified_publication_and_retries_incomplete_staging() {
-        use serde_json::json;
         let attempt = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
-        let check = publication_fixture(attempt.path());
+        let check = publication_fixture(attempt.path(), "json_snapshot_files");
         let stage = || stage_artifacts(attempt.path(), project.path(), &check);
         let destination = project.path().join("artifacts");
-        fs::write(attempt.path().join("frames.json"), "{}").unwrap();
-        fs::write(attempt.path().join("field-storage.v1.json"), json!({
-            "schema_version": "fullmag_field_storage.v1", "storage": "json_snapshot_files",
-            "authoritative": true,
-        }).to_string()).unwrap();
-        fs::create_dir_all(attempt.path().join("fields/V_electric")).unwrap();
-        fs::write(attempt.path().join("fields/V_electric/step_000000.json"), "voltage").unwrap();
+        let current = attempt.path().join("fields/J_charge/step_000000.json");
+        let bytes = fs::read(&current).unwrap();
+        fs::remove_file(&current).unwrap();
         assert!(stage().is_err());
         assert!(!destination.exists());
-        fs::create_dir_all(attempt.path().join("fields/J_charge")).unwrap();
-        fs::write(attempt.path().join("fields/J_charge/step_000000.json"), "current").unwrap();
+        fs::write(&current, &bytes).unwrap();
         let path = attempt.path().join("metadata.json");
         let metadata: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         for (pointer, invalid) in [
@@ -236,7 +332,7 @@ mod tests {
         assert!(stage().is_err());
         assert_eq!(
             fs::read(destination.join("fields/J_charge/step_000000.json")).unwrap().as_slice(),
-            b"current"
+            bytes.as_slice()
         );
     }
 
@@ -245,44 +341,78 @@ mod tests {
         for storage in ["json_snapshot_files", "zarr_v2_uncompressed"] {
             let attempt = tempfile::tempdir().unwrap();
             let project = tempfile::tempdir().unwrap();
-            let mut paths = vec![
-                "metadata.json".to_string(),
-                "frames.json".to_string(),
-                "transport/strip/fdm_gpu_charge_v1.json".to_string(),
-            ];
-            for field in ["V_electric", "J_charge"] {
-                if storage == "json_snapshot_files" {
-                    paths.push(format!("fields/{field}/step_000000.json"));
-                } else {
-                    for file in [".zattrs", ".zarray", "samples.csv", "0.0.0"] {
-                        paths.push(format!("fields/{field}.zarr/{file}"));
-                    }
-                }
-            }
-            for path in &paths {
-                let file = attempt.path().join(path);
-                fs::create_dir_all(file.parent().unwrap()).unwrap();
-                fs::write(file, path.as_bytes()).unwrap();
-            }
-            let descriptor = serde_json::json!({
-                "schema_version": "fullmag_field_storage.v1", "storage": storage, "authoritative": true
-            });
-            fs::write(attempt.path().join("field-storage.v1.json"), descriptor.to_string()).unwrap();
+            let check = publication_fixture(attempt.path(), storage);
             fs::write(attempt.path().join("worker_execution_started.v1.json"), "private").unwrap();
-            let check = publication_fixture(attempt.path());
             stage_artifacts(attempt.path(), project.path(), &check).unwrap();
             let artifacts = project.path().join("artifacts");
             assert!(!artifacts.join("worker_execution_started.v1.json").exists());
-            paths.push("field-storage.v1.json".to_string());
-            for path in &paths {
-                assert_eq!(
-                    fs::read(artifacts.join(path)).unwrap(),
-                    fs::read(attempt.path().join(path)).unwrap()
-                );
+            let paths = ["metadata.json", "field-storage.v1.json", "frames.json", "transport/strip/fdm_gpu_charge_v1.json"];
+            for path in paths {
+                assert_eq!(fs::read(artifacts.join(path)).unwrap(), fs::read(attempt.path().join(path)).unwrap());
+            }
+            for field in ["V_electric", "J_charge"] {
+                let paths = if storage == "json_snapshot_files" {
+                    vec![format!("fields/{field}/step_000000.json")]
+                } else {
+                    [".zattrs", ".zarray", "samples.csv", "0.0.0"].iter()
+                        .map(|name| format!("fields/{field}.zarr/{name}")).collect()
+                };
+                for path in paths {
+                    assert_eq!(fs::read(artifacts.join(&path)).unwrap(), fs::read(attempt.path().join(path)).unwrap());
+                }
             }
             let incomplete = tempfile::tempdir().unwrap();
             assert!(stage_artifacts(attempt.path(), incomplete.path(), &SnapshotCheck::new("missing")).is_err());
             assert!(stage_artifacts(attempt.path(), incomplete.path(), &SnapshotCheck::new("../strip")).is_err());
+            assert!(stage_artifacts(attempt.path(), project.path(), &check).is_err());
         }
+    }
+
+    #[test]
+    fn fdm_gpu_charge_rejects_corrupt_fields_before_publication() {
+        for storage in ["json_snapshot_files", "zarr_v2_uncompressed"] {
+            let attempt = tempfile::tempdir().unwrap();
+            let project = tempfile::tempdir().unwrap();
+            let check = publication_fixture(attempt.path(), storage);
+            let path = if storage == "json_snapshot_files" {
+                attempt.path().join("fields/J_charge/step_000000.json")
+            } else {
+                attempt.path().join("fields/J_charge.zarr/.zattrs")
+            };
+            let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            for (pointer, invalid) in [
+                ("/provenance/charge_transport/snapshot_content_digest", json!("b".repeat(64))),
+                ("/provenance/charge_transport/accepted_sequence", json!(8)),
+                ("/layout/grid_cells", json!([1, 2, 1])),
+                ("/scope", json!("module:foreign")),
+            ] {
+                let mut changed = original.clone();
+                *changed.pointer_mut(pointer).unwrap() = invalid;
+                write_json(&path, &changed);
+                assert!(stage_artifacts(attempt.path(), project.path(), &check).is_err(), "{storage} {pointer}");
+                assert!(!project.path().join("artifacts").exists());
+            }
+            write_json(&path, &original);
+            fs::write(attempt.path().join("frames.json"), b"{}").unwrap();
+            assert!(stage_artifacts(attempt.path(), project.path(), &check).is_err());
+            assert!(!project.path().join("artifacts").exists());
+        }
+    }
+
+    #[test]
+    fn fdm_gpu_charge_rejects_changed_runner_magnetization() {
+        let attempt = tempfile::tempdir().unwrap();
+        let mut check = publication_fixture(attempt.path(), "json_snapshot_files");
+        let values = [[1.0, 0.0, 0.0]; 2];
+        check.expected.as_mut().unwrap().state_digest = magnetization_digest(&values);
+        check.verify_result(&values).unwrap();
+        assert!(check.verify_result(&[[0.0, 1.0, 0.0]; 2]).is_err());
+    }
+
+    #[test]
+    fn fdm_gpu_charge_requires_explicit_physics_graph() {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.physics_graph = None;
+        assert!(validate_charge_graph(&problem).is_err());
     }
 }
