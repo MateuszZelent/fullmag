@@ -392,6 +392,7 @@ class TestAnalyticalModels(unittest.TestCase):
         for a, b in zip(
             py_res["payload"]["branches"][0]["y_si"],
             api_res["payload"]["branches"][0]["y_si"],
+            strict=True,
         ):
             self.assertTrue(math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-15))
         self.assertEqual(
@@ -425,12 +426,12 @@ class TestAnalyticalModels(unittest.TestCase):
             "dispersion.kalinikos_slavin", api_base_url=api_url, **ks_kwargs
         )
         for b_py, b_api in zip(
-            ks_py["payload"]["branches"], ks_api["payload"]["branches"]
+            ks_py["payload"]["branches"], ks_api["payload"]["branches"], strict=True
         ):
             self.assertEqual(b_py["branch_id"], b_api["branch_id"])
             self.assertEqual(b_py["mode_id"], b_api["mode_id"])
             self.assertEqual(b_py["sample_ids"], b_api["sample_ids"])
-            for a, b in zip(b_py["y_si"], b_api["y_si"]):
+            for a, b in zip(b_py["y_si"], b_api["y_si"], strict=True):
                 self.assertTrue(math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-15))
         self.assertEqual(
             ks_py["provenance"]["input_sha256"],
@@ -530,12 +531,12 @@ class TestAnalyticalModels(unittest.TestCase):
                 )
             else:
                 for b_py, b_api in zip(
-                    r_py["payload"]["branches"], r_api["payload"]["branches"]
+                    r_py["payload"]["branches"], r_api["payload"]["branches"], strict=True
                 ):
                     self.assertEqual(b_py["branch_id"], b_api["branch_id"])
                     self.assertEqual(b_py["mode_id"], b_api["mode_id"])
                     self.assertEqual(b_py["sample_ids"], b_api["sample_ids"])
-                    for a, b in zip(b_py["y_si"], b_api["y_si"]):
+                    for a, b in zip(b_py["y_si"], b_api["y_si"], strict=True):
                         self.assertTrue(math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-15))
 
     def test_all_stage2_models_presets_carbon2_ids_and_python_examples(self):

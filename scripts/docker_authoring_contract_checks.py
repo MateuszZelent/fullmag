@@ -47,7 +47,7 @@ sys.exit(result)
 
 
 def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False,
-                   woodpile: bool = False, relax_stop: bool = False) -> dict[str, str]:
+                   woodpile: bool = False, relax_stop: bool = False, models: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
                                          'scripts/docker_diagnostic_source_checks.py',
@@ -58,6 +58,8 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
                      if path.is_file() and path.suffix in ('.rs', '.toml'))
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
+    if models:
+        paths.append(selected / 'scripts/check_analyze_models.py')
     if relax_stop:
         paths.append(selected / 'examples/validation/fdm_gpu_relax_stop_independence.py')
     if woodpile:
@@ -116,6 +118,16 @@ def _fdm_cuda_build(backend: str, selected: Path, *, include_fem: bool = False) 
             **{f'{lib}_library_sha256': actual[f'lib/libfullmag_{lib}.so'] for lib in libraries},
             **({'python_core_sha256': actual['_fullmag_core.so']} if include_fem else {}),
             'package_receipt_sha256': receipt_sha}
+
+
+def _analyze_package(backend: str, selected: Path) -> dict[str, str]:
+    receipt, provenance, receipt_sha, binary = codegen._backend_documents(backend)
+    package, _, _ = codegen._validate_backend(receipt, provenance, receipt_sha, binary)
+    probe, _ = codegen._probe_source(backend, uuid4().hex)
+    if (package['commit'] != git(selected, 'rev-parse', 'HEAD')
+            or package['worktree_state'] != 'clean' or not codegen._source_matches(probe, package)):
+        raise BuildControlError('Analyze parity requires a clean commit and its running API')
+    return {'commit': package['commit'], 'snapshot': package['snapshot'], 'package_receipt_sha256': receipt_sha}
 
 
 def _relax_stop_cli_binding(backend):
@@ -1001,6 +1013,15 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             for module in ('test_meshing.py', 'test_stl_shell_domains.py',
                            'test_frozen_boundary_stl_export.py')
         ),
+        "analyze-model-contracts": (
+            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '-p', 'fullmag-analytical-models', '--lib', '--features', 'openapi', '--', '--test-threads=1'),
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
+             '/usr/local/bin/python3', '-B', '/opt/fullmag/source/scripts/check_analyze_models.py'),
+        ),
         "microlab-runner-contracts": (
             # Artifact and checkpoint fixtures live under private TMPDIR. They
             # do not inherit the ACL of the live service's /state bind.
@@ -1032,11 +1053,16 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
     probes = scope == 'static-field-probes'
     source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS,
                           relax_stop=scope == 'fdm-cuda-relax-stop')
+    models = scope == 'analyze-model-contracts'
+    if models:
+        source_options['models'] = True
     before = _source_hashes(selected, **source_options)
     inputs = {'scope': scope, 'container_id': backend,
               'image_id': document['Image'], 'source_hashes': before,
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
+    if models:
+        inputs['api_package'] = _analyze_package(backend, selected)
     requires_fem = (probes or scope in ('magnetoelastic-native-contracts', 'woodpile-relaxation-contracts')
                     or scope == 'woodpile-quadratic-geometry-rust'
                     or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
@@ -1061,6 +1087,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
     with control.operation('verification', inputs) as operation:
         root = operation['root']
         qualification = {
+            'analyze-model-contracts': 'Analytical Rust models and Python extension parity with the same API build',
             'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
             'fdm-cuda-relax-stop': 'FDM CUDA relaxation stopping criteria, five lanes and six controls',
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
@@ -1105,6 +1132,11 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
                 harness_error = 'Selected Rust test harness did not execute tests'
                 break
+            if models and command[-1].endswith('/check_analyze_models.py'):
+                diagnostic_log = result.stderr.decode('utf-8', 'replace').rstrip()
+                if not re.search(r'(?m)^Ran [1-9][0-9]* tests in ', diagnostic_log) or not diagnostic_log.endswith('\nOK'):
+                    harness_error = 'All analytical tests and live API parity must run without skips'
+                    break
             if scope == 'woodpile-relaxation-contracts' and not _relaxation_contracts_passed(output):
                 harness_error = 'All native relaxation and magnetic space contracts must complete'
                 break
@@ -1177,6 +1209,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Backend identity changed during authoring tests')
         if diagnostic is not None and admit_diagnostic_source_checks(backend, after, control.volume) != diagnostic:
             raise BuildControlError('Diagnostic source-check authority changed during tests')
+        if models and _analyze_package(backend, selected) != inputs['api_package']:
+            raise BuildControlError('Analyze API package changed during the parity check')
         if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem) != inputs['fdm_cuda_package']:
             raise BuildControlError('Native solver package changed during the device regressions')
         if scope == 'fdm-cuda-relax-stop' and _relax_stop_cli_binding(backend) != inputs['cli_sha256']:
@@ -1190,6 +1224,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             print(harness_error)
             exit_code = 1
             operation['receipt']['error'] = harness_error
+        if models and exit_code == 0:
+            operation['receipt']['runtime_qualification'] = qualification
         if scope == 'fdm-cuda-relax-stop' and exit_code == 0:
             operation['receipt']['runtime_qualification'] = qualification
         if scope == 'fdm-cuda-single-layer' and exit_code == 0:
