@@ -1676,6 +1676,14 @@ def _read_archived_candidate_receipt(
     )
 
 
+def _historical_manifest(
+    manifest: Mapping[str, Any], receipt: str, provenance: str, timestamp: int
+) -> dict[str, Any]:
+    return dict(manifest, state="historical", classification="promoted", deletion_intent=[],
+                current_receipt_sha256=receipt, current_provenance_sha256=provenance,
+                action_at_ns=timestamp, completed_at_ns=timestamp, payload_deleted=False, marker_deleted=True)
+
+
 def _mark_prepared_archive_historical(
     b: Any,
     archive: Path,
@@ -1713,19 +1721,8 @@ def _mark_prepared_archive_historical(
     candidate = normalized["candidate"]
     if candidate.exists() or candidate.is_symlink():
         _fail(b, "promoted candidate has not been finalized by common publication")
-    action_manifest = dict(normalized["_raw_manifest"])
-    action_manifest.update(
-        {
-            "state": "historical",
-            "classification": "promoted",
-            "deletion_intent": [],
-            "current_receipt_sha256": current_sha,
-            "current_provenance_sha256": current_provenance,
-            "action_at_ns": time.time_ns(),
-            "completed_at_ns": time.time_ns(),
-            "payload_deleted": False,
-            "marker_deleted": True,
-        }
+    action_manifest = _historical_manifest(
+        normalized["_raw_manifest"], current_sha, current_provenance, time.time_ns()
     )
     _write_retirement_record(b, archive, action_manifest, "promoted candidate historical record")
     b._fsync_directory(archive, "candidate retirement archive")
@@ -1893,17 +1890,6 @@ def retire_candidate(
         current_now is not None
         and list(spec.artifacts) == current_now[0].get("artifacts")
     )
-    if fresh and not duplicate:
-        return RetirementResult(
-            action="promote",
-            classification=None,
-            candidate=spec.candidate,
-            archive=None,
-            external_log_retired=False,
-        )
-    if current_now is None:
-        _fail(b, "candidate retirement requires a verified current package")
-    classification = "duplicate" if duplicate else "stale"
     archive = _archive_target(b, spec)
     try:
         manifest, _raw = _read_archive_manifest(b, archive)
@@ -1924,6 +1910,21 @@ def retire_candidate(
         or normalized["source_manifest_sha256"] != spec.source_manifest_sha256
     ):
         _fail(b, "candidate retirement prepared archive binding differs")
+    if fresh and not duplicate:
+        # Rotation can move both generations before the final history record
+        # is written. Budget both digests and maximum-width timestamps first.
+        historical = _historical_manifest(manifest, spec.candidate_receipt_sha256, "0" * 64, 2**64 - 1)
+        _check_record_space(b, archive, historical, len(_raw), len(b._canonical(historical)), "promotion")
+        return RetirementResult(
+            action="promote",
+            classification=None,
+            candidate=spec.candidate,
+            archive=None,
+            external_log_retired=False,
+        )
+    if current_now is None:
+        _fail(b, "candidate retirement requires a verified current package")
+    classification = "duplicate" if duplicate else "stale"
     _candidate_matches_spec(b, spec)
     action_manifest = dict(manifest)
     action_manifest.update(

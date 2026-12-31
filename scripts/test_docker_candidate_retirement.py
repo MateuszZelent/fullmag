@@ -1574,6 +1574,61 @@ class CandidateRetirementTests(unittest.TestCase):
             retirement.recover_pending_retirements(*args)
             self.assertEqual(retirement._read_archive_manifest(backend, archive)[0]["state"], "succeeded")
 
+    def test_promotion_requires_room_for_the_historical_record_before_rotation(self):
+        for limit in ("RETIREMENT_MAX_BYTES", "RETIREMENT_MAX_STAGING_BYTES"):
+            with self.subTest(limit=limit), self._fixture("fresh") as fixture:
+                spec = self._qualify(fixture)
+                archive = retirement._archive_target(backend, spec)
+                record = archive / retirement.RETIREMENT_RECORD_NAME
+                before = record.read_bytes()
+                bound = len(before) if limit.endswith("STAGING_BYTES") else retirement._tree_size(backend, archive)
+                with patch.object(retirement, limit, bound):
+                    with self.assertRaisesRegex(backend.BackendBuildError, "byte budget"):
+                        retirement.retire_candidate(
+                            backend, spec, fixture["candidate_manifest"], fixture["toolchain"],
+                            backend.BACKEND_CARGO_PROFILE, fixture["current"],
+                        )
+                self.assertEqual(record.read_bytes(), before)
+                retirement._candidate_matches_spec(backend, spec)
+                self.assertEqual(self._current_snapshot(fixture)[0], fixture["current"][1])
+
+    def test_same_pid_provenance_replay_only_consumes_exact_single_link_bytes(self):
+        for variant in ("exact", "foreign", "linked"):
+            with self.subTest(variant=variant), self._fixture("fresh") as f:
+                spec = self._qualify(f)
+                backend._rotate_package(f["package"], f["candidate"], f["control_root"],
+                                        f["current"][2], f["current"][1], spec.receipt_bytes)
+                path = f["provenance_path"]
+                before = path.read_bytes()
+                temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                replace = os.replace
+
+                def interrupt(source, dest):
+                    if Path(dest) == path:
+                        raise KeyboardInterrupt("restart before provenance publication")
+                    replace(source, dest)
+
+                with patch.object(os, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+                    backend._recover_package_start(f["package"], f["build_root"], recover_provenance=True)
+                self.assertTrue(temporary.is_file())
+                if variant == "exact":
+                    backend._recover_package_start(f["package"], f["build_root"], recover_provenance=True)
+                    self.assertFalse(temporary.exists())
+                    current = backend._validated_package(f["package"], "current", exclude_development_control=True)
+                    retirement._current_provenance_hash(
+                        backend, f["package"], current[0], backend._sha256_bytes(spec.receipt_bytes))
+                else:
+                    if variant == "linked":
+                        os.link(temporary, f["root"] / "foreign")
+                    else:
+                        temporary.write_bytes(b"unknown")
+                    original = temporary.read_bytes()
+                    with self.assertRaises(backend.BackendBuildError):
+                        backend._recover_package_start(f["package"], f["build_root"], recover_provenance=True)
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(temporary.read_bytes(), original)
+                    self.assertTrue((f["control_root"] / backend.PACKAGE_ROTATION_JOURNAL_NAME).exists())
+
     def test_archive_byte_budget_rejects_before_payload_copy(self):
         for limit in ("RETIREMENT_MAX_BYTES", "RETIREMENT_MAX_STAGING_BYTES"):
             with self.subTest(limit=limit), self._fixture("stale") as fixture:

@@ -3369,7 +3369,7 @@ def _recover_published_runtime_provenance(
         candidate_retirement._current_provenance_hash(module, output, previous, old_sha256)
     elif previous is not None:
         _fail("pending rotation has no provenance for its verified predecessor")
-    _publish_runtime_provenance(output)
+    _publish_runtime_provenance(output, recovering=True, previous=existing)
     _fsync_directory(PROVENANCE_PATH.parent, "recovered runtime provenance directory")
     candidate_retirement._current_provenance_hash(module, output, current, new_sha256)
 
@@ -6626,7 +6626,9 @@ def _capture_start_manifest(args: argparse.Namespace, build_root: Path) -> Path:
     return manifest
 
 
-def _publish_runtime_provenance(output: Path) -> None:
+def _publish_runtime_provenance(
+    output: Path, *, recovering: bool = False, previous: bytes | None = None
+) -> None:
     """Publish the source identity consumed by runtime-service before exec."""
 
     receipt_path = output / "backend-build-receipt.json"
@@ -6694,6 +6696,30 @@ def _publish_runtime_provenance(output: Path) -> None:
         "backend_build_receipt_schema": receipt.get("schema"),
         "build_receipt_sha256": _sha256_bytes(receipt_bytes),
     }
+    if recovering and _snapshot_bound_provenance() != previous:
+        _fail("runtime provenance changed since verifying the previous generation")
+    if recovering and PROVENANCE_PATH in {
+        Path("/build/provenance.json"), BACKEND_CONTROL_ROOT / "runtime-provenance.json"
+    }:
+        # A restarted container may reuse the publisher PID. Only complete a
+        # single-link temporary matching the verified journal and package byte for byte.
+        temporary = PROVENANCE_PATH.with_name(f".{PROVENANCE_PATH.name}.{os.getpid()}.tmp")
+        if os.path.lexists(temporary):
+            data, metadata = _read_regular(temporary, "pending runtime provenance", 8 * 1024 * 1024)
+            if (metadata.st_nlink != 1 or data != _canonical(provenance)
+                    or metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & ~0o660):
+                _fail("pending runtime provenance differs from the verified generation")
+            descriptor = _open_regular(temporary, "pending runtime provenance", len(data))
+            try:
+                if _file_signature(os.fstat(descriptor)) != _file_signature(metadata):
+                    _fail("pending runtime provenance changed before sync")
+                os.fsync(descriptor)
+                if _file_signature(temporary.lstat()) != _file_signature(metadata):
+                    _fail("pending runtime provenance changed before publication")
+                os.replace(temporary, PROVENANCE_PATH)
+            finally:
+                os.close(descriptor)
+            return
     _write_bound_json(PROVENANCE_PATH, provenance, "runtime provenance")
 
 

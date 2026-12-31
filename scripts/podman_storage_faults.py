@@ -258,8 +258,13 @@ def promote_candidate(root):
         pkg, control, build = f["package"], f["control_root"], f["build_root"]
         bd._rotate_package(pkg, f["candidate"], control, f["current"][2], f["current"][1], spec.receipt_bytes)
 
+        publisher_pid = os.getpid()
+
         def operation():
-            bd._recover_package_start(pkg, build, recover_provenance=True)
+            # A container restart can assign the same PID. Exercise a leftover
+            # named temporary as well as an already replaced provenance file.
+            with patch.object(os, "getpid", return_value=publisher_pid):
+                bd._recover_package_start(pkg, build, recover_provenance=True)
             current = bd._validated_package(pkg, "promotion replay", exclude_development_control=True)
             retirement.recover_pending_retirements(bd, pkg, control, build, current)
 
