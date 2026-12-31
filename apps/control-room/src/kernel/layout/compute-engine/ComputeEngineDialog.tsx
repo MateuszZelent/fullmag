@@ -302,7 +302,7 @@ function useComputeConfiguration(
     engine, routing, signedIn, stages, activeSweep, sessionId, catalog, runnerResource, accountLocked, scene: scene.data,
   });
   const mpiIssue = useStudyMpiPlan(engine.sessionHandle, routing.policy.pcss_defaults, routing.target,
-    catalog.mpiLimit, open && connected && routing.target !== "pcss_runner" && !config.issue);
+    catalog, open && connected && routing.target !== "pcss_runner" && !config.issue);
   return mpiIssue ? { ...config, issue: mpiIssue, mayApply: false, reserve: false } : config;
 }
 
