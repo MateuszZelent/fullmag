@@ -26,8 +26,10 @@ const mockPlanStudySweep = vi.fn();
 const mockLaunchStudySweep = vi.fn();
 const mockGetStudySweepRun = vi.fn();
 const mockRetryStudySweepCases = vi.fn();
+const mockCancelStudySweepRun = vi.fn();
 
 const mockKernel = {
+  resources: { getRevision: () => null, subscribe: () => () => undefined },
   api: {
     microLab: {
       queue: mockQueue,
@@ -51,6 +53,7 @@ vi.mock("@/kernel/persistence/ProjectDocumentStatus", () => ({
 
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
   useSceneResource: () => ({ data: activeScene }),
+  useMeshSharedDomainManifestResource: () => ({ data: null }),
 }));
 
 vi.mock("@/kernel/resources/useSessionStatus", () => ({
@@ -253,12 +256,14 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
   let container: HTMLDivElement | null = null;
 
   afterEach(async () => {
+    sessionStorage.clear();
     activeScene = {};
     activeSessionId = "session-sweep-1";
     mockPlanStudySweep.mockReset();
     mockLaunchStudySweep.mockReset();
     mockGetStudySweepRun.mockReset();
     mockRetryStudySweepCases.mockReset();
+    mockCancelStudySweepRun.mockReset();
     mockQueue.mockReset();
     if (root) {
       await act(async () => {
@@ -323,6 +328,7 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
       launchStudySweep: mockLaunchStudySweep,
       getStudySweepRun: mockGetStudySweepRun,
       retryStudySweepCases: mockRetryStudySweepCases,
+      cancelStudySweepRun: mockCancelStudySweepRun,
       state: {
         policy: configuredPolicy,
         session_policies: {},
@@ -364,6 +370,45 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
       );
     });
   }
+
+  it("plans a local pool without a MicroLab sign-in", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+    setupEngine();
+    const engine = mockRemoteEngine();
+    engine.signedIn = false;
+    engine.state.auth_preflight.signed_in = false;
+    await mountDialog();
+    const select = document.querySelector<HTMLSelectElement>('select[aria-label="Sweep execution location"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(select, "local");
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.querySelector('input[aria-label="Sweep CPUs per worker"]')).toBeNull();
+    await act(async () => findButtonByText("Launch Sweep Pool").click());
+    expect(mockLaunchStudySweep).toHaveBeenCalledWith(expect.objectContaining({
+      local: true, project_id: 0, partition: "proxima", requested_device: "gpu",
+    }));
+  });
+
+  it("shows output paths and cancels an active pool", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+    setupEngine();
+    const run = {
+      pool_id: "pool-active", plan: { sweep_node_id: "sweep_bias_field" },
+      pool: makePoolDetail({ pool_id: "pool-active", status: "running" }),
+      fmr_map_directory: "fmr-abc.zarr",
+    };
+    mockLaunchStudySweep.mockResolvedValueOnce(run);
+    mockCancelStudySweepRun.mockResolvedValueOnce({ ...run, pool: { ...run.pool, status: "cancelled" } });
+    await mountDialog();
+    await act(async () => findButtonByText("Launch Sweep Pool").click());
+    expect(document.body.textContent).toContain(run.pool.output_directory);
+    expect(document.body.textContent).toContain("fmr-abc.zarr");
+    await act(async () => findButtonByText("Cancel pool").click());
+    expect(mockCancelStudySweepRun).toHaveBeenCalledWith("pool-active");
+    expect(document.body.textContent).toContain("cancelled");
+  });
 
   function findButtonByText(text: string): HTMLButtonElement {
     const btn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>

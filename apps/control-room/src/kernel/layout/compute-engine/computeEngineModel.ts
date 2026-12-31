@@ -609,6 +609,7 @@ export interface ActiveStudySweepSummary {
   readonly stageCount: number;
   readonly axesSummary: string;
   readonly sceneRevision: number | null;
+  readonly isFmrFieldMap?: boolean;
 }
 
 export interface StudySweepPoolPreviewSummary {
@@ -636,14 +637,15 @@ export function extractSceneRevision(scene: unknown): number | null {
 
 function findFirstEnabledSweepNode(
   nodes: readonly StudyPipelineTreeNode[],
+  sweepId?: string,
 ): StudyPipelineSweepNodeSnapshot | null {
   for (const node of nodes) {
     if (node.nodeKind === "sweep") {
-      if (node.sweep.enabled) return node.sweep;
+      if (node.sweep.enabled && (!sweepId || node.sweep.id === sweepId)) return node.sweep;
       continue;
     }
     if (node.nodeKind === "group" && node.enabled) {
-      const nested = findFirstEnabledSweepNode(node.children);
+      const nested = findFirstEnabledSweepNode(node.children, sweepId);
       if (nested) return nested;
     }
   }
@@ -652,8 +654,8 @@ function findFirstEnabledSweepNode(
 
 function flattenEnabledComputeStages(
   nodes: readonly StudyPipelineTreeNode[],
-): Array<{ readonly stageId: string; readonly stageKind: string }> {
-  const out: Array<{ readonly stageId: string; readonly stageKind: string }> = [];
+): Array<{ readonly stageId: string; readonly stageKind: string; readonly payload: Record<string, unknown> }> {
+  const out: Array<{ readonly stageId: string; readonly stageKind: string; readonly payload: Record<string, unknown> }> = [];
   for (const node of nodes) {
     if (node.nodeKind === "stage") {
       if (!node.entry.enabled) continue;
@@ -666,7 +668,7 @@ function flattenEnabledComputeStages(
           : typeof node.entry.queueId === "string"
             ? node.entry.queueId
             : `stage-${node.entryIndex}`;
-      out.push({ stageId: rawId, stageKind: normalized });
+      out.push({ stageId: rawId, stageKind: normalized, payload: node.entry.payload });
     } else if (node.nodeKind === "group" && node.enabled) {
       out.push(...flattenEnabledComputeStages(node.children));
     }
@@ -674,17 +676,22 @@ function flattenEnabledComputeStages(
   return out;
 }
 
-export function extractActiveSweepLoopFromScene(scene: unknown): ActiveStudySweepSummary | null {
+export function extractActiveSweepLoopFromScene(scene: unknown, sweepId?: string): ActiveStudySweepSummary | null {
   const root = record(scene);
   const study = root.study ?? record(root.scene).study ?? root;
   const source = readStudyStageSource(study);
   if (source.kind !== "pipeline" || !source.treeNodes?.length) return null;
-  const sweep = findFirstEnabledSweepNode(source.treeNodes);
+  const sweep = findFirstEnabledSweepNode(source.treeNodes, sweepId);
   if (!sweep) return null;
 
   const caseCountResult = computeSweepAxisCaseCount(sweep.axes, sweep.combinator);
   const totalCases = Math.max(1, caseCountResult.count || 1);
   const computeStages = flattenEnabledComputeStages(sweep.children);
+  const response = computeStages.find(stage => stage.stageKind === "frequency_response")?.payload;
+  const kVector = response?.frequency_k_vector ?? response?.k_vector;
+  const kSampling = response?.frequency_k_sampling ?? response?.k_sampling;
+  const atKZero = (kVector == null || (Array.isArray(kVector) && kVector.length === 3 &&
+    kVector.every(value => Number(value) === 0))) && kSampling == null;
   const sequentialPrefixUntilStageId =
     sweep.state_policy.kind === "pipelined_continuation"
       ? sweep.state_policy.sequential_prefix_until_stage_id
@@ -723,7 +730,31 @@ export function extractActiveSweepLoopFromScene(scene: unknown): ActiveStudySwee
     stageCount: Math.max(1, computeStages.length),
     axesSummary: axesSummary || "1 axis",
     sceneRevision: extractSceneRevision(scene),
+    isFmrFieldMap: sweep.state_policy.kind === "pipelined_continuation" &&
+      sweep.axes.length === 1 && sweep.axes[0].si_unit === "A/m" && atKZero &&
+      response?.frequency_equilibrium_source === "relax" &&
+      response?.frequency_observable === "absorbed_power_density" &&
+      computeStages.some(stage => stage.stageKind === "relax") &&
+      computeStages.some(stage => stage.stageKind === "frequency_response"),
   };
+}
+
+export function extractStudySweepLoopsFromScene(scene: unknown): ActiveStudySweepSummary[] {
+  const root = record(scene);
+  const source = readStudyStageSource(root.study ?? record(root.scene).study ?? root);
+  if (source.kind !== "pipeline" || !source.treeNodes) return [];
+  const ids: string[] = [];
+  const collect = (nodes: readonly StudyPipelineTreeNode[]) => {
+    for (const node of nodes) {
+      if (node.nodeKind === "sweep" && node.sweep.enabled) ids.push(node.sweep.id);
+      if (node.nodeKind === "group" && node.enabled) collect(node.children);
+    }
+  };
+  collect(source.treeNodes);
+  return ids.flatMap(id => {
+    const sweep = extractActiveSweepLoopFromScene(scene, id);
+    return sweep ? [sweep] : [];
+  });
 }
 
 function formatRequestedDeviceTag(device: MicroLabRequestedDevice): string {
@@ -853,6 +884,9 @@ export function buildSubmitStudySweepDagRequest(input: {
   readonly sweepNodeId: string;
   readonly outputDirectory?: string;
   readonly requestId?: string;
+  readonly local?: boolean;
+  readonly fmrMeshNodes?: number;
+  readonly fmrMaxBandSize?: number;
 }): SubmitStudySweepDagRequest {
   const clampedWorkers = Math.max(
     1,
@@ -871,6 +905,9 @@ export function buildSubmitStudySweepDagRequest(input: {
     time_limit: input.timeLimit.trim(),
     pilot_only: input.pilotOnly,
     sweep_node_id: input.sweepNodeId,
+    ...(input.local ? { local: true } : {}),
+    ...(input.fmrMeshNodes !== undefined ? { fmr_mesh_nodes: input.fmrMeshNodes } : {}),
+    ...(input.fmrMaxBandSize !== undefined ? { fmr_max_band_size: input.fmrMaxBandSize } : {}),
     ...(input.outputDirectory?.trim()
       ? { output_directory: input.outputDirectory.trim() }
       : {}),

@@ -16,7 +16,8 @@ import type {
   RunnerControl, RunnerControlReceipt, RunnerDetail, RunnerList, RunnerLog,
   RunnerPartition, RunnerReadiness, RunnerReceipt, RunnerReserve,
 } from "./microLabRunners";
-import { SESSION_LIMIT_APPROVALS_PATH, SESSION_LIMIT_APPROVAL_PATH } from "./apiPaths";
+import { SESSION_LIMIT_APPROVALS_PATH, SESSION_LIMIT_APPROVAL_PATH, PLATFORM_MICROLAB_STUDY_SWEEPS_FMR_MAP_PATH, PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_CANCEL_PATH } from "./apiPaths";
+import { decodeFmrMap, type DecodedFmrMap } from "./codecs/fmrMapCodec";
 import type { MaterialLibraryResource, MaterialLibraryMutationResource, MaterialLibraryWriteRequest, MaterialLibraryUpdateRequest, MaterialLibraryDeleteRequest, MaterialLibraryDeleteResource, SceneMaterialSource } from "./apiTypes";
 import type { MaterialVersionMutationResource, MaterialVersionPublishRequest, MaterialVersionUpdateRequest } from "./apiTypes";
 import type {
@@ -1230,6 +1231,7 @@ import { recordVisualizationDebugPerformanceMetric } from "@/kernel/performance/
 type FetchLike = typeof fetch;
 type PathParams = Record<string, string | number>;
 type StudyResultBinaryPath =
+  | typeof PLATFORM_MICROLAB_STUDY_SWEEPS_FMR_MAP_PATH
   | typeof PROJECT_STUDY_RESULT_MAGNETIZATION_PATH
   | typeof PROJECT_STUDY_RESULT_TOPOLOGY_PATH
   | typeof PROJECT_STUDY_RESULT_SUPPORT_PATH
@@ -3241,11 +3243,11 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       return readOpenApiResult<MicroLabPoolDetail>(result);
     },
     planStudySweep: async (
-      handle: string,
+      handle: string | null,
       body: SubmitStudySweepDagRequest,
       signal?: AbortSignal,
     ): Promise<StudySweepDagPlanPreview> => {
-      this.requireMicroLabTarget();
+      if (handle) this.requireMicroLabTarget();
       if (body.requested_device === "gpu" && body.partition !== "proxima") {
         throw new ControlRoomApiError(
           "GPU execution requires the Proxima GPU partition. CPU-only partitions cannot satisfy forced GPU runs.",
@@ -3258,21 +3260,21 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         PLATFORM_MICROLAB_STUDY_SWEEPS_PLAN_PATH,
         {
           body,
-          params: { header: { "x-fullmag-microlab-session": handle } },
+          params: handle ? { header: { "x-fullmag-microlab-session": handle } } : {},
           cache: "no-store",
           redirect: "error",
           signal,
-        },
+        } as never,
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<StudySweepDagPlanPreview>(result);
     },
     launchStudySweep: async (
-      handle: string,
+      handle: string | null,
       body: SubmitStudySweepDagRequest,
       signal?: AbortSignal,
     ): Promise<StudySweepDagRunResponse> => {
-      this.requireMicroLabTarget();
+      if (handle) this.requireMicroLabTarget();
       if (body.requested_device === "gpu" && body.partition !== "proxima") {
         throw new ControlRoomApiError(
           "GPU execution requires the Proxima GPU partition. CPU-only partitions cannot satisfy forced GPU runs.",
@@ -3285,55 +3287,93 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         PLATFORM_MICROLAB_STUDY_SWEEPS_RUNS_PATH,
         {
           body,
-          params: { header: { "x-fullmag-microlab-session": handle } },
+          params: handle ? { header: { "x-fullmag-microlab-session": handle } } : {},
           cache: "no-store",
           redirect: "error",
           signal,
-        },
+        } as never,
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<StudySweepDagRunResponse>(result);
     },
     getStudySweepRun: async (
-      handle: string,
+      handle: string | null,
       poolId: string,
       signal?: AbortSignal,
     ): Promise<StudySweepDagRunResponse> => {
-      this.requireMicroLabTarget();
+      if (handle) this.requireMicroLabTarget();
       const result = await this.transport.GET(
         PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_DETAIL_PATH,
         {
           params: {
             path: { pool_id: poolId },
-            header: { "x-fullmag-microlab-session": handle },
+            ...(handle ? { header: { "x-fullmag-microlab-session": handle } } : {}),
           },
           cache: "no-store",
           redirect: "error",
           signal,
-        },
+        } as never,
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<StudySweepDagRunResponse>(result);
+    },
+    getStudySweepFmrMap: async (
+      handle: string | null,
+      poolId: string,
+      signal?: AbortSignal,
+    ): Promise<BinaryResourceResult<DecodedFmrMap>> => {
+      if (handle) this.requireMicroLabTarget();
+      return this.requestBinaryResource(
+        PLATFORM_MICROLAB_STUDY_SWEEPS_FMR_MAP_PATH,
+        "fmr-map",
+        decodeFmrMap,
+        { signal, maxResponseBytes: 256 * 1024 * 1024 },
+        { pool_id: poolId },
+        undefined,
+        undefined,
+        handle ? { "x-fullmag-microlab-session": handle } : undefined,
+      );
+    },
+    cancelStudySweepRun: async (
+      handle: string | null,
+      poolId: string,
+      signal?: AbortSignal,
+    ): Promise<StudySweepDagRunResponse> => {
+      if (handle) this.requireMicroLabTarget();
+      const result = await this.transport.POST(
+        PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_CANCEL_PATH as never,
+        {
+          params: {
+            path: { pool_id: poolId },
+            ...(handle ? { header: { "x-fullmag-microlab-session": handle } } : {}),
+          },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never,
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<StudySweepDagRunResponse>(result);
     },
     retryStudySweepCases: async (
-      handle: string,
+      handle: string | null,
       poolId: string,
       body: RetryStudySweepCasesRequest,
       signal?: AbortSignal,
     ): Promise<StudySweepDagRunResponse> => {
-      this.requireMicroLabTarget();
+      if (handle) this.requireMicroLabTarget();
       const result = await this.transport.POST(
         PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_RETRY_PATH,
         {
           body,
           params: {
             path: { pool_id: poolId },
-            header: { "x-fullmag-microlab-session": handle },
+            ...(handle ? { header: { "x-fullmag-microlab-session": handle } } : {}),
           },
           cache: "no-store",
           redirect: "error",
           signal,
-        },
+        } as never,
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<StudySweepDagRunResponse>(result);

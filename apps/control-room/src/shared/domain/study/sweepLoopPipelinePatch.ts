@@ -109,6 +109,11 @@ export interface StudyPipelineMergePatchTransaction {
   readonly merge_patch: {
     readonly study: {
       readonly study_pipeline: JsonObject;
+      readonly requested_backend?: "fem";
+      readonly backend?: "fem";
+      readonly fem_magnetization_order?: 1;
+      readonly requested_precision?: "double";
+      readonly requested_mode?: "strict";
     };
   };
 }
@@ -129,6 +134,7 @@ export interface AddStudyPipelineSweepPatchResult {
 export function buildAddStudyPipelineSweepMergePatch(
   baseRevision: number,
   scene: unknown,
+  preset: "sweep" | "fmr" = "sweep",
 ): AddStudyPipelineSweepPatchResult {
   const study = asRecord(asRecord(scene)?.study);
   const source = readStudyStageSource(study);
@@ -156,13 +162,14 @@ export function buildAddStudyPipelineSweepMergePatch(
 
   const sweepId = allocateUniquePipelineId("sweep_loop", usedIds);
   const sweepNumber = sweepId.slice("sweep_loop_".length);
-  const sweepLabel = `Sweep Loop ${sweepNumber}`;
+  const sweepLabel = preset === "fmr" ? `FMR field sweep ${sweepNumber}` : `Sweep Loop ${sweepNumber}`;
   const setFieldId = allocateUniquePipelineId(`${sweepId}_set_field`, usedIds);
   const relaxId = allocateUniquePipelineId(`${sweepId}_relax`, usedIds);
+  const responseId = preset === "fmr" ? allocateUniquePipelineId(`${sweepId}_response`, usedIds) : null;
 
-  const startSi = 0.0;
-  const stopSi = 0.1 / MU0_T_PER_APM; // 100 mT in canonical SI A/m
-  const count = 5;
+  const startSi = preset === "fmr" ? 0.030 / MU0_T_PER_APM : 0;
+  const stopSi = (preset === "fmr" ? 0.029 : 0.1) / MU0_T_PER_APM;
+  const count = preset === "fmr" ? 2 : 5;
   const valuesSi = makeLinspaceValuesSi(startSi, stopSi, count);
 
   const sweepNode: JsonObject = {
@@ -186,18 +193,22 @@ export function buildAddStudyPipelineSweepMergePatch(
       },
     ],
     combinator: "product",
-    state_policy: {
-      kind: "independent",
-      seed: { kind: "authored_initial_state" },
-    },
+    state_policy: preset === "fmr"
+      ? {
+          kind: "pipelined_continuation",
+          sequential_prefix_until_stage_id: relaxId,
+          carry_ports: [{
+            from_stage_id: relaxId, from_port: "final_state",
+            to_stage_id: relaxId, to_port: "initial_state",
+          }],
+        }
+      : { kind: "independent", seed: { kind: "authored_initial_state" } },
     invalidation_scope: "equilibrium_fixed_mesh",
-    field_retention: {
-      policy: "top_modes",
-      top_k: 6,
-      store_equilibrium_m: true,
-    },
+    field_retention: preset === "fmr"
+      ? { policy: "spectrum_only", store_equilibrium_m: true }
+      : { policy: "top_modes", top_k: 6, store_equilibrium_m: true },
     children: [
-      {
+      ...(preset === "fmr" ? [] : [{
         node_kind: "primitive",
         id: setFieldId,
         label: "Set External Field",
@@ -206,7 +217,7 @@ export function buildAddStudyPipelineSweepMergePatch(
         payload: {
           h_ext_a_per_m_expr: ["$sw.B_ext_x", 0.0, 0.0],
         },
-      },
+      }]),
       {
         node_kind: "primitive",
         id: relaxId,
@@ -214,9 +225,39 @@ export function buildAddStudyPipelineSweepMergePatch(
         enabled: true,
         stage_kind: "relax",
         payload: {
-          torque_tolerance_a_per_m: DEFAULT_RELAX_TORQUE_APM,
+          ...(preset === "fmr" ? { algorithm: "projected_gradient_bb" } : {}),
+          ...(preset === "fmr"
+            ? { torque_tolerance_apm: 1e-4, max_steps: 50000 }
+            : { torque_tolerance_a_per_m: DEFAULT_RELAX_TORQUE_APM }),
         },
       },
+      ...(responseId ? [{
+        node_kind: "primitive",
+        id: responseId,
+        label: "Driven FMR response",
+        enabled: true,
+        stage_kind: "frequency_response",
+        payload: {
+          calculation_mode: "fmr_response",
+          equilibrium_source: "relax",
+          frequency_calculation_mode: "fmr_response",
+          frequency_equilibrium_source: "relax",
+          include_demag: true,
+          frequency_include_demag: true,
+          damping_policy: "include",
+          frequency_damping_policy: "include",
+          normalization: "unit_l2",
+          bc: "free",
+          magnetostatic_bc: "open",
+          solver_method: "auto",
+          frequency_solver_method: "auto",
+          frequency_values_hz: makeLinspaceValuesSi(1e9, 4e9, 301),
+          frequency_excitation_field_au_per_m: [0, 1, 0],
+          excitation_phase_rad: 0,
+          frequency_excitation_phase_rad: 0,
+          frequency_observable: "absorbed_power_density",
+        },
+      }] : []),
     ],
   };
 
@@ -227,6 +268,11 @@ export function buildAddStudyPipelineSweepMergePatch(
       base_revision: baseRevision,
       merge_patch: {
         study: {
+          ...(preset === "fmr" ? {
+            backend: "fem" as const, requested_backend: "fem" as const,
+            fem_magnetization_order: 1 as const, requested_precision: "double" as const,
+            requested_mode: "strict" as const,
+          } : {}),
           study_pipeline: {
             ...basePipeline,
             version: "study_pipeline.v3",

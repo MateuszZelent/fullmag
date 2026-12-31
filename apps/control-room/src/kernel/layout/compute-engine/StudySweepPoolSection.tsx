@@ -21,7 +21,9 @@ import type {
   StudySweepDagRunResponse,
 } from "@/kernel/api/apiTypes";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
+import { useMeshSharedDomainManifestResource } from "@/kernel/resources/geometryLifecycleResources";
 import type { useRemoteEngine } from "@/kernel/resources/useRemoteEngine";
+import { useStudySweepFmrMapResource } from "@/kernel/resources/useStudySweepFmrMapResource";
 import {
   formatInvalidationScopeLabel,
   MAX_SWEEP_WORKERS,
@@ -43,8 +45,18 @@ import {
   type ActiveStudySweepSummary,
 } from "./computeEngineModel";
 import type { useEngineProjects } from "./useEngineProjects";
+import { FmrMapView } from "./FmrMapView";
 
 const PLAN_DEBOUNCE_MS = 150;
+
+function getFmrBands(plan: StudySweepDagPlanPreview | null | undefined) {
+  return (plan as (StudySweepDagPlanPreview & {
+    fmr_frequency_bands?: Array<{
+      start_index: number; end_index_exclusive: number; total_count: number;
+      first_hz: number; last_hz: number;
+    }>;
+  }) | null | undefined)?.fmr_frequency_bands ?? [];
+}
 
 function parseNumericInput(raw: string): number {
   const trimmed = raw.trim();
@@ -84,6 +96,7 @@ export interface StudySweepPoolSectionProps {
   readonly engine: ReturnType<typeof useRemoteEngine>;
   readonly onConnect: () => void;
   readonly onOpenMicroLab: () => void;
+  readonly initialLocal?: boolean;
 }
 
 export function StudySweepPoolSection({
@@ -95,10 +108,20 @@ export function StudySweepPoolSection({
   engine,
   onConnect,
   onOpenMicroLab,
+  initialLocal = false,
 }: StudySweepPoolSectionProps) {
   const projectPickerId = useId();
+  const [local, setLocal] = useState(initialLocal);
+  const [activeRunLocal, setActiveRunLocal] = useState(false);
+  const [resumeId, setResumeId] = useState("");
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const [meshNodes, setMeshNodes] = useState("");
+  const [maxBandSize, setMaxBandSize] = useState("");
   const [projectId, setProjectId] = useState<number | null>(defaults.project_id ?? null);
-  const [partition, setPartition] = useState<MicroLabPoolPartition>(defaults.partition);
+  const [partition, setPartition] = useState<MicroLabPoolPartition>(
+    initialLocal ? (defaults.requested_device === "gpu" ? "proxima" : "proxima-cpu") : defaults.partition,
+  );
   const [requestedDevice, setRequestedDevice] = useState<MicroLabRequestedDevice>(
     defaults.requested_device,
   );
@@ -112,6 +135,12 @@ export function StudySweepPoolSection({
     ? Math.max(PCSS_MINIMUM_MEMORY_GB, defaults.memory_gb)
     : PCSS_DEFAULT_MEMORY_GB);
   const [timeLimit, setTimeLimit] = useState<string>(defaults.per_compute_time_limit);
+  const meshManifest = useMeshSharedDomainManifestResource({ enabled: Boolean(sweep.isFmrFieldMap) });
+  const manifestRevision = meshManifest.data?.validated_for_scene_revision ??
+    meshManifest.data?.source_scene_revision;
+  const publishedNodes = manifestRevision === sweep.sceneRevision
+    ? meshManifest.data?.topology_counts?.node_count : undefined;
+  const effectiveMeshNodes = meshNodes.trim() ? Number(meshNodes) : publishedNodes;
 
   const [serverPlanState, setServerPlanState] = useState<{
     readonly key: string;
@@ -122,7 +151,7 @@ export function StudySweepPoolSection({
     readonly message: string;
   } | null>(null);
   const [activeRun, setActiveRun] = useState<StudySweepDagRunResponse | null>(null);
-  const [actionBusy, setActionBusy] = useState<"pilot" | "launch" | "retry" | null>(null);
+  const [actionBusy, setActionBusy] = useState<"pilot" | "launch" | "retry" | "cancel" | null>(null);
 
   const availablePartitions: readonly MicroLabPoolPartition[] =
     catalog.partitions.length > 0
@@ -139,29 +168,32 @@ export function StudySweepPoolSection({
           : null;
 
   const gpuPartitionProblem = validateGpuPartitionChoice(requestedDevice, partition);
-  const validationProblem = !signedIn
+  const fmrInputProblem = !sweep.isFmrFieldMap ? null
+    : meshNodes.trim() && (!Number.isSafeInteger(Number(meshNodes)) || Number(meshNodes) < 1)
+      ? "Mesh nodes must be a positive integer."
+      : maxBandSize.trim() && (!Number.isInteger(Number(maxBandSize)) || Number(maxBandSize) < 1 || Number(maxBandSize) > 252)
+        ? "Frequency band size must be an integer from 1 to 252." : null;
+  const validationProblem = !local && !signedIn
     ? "Sign in to MicroLab to plan and launch PCSS study sweep pools."
-    : catalog.loading
-      ? "Loading your PCSS projects…"
-      : catalog.error
-        ? catalog.error
-        : !sessionId
-          ? "Open a committed Fullmag session before launching a study sweep pool."
-          : sweep.sceneRevision === null
-            ? "Commit or reload the scene so the sweep pool can pin a scene revision."
-            : !projectId
-              ? "Select a PCSS project to store sweep pool scratch and Zarr outputs."
-              : catalog.projects.length > 0 && !catalog.projects.some((p) => p.id === projectId)
-                ? "The selected project is unavailable. Choose an available PCSS project."
-                : catalog.partitions.length > 0 && !catalog.partitions.includes(partition)
-                  ? "Select an available PCSS partition."
-                  : gpuPartitionProblem
-                    ? gpuPartitionProblem
-                    : !Number.isInteger(numCpus) || numCpus < PCSS_MINIMUM_NUM_CPUS || numCpus > 256
-                      ? `Allocate ${PCSS_MINIMUM_NUM_CPUS} to 256 CPU cores per worker.`
-                      : !Number.isInteger(memoryGb) || memoryGb < PCSS_MINIMUM_MEMORY_GB || memoryGb > 2048
-                        ? `Choose ${PCSS_MINIMUM_MEMORY_GB} to 2048 GB RAM per worker.`
-                      : retryResourceProblem;
+    : !local && catalog.loading ? "Loading your PCSS projects…"
+    : !local && catalog.error ? catalog.error
+    : !sessionId ? "Open a committed Fullmag session before launching a study sweep pool."
+    : sweep.sceneRevision === null ? "Commit or reload the scene so the sweep pool can pin a scene revision."
+    : !local && !projectId ? "Select a PCSS project to store sweep pool scratch and Zarr outputs."
+    : !local && catalog.projects.length > 0 && !catalog.projects.some(p => p.id === projectId)
+      ? "The selected project is unavailable. Choose an available PCSS project."
+    : !local && catalog.partitions.length > 0 && !catalog.partitions.includes(partition)
+      ? "Select an available PCSS partition."
+    : gpuPartitionProblem ?? fmrInputProblem ?? (
+      sweep.isFmrFieldMap && (!Number.isInteger(memoryGb) || memoryGb < 1 || memoryGb > 2048)
+        ? "Choose 1 to 2048 GiB for the FMR worker memory budget."
+      :
+      !local && (!Number.isInteger(numCpus) || numCpus < PCSS_MINIMUM_NUM_CPUS || numCpus > 256)
+        ? `Allocate ${PCSS_MINIMUM_NUM_CPUS} to 256 CPU cores per worker.`
+        : !local && (!Number.isInteger(memoryGb) || memoryGb < PCSS_MINIMUM_MEMORY_GB || memoryGb > 2048)
+          ? `Choose ${PCSS_MINIMUM_MEMORY_GB} to 2048 GB RAM per worker.`
+          : retryResourceProblem
+    );
 
   const planSweep = engine.planStudySweep;
   const launchSweep = engine.launchStudySweep;
@@ -180,14 +212,18 @@ export function StudySweepPoolSection({
     memoryGb,
     timeLimit.trim(),
     defaults.output_directory ?? null,
+    local,
+    meshNodes,
+    maxBandSize,
+    effectiveMeshNodes,
   ]);
 
   useEffect(() => {
     if (
-      !signedIn ||
+      (!local && !signedIn) ||
       !sessionId ||
       sweep.sceneRevision === null ||
-      !projectId ||
+      (!local && !projectId) ||
       validationProblem ||
       typeof planSweep !== "function"
     ) {
@@ -197,7 +233,7 @@ export function StudySweepPoolSection({
     const request = buildSubmitStudySweepDagRequest({
       sessionId,
       sceneRevision: sweep.sceneRevision,
-      projectId,
+      projectId: local ? 0 : projectId!,
       partition,
       requestedDevice,
       maxWorkers,
@@ -206,7 +242,10 @@ export function StudySweepPoolSection({
       timeLimit,
       pilotOnly: false,
       sweepNodeId: sweep.sweepNodeId,
-      outputDirectory: defaults.output_directory,
+      outputDirectory: local ? undefined : defaults.output_directory,
+      local,
+      fmrMeshNodes: sweep.isFmrFieldMap ? effectiveMeshNodes : undefined,
+      fmrMaxBandSize: sweep.isFmrFieldMap && maxBandSize.trim() ? Number(maxBandSize) : undefined,
     });
     const timer = window.setTimeout(() => {
       void Promise.resolve(planSweep(request, controller.signal))
@@ -231,6 +270,11 @@ export function StudySweepPoolSection({
     };
   }, [
     signedIn,
+    local,
+    meshNodes,
+    maxBandSize,
+    effectiveMeshNodes,
+    sweep.isFmrFieldMap,
     sessionId,
     sweep.sceneRevision,
     sweep.sweepNodeId,
@@ -253,6 +297,36 @@ export function StudySweepPoolSection({
     activePoolStatus === "provisioning" ||
     activePoolStatus === "running" ||
     activePoolStatus === "paused";
+  const fmrBands = getFmrBands(activeRun?.plan);
+  const mapResource = useStudySweepFmrMapResource(
+    fmrBands.length && (activeRun?.pool.completed_tasks ?? 0) > 0 ? activePoolId : null,
+    activeRun?.pool.completed_tasks ?? 0,
+    activeRunLocal,
+    engine.getStudySweepFmrMap,
+  );
+
+  useEffect(() => {
+    if (!sessionId || typeof getSweepRun !== "function") return;
+    let saved: { id?: unknown; local?: unknown } | null = null;
+    try {
+      const value = sessionStorage.getItem(`fullmag:fmr-pool:${sessionId}:${sweep.sweepNodeId}`);
+      saved = value ? JSON.parse(value) : null;
+    } catch { return; }
+    if (!saved || typeof saved.id !== "string" || (!saved.local && !signedIn)) return;
+    const controller = new AbortController();
+    const isLocal = saved.local === true;
+    void Promise.resolve(isLocal
+      ? getSweepRun(saved.id, controller.signal, true)
+      : getSweepRun(saved.id, controller.signal)).then(run => {
+      if (controller.signal.aborted || !run || run.plan.sweep_node_id !== sweep.sweepNodeId) return;
+      setActiveRun(run);
+      setActiveRunLocal(isLocal);
+      setLocal(isLocal);
+      setPartition(run.plan.partition);
+      setRequestedDevice(run.plan.requested_device);
+    }).catch(() => undefined);
+    return () => controller.abort();
+  }, [sessionId, sweep.sweepNodeId, signedIn, getSweepRun]);
 
   useEffect(() => {
     if (!activePoolId || !activeRunNonTerminal || typeof getSweepRun !== "function") return;
@@ -261,13 +335,18 @@ export function StudySweepPoolSection({
     const timer = window.setInterval(() => {
       if (inFlight) return;
       inFlight = true;
-      void Promise.resolve(getSweepRun(activePoolId, controller.signal))
+      void Promise.resolve(activeRunLocal
+        ? getSweepRun(activePoolId, controller.signal, true)
+        : getSweepRun(activePoolId, controller.signal))
         .then((next) => {
           if (!controller.signal.aborted && next) {
             setActiveRun(next);
+            setPollError(null);
           }
         })
-        .catch(() => undefined)
+        .catch(cause => {
+          if (!controller.signal.aborted) setPollError(cause instanceof Error ? cause.message : "Could not refresh the sweep.");
+        })
         .finally(() => {
           inFlight = false;
         });
@@ -276,7 +355,7 @@ export function StudySweepPoolSection({
       window.clearInterval(timer);
       controller.abort();
     };
-  }, [activePoolId, activeRunNonTerminal, getSweepRun]);
+  }, [activePoolId, activeRunNonTerminal, activeRunLocal, getSweepRun]);
 
   const serverPlan =
     !validationProblem && serverPlanState?.key === planRequestKey
@@ -297,6 +376,10 @@ export function StudySweepPoolSection({
 
   function handleDeviceChange(next: MicroLabRequestedDevice) {
     setRequestedDevice(next);
+    if (local) {
+      setPartition(next === "gpu" ? "proxima" : "proxima-cpu");
+      return;
+    }
     if (next === "gpu" && availablePartitions.includes("proxima")) {
       setPartition("proxima");
     } else if (next === "cpu" && partition === "proxima") {
@@ -305,12 +388,33 @@ export function StudySweepPoolSection({
     }
   }
 
+  async function handleResume() {
+    if (!resumeId.trim() || typeof getSweepRun !== "function") return;
+    setResumeError(null);
+    try {
+      const run = await getSweepRun(resumeId.trim(), undefined, local);
+      if (!run || run.plan.sweep_node_id !== sweep.sweepNodeId) {
+        setResumeError("The pool is unavailable or belongs to another sweep.");
+        return;
+      }
+      setActiveRun(run);
+      setActiveRunLocal(local);
+      if (sessionId) {
+        try {
+          sessionStorage.setItem(`fullmag:fmr-pool:${sessionId}:${sweep.sweepNodeId}`, JSON.stringify({ id: run.pool_id, local }));
+        } catch { /* Storage may be unavailable. */ }
+      }
+    } catch (cause) {
+      setResumeError(cause instanceof Error ? cause.message : "Could not resume the sweep.");
+    }
+  }
+
   async function handleLaunch(pilotOnly: boolean) {
     if (
       validationProblem ||
       !sessionId ||
       sweep.sceneRevision === null ||
-      !projectId ||
+      (!local && !projectId) ||
       typeof launchSweep !== "function"
     ) {
       return;
@@ -320,7 +424,7 @@ export function StudySweepPoolSection({
       const request = buildSubmitStudySweepDagRequest({
         sessionId,
         sceneRevision: sweep.sceneRevision,
-        projectId,
+        projectId: local ? 0 : projectId!,
         partition,
         requestedDevice,
         maxWorkers,
@@ -329,11 +433,19 @@ export function StudySweepPoolSection({
         timeLimit,
         pilotOnly,
         sweepNodeId: sweep.sweepNodeId,
-        outputDirectory: defaults.output_directory,
+      outputDirectory: local ? undefined : defaults.output_directory,
+        local,
+        fmrMeshNodes: sweep.isFmrFieldMap ? effectiveMeshNodes : undefined,
+        fmrMaxBandSize: sweep.isFmrFieldMap && maxBandSize.trim() ? Number(maxBandSize) : undefined,
       });
       const response = await launchSweep(request);
       if (response) {
         setActiveRun(response);
+        setActiveRunLocal(local);
+        setPollError(null);
+        try {
+          sessionStorage.setItem(`fullmag:fmr-pool:${sessionId}:${sweep.sweepNodeId}`, JSON.stringify({ id: response.pool_id, local }));
+        } catch { /* Storage may be unavailable. */ }
       }
     } finally {
       setActionBusy(null);
@@ -344,14 +456,35 @@ export function StudySweepPoolSection({
     if (!activeRun || retryResourceProblem || typeof retrySweepCases !== "function") return;
     setActionBusy("retry");
     try {
-      const response = await retrySweepCases(activeRun.pool_id, {
+      const request = {
         memory_gb: memoryGb,
         time_limit: timeLimit.trim(),
         max_workers: maxWorkers,
-      });
+      };
+      const response = await (activeRunLocal
+        ? retrySweepCases(activeRun.pool_id, request, true)
+        : retrySweepCases(activeRun.pool_id, request));
       if (response) {
         setActiveRun(response);
+        if (sessionId) {
+          try {
+            sessionStorage.setItem(`fullmag:fmr-pool:${sessionId}:${sweep.sweepNodeId}`, JSON.stringify({ id: response.pool_id, local: activeRunLocal }));
+          } catch { /* Storage may be unavailable. */ }
+        }
       }
+    } finally {
+      setActionBusy(null);
+    }
+  }
+
+  async function handleCancel() {
+    if (!activeRun || !activeRunNonTerminal || typeof engine.cancelStudySweepRun !== "function") return;
+    setActionBusy("cancel");
+    try {
+      const response = await (activeRunLocal
+        ? engine.cancelStudySweepRun(activeRun.pool_id, true)
+        : engine.cancelStudySweepRun(activeRun.pool_id));
+      if (response) setActiveRun(response);
     } finally {
       setActionBusy(null);
     }
@@ -366,7 +499,8 @@ export function StudySweepPoolSection({
   }
 
   const busy = actionBusy !== null || Boolean(engine.busyAction);
-  const canLaunch = !busy && !validationProblem && typeof launchSweep === "function";
+  const canLaunch = !busy && !validationProblem && !planError &&
+    (!sweep.isFmrFieldMap || Boolean(serverPlan)) && typeof launchSweep === "function";
   const activeRunFailedCount = activeRun?.pool.failed_tasks ?? 0;
   const activeRunTerminal =
     activeRun !== null &&
@@ -376,14 +510,14 @@ export function StudySweepPoolSection({
 
   return (
     <section
-      aria-label="Parametric Study Sweep — PCSS Parallel Pool"
+      aria-label="Parametric Study Sweep"
       className="fm-ce__sweep"
     >
       <div className="fm-ce__sweep-head">
         <div className="fm-ce__sweep-title">
           <GitFork size={16} aria-hidden="true" />
           <div>
-            <strong>Parametric Study Sweep — PCSS Parallel Pool</strong>
+            <strong>{local ? "Parametric Study Sweep — Local" : "Parametric Study Sweep — PCSS Parallel Pool"}</strong>
             <p>
               {sweep.label} · {sweep.axesSummary}
             </p>
@@ -421,9 +555,64 @@ export function StudySweepPoolSection({
             <span>{preview.clampingExplanation}</span>
           </p>
         )}
+        {getFmrBands(serverPlan).map(band => (
+          <p key={band.start_index}>
+            Band {band.start_index + 1}–{band.end_index_exclusive} of {band.total_count}
+            {" · "}{band.first_hz / 1e9}–{band.last_hz / 1e9} GHz
+          </p>
+        ))}
       </div>
 
-      {!signedIn ? (
+      <label className="fm-ce__field">
+        Execution location
+        <select aria-label="Sweep execution location" value={local ? "local" : "pcss"} disabled={actionBusy !== null}
+          onChange={event => {
+            const nextLocal = event.target.value === "local";
+            setLocal(nextLocal);
+            if (nextLocal) setPartition(requestedDevice === "gpu" ? "proxima" : "proxima-cpu");
+          }}>
+          <option value="local">Local</option>
+          <option value="pcss" disabled={initialLocal}>PCSS parallel pool</option>
+        </select>
+      </label>
+
+      {sweep.isFmrFieldMap && (
+        <fieldset className="fm-ce__sweep-resources">
+          <legend>FMR frequency bands</legend>
+          <label className="fm-ce__field">
+            Mesh nodes for memory estimate
+            <input type="number" min={1} step={1} value={meshNodes}
+              placeholder={publishedNodes ? `Published mesh: ${publishedNodes}` : "Unknown"}
+              onChange={event => setMeshNodes(event.target.value)} />
+          </label>
+          {local && <label className="fm-ce__field">
+            Worker memory budget (GiB)
+            <input type="number" min={1} max={2048} step={1} value={memoryGb || ""}
+              onChange={event => setMemoryGb(parseNumericInput(event.target.value))} />
+          </label>}
+          {effectiveMeshNodes && Number.isSafeInteger(effectiveMeshNodes) && effectiveMeshNodes > 0 && (
+            <p>Approximate uncompressed magnetization arrays for all visits, assuming three float64 values per node
+              {" · "}{(24 * effectiveMeshNodes * sweep.totalCases / 1024 ** 3).toFixed(2)} GiB.</p>
+          )}
+          <label className="fm-ce__field">
+            Maximum frequencies per band
+            <input type="number" min={1} max={252} step={1} value={maxBandSize} placeholder="Automatic"
+              onChange={event => setMaxBandSize(event.target.value)} />
+          </label>
+          <p>Each field visit relaxes once. Frequency bands reuse that equilibrium. Smaller bands reduce peak memory and increase shard count. Stored equilibrium fields grow with mesh size and field count.</p>
+        </fieldset>
+      )}
+
+      <div className="fm-ce__field">
+        <label>Resume an existing pool
+          <input value={resumeId} onChange={event => setResumeId(event.target.value)} placeholder="Pool ID" />
+        </label>
+        <Button type="button" size="sm" variant="secondary" disabled={!resumeId.trim() || (!local && !signedIn)}
+          onClick={() => void handleResume()}>Resume</Button>
+        {resumeError && <p role="alert">{resumeError}</p>}
+      </div>
+
+      {!local && !signedIn ? (
         <div className="fm-ce__results">
           <div>
             <strong>Connect MicroLab for parallel sweep pools</strong>
@@ -435,7 +624,7 @@ export function StudySweepPoolSection({
         </div>
       ) : (
         <>
-          {catalog.projects.length > 0 && (
+          {!local && catalog.projects.length > 0 && (
             <MicroLabProjectPicker
               id={projectPickerId}
               projects={catalog.projects}
@@ -472,7 +661,7 @@ export function StudySweepPoolSection({
               </div>
             </fieldset>
 
-            <label className="fm-ce__field">
+            {!local && <label className="fm-ce__field">
               PCSS partition
               <select
                 aria-label="Sweep PCSS partition"
@@ -490,7 +679,7 @@ export function StudySweepPoolSection({
                   </option>
                 ))}
               </select>
-            </label>
+            </label>}
           </div>
 
           {/* Pool Worker & Per-Worker Resource Topology */}
@@ -507,7 +696,7 @@ export function StudySweepPoolSection({
                 value={preview.isSequentialContinuation ? 1 : maxWorkers || ""}
               />
             </label>
-            <label className="fm-ce__field">
+            {!local && <label className="fm-ce__field">
               CPUs / worker
               <input
                 aria-label="Sweep CPUs per worker"
@@ -518,8 +707,8 @@ export function StudySweepPoolSection({
                 type="number"
                 value={numCpus || ""}
               />
-            </label>
-            <label className="fm-ce__field">
+            </label>}
+            {!local && <label className="fm-ce__field">
               RAM (GB)
               <input
                 aria-label="Sweep RAM per worker"
@@ -530,8 +719,8 @@ export function StudySweepPoolSection({
                 type="number"
                 value={memoryGb || ""}
               />
-            </label>
-            <label className="fm-ce__field">
+            </label>}
+            {!local && <label className="fm-ce__field">
               Walltime
               <input
                 aria-label="Sweep walltime"
@@ -541,7 +730,7 @@ export function StudySweepPoolSection({
                 type="text"
                 value={timeLimit}
               />
-            </label>
+            </label>}
           </div>
 
           {(validationProblem || planError) && (
@@ -591,6 +780,14 @@ export function StudySweepPoolSection({
                 max={Math.max(1, activeRun.pool.total_tasks)}
                 value={activeRun.pool.completed_tasks}
               />
+              <p>Pool ID {activeRun.pool_id}</p>
+              <p>Output directory · <code>{activeRun.pool.output_directory}</code></p>
+              {activeRun.fmr_map_directory && (
+                <p>FMR map directory (relative to output) · <code>{activeRun.fmr_map_directory}</code></p>
+              )}
+              {pollError && <p role="alert">{pollError}</p>}
+              {mapResource.error && <p role="alert">FMR map unavailable · {mapResource.error.message}</p>}
+              {mapResource.data && <FmrMapView map={mapResource.data} />}
               {activeRun.pilot_sizing && (
                 <div className="fm-ce__sweep-sizing">
                   <div>
@@ -615,6 +812,11 @@ export function StudySweepPoolSection({
                 </div>
               )}
               <div className="fm-ce__line">
+                {activeRunNonTerminal && (
+                  <Button disabled={busy} onClick={() => void handleCancel()} size="sm" type="button" variant="secondary">
+                    {actionBusy === "cancel" ? "Cancelling…" : "Cancel pool"}
+                  </Button>
+                )}
                 {activeRunFailedCount > 0 && (
                   <Button
                     disabled={
@@ -634,9 +836,9 @@ export function StudySweepPoolSection({
                       : `Retry Failed Cases (${activeRunFailedCount})`}
                   </Button>
                 )}
-                <Button onClick={onOpenMicroLab} size="sm" type="button" variant="ghost">
+                {!activeRunLocal && <Button onClick={onOpenMicroLab} size="sm" type="button" variant="ghost">
                   Open MicroLab monitor
-                </Button>
+                </Button>}
               </div>
             </div>
           )}

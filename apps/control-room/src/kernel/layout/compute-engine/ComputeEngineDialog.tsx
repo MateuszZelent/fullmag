@@ -21,7 +21,7 @@ import { matchIdleRunner } from "./matchIdleRunner";
 import { ComputeAllocation } from "./ComputeAllocation";
 import {
   canSplitStudy, describeHandoff, extractActiveSweepLoopFromScene, extractStudyDagStages,
-  forSession, runnerStudyProblem, setStudyRouting, studyMode, studyTargets,
+  forSession, runnerStudyProblem, setStudyRouting, studyMode, studyTargets, extractStudySweepLoopsFromScene,
   type ActiveStudySweepSummary, type ComputeMode, type RemoteTarget, type StudyDagStageItem,
 } from "./computeEngineModel";
 import { StudySweepPoolSection } from "./StudySweepPoolSection";
@@ -30,6 +30,7 @@ import { useEngineProjects } from "./useEngineProjects";
 export interface ComputeEngineDialogProps {
   readonly open: boolean;
   readonly message?: string;
+  readonly initialSweepId?: string;
   readonly onOpenChange: (open: boolean) => void;
   readonly onNavigateToHomeSection?: (section: "settings" | "microlab") => void;
 }
@@ -280,12 +281,16 @@ function useComputeConfiguration(
   open: boolean,
   engine: ReturnType<typeof useRemoteEngine>,
   runnerResource: ReturnType<typeof useMicroLabRunners>,
+  initialSweepId?: string,
 ) {
   const identity = useSessionResourceIdentity();
   const scene = useSceneResource({ enabled: open && identity !== null });
   const sessionId = identity?.sessionId;
   const stages = extractStudyDagStages(scene.data);
-  const activeSweep = extractActiveSweepLoopFromScene(scene.data);
+  const sweeps = extractStudySweepLoopsFromScene(scene.data);
+  const [selectedSweepId, setSelectedSweepId] = useState<string | null>(initialSweepId ?? null);
+  const activeSweep = sweeps.find(sweep => sweep.sweepNodeId === selectedSweepId) ??
+    sweeps.find(sweep => sweep.isFmrFieldMap) ?? extractActiveSweepLoopFromScene(scene.data);
   const source = sessionId
     ? engine.state?.session_policies?.[sessionId] ?? engine.policy
     : engine.policy;
@@ -295,9 +300,9 @@ function useComputeConfiguration(
   const connected = routing.mode !== "local" && signedIn;
   const needsProjectCatalog = (connected && routing.target !== "pcss_runner") || (activeSweep !== null && signedIn);
   const catalog = useEngineProjects(open && needsProjectCatalog ? engine.sessionHandle : null);
-  return computeFormState({
+  return { ...computeFormState({
     engine, routing, signedIn, stages, activeSweep, sessionId, catalog, runnerResource, accountLocked, scene: scene.data,
-  });
+  }), sweeps, setSelectedSweepId };
 }
 
 function computeFormState({ engine, routing, signedIn, stages, activeSweep, sessionId, catalog, runnerResource, accountLocked, scene }: {
@@ -412,19 +417,6 @@ function RoutingForm({ config, engine, connect, openMicroLab }: {
           snippet={draft ? "" : engine.canonicalPythonSnippet} />
       </>}
       {issue && !accountLocked && <p className="fm-ce__notice" role="status">{issue}</p>}
-      {config.activeSweep && !accountLocked && (
-        <StudySweepPoolSection
-          key={config.activeSweep.sweepNodeId}
-          sweep={config.activeSweep}
-          sessionId={sessionId}
-          signedIn={signedIn}
-          defaults={p}
-          catalog={catalog}
-          engine={engine}
-          onConnect={connect}
-          onOpenMicroLab={openMicroLab}
-        />
-      )}
       {signedIn && !accountLocked && <Reservations engine={engine} sessionId={sessionId} />}
     </>
   );
@@ -534,11 +526,11 @@ export function ComputeEngineDialog(props: ComputeEngineDialogProps) {
   const kernel = useKernel();
   const engine = useRemoteEngine({ enabled: open, pollActive: true });
   const runnerResource = useMicroLabRunners(kernel.api?.microLab ?? null, open && engine.signedIn);
-  const config = useComputeConfiguration(open, engine, runnerResource);
+  const config = useComputeConfiguration(open, engine, runnerResource, props.initialSweepId);
   const actions = useDialogActions(config, engine, props);
   const { confirm, keepEditing, close } = actions;
   const saving = engine.busyAction === "policy" || engine.busyAction === "reserve";
-  if (!open || !engine.microLabEnabled) return null;
+  if (!open) return null;
   return (
     <Dialog open={open} onOpenChange={next => { if (!next) close("close"); }}>
       <DialogContent className="fm-compute-engine-dialog fm-ce" data-action="compute-engine-dialog"
@@ -565,11 +557,27 @@ export function ComputeEngineDialog(props: ComputeEngineDialogProps) {
               {engine.state ? (
                 <RoutingForm config={config} engine={engine} connect={() => close("settings")}
                   openMicroLab={() => close("microlab")} />
-              ) : !engine.error && <p role="status">Loading settings…</p>}
+              ) : engine.microLabEnabled && !engine.error && <p role="status">Loading settings…</p>}
+              {config.sweeps.length > 1 && !config.accountLocked && (
+                <label className="fm-ce__field">
+                  Study sweep
+                  <select aria-label="Study sweep" value={config.activeSweep?.sweepNodeId ?? ""}
+                    onChange={event => config.setSelectedSweepId(event.target.value)}>
+                    {config.sweeps.map(sweep => <option key={sweep.sweepNodeId} value={sweep.sweepNodeId}>{sweep.label}</option>)}
+                  </select>
+                </label>
+              )}
+              {config.activeSweep && !config.accountLocked && (
+                <StudySweepPoolSection key={config.activeSweep.sweepNodeId}
+                  sweep={config.activeSweep} sessionId={config.sessionId}
+                  signedIn={config.signedIn} defaults={config.routing.policy.pcss_defaults}
+                  catalog={config.catalog} engine={engine} initialLocal={!engine.microLabEnabled}
+                  onConnect={() => close("settings")} onOpenMicroLab={() => close("microlab")} />
+              )}
             </>
           )}
         </div>
-        <ComputeFooter config={config} actions={actions} saving={saving} />
+        {engine.state && <ComputeFooter config={config} actions={actions} saving={saving} />}
       </DialogContent>
     </Dialog>
   );

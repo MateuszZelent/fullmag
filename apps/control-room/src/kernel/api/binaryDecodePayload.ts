@@ -3,6 +3,7 @@ import { decodeCadEntities } from "./codecs/cadEntitiesCodec";
 import { decodeCrossSection } from "./codecs/crossSectionCodec";
 import { decodeCrossSectionQuality } from "./codecs/crossSectionQualityCodec";
 import { decodeFieldVector } from "./codecs/fieldVectorCodec";
+import { decodeFmrMap, type DecodedFmrMap } from "./codecs/fmrMapCodec";
 import { decodeMeshQualityData } from "./codecs/meshQualityDataCodec";
 import { decodePeriodicPairs } from "./codecs/periodicPairsCodec";
 import { decodeTableRows } from "./codecs/tableRowsCodec";
@@ -22,6 +23,7 @@ export type BinaryDecoderKind =
   | "cross-section"
   | "cross-section-quality"
   | "field-vector"
+  | "fmr-map"
   | "mesh-quality-data"
   | "periodic-pairs"
   | "raw-bytes"
@@ -34,6 +36,7 @@ export type BinaryDecodedPayload =
   | DecodedCrossSection
   | DecodedCrossSectionQuality
   | DecodedFieldVector
+  | DecodedFmrMap
   | DecodedMeshQualityData
   | DecodedPeriodicPairs
   | DecodedTableRows
@@ -52,6 +55,8 @@ export function decodeBinaryPayload(
       return decodeCrossSectionQuality(buffer);
     case "field-vector":
       return decodeFieldVector(buffer);
+    case "fmr-map":
+      return decodeFmrMap(buffer);
     case "mesh-quality-data":
       return decodeMeshQualityData(buffer);
     case "periodic-pairs":

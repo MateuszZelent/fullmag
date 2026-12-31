@@ -303,7 +303,7 @@ function FrequencyResponseStageInspectorPanelView({
         breadcrumbs: stageBreadcrumbs(titleLabel),
         canFitView: true,
         primaryHeaderAction: {
-          label: "Run up to here",
+          label: "Run study",
           icon: Play,
           onRun: async (ctx) => {
             if (!inspectorValuesEqual(ctx.draft, ctx.baseline) && onCommitStage) {
@@ -313,7 +313,7 @@ function FrequencyResponseStageInspectorPanelView({
             if (onRunStage) {
               await onRunStage(ctx.draft.stageId, initialChoice);
             } else {
-              ctx.notify("Frequency response solve queued", ctx.draft.stageId);
+              ctx.notify("Open Compute Engine to run the study", ctx.draft.stageId);
             }
           },
         },
