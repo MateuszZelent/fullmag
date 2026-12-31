@@ -433,8 +433,9 @@ NVIDIA RTX 4080 SUPER:
    `cuda_rk_guard_contract.cpp`, `gpu_strict_execution_contract.cpp`, `source_facade_gpu_rk_contract.cpp`):** With
    cuDSS and a pulse drive every integrator must report the solve counts of the table above and the magnetization of a
    run with `FULLMAG_FEM_DEMAG_ALWAYS_SOLVE=1`. A rejected attempt, a rollback, a failed upload, an external change, and
-   a Krylov solver must lead to a new solve. The source contract requires that every file that writes `magnetization.m`
-   or `fields.h_demag` clears the flag.
+   a Krylov solver must lead to a new solve. Without cuDSS the test prints `INCOMPLETE` and not its `PASS` line. The
+   source contract checks a fixed list of files that write `magnetization.m` or `fields.h_demag`, and device copies into
+   `m` in `integrators/rk`. Add a new writer in another file to that list.
 
 **Evidence status.** Contract tests and source-facade assertions are authored in this track; full CUDA/MFEM/Rust
 execution and RTX 4080 SUPER A/B timing measurements are executed and recorded in Phase 2 integration.

@@ -1486,7 +1486,8 @@ void test_cudss_zero_overhead_predictor()
 
 // docs/physics/0998: an RHS evaluation at the current magnetization keeps its
 // demag field when FSAL reuse is not possible. The reference solves every time.
-void test_current_demag_field_reuse_without_fsal()
+// Returns false when the direct solver is missing, so nothing was tested.
+bool test_current_demag_field_reuse_without_fsal()
 {
     const OwnedTetMesh cube = make_kuhn_cube_mesh(2u, 2u, 2u, 20.0e-9, 20.0e-9, 20.0e-9, 99u);
     const std::vector<double> m0 = make_smooth_magnetization(cube, 20.0e-9);
@@ -1550,7 +1551,7 @@ void test_current_demag_field_reuse_without_fsal()
             GpuDemagPoissonLinearSolver::CudssDirect) {
             std::fprintf(stderr, "SKIP: demag field reuse needs the cuDSS direct solver\n");
             fullmag_fem_backend_destroy(keep);
-            break;
+            return false;
         }
         set_demag_always_solve_env("1");
         auto *solve = create_strict_gpu_backend(
@@ -1648,6 +1649,7 @@ void test_current_demag_field_reuse_without_fsal()
               "reuse control must not keep a field");
         fullmag_fem_backend_destroy(backend);
     }
+    return true;
 }
 
 void test_predictor_reduces_krylov_iterations_heun_and_rk4()
@@ -2056,10 +2058,16 @@ int main()
     test_transaction_rollback_during_final_field_refresh();
     test_non_rk_purpose_and_invalidate_fsal_clear_predictor();
     test_cudss_zero_overhead_predictor();
-    test_current_demag_field_reuse_without_fsal();
+    const bool reuse_tested = test_current_demag_field_reuse_without_fsal();
     test_predictor_reduces_krylov_iterations_heun_and_rk4();
     test_gpu_ncg_recovery_restart_with_demag_and_post_restart_step();
     test_gpu_poisson_demag_certification_gating_and_warm_start();
+    if (!reuse_tested) {
+        // scripts/run_llg_dev_contract.py accepts only the PASS line below.
+        std::printf(
+            "FEM CUDA RK Heun/RK4 FSAL + potential predictor contract INCOMPLETE: demag field reuse not tested\n");
+        return 0;
+    }
 #endif
     std::printf("FEM CUDA RK Heun/RK4 FSAL + potential predictor contract PASS\n");
     return 0;
