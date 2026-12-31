@@ -64,5 +64,16 @@ int context_restore_accepted_state_v2(
     const uint8_t *control,
     uint64_t control_len,
     std::string &error);
+int context_export_cpu_poisson_v1(
+    Context &ctx,
+    uint8_t *out,
+    uint64_t capacity,
+    uint64_t *written,
+    std::string &error);
+int context_restore_cpu_poisson_v1(
+    Context &ctx,
+    const uint8_t *data,
+    uint64_t len,
+    std::string &error);
 
 } // namespace fullmag::fem

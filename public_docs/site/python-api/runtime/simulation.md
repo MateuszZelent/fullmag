@@ -50,7 +50,7 @@ result without launching a solver.
 | `Simulation.run.temp_dir` | `str \| None` | `None` | $1$ | Optional parent directory for private run scratch (never removed itself) | Scratch parent directory override | FEM/FDM CPU/GPU runtime | `output_storage.temp_dir` |
 | `Simulation.run.data_format` | `str \| None` | `None` | $1$ | Optional `"zarr"` or `"hdf5"` override | Persisted field/table archive format override | FEM/FDM CPU/GPU runtime | `output_storage.data_format` |
 | `Simulation.run.cleanup` | `str \| None` | `None` | $1$ | Optional private-scratch cleanup policy (`"on_success"`, `"always"`, `"never"`) | Controls removal of private scratch after a run | FEM/FDM CPU/GPU runtime | `output_storage.cleanup` |
-| `Simulation.run.existing_output` | `str \| None` | `None` | $1$ | Optional collision policy (`"timestamp"`, `"overwrite"`, `"fail"`) | Behavior when the output directory already exists | FEM/FDM CPU/GPU runtime | `output_storage.existing_output` |
+| `Simulation.run.existing_output` | `str \| None` | `None` | $1$ | Optional collision policy (`"timestamp"` or `"error"`) | Behavior when the output directory already exists | FEM/FDM CPU/GPU runtime | `output_storage.existing_output` |
 
 ### Example
 
@@ -122,6 +122,10 @@ Ownership and runtime contract tests verify `Simulation.__post_init__`, `Simulat
 
 (python-api-runtime-simulation-limitations)=
 ## Limitations
+Direct `Simulation.run(...)` rejects `existing_output="continue"`.
+To recover a stopped FEM script, use the
+{ref}`native headless CLI <python-api-runtime-artifacts-continue>`.
+
 The executable direct `Simulation.run(...)` subset is narrower than the full multi-stage CLI
 authoring surface; unsupported combinations return an honest `not-executable` or planner error
 instead of a silent fallback.
@@ -148,4 +152,5 @@ Frontend source owner: `apps/control-room/src/modules/inspector/panels/RuntimeEx
 ## Source-code index
 | Claim | Path | Stable symbol | Responsibility | Evidence |
 |---|---|---|---|---|
-| Execution lifecycle | [`packages/fullmag-py/src/fullmag/runtime/simulation.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/runtime/simulation.py#L122) | [`class Simulation`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/runtime/simulation.py#L122) | Plan, IR export, and execution lifecycle | Ownership and API contract tests |
+| Execution lifecycle | [`packages/fullmag-py/src/fullmag/runtime/simulation.py`](https://github.com/MateuszZelent/fullmag/blob/5dcba00a8964417d3dea5a1274d2dec53ff6d943/packages/fullmag-py/src/fullmag/runtime/simulation.py#L122) | [`class Simulation`](https://github.com/MateuszZelent/fullmag/blob/5dcba00a8964417d3dea5a1274d2dec53ff6d943/packages/fullmag-py/src/fullmag/runtime/simulation.py#L122) | Plan, IR export, and execution lifecycle | Ownership and API contract tests |
+| Direct execution | [`crates/fullmag-runner/src/project_storage.rs`](https://github.com/MateuszZelent/fullmag/blob/5dcba00a8964417d3dea5a1274d2dec53ff6d943/crates/fullmag-runner/src/project_storage.rs#L24) | [`ProjectStorageLease`](https://github.com/MateuszZelent/fullmag/blob/5dcba00a8964417d3dea5a1274d2dec53ff6d943/crates/fullmag-runner/src/project_storage.rs#L24) | Reject script continuation outside the headless CLI. | Output storage policy check |

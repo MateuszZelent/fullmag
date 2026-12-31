@@ -1084,7 +1084,7 @@ ExecutionRequestPatchSchema = TypedDict(
     total=False,
 )
 
-ExistingOutputSchema = Literal['timestamp', 'error']
+ExistingOutputSchema = Literal['timestamp', 'error', 'continue']
 
 FieldCarrierDescriptor = TypedDict(
     'FieldCarrierDescriptor',

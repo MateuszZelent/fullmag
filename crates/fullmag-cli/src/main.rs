@@ -43,6 +43,7 @@ mod export_antenna_source_preparation;
 mod scratch_runtime;
 mod script_inspect;
 mod script_launch;
+mod script_recovery;
 mod serve;
 mod simulation_preparation;
 mod solver_profile_persistence;

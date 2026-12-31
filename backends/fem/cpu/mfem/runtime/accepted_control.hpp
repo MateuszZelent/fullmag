@@ -84,11 +84,60 @@ static_assert(std::is_trivially_copyable_v<Record> && std::is_standard_layout_v<
 static_assert(alignof(Record) == 1 && sizeof(Record) == 704);
 static_assert(sizeof(Record) <= FULLMAG_FEM_ACCEPTED_CONTROL_MAX_BYTES_V1);
 
+// Keep the fixed-step worker record byte-for-byte compatible. The script
+// manifest also binds the mesh, complete drive definitions and solver plan.
+struct TimeBinding {
+    Word flags, temperature, seed, interval_offset, demag_realization;
+    Word dt_max, safety, growth, shrink, max_spin_rotation, norm_tolerance;
+    Word drive_count, drive_ids;
+};
+
+struct TimeRecord {
+    Record state;
+    TimeBinding policy;
+    Word prev_error_norm, has_prev_error_norm;
+    Word checksum;
+};
+
+static_assert(std::is_trivially_copyable_v<TimeRecord> && std::is_standard_layout_v<TimeRecord>);
+static_assert(alignof(TimeRecord) == 1 && sizeof(TimeRecord) <= FULLMAG_FEM_ACCEPTED_CONTROL_MAX_BYTES_V1);
+
+inline bool extended(const Context &ctx)
+{
+    return ctx.adaptive_dt.enabled || ctx.demag.enabled || ctx.thermal_brown.temperature > 0.0 ||
+        !ctx.zeeman.regional_drives.empty();
+}
+
+inline size_t record_size(const Context &ctx)
+{
+    return extended(ctx) ? sizeof(TimeRecord) : sizeof(Record);
+}
+
+inline TimeBinding time_binding(const Context &ctx)
+{
+    const auto &a = ctx.adaptive_dt;
+    const auto &t = ctx.thermal_brown;
+    uint64_t ids = 0;
+    for (const auto &drive : ctx.zeeman.regional_drives) {
+        ids = (ids ^ drive.stable_id_hash) * UINT64_C(1099511628211);
+    }
+    const auto flags = (a.enabled ? 1u : 0u) | (ctx.demag.enabled ? 2u : 0u) |
+        (a.has_max_spin_rotation ? 4u : 0u) | (a.has_norm_tolerance ? 8u : 0u);
+    return {
+        Word::integer(flags), Word::real(t.temperature), Word::integer(t.seed),
+        Word::integer(t.interval_offset), Word::integer(ctx.demag.realization),
+        Word::real(a.dt_max), Word::real(a.safety_factor), Word::real(a.dt_grow_max),
+        Word::real(a.dt_shrink_min), Word::real(a.max_spin_rotation), Word::real(a.norm_tolerance),
+        Word::integer(ctx.zeeman.regional_drives.size()), Word::integer(ids),
+    };
+}
+
 inline Binding binding(const Context &ctx, uint64_t step, double time_s, double origin_s)
 {
     const auto &stop = ctx.stage_completion.relax_stop;
     Binding b{};
-    b.size = Word::integer(sizeof(Record));
+    b.version = extended(ctx) ? 2 : 1;
+    b.size = Word::integer(record_size(ctx));
     b.step = Word::integer(step);
     b.time_s = Word::real(time_s);
     b.waveform_origin_s = Word::real(origin_s);
@@ -111,11 +160,12 @@ inline Binding binding(const Context &ctx, uint64_t step, double time_s, double 
 
 // FNV-1a detects accidental corruption for standalone C callers. The durable
 // checkpoint separately checks the integrity of these bytes and the field.
-inline Word checksum(const Record &record)
+template<class Payload>
+inline Word checksum(const Payload &record)
 {
     const auto *bytes = reinterpret_cast<const unsigned char *>(&record);
     uint64_t hash = UINT64_C(14695981039346656037);
-    for (size_t i = 0; i < offsetof(Record, checksum); ++i) {
+    for (size_t i = 0; i < offsetof(Payload, checksum); ++i) {
         hash = (hash ^ bytes[i]) * UINT64_C(1099511628211);
     }
     return Word::integer(hash);
@@ -186,6 +236,34 @@ inline bool valid(const Record &r, const Binding &expected)
         std::isfinite(r.previous_energy_j.real()) && std::isfinite(r.max_error_floor.real()) &&
         r.max_error_floor.real() >= 0.0 &&
         std::all_of(r.window_j.begin(), r.window_j.end(), [](const Word &w) { return std::isfinite(w.real()); });
+}
+
+inline TimeRecord capture_time(const Context &ctx)
+{
+    TimeRecord r{};
+    r.state = capture(ctx);
+    if (extended(ctx)) {
+        r.policy = time_binding(ctx);
+        r.prev_error_norm = Word::real(ctx.adaptive_dt.prev_error_norm);
+        r.has_prev_error_norm = Word::integer(ctx.adaptive_dt.has_prev_error_norm);
+        r.checksum = checksum(r);
+    }
+    return r;
+}
+
+inline bool valid_time(const TimeRecord &r, const Context &ctx, const Binding &expected)
+{
+    if (!valid(r.state, expected)) {
+        return false;
+    }
+    if (!extended(ctx)) {
+        return true;
+    }
+    const auto policy = time_binding(ctx);
+    return r.checksum.integer() == checksum(r).integer() &&
+        std::memcmp(&r.policy, &policy, sizeof(policy)) == 0 &&
+        r.has_prev_error_norm.integer() <= (ctx.adaptive_dt.enabled ? 1u : 0u) &&
+        r.prev_error_norm.real() > 0.0 && std::isfinite(r.prev_error_norm.real());
 }
 
 // Called only after record validation, field validation and the device upload.

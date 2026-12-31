@@ -382,6 +382,24 @@ void qualify_accepted_state_restore_case(
             resumed, invalid_m.data(), invalid_m.size(),
             checkpoint_stats.step, checkpoint_stats.time_seconds, 0.0) != FULLMAG_FEM_OK,
         "accepted-state restore must reject non-unit active magnetization");
+    // A node from a real run: its length is 8 epsilon from one with sqrt and
+    // 9 epsilon with hypot. The step normalization keeps such a node as it is.
+    const auto edge_m = uniform_magnetization(
+        0x1.b6f8ff1098bd8p-2, 0x1.cdb226f0e0ae6p-1, 0x1.c66c80eeb3723p-5);
+    fullmag_fem_backend *edge = fullmag_fem_backend_create(&plan);
+    require(edge != nullptr, "create roundoff-edge restore backend");
+    require(
+        fullmag_fem_backend_begin_stage_v2(edge, plan.stage_start_time_s, 0.0) == FULLMAG_FEM_OK,
+        std::string("initialize roundoff-edge restore stage: ") + last_error(edge));
+    require(
+        fullmag_fem_backend_restore_accepted_state_v1(
+            edge, edge_m.data(), edge_m.size(),
+            checkpoint_stats.step, checkpoint_stats.time_seconds, 0.0) == FULLMAG_FEM_OK,
+        std::string("restore a field at the normalization limit: ") + last_error(edge));
+    require(
+        copy_field(edge, FULLMAG_FEM_OBSERVABLE_M, "roundoff-edge M") == edge_m,
+        "restoring a field at the normalization limit must preserve its bits");
+    fullmag_fem_backend_destroy(edge);
     require(
         fullmag_fem_backend_restore_accepted_state_v1(
             resumed, checkpoint_m.data(), checkpoint_m.size(),
@@ -563,8 +581,180 @@ void qualify_relax_checkpoint(
     fullmag_fem_backend_destroy(baseline);
 }
 
+/* Repeat each Poisson solve bit for bit. With several threads the order of a
+ * reduction changes the last digits of the residual between two equal solves. */
+class SingleThreadScope {
+public:
+    SingleThreadScope()
+    {
+        for (size_t i = 0; i < names_.size(); ++i) {
+            const char *value = std::getenv(names_[i]);
+            present_[i] = value != nullptr;
+            saved_[i] = value ? value : "";
+            assign(names_[i], "1");
+        }
+    }
+    ~SingleThreadScope()
+    {
+        for (size_t i = 0; i < names_.size(); ++i) {
+            if (present_[i]) {
+                assign(names_[i], saved_[i].c_str());
+            } else {
+#if defined(_WIN32)
+                _putenv_s(names_[i], "");
+#else
+                unsetenv(names_[i]);
+#endif
+            }
+        }
+    }
+    SingleThreadScope(const SingleThreadScope &) = delete;
+    SingleThreadScope &operator=(const SingleThreadScope &) = delete;
+
+private:
+    static void assign(const char *name, const char *value)
+    {
+#if defined(_WIN32)
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 1);
+#endif
+    }
+    const std::array<const char *, 2> names_{"FULLMAG_CPU_THREADS", "OMP_NUM_THREADS"};
+    std::array<std::string, 2> saved_;
+    std::array<bool, 2> present_{};
+};
+
+void qualify_time_checkpoint(bool adaptive, bool poisson = false)
+{
+    const double dt = adaptive ? 1.0e-12 : 1.0e-14;
+    const auto initial = uniform_magnetization(0.6, 0.0, 0.8);
+    auto plan = base_plan(initial, 0.1,
+        adaptive ? FULLMAG_FEM_INTEGRATOR_RK23_BS : FULLMAG_FEM_INTEGRATOR_HEUN, dt);
+    fullmag_fem_adaptive_config_v2 policy{};
+    policy.abi_version = FULLMAG_FEM_ADAPTIVE_CONFIG_V2_ABI_VERSION;
+    policy.struct_size = sizeof(policy);
+    policy.base.atol = 1.0e-7;
+    policy.base.dt_initial = dt;
+    policy.base.dt_min = 1.0e-16;
+    policy.base.dt_max = 2.0e-12;
+    policy.base.safety = 0.9;
+    policy.base.growth_limit = 2.0;
+    policy.base.shrink_limit = 0.2;
+    policy.base.max_reject = 50;
+    if (poisson) {
+        plan.enable_demag = 1;
+        plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+        plan.air_box_factor = 1.0;
+        plan.poisson_boundary_marker = 1;
+        plan.robin_beta_mode = 2;
+        plan.demag_solver.solver = FULLMAG_FEM_LINEAR_SOLVER_GMRES;
+        plan.demag_solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_JACOBI;
+        plan.demag_solver.relative_tolerance = 1.0e-9;
+        plan.demag_solver.max_iterations = 500;
+    }
+    if (!adaptive) {
+        plan.temperature = 300.0;
+        plan.thermal_seed = 1234567;
+    }
+    const auto create = [&](bool changed) {
+        auto p = plan;
+        auto settings = policy;
+        if (changed) {
+            settings.base.safety = 0.8;
+            p.thermal_seed += 1;
+        }
+        auto *backend = adaptive ? fullmag_fem_backend_create_v2(&p, &settings)
+                                 : fullmag_fem_backend_create(&p);
+        require(backend != nullptr, "create time checkpoint backend");
+        require_requested_execution_lane(backend);
+        if (!adaptive) {
+            require(fullmag_fem_backend_set_thermal_interval_offset_v1(backend, 13) == FULLMAG_FEM_OK,
+                "initialize the Brown interval offset");
+        }
+        return backend;
+    };
+    auto *baseline = create(false);
+    fullmag_fem_step_stats checkpoint{};
+    double next = dt;
+    for (unsigned i = 0; i < 4; ++i) {
+        require(fullmag_fem_backend_step(baseline, next, &checkpoint) == FULLMAG_FEM_OK,
+            std::string("advance the reference: ") + last_error(baseline));
+        next = adaptive ? checkpoint.dt_suggested : dt;
+    }
+    const auto m = copy_field(baseline, FULLMAG_FEM_OBSERVABLE_M, "accepted time state");
+    const auto control = export_control(baseline, checkpoint);
+    const auto restore = [&](fullmag_fem_backend *backend, const std::vector<uint8_t> &bytes) {
+        return fullmag_fem_backend_restore_accepted_state_v2(backend, m.data(), m.size(),
+            checkpoint.step, checkpoint.time_seconds, 0.0, bytes.data(), bytes.size());
+    };
+    auto *mismatch = create(true);
+    require(restore(mismatch, control) == FULLMAG_FEM_ERR_INVALID,
+        "a different thermal seed or PI controller must refuse the checkpoint");
+    fullmag_fem_backend_destroy(mismatch);
+
+    auto *resumed = create(false);
+    auto damaged = control;
+    damaged.back() ^= 1;
+    require(fullmag_fem_backend_restore_accepted_state_v1(resumed, m.data(), m.size(),
+        checkpoint.step, checkpoint.time_seconds, 0.0) == FULLMAG_FEM_ERR_INVALID,
+        "the field alone cannot restore this time stage");
+    require(restore(resumed, damaged) == FULLMAG_FEM_ERR_INVALID, "reject a damaged controller");
+    require(restore(resumed, control) == FULLMAG_FEM_OK, "restore a valid time checkpoint");
+    require(export_control(resumed, checkpoint) == control, "restore the complete controller");
+    if (poisson) {
+        fullmag_fem_step_stats snapshot{};
+        require(fullmag_fem_backend_snapshot_stats(resumed, &snapshot) == FULLMAG_FEM_OK,
+            "refresh the restored state before installing the Poisson iterate");
+        uint64_t count = 0;
+        require(fullmag_fem_backend_export_cpu_poisson_v1(baseline, nullptr, 0, &count) == FULLMAG_FEM_OK &&
+            count > 0, "query the CPU Poisson record length");
+        std::vector<uint8_t> data(count);
+        require(fullmag_fem_backend_export_cpu_poisson_v1(baseline, data.data(), data.size(), &count) ==
+            FULLMAG_FEM_OK && count == data.size(), "export the CPU Poisson record");
+        require(fullmag_fem_backend_restore_cpu_poisson_v1(resumed, data.data(), count - 1) ==
+            FULLMAG_FEM_ERR_INVALID, "reject a truncated CPU Poisson record");
+        require(fullmag_fem_backend_restore_cpu_poisson_v1(resumed, data.data(), count) ==
+            FULLMAG_FEM_OK, "restore the CPU Poisson record");
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        fullmag_fem_step_stats expected{}, actual{};
+        require(fullmag_fem_backend_step(baseline, next, &expected) == FULLMAG_FEM_OK &&
+            fullmag_fem_backend_step(resumed, next, &actual) == FULLMAG_FEM_OK, "advance both trajectories");
+        require(expected.step == actual.step && expected.time_seconds == actual.time_seconds &&
+            expected.dt_seconds == actual.dt_seconds && expected.dt_suggested == actual.dt_suggested,
+            "preserve accepted intervals and the next proposal");
+        if (poisson) {
+            std::ostringstream detail;
+            detail << std::setprecision(17)
+                   << "the next Poisson solves must use the same starting vector and RK stages: iterations "
+                   << expected.demag_linear_iterations << "/" << actual.demag_linear_iterations
+                   << " residual " << expected.demag_linear_residual << "/" << actual.demag_linear_residual
+                   << " solves " << expected.demag_solve_count << "/" << actual.demag_solve_count;
+            require(expected.demag_linear_iterations == actual.demag_linear_iterations &&
+                expected.demag_linear_residual == actual.demag_linear_residual &&
+                expected.demag_solve_count == actual.demag_solve_count, detail.str());
+        }
+        next = adaptive ? expected.dt_suggested : dt;
+        const auto a = copy_field(baseline, FULLMAG_FEM_OBSERVABLE_M, "reference M");
+        const auto b = copy_field(resumed, FULLMAG_FEM_OBSERVABLE_M, "resumed M");
+        for (size_t j = 0; j < a.size(); ++j) {
+            require(std::abs(a[j] - b[j]) <= 2.0e-12, "resumed time state differs");
+        }
+    }
+    fullmag_fem_backend_destroy(resumed);
+    fullmag_fem_backend_destroy(baseline);
+}
+
 void qualify_accepted_control()
 {
+    qualify_time_checkpoint(false);
+    qualify_time_checkpoint(true);
+    if (!g_use_gpu) {
+        const SingleThreadScope single_thread;
+        qualify_time_checkpoint(false, true);
+        qualify_time_checkpoint(true, true);
+    }
     fullmag_fem_relax_stop stop{};
     stop.has_max_steps = 1;
     stop.max_steps = 10;

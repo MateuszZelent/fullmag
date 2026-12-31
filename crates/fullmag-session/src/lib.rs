@@ -72,7 +72,9 @@ pub use development_restart_transport::{
 pub use worker_inbox::FmsWorkerInboxRecord;
 
 // Re-export the most commonly used items at crate root.
-pub use archive_capacity::ArchiveCapacityUnavailable;
+pub use archive_capacity::{
+    available_bytes as available_storage_bytes, ArchiveCapacityUnavailable,
+};
 pub use capture::{
     CaptureRequest, CaptureResult, CheckpointSnapshotProvider, capture_checkpoint,
     determine_restore_class,

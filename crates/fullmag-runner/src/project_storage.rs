@@ -48,6 +48,11 @@ impl ProjectStorageLease {
         run_id: &str,
     ) -> Result<Self, String> {
         settings.validate().map_err(|errors| errors.join("; "))?;
+        if settings.existing_output == ExistingOutputIR::Continue {
+            return Err(
+                "existing_output='continue' requires the headless FEM script runner".into(),
+            );
+        }
         if run_id.is_empty()
             || run_id.len() > 160
             || !run_id

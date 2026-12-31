@@ -5035,7 +5035,7 @@ FULLMAG_FEM_API int fullmag_fem_backend_restore_accepted_state_v1(
 #define FULLMAG_FEM_ACCEPTED_CONTROL_MAX_BYTES_V1 1024u
 
 /*
- * Export the fixed-step controller at exactly the supplied accepted step and
+ * Export the controller at exactly the supplied accepted step and
  * absolute time. Pass a buffer of FULLMAG_FEM_ACCEPTED_CONTROL_MAX_BYTES_V1
  * bytes. On success, written is the number of portable opaque bytes to retain
  * with this step's magnetization. On error, written is zero when supplied.
@@ -5050,8 +5050,11 @@ FULLMAG_FEM_API int fullmag_fem_backend_export_accepted_control_v1(
 );
 
 /*
- * Restore the field and the matching control record to a fresh fixed-step
- * stage, including any previously published completion. Step, absolute time,
+ * Restore the field and the matching control record to a fresh stage.
+ * Fixed Heun/RK4 keeps the original record for simple stages and Relax.
+ * Time stages can also use deterministic adaptive RK23, fresh airbox demag,
+ * prescribed regional drives, or fixed-step Brown noise with a fixed seed.
+ * The caller must bind the full plan, mesh and drives. Step, absolute time,
  * waveform origin, integrator and stop policy must match the captured stage.
  * All input validation precedes installation. The caller retains the field
  * and control from a single checkpoint as one unit.
@@ -5065,6 +5068,24 @@ FULLMAG_FEM_API int fullmag_fem_backend_restore_accepted_state_v2(
     double waveform_origin_time_s,
     const uint8_t *control,
     uint64_t control_len
+);
+
+/*
+ * Retain the CPU Poisson initial guess and any reusable RK23 derivative
+ * in the same checkpoint as the accepted state. Query the byte count with
+ * a null output and zero capacity. Restore after the initial snapshot and
+ * before the next step on the same mesh, plan and build.
+ */
+FULLMAG_FEM_API int fullmag_fem_backend_export_cpu_poisson_v1(
+    fullmag_fem_backend *handle,
+    uint8_t *out,
+    uint64_t capacity,
+    uint64_t *written
+);
+FULLMAG_FEM_API int fullmag_fem_backend_restore_cpu_poisson_v1(
+    fullmag_fem_backend *handle,
+    const uint8_t *data,
+    uint64_t len
 );
 
 /*

@@ -78,7 +78,42 @@ Older stage arrays without `storage_layout` or `component_count` cannot be decod
 | `OutputStorage.temp_dir` | `str \| None` | `None` | $1$ | Optional non-empty parent directory for run scratch | Private scratch parent directory (never deleted itself) | FEM/FDM CPU/GPU authoring and runtime | `output_storage.temp_dir` |
 | `OutputStorage.data_format` | `str` | `"zarr"` | $1$ | `"zarr"` or `"hdf5"` | Primary archive format for run outputs | FEM/FDM CPU/GPU authoring and runtime | `output_storage.data_format` |
 | `OutputStorage.cleanup` | `str` | `"on_success"` | $1$ | `"on_success"`, `"always"`, or `"never"` | Private scratch cleanup policy | FEM/FDM CPU/GPU authoring and runtime | `output_storage.cleanup` |
-| `OutputStorage.existing_output` | `str` | `"timestamp"` | $1$ | `"timestamp"`, `"overwrite"`, or `"fail"` | Policy when `output_dir` already exists | FEM/FDM CPU/GPU authoring and runtime | `output_storage.existing_output` |
+| `OutputStorage.existing_output` | `str` | `"timestamp"` | $1$ | `"timestamp"`, `"error"`, or `"continue"` | Policy when `output_dir` already exists | FEM/FDM CPU/GPU. Only headless FEM scripts with Zarr support `"continue"`. | `output_storage.existing_output` |
+
+(python-api-runtime-artifacts-continue)=
+### Continue a stopped FEM script
+
+Before the first run, set `study.storage(data_format="zarr", existing_output="continue")`.
+Run the script with the native CLI, for example `fullmag --headless drive.py`.
+If the first launch fails before a checkpoint or a completed relaxation,
+correct the inputs and use the same output path. The CLI starts a new
+attempt in a separate directory. If `auto` selects RK45, choose a
+supported integrator and timestep policy before you retry.
+
+To continue from saved state, run the same command with the same output
+path. Keep the build, mesh, inputs, sampling, end time and device unchanged.
+GPU runs require the same GPU UUID. A completed run returns its result
+without another solve.
+
+The CLI saves the first accepted step before the end of the run. It then
+checks for a new checkpoint every 60 seconds of wall time. A managed stop
+requests a checkpoint. After a crash the solver can repeat work since the
+last valid checkpoint. If none was written, the time stage starts again.
+Keep the original result, its hidden files and all sibling attempts. Each
+retry writes a new sibling and prints its path. Allow disk space for the
+checkpoints and another copy of the saved data.
+
+Use one native FEM LLG time stage on CPU or GPU with P1 elements,
+double precision and a single rank. LLB does not support continuation.
+A completed uncoupled relaxation can precede the LLG stage.
+Use fixed-step Heun or RK4, or adaptive RK23 with an upper timestep limit.
+Thermal noise requires a fixed seed and a fixed step. Use physical-time
+Zarr tables or magnetization fields. If you enable demagnetization, use
+Robin or Dirichlet Poisson without a field update interval.
+
+If a retry reuses a completed relaxation, the equilibrium for antenna
+analysis stays in the attempt that ran the relaxation. Use that result's
+`artifacts/antenna/accepted_equilibria/` directory.
 
 ### `FieldState` dataclass fields
 
@@ -134,7 +169,8 @@ assert fm.infer_magnetization_state_format("state.zarr") == "zarr"
 
 (python-api-runtime-artifacts-problem-ir)=
 ## ProblemIR
-`OutputStorage.to_ir()` lowers into `output_storage` (with `output_dir`, `temp_dir`, `data_format`,
+`study.storage(...)` stores `OutputStorage.to_ir()` in
+`problem_meta.runtime_metadata.output_storage` (with `output_dir`, `temp_dir`, `data_format`,
 `cleanup`, and `existing_output`). Saved field/magnetization files are runtime artifacts; when
 loaded via `load_magnetization(...)` as an initial state, their provenance lowers into
 `magnets[].initial_magnetization`.
@@ -170,6 +206,9 @@ Anchors: `packages/fullmag-py/src/fullmag/runtime/simulation.py` (`class Result`
 `infer_magnetization_state_format`), `packages/fullmag-py/src/fullmag/init/zarr_layouts.py`
 (`read_structured_zarr_state`, `newest_stage_array`), and `packages/fullmag-py/src/fullmag/model/output_storage.py`
 (`class OutputStorage`).
+
+The runner checks recovery support in `crates/fullmag-runner/src/fem/relax/mod.rs`
+(`supports_recovery`).
 
 (python-api-runtime-artifacts-validation)=
 ## Validation
@@ -207,6 +246,8 @@ Frontend source owner: `apps/control-room/src/modules/inspector/panels/RuntimeEx
 |---|---|---|---|---|
 | Last saved magnetization | [`packages/fullmag-py/src/fullmag/init/zarr_layouts.py`](https://github.com/MateuszZelent/fullmag/blob/25f87f214b022286f0e86e50ca6124b55725e744/packages/fullmag-py/src/fullmag/init/zarr_layouts.py#L366) | [`newest_stage_array`](https://github.com/MateuszZelent/fullmag/blob/25f87f214b022286f0e86e50ca6124b55725e744/packages/fullmag-py/src/fullmag/init/zarr_layouts.py#L366) | Select the stage before selecting its frame | `test_whole_run_uses_the_final_stage_frame_index` |
 | Artifact access and state persistence entrypoint | [`packages/fullmag-py/src/fullmag/runtime/simulation.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/runtime/simulation.py#L77) | [`class Result`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/runtime/simulation.py#L77) | Runtime artifact access and `Result.save_state` | Ownership and API contract tests |
-| Magnetization state I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/init/state_io.py#L106) | [`save_magnetization`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/init/state_io.py#L106), `load_magnetization`, `infer_magnetization_state_format` | JSON/Zarr/HDF5/OVF/NPZ/NPY magnetization round-trip | Read/write tests |
-| General field state container and I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/init/state_io.py#L22) | [`class FieldState`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/init/state_io.py#L22), `load_field_state`, `save_field_state` | Multi-format field-state container and metadata | Read/write tests |
-| Run output storage policy | [`packages/fullmag-py/src/fullmag/model/output_storage.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/output_storage.py#L35) | [`class OutputStorage`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/output_storage.py#L35) | Output directory, scratch, format, cleanup, and collision policies | Output storage tests |
+| Magnetization state I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/4bb7361d7e8b3bd26c39f9871b6a390806ddefb5/packages/fullmag-py/src/fullmag/init/state_io.py#L133) | [`save_magnetization`](https://github.com/MateuszZelent/fullmag/blob/4bb7361d7e8b3bd26c39f9871b6a390806ddefb5/packages/fullmag-py/src/fullmag/init/state_io.py#L133), `load_magnetization`, `infer_magnetization_state_format` | JSON/Zarr/HDF5/OVF/NPZ/NPY magnetization round-trip | Read/write tests |
+| General field state container and I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/4bb7361d7e8b3bd26c39f9871b6a390806ddefb5/packages/fullmag-py/src/fullmag/init/state_io.py#L37) | [`class FieldState`](https://github.com/MateuszZelent/fullmag/blob/4bb7361d7e8b3bd26c39f9871b6a390806ddefb5/packages/fullmag-py/src/fullmag/init/state_io.py#L37), `load_field_state`, `save_field_state` | Multi-format field-state container and metadata | Read/write tests |
+| Run output storage policy | [`packages/fullmag-py/src/fullmag/model/output_storage.py`](https://github.com/MateuszZelent/fullmag/blob/4bb7361d7e8b3bd26c39f9871b6a390806ddefb5/packages/fullmag-py/src/fullmag/model/output_storage.py#L35) | [`class OutputStorage`](https://github.com/MateuszZelent/fullmag/blob/4bb7361d7e8b3bd26c39f9871b6a390806ddefb5/packages/fullmag-py/src/fullmag/model/output_storage.py#L35) | Output directory, scratch, format, cleanup, and collision policies | Output storage tests |
+| Headless FEM recovery | [`crates/fullmag-cli/src/script_recovery.rs`](https://github.com/MateuszZelent/fullmag/blob/4bb7361d7e8b3bd26c39f9871b6a390806ddefb5/crates/fullmag-cli/src/script_recovery.rs#L203) | [`ScriptRecovery`](https://github.com/MateuszZelent/fullmag/blob/4bb7361d7e8b3bd26c39f9871b6a390806ddefb5/crates/fullmag-cli/src/script_recovery.rs#L203) | Check the prior result before accepting corrected inputs or reusing saved state. | Script recovery tests |
+| Reused relaxation | [`crates/fullmag-cli/src/orchestrator.rs`](https://github.com/MateuszZelent/fullmag/blob/4bb7361d7e8b3bd26c39f9871b6a390806ddefb5/crates/fullmag-cli/src/orchestrator.rs#L14095) | [`run_script_mode`](https://github.com/MateuszZelent/fullmag/blob/4bb7361d7e8b3bd26c39f9871b6a390806ddefb5/crates/fullmag-cli/src/orchestrator.rs#L14095) | Keep the antenna equilibrium with the attempt that ran the relaxation. | Reuse a completed relaxation |

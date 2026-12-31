@@ -10386,6 +10386,59 @@ impl NativeFemBackend {
         Ok(bytes)
     }
 
+    pub(crate) fn append_cpu_poisson_checkpoint(
+        &self,
+        payload: &mut Vec<u8>,
+    ) -> Result<usize, RunError> {
+        let mut size = 0;
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_export_cpu_poisson_v1(
+                self.handle,
+                std::ptr::null_mut(),
+                0,
+                &mut size,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK || size == 0 {
+            return Err(self.last_error_or("querying the CPU Poisson checkpoint size failed"));
+        }
+        let offset = payload.len();
+        let count = usize::try_from(size).map_err(|_| RunError {
+            message: "CPU Poisson checkpoint size overflow".into(),
+        })?;
+        payload.try_reserve_exact(count).map_err(|e| RunError {
+            message: format!("allocating the CPU Poisson checkpoint failed: {e}"),
+        })?;
+        payload.resize(offset + count, 0);
+        let mut written = 0;
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_export_cpu_poisson_v1(
+                self.handle,
+                payload[offset..].as_mut_ptr(),
+                size,
+                &mut written,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK || written != size {
+            return Err(self.last_error_or("exporting the CPU Poisson checkpoint failed"));
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn restore_cpu_poisson_checkpoint(&mut self, data: &[u8]) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_restore_cpu_poisson_v1(
+                self.handle,
+                data.as_ptr(),
+                data.len() as u64,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("restoring the CPU Poisson checkpoint failed"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn restore_accepted_state(
         &mut self,
         magnetization: &[[f64; 3]],

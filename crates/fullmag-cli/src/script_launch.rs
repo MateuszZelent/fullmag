@@ -17,7 +17,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -152,6 +152,7 @@ struct Report {
     ui_ready: bool,
     solve_phase: SolvePhase,
     finish_requested: bool,
+    checkpoint_stop: Weak<AtomicBool>,
     failure: Option<ExitKind>,
     finalized: bool,
 }
@@ -182,6 +183,12 @@ impl Report {
         true
     }
 
+    fn arm_checkpoint_stop(&mut self) -> Arc<AtomicBool> {
+        let signal = Arc::new(AtomicBool::new(false));
+        self.checkpoint_stop = Arc::downgrade(&signal);
+        signal
+    }
+
     fn request_stop(&mut self) -> StopAction {
         if self.stage == Some(Stage::WaitingForSolve) {
             self.failure.get_or_insert(ExitKind::Stopped);
@@ -189,6 +196,12 @@ impl Report {
         }
         if self.solve_phase != SolvePhase::Active && self.failure.is_none() {
             self.finish_requested = true;
+            return StopAction::Finish;
+        }
+        if let Some(request) = self.checkpoint_stop.upgrade() {
+            // End the time stage on its next accepted step. The runner must
+            // commit the field, trace and checkpoint before the CLI exits.
+            request.store(true, Ordering::Relaxed);
             return StopAction::Finish;
         }
         StopAction::Terminate
@@ -217,6 +230,10 @@ pub(crate) fn is_managed_run() -> bool {
 }
 
 // ── hooks called by the orchestrator; all are no-ops outside managed runs ───
+
+pub(crate) fn arm_checkpoint_stop() -> Option<Arc<AtomicBool>> {
+    with_report(Report::arm_checkpoint_stop)
+}
 
 /// A managed run can advance only if the stop watcher has not cancelled it.
 pub(crate) fn note_stage(stage: Stage) -> bool {
@@ -973,6 +990,22 @@ mod tests {
             "p",
             "x.py"
         ])));
+    }
+
+    #[test]
+    fn managed_stop_waits_only_for_a_live_recoverable_time_stage() {
+        let mut report = Report {
+            stage: Some(Stage::Running),
+            ..Report::default()
+        };
+        let request = report.arm_checkpoint_stop();
+        assert!(!request.load(Ordering::Relaxed));
+        assert_eq!(report.request_stop(), StopAction::Finish);
+        assert!(request.load(Ordering::Relaxed));
+        assert!(!report.finish_requested);
+        assert!(report.failure.is_none());
+        drop(request);
+        assert_eq!(report.request_stop(), StopAction::Terminate);
     }
 
     #[test]

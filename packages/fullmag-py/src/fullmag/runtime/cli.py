@@ -83,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--existing-output",
-        choices=("timestamp", "error"),
+        choices=("timestamp", "error", "continue"),
         help="Override behavior when the requested result path already exists.",
     )
     parser.add_argument(
@@ -143,6 +143,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if isinstance(authored_storage, dict)
             else OutputStorage()
         )
+        if (args.existing_output or storage.existing_output) == "continue":
+            raise ValueError("existing_output='continue' requires the native headless FEM script runner")
         effective_format = args.data_format or storage.data_format
         if args.data_format is None and not isinstance(authored_storage, dict):
             authored_formats = {
