@@ -22,6 +22,11 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
+#[path = "trajectory_target_scope.rs"]
+mod target_scope;
+#[path = "trajectory_mode_projection.rs"]
+mod mode_projection;
+
 use crate::error::ApiError;
 use crate::router_v2::handlers::analysis::results::dir_has_saved_result_artifacts;
 use crate::router_v2::handlers::analysis::sessionless_data::{
@@ -40,16 +45,19 @@ use crate::router_v2::handlers::analysis::trajectory_postprocessing_native::{
     NativeTemporalFftParams,
 };
 use crate::schemas::trajectory_postprocessing::{
-    AlsBaselineRequest, AlsBaselineResponse, DetectedSweepParameter, FemDispersionRequest,
-    FemDispersionResponse, FolderScanMember, FolderScanMemberKind, PostprocessComputeTelemetry,
-    PostprocessDeviceInfo, TrajectoryArrayInfo, TrajectoryBaseline, TrajectoryComponent,
-    TrajectoryComputeDevice, TrajectoryCoreTrajectory, TrajectoryDetrend, TrajectoryFftMethod,
-    TrajectoryFileSummary, TrajectoryFolderScanRequest, TrajectoryFolderScanResponse,
-    TrajectoryFoldAgg, TrajectoryFormat, TrajectoryFrameRequest, TrajectoryFrameResponse,
-    TrajectoryHeatmap2D, TrajectoryInspectRequest, TrajectoryInspectResponse,
-    TrajectoryListResponse, TrajectoryModeSlice2D, TrajectoryModeVolume3D, TrajectoryOperation,
-    TrajectoryOrthAvgMode, TrajectoryPipelineSpec, TrajectoryPostprocessResult,
-    TrajectorySpectralPeak, TrajectorySurface3D, TrajectoryWindow,
+    AlsBaselineRequest, AlsBaselineResponse, AnalysisTargetKind, AnalysisTargetScope,
+    DetectedSweepParameter, FemDispersionRequest, FemDispersionResponse, FolderScanMember,
+    FolderScanMemberKind, PhysicalRoiBoxM, PostprocessComputeTelemetry, PostprocessDeviceInfo,
+    ResolvedTargetScopeSummary, SimulationExecutionProvenance, TargetCoordinateFrame,
+    TargetDiscretizationKind, TargetWeightRule, TrajectoryArrayInfo, TrajectoryBaseline,
+    TrajectoryComponent, TrajectoryComputeDevice, TrajectoryCoreTrajectory, TrajectoryDetrend,
+    TrajectoryFftMethod, TrajectoryFileSummary, TrajectoryFolderScanRequest,
+    TrajectoryFolderScanResponse, TrajectoryFoldAgg, TrajectoryFormat, TrajectoryFrameRequest,
+    TrajectoryFrameResponse, TrajectoryHeatmap2D, TrajectoryInspectRequest,
+    TrajectoryInspectResponse, TrajectoryListResponse, TrajectoryModeSlice2D,
+    TrajectoryModeVolume3D, TrajectoryOperation, TrajectoryOrthAvgMode, TrajectoryPipelineSpec,
+    TrajectoryPostprocessResult, TrajectorySpectralPeak, TrajectorySurface3D,
+    TrajectoryTargetCatalog, TrajectoryWindow,
 };
 use crate::types::AppState;
 
@@ -285,10 +293,15 @@ pub async fn get_postprocessing_trajectory_fem_mode(
         spec.extract_mode_3d = true;
         spec.persist_to_results = false;
         spec.array_name = Some(input.array_name);
-        let result = run_trajectory_pipeline_inner(&path, &spec, None, true)?;
+        let (result, active_fem_nodes) =
+            run_trajectory_pipeline_core(&path, &spec, None, true, Some(&mesh))?;
         let mode = result.mode_volumes_3d.as_ref().and_then(|modes| modes.first())
             .ok_or_else(|| ApiError::conflict("FEM mode extraction returned no nodal values"))?;
-        encode_fem_mode(&mesh, input.magnetic_mask.as_deref(), mode)
+        let active_override = spec
+            .target_scope
+            .as_ref()
+            .and(active_fem_nodes.as_deref());
+        encode_fem_mode_for_nodes(&mesh, input.magnetic_mask.as_deref(), active_override, mode)
     }).await.map_err(|error| ApiError::internal(format!("FEM trajectory mode task failed: {error}")))??;
 
     Ok(([("content-type", "application/octet-stream"), ("cache-control", "no-store")], body).into_response())
@@ -1860,9 +1873,13 @@ impl ZarrSource {
         let archive = ZipArchive::new(file).map_err(|error| {
             ApiError::bad_request(format!("invalid .zarr.zip archive '{}': {error}", path.display()))
         })?;
-        // Detect if all archive paths share a single root folder prefix (e.g. "run.zarr/...").
-        let mut common_root: Option<String> = None;
+        // Detect if ALL archive paths share a single root folder prefix (e.g. "run.zarr/...").
+        // Never break on the first nested `.zarray` because a top-level array directory (e.g. `step/.zarray`)
+        // in an unprefixed archive would otherwise be misclassified as the store root!
+        let mut shared_top_dir: Option<String> = None;
+        let mut all_share_top_dir = true;
         let mut has_root_metadata = false;
+        let mut has_nested_root_metadata = false;
         for idx in 0..archive.len() {
             if let Some(name) = archive.name_for_index(idx) {
                 let norm = name.trim_start_matches("./").trim_end_matches('/');
@@ -1871,20 +1888,27 @@ impl ZarrSource {
                 }
                 if matches!(norm, ".zgroup" | ".zarray" | ".zattrs" | "zarr.json") {
                     has_root_metadata = true;
+                    all_share_top_dir = false;
                     break;
                 }
                 if let Some((first, rest)) = norm.split_once('/') {
-                    if matches!(rest, ".zgroup" | ".zarray" | ".zattrs" | "zarr.json") {
-                        common_root = Some(first.to_string());
-                        break;
+                    match &shared_top_dir {
+                        None => shared_top_dir = Some(first.to_string()),
+                        Some(existing) if existing != first => all_share_top_dir = false,
+                        _ => {}
                     }
+                    if matches!(rest, ".zgroup" | ".zarray" | ".zattrs" | "zarr.json") {
+                        has_nested_root_metadata = true;
+                    }
+                } else {
+                    all_share_top_dir = false;
                 }
             }
         }
-        let root_prefix = if has_root_metadata {
-            String::new()
+        let root_prefix = if !has_root_metadata && all_share_top_dir && has_nested_root_metadata {
+            shared_top_dir.unwrap_or_default()
         } else {
-            common_root.unwrap_or_default()
+            String::new()
         };
         Ok(Self::Zip {
             archive,
@@ -1960,6 +1984,18 @@ fn estimate_zarr_dir_size_fast(dir: &Path) -> u64 {
     index.arrays.iter().map(ZarrArrayMeta::logical_size_bytes).sum()
 }
 
+fn is_auxiliary_domain_zarr_path(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim_matches('/');
+    trimmed == "domains"
+        || trimmed.starts_with("domains/")
+        || trimmed.ends_with("/domains")
+        || trimmed.contains("/domains/")
+}
+
+fn is_unsupported_zarr_dtype_error(err: &ApiError) -> bool {
+    err.message.contains("unsupported Zarr dtype")
+}
+
 fn index_zarr_store(
     source: &mut ZarrSource,
     format_hint: TrajectoryFormat,
@@ -1968,6 +2004,7 @@ fn index_zarr_store(
     let mut group_attrs = BTreeMap::new();
     let mut arrays = Vec::new();
     let mut detected_format = format_hint;
+    let mut first_skipped_dtype_error: Option<ApiError> = None;
 
     match source {
         ZarrSource::Dir(root) => {
@@ -1980,6 +2017,7 @@ fn index_zarr_store(
                 &mut root_attrs,
                 &mut group_attrs,
                 &mut arrays,
+                &mut first_skipped_dtype_error,
             )?;
         }
         ZarrSource::Zip { .. } => {
@@ -2018,6 +2056,9 @@ fn index_zarr_store(
                         .or_else(|| entry.strip_suffix(".zattrs"))
                         .unwrap_or("")
                         .to_string();
+                    if is_auxiliary_domain_zarr_path(&prefix) {
+                        continue;
+                    }
                     if let Some(Value::Object(map)) = source.read_json_optional(entry)? {
                         if prefix.is_empty() {
                             root_attrs = map.clone();
@@ -2033,9 +2074,20 @@ fn index_zarr_store(
                         .or_else(|| entry.strip_suffix(".zarray"))
                         .unwrap_or("")
                         .to_string();
+                    if is_auxiliary_domain_zarr_path(&prefix) {
+                        continue;
+                    }
                     if let Some(doc) = source.read_json_optional(entry)? {
                         let attrs = zattrs_map.get(&prefix).cloned().unwrap_or_default();
-                        arrays.push(parse_zarr_v2_array(&prefix, &doc, attrs)?);
+                        match parse_zarr_v2_array(&prefix, &doc, attrs) {
+                            Ok(meta) => arrays.push(meta),
+                            Err(err) if is_unsupported_zarr_dtype_error(&err) => {
+                                if first_skipped_dtype_error.is_none() {
+                                    first_skipped_dtype_error = Some(err);
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                 } else if entry.ends_with("zarr.json") {
                     let prefix = entry
@@ -2043,13 +2095,24 @@ fn index_zarr_store(
                         .or_else(|| entry.strip_suffix("zarr.json"))
                         .unwrap_or("")
                         .to_string();
+                    if is_auxiliary_domain_zarr_path(&prefix) {
+                        continue;
+                    }
                     if let Some(doc) = source.read_json_optional(entry)? {
                         let node_type = doc
                             .get("node_type")
                             .and_then(Value::as_str)
                             .unwrap_or("group");
                         if node_type == "array" {
-                            arrays.push(parse_zarr_v3_array(&prefix, &doc)?);
+                            match parse_zarr_v3_array(&prefix, &doc) {
+                                Ok(meta) => arrays.push(meta),
+                                Err(err) if is_unsupported_zarr_dtype_error(&err) => {
+                                    if first_skipped_dtype_error.is_none() {
+                                        first_skipped_dtype_error = Some(err);
+                                    }
+                                }
+                                Err(err) => return Err(err),
+                            }
                         } else if let Some(Value::Object(map)) = doc.get("attributes") {
                             if prefix.is_empty() {
                                 root_attrs = map.clone();
@@ -2067,6 +2130,9 @@ fn index_zarr_store(
 
     arrays.sort_by(|a, b| a.name.cmp(&b.name));
     if arrays.is_empty() {
+        if let Some(err) = first_skipped_dtype_error {
+            return Err(err);
+        }
         return Err(ApiError::bad_request(
             "no Zarr arrays were found in the specified store",
         ));
@@ -2080,6 +2146,7 @@ fn index_zarr_store(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_zarr_dir_metadata(
     root: &Path,
     current: &Path,
@@ -2088,6 +2155,7 @@ fn walk_zarr_dir_metadata(
     root_attrs: &mut Map<String, Value>,
     group_attrs: &mut BTreeMap<String, Map<String, Value>>,
     arrays: &mut Vec<ZarrArrayMeta>,
+    first_skipped_dtype_error: &mut Option<ApiError>,
 ) -> Result<(), ApiError> {
     if depth > 8 {
         return Ok(());
@@ -2097,6 +2165,9 @@ fn walk_zarr_dir_metadata(
         .unwrap_or(Path::new(""))
         .to_string_lossy()
         .replace('\\', "/");
+    if is_auxiliary_domain_zarr_path(&rel) {
+        return Ok(());
+    }
 
     // Check Zarr v3 metadata FIRST: if this directory is a v3 array, NEVER scan chunks!
     let zarr_json_path = current.join("zarr.json");
@@ -2119,7 +2190,15 @@ fn walk_zarr_dir_metadata(
             .and_then(Value::as_str)
             .unwrap_or("group");
         if node_type == "array" {
-            arrays.push(parse_zarr_v3_array(&rel, &doc)?);
+            match parse_zarr_v3_array(&rel, &doc) {
+                Ok(meta) => arrays.push(meta),
+                Err(err) if is_unsupported_zarr_dtype_error(&err) => {
+                    if first_skipped_dtype_error.is_none() {
+                        *first_skipped_dtype_error = Some(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
             return Ok(());
         }
         if let Some(Value::Object(map)) = doc.get("attributes") {
@@ -2163,11 +2242,19 @@ fn walk_zarr_dir_metadata(
                 zarray_path.display()
             ))
         })?;
-        arrays.push(parse_zarr_v2_array(&rel, &doc, local_attrs)?);
+        match parse_zarr_v2_array(&rel, &doc, local_attrs) {
+            Ok(meta) => arrays.push(meta),
+            Err(err) if is_unsupported_zarr_dtype_error(&err) => {
+                if first_skipped_dtype_error.is_none() {
+                    *first_skipped_dtype_error = Some(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
         return Ok(());
     }
 
-    // Otherwise it's a group directory: recurse only into non-chunk subdirectories.
+    // Otherwise it's a group directory: recurse only into non-chunk, non-domain subdirectories.
     let Ok(entries) = fs::read_dir(current) else {
         return Ok(());
     };
@@ -2182,7 +2269,7 @@ fn walk_zarr_dir_metadata(
         let Some(name) = child.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        if name.starts_with('.') || name == "c" {
+        if name.starts_with('.') || name == "c" || name == "domains" {
             continue;
         }
         walk_zarr_dir_metadata(
@@ -2193,6 +2280,7 @@ fn walk_zarr_dir_metadata(
             root_attrs,
             group_attrs,
             arrays,
+            first_skipped_dtype_error,
         )?;
     }
     Ok(())
@@ -3226,11 +3314,26 @@ fn run_manifest_near_trajectory(path: &Path) -> Option<Value> {
     read_small_local_json(&path.parent()?.join("fullmag-run.json"))
 }
 
-fn zarr_fem_magnetization(path: &Path, primary: &ZarrArrayMeta, index: &ZarrStoreIndex) -> bool {
+fn zarr_fem_magnetization(
+    path: &Path,
+    source: &mut ZarrSource,
+    primary: &ZarrArrayMeta,
+    index: &ZarrStoreIndex,
+) -> bool {
     let compatible = matches!(primary.shape.as_slice(), [_, width] if *width > 0 && width % 3 == 0)
         || matches!(primary.shape.as_slice(), [_, _, 3]);
     if !compatible || !matches!(primary.name.rsplit('/').next(), Some("m" | "m_t" | "magnetization")) {
         return false;
+    }
+    // Layout and target membership must refer to the same versioned document.
+    if let Some(domains) = target_scope::read_zarr_target_domains(source, primary) {
+        let disc = &domains.doc.discretization;
+        if disc.eq_ignore_ascii_case("fem") {
+            return true;
+        }
+        if disc.to_ascii_lowercase().starts_with("fdm") {
+            return false;
+        }
     }
     let provenance = lookup_attr_value(primary, index, &["provenance"]);
     let execution = provenance.and_then(|doc| {
@@ -3247,9 +3350,18 @@ fn zarr_fem_magnetization(path: &Path, primary: &ZarrArrayMeta, index: &ZarrStor
             return backend.eq_ignore_ascii_case("fem");
         }
     }
+    let has_fdm_grid_attrs = lookup_attr_value(
+        primary,
+        index,
+        &["grid_cells", "grid_shape", "spatial_shape"],
+    )
+    .is_some()
+        || lookup_attr_value(primary, index, &["layout"]).is_some_and(|l| {
+            l.get("grid_cells").is_some() || l.get("common_cells").is_some()
+        });
     // A standalone store may carry its own solver mesh but no run manifest.
     stage_field_path(primary).is_some_and(|(stage, _)| path.join(stage).join("fem_mesh.json").is_file())
-        || lookup_attr_value(primary, index, &["topology_fingerprint"]).is_some()
+        || (!has_fdm_grid_attrs && lookup_attr_value(primary, index, &["topology_fingerprint"]).is_some())
         || path.join("fem_mesh.json").is_file()
         || path.join("mesh/fem_mesh.json").is_file()
         || path.parent().is_some_and(|dir| {
@@ -3327,7 +3439,7 @@ fn resolve_zarr_spatial_layout(
     index: &ZarrStoreIndex,
     primary: &ZarrArrayMeta,
 ) -> Result<ResolvedZarrLayout, ApiError> {
-    if zarr_fem_magnetization(path, primary, index) {
+    if zarr_fem_magnetization(path, source, primary, index) {
         let legacy_component_major = stage_field_path(primary).is_some()
             && matches!(primary.shape.as_slice(), [_, _]);
         let component_major = lookup_attr_value(primary, index, &["storage_layout"])
@@ -3435,7 +3547,7 @@ fn read_fem_mode_support(
     };
     let index = index_zarr_store(&mut source, format)?;
     let primary = select_primary_array(&index, array_name)?;
-    if !zarr_fem_magnetization(path, primary, &index) {
+    if !zarr_fem_magnetization(path, &mut source, primary, &index) {
         return Err(ApiError::bad_request("FEM mode requires a nodal magnetization trajectory"));
     }
     let mut expected = lookup_attr_value(primary, &index, &["topology_fingerprint"])
@@ -3513,6 +3625,15 @@ fn magnetic_fem_mode_values(
     magnetic_mask: Option<&[bool]>,
     mode: &TrajectoryModeVolume3D,
 ) -> Result<(Vec<u32>, Vec<f64>), ApiError> {
+    magnetic_fem_mode_values_for_nodes(mesh, magnetic_mask, None, mode)
+}
+
+fn magnetic_fem_mode_values_for_nodes(
+    mesh: &RunScopedFemMesh,
+    magnetic_mask: Option<&[bool]>,
+    active_nodes_override: Option<&[usize]>,
+    mode: &TrajectoryModeVolume3D,
+) -> Result<(Vec<u32>, Vec<f64>), ApiError> {
     let full_count = mesh.payload.nodes.len();
     let mut magnetic = magnetic_node_index_set(&mesh.payload);
     if let Some(mask) = magnetic_mask {
@@ -3527,6 +3648,25 @@ fn magnetic_fem_mode_values(
     }
     if magnetic.is_empty() && mesh.payload.element_markers.is_empty() {
         magnetic.extend(0..full_count);
+    }
+    if let Some(override_nodes) = active_nodes_override {
+        let mut selected = BTreeSet::new();
+        for &nid in override_nodes {
+            if nid >= full_count {
+                return Err(ApiError::conflict(
+                    "FEM target active node index exceeds mesh node count",
+                ));
+            }
+            selected.insert(nid);
+        }
+        if selected.is_empty() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "empty_target_mask",
+                "FEM target scope produced zero active nodes for mode export.",
+            ));
+        }
+        magnetic = selected;
     }
     let full_domain = mode.nx == full_count;
     let magnetic_prefix = magnetic.len() == mode.nx && magnetic.iter().copied().eq(0..mode.nx);
@@ -3551,12 +3691,23 @@ fn magnetic_fem_mode_values(
     Ok((indices, values))
 }
 
+#[allow(dead_code)]
 fn encode_fem_mode(
     mesh: &RunScopedFemMesh,
     magnetic_mask: Option<&[bool]>,
     mode: &TrajectoryModeVolume3D,
 ) -> Result<Vec<u8>, ApiError> {
-    let (indices, values) = magnetic_fem_mode_values(mesh, magnetic_mask, mode)?;
+    encode_fem_mode_for_nodes(mesh, magnetic_mask, None, mode)
+}
+
+fn encode_fem_mode_for_nodes(
+    mesh: &RunScopedFemMesh,
+    magnetic_mask: Option<&[bool]>,
+    active_nodes_override: Option<&[usize]>,
+    mode: &TrajectoryModeVolume3D,
+) -> Result<Vec<u8>, ApiError> {
+    let (indices, values) =
+        magnetic_fem_mode_values_for_nodes(mesh, magnetic_mask, active_nodes_override, mode)?;
     let topology = crate::field_store::serialize_fem_mesh_topology_binary_v2(&mesh.payload)
         .map_err(ApiError::unprocessable)?;
     let domain = mesh.payload.generation_id.as_deref().unwrap_or(&mesh.topology_fingerprint);
@@ -3875,6 +4026,25 @@ pub(crate) fn inspect_trajectory_on_disk(
                 }
             }
 
+            let loaded_domains = target_scope::read_zarr_target_domains(&mut source, &primary);
+            let simulation_provenance = target_scope::extract_simulation_provenance(
+                path,
+                &primary,
+                &index,
+                fem_nodal,
+                loaded_domains.as_ref(),
+            );
+            let target_catalog = target_scope::build_target_catalog(
+                path,
+                &mut source,
+                &index,
+                &primary,
+                layout,
+                fem_nodal,
+                cell_size_m,
+                loaded_domains.as_ref(),
+            );
+
             Ok(TrajectoryInspectResponse {
                 format: index.format,
                 path: path.to_string_lossy().into_owned(),
@@ -3893,6 +4063,8 @@ pub(crate) fn inspect_trajectory_on_disk(
                 axis_order: if fem_nodal { "fem_nodal" } else { layout.axis_order_label() }.to_string(),
                 estimated_full_bytes,
                 device_info: cached_postprocess_device_info(),
+                target_catalog: Some(target_catalog),
+                simulation_provenance: Some(simulation_provenance),
             })
         }
     }
@@ -4706,6 +4878,8 @@ fn inspect_hdf5_on_disk(
         axis_order: layout.axis_order_label().to_string(),
         estimated_full_bytes,
         device_info: cached_postprocess_device_info(),
+        target_catalog: None,
+        simulation_provenance: None,
     })
 }
 
@@ -4834,6 +5008,7 @@ fn compute_spatial_roi(
 }
 
 fn validate_pipeline_spec(spec: &TrajectoryPipelineSpec) -> Result<(), ApiError> {
+    mode_projection::validate_selection(spec)?;
     if !matches!(spec.zero_pad_factor, 1 | 2 | 4 | 8) {
         return Err(ApiError::bad_request(format!(
             "zero_pad_factor must be 1, 2, 4, or 8 (got {})",
@@ -4945,8 +5120,17 @@ fn compute_cache_key(
     spec: &TrajectoryPipelineSpec,
     zarr: Option<(&ZarrTimeAxis, &ResolvedZarrLayout)>,
 ) -> String {
+    compute_cache_key_with_target(path, spec, zarr, None)
+}
+
+fn compute_cache_key_with_target(
+    path: &Path,
+    spec: &TrajectoryPipelineSpec,
+    zarr: Option<(&ZarrTimeAxis, &ResolvedZarrLayout)>,
+    resolved_target: Option<&ResolvedTargetScopeSummary>,
+) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"trajectory-postprocess-v2|");
+    hasher.update(b"trajectory-postprocess-v3|");
     if let Some((axis, spatial)) = zarr {
         let layout = spatial.layout;
         hasher.update(layout.axis_order_label().as_bytes());
@@ -4960,6 +5144,23 @@ fn compute_cache_key(
         hasher.update(axis.dt_s.to_le_bytes());
         for time in &axis.times {
             hasher.update(time.to_le_bytes());
+        }
+    }
+    if let Some(target) = resolved_target {
+        hasher.update(b"|target:");
+        hasher.update(target.domain_source.as_bytes());
+        hasher.update((target.active_sample_count as u64).to_le_bytes());
+        if let Some(fp) = target.topology_fingerprint.as_deref() {
+            hasher.update(b"|fp:");
+            hasher.update(fp.as_bytes());
+        }
+        if let Some(mh) = target.mask_sha256.as_deref() {
+            hasher.update(b"|mask:");
+            hasher.update(mh.as_bytes());
+        }
+        if let Ok(rule_bytes) = serde_json::to_vec(&target.weighting_rule) {
+            hasher.update(b"|rule:");
+            hasher.update(&rule_bytes);
         }
     }
     hasher.update(path.to_string_lossy().as_bytes());
@@ -4999,6 +5200,57 @@ fn compute_cache_key(
     format!("traj-sha256:{}", &digest[..24])
 }
 
+fn slice_multilayer_frame(
+    raw_frame: &[f64],
+    full_layout: SpatialLayout,
+    slice: &target_scope::MultilayerLayerSlice,
+) -> Vec<f64> {
+    let total_cells = full_layout
+        .nx
+        .saturating_mul(full_layout.ny)
+        .saturating_mul(full_layout.nz);
+    let nc = full_layout.nc;
+    let off = slice.value_offset;
+    let cnt = slice.value_count;
+    match full_layout.axis_order {
+        SpatialAxisOrder::FullmagSoaTCCell => {
+            let mut out = vec![0.0f64; nc * cnt];
+            for c in 0..nc {
+                let src_start = c * total_cells + off;
+                let src_end = (src_start + cnt).min(raw_frame.len());
+                if src_start < src_end {
+                    let take = src_end - src_start;
+                    out[c * cnt..c * cnt + take].copy_from_slice(&raw_frame[src_start..src_end]);
+                }
+            }
+            out
+        }
+        _ => {
+            let src_start = off * nc;
+            let src_end = (src_start + cnt * nc).min(raw_frame.len());
+            let mut out = vec![0.0f64; cnt * nc];
+            if src_start < src_end {
+                let take = src_end - src_start;
+                out[..take].copy_from_slice(&raw_frame[src_start..src_end]);
+            }
+            out
+        }
+    }
+}
+
+struct MultilayerSliceFrameProvider<'a> {
+    inner: &'a mut dyn FrameProvider,
+    full_layout: SpatialLayout,
+    slice: target_scope::MultilayerLayerSlice,
+}
+
+impl FrameProvider for MultilayerSliceFrameProvider<'_> {
+    fn read_frame(&mut self, t: usize) -> Result<Vec<f64>, ApiError> {
+        let raw = self.inner.read_frame(t)?;
+        Ok(slice_multilayer_frame(&raw, self.full_layout, &self.slice))
+    }
+}
+
 pub(crate) fn run_trajectory_pipeline_on_disk(
     path: &Path,
     spec: &TrajectoryPipelineSpec,
@@ -5013,9 +5265,19 @@ fn run_trajectory_pipeline_inner(
     artifact_dir: Option<&Path>,
     include_fem_mode: bool,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
+    Ok(run_trajectory_pipeline_core(path, spec, artifact_dir, include_fem_mode, None)?.0)
+}
+
+fn run_trajectory_pipeline_core(
+    path: &Path,
+    spec: &TrajectoryPipelineSpec,
+    artifact_dir: Option<&Path>,
+    include_fem_mode: bool,
+    preloaded_fem_mesh: Option<&RunScopedFemMesh>,
+) -> Result<(TrajectoryPostprocessResult, Option<Vec<usize>>), ApiError> {
     validate_pipeline_spec(spec)?;
     let format = detect_trajectory_format(path)?;
-    // Validate the selected Zarr array before accepting any cached transform.
+    // Validate the selected Zarr array and resolve target_scope BEFORE accepting any cached transform.
     let zarr_input = match format {
         TrajectoryFormat::Hdf5 => None,
         TrajectoryFormat::ZarrV2 | TrajectoryFormat::ZarrV3 | TrajectoryFormat::ZarrZip => {
@@ -5028,13 +5290,77 @@ fn run_trajectory_pipeline_inner(
             let primary = select_primary_array(&index, spec.array_name.as_deref())?.clone();
             let axis = read_time_axis(&mut source, &index, &primary)?;
             let spatial = resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
-            Some((source, index, primary, axis, spatial))
+            if spec.mode_wavevector_rad_per_m.is_some() && spatial.fem_nodal {
+                return Err(ApiError::bad_request("Mode isolation requires a regular spatial grid"));
+            }
+            if include_fem_mode && !spatial.fem_nodal {
+                return Err(ApiError::conflict(
+                    "The selected trajectory no longer identifies a FEM magnetization field",
+                ));
+            }
+            let loaded_domains = target_scope::read_zarr_target_domains(&mut source, &primary);
+            let sim_prov = target_scope::extract_simulation_provenance(
+                path,
+                &primary,
+                &index,
+                spatial.fem_nodal,
+                loaded_domains.as_ref(),
+            );
+            let (eff_layout, eff_cell_size, eff_roi, resolved_target) = if spatial.fem_nodal {
+                let target = target_scope::resolve_fem_execution_target(
+                    path,
+                    &primary,
+                    spatial.layout,
+                    spec,
+                    loaded_domains.as_ref(),
+                    preloaded_fem_mesh,
+                )?;
+                let full_roi = SpatialRoi {
+                    x0: 0,
+                    x1: spatial.layout.nx,
+                    y0: 0,
+                    y1: spatial.layout.ny,
+                    z0: 0,
+                    z1: spatial.layout.nz,
+                };
+                (spatial.layout, spatial.cell_size_m, full_roi, target)
+            } else {
+                target_scope::resolve_fdm_execution_target(
+                    &mut source,
+                    &index,
+                    &primary,
+                    spatial.layout,
+                    spatial.cell_size_m,
+                    spec,
+                    loaded_domains.as_ref(),
+                )?
+            };
+            Some((
+                source,
+                index,
+                primary,
+                axis,
+                spatial,
+                sim_prov,
+                eff_layout,
+                eff_cell_size,
+                eff_roi,
+                resolved_target,
+            ))
         }
     };
-    let cache_key = compute_cache_key(
+    let active_fem_nodes_out = zarr_input
+        .as_ref()
+        .and_then(|z| z.9.fem_active_nodes.clone());
+    let cache_key = compute_cache_key_with_target(
         path,
         spec,
-        zarr_input.as_ref().map(|(_, _, _, axis, spatial)| (axis, spatial)),
+        zarr_input
+            .as_ref()
+            .map(|(_, _, _, axis, spatial, _, _, _, _, _)| (axis, spatial)),
+        zarr_input
+            .as_ref()
+            .map(|(_, _, _, _, _, _, _, _, _, target)| &target.summary),
     );
 
     let cache_key = if include_fem_mode {
@@ -5052,7 +5378,7 @@ fn run_trajectory_pipeline_inner(
                     hit.persisted_artifact_path = Some(persist_result_artifact(dir, &hit)?);
                 }
             }
-            return Ok(hit);
+            return Ok((hit, active_fem_nodes_out));
         }
     }
 
@@ -5068,7 +5394,7 @@ fn run_trajectory_pipeline_inner(
                     if let Ok(mut guard) = result_cache().write() {
                         guard.insert(cache_key.clone(), hit.clone());
                     }
-                    return Ok(hit);
+                    return Ok((hit, active_fem_nodes_out));
                 }
             }
         }
@@ -5077,36 +5403,68 @@ fn run_trajectory_pipeline_inner(
     // 3. Execute out-of-core transform.
     let mut result = match zarr_input {
         None => run_hdf5_pipeline(path, spec, &cache_key)?,
-        Some((mut source, index, primary, axis, spatial)) => {
-            let ResolvedZarrLayout { layout, fem_nodal, cell_size_m } = spatial;
-            if include_fem_mode && !fem_nodal {
-                return Err(ApiError::conflict("The selected trajectory no longer identifies a FEM magnetization field"));
-            }
-            if fem_nodal && (spec.operation != TrajectoryOperation::TemporalFft && spec.operation != TrajectoryOperation::Stft
-                || spec.roi_box.is_some() || spec.z_range.is_some() || spec.roi_crop_absorber
-                || spec.downsample_shape.is_some()
-                || spec.strides.is_some_and(|[_, z, y, x]| [z, y, x] != [1, 1, 1]))
-            {
-                return Err(ApiError::bad_request("FEM nodal trajectories require temporal analysis without regular-grid cropping or spatial resampling"));
-            }
+        Some((
+            mut source,
+            index,
+            primary,
+            axis,
+            spatial,
+            sim_prov,
+            eff_layout,
+            eff_cell_size,
+            eff_roi,
+            resolved_target,
+        )) => {
+            let ResolvedZarrLayout {
+                layout: full_layout,
+                fem_nodal,
+                ..
+            } = spatial;
             let absorber_hint = resolve_absorber_cells_attr(&primary, &index);
-            let mut provider = ZarrFrameProvider {
+            let mut base_provider = ZarrFrameProvider {
                 reader: ZarrChunkReader::new(&mut source, &primary),
             };
-            let mut result = execute_transform_pipeline(
-                &mut provider,
-                path,
-                index.format,
-                &primary.name,
-                layout,
-                &axis.times,
-                axis.dt_s,
-                cell_size_m,
-                absorber_hint,
-                spec,
-                &cache_key,
-            )?;
+            let mut result = if let Some(ml_slice) = resolved_target.multilayer_slice.clone() {
+                let mut ml_provider = MultilayerSliceFrameProvider {
+                    inner: &mut base_provider,
+                    full_layout,
+                    slice: ml_slice,
+                };
+                execute_transform_pipeline(
+                    &mut ml_provider,
+                    path,
+                    index.format,
+                    &primary.name,
+                    eff_layout,
+                    &axis.times,
+                    axis.dt_s,
+                    eff_cell_size,
+                    absorber_hint,
+                    Some(eff_roi),
+                    Some(&resolved_target),
+                    spec,
+                    &cache_key,
+                )?
+            } else {
+                execute_transform_pipeline(
+                    &mut base_provider,
+                    path,
+                    index.format,
+                    &primary.name,
+                    eff_layout,
+                    &axis.times,
+                    axis.dt_s,
+                    eff_cell_size,
+                    absorber_hint,
+                    Some(eff_roi),
+                    Some(&resolved_target),
+                    spec,
+                    &cache_key,
+                )?
+            };
             result.fem_nodal = fem_nodal.then_some(true);
+            result.resolved_target = Some(resolved_target.summary);
+            result.simulation_provenance = Some(sim_prov);
             if fem_nodal {
                 result.mode_slice_2d = None;
                 if !include_fem_mode {
@@ -5131,7 +5489,7 @@ fn run_trajectory_pipeline_inner(
     if let Ok(mut guard) = result_cache().write() {
         guard.insert(cache_key, result.clone());
     }
-    Ok(result)
+    Ok((result, active_fem_nodes_out))
 }
 
 #[cfg(not(feature = "stage-autosave-hdf5"))]
@@ -5170,6 +5528,8 @@ fn run_hdf5_pipeline(
         &ctx.times,
         ctx.dt_s,
         ctx.cell_size_m,
+        None,
+        None,
         None,
         spec,
         cache_key,
@@ -5222,6 +5582,8 @@ fn execute_transform_pipeline(
     dt_s: f64,
     cell_size_m: [f64; 3],
     absorber_hint: Option<usize>,
+    precomputed_roi: Option<SpatialRoi>,
+    resolved_target: Option<&target_scope::ResolvedExecutionTarget>,
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
@@ -5256,12 +5618,16 @@ fn execute_transform_pipeline(
     let requires_uniform_fft = !matches!(spec.operation, TrajectoryOperation::CoreTracking);
     if requires_uniform_fft {
         if !strictly_increasing {
-            return Err(ApiError::bad_request(
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "non_monotonic_time_axis",
                 "trajectory time_s axis must be strictly increasing and finite for spectral FFT",
             ));
         }
         if !window_uniform {
-            return Err(ApiError::bad_request(
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "non_uniform_time_sampling",
                 "trajectory time_s axis has non-uniform sampling (>0.1% step deviation); resample onto a uniform time grid before spectral FFT",
             ));
         }
@@ -5272,18 +5638,24 @@ fn execute_transform_pipeline(
         dt_s
     };
 
-    let roi = compute_spatial_roi(
-        layout,
-        spec.roi_crop_absorber,
-        spec.absorber_margin_cells.or(absorber_hint),
-        spec.roi_box,
-        spec.z_range,
-    )?;
+    let roi = match precomputed_roi {
+        Some(r) => r,
+        None => compute_spatial_roi(
+            layout,
+            spec.roi_crop_absorber,
+            spec.absorber_margin_cells.or(absorber_hint),
+            spec.roi_box,
+            spec.z_range,
+        )?,
+    };
     let nx = roi.nx();
     let ny = roi.ny();
     let n_xy = nx * ny;
     let first_frame = provider.read_frame(t_idx_start)?;
-    let basis = compute_transverse_basis(&first_frame, layout, roi);
+    let fdm_mask_roi = resolved_target.and_then(|t| t.fdm_active_mask_roi.as_deref());
+    let fem_weights = resolved_target.and_then(|t| t.fem_normalized_weights.as_deref());
+    let ml_slice = resolved_target.and_then(|t| t.multilayer_slice.as_ref());
+    let basis = compute_transverse_basis(&first_frame, layout, roi, fdm_mask_roi, fem_weights);
 
     // Optional external relaxation / equilibrium reference m0 snapshot [nz_roi * ny_roi * nx_roi * 3]
     let reference_m0_roi = if spec.baseline == TrajectoryBaseline::ReferenceM0 {
@@ -5298,6 +5670,7 @@ fn execute_transform_pipeline(
                 ref_path_str,
                 spec.array_name.as_deref(),
                 roi,
+                ml_slice,
             )?)
         } else {
             // Fall back cleanly to first frame of current trajectory if reference_m0_path was omitted
@@ -5312,6 +5685,7 @@ fn execute_transform_pipeline(
         format,
         array_name,
         spec,
+        resolved_target.map(|t| &t.summary),
         dt_s,
         cell_size_m,
         t_idx_start,
@@ -5331,6 +5705,8 @@ fn execute_transform_pipeline(
             cell_size_m,
             [stride_t, stride_z, stride_y, stride_x],
             reference_m0_roi.as_deref(),
+            fdm_mask_roi,
+            fem_weights,
             spec,
             cache_key,
             python_script,
@@ -5347,6 +5723,7 @@ fn execute_transform_pipeline(
             cell_size_m,
             [stride_t, stride_z, stride_y, stride_x],
             reference_m0_roi.as_deref(),
+            fdm_mask_roi,
             spec,
             cache_key,
             python_script,
@@ -5363,6 +5740,7 @@ fn execute_transform_pipeline(
             cell_size_m,
             [stride_t, stride_z, stride_y, stride_x],
             reference_m0_roi.as_deref(),
+            fdm_mask_roi,
             spec,
             cache_key,
             python_script,
@@ -5378,6 +5756,8 @@ fn execute_transform_pipeline(
             n_t,
             stride_t,
             eff_dt_s,
+            fdm_mask_roi,
+            fem_weights,
             spec,
             cache_key,
             python_script,
@@ -5400,6 +5780,7 @@ fn execute_transform_pipeline(
                 eff_dt_s,
                 strictly_increasing && window_uniform,
                 cell_size_m,
+                fdm_mask_roi,
                 spec,
                 cache_key,
                 python_script,
@@ -5465,6 +5846,7 @@ fn load_reference_m0_roi_zyxc(
     ref_path_str: &str,
     array_name: Option<&str>,
     roi: SpatialRoi,
+    multilayer_slice: Option<&target_scope::MultilayerLayerSlice>,
 ) -> Result<Vec<f64>, ApiError> {
     let raw_p = PathBuf::from(ref_path_str);
     let candidate = if raw_p.is_absolute() {
@@ -5519,16 +5901,36 @@ fn load_reference_m0_roi_zyxc(
             let primary = select_primary_array(&index, array_name)?.clone();
             let ref_layout =
                 resolve_zarr_spatial_layout(&resolved, &mut source, &index, &primary)?.layout;
-            if roi.x1 > ref_layout.nx || roi.y1 > ref_layout.ny || roi.z1 > ref_layout.nz {
-                return Err(ApiError::bad_request(format!(
-                    "reference_m0 grid ({}x{}x{}) is smaller than ROI",
-                    ref_layout.nx, ref_layout.ny, ref_layout.nz
-                )));
-            }
             let last_t = ref_layout.nt.saturating_sub(1);
             let mut reader = ZarrChunkReader::new(&mut source, &primary);
-            let frame = reader.read_time_frame(last_t)?;
-            Ok(pack_single_frame_roi_zyxc(&frame, ref_layout, roi))
+            let raw_frame = reader.read_time_frame(last_t)?;
+            let (eff_layout, eff_frame) = if let Some(slice) = multilayer_slice {
+                let axis_order = match ref_layout.axis_order {
+                    SpatialAxisOrder::FullmagSoaTCCell => SpatialAxisOrder::FullmagSoaTCCell,
+                    _ => SpatialAxisOrder::FlatTCellC,
+                };
+                let sliced_layout = SpatialLayout {
+                    nt: ref_layout.nt,
+                    nx: slice.native_grid[0],
+                    ny: slice.native_grid[1],
+                    nz: slice.native_grid[2],
+                    nc: ref_layout.nc,
+                    axis_order,
+                };
+                (
+                    sliced_layout,
+                    slice_multilayer_frame(&raw_frame, ref_layout, slice),
+                )
+            } else {
+                (ref_layout, raw_frame)
+            };
+            if roi.x1 > eff_layout.nx || roi.y1 > eff_layout.ny || roi.z1 > eff_layout.nz {
+                return Err(ApiError::bad_request(format!(
+                    "reference_m0 grid ({}x{}x{}) is smaller than ROI",
+                    eff_layout.nx, eff_layout.ny, eff_layout.nz
+                )));
+            }
+            Ok(pack_single_frame_roi_zyxc(&eff_frame, eff_layout, roi))
         }
     }
 }
@@ -5591,14 +5993,90 @@ struct ResampledGrid {
     data: Vec<f64>,
     /// Optional `[nz * ny * nx * 3]` resampled reference m0
     ref_m0: Option<Vec<f64>>,
+    /// Optional `[nz * ny * nx]` resampled binary active mask
+    active_mask: Option<Vec<u8>>,
+}
+
+/// Resample a `[nz * ny * nx]` active mask through spatial striding & block-mean downsampling
+/// with exact parity to `backends/postprocess/cpu/postprocess_cpu.cpp::resample_to_cell_major`.
+fn resample_active_mask_only(
+    mask: &[u8],
+    nz: usize,
+    ny: usize,
+    nx: usize,
+    spatial_strides: [usize; 3],
+    downsample_shape: Option<[usize; 3]>,
+) -> Vec<u8> {
+    let [sz, sy, sx] = [
+        spatial_strides[0].max(1),
+        spatial_strides[1].max(1),
+        spatial_strides[2].max(1),
+    ];
+    let nz_s = nz.div_ceil(sz).max(1);
+    let ny_s = ny.div_ceil(sy).max(1);
+    let nx_s = nx.div_ceil(sx).max(1);
+    let (nz_e, ny_e, nx_e) = if let Some([tz, ty, tx]) = downsample_shape {
+        (tz.clamp(1, nz_s), ty.clamp(1, ny_s), tx.clamp(1, nx_s))
+    } else {
+        (nz_s, ny_s, nx_s)
+    };
+    if sz == 1 && sy == 1 && sx == 1 && nz_e == nz && ny_e == ny && nx_e == nx {
+        return mask.to_vec();
+    }
+    let use_block = downsample_shape.is_some();
+    let mut out = vec![0u8; nz_e * ny_e * nx_e];
+    for oz in 0..nz_e {
+        let (z_lo, z_hi) = if use_block {
+            let b0 = (oz * nz_s) / nz_e;
+            let b1 = (((oz + 1) * nz_s) / nz_e).max(b0 + 1).min(nz_s);
+            (b0, b1)
+        } else {
+            (oz, oz + 1)
+        };
+        for oy in 0..ny_e {
+            let (y_lo, y_hi) = if use_block {
+                let b0 = (oy * ny_s) / ny_e;
+                let b1 = (((oy + 1) * ny_s) / ny_e).max(b0 + 1).min(ny_s);
+                (b0, b1)
+            } else {
+                (oy, oy + 1)
+            };
+            for ox in 0..nx_e {
+                let (x_lo, x_hi) = if use_block {
+                    let b0 = (ox * nx_s) / nx_e;
+                    let b1 = (((ox + 1) * nx_s) / nx_e).max(b0 + 1).min(nx_s);
+                    (b0, b1)
+                } else {
+                    (ox, ox + 1)
+                };
+                let mut active = false;
+                'blk: for bz in z_lo..z_hi {
+                    let gz = (bz * sz).min(nz - 1);
+                    for by in y_lo..y_hi {
+                        let gy = (by * sy).min(ny - 1);
+                        for bx in x_lo..x_hi {
+                            let gx = (bx * sx).min(nx - 1);
+                            if mask.get((gz * ny + gy) * nx + gx).copied().unwrap_or(0) != 0 {
+                                active = true;
+                                break 'blk;
+                            }
+                        }
+                    }
+                }
+                out[(oz * ny_e + oy) * nx_e + ox] = u8::from(active);
+            }
+        }
+    }
+    out
 }
 
 /// Apply spatial striding `[sz, sy, sx]` and optional block-mean downsampling `[tz, ty, tx]`
-/// with exact parity to `backends/postprocess/cpu/postprocess_cpu.cpp`.
+/// with exact masked parity to `backends/postprocess/cpu/postprocess_cpu.cpp`.
 #[allow(clippy::too_many_arguments)]
 fn resample_tzyxc_grid(
     raw: &[f64],
     raw_ref_m0: Option<&[f64]>,
+    active_mask: Option<&[u8]>,
     nt: usize,
     nz: usize,
     ny: usize,
@@ -5607,7 +6085,7 @@ fn resample_tzyxc_grid(
     cell_size_m: [f64; 3],
     spatial_strides: [usize; 3],
     downsample_shape: Option<[usize; 3]>,
-) -> ResampledGrid {
+) -> Result<ResampledGrid, ApiError> {
     let [sz, sy, sx] = [
         spatial_strides[0].max(1),
         spatial_strides[1].max(1),
@@ -5640,8 +6118,21 @@ fn resample_tzyxc_grid(
         )
     };
 
+    let mask_out = active_mask.map(|m| {
+        resample_active_mask_only(m, nz, ny, nx, spatial_strides, downsample_shape)
+    });
+    if let Some(m) = mask_out.as_ref() {
+        if m.iter().all(|&v| v == 0) {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "empty_target_mask",
+                "Target active_mask contains zero active cells after spatial striding/downsampling.",
+            ));
+        }
+    }
+
     if sz == 1 && sy == 1 && sx == 1 && (nz_e == nz && ny_e == ny && nx_e == nx) {
-        return ResampledGrid {
+        return Ok(ResampledGrid {
             nt,
             nz,
             ny,
@@ -5650,7 +6141,8 @@ fn resample_tzyxc_grid(
             cell_size_eff: cell_size_m,
             data: raw.to_vec(),
             ref_m0: raw_ref_m0.map(|r| r.to_vec()),
-        };
+            active_mask: mask_out,
+        });
     }
 
     let use_block = downsample_shape.is_some();
@@ -5692,7 +6184,11 @@ fn resample_tzyxc_grid(
                             let gy = (by * sy).min(ny - 1);
                             for bx in x_lo..x_hi {
                                 let gx = (bx * sx).min(nx - 1);
-                                let sidx = ((gz * ny + gy) * nx + gx) * 3;
+                                let cell_in = (gz * ny + gy) * nx + gx;
+                                if active_mask.is_some_and(|m| m.get(cell_in).copied().unwrap_or(0) == 0) {
+                                    continue;
+                                }
+                                let sidx = cell_in * 3;
                                 sum[0] += src_frame[sidx];
                                 sum[1] += src_frame[sidx + 1];
                                 sum[2] += src_frame[sidx + 2];
@@ -5700,11 +6196,17 @@ fn resample_tzyxc_grid(
                             }
                         }
                     }
-                    let inv = 1.0 / (cnt.max(1) as f64);
                     let didx = ((oz * ny_e + oy) * nx_e + ox) * 3;
-                    dst_frame[didx] = sum[0] * inv;
-                    dst_frame[didx + 1] = sum[1] * inv;
-                    dst_frame[didx + 2] = sum[2] * inv;
+                    if cnt > 0 {
+                        let inv = 1.0 / (cnt as f64);
+                        dst_frame[didx] = sum[0] * inv;
+                        dst_frame[didx + 1] = sum[1] * inv;
+                        dst_frame[didx + 2] = sum[2] * inv;
+                    } else {
+                        dst_frame[didx] = 0.0;
+                        dst_frame[didx + 1] = 0.0;
+                        dst_frame[didx + 2] = 0.0;
+                    }
                 }
             }
         }
@@ -5719,7 +6221,7 @@ fn resample_tzyxc_grid(
         sample_frame(src_r, dst_r);
     }
 
-    ResampledGrid {
+    Ok(ResampledGrid {
         nt,
         nz: nz_e,
         ny: ny_e,
@@ -5728,7 +6230,8 @@ fn resample_tzyxc_grid(
         cell_size_eff: [dx_e, dy_e, dz_e],
         data,
         ref_m0: ref_out,
-    }
+        active_mask: mask_out,
+    })
 }
 
 fn fold_1d_dispersion_rust(
@@ -5811,23 +6314,50 @@ struct TransverseBasis {
     e2: [f64; 3],
 }
 
-fn compute_transverse_basis(frame: &[f64], layout: SpatialLayout, roi: SpatialRoi) -> TransverseBasis {
+fn compute_transverse_basis(
+    frame: &[f64],
+    layout: SpatialLayout,
+    roi: SpatialRoi,
+    active_mask_roi: Option<&[u8]>,
+    fem_weights: Option<&[f64]>,
+) -> TransverseBasis {
     let mut sum = [0.0f64; 3];
-    let mut count = 0usize;
+    let mut weight_sum = 0.0f64;
     if layout.nc >= 3 {
-        for ix in roi.x0..roi.x1 {
-            for iy in roi.y0..roi.y1 {
-                for iz in roi.z0..roi.z1 {
-                    let v = layout.cell_vector(frame, ix, iy, iz);
-                    sum[0] += v[0];
-                    sum[1] += v[1];
-                    sum[2] += v[2];
-                    count += 1;
+        if let Some(weights) = fem_weights {
+            for (ix, &w) in weights.iter().enumerate().take(layout.nx) {
+                if w > 0.0 && w.is_finite() {
+                    let v = layout.cell_vector(frame, ix, 0, 0);
+                    sum[0] += w * v[0];
+                    sum[1] += w * v[1];
+                    sum[2] += w * v[2];
+                    weight_sum += w;
+                }
+            }
+        } else {
+            let ny = roi.ny();
+            let nx = roi.nx();
+            for iz in 0..roi.nz() {
+                let gz = roi.z0 + iz;
+                for iy in 0..ny {
+                    let gy = roi.y0 + iy;
+                    for ix in 0..nx {
+                        let gx = roi.x0 + ix;
+                        let cell = (iz * ny + iy) * nx + ix;
+                        if active_mask_roi.is_some_and(|m| m.get(cell).copied().unwrap_or(0) == 0) {
+                            continue;
+                        }
+                        let v = layout.cell_vector(frame, gx, gy, gz);
+                        sum[0] += v[0];
+                        sum[1] += v[1];
+                        sum[2] += v[2];
+                        weight_sum += 1.0;
+                    }
                 }
             }
         }
     }
-    let m0 = if count > 0 {
+    let m0 = if weight_sum > 0.0 {
         let norm = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
         if norm > 1.0e-12 {
             [sum[0] / norm, sum[1] / norm, sum[2] / norm]
@@ -6253,33 +6783,38 @@ fn build_ffi_grid_and_pre(
 #[allow(clippy::too_many_arguments)]
 fn build_mode_outputs_from_packed(
     focus_freqs: &[f64],
-    modes_re: &[f64],
-    modes_im: &[f64],
+    modes_re: &mut [f64],
+    modes_im: &mut [f64],
+    active_mask_eff: Option<&[u8]>,
     nx: usize,
     ny: usize,
     nz: usize,
     n_ch: usize,
     cell_size_eff: [f64; 3],
     basis: TransverseBasis,
-    component: TrajectoryComponent,
-    extract_mode_3d: bool,
-) -> (Option<TrajectoryModeSlice2D>, Option<Vec<TrajectoryModeVolume3D>>) {
+    spec: &TrajectoryPipelineSpec,
+) -> Result<(Option<TrajectoryModeSlice2D>, Option<Vec<TrajectoryModeVolume3D>>), ApiError> {
+    mode_projection::project_spatial_mode(
+        spec, [nx, ny, nz], cell_size_eff, active_mask_eff, n_ch, modes_re, modes_im,
+    )?;
+    let component = spec.component;
     if focus_freqs.is_empty() || modes_re.is_empty() || nx == 0 || ny == 0 || nz == 0 || n_ch == 0 {
-        return (None, None);
+        return Ok((None, None));
     }
     let n_cells = nz * ny * nx;
     let n_xy = ny * nx;
-    let inv_nz = 1.0 / (nz as f64);
     let comp_names = component_channel_names(component, 3);
 
-    // Choose the dominant dynamic channel in focus_freqs[0] so multi-component runs
-    // (`all`, `transverse`, pairs) never display a silent longitudinal axis.
+    // Choose the dominant dynamic channel in focus_freqs[0] across active cells only.
     let mut best_ch = 0usize;
     if n_ch > 1 {
         let mut best_energy = -1.0f64;
         for ch in 0..n_ch {
             let mut energy = 0.0f64;
             for cell in 0..n_cells {
+                if active_mask_eff.is_some_and(|m| m.get(cell).copied().unwrap_or(0) == 0) {
+                    continue;
+                }
                 let idx = cell * n_ch + ch;
                 if idx < modes_re.len() && idx < modes_im.len() {
                     let re = modes_re[idx];
@@ -6294,21 +6829,30 @@ fn build_mode_outputs_from_packed(
         }
     }
 
-    // Build primary 2D slice (thickness-averaged complex mode of focus_freqs[0], dominant channel).
+    // Build primary 2D slice (thickness-averaged strictly over active z-cells of focus_freqs[0]).
     let mut amplitude = Vec::with_capacity(n_xy);
     let mut phase = Vec::with_capacity(n_xy);
     for iy in 0..ny {
         for ix in 0..nx {
             let mut sum_re = 0.0f64;
             let mut sum_im = 0.0f64;
+            let mut active_z = 0usize;
             for iz in 0..nz {
                 let cell = (iz * ny + iy) * nx + ix;
+                if active_mask_eff.is_some_and(|m| m.get(cell).copied().unwrap_or(0) == 0) {
+                    continue;
+                }
                 let idx = cell * n_ch + best_ch;
                 sum_re += modes_re[idx];
                 sum_im += modes_im[idx];
+                active_z += 1;
             }
-            let re = sum_re * inv_nz;
-            let im = sum_im * inv_nz;
+            let (re, im) = if active_z > 0 {
+                let inv = 1.0 / (active_z as f64);
+                (sum_re * inv, sum_im * inv)
+            } else {
+                (0.0, 0.0)
+            };
             amplitude.push((re * re + im * im).sqrt());
             phase.push(im.atan2(re));
         }
@@ -6333,12 +6877,13 @@ fn build_mode_outputs_from_packed(
         nx,
         ny,
         focus_frequency_hz: focus_freqs[0],
+        mode_wavevector_rad_per_m: spec.mode_wavevector_rad_per_m.clone(),
         cell_size_m: Some(cell_size_eff),
         component: Some(slice_comp_label),
         m0_dir: Some(basis.m0),
     };
 
-    let volumes_3d = if extract_mode_3d || focus_freqs.len() > 1 {
+    let volumes_3d = if spec.extract_mode_3d || focus_freqs.len() > 1 {
         let stride = n_cells * n_ch;
         let vols = focus_freqs
             .iter()
@@ -6348,6 +6893,7 @@ fn build_mode_outputs_from_packed(
                 let end = (start + stride).min(modes_re.len());
                 TrajectoryModeVolume3D {
                     focus_frequency_hz: f_hz,
+                    mode_wavevector_rad_per_m: spec.mode_wavevector_rad_per_m.clone(),
                     nx,
                     ny,
                     nz,
@@ -6364,7 +6910,417 @@ fn build_mode_outputs_from_packed(
         None
     };
 
-    (Some(slice_2d), volumes_3d)
+    Ok((Some(slice_2d), volumes_3d))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fem_weighted_temporal_fft(
+    provider: &mut dyn FrameProvider,
+    layout: SpatialLayout,
+    first_frame: &[f64],
+    basis: TransverseBasis,
+    t_idx_start: usize,
+    n_t: usize,
+    dt_s: f64,
+    stride_t: usize,
+    reference_m0_roi: Option<&[f64]>,
+    fem_weights: &[f64],
+    spec: &TrajectoryPipelineSpec,
+    cache_key: &str,
+    python_script: String,
+) -> Result<TrajectoryPostprocessResult, ApiError> {
+    let t_start_wall = Instant::now();
+    if spec.compute_device == TrajectoryComputeDevice::Gpu {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "gpu_unsupported_for_operation",
+            "Weighted FEM temporal_fft does not yet support compute_device='gpu'; select 'cpu' or 'auto'.",
+        ));
+    }
+
+    let n_nodes = layout.nx;
+    let mut active_nodes: Vec<(usize, f64)> = Vec::new();
+    let mut w_total = 0.0f64;
+    for (nid, &w) in fem_weights.iter().enumerate().take(n_nodes) {
+        if w > 0.0 && w.is_finite() {
+            active_nodes.push((nid, w));
+            w_total += w;
+        }
+    }
+    if active_nodes.is_empty() || w_total <= 0.0 {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "empty_target_mask",
+            "Selected FEM target scope has zero active weighted nodes.",
+        ));
+    }
+    for (_, w) in &mut active_nodes {
+        *w /= w_total;
+    }
+
+    let st = stride_t.max(1);
+    let nt = n_t.div_ceil(st);
+    let dt_eff = dt_s * (st as f64);
+    let (channels, is_transverse) = resolve_component_indices(spec.component, 3);
+    let n_ch = channels.len();
+    let chi_ch = select_chi_channel(&channels, basis.e1, basis.e2);
+    let n_active = active_nodes.len();
+
+    // Filter FEM DOFs BEFORE allocating traces: stream only active nodes!
+    let mut active_traces = vec![0.0f64; n_active * n_ch * nt];
+    for (ti, step) in (0..n_t).step_by(st).enumerate() {
+        let frame_owned;
+        let frame_ref = if step == 0 {
+            first_frame
+        } else {
+            frame_owned = provider.read_frame(t_idx_start + step)?;
+            &frame_owned
+        };
+        for (ai, &(nid, _)) in active_nodes.iter().enumerate() {
+            let v = layout.cell_vector(frame_ref, nid, 0, 0);
+            for ch_i in 0..n_ch {
+                let sample = if is_transverse {
+                    if ch_i == 0 {
+                        dot3(v, basis.e1)
+                    } else {
+                        dot3(v, basis.e2)
+                    }
+                } else {
+                    v[channels[ch_i]]
+                };
+                active_traces[(ai * n_ch + ch_i) * nt + ti] = sample;
+            }
+        }
+    }
+
+    active_traces
+        .par_chunks_mut(n_ch * nt)
+        .enumerate()
+        .for_each(|(ai, dst)| {
+            let nid = active_nodes[ai].0;
+            for ch_i in 0..n_ch {
+                let tr = &mut dst[ch_i * nt..(ch_i + 1) * nt];
+                let r0 = reference_m0_roi.map_or(0.0, |ref_v| {
+                    let rb = nid * 3;
+                    if rb + 2 < ref_v.len() {
+                        let rv = [ref_v[rb], ref_v[rb + 1], ref_v[rb + 2]];
+                        if is_transverse {
+                            if ch_i == 0 {
+                                dot3(rv, basis.e1)
+                            } else {
+                                dot3(rv, basis.e2)
+                            }
+                        } else {
+                            rv[channels[ch_i]]
+                        }
+                    } else {
+                        0.0
+                    }
+                });
+                apply_baseline_and_detrend_1d(tr, spec.baseline, spec.detrend, r0);
+            }
+        });
+
+    let window = build_window_with_param(spec.window, nt, spec.window_param);
+    let w_power = window.iter().map(|w| w * w).sum::<f64>().max(1.0e-30);
+    let w_sum = window.iter().sum::<f64>().max(1.0e-30);
+    let n_fft = nt * (spec.zero_pad_factor as usize);
+    let df_hz = 1.0 / (n_fft as f64 * dt_eff);
+    let n_freq = n_fft / 2 + 1;
+    let has_nyquist = n_fft % 2 == 0;
+
+    let frequencies_hz: Vec<f64> = (0..n_freq).map(|k| k as f64 * df_hz).collect();
+    let mut psd = vec![0.0f64; n_freq];
+    let mut power_spectrum = vec![0.0f64; n_freq];
+    let mut amplitude_spectrum = vec![0.0f64; n_freq];
+    let mut chi_real = vec![0.0f64; n_freq];
+    let mut chi_imag = vec![0.0f64; n_freq];
+
+    if spec.fft_method == TrajectoryFftMethod::CoherentMean {
+        let mut mean_tr = vec![vec![0.0f64; nt]; n_ch];
+        for (ai, &(_, w)) in active_nodes.iter().enumerate() {
+            for ch_i in 0..n_ch {
+                let tr = &active_traces[(ai * n_ch + ch_i) * nt..(ai * n_ch + ch_i + 1) * nt];
+                for t in 0..nt {
+                    mean_tr[ch_i][t] += w * tr[t];
+                }
+            }
+        }
+        if is_transverse {
+            let spec_z = fft_1d_complex_forward_padded(&mean_tr[0], &mean_tr[1], &window, n_fft);
+            for k in 0..n_freq {
+                let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
+                let one_sided = if is_edge { 1.0 } else { 2.0 };
+                let neg_idx = (n_fft - k) % n_fft;
+                let p_sq = if is_edge {
+                    spec_z[k].norm_sqr()
+                } else {
+                    spec_z[k].norm_sqr() + spec_z[neg_idx].norm_sqr()
+                };
+                psd[k] = dt_eff * p_sq / w_power;
+                power_spectrum[k] = psd[k] * df_hz;
+                amplitude_spectrum[k] = p_sq.sqrt() / w_sum;
+                let x1 = (spec_z[k] + spec_z[neg_idx].conj()) * 0.5;
+                chi_real[k] = x1.re * (one_sided / w_sum);
+                chi_imag[k] = -x1.im * (one_sided / w_sum);
+            }
+        } else {
+            let mut amp_sq = vec![0.0f64; n_freq];
+            for ch_i in 0..n_ch {
+                let sp = fft_1d_forward_padded(&mean_tr[ch_i], &window, n_fft);
+                for k in 0..n_freq {
+                    let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
+                    let one_sided = if is_edge { 1.0 } else { 2.0 };
+                    let p_sq = sp[k].norm_sqr();
+                    psd[k] += one_sided * dt_eff * p_sq / w_power;
+                    amp_sq[k] += (one_sided * one_sided) * p_sq / (w_sum * w_sum);
+                    if ch_i == chi_ch {
+                        chi_real[k] = sp[k].re * (one_sided / w_sum);
+                        chi_imag[k] = -sp[k].im * (one_sided / w_sum);
+                    }
+                }
+            }
+            for k in 0..n_freq {
+                power_spectrum[k] = psd[k] * df_hz;
+                amplitude_spectrum[k] = amp_sq[k].max(0.0).sqrt();
+            }
+        }
+    } else {
+        let mut planner = FftPlanner::<f64>::new();
+        let fft = planner.plan_fft_forward(n_fft);
+        let (acc_psd, acc_amp2, acc_cr, acc_ci) = (0..n_active)
+            .into_par_iter()
+            .fold(
+                || {
+                    (
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                        vec![Complex::new(0.0, 0.0); n_fft],
+                    )
+                },
+                |(mut lp, mut la, mut lcr, mut lci, mut buf), ai| {
+                    let w = active_nodes[ai].1;
+                    if is_transverse {
+                        let tr0 = &active_traces[(ai * n_ch) * nt..(ai * n_ch + 1) * nt];
+                        let tr1 = &active_traces[(ai * n_ch + 1) * nt..(ai * n_ch + 2) * nt];
+                        buf.fill(Complex::new(0.0, 0.0));
+                        for t in 0..nt {
+                            buf[t] = Complex::new(tr0[t] * window[t], tr1[t] * window[t]);
+                        }
+                        fft.process(&mut buf);
+                        for k in 0..n_freq {
+                            let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
+                            let one_sided = if is_edge { 1.0 } else { 2.0 };
+                            let neg_idx = (n_fft - k) % n_fft;
+                            let p_sq = if is_edge {
+                                buf[k].norm_sqr()
+                            } else {
+                                buf[k].norm_sqr() + buf[neg_idx].norm_sqr()
+                            };
+                            lp[k] += (dt_eff * p_sq / w_power) * w;
+                            la[k] += (p_sq / (w_sum * w_sum)) * w;
+                            let x1 = (buf[k] + buf[neg_idx].conj()) * 0.5;
+                            lcr[k] += x1.re * (one_sided / w_sum) * w;
+                            lci[k] += -x1.im * (one_sided / w_sum) * w;
+                        }
+                    } else {
+                        for ch_i in 0..n_ch {
+                            let tr = &active_traces[(ai * n_ch + ch_i) * nt..(ai * n_ch + ch_i + 1) * nt];
+                            buf.fill(Complex::new(0.0, 0.0));
+                            for t in 0..nt {
+                                buf[t] = Complex::new(tr[t] * window[t], 0.0);
+                            }
+                            fft.process(&mut buf);
+                            for k in 0..n_freq {
+                                let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
+                                let one_sided = if is_edge { 1.0 } else { 2.0 };
+                                let p_sq = buf[k].norm_sqr();
+                                lp[k] += (one_sided * dt_eff * p_sq / w_power) * w;
+                                la[k] += ((one_sided * one_sided) * p_sq / (w_sum * w_sum)) * w;
+                                if ch_i == chi_ch {
+                                    lcr[k] += buf[k].re * (one_sided / w_sum) * w;
+                                    lci[k] += -buf[k].im * (one_sided / w_sum) * w;
+                                }
+                            }
+                        }
+                    }
+                    (lp, la, lcr, lci, buf)
+                },
+            )
+            .map(|(p, a, cr, ci, _)| (p, a, cr, ci))
+            .reduce(
+                || {
+                    (
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                        vec![0.0f64; n_freq],
+                    )
+                },
+                |(mut ap, mut aa, mut acr, mut aci), (bp, ba, bcr, bci)| {
+                    for k in 0..n_freq {
+                        ap[k] += bp[k];
+                        aa[k] += ba[k];
+                        acr[k] += bcr[k];
+                        aci[k] += bci[k];
+                    }
+                    (ap, aa, acr, aci)
+                },
+            );
+        for k in 0..n_freq {
+            psd[k] = acc_psd[k];
+            power_spectrum[k] = acc_psd[k] * df_hz;
+            amplitude_spectrum[k] = acc_amp2[k].max(0.0).sqrt();
+            chi_real[k] = acc_cr[k];
+            chi_imag[k] = acc_ci[k];
+        }
+    }
+
+    for k in 0..n_freq {
+        let f_hz = frequencies_hz[k];
+        let suppress = (spec.remove_dc_bin && k == 0)
+            || spec.f_min_hz.is_some_and(|lo| f_hz < lo)
+            || spec.f_max_hz.is_some_and(|hi| f_hz > hi);
+        if suppress {
+            psd[k] = 0.0;
+            power_spectrum[k] = 0.0;
+            amplitude_spectrum[k] = 0.0;
+            chi_real[k] = 0.0;
+            chi_imag[k] = 0.0;
+        }
+    }
+
+    let peaks = detect_spectral_peaks(&frequencies_hz, &psd);
+    let explicit_focus: Vec<f64> = if !spec.focus_frequencies_hz.is_empty() {
+        spec.focus_frequencies_hz
+            .iter()
+            .copied()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .collect()
+    } else if let Some(f) = spec.focus_frequency_hz.filter(|f| f.is_finite() && *f >= 0.0) {
+        vec![f]
+    } else {
+        Vec::new()
+    };
+    let focus_used: Vec<f64> = if !explicit_focus.is_empty() {
+        explicit_focus
+    } else {
+        vec![peaks.first().map(|p| p.frequency_hz).unwrap_or(0.0)]
+    };
+
+    let mode_volumes_3d = if spec.extract_mode_3d || focus_used.len() > 1 {
+        let f_nyq = 0.5 / dt_eff;
+        let comp_names = component_channel_names(spec.component, 3);
+        let vols: Vec<TrajectoryModeVolume3D> = focus_used
+            .iter()
+            .map(|&f0| {
+                let is_edge =
+                    f0.abs() <= 0.5 * df_hz || (has_nyquist && (f0 - f_nyq).abs() <= 0.5 * df_hz);
+                let sc = (if is_edge { 1.0 } else { 2.0 }) / w_sum;
+                let ph: Vec<Complex<f64>> = (0..nt)
+                    .map(|t| {
+                        let ang = -2.0 * PI * f0 * (t as f64) * dt_eff;
+                        Complex::new(ang.cos(), ang.sin()) * window[t]
+                    })
+                    .collect();
+                let active_vals: Vec<(usize, Vec<f64>, Vec<f64>)> = (0..n_active)
+                    .into_par_iter()
+                    .map(|ai| {
+                        let nid = active_nodes[ai].0;
+                        let mut re_v = vec![0.0f64; n_ch];
+                        let mut im_v = vec![0.0f64; n_ch];
+                        for ch_i in 0..n_ch {
+                            let tr = &active_traces[(ai * n_ch + ch_i) * nt..(ai * n_ch + ch_i + 1) * nt];
+                            let mut acc = Complex::new(0.0f64, 0.0f64);
+                            for t in 0..nt {
+                                acc += ph[t] * tr[t];
+                            }
+                            let scaled = acc * sc;
+                            re_v[ch_i] = scaled.re;
+                            im_v[ch_i] = scaled.im;
+                        }
+                        (nid, re_v, im_v)
+                    })
+                    .collect();
+                let mut re = vec![0.0f64; n_nodes * n_ch];
+                let mut im = vec![0.0f64; n_nodes * n_ch];
+                for (nid, re_v, im_v) in active_vals {
+                    for ch_i in 0..n_ch {
+                        re[nid * n_ch + ch_i] = re_v[ch_i];
+                        im[nid * n_ch + ch_i] = im_v[ch_i];
+                    }
+                }
+                TrajectoryModeVolume3D {
+                    focus_frequency_hz: f0,
+                    mode_wavevector_rad_per_m: None,
+                    nx: n_nodes,
+                    ny: 1,
+                    nz: 1,
+                    cell_size_m: DEFAULT_CELL_SIZE_M,
+                    components: comp_names.clone(),
+                    re,
+                    im,
+                    m0_dir: Some(basis.m0),
+                }
+            })
+            .collect();
+        Some(vols)
+    } else {
+        None
+    };
+
+    let elapsed_ms = t_start_wall.elapsed().as_secs_f64() * 1000.0;
+    Ok(TrajectoryPostprocessResult {
+        cache_key: cache_key.to_string(),
+        cached: false,
+        operation: TrajectoryOperation::TemporalFft,
+        frequencies_hz,
+        psd,
+        chi_real,
+        chi_imag,
+        peaks,
+        k_axis_rad_per_m: Vec::new(),
+        k2_axis_rad_per_m: Vec::new(),
+        heatmap_2d: None,
+        surface_3d_freq_hz: None,
+        mode_slice_2d: None,
+        mode_volumes_3d,
+        fem_nodal: Some(true),
+        folded_k_axis_rad_per_m: None,
+        folded_heatmap_2d: None,
+        stft_times_s: Vec::new(),
+        core_trajectory: None,
+        python_script,
+        persisted_artifact_path: None,
+        dt_s_effective: Some(dt_eff),
+        n_fft: Some(n_fft),
+        psd_unit: Some("1/Hz".to_string()),
+        amplitude_spectrum: Some(amplitude_spectrum),
+        power_spectrum: Some(power_spectrum),
+        spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
+        time_sampling_method: Some("uniform_measured".to_string()),
+        effective_grid_shape: None,
+        effective_cell_size_m: None,
+        effective_nt: Some(nt),
+        als_baseline: None,
+        compute_telemetry: Some(PostprocessComputeTelemetry {
+            requested_device: device_policy_label(spec.compute_device).to_string(),
+            resolved_device: Some("cpu".to_string()),
+            executed_mode: "cpu".to_string(),
+            backend_label: "rust_rayon_fem_weighted_fft".to_string(),
+            precision: Some("f64".to_string()),
+            fallback_reason: None,
+            estimated_vram_bytes: 0,
+            free_vram_bytes: 0,
+            usable_vram_bytes: 0,
+            tile_count: 1,
+            elapsed_ms,
+        }),
+        resolved_target: None,
+        simulation_provenance: None,
+    })
 }
 
 // ----------------------------------------------------------------------------
@@ -6384,10 +7340,30 @@ fn run_temporal_fft(
     cell_size_m: [f64; 3],
     strides: [usize; 4],
     reference_m0_roi: Option<&[f64]>,
+    fdm_active_mask_roi: Option<&[u8]>,
+    fem_weights: Option<&[f64]>,
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
+    if let Some(weights) = fem_weights {
+        return run_fem_weighted_temporal_fft(
+            provider,
+            layout,
+            first_frame,
+            basis,
+            t_idx_start,
+            n_t,
+            dt_s,
+            strides[0],
+            reference_m0_roi,
+            weights,
+            spec,
+            cache_key,
+            python_script,
+        );
+    }
+
     let t_start_wall = Instant::now();
     let [stride_t, stride_z, stride_y, stride_x] = strides;
     let dt_packed = dt_s * (stride_t.max(1) as f64);
@@ -6439,10 +7415,11 @@ fn run_temporal_fft(
         &native_params,
         &packed_raw,
         reference_m0_roi,
+        fdm_active_mask_roi,
         &explicit_focus,
     )? {
         let peaks = detect_spectral_peaks(&native.frequencies_hz, &native.psd);
-        let (focus_used, modes_re, modes_im) = if !explicit_focus.is_empty() {
+        let (focus_used, mut modes_re, mut modes_im) = if !explicit_focus.is_empty() {
             (explicit_focus, native.modes_re, native.modes_im)
         } else {
             let auto_focus = peaks.first().map(|p| p.frequency_hz).unwrap_or(0.0);
@@ -6451,6 +7428,7 @@ fn run_temporal_fft(
                 &native_params,
                 &packed_raw,
                 reference_m0_roi,
+                fdm_active_mask_roi,
                 &focus_list,
             )? {
                 native.telemetry.elapsed_ms += mode_pass.telemetry.elapsed_ms;
@@ -6460,19 +7438,29 @@ fn run_temporal_fft(
             }
         };
 
+        let active_mask_eff = fdm_active_mask_roi.map(|m| {
+            resample_active_mask_only(
+                m,
+                roi.nz(),
+                roi.ny(),
+                roi.nx(),
+                [stride_z, stride_y, stride_x],
+                spec.downsample_shape,
+            )
+        });
         let (mode_slice_2d, mode_volumes_3d) = build_mode_outputs_from_packed(
             &focus_used,
-            &modes_re,
-            &modes_im,
+            &mut modes_re,
+            &mut modes_im,
+            active_mask_eff.as_deref(),
             native.nx_eff,
             native.ny_eff,
             native.nz_eff,
             native.n_out_components,
             native.cell_size_eff_m,
             basis,
-            spec.component,
-            spec.extract_mode_3d,
-        );
+            spec,
+        )?;
 
         return Ok(TrajectoryPostprocessResult {
             cache_key: cache_key.to_string(),
@@ -6508,6 +7496,8 @@ fn run_temporal_fft(
             effective_nt: Some(native.nt_eff),
             als_baseline: None,
             compute_telemetry: Some(native.telemetry),
+            resolved_target: None,
+            simulation_provenance: None,
         });
     }
 
@@ -6515,6 +7505,7 @@ fn run_temporal_fft(
     let rs = resample_tzyxc_grid(
         &packed_raw,
         reference_m0_roi,
+        fdm_active_mask_roi,
         nt_packed,
         roi.nz(),
         roi.ny(),
@@ -6523,23 +7514,35 @@ fn run_temporal_fft(
         cell_size_m,
         [stride_z, stride_y, stride_x],
         spec.downsample_shape,
-    );
+    )?;
     let nt = rs.nt;
     let nz = rs.nz;
     let ny = rs.ny;
     let nx = rs.nx;
     let n_cells = nz * ny * nx;
+    let active_mask = rs.active_mask.as_deref();
+    let n_active = active_mask.map_or(n_cells, |m| m.iter().filter(|&&v| v != 0).count());
+    if n_active == 0 {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "empty_target_mask",
+            "Target active_mask contains zero active cells.",
+        ));
+    }
     let (channels, is_transverse) = resolve_component_indices(spec.component, 3);
     let n_ch = channels.len();
     let chi_ch = select_chi_channel(&channels, basis.e1, basis.e2);
 
-    // Extract per-cell traces [n_cells * n_ch * nt] and apply baseline + detrend in parallel.
+    // Extract per-cell traces [n_cells * n_ch * nt] and apply baseline + detrend in parallel (active cells only).
     let mut cell_traces = vec![0.0f64; n_cells * n_ch * nt];
     let frame_stride = n_cells * 3;
     cell_traces
         .par_chunks_mut(n_ch * nt)
         .enumerate()
         .for_each(|(cell, dst)| {
+            if active_mask.is_some_and(|m| m[cell] == 0) {
+                return;
+            }
             for ch_i in 0..n_ch {
                 let tr = &mut dst[ch_i * nt..(ch_i + 1) * nt];
                 for t in 0..nt {
@@ -6581,7 +7584,7 @@ fn run_temporal_fft(
     let df_hz = 1.0 / (n_fft as f64 * rs.dt_eff);
     let n_freq = n_fft / 2 + 1;
     let has_nyquist = n_fft % 2 == 0;
-    let inv_cells = 1.0 / (n_cells.max(1) as f64);
+    let inv_active = 1.0 / (n_active as f64);
 
     let frequencies_hz: Vec<f64> = (0..n_freq).map(|k| k as f64 * df_hz).collect();
     let mut psd = vec![0.0f64; n_freq];
@@ -6593,10 +7596,13 @@ fn run_temporal_fft(
     if spec.fft_method == TrajectoryFftMethod::CoherentMean {
         let mut mean_tr = vec![vec![0.0f64; nt]; n_ch];
         for cell in 0..n_cells {
+            if active_mask.is_some_and(|m| m[cell] == 0) {
+                continue;
+            }
             for ch_i in 0..n_ch {
                 let tr = &cell_traces[(cell * n_ch + ch_i) * nt..(cell * n_ch + ch_i + 1) * nt];
                 for t in 0..nt {
-                    mean_tr[ch_i][t] += tr[t] * inv_cells;
+                    mean_tr[ch_i][t] += tr[t] * inv_active;
                 }
             }
         }
@@ -6640,7 +7646,7 @@ fn run_temporal_fft(
             }
         }
     } else {
-        // Method 2: Incoherent power <|FFT(m(r, t))|^2>_r using Rayon across spatial cells!
+        // Method 2: Incoherent power <|FFT(m(r, t))|^2>_r using Rayon across active spatial cells!
         let mut planner = FftPlanner::<f64>::new();
         let fft = planner.plan_fft_forward(n_fft);
         let (acc_psd, acc_amp2, acc_cr, acc_ci) = (0..n_cells)
@@ -6656,6 +7662,9 @@ fn run_temporal_fft(
                     )
                 },
                 |(mut lp, mut la, mut lcr, mut lci, mut buf), cell| {
+                    if active_mask.is_some_and(|m| m[cell] == 0) {
+                        return (lp, la, lcr, lci, buf);
+                    }
                     if is_transverse {
                         let tr0 = &cell_traces[(cell * n_ch) * nt..(cell * n_ch + 1) * nt];
                         let tr1 = &cell_traces[(cell * n_ch + 1) * nt..(cell * n_ch + 2) * nt];
@@ -6673,11 +7682,11 @@ fn run_temporal_fft(
                             } else {
                                 buf[k].norm_sqr() + buf[neg_idx].norm_sqr()
                             };
-                            lp[k] += (rs.dt_eff * p_sq / w_power) * inv_cells;
-                            la[k] += (p_sq / (w_sum * w_sum)) * inv_cells;
+                            lp[k] += (rs.dt_eff * p_sq / w_power) * inv_active;
+                            la[k] += (p_sq / (w_sum * w_sum)) * inv_active;
                             let x1 = (buf[k] + buf[neg_idx].conj()) * 0.5;
-                            lcr[k] += x1.re * (one_sided / w_sum) * inv_cells;
-                            lci[k] += -x1.im * (one_sided / w_sum) * inv_cells;
+                            lcr[k] += x1.re * (one_sided / w_sum) * inv_active;
+                            lci[k] += -x1.im * (one_sided / w_sum) * inv_active;
                         }
                     } else {
                         for ch_i in 0..n_ch {
@@ -6691,11 +7700,11 @@ fn run_temporal_fft(
                                 let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
                                 let one_sided = if is_edge { 1.0 } else { 2.0 };
                                 let p_sq = buf[k].norm_sqr();
-                                lp[k] += (one_sided * rs.dt_eff * p_sq / w_power) * inv_cells;
-                                la[k] += ((one_sided * one_sided) * p_sq / (w_sum * w_sum)) * inv_cells;
+                                lp[k] += (one_sided * rs.dt_eff * p_sq / w_power) * inv_active;
+                                la[k] += ((one_sided * one_sided) * p_sq / (w_sum * w_sum)) * inv_active;
                                 if ch_i == chi_ch {
-                                    lcr[k] += buf[k].re * (one_sided / w_sum) * inv_cells;
-                                    lci[k] += -buf[k].im * (one_sided / w_sum) * inv_cells;
+                                    lcr[k] += buf[k].re * (one_sided / w_sum) * inv_active;
+                                    lci[k] += -buf[k].im * (one_sided / w_sum) * inv_active;
                                 }
                             }
                         }
@@ -6754,7 +7763,7 @@ fn run_temporal_fft(
         vec![peaks.first().map(|p| p.frequency_hz).unwrap_or(0.0)]
     };
 
-    // Extract simultaneous 3D complex vector modes at every focus frequency using Rayon!
+    // Extract simultaneous 3D complex vector modes at every focus frequency using Rayon (active cells only)!
     let f_nyq = 0.5 / rs.dt_eff;
     let n_focus = focus_used.len();
     let amp_scales: Vec<f64> = focus_used
@@ -6790,6 +7799,9 @@ fn run_temporal_fft(
             .zip(out_slice_im.par_chunks_mut(n_ch))
             .enumerate()
             .for_each(|(cell, (re_c, im_c))| {
+                if active_mask.is_some_and(|m| m[cell] == 0) {
+                    return;
+                }
                 for ch_i in 0..n_ch {
                     let tr = &cell_traces[(cell * n_ch + ch_i) * nt..(cell * n_ch + ch_i + 1) * nt];
                     let mut acc = Complex::new(0.0f64, 0.0f64);
@@ -6805,17 +7817,17 @@ fn run_temporal_fft(
 
     let (mode_slice_2d, mode_volumes_3d) = build_mode_outputs_from_packed(
         &focus_used,
-        &modes_re,
-        &modes_im,
+        &mut modes_re,
+        &mut modes_im,
+        active_mask,
         nx,
         ny,
         nz,
         n_ch,
         rs.cell_size_eff,
         basis,
-        spec.component,
-        spec.extract_mode_3d,
-    );
+        spec,
+    )?;
 
     let elapsed_ms = t_start_wall.elapsed().as_secs_f64() * 1000.0;
     Ok(TrajectoryPostprocessResult {
@@ -6853,8 +7865,10 @@ fn run_temporal_fft(
         als_baseline: None,
         compute_telemetry: Some(PostprocessComputeTelemetry {
             requested_device: device_policy_label(spec.compute_device).to_string(),
+            resolved_device: Some("cpu".to_string()),
             executed_mode: "cpu".to_string(),
             backend_label: "rust_rayon_rustfft".to_string(),
+            precision: Some("f64".to_string()),
             fallback_reason: (spec.compute_device == TrajectoryComputeDevice::Auto)
                 .then(|| "native_postprocess_unlinked".to_string()),
             estimated_vram_bytes: 0,
@@ -6863,6 +7877,8 @@ fn run_temporal_fft(
             tile_count: 1,
             elapsed_ms,
         }),
+        resolved_target: None,
+        simulation_provenance: None,
     })
 }
 
@@ -6910,6 +7926,7 @@ fn run_dispersion_1d(
     cell_size_m: [f64; 3],
     strides: [usize; 4],
     reference_m0_roi: Option<&[f64]>,
+    fdm_active_mask_roi: Option<&[u8]>,
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
@@ -6957,7 +7974,12 @@ fn run_dispersion_1d(
             .map_or(0, |mb| mb.saturating_mul(1024 * 1024)),
     };
 
-    if let Some(native) = try_native_dispersion(&native_params, &packed_raw, reference_m0_roi)? {
+    if let Some(native) = try_native_dispersion(
+        &native_params,
+        &packed_raw,
+        reference_m0_roi,
+        fdm_active_mask_roi,
+    )? {
         let n_freq = native.frequencies_hz.len();
         let peaks = detect_spectral_peaks(&native.frequencies_hz, &native.psd);
         let folded_heatmap_2d = native.folded_k_axis.as_ref().zip(native.folded_heatmap.as_ref()).map(
@@ -7003,6 +8025,8 @@ fn run_dispersion_1d(
             effective_nt: Some(native.nt_eff),
             als_baseline: None,
             compute_telemetry: Some(native.telemetry),
+            resolved_target: None,
+            simulation_provenance: None,
         });
     }
 
@@ -7010,6 +8034,7 @@ fn run_dispersion_1d(
     let rs = resample_tzyxc_grid(
         &packed_raw,
         reference_m0_roi,
+        fdm_active_mask_roi,
         nt_packed,
         roi.nz(),
         roi.ny(),
@@ -7018,22 +8043,26 @@ fn run_dispersion_1d(
         cell_size_m,
         [stride_z, stride_y, stride_x],
         spec.downsample_shape,
-    );
+    )?;
     let nt = rs.nt;
     let nz = rs.nz;
     let ny = rs.ny;
     let nx = rs.nx;
     let n_cells = nz * ny * nx;
+    let active_mask = rs.active_mask.as_deref();
     let (channels, is_transverse) = resolve_component_indices(spec.component, 3);
     let n_ch = channels.len();
     let frame_stride = n_cells * 3;
 
-    // Preprocess every cell along time in parallel.
+    // Preprocess every active cell along time in parallel; inactive cells remain strictly zero.
     let mut cell_traces = vec![0.0f64; n_cells * n_ch * nt];
     cell_traces
         .par_chunks_mut(n_ch * nt)
         .enumerate()
         .for_each(|(cell, dst)| {
+            if active_mask.is_some_and(|m| m[cell] == 0) {
+                return;
+            }
             for ch_i in 0..n_ch {
                 let tr = &mut dst[ch_i * nt..(ch_i + 1) * nt];
                 for t in 0..nt {
@@ -7058,6 +8087,11 @@ fn run_dispersion_1d(
             }
         });
 
+    let is_cell_active = |iz: usize, iy: usize, ix: usize| -> bool {
+        let cell = (iz * ny + iy) * nx + ix;
+        active_mask.is_none_or(|m| m[cell] != 0)
+    };
+
     // Treat transverse as two real orthogonal channels (e1, e2) whose one-sided powers sum,
     // preserving right-handed LLG precession branches at (+k, +omega) instead of mapping them to -omega!
     let read_cell_t = |iz: usize, iy: usize, ix: usize, ch_i: usize, t: usize| -> Complex<f64> {
@@ -7078,7 +8112,7 @@ fn run_dispersion_1d(
     let cos_t = theta.cos();
     let sin_t = theta.sin();
     let use_pure_x = ny == 1 || sin_t.abs() < 1.0e-5;
-    let use_pure_y = !use_pure_x && nx > 1 && ny > 1 && cos_t.abs() < 1.0e-5;
+    let use_pure_y = !use_pure_x && ny > 1 && cos_t.abs() < 1.0e-5;
 
     let mut planner = FftPlanner::<f64>::new();
     let ifft_t = planner.plan_fft_inverse(n_fft);
@@ -7094,14 +8128,35 @@ fn run_dispersion_1d(
         let norm_base = rs.dt_eff / (sw_power * (n_prop as f64) * w_power);
         let fft_k = planner.plan_fft_forward(nk);
         let incoherent_orth = spec.orth_avg_mode == TrajectoryOrthAvgMode::IncoherentPower;
-        let n_lines = if incoherent_orth { nz * n_orth_xy } else { 1 };
-        let inv_lines = 1.0 / (n_lines.max(1) as f64);
+        let active_lines: Vec<(usize, usize)> = if incoherent_orth {
+            let mut lines = Vec::new();
+            for iz in 0..nz {
+                for io in 0..n_orth_xy {
+                    let has_any = (0..n_prop).any(|ip| {
+                        let (ix, iy) = if use_pure_x { (ip, io) } else { (io, ip) };
+                        is_cell_active(iz, iy, ix)
+                    });
+                    if has_any {
+                        lines.push((iz, io));
+                    }
+                }
+            }
+            if lines.is_empty() {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "empty_target_mask",
+                    "Target active_mask contains zero active propagation lines.",
+                ));
+            }
+            lines
+        } else {
+            vec![(0, 0)]
+        };
+        let inv_lines = 1.0 / (active_lines.len().max(1) as f64);
         let mut heat = vec![0.0f64; n_freq * nk];
 
         for ch_i in 0..n_eff_ch {
-            for line in 0..n_lines {
-                let iz_sel = if incoherent_orth { line / n_orth_xy } else { 0 };
-                let io_sel = if incoherent_orth { line % n_orth_xy } else { 0 };
+            for &(iz_sel, io_sel) in &active_lines {
                 let k_rows: Vec<Vec<Complex<f64>>> = (0..nt)
                     .into_par_iter()
                     .map(|t| {
@@ -7109,16 +8164,28 @@ fn run_dispersion_1d(
                         for ip in 0..n_prop {
                             let v = if incoherent_orth {
                                 let (ix, iy) = if use_pure_x { (ip, io_sel) } else { (io_sel, ip) };
-                                read_cell_t(iz_sel, iy, ix, ch_i, t)
+                                if is_cell_active(iz_sel, iy, ix) {
+                                    read_cell_t(iz_sel, iy, ix, ch_i, t)
+                                } else {
+                                    Complex::new(0.0, 0.0)
+                                }
                             } else {
                                 let mut s = Complex::new(0.0, 0.0);
+                                let mut active_cnt = 0usize;
                                 for iz in 0..nz {
                                     for io in 0..n_orth_xy {
                                         let (ix, iy) = if use_pure_x { (ip, io) } else { (io, ip) };
-                                        s += read_cell_t(iz, iy, ix, ch_i, t);
+                                        if is_cell_active(iz, iy, ix) {
+                                            s += read_cell_t(iz, iy, ix, ch_i, t);
+                                            active_cnt += 1;
+                                        }
                                     }
                                 }
-                                s / ((nz * n_orth_xy).max(1) as f64)
+                                if active_cnt > 0 {
+                                    s / (active_cnt as f64)
+                                } else {
+                                    Complex::new(0.0, 0.0)
+                                }
                             };
                             buf[ip] = v * sw[ip];
                         }
@@ -7188,9 +8255,25 @@ fn run_dispersion_1d(
             }
         }
         let incoherent_z = spec.orth_avg_mode == TrajectoryOrthAvgMode::IncoherentPower && nz > 1;
-        let z_passes = if incoherent_z { nz } else { 1 };
-        let norm_base =
-            rs.dt_eff / (swp.max(1.0e-30) * ((nx * ny) as f64) * w_power * (z_passes as f64));
+        let active_z_planes: Vec<usize> = if incoherent_z {
+            let planes: Vec<usize> = (0..nz)
+                .filter(|&iz| {
+                    (0..ny).any(|iy| (0..nx).any(|ix| is_cell_active(iz, iy, ix)))
+                })
+                .collect();
+            if planes.is_empty() {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "empty_target_mask",
+                    "Target active_mask contains zero active z-planes.",
+                ));
+            }
+            planes
+        } else {
+            vec![0]
+        };
+        let norm_base = rs.dt_eff
+            / (swp.max(1.0e-30) * ((nx * ny) as f64) * w_power * (active_z_planes.len().max(1) as f64));
         let fft_x = planner.plan_fft_forward(nkx);
         let fft_y = planner.plan_fft_forward(nky);
         let hx = (nkx / 2) as isize;
@@ -7198,7 +8281,7 @@ fn run_dispersion_1d(
         let mut heat = vec![0.0f64; n_freq * nk];
 
         for ch_i in 0..n_eff_ch {
-            for zp in 0..z_passes {
+            for &zp in &active_z_planes {
                 let k_rows: Vec<Vec<Complex<f64>>> = (0..nt)
                     .into_par_iter()
                     .map(|t| {
@@ -7206,13 +8289,25 @@ fn run_dispersion_1d(
                         for iy in 0..ny {
                             for ix in 0..nx {
                                 let val = if incoherent_z {
-                                    read_cell_t(zp, iy, ix, ch_i, t)
+                                    if is_cell_active(zp, iy, ix) {
+                                        read_cell_t(zp, iy, ix, ch_i, t)
+                                    } else {
+                                        Complex::new(0.0, 0.0)
+                                    }
                                 } else {
                                     let mut s = Complex::new(0.0, 0.0);
+                                    let mut active_z = 0usize;
                                     for iz in 0..nz {
-                                        s += read_cell_t(iz, iy, ix, ch_i, t);
+                                        if is_cell_active(iz, iy, ix) {
+                                            s += read_cell_t(iz, iy, ix, ch_i, t);
+                                            active_z += 1;
+                                        }
                                     }
-                                    s / (nz.max(1) as f64)
+                                    if active_z > 0 {
+                                        s / (active_z as f64)
+                                    } else {
+                                        Complex::new(0.0, 0.0)
+                                    }
                                 };
                                 plane[iy * nkx + ix] = val * (swx[ix] * swy[iy]);
                             }
@@ -7364,8 +8459,10 @@ fn run_dispersion_1d(
         als_baseline: None,
         compute_telemetry: Some(PostprocessComputeTelemetry {
             requested_device: device_policy_label(spec.compute_device).to_string(),
+            resolved_device: Some("cpu".to_string()),
             executed_mode: "cpu".to_string(),
             backend_label: "rust_rayon_rustfft".to_string(),
+            precision: Some("f64".to_string()),
             fallback_reason: (spec.compute_device == TrajectoryComputeDevice::Auto)
                 .then(|| "native_postprocess_unlinked".to_string()),
             estimated_vram_bytes: 0,
@@ -7374,6 +8471,8 @@ fn run_dispersion_1d(
             tile_count: 1,
             elapsed_ms,
         }),
+        resolved_target: None,
+        simulation_provenance: None,
     })
 }
 
@@ -7394,6 +8493,7 @@ fn run_dispersion_3d(
     cell_size_m: [f64; 3],
     strides: [usize; 4],
     reference_m0_roi: Option<&[f64]>,
+    fdm_active_mask_roi: Option<&[u8]>,
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
@@ -7440,7 +8540,12 @@ fn run_dispersion_3d(
             .map_or(0, |mb| mb.saturating_mul(1024 * 1024)),
     };
 
-    if let Some(native) = try_native_dispersion(&native_params, &packed_raw, reference_m0_roi)? {
+    if let Some(native) = try_native_dispersion(
+        &native_params,
+        &packed_raw,
+        reference_m0_roi,
+        fdm_active_mask_roi,
+    )? {
         let peaks = detect_spectral_peaks(&native.frequencies_hz, &native.psd);
         let focus_freq_hz = spec
             .focus_frequency_hz
@@ -7488,6 +8593,8 @@ fn run_dispersion_3d(
             effective_nt: Some(native.nt_eff),
             als_baseline: None,
             compute_telemetry: Some(native.telemetry),
+            resolved_target: None,
+            simulation_provenance: None,
         });
     }
 
@@ -7495,6 +8602,7 @@ fn run_dispersion_3d(
     let rs = resample_tzyxc_grid(
         &packed_raw,
         reference_m0_roi,
+        fdm_active_mask_roi,
         nt_packed,
         roi.nz(),
         roi.ny(),
@@ -7503,12 +8611,13 @@ fn run_dispersion_3d(
         cell_size_m,
         [stride_z, stride_y, stride_x],
         spec.downsample_shape,
-    );
+    )?;
     let nt = rs.nt;
     let nz = rs.nz;
     let ny = rs.ny;
     let nx = rs.nx;
     let n_cells = nz * ny * nx;
+    let active_mask = rs.active_mask.as_deref();
     let nkx = nx * k_zp;
     let nky = ny * k_zp;
     let n_kcells = nkx * nky;
@@ -7523,6 +8632,9 @@ fn run_dispersion_3d(
         .par_chunks_mut(n_ch * nt)
         .enumerate()
         .for_each(|(cell, dst)| {
+            if active_mask.is_some_and(|m| m[cell] == 0) {
+                return;
+            }
             for ch_i in 0..n_ch {
                 let tr = &mut dst[ch_i * nt..(ch_i + 1) * nt];
                 for t in 0..nt {
@@ -7546,6 +8658,11 @@ fn run_dispersion_3d(
                 apply_baseline_and_detrend_1d(tr, spec.baseline, spec.detrend, r0);
             }
         });
+
+    let is_cell_active = |iz: usize, iy: usize, ix: usize| -> bool {
+        let cell = (iz * ny + iy) * nx + ix;
+        active_mask.is_none_or(|m| m[cell] != 0)
+    };
 
     // Treat transverse as two real orthogonal channels (e1, e2) whose one-sided powers sum,
     // preserving right-handed LLG precession branches at (+k, +omega) instead of mapping them to -omega!
@@ -7572,9 +8689,25 @@ fn run_dispersion_3d(
     let frequencies_hz: Vec<f64> = (0..n_freq).map(|i| i as f64 * df_hz).collect();
 
     let incoherent_z = spec.orth_avg_mode == TrajectoryOrthAvgMode::IncoherentPower && nz > 1;
-    let z_passes = if incoherent_z { nz } else { 1 };
-    let norm_base =
-        rs.dt_eff / (swp.max(1.0e-30) * ((nx * ny) as f64) * w_power * (z_passes as f64));
+    let active_z_planes: Vec<usize> = if incoherent_z {
+        let planes: Vec<usize> = (0..nz)
+            .filter(|&iz| {
+                (0..ny).any(|iy| (0..nx).any(|ix| is_cell_active(iz, iy, ix)))
+            })
+            .collect();
+        if planes.is_empty() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "empty_target_mask",
+                "Target active_mask contains zero active z-planes.",
+            ));
+        }
+        planes
+    } else {
+        vec![0]
+    };
+    let norm_base = rs.dt_eff
+        / (swp.max(1.0e-30) * ((nx * ny) as f64) * w_power * (active_z_planes.len().max(1) as f64));
 
     let mut planner = FftPlanner::<f64>::new();
     let fft_x = planner.plan_fft_forward(nkx);
@@ -7585,7 +8718,7 @@ fn run_dispersion_3d(
 
     let mut cube = vec![0.0f64; n_kcells * n_freq];
     for ch_i in 0..n_eff_ch {
-        for zp in 0..z_passes {
+        for &zp in &active_z_planes {
             let k_planes: Vec<Vec<Complex<f64>>> = (0..nt)
                 .into_par_iter()
                 .map(|t| {
@@ -7593,13 +8726,25 @@ fn run_dispersion_3d(
                     for iy in 0..ny {
                         for ix in 0..nx {
                             let val = if incoherent_z {
-                                read_cell_t(zp, iy, ix, ch_i, t)
+                                if is_cell_active(zp, iy, ix) {
+                                    read_cell_t(zp, iy, ix, ch_i, t)
+                                } else {
+                                    Complex::new(0.0, 0.0)
+                                }
                             } else {
                                 let mut s = Complex::new(0.0, 0.0);
+                                let mut active_z = 0usize;
                                 for iz in 0..nz {
-                                    s += read_cell_t(iz, iy, ix, ch_i, t);
+                                    if is_cell_active(iz, iy, ix) {
+                                        s += read_cell_t(iz, iy, ix, ch_i, t);
+                                        active_z += 1;
+                                    }
                                 }
-                                s / (nz.max(1) as f64)
+                                if active_z > 0 {
+                                    s / (active_z as f64)
+                                } else {
+                                    Complex::new(0.0, 0.0)
+                                }
                             };
                             plane[iy * nkx + ix] = val * (swx[ix] * swy[iy]);
                         }
@@ -7760,8 +8905,10 @@ fn run_dispersion_3d(
         als_baseline: None,
         compute_telemetry: Some(PostprocessComputeTelemetry {
             requested_device: device_policy_label(spec.compute_device).to_string(),
+            resolved_device: Some("cpu".to_string()),
             executed_mode: "cpu".to_string(),
             backend_label: "rust_rayon_rustfft".to_string(),
+            precision: Some("f64".to_string()),
             fallback_reason: (spec.compute_device == TrajectoryComputeDevice::Auto)
                 .then(|| "native_postprocess_unlinked".to_string()),
             estimated_vram_bytes: 0,
@@ -7770,12 +8917,31 @@ fn run_dispersion_3d(
             tile_count: 1,
             elapsed_ms,
         }),
+        resolved_target: None,
+        simulation_provenance: None,
     })
 }
 
 // ----------------------------------------------------------------------------
 // Operation 4: STFT Spectrogram P(t, f)
 // ----------------------------------------------------------------------------
+
+#[inline]
+fn project_vector_for_stft(
+    v: [f64; 3],
+    component: TrajectoryComponent,
+    basis: TransverseBasis,
+) -> (f64, f64) {
+    match component {
+        TrajectoryComponent::Mx => (v[0], 0.0),
+        TrajectoryComponent::My => (v[1], 0.0),
+        TrajectoryComponent::Mz | TrajectoryComponent::All => (v[2], 0.0),
+        TrajectoryComponent::MxMy => (0.5 * (v[0] + v[1]), 0.0),
+        TrajectoryComponent::MxMz => (0.5 * (v[0] + v[2]), 0.0),
+        TrajectoryComponent::MyMz => (0.5 * (v[1] + v[2]), 0.0),
+        TrajectoryComponent::Transverse => (dot3(v, basis.e1), dot3(v, basis.e2)),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn run_stft(
@@ -7789,13 +8955,17 @@ fn run_stft(
     n_t: usize,
     stride_t: usize,
     dt_s: f64,
+    fdm_active_mask_roi: Option<&[u8]>,
+    fem_weights: Option<&[f64]>,
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
     let t_wall = Instant::now();
     if spec.compute_device == TrajectoryComputeDevice::Gpu {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::with_status_and_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "gpu_unsupported_for_operation",
             "compute_device='gpu' is not supported for STFT; select 'auto' or 'cpu'",
         ));
     }
@@ -7815,10 +8985,72 @@ fn run_stft(
             &frame_owned
         };
         sampled_times.push(times[t_idx_start + step]);
-        let (p1, p2) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
-        trace.push(p1.iter().sum::<f64>() * inv_xy);
-        if let (Some(t2), Some(s2)) = (trace2.as_mut(), p2) {
-            t2.push(s2.iter().sum::<f64>() * inv_xy);
+        if let Some(weights) = fem_weights {
+            let mut s1 = 0.0f64;
+            let mut s2 = 0.0f64;
+            let mut w_sum = 0.0f64;
+            for (nid, &w) in weights.iter().enumerate().take(layout.nx) {
+                if w > 0.0 && w.is_finite() {
+                    let v = layout.cell_vector(frame_ref, nid, 0, 0);
+                    let (p1, p2) = project_vector_for_stft(v, spec.component, basis);
+                    s1 += w * p1;
+                    s2 += w * p2;
+                    w_sum += w;
+                }
+            }
+            if w_sum <= 0.0 {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "empty_target_mask",
+                    "FEM target scope contains zero active weights for STFT.",
+                ));
+            }
+            trace.push(s1 / w_sum);
+            if let Some(t2) = trace2.as_mut() {
+                t2.push(s2 / w_sum);
+            }
+        } else if let Some(mask) = fdm_active_mask_roi {
+            let nz = roi.nz();
+            let ny = roi.ny();
+            let nx = roi.nx();
+            let mut s1 = 0.0f64;
+            let mut s2 = 0.0f64;
+            let mut cnt = 0usize;
+            for iz in 0..nz {
+                let gz = roi.z0 + iz;
+                for iy in 0..ny {
+                    let gy = roi.y0 + iy;
+                    for ix in 0..nx {
+                        let cell = (iz * ny + iy) * nx + ix;
+                        if mask.get(cell).copied().unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let v = layout.cell_vector(frame_ref, roi.x0 + ix, gy, gz);
+                        let (p1, p2) = project_vector_for_stft(v, spec.component, basis);
+                        s1 += p1;
+                        s2 += p2;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt == 0 {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "empty_target_mask",
+                    "FDM target scope contains zero active cells for STFT.",
+                ));
+            }
+            let inv = 1.0 / (cnt as f64);
+            trace.push(s1 * inv);
+            if let Some(t2) = trace2.as_mut() {
+                t2.push(s2 * inv);
+            }
+        } else {
+            let (p1, p2) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
+            trace.push(p1.iter().sum::<f64>() * inv_xy);
+            if let (Some(t2), Some(s2)) = (trace2.as_mut(), p2) {
+                t2.push(s2.iter().sum::<f64>() * inv_xy);
+            }
         }
     }
     let n_t_eff = trace.len();
@@ -7945,8 +9177,10 @@ fn run_stft(
         als_baseline: None,
         compute_telemetry: Some(PostprocessComputeTelemetry {
             requested_device: device_policy_label(spec.compute_device).to_string(),
+            resolved_device: Some("cpu".to_string()),
             executed_mode: "cpu".to_string(),
             backend_label: "rust_stft".to_string(),
+            precision: Some("f64".to_string()),
             fallback_reason: (spec.compute_device == TrajectoryComputeDevice::Auto)
                 .then(|| "stft executes on CPU".to_string()),
             estimated_vram_bytes: 0,
@@ -7955,6 +9189,8 @@ fn run_stft(
             tile_count: 1,
             elapsed_ms: t_wall.elapsed().as_secs_f64() * 1000.0,
         }),
+        resolved_target: None,
+        simulation_provenance: None,
     })
 }
 
@@ -7975,13 +9211,16 @@ fn run_core_tracking(
     dt_s: f64,
     is_uniform_time: bool,
     cell_size_m: [f64; 3],
+    fdm_active_mask_roi: Option<&[u8]>,
     spec: &TrajectoryPipelineSpec,
     cache_key: &str,
     python_script: String,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
     let t_wall = Instant::now();
     if spec.compute_device == TrajectoryComputeDevice::Gpu {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::with_status_and_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "gpu_unsupported_for_operation",
             "compute_device='gpu' is not supported for core_tracking; select 'auto' or 'cpu'",
         ));
     }
@@ -7995,7 +9234,6 @@ fn run_core_tracking(
     let nx = roi.nx();
     let ny = roi.ny();
     let nz = roi.nz().max(1);
-    let inv_nz = 1.0 / (nz as f64);
 
     let mut t_s = Vec::new();
     let mut x_m = Vec::new();
@@ -8018,15 +9256,26 @@ fn run_core_tracking(
             for ix in 0..nx {
                 let gx = roi.x0 + ix;
                 let mut acc = [0.0f64; 3];
-                for iz in roi.z0..roi.z1 {
-                    let v = layout.cell_vector(frame_ref, gx, gy, iz);
+                let mut active_z = 0usize;
+                for iz in 0..nz {
+                    let cell = (iz * ny + iy) * nx + ix;
+                    if fdm_active_mask_roi.is_some_and(|m| m.get(cell).copied().unwrap_or(0) == 0) {
+                        continue;
+                    }
+                    let v = layout.cell_vector(frame_ref, gx, gy, roi.z0 + iz);
                     acc[0] += v[0];
                     acc[1] += v[1];
                     acc[2] += v[2];
+                    active_z += 1;
                 }
-                acc[0] *= inv_nz;
-                acc[1] *= inv_nz;
-                acc[2] *= inv_nz;
+                if active_z == 0 {
+                    spins[iy * nx + ix] = [0.0, 0.0, 0.0];
+                    continue;
+                }
+                let inv_z = 1.0 / (active_z as f64);
+                acc[0] *= inv_z;
+                acc[1] *= inv_z;
+                acc[2] *= inv_z;
                 let norm = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
                 spins[iy * nx + ix] = if norm > 1.0e-12 {
                     [acc[0] / norm, acc[1] / norm, acc[2] / norm]
@@ -8185,8 +9434,10 @@ fn run_core_tracking(
         als_baseline: None,
         compute_telemetry: Some(PostprocessComputeTelemetry {
             requested_device: device_policy_label(spec.compute_device).to_string(),
+            resolved_device: Some("cpu".to_string()),
             executed_mode: "cpu".to_string(),
             backend_label: "rust_core_tracking".to_string(),
+            precision: Some("f64".to_string()),
             fallback_reason: (spec.compute_device == TrajectoryComputeDevice::Auto)
                 .then(|| "core_tracking executes on CPU".to_string()),
             estimated_vram_bytes: 0,
@@ -8195,6 +9446,8 @@ fn run_core_tracking(
             tile_count: 1,
             elapsed_ms: t_wall.elapsed().as_secs_f64() * 1000.0,
         }),
+        resolved_target: None,
+        simulation_provenance: None,
     })
 }
 
@@ -8245,6 +9498,7 @@ fn generate_python_script(
     format: TrajectoryFormat,
     array_name: &str,
     spec: &TrajectoryPipelineSpec,
+    target_summary: Option<&ResolvedTargetScopeSummary>,
     dt_s: f64,
     cell_size_m: [f64; 3],
     frame_start: usize,
@@ -8427,6 +9681,11 @@ fn generate_python_script(
         Some([x0, x1, y0, y1]) => format!("({x0}, {x1}, {y0}, {y1})"),
         None => "None".to_string(),
     };
+    let target_scope_json = target_summary
+        .and_then(|s| serde_json::to_string(s).ok())
+        .or_else(|| spec.target_scope.as_ref().and_then(|s| serde_json::to_string(s).ok()))
+        .map(|s| format!("r'''{}'''", s.replace("'''", "\\'\\'\\'")))
+        .unwrap_or_else(|| "None".to_string());
 
     format!(
         r#"#!/usr/bin/env python3
@@ -8441,6 +9700,7 @@ FRAME_START = {frame_start}
 FRAME_END = {frame_end}
 ROI_CROP_ABSORBER = {roi_crop}
 ROI_BOX = {roi_box_py}
+TARGET_SCOPE_JSON = {target_scope_json}
 STRIDES_TZYX = {strides_py}
 DOWNSAMPLE_ZYX = {downsample_py}
 FFT_METHOD = "{fft_method_py}"
@@ -8664,6 +9924,7 @@ mod tests {
             axis_angle_deg: Some(0.0),
             focus_frequency_hz: None,
             focus_frequencies_hz: Vec::new(),
+            mode_wavevector_rad_per_m: None,
             extract_mode_3d: false,
             space_window: TrajectoryWindow::Rect,
             space_window_param: None,
@@ -8680,6 +9941,7 @@ mod tests {
             stft_window_samples: None,
             stft_hop_samples: None,
             absorber_margin_cells: None,
+            target_scope: None,
         }
     }
 
@@ -8743,6 +10005,74 @@ mod tests {
                 matches!(transform, Err(error) if error.message.contains("FEM mesh-aware analysis"))
             );
         }
+    }
+
+    #[test]
+    fn stage_domain_metadata_shadows_root_even_when_unreadable_or_unsupported() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let stage = root.join("stages/relax");
+        fs::create_dir_all(&stage).unwrap();
+        let primary = parse_zarr_v2_array(
+            "stages/relax/fields/m",
+            &json!({"shape": [4, 12], "chunks": [4, 12], "dtype": "<f4"}),
+            Map::from_iter([("backend".to_string(), json!("fdm"))]),
+        ).unwrap();
+        let index = ZarrStoreIndex {
+            format: TrajectoryFormat::ZarrV2,
+            root_attrs: Map::new(),
+            group_attrs: BTreeMap::new(),
+            arrays: vec![primary.clone()],
+        };
+        let mut source = ZarrSource::open_dir(root);
+        let canonical = json!({
+            "schema_version": "fullmag.zarr_target_domains.v1",
+            "discretization": "fem",
+        });
+        fs::write(root.join("target_domains.json"), canonical.to_string()).unwrap();
+        let read = |source: &mut ZarrSource| target_scope::read_zarr_target_domains(source, &primary);
+        assert_eq!(read(&mut source).unwrap().base_prefix, "");
+        assert!(zarr_fem_magnetization(root, &mut source, &primary, &index));
+
+        let local = stage.join("target_domains.json");
+        fs::create_dir(&local).unwrap();
+        assert!(read(&mut source).is_none());
+        assert!(!zarr_fem_magnetization(root, &mut source, &primary, &index));
+        fs::remove_dir(&local).unwrap();
+        for contents in [
+            "{".to_string(),
+            json!({"schema_version": "fullmag.target_domains.v1", "discretization": "fem"}).to_string(),
+            json!({"schema_version": "fullmag.zarr_target_domains.v1"}).to_string(),
+        ] {
+            fs::write(&local, contents).unwrap();
+            assert!(read(&mut source).is_none());
+            assert!(!zarr_fem_magnetization(root, &mut source, &primary, &index));
+        }
+        // A prefixed ZIP must resolve the same stage as an unpacked store.
+        let zip_path = root.join("run.zarr.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        let opts = SimpleFileOptions::default();
+        for (name, contents) in [
+            ("run.zarr/.zgroup", json!({"zarr_format": 2})),
+            ("run.zarr/target_domains.json", canonical.clone()),
+            ("run.zarr/stages/relax/target_domains.json", json!({
+                "schema_version": "fullmag.target_domains.v1",
+                "discretization": "fem",
+            })),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(contents.to_string().as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut zip = ZarrSource::open_zip(&zip_path).unwrap();
+        assert!(read(&mut zip).is_none());
+        assert!(!zarr_fem_magnetization(&zip_path, &mut zip, &primary, &index));
+
+        let mut current = canonical;
+        current["discretization"] = json!("fdm");
+        fs::write(&local, current.to_string()).unwrap();
+        assert_eq!(read(&mut source).unwrap().base_prefix, "stages/relax");
+        assert!(!zarr_fem_magnetization(root, &mut source, &primary, &index));
     }
 
     #[test]
@@ -9012,6 +10342,133 @@ mod tests {
             (best_k - k0).abs() < 1.0e6,
             "expected +k0={k0:.3e}, got {best_k:.3e}"
         );
+    }
+
+    #[test]
+    fn selected_wavevector_separates_counterpropagating_modes_before_thickness_average() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("two-waves.zarr");
+        let (nt, nx, ny, nz) = (64usize, 32usize, 3usize, 2usize);
+        let (dt, dx) = (2e-12, 2e-9);
+        write_zarr_v2_store(
+            &store,
+            [nt, nx, ny, nz, 3],
+            [16, nx, ny, nz, 3],
+            dt,
+            [dx, 5e-9, 3e-9],
+            false,
+            |t, x, y, z| {
+                let w = 2.0 * PI * 5.0 * t as f64 / nt as f64;
+                let p = 2.0 * PI * x as f64 / nx as f64;
+                let a = 0.12 + 0.02 * z as f64 + 0.003 * y as f64;
+                let mz = a * (4.0 * p - w + 0.3 * z as f64).cos() + 0.07 * (-3.0 * p - w).cos();
+                [1.0, 0.0, mz as f32]
+            },
+        );
+        let mut spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+        spec.focus_frequency_hz = Some(5.0 / (nt as f64 * dt));
+        spec.extract_mode_3d = true;
+        spec.component = TrajectoryComponent::Mz;
+        spec.compute_device = TrajectoryComputeDevice::Cpu;
+        spec.window = TrajectoryWindow::Rect;
+        spec.zero_pad_factor = 1;
+        let mut keys = BTreeSet::new();
+        for bin in [4.0, -3.0] {
+            let k = 2.0 * PI * bin / (nx as f64 * dx);
+            spec.mode_wavevector_rad_per_m = Some(vec![k]);
+            let result = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+            assert!(keys.insert(result.cache_key));
+            let volume = &result.mode_volumes_3d.as_ref().unwrap()[0];
+            let slice = result.mode_slice_2d.as_ref().unwrap();
+            assert_eq!(volume.mode_wavevector_rad_per_m, spec.mode_wavevector_rad_per_m);
+            assert_eq!(slice.mode_wavevector_rad_per_m, spec.mode_wavevector_rad_per_m);
+            for y in 0..ny {
+                for x in 0..nx {
+                    let mut mean = Complex::new(0.0, 0.0);
+                    for z in 0..nz {
+                        let i = (z * ny + y) * nx + x;
+                        let (amplitude, phase) = if bin > 0.0 {
+                            (0.12 + 0.02 * z as f64 + 0.003 * y as f64, 0.3 * z as f64)
+                        } else {
+                            (0.07, 0.0)
+                        };
+                        let expected = Complex::from_polar(amplitude, -k * dx * x as f64 - phase);
+                        let actual = Complex::new(volume.re[i], volume.im[i]);
+                        assert!((actual - expected).norm() < 1e-5);
+                        mean += expected / nz as f64;
+                    }
+                    let j = y * nx + x;
+                    let actual = Complex::from_polar(slice.amplitude[j], slice.phase[j]);
+                    assert!((actual - mean).norm() < 1e-5);
+                }
+            }
+        }
+        spec.mode_wavevector_rad_per_m = None;
+        let profile = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+        assert!(keys.insert(profile.cache_key));
+        assert!((profile.mode_volumes_3d.unwrap()[0].re[0] - 0.19).abs() < 1e-5);
+    }
+
+    #[test]
+    fn single_k_projection_preserves_the_mask_and_rejects_bad_selection() {
+        let mut spec = base_spec(Path::new("grid.zarr"), TrajectoryOperation::TemporalFft);
+        spec.mode_wavevector_rad_per_m = Some(vec![0.0, 0.0]);
+        assert!(validate_pipeline_spec(&spec).is_err());
+        spec.focus_frequency_hz = Some(1e9);
+        let mut re = vec![1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut im = vec![0.0; 8];
+        let grid = [2, 2, 2];
+        let mask = [1, 0, 1, 0, 0, 0, 0, 0];
+        mode_projection::project_spatial_mode(
+            &spec, grid, [1.0; 3], Some(&mask), 1, &mut re, &mut im,
+        ).unwrap();
+        assert_eq!(re, [1.5, 0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        spec.mode_wavevector_rad_per_m = Some(vec![4.0]);
+        assert!(mode_projection::project_spatial_mode(
+            &spec, grid, [1.0; 3], None, 1, &mut re, &mut im,
+        ).is_err());
+        spec.focus_frequencies_hz = vec![1e9];
+        assert!(validate_pipeline_spec(&spec).is_err());
+    }
+
+    #[test]
+    fn dispersion_y_only_recovers_the_signed_fft_bin() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("wave_y.zarr");
+        let (nt, ny) = (64usize, 32usize);
+        let (dt, dy) = (2.0e-12, 5.0e-9);
+        let k0 = 2.0 * PI * 4.0 / (ny as f64 * dy);
+        let f0 = 5.0 / (nt as f64 * dt);
+        write_zarr_v2_store(
+            &store,
+            [nt, 1, ny, 1, 3],
+            [16, 1, ny, 1, 3],
+            dt,
+            [2.0e-9, dy, 3.0e-9],
+            false,
+            |t, _x, y, _z| {
+                let phase = k0 * dy * y as f64 - 2.0 * PI * f0 * dt * t as f64;
+                [1.0, 0.0, phase.cos() as f32]
+            },
+        );
+        let mut spec = base_spec(&store, TrajectoryOperation::Dispersion1d);
+        spec.axis_angle_deg = Some(90.0);
+        spec.zero_pad_factor = 1;
+        spec.window = TrajectoryWindow::Rect;
+        spec.component = TrajectoryComponent::Mz;
+        spec.compute_device = TrajectoryComputeDevice::Cpu;
+        let result = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+        let map = result.heatmap_2d.as_ref().unwrap();
+        assert_eq!(map.shape, [nt / 2 + 1, ny]);
+        let (peak, amplitude) = map
+            .values
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        assert!(*amplitude > 0.0);
+        assert!((result.frequencies_hz[peak / ny] - f0).abs() < 1.0);
+        assert!((result.k_axis_rad_per_m[peak % ny] - k0).abs() < 1.0);
     }
 
     #[test]
@@ -10397,6 +11854,1774 @@ mod tests {
         assert_eq!(
             resolve_owning_persistence_artifact_dir(&traj_a, Some(&run_a_dir)),
             Some(run_a_dir)
+        );
+    }
+
+    fn write_domain_u32_array(dir: &Path, shape_zyx: [usize; 3], data: &[u32]) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(".zarray"),
+            serde_json::to_vec_pretty(&json!({
+                "zarr_format": 2,
+                "shape": shape_zyx,
+                "chunks": shape_zyx,
+                "dtype": "<u4",
+                "compressor": null,
+                "fill_value": u32::MAX,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        fs::write(dir.join("0.0.0"), bytes).unwrap();
+    }
+
+    fn write_domain_u8_array(dir: &Path, shape_zyx: [usize; 3], data: &[u8]) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(".zarray"),
+            serde_json::to_vec_pretty(&json!({
+                "zarr_format": 2,
+                "shape": shape_zyx,
+                "chunks": shape_zyx,
+                "dtype": "|u1",
+                "compressor": null,
+                "fill_value": 0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("0.0.0"), data).unwrap();
+    }
+
+    fn write_two_layer_fdm_fixture(root: &Path, axis_order: SpatialAxisOrder) {
+        let nt = 128usize;
+        let nx = 8usize;
+        let ny = 4usize;
+        let nz = 2usize;
+        let dt_s = 2.0e-12; // df = 1 / (128 * 2ps) = 3.90625 GHz
+        let f_a = 4.0 / (nt as f64 * dt_s); // 15.625 GHz (bin 4)
+        let f_b = 8.0 / (nt as f64 * dt_s); // 31.250 GHz (bin 8)
+        let f_air = 16.0 / (nt as f64 * dt_s); // 62.500 GHz (bin 16)
+        let cell_size_m = [5.0e-9, 5.0e-9, 5.0e-9];
+        let dx = cell_size_m[0];
+        let k_a = 2.0 * PI * 2.0 / (nx as f64 * dx);
+
+        let sample_vec = |t: usize, x: usize, _y: usize, z: usize| -> [f64; 3] {
+            let ts = t as f64 * dt_s;
+            if x == 0 {
+                // Air / inactive column with huge spurious 62.5 GHz oscillation
+                return [0.0, 0.0, 2.0 * (2.0 * PI * f_air * ts).cos()];
+            }
+            if z == 0 {
+                // Layer A: equilibrium m0 = +x, amplitude 0.2 at f_a (uniform + spatial phase)
+                let mz = 0.2 * (2.0 * PI * f_a * ts).cos();
+                let my = 0.1 * (k_a * (x as f64 * dx) - 2.0 * PI * f_a * ts).cos();
+                [1.0, my, mz]
+            } else {
+                // Layer B: equilibrium m0 = +y, amplitude 0.5 at f_b
+                let mz = 0.5 * (2.0 * PI * f_b * ts).cos();
+                [0.0, 1.0, mz]
+            }
+        };
+
+        fs::create_dir_all(root.join("m_t")).unwrap();
+        fs::write(root.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        fs::write(
+            root.join(".zattrs"),
+            serde_json::to_vec_pretty(&json!({
+                "dt_s": dt_s,
+                "cell_size_m": cell_size_m,
+                "grid_cells": [nx, ny, nz],
+                "origin_m": [0.0, 0.0, 0.0],
+                "topology_fingerprint": "fdm-two-layer-fp-v1",
+                "provenance": {
+                    "execution_engine": "fdm_native_gpu",
+                    "execution_resolution": {
+                        "authored_request": {"backend": "fdm", "device": "auto"},
+                        "resolved_execution": {"backend": "fdm_native_gpu", "device": "gpu", "precision": "f32"}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let n_cells = nx * ny * nz;
+        match axis_order {
+            SpatialAxisOrder::LegacyTXYZC => {
+                fs::write(
+                    root.join("m_t/.zarray"),
+                    serde_json::to_vec_pretty(&json!({
+                        "zarr_format": 2,
+                        "shape": [nt, nx, ny, nz, 3],
+                        "chunks": [nt, nx, ny, nz, 3],
+                        "dtype": "<f8",
+                        "compressor": null,
+                        "fill_value": 0.0,
+                        "order": "C",
+                        "filters": null,
+                        "dimension_separator": "."
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                fs::write(
+                    root.join("m_t/.zattrs"),
+                    serde_json::to_vec(&json!({"axes": ["t", "x", "y", "z", "c"]})).unwrap(),
+                )
+                .unwrap();
+                let mut raw = Vec::with_capacity(nt * n_cells * 3 * 8);
+                for t in 0..nt {
+                    for x in 0..nx {
+                        for y in 0..ny {
+                            for z in 0..nz {
+                                for c in sample_vec(t, x, y, z) {
+                                    raw.extend_from_slice(&c.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                }
+                fs::write(root.join("m_t/0.0.0.0.0"), raw).unwrap();
+            }
+            SpatialAxisOrder::MmppTZYXC => {
+                fs::write(
+                    root.join("m_t/.zarray"),
+                    serde_json::to_vec_pretty(&json!({
+                        "zarr_format": 2,
+                        "shape": [nt, nz, ny, nx, 3],
+                        "chunks": [nt, nz, ny, nx, 3],
+                        "dtype": "<f8",
+                        "compressor": null,
+                        "fill_value": 0.0,
+                        "order": "C",
+                        "filters": null,
+                        "dimension_separator": "."
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                fs::write(
+                    root.join("m_t/.zattrs"),
+                    serde_json::to_vec(&json!({"axes": ["t", "z", "y", "x", "c"]})).unwrap(),
+                )
+                .unwrap();
+                let mut raw = Vec::with_capacity(nt * n_cells * 3 * 8);
+                for t in 0..nt {
+                    for z in 0..nz {
+                        for y in 0..ny {
+                            for x in 0..nx {
+                                for c in sample_vec(t, x, y, z) {
+                                    raw.extend_from_slice(&c.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                }
+                fs::write(root.join("m_t/0.0.0.0.0"), raw).unwrap();
+            }
+            SpatialAxisOrder::FullmagSoaTCCell => {
+                fs::write(
+                    root.join("m_t/.zarray"),
+                    serde_json::to_vec_pretty(&json!({
+                        "zarr_format": 2,
+                        "shape": [nt, 3, n_cells],
+                        "chunks": [nt, 3, n_cells],
+                        "dtype": "<f8",
+                        "compressor": null,
+                        "fill_value": 0.0,
+                        "order": "C",
+                        "filters": null,
+                        "dimension_separator": "."
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                fs::write(
+                    root.join("m_t/.zattrs"),
+                    serde_json::to_vec(&json!({
+                        "storage_layout": "soa_component_major",
+                        "axes": ["sample", "component", "cell"],
+                        "grid_cells": [nx, ny, nz]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                let mut raw = Vec::with_capacity(nt * n_cells * 3 * 8);
+                for t in 0..nt {
+                    for comp in 0..3 {
+                        for z in 0..nz {
+                            for y in 0..ny {
+                                for x in 0..nx {
+                                    raw.extend_from_slice(&sample_vec(t, x, y, z)[comp].to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                }
+                fs::write(root.join("m_t/0.0.0"), raw).unwrap();
+            }
+            SpatialAxisOrder::FlatTCellC => {
+                fs::write(
+                    root.join("m_t/.zarray"),
+                    serde_json::to_vec_pretty(&json!({
+                        "zarr_format": 2,
+                        "shape": [nt, n_cells, 3],
+                        "chunks": [nt, n_cells, 3],
+                        "dtype": "<f8",
+                        "compressor": null,
+                        "fill_value": 0.0,
+                        "order": "C",
+                        "filters": null,
+                        "dimension_separator": "."
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                fs::write(
+                    root.join("m_t/.zattrs"),
+                    serde_json::to_vec(&json!({"grid_cells": [nx, ny, nz]})).unwrap(),
+                )
+                .unwrap();
+                let mut raw = Vec::with_capacity(nt * n_cells * 3 * 8);
+                for t in 0..nt {
+                    for z in 0..nz {
+                        for y in 0..ny {
+                            for x in 0..nx {
+                                for c in sample_vec(t, x, y, z) {
+                                    raw.extend_from_slice(&c.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                }
+                fs::write(root.join("m_t/0.0.0"), raw).unwrap();
+            }
+        }
+
+        // Write canonical [nz, ny, nx] domain arrays and target_domains.json
+        let mut membership = vec![u32::MAX; n_cells];
+        let mut active = vec![0u8; n_cells];
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let idx = (z * ny + y) * nx + x;
+                    if x >= 1 {
+                        membership[idx] = if z == 0 { 1 } else { 2 };
+                        active[idx] = 1;
+                    }
+                }
+            }
+        }
+        write_domain_u32_array(&root.join("domains/region_membership"), [nz, ny, nx], &membership);
+        write_domain_u8_array(&root.join("domains/active_mask"), [nz, ny, nx], &active);
+        fs::write(
+            root.join("target_domains.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": "fullmag.zarr_target_domains.v1",
+                "discretization": "fdm",
+                "topology_fingerprint": "fdm-two-layer-fp-v1",
+                "sample_order": "z_major_zyx",
+                "coordinate_frame": "world_cartesian_m",
+                "empty_cell_encoding": "u32_max",
+                "grid_cells": [nx, ny, nz],
+                "cell_size_m": cell_size_m,
+                "origin_m": [0.0, 0.0, 0.0],
+                "bounds_min_m": [5.0e-9, 0.0, 0.0],
+                "bounds_max_m": [40.0e-9, 20.0e-9, 10.0e-9],
+                "total_sample_count": n_cells,
+                "magnetic_sample_count": 56,
+                "membership_array_path": "domains/region_membership",
+                "active_mask_array_path": "domains/active_mask",
+                "objects": [
+                    {
+                        "object_id": "obj_a",
+                        "name": "Free Layer A",
+                        "presentation_type": "ferromagnet",
+                        "numeric_ids": [1],
+                        "active_sample_count": 28,
+                        "bounds_min_m": [5.0e-9, 0.0, 0.0],
+                        "bounds_max_m": [40.0e-9, 20.0e-9, 5.0e-9]
+                    },
+                    {
+                        "object_id": "obj_b",
+                        "name": "Pinned Layer B",
+                        "presentation_type": "ferromagnet",
+                        "numeric_ids": [2],
+                        "active_sample_count": 28,
+                        "bounds_min_m": [5.0e-9, 0.0, 5.0e-9],
+                        "bounds_max_m": [40.0e-9, 20.0e-9, 10.0e-9]
+                    }
+                ],
+                "regions": [
+                    {
+                        "region_id": "reg_a",
+                        "object_id": "obj_a",
+                        "name": "Layer A Core",
+                        "numeric_id": 1,
+                        "active_sample_count": 28,
+                        "bounds_min_m": [5.0e-9, 0.0, 0.0],
+                        "bounds_max_m": [40.0e-9, 20.0e-9, 5.0e-9]
+                    }
+                ],
+                "layers": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn target_scope_two_layer_fdm_isolates_distinct_frequencies_modes_basis_and_dispersion() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("two_layer_fdm.zarr");
+        write_two_layer_fdm_fixture(&store, SpatialAxisOrder::MmppTZYXC);
+
+        let inspected = inspect_trajectory_on_disk(&store, Some("m_t")).unwrap();
+        let catalog = inspected.target_catalog.as_ref().expect("target_catalog");
+        assert_eq!(catalog.discretization, TargetDiscretizationKind::Fdm);
+        assert_eq!(catalog.domain_source, "zarr_target_domains");
+        assert_eq!(catalog.magnetic_sample_count, 56);
+        assert_eq!(catalog.objects.len(), 2);
+        let sim_prov = inspected
+            .simulation_provenance
+            .as_ref()
+            .expect("simulation_provenance");
+        assert_eq!(sim_prov.resolved_backend.as_deref(), Some("fdm_native_gpu"));
+        assert_eq!(sim_prov.requested_device.as_deref(), Some("auto"));
+        assert_eq!(sim_prov.resolved_device.as_deref(), Some("gpu"));
+
+        let scope_a = AnalysisTargetScope {
+            kind: AnalysisTargetKind::Ferromagnet,
+            object_id: Some("obj_a".to_string()),
+            region_id: None,
+            layer_id: None,
+            physical_roi_m: None,
+            coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+            topology_fingerprint: None,
+            weight_rule: TargetWeightRule::Auto,
+            custom_indices: None,
+        };
+        let scope_b = AnalysisTargetScope {
+            object_id: Some("obj_b".to_string()),
+            ..scope_a.clone()
+        };
+
+        for method in [
+            TrajectoryFftMethod::CoherentMean,
+            TrajectoryFftMethod::IncoherentPower,
+        ] {
+            let mut spec_a = base_spec(&store, TrajectoryOperation::TemporalFft);
+            spec_a.window = TrajectoryWindow::Rect;
+            spec_a.zero_pad_factor = 1;
+            spec_a.component = TrajectoryComponent::Mz;
+            spec_a.fft_method = method;
+            spec_a.extract_mode_3d = true;
+            spec_a.compute_device = TrajectoryComputeDevice::Cpu;
+            spec_a.target_scope = Some(scope_a.clone());
+
+            let res_a = run_trajectory_pipeline_on_disk(&store, &spec_a, None).unwrap();
+            assert!(
+                res_a.psd[4] > 0.0 && res_a.psd[8] < res_a.psd[4] * 1.0e-12,
+                "method {method:?}: Layer A leaked Layer B peak: p4={} p8={}",
+                res_a.psd[4],
+                res_a.psd[8]
+            );
+            assert!(
+                res_a.psd[16] < res_a.psd[4] * 1.0e-12,
+                "method {method:?}: Layer A leaked air column noise: p16={}",
+                res_a.psd[16]
+            );
+            let amp_a = res_a.amplitude_spectrum.as_ref().unwrap()[4];
+            assert!(
+                (amp_a - 0.2).abs() < 1.0e-6,
+                "method {method:?}: expected Layer A exact amplitude 0.2, got {amp_a}"
+            );
+            let slice_a = res_a.mode_slice_2d.as_ref().expect("mode_slice_2d");
+            assert!(
+                (slice_a.amplitude[1 * 8 + 3] - 0.2).abs() < 1.0e-6,
+                "mode_slice_2d must average only over active z cells (0.2, not 0.1), got {}",
+                slice_a.amplitude[1 * 8 + 3]
+            );
+            assert!(
+                slice_a.amplitude[1 * 8].abs() < 1.0e-12,
+                "inactive air column must have zero mode_slice_2d amplitude"
+            );
+            let vol_a = &res_a.mode_volumes_3d.as_ref().unwrap()[0];
+            // Layer B cells (iz = 1) must be strictly zeroed
+            for iy in 0..4 {
+                for ix in 0..8 {
+                    let cell = (1 * 4 + iy) * 8 + ix;
+                    assert!(
+                        vol_a.re[cell].abs() < 1.0e-12 && vol_a.im[cell].abs() < 1.0e-12,
+                        "inactive layer B cell ({ix},{iy},1) must be zero in mode_volumes_3d"
+                    );
+                }
+            }
+            let rt_a = res_a.resolved_target.as_ref().expect("resolved_target");
+            assert_eq!(rt_a.active_sample_count, 28);
+            assert!(rt_a.mask_sha256.is_some());
+            assert_eq!(
+                res_a
+                    .simulation_provenance
+                    .as_ref()
+                    .and_then(|p| p.resolved_device.as_deref()),
+                Some("gpu")
+            );
+            assert_eq!(
+                res_a
+                    .compute_telemetry
+                    .as_ref()
+                    .and_then(|t| t.resolved_device.as_deref()),
+                Some("cpu")
+            );
+
+            let mut spec_b = spec_a.clone();
+            spec_b.target_scope = Some(scope_b.clone());
+            let res_b = run_trajectory_pipeline_on_disk(&store, &spec_b, None).unwrap();
+            assert_ne!(res_a.cache_key, res_b.cache_key);
+            assert!(res_b.psd[8] > 0.0 && res_b.psd[4] < res_b.psd[8] * 1.0e-12);
+            let amp_b = res_b.amplitude_spectrum.as_ref().unwrap()[8];
+            assert!((amp_b - 0.5).abs() < 1.0e-6);
+        }
+
+        // Masked transverse basis must recover +x for Layer A and +y for Layer B
+        let mut trans_a = base_spec(&store, TrajectoryOperation::TemporalFft);
+        trans_a.component = TrajectoryComponent::Transverse;
+        trans_a.compute_device = TrajectoryComputeDevice::Cpu;
+        trans_a.target_scope = Some(scope_a.clone());
+        let m0_a = run_trajectory_pipeline_on_disk(&store, &trans_a, None)
+            .unwrap()
+            .mode_slice_2d
+            .unwrap()
+            .m0_dir
+            .unwrap();
+        assert!(m0_a[0] > 0.95 && m0_a[1].abs() < 0.05, "m0_a={m0_a:?}");
+
+        let mut trans_b = trans_a.clone();
+        trans_b.target_scope = Some(scope_b.clone());
+        let m0_b = run_trajectory_pipeline_on_disk(&store, &trans_b, None)
+            .unwrap()
+            .mode_slice_2d
+            .unwrap()
+            .m0_dir
+            .unwrap();
+        assert!(m0_b[1] > 0.85 && m0_b[0].abs() < 1.0e-6, "m0_b={m0_b:?}");
+
+        // Dispersion 1D (both Coherent & Incoherent), Dispersion 3D (Incoherent), and STFT must isolate Layer A
+        for op in [
+            TrajectoryOperation::Dispersion1d,
+            TrajectoryOperation::Dispersion3d,
+            TrajectoryOperation::Stft,
+        ] {
+            let mut sp = base_spec(&store, op);
+            sp.window = TrajectoryWindow::Rect;
+            sp.zero_pad_factor = 1;
+            sp.component = TrajectoryComponent::Mz;
+            sp.orth_avg_mode = TrajectoryOrthAvgMode::IncoherentPower;
+            sp.compute_device = TrajectoryComputeDevice::Cpu;
+            sp.target_scope = Some(scope_a.clone());
+            if op == TrajectoryOperation::Stft {
+                sp.stft_window_samples = Some(64);
+                sp.stft_hop_samples = Some(32);
+            }
+            let r = run_trajectory_pipeline_on_disk(&store, &sp, None).unwrap();
+            let bin_a = if op == TrajectoryOperation::Stft { 2 } else { 4 };
+            let bin_b = if op == TrajectoryOperation::Stft { 4 } else { 8 };
+            assert!(
+                r.psd[bin_a] > 0.0 && r.psd[bin_b] < r.psd[bin_a] * 1.0e-10,
+                "op {op:?} leaked Layer B into Layer A: pA={} pB={}",
+                r.psd[bin_a],
+                r.psd[bin_b]
+            );
+        }
+    }
+
+    #[test]
+    fn target_scope_fdm_multilayer_isolates_native_layer_and_rejects_whole_dispersion() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("multilayer.zarr");
+        let nt = 64usize;
+        let dt_s = 2.0e-12;
+        let f_a = 4.0 / (nt as f64 * dt_s); // bin 4 = 31.25 GHz
+        let f_b = 10.0 / (nt as f64 * dt_s); // bin 10 = 78.125 GHz
+        let l0_cells = 8 * 2 * 1;
+        let l1_cells = 4 * 4 * 1;
+        let total = l0_cells + l1_cells;
+        let dx0 = 5.0e-9;
+        let k_a = 2.0 * PI * 2.0 / (8.0 * dx0);
+
+        fs::create_dir_all(store.join("m")).unwrap();
+        fs::write(store.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        fs::write(
+            store.join(".zattrs"),
+            serde_json::to_vec_pretty(&json!({
+                "dt_s": dt_s,
+                "provenance": {"execution_engine": "fdm_multilayer_cpu"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            store.join("m/.zarray"),
+            serde_json::to_vec_pretty(&json!({
+                "zarr_format": 2,
+                "shape": [nt, total * 3],
+                "chunks": [nt, total * 3],
+                "dtype": "<f8",
+                "compressor": null,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            store.join("m/.zattrs"),
+            serde_json::to_vec(&json!({"storage_layout": "soa_component_major"})).unwrap(),
+        )
+        .unwrap();
+
+        let mut raw = Vec::with_capacity(nt * total * 3 * 8);
+        for t in 0..nt {
+            let ts = t as f64 * dt_s;
+            let mut mx = vec![1.0f64; total];
+            let mut my = vec![0.0f64; total];
+            let mut mz = vec![0.0f64; total];
+            for iy in 0..2 {
+                for ix in 0..8 {
+                    let i = iy * 8 + ix;
+                    mz[i] = 0.25 * (k_a * (ix as f64 * dx0) - 2.0 * PI * f_a * ts).cos();
+                }
+            }
+            for i in 0..l1_cells {
+                mx[l0_cells + i] = 0.0;
+                my[l0_cells + i] = 1.0;
+                mz[l0_cells + i] = 0.6 * (2.0 * PI * f_b * ts).cos();
+            }
+            for comp in [&mx, &my, &mz] {
+                for &v in comp {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        fs::write(store.join("m/0.0"), raw).unwrap();
+
+        write_domain_u8_array(&store.join("domains/layers/layer_0/active_mask"), [1, 2, 8], &vec![1u8; l0_cells]);
+        write_domain_u8_array(&store.join("domains/layers/layer_1/active_mask"), [1, 4, 4], &vec![1u8; l1_cells]);
+        fs::write(
+            store.join("target_domains.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": "fullmag.zarr_target_domains.v1",
+                "discretization": "fdm_multilayer",
+                "topology_fingerprint": "ml-fp-v1",
+                "sample_order": "z_major_native_layer_concatenated",
+                "coordinate_frame": "world_cartesian_m",
+                "total_sample_count": total,
+                "magnetic_sample_count": total,
+                "objects": [
+                    {
+                        "object_id": "obj_bot",
+                        "name": "Bottom Layer",
+                        "layer_id": "layer_0",
+                        "active_sample_count": l0_cells,
+                        "bounds_min_m": [0.0, 0.0, 0.0],
+                        "bounds_max_m": [40.0e-9, 10.0e-9, 5.0e-9]
+                    },
+                    {
+                        "object_id": "obj_top",
+                        "name": "Top Layer",
+                        "layer_id": "layer_1",
+                        "active_sample_count": l1_cells,
+                        "bounds_min_m": [0.0, 0.0, 10.0e-9],
+                        "bounds_max_m": [40.0e-9, 40.0e-9, 15.0e-9]
+                    }
+                ],
+                "regions": [],
+                "layers": [
+                    {
+                        "layer_id": "layer_0",
+                        "object_id": "obj_bot",
+                        "name": "Bottom Layer",
+                        "native_grid": [8, 2, 1],
+                        "native_cell_size_m": [5.0e-9, 5.0e-9, 5.0e-9],
+                        "native_origin_m": [0.0, 0.0, 0.0],
+                        "value_offset": 0,
+                        "value_count": l0_cells,
+                        "active_sample_count": l0_cells,
+                        "active_mask_array_path": "domains/layers/layer_0/active_mask",
+                        "region_legend": []
+                    },
+                    {
+                        "layer_id": "layer_1",
+                        "object_id": "obj_top",
+                        "name": "Top Layer",
+                        "native_grid": [4, 4, 1],
+                        "native_cell_size_m": [10.0e-9, 10.0e-9, 5.0e-9],
+                        "native_origin_m": [0.0, 0.0, 10.0e-9],
+                        "value_offset": l0_cells,
+                        "value_count": l1_cells,
+                        "active_sample_count": l1_cells,
+                        "active_mask_array_path": "domains/layers/layer_1/active_mask",
+                        "region_legend": []
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let insp = inspect_trajectory_on_disk(&store, Some("m")).unwrap();
+        let cat = insp.target_catalog.as_ref().unwrap();
+        assert_eq!(cat.discretization, TargetDiscretizationKind::FdmMultilayer);
+        assert_eq!(cat.objects[0].native_grid_shape, Some([8, 2, 1]));
+        assert_eq!(cat.objects[1].native_grid_shape, Some([4, 4, 1]));
+
+        // Whole-multilayer Dispersion1d must fail closed
+        let mut whole_disp = base_spec(&store, TrajectoryOperation::Dispersion1d);
+        whole_disp.array_name = Some("m".to_string());
+        whole_disp.compute_device = TrajectoryComputeDevice::Cpu;
+        let err = run_trajectory_pipeline_on_disk(&store, &whole_disp, None).unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("multilayer_requires_layer_scope"));
+
+        // Selecting obj_bot runs Dispersion1d on its native [8,2,1] grid and isolates +k_a, f_a
+        let mut bot_disp = whole_disp.clone();
+        bot_disp.window = TrajectoryWindow::Rect;
+        bot_disp.zero_pad_factor = 1;
+        bot_disp.target_scope = Some(AnalysisTargetScope {
+            kind: AnalysisTargetKind::Ferromagnet,
+            object_id: Some("obj_bot".to_string()),
+            region_id: None,
+            layer_id: None,
+            physical_roi_m: None,
+            coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+            topology_fingerprint: None,
+            weight_rule: TargetWeightRule::Auto,
+            custom_indices: None,
+        });
+        let res_bot = run_trajectory_pipeline_on_disk(&store, &bot_disp, None).unwrap();
+        assert_eq!(res_bot.effective_grid_shape, Some([8, 2, 1]));
+        assert!(res_bot.psd[4] > 0.0 && res_bot.psd[10] < res_bot.psd[4] * 1.0e-12);
+        let hm = res_bot.heatmap_2d.as_ref().unwrap();
+        let (max_idx, _) = hm
+            .values
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        let best_k = res_bot.k_axis_rad_per_m[max_idx % hm.shape[1]];
+        assert!((best_k - k_a).abs() < 1.0e6);
+
+        // Selecting obj_top runs TemporalFft and isolates f_b only
+        let mut top_fft = base_spec(&store, TrajectoryOperation::TemporalFft);
+        top_fft.array_name = Some("m".to_string());
+        top_fft.window = TrajectoryWindow::Rect;
+        top_fft.zero_pad_factor = 1;
+        top_fft.compute_device = TrajectoryComputeDevice::Cpu;
+        top_fft.target_scope = Some(AnalysisTargetScope {
+            kind: AnalysisTargetKind::Ferromagnet,
+            object_id: Some("obj_top".to_string()),
+            region_id: None,
+            layer_id: None,
+            physical_roi_m: None,
+            coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+            topology_fingerprint: None,
+            weight_rule: TargetWeightRule::Auto,
+            custom_indices: None,
+        });
+        let res_top = run_trajectory_pipeline_on_disk(&store, &top_fft, None).unwrap();
+        assert!(res_top.psd[10] > 0.0 && res_top.psd[4] < res_top.psd[10] * 1.0e-12);
+        assert!((res_top.amplitude_spectrum.as_ref().unwrap()[10] - 0.6).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn target_scope_roi_intersection_empty_mask_legacy_fallback_and_transposed_axis_orders() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. All 4 transposed axis orders must produce identical spectra, active counts, and modes
+        let mut ref_res: Option<TrajectoryPostprocessResult> = None;
+        for (name, order) in [
+            ("txyzc", SpatialAxisOrder::LegacyTXYZC),
+            ("tzyxc", SpatialAxisOrder::MmppTZYXC),
+            ("soa", SpatialAxisOrder::FullmagSoaTCCell),
+            ("flat", SpatialAxisOrder::FlatTCellC),
+        ] {
+            let store = tmp.path().join(format!("order_{name}.zarr"));
+            write_two_layer_fdm_fixture(&store, order);
+            let mut spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+            spec.window = TrajectoryWindow::Rect;
+            spec.zero_pad_factor = 1;
+            spec.component = TrajectoryComponent::Mz;
+            spec.compute_device = TrajectoryComputeDevice::Cpu;
+            spec.roi_box = Some([1, 5, 0, 3]);
+            spec.target_scope = Some(AnalysisTargetScope {
+                kind: AnalysisTargetKind::Region,
+                object_id: Some("obj_a".to_string()),
+                region_id: Some("reg_a".to_string()),
+                layer_id: None,
+                physical_roi_m: Some(PhysicalRoiBoxM {
+                    min_m: [10.0e-9, 0.0, 0.0],
+                    max_m: [25.0e-9, 15.0e-9, 5.0e-9],
+                    coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+                    reference_object_id: None,
+                }),
+                coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+                topology_fingerprint: None,
+                weight_rule: TargetWeightRule::Auto,
+                custom_indices: None,
+            });
+            let res = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+            // x in [2,3,4] (3 cells) x y in [0,1,2] (3 cells) x z=0 (1 cell) = 9 active cells
+            assert_eq!(res.resolved_target.as_ref().unwrap().active_sample_count, 9);
+            assert!((res.amplitude_spectrum.as_ref().unwrap()[4] - 0.2).abs() < 1.0e-6);
+            if let Some(prev) = ref_res.as_ref() {
+                for (a, b) in prev.psd.iter().zip(res.psd.iter()) {
+                    assert!((a - b).abs() <= 1.0e-12 * a.abs().max(1.0));
+                }
+                assert_eq!(
+                    prev.resolved_target.as_ref().unwrap().mask_sha256,
+                    res.resolved_target.as_ref().unwrap().mask_sha256
+                );
+            } else {
+                ref_res = Some(res);
+            }
+        }
+
+        // 2. Empty intersection (region on z=0 intersected with z_range=[1,2] or air-only roi_box=[0,1,0,2]) -> 400 empty_target_mask
+        let store = tmp.path().join("order_tzyxc.zarr");
+        let mut empty_spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+        empty_spec.roi_box = Some([0, 1, 0, 2]); // x=0 is air only!
+        empty_spec.compute_device = TrajectoryComputeDevice::Cpu;
+        empty_spec.target_scope = Some(AnalysisTargetScope {
+            kind: AnalysisTargetKind::Region,
+            object_id: Some("obj_a".to_string()),
+            region_id: Some("reg_a".to_string()),
+            layer_id: None,
+            physical_roi_m: None,
+            coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+            topology_fingerprint: None,
+            weight_rule: TargetWeightRule::Auto,
+            custom_indices: None,
+        });
+        let err = run_trajectory_pipeline_on_disk(&store, &empty_spec, None).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code.as_deref(), Some("empty_target_mask"));
+
+        // 3. Legacy archive without target_domains.json: allows all_recorded_samples, rejects ferromagnet/entire_magnetic_domain
+        let legacy = tmp.path().join("legacy.zarr");
+        write_zarr_v2_store(
+            &legacy,
+            [32, 4, 4, 1, 3],
+            [32, 4, 4, 1, 3],
+            2.0e-12,
+            [5.0e-9, 5.0e-9, 5.0e-9],
+            false,
+            |t, _, _, _| [1.0, 0.0, (0.2 * (t as f64 * 0.5).cos()) as f32],
+        );
+        let leg_insp = inspect_trajectory_on_disk(&legacy, Some("m_t")).unwrap();
+        let leg_cat = leg_insp.target_catalog.as_ref().unwrap();
+        assert_eq!(leg_cat.domain_source, "legacy_samples_only");
+        assert_eq!(leg_cat.default_target_kind, AnalysisTargetKind::AllRecordedSamples);
+
+        let mut leg_bad = base_spec(&legacy, TrajectoryOperation::TemporalFft);
+        leg_bad.compute_device = TrajectoryComputeDevice::Cpu;
+        leg_bad.target_scope = Some(AnalysisTargetScope {
+            kind: AnalysisTargetKind::EntireMagneticDomain,
+            object_id: None,
+            region_id: None,
+            layer_id: None,
+            physical_roi_m: None,
+            coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+            topology_fingerprint: None,
+            weight_rule: TargetWeightRule::Auto,
+            custom_indices: None,
+        });
+        let leg_err = run_trajectory_pipeline_on_disk(&legacy, &leg_bad, None).unwrap_err();
+        assert_eq!(leg_err.status, StatusCode::CONFLICT);
+        assert_eq!(leg_err.code.as_deref(), Some("target_domain_map_missing"));
+
+        let mut leg_ok = leg_bad.clone();
+        leg_ok.target_scope = Some(AnalysisTargetScope {
+            kind: AnalysisTargetKind::AllRecordedSamples,
+            ..leg_bad.target_scope.unwrap()
+        });
+        let ok_res = run_trajectory_pipeline_on_disk(&legacy, &leg_ok, None).unwrap();
+        assert_eq!(
+            ok_res.resolved_target.as_ref().unwrap().weighting_rule,
+            TargetWeightRule::UniformAllRecordedSamples
+        );
+    }
+
+    #[test]
+    fn fem_physical_roi_clipped_weights_conservation_additivity_and_linear_mean_across_all_cell_types() {
+        let make_mesh = |nodes: Vec<[f64; 3]>, cells: fullmag_ir::FemConnectivityIR| {
+            fullmag_runner::FemMeshPayload {
+                quadratic_geometry: None,
+                mesh_name: "unit".into(),
+                mesh_id: "unit:test".into(),
+                nodes,
+                cells,
+                facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+                element_markers: vec![1],
+                boundary_markers: vec![],
+                periodic_boundary_pairs: vec![],
+                periodic_node_pairs: vec![],
+                object_segments: vec![],
+                mesh_parts: vec![],
+                domain_mesh_mode: None,
+                domain_frame: None,
+                generation_id: None,
+                per_domain_quality: Default::default(),
+                build_report: None,
+            }
+        };
+
+        // 1) Tet4: exact volume 7/48, exact linear mean 55/14, and exact subdivision additivity
+        let tet_mesh = make_mesh(
+            vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+        );
+        let tet_w = target_scope::compute_fem_target_weights(
+            &tet_mesh,
+            &[0],
+            Some(([0.0, 0.0, 0.0], [0.5, 1.0, 1.0])),
+        )
+        .unwrap();
+        assert!((tet_w.total_volume_m3 - 7.0 / 48.0).abs() < 1.0e-12);
+        assert!(tet_w.raw_volumes_m3.iter().all(|&v| v >= 0.0));
+        let f_lin = |p: [f64; 3]| 3.0 + 2.0 * p[0] - 5.0 * p[1] + 7.0 * p[2];
+        let recovered_mean: f64 = tet_mesh
+            .nodes
+            .iter()
+            .zip(tet_w.normalized_weights.iter())
+            .map(|(&p, &w)| w * f_lin(p))
+            .sum();
+        assert!(
+            (recovered_mean - 55.0 / 14.0).abs() < 1.0e-12,
+            "expected exact linear mean 55/14, got {recovered_mean}"
+        );
+        let tet_r = target_scope::compute_fem_target_weights(
+            &tet_mesh,
+            &[0],
+            Some(([0.5, 0.0, 0.0], [1.0, 1.0, 1.0])),
+        )
+        .unwrap();
+        let tet_full = target_scope::compute_fem_target_weights(&tet_mesh, &[0], None).unwrap();
+        for i in 0..4 {
+            assert!(
+                (tet_w.raw_volumes_m3[i] + tet_r.raw_volumes_m3[i] - tet_full.raw_volumes_m3[i])
+                    .abs()
+                    < 1.0e-12
+            );
+        }
+
+        // Grazing-plane zero-volume box must fail closed with empty_target_mask
+        let grazing = target_scope::compute_fem_target_weights(
+            &tet_mesh,
+            &[0],
+            Some(([1.0, 0.0, 0.0], [2.0, 1.0, 1.0])),
+        )
+        .unwrap_err();
+        assert_eq!(grazing.code.as_deref(), Some("empty_target_mask"));
+
+        // 2) Prism6: exact clipped volume 0.375 * 0.6 = 0.225 + subdivision additivity
+        let prism_mesh = make_mesh(
+            vec![
+                [0., 0., 0.],
+                [1., 0., 0.],
+                [0., 1., 0.],
+                [0., 0., 1.],
+                [1., 0., 1.],
+                [0., 1., 1.],
+            ],
+            fullmag_ir::FemConnectivityIR {
+                types: vec![fullmag_ir::FemCellTypeIR::Prism6],
+                offsets: vec![0, 6],
+                nodes: vec![0, 1, 2, 3, 4, 5],
+                global_ordinals: Vec::new(),
+                mesh_parts: Vec::new(),
+            },
+        );
+        let p_clip = target_scope::compute_fem_target_weights(
+            &prism_mesh,
+            &[0],
+            Some(([0.0, 0.0, 0.2], [0.5, 1.0, 0.8])),
+        )
+        .unwrap();
+        assert!(
+            (p_clip.total_volume_m3 - 0.225).abs() < 1.0e-12,
+            "prism vol={}",
+            p_clip.total_volume_m3
+        );
+        let p_l = target_scope::compute_fem_target_weights(
+            &prism_mesh,
+            &[0],
+            Some(([0.0, 0.0, 0.0], [0.4, 1.0, 1.0])),
+        )
+        .unwrap();
+        let p_r = target_scope::compute_fem_target_weights(
+            &prism_mesh,
+            &[0],
+            Some(([0.4, 0.0, 0.0], [1.0, 1.0, 1.0])),
+        )
+        .unwrap();
+        let p_all = target_scope::compute_fem_target_weights(&prism_mesh, &[0], None).unwrap();
+        for i in 0..6 {
+            assert!(
+                (p_l.raw_volumes_m3[i] + p_r.raw_volumes_m3[i] - p_all.raw_volumes_m3[i]).abs()
+                    < 1.0e-12
+            );
+        }
+
+        // 3) Pyramid5: exact total volume 1/3 + subdivision additivity across x=0.4
+        let pyr_mesh = make_mesh(
+            vec![
+                [0., 0., 0.],
+                [1., 0., 0.],
+                [1., 1., 0.],
+                [0., 1., 0.],
+                [0.5, 0.5, 1.],
+            ],
+            fullmag_ir::FemConnectivityIR {
+                types: vec![fullmag_ir::FemCellTypeIR::Pyramid5],
+                offsets: vec![0, 5],
+                nodes: vec![0, 1, 2, 3, 4],
+                global_ordinals: Vec::new(),
+                mesh_parts: Vec::new(),
+            },
+        );
+        let pyr_l = target_scope::compute_fem_target_weights(
+            &pyr_mesh,
+            &[0],
+            Some(([0.0, 0.0, 0.0], [0.4, 1.0, 1.0])),
+        )
+        .unwrap();
+        let pyr_r = target_scope::compute_fem_target_weights(
+            &pyr_mesh,
+            &[0],
+            Some(([0.4, 0.0, 0.0], [1.0, 1.0, 1.0])),
+        )
+        .unwrap();
+        let pyr_all = target_scope::compute_fem_target_weights(&pyr_mesh, &[0], None).unwrap();
+        assert!((pyr_all.total_volume_m3 - 1.0 / 3.0).abs() < 1.0e-12);
+        for i in 0..5 {
+            assert!(
+                (pyr_l.raw_volumes_m3[i] + pyr_r.raw_volumes_m3[i] - pyr_all.raw_volumes_m3[i])
+                    .abs()
+                    < 1.0e-12
+            );
+        }
+
+        // 4) Hex8: exact clipped volume 0.7*0.6*0.7 = 0.294 + subdivision additivity
+        let hex_mesh = make_mesh(
+            vec![
+                [0., 0., 0.],
+                [1., 0., 0.],
+                [1., 1., 0.],
+                [0., 1., 0.],
+                [0., 0., 1.],
+                [1., 0., 1.],
+                [1., 1., 1.],
+                [0., 1., 1.],
+            ],
+            fullmag_ir::FemConnectivityIR {
+                types: vec![fullmag_ir::FemCellTypeIR::Hex8],
+                offsets: vec![0, 8],
+                nodes: vec![0, 1, 2, 3, 4, 5, 6, 7],
+                global_ordinals: Vec::new(),
+                mesh_parts: Vec::new(),
+            },
+        );
+        let h_clip = target_scope::compute_fem_target_weights(
+            &hex_mesh,
+            &[0],
+            Some(([0.2, 0.1, 0.3], [0.9, 0.7, 1.0])),
+        )
+        .unwrap();
+        assert!(
+            (h_clip.total_volume_m3 - 0.294).abs() < 1.0e-12,
+            "hex vol={}",
+            h_clip.total_volume_m3
+        );
+        let h_l = target_scope::compute_fem_target_weights(
+            &hex_mesh,
+            &[0],
+            Some(([0.0, 0.0, 0.0], [0.35, 1.0, 1.0])),
+        )
+        .unwrap();
+        let h_r = target_scope::compute_fem_target_weights(
+            &hex_mesh,
+            &[0],
+            Some(([0.35, 0.0, 0.0], [1.0, 1.0, 1.0])),
+        )
+        .unwrap();
+        let h_all = target_scope::compute_fem_target_weights(&hex_mesh, &[0], None).unwrap();
+        for i in 0..8 {
+            assert!(
+                (h_l.raw_volumes_m3[i] + h_r.raw_volumes_m3[i] - h_all.raw_volumes_m3[i]).abs()
+                    < 1.0e-12
+            );
+        }
+    }
+
+    #[test]
+    fn fem_carbon3_two_region_shared_boundary_physical_roi_mode_export_and_fail_closed_errors() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("fem_two_region.zarr");
+        let stage = store.join("stages/stage_0001_ringdown");
+        let array_name = "stages/stage_0001_ringdown/fields/m";
+        let nt = 128usize;
+        let dt_s = 2.0e-12;
+        let f_a = 4.0 / (nt as f64 * dt_s); // 15.625 GHz (bin 4)
+        let f_b = 8.0 / (nt as f64 * dt_s); // 31.250 GHz (bin 8)
+        let f_air = 16.0 / (nt as f64 * dt_s); // 62.500 GHz (bin 16)
+
+        // Conformal 2-region Tet4 mesh sharing interface x = 10 nm (nodes 4,5,6,7) + air node 12!
+        // Cube A: [0,10nm]^3 (nodes 0..8), Cube B: [10nm,20nm]x[0,10nm]^2 (nodes 4..12), Air tet on nodes [0,1,2,12].
+        let s = 10.0e-9;
+        let nodes = vec![
+            [0., 0., 0.], [0., s, 0.], [0., 0., s], [0., s, s],       // 0..4 (x=0, A-only)
+            [s, 0., 0.], [s, s, 0.], [s, 0., s], [s, s, s],           // 4..8 (x=10nm, shared A/B)
+            [2.*s, 0., 0.], [2.*s, s, 0.], [2.*s, 0., s], [2.*s, s, s], // 8..12 (x=20nm, B-only)
+            [-s, 0., 0.],                                             // 12 (air-only)
+        ];
+        // 5-tet decomposition of Cube A + 5-tet decomposition of Cube B + 1 air tet
+        let tets = vec![
+            // Cube A (indices 0..5, marker 1)
+            [0, 4, 1, 2], [4, 5, 1, 7], [4, 2, 6, 7], [1, 2, 3, 7], [4, 1, 2, 7],
+            // Cube B (indices 5..10, marker 2)
+            [4, 8, 5, 6], [8, 9, 5, 11], [8, 6, 10, 11], [5, 6, 7, 11], [8, 5, 6, 11],
+            // Airbox (index 10, marker 0)
+            [0, 2, 1, 12],
+        ];
+        let payload = fullmag_runner::FemMeshPayload {
+            quadratic_geometry: None,
+            mesh_name: "two_region".into(),
+            mesh_id: "two_region:test".into(),
+            nodes: nodes.clone(),
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(tets),
+            facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 1, 2]]),
+            element_markers: vec![1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 0],
+            boundary_markers: vec![1],
+            periodic_boundary_pairs: vec![],
+            periodic_node_pairs: vec![],
+            object_segments: vec![],
+            mesh_parts: vec![
+                fullmag_runner::FemMeshPartPayload {
+                    id: "obj_a".into(),
+                    label: "Region A".into(),
+                    role: "magnetic_object".into(),
+                    object_id: Some("obj_a".into()),
+                    geometry_id: None,
+                    material_id: None,
+                    element_start: 0,
+                    element_count: 5,
+                    boundary_face_start: 0,
+                    boundary_face_count: 0,
+                    boundary_face_indices: Vec::new(),
+                    node_start: 0,
+                    node_count: 8,
+                    node_indices: (0..8).collect(),
+                    facet_global_ordinals: Vec::new(),
+                    bounds_min: Some([0.0, 0.0, 0.0]),
+                    bounds_max: Some([s, s, s]),
+                },
+                fullmag_runner::FemMeshPartPayload {
+                    id: "obj_b".into(),
+                    label: "Region B".into(),
+                    role: "magnetic_object".into(),
+                    object_id: Some("obj_b".into()),
+                    geometry_id: None,
+                    material_id: None,
+                    element_start: 5,
+                    element_count: 5,
+                    boundary_face_start: 0,
+                    boundary_face_count: 0,
+                    boundary_face_indices: Vec::new(),
+                    node_start: 4,
+                    node_count: 8,
+                    node_indices: (4..12).collect(),
+                    facet_global_ordinals: Vec::new(),
+                    bounds_min: Some([s, 0.0, 0.0]),
+                    bounds_max: Some([2.0 * s, s, s]),
+                },
+            ],
+            domain_mesh_mode: Some("shared_domain_mesh_with_air".into()),
+            domain_frame: None,
+            generation_id: Some("two_region:test".into()),
+            per_domain_quality: Default::default(),
+            build_report: None,
+        };
+        let mesh_fp = fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+
+        // Verify shared-interface volume conservation: w_i(A) + w_i(B) == w_i(A U B) and w_air == 0!
+        let w_a = target_scope::compute_fem_target_weights(&payload, &(0..5).collect::<Vec<_>>(), None).unwrap();
+        let w_b = target_scope::compute_fem_target_weights(&payload, &(5..10).collect::<Vec<_>>(), None).unwrap();
+        let w_ab = target_scope::compute_fem_target_weights(&payload, &(0..10).collect::<Vec<_>>(), None).unwrap();
+        assert_eq!(w_ab.raw_volumes_m3[12], 0.0, "air-only node must get zero weight");
+        assert!((w_a.total_volume_m3 - s.powi(3)).abs() < 1.0e-33);
+        assert!((w_b.total_volume_m3 - s.powi(3)).abs() < 1.0e-33);
+        for nid in 0..13 {
+            assert!(
+                (w_a.raw_volumes_m3[nid] + w_b.raw_volumes_m3[nid] - w_ab.raw_volumes_m3[nid]).abs()
+                    < 1.0e-33
+            );
+        }
+
+        // Write FEM Zarr store (nodes 0..8 oscillate at f_a, nodes 8..12 oscillate at f_b, air node 12 at f_air)
+        fs::create_dir_all(stage.join("fields/m")).unwrap();
+        fs::write(store.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        fs::write(stage.join("fem_mesh.json"), serde_json::to_vec(&payload).unwrap()).unwrap();
+        fs::write(
+            stage.join("target_domains.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": "fullmag.zarr_target_domains.v1",
+                "discretization": "fem",
+                "topology_fingerprint": mesh_fp,
+                "sample_order": "canonical_fem_node_ordinal",
+                "coordinate_frame": "world_cartesian_m",
+                "total_sample_count": 13,
+                "magnetic_sample_count": 12,
+                "objects": [
+                    {
+                        "object_id": "obj_a",
+                        "name": "Region A",
+                        "element_markers": [1],
+                        "mesh_part_ids": ["obj_a"],
+                        "active_sample_count": 8,
+                        "bounds_min_m": [0.0, 0.0, 0.0],
+                        "bounds_max_m": [s, s, s]
+                    },
+                    {
+                        "object_id": "obj_b",
+                        "name": "Region B",
+                        "element_markers": [2],
+                        "mesh_part_ids": ["obj_b"],
+                        "active_sample_count": 8,
+                        "bounds_min_m": [s, 0.0, 0.0],
+                        "bounds_max_m": [2.0*s, s, s]
+                    }
+                ],
+                "regions": [],
+                "layers": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            stage.join("fields/m/.zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [nt, 13 * 3],
+                "chunks": [nt, 13 * 3],
+                "dtype": "<f8",
+                "compressor": null,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            stage.join("fields/m/.zattrs"),
+            serde_json::to_vec(&json!({
+                "quantity": "m",
+                "dt_s": dt_s,
+                "storage_layout": "soa_component_major",
+                "topology_fingerprint": mesh_fp,
+                "provenance": {
+                    "execution_engine": "fem_native_gpu",
+                    "execution_resolution": {
+                        "authored_request": {"backend": "fem", "device": "auto"},
+                        "resolved_execution": {"backend": "fem_native_gpu", "device": "gpu", "precision": "f64"}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut frames = Vec::with_capacity(nt * 13 * 3);
+        for it in 0..nt {
+            let ts = it as f64 * dt_s;
+            // mx
+            frames.extend((0..13).map(|n| if n < 8 { 1.0 } else if n < 12 { 0.0 } else { 0.0 }));
+            // my
+            frames.extend((0..13).map(|n| if n < 8 { 0.0 } else if n < 12 { 1.0 } else { 0.0 }));
+            // mz
+            frames.extend((0..13).map(|n| {
+                if n < 8 {
+                    0.2 * (2.0 * PI * f_a * ts).cos()
+                } else if n < 12 {
+                    0.5 * (2.0 * PI * f_b * ts).cos()
+                } else {
+                    3.0 * (2.0 * PI * f_air * ts).cos()
+                }
+            }));
+        }
+        fs::write(
+            stage.join("fields/m/0.0"),
+            frames.into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        // 1) Inspect reports fem_nodal, supports_index_roi=false, supports_physical_roi=true, separate provenance
+        let insp = inspect_trajectory_on_disk(&store, Some(array_name)).unwrap();
+        let cat = insp.target_catalog.as_ref().unwrap();
+        assert_eq!(cat.discretization, TargetDiscretizationKind::FemNodal);
+        assert!(!cat.supports_index_roi);
+        assert!(cat.supports_physical_roi);
+        assert_eq!(cat.magnetic_sample_count, 12);
+        assert_eq!(
+            insp.simulation_provenance.as_ref().unwrap().resolved_device.as_deref(),
+            Some("gpu")
+        );
+
+        // 2) Physical ROI clipped inside [0, 8nm]x[0, 10nm]^2 (strictly inside Region A): suppresses f_b & air!
+        let mut roi_spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+        roi_spec.array_name = Some(array_name.to_string());
+        roi_spec.window = TrajectoryWindow::Rect;
+        roi_spec.zero_pad_factor = 1;
+        roi_spec.component = TrajectoryComponent::Mz;
+        roi_spec.compute_device = TrajectoryComputeDevice::Auto;
+        roi_spec.target_scope = Some(AnalysisTargetScope {
+            kind: AnalysisTargetKind::EntireMagneticDomain,
+            object_id: None,
+            region_id: None,
+            layer_id: None,
+            physical_roi_m: Some(PhysicalRoiBoxM {
+                min_m: [0.0, 0.0, 0.0],
+                max_m: [8.0e-9, s, s],
+                coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+                reference_object_id: None,
+            }),
+            coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+            topology_fingerprint: Some(mesh_fp.clone()),
+            weight_rule: TargetWeightRule::FemP1LumpedVolumeClipped,
+            custom_indices: None,
+        });
+        let roi_res = run_trajectory_pipeline_on_disk(&store, &roi_spec, None).unwrap();
+        assert!(roi_res.psd[4] > 0.0 && roi_res.psd[8] < roi_res.psd[4] * 1.0e-12);
+        assert!(roi_res.psd[16] < roi_res.psd[4] * 1.0e-12);
+        assert!((roi_res.amplitude_spectrum.as_ref().unwrap()[4] - 0.2).abs() < 1.0e-6);
+        let rt = roi_res.resolved_target.as_ref().unwrap();
+        assert_eq!(rt.active_sample_count, 8);
+        assert!(rt.clipped_element_count.unwrap() > 0);
+        assert!((rt.effective_volume_m3.unwrap() - 0.8 * s.powi(3)).abs() < 1.0e-33);
+        // Auto provenance preserved separately from simulation provenance
+        let ct = roi_res.compute_telemetry.as_ref().unwrap();
+        assert_eq!(ct.requested_device, "auto");
+        assert_eq!(ct.resolved_device.as_deref(), Some("cpu"));
+        assert_eq!(
+            roi_res.simulation_provenance.as_ref().unwrap().resolved_device.as_deref(),
+            Some("gpu")
+        );
+
+        // 3) FEM mode binary export with target_scope exports ONLY active nodes (0..8) and zeroes inactive
+        let mut mode_spec = roi_spec.clone();
+        mode_spec.component = TrajectoryComponent::All;
+        mode_spec.focus_frequency_hz = Some(f_a);
+        mode_spec.extract_mode_3d = true;
+        let (mode_res, active_nodes) =
+            run_trajectory_pipeline_core(&store, &mode_spec, None, true, None).unwrap();
+        let active_nodes = active_nodes.expect("active fem nodes");
+        assert_eq!(active_nodes, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        let mode_vol = &mode_res.mode_volumes_3d.as_ref().unwrap()[0];
+        for inactive_nid in 8..13 {
+            assert!(mode_vol.re[inactive_nid * 3 + 2].abs() < 1.0e-12);
+        }
+        let support = read_fem_mode_support(&store, Some(array_name), None).unwrap();
+        let (fmvp_indices, _) = magnetic_fem_mode_values_for_nodes(
+            support.mesh.as_ref().unwrap(),
+            None,
+            Some(&active_nodes),
+            mode_vol,
+        )
+        .unwrap();
+        assert_eq!(fmvp_indices, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // 4) Fail-closed Carbon #3 rejections!
+        // 4a) Index roi_box on FEM -> 400 fem_index_roi_unsupported
+        let mut bad_idx = roi_spec.clone();
+        bad_idx.roi_box = Some([0, 2, 0, 2]);
+        let err_idx = run_trajectory_pipeline_on_disk(&store, &bad_idx, None).unwrap_err();
+        assert_eq!(err_idx.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_idx.code.as_deref(), Some("fem_index_roi_unsupported"));
+
+        // 4b) Regular-grid z_range on FEM -> 400 fem_regular_grid_option_unsupported
+        let mut bad_z = roi_spec.clone();
+        bad_z.z_range = Some([0, 1]);
+        let err_z = run_trajectory_pipeline_on_disk(&store, &bad_z, None).unwrap_err();
+        assert_eq!(err_z.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_z.code.as_deref(), Some("fem_regular_grid_option_unsupported"));
+
+        // 4c) Regular-grid Dispersion1d on FEM -> 400 fem_operation_unsupported
+        let mut bad_op = roi_spec.clone();
+        bad_op.operation = TrajectoryOperation::Dispersion1d;
+        let err_op = run_trajectory_pipeline_on_disk(&store, &bad_op, None).unwrap_err();
+        assert_eq!(err_op.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_op.code.as_deref(), Some("fem_operation_unsupported"));
+
+        // 4d) Mismatched topology_fingerprint -> 409 topology_fingerprint_mismatch
+        let mut bad_fp = roi_spec.clone();
+        bad_fp.target_scope.as_mut().unwrap().topology_fingerprint = Some("wrong-fp".to_string());
+        let err_fp = run_trajectory_pipeline_on_disk(&store, &bad_fp, None).unwrap_err();
+        assert_eq!(err_fp.status, StatusCode::CONFLICT);
+        assert_eq!(err_fp.code.as_deref(), Some("topology_fingerprint_mismatch"));
+
+        // 4e) Disjoint physical ROI -> 400 empty_target_mask (never expands!)
+        let mut bad_empty = roi_spec.clone();
+        bad_empty.target_scope.as_mut().unwrap().physical_roi_m = Some(PhysicalRoiBoxM {
+            min_m: [100.0e-9, 0.0, 0.0],
+            max_m: [120.0e-9, s, s],
+            coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+            reference_object_id: None,
+        });
+        let err_empty = run_trajectory_pipeline_on_disk(&store, &bad_empty, None).unwrap_err();
+        assert_eq!(err_empty.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_empty.code.as_deref(), Some("empty_target_mask"));
+
+        // 4f) ObjectLocalM without reference object -> 400 coordinate_frame_mismatch
+        let mut bad_frame = roi_spec.clone();
+        bad_frame.target_scope.as_mut().unwrap().physical_roi_m = Some(PhysicalRoiBoxM {
+            min_m: [0.0, 0.0, 0.0],
+            max_m: [5.0e-9, 5.0e-9, 5.0e-9],
+            coordinate_frame: TargetCoordinateFrame::ObjectLocalM,
+            reference_object_id: None,
+        });
+        bad_frame.target_scope.as_mut().unwrap().kind = AnalysisTargetKind::AllRecordedSamples;
+        let err_frame = run_trajectory_pipeline_on_disk(&store, &bad_frame, None).unwrap_err();
+        assert_eq!(err_frame.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_frame.code.as_deref(), Some("coordinate_frame_mismatch"));
+
+        // 4g) Forced GPU on weighted FEM temporal_fft -> 422 gpu_unsupported_for_operation (NEVER silent CPU fallback!)
+        let mut bad_gpu = roi_spec.clone();
+        bad_gpu.compute_device = TrajectoryComputeDevice::Gpu;
+        let err_gpu = run_trajectory_pipeline_on_disk(&store, &bad_gpu, None).unwrap_err();
+        assert_eq!(err_gpu.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err_gpu.code.as_deref(), Some("gpu_unsupported_for_operation"));
+
+        // 4h) Missing fem_mesh.json -> 409 fem_mesh_missing (never expands!)
+        fs::remove_file(stage.join("fem_mesh.json")).unwrap();
+        let err_missing = run_trajectory_pipeline_on_disk(&store, &roi_spec, None).unwrap_err();
+        assert_eq!(err_missing.status, StatusCode::CONFLICT);
+        assert_eq!(err_missing.code.as_deref(), Some("fem_mesh_missing"));
+    }
+
+    #[test]
+    fn stage2_irregular_time_sampling_and_assumed_1ps_provenance() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1) Irregular time_s (>0.1% dt jitter) must fail closed with typed `non_uniform_time_sampling`
+        //    across ALL 4 spectral ops: TemporalFft, Dispersion1d, Dispersion3d, Stft.
+        let jitter_store = tmp.path().join("jitter.zarr");
+        write_zarr_v2_store(
+            &jitter_store,
+            [16, 4, 4, 1, 3],
+            [16, 4, 4, 1, 3],
+            1.0e-12,
+            [5.0e-9, 5.0e-9, 5.0e-9],
+            false,
+            |t, _, _, _| [1.0, 0.0, (0.2 * (t as f64 * 0.4).sin()) as f32],
+        );
+        let jitter_times: Vec<f64> = (0..16)
+            .map(|i| {
+                let base = i as f64 * 1.0e-12;
+                if i % 2 == 1 {
+                    base + 0.15e-12
+                } else {
+                    base
+                }
+            })
+            .collect();
+        fs::create_dir_all(jitter_store.join("time_s")).unwrap();
+        fs::write(
+            jitter_store.join("time_s/.zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [16],
+                "chunks": [16],
+                "dtype": "<f8",
+                "compressor": null,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let t_bytes: Vec<u8> = jitter_times.iter().flat_map(|v| v.to_le_bytes()).collect();
+        fs::write(jitter_store.join("time_s/0"), t_bytes).unwrap();
+
+        for op in [
+            TrajectoryOperation::TemporalFft,
+            TrajectoryOperation::Dispersion1d,
+            TrajectoryOperation::Dispersion3d,
+            TrajectoryOperation::Stft,
+        ] {
+            let mut sp = base_spec(&jitter_store, op);
+            sp.compute_device = TrajectoryComputeDevice::Cpu;
+            let err = run_trajectory_pipeline_on_disk(&jitter_store, &sp, None)
+                .expect_err("non-uniform time_s must fail closed");
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                err.code.as_deref(),
+                Some("non_uniform_time_sampling"),
+                "op {op:?} returned unexpected error code: {:?}",
+                err.code
+            );
+        }
+
+        // Non-monotonic time_s must fail closed with typed `non_monotonic_time_axis`
+        let mut bad_mono = jitter_times.clone();
+        bad_mono[5] = bad_mono[4];
+        let mono_bytes: Vec<u8> = bad_mono.iter().flat_map(|v| v.to_le_bytes()).collect();
+        fs::write(jitter_store.join("time_s/0"), mono_bytes).unwrap();
+        let mut mono_spec = base_spec(&jitter_store, TrajectoryOperation::TemporalFft);
+        mono_spec.compute_device = TrajectoryComputeDevice::Cpu;
+        let mono_err = run_trajectory_pipeline_on_disk(&jitter_store, &mono_spec, None).unwrap_err();
+        assert_eq!(mono_err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(mono_err.code.as_deref(), Some("non_monotonic_time_axis"));
+
+        // 2) Archive with NO time metadata must consistently report `assumed_1ps` in both inspect & run
+        //    and explicitly mark `spectrum_quantity == "magnetization_fft_uncalibrated"`.
+        let assumed_store = tmp.path().join("no_dt_meta.zarr");
+        write_zarr_v2_store(
+            &assumed_store,
+            [32, 4, 4, 1, 3],
+            [32, 4, 4, 1, 3],
+            1.0e-12,
+            [5.0e-9, 5.0e-9, 5.0e-9],
+            false,
+            |t, _, _, _| [1.0, 0.0, (0.2 * (2.0 * PI * 0.125 * t as f64).cos()) as f32],
+        );
+        // Strip dt_s from root .zattrs so no physical time scale is declared
+        fs::write(
+            assumed_store.join(".zattrs"),
+            serde_json::to_vec(&json!({"cell_size_m": [5.0e-9, 5.0e-9, 5.0e-9]})).unwrap(),
+        )
+        .unwrap();
+
+        let insp = inspect_trajectory_on_disk(&assumed_store, Some("m_t")).unwrap();
+        assert_eq!(insp.time_sampling_method.as_deref(), Some("assumed_1ps"));
+        let mut run_spec = base_spec(&assumed_store, TrajectoryOperation::TemporalFft);
+        run_spec.compute_device = TrajectoryComputeDevice::Cpu;
+        let res = run_trajectory_pipeline_on_disk(&assumed_store, &run_spec, None).unwrap();
+        assert_eq!(res.time_sampling_method.as_deref(), Some("assumed_1ps"));
+        assert_eq!(
+            res.spectrum_quantity.as_deref(),
+            Some("magnetization_fft_uncalibrated")
+        );
+    }
+
+    #[test]
+    fn stage2_target_scope_dispersion_coherent_oblique_and_fem_stft_parity() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("two_layer_stage2.zarr");
+        write_two_layer_fdm_fixture(&store, SpatialAxisOrder::MmppTZYXC);
+
+        let scope_a = AnalysisTargetScope {
+            kind: AnalysisTargetKind::Ferromagnet,
+            object_id: Some("obj_a".to_string()),
+            region_id: None,
+            layer_id: None,
+            physical_roi_m: None,
+            coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+            topology_fingerprint: None,
+            weight_rule: TargetWeightRule::Auto,
+            custom_indices: None,
+        };
+
+        // 1) CoherentMagnetization Dispersion1d (0 deg AND oblique 45 deg) + Dispersion3d isolate Layer A
+        for (op, angle_deg) in [
+            (TrajectoryOperation::Dispersion1d, Some(0.0)),
+            (TrajectoryOperation::Dispersion1d, Some(45.0)),
+            (TrajectoryOperation::Dispersion3d, None),
+        ] {
+            let mut sp = base_spec(&store, op);
+            sp.window = TrajectoryWindow::Rect;
+            sp.zero_pad_factor = 1;
+            sp.component = TrajectoryComponent::Mz;
+            sp.orth_avg_mode = TrajectoryOrthAvgMode::CoherentMagnetization;
+            sp.axis_angle_deg = angle_deg;
+            sp.compute_device = TrajectoryComputeDevice::Cpu;
+            sp.target_scope = Some(scope_a.clone());
+            let r = run_trajectory_pipeline_on_disk(&store, &sp, None).unwrap();
+            assert!(
+                r.psd[4] > 0.0 && r.psd[8] < r.psd[4] * 1.0e-10,
+                "coherent op {op:?} (angle={angle_deg:?}) leaked Layer B: p4={} p8={}",
+                r.psd[4],
+                r.psd[8]
+            );
+            assert!(
+                r.psd[16] < r.psd[4] * 1.0e-10,
+                "coherent op {op:?} leaked air column: p16={}",
+                r.psd[16]
+            );
+        }
+
+        // 2) FEM physical ROI STFT isolates Region A and rejects foreign Region B + air
+        let fem_store = tmp.path().join("fem_stft.zarr");
+        let stage = fem_store.join("stages/stage_0001_ringdown");
+        let nt = 64usize;
+        let dt_s = 2.0e-12;
+        let f_a = 2.0 / (32.0 * dt_s); // bin 2 on seg_len=32
+        let f_b = 6.0 / (32.0 * dt_s); // bin 6 on seg_len=32
+        let s = 10.0e-9;
+        let nodes = vec![
+            [0., 0., 0.], [s, 0., 0.], [0., s, 0.], [0., 0., s], // Tet A (marker 1)
+            [2. * s, 0., 0.], [3. * s, 0., 0.], [2. * s, s, 0.], [2. * s, 0., s], // Tet B (marker 2)
+        ];
+        let payload = fullmag_runner::FemMeshPayload {
+            quadratic_geometry: None,
+            mesh_name: "stft_fem".into(),
+            mesh_id: "stft_fem:test".into(),
+            nodes,
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3], [4, 5, 6, 7]]),
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            element_markers: vec![1, 2],
+            boundary_markers: vec![],
+            periodic_boundary_pairs: vec![],
+            periodic_node_pairs: vec![],
+            object_segments: vec![],
+            mesh_parts: vec![],
+            domain_mesh_mode: None,
+            domain_frame: None,
+            generation_id: None,
+            per_domain_quality: Default::default(),
+            build_report: None,
+        };
+        fs::create_dir_all(stage.join("fields/m")).unwrap();
+        fs::write(fem_store.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        fs::write(stage.join("fem_mesh.json"), serde_json::to_vec(&payload).unwrap()).unwrap();
+        fs::write(
+            stage.join("fields/m/.zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [nt, 8 * 3],
+                "chunks": [nt, 8 * 3],
+                "dtype": "<f8",
+                "compressor": null,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            stage.join("fields/m/.zattrs"),
+            serde_json::to_vec(&json!({
+                "quantity": "m",
+                "dt_s": dt_s,
+                "storage_layout": "soa_component_major",
+                "provenance": {"execution_engine": "fem_native_cpu"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut frames = Vec::with_capacity(nt * 8 * 3);
+        for it in 0..nt {
+            let ts = it as f64 * dt_s;
+            frames.extend([1.0f64; 8]);
+            frames.extend([0.0f64; 8]);
+            frames.extend((0..8).map(|n| {
+                if n < 4 {
+                    0.25 * (2.0 * PI * f_a * ts).cos()
+                } else {
+                    0.8 * (2.0 * PI * f_b * ts).cos()
+                }
+            }));
+        }
+        fs::write(
+            stage.join("fields/m/0.0"),
+            frames.into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let mut stft_spec = base_spec(&fem_store, TrajectoryOperation::Stft);
+        stft_spec.array_name = Some("stages/stage_0001_ringdown/fields/m".to_string());
+        stft_spec.window = TrajectoryWindow::Rect;
+        stft_spec.zero_pad_factor = 1;
+        stft_spec.stft_window_samples = Some(32);
+        stft_spec.stft_hop_samples = Some(16);
+        stft_spec.compute_device = TrajectoryComputeDevice::Cpu;
+        stft_spec.target_scope = Some(AnalysisTargetScope {
+            kind: AnalysisTargetKind::EntireMagneticDomain,
+            object_id: None,
+            region_id: None,
+            layer_id: None,
+            physical_roi_m: Some(PhysicalRoiBoxM {
+                min_m: [0.0, 0.0, 0.0],
+                max_m: [1.5 * s, s, s],
+                coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+                reference_object_id: None,
+            }),
+            coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+            topology_fingerprint: None,
+            weight_rule: TargetWeightRule::FemP1LumpedVolumeClipped,
+            custom_indices: None,
+        });
+        let stft_res = run_trajectory_pipeline_on_disk(&fem_store, &stft_spec, None).unwrap();
+        assert!(
+            stft_res.psd[2] > 0.0 && stft_res.psd[6] < stft_res.psd[2] * 1.0e-12,
+            "FEM physical ROI STFT leaked Tet B: p2={} p6={}",
+            stft_res.psd[2],
+            stft_res.psd[6]
+        );
+        assert_eq!(
+            stft_res.resolved_target.as_ref().unwrap().active_sample_count,
+            4
+        );
+    }
+
+    #[test]
+    fn zarr_inspect_and_fft_skips_integer_domain_and_step_auxiliary_arrays() {
+        use std::io::Write as _;
+
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("with_domains_and_step.zarr");
+        write_two_layer_fdm_fixture(&store, SpatialAxisOrder::MmppTZYXC);
+
+        // Add an integer `<u8` auxiliary `step` array alongside `<u4` domains/region_membership & `|u1` domains/active_mask
+        let step_dir = store.join("step");
+        fs::create_dir_all(&step_dir).unwrap();
+        fs::write(
+            step_dir.join(".zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [128],
+                "chunks": [128],
+                "dtype": "<u8",
+                "compressor": null,
+                "fill_value": 0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            step_dir.join("0"),
+            (0u64..128u64)
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+
+        // 1) Directory Zarr store inspects cleanly, exposes target_catalog, and hides domains/* & step from float arrays
+        let dir_insp = inspect_trajectory_on_disk(&store, Some("m_t")).unwrap();
+        assert!(dir_insp.target_catalog.is_some());
+        assert!(
+            !dir_insp
+                .arrays
+                .iter()
+                .any(|a| a.name.contains("domains") || a.name == "step"),
+            "auxiliary integer/domain arrays must not appear in trajectory float array list: {:?}",
+            dir_insp.arrays.iter().map(|a| &a.name).collect::<Vec<_>>()
+        );
+        let mut fft_spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+        fft_spec.array_name = Some("m_t".to_string());
+        fft_spec.window = TrajectoryWindow::Rect;
+        fft_spec.zero_pad_factor = 1;
+        fft_spec.component = TrajectoryComponent::Mz;
+        fft_spec.compute_device = TrajectoryComputeDevice::Cpu;
+        fft_spec.target_scope = Some(AnalysisTargetScope {
+            kind: AnalysisTargetKind::Ferromagnet,
+            object_id: Some("obj_a".to_string()),
+            region_id: None,
+            layer_id: None,
+            physical_roi_m: None,
+            coordinate_frame: TargetCoordinateFrame::WorldCartesianM,
+            topology_fingerprint: None,
+            weight_rule: TargetWeightRule::Auto,
+            custom_indices: None,
+        });
+        let dir_fft = run_trajectory_pipeline_on_disk(&store, &fft_spec, None).unwrap();
+        assert!(dir_fft.psd[4] > 0.0 && dir_fft.psd[8] < dir_fft.psd[4] * 1.0e-12);
+
+        // 2) Same store archived as `.zarr.zip` inspects & runs FFT cleanly with target_scope intact
+        let zip_path = tmp.path().join("with_domains_and_step.zarr.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zip_writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            fn pack_dir(
+                base: &Path,
+                cur: &Path,
+                writer: &mut zip::ZipWriter<fs::File>,
+                opts: zip::write::SimpleFileOptions,
+            ) {
+                for entry in fs::read_dir(cur).unwrap().flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        pack_dir(base, &p, writer, opts);
+                    } else if p.is_file() {
+                        let rel = p
+                            .strip_prefix(base)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        writer.start_file(rel, opts).unwrap();
+                        writer.write_all(&fs::read(&p).unwrap()).unwrap();
+                    }
+                }
+            }
+            pack_dir(&store, &store, &mut zip_writer, opts);
+            zip_writer.finish().unwrap();
+        }
+        let zip_insp = inspect_trajectory_on_disk(&zip_path, Some("m_t")).unwrap();
+        assert!(zip_insp.target_catalog.is_some());
+        assert!(!zip_insp
+            .arrays
+            .iter()
+            .any(|a| a.name.contains("domains") || a.name == "step"));
+        let mut zip_fft_spec = fft_spec.clone();
+        zip_fft_spec.path = zip_path.display().to_string();
+        let zip_fft = run_trajectory_pipeline_on_disk(&zip_path, &zip_fft_spec, None).unwrap();
+        assert!(zip_fft.psd[4] > 0.0 && zip_fft.psd[8] < zip_fft.psd[4] * 1.0e-12);
+
+        // 3) Store containing ONLY an unsupported integer dtype still fails closed with unsupported dtype error
+        let only_int = tmp.path().join("only_int.zarr");
+        fs::create_dir_all(only_int.join("m")).unwrap();
+        fs::write(only_int.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        fs::write(
+            only_int.join("m/.zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [4],
+                "chunks": [4],
+                "dtype": "<u4",
+                "compressor": null,
+                "fill_value": 0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = inspect_trajectory_on_disk(&only_int, None).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(
+            err.message.contains("unsupported Zarr dtype"),
+            "unexpected error: {}",
+            err.message
         );
     }
 }

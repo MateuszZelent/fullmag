@@ -1359,6 +1359,7 @@ export class MagneticTexturesModuleStore {
       this.applyManifest(manifest, samples, events, operation, metadata);
       this.patchState({reportResults:[...this.snapshot.reportResults.filter(r=>r.id !== resultId),
         {id:resultId,operation,complete:manifest.completeness?.is_complete !== false,
+         resultCacheKey: manifest.cache_key, datasetRevision: manifest.dataset_revision,
          populationWindow:readPopulationWindow(manifest.summary.population_window_drift),
          modeIds:manifest.mode_classification?.modes.map(m=>m.mode_id) ?? []}],
         reportConfig:{...this.snapshot.reportConfig,resultId}});
@@ -1767,7 +1768,10 @@ export class MagneticTexturesModuleStore {
       this.patchReportConfig({exporting:false, exportError:error instanceof Error ? error.message : "Export unavailable."});
       throw error;
     }
+    const selected = this.snapshot.reportResults.find(result => result.id === cfg.resultId);
     const request: TopologicalPptxExportRequestV2 = {
+      expected_result_cache_key: selected?.resultCacheKey,
+      expected_dataset_revision: selected?.datasetRevision,
       result_id:cfg.resultId,
       output_filename: cfg.outputFilename,
       theme: cfg.theme,
@@ -1775,7 +1779,7 @@ export class MagneticTexturesModuleStore {
       include_sections: cfg.includeSections,
       comparison_result_ids: compared,
       selected_mode_ids: this.snapshot.selectedModeId &&
-        this.snapshot.reportResults.find(r=>r.id === cfg.resultId)?.modeIds.includes(this.snapshot.selectedModeId)
+        selected?.modeIds.includes(this.snapshot.selectedModeId)
         ? [this.snapshot.selectedModeId] : [],
       ui_capture_attachments: cfg.attachUiCapture && uiCaptures ? uiCaptures : [],
     };
@@ -1785,6 +1789,12 @@ export class MagneticTexturesModuleStore {
       if (api) {
         const receipt = await api.analysis.reports.exportPptx(request, {sessionScopeKey:sessionScopeKey!});
         if (generation !== this.generation) throw new Error("The report session changed during export.");
+        const bound = receipt.provenance_binding;
+        if ((bound && bound.result_id !== cfg.resultId) ||
+            (selected?.resultCacheKey != null && bound?.result_cache_key !== selected.resultCacheKey) ||
+            (selected?.datasetRevision != null && bound?.dataset_revision !== selected.datasetRevision)) {
+          throw new Error("The report receipt does not match the selected result and dataset revision.");
+        }
         this.patchReportConfig({
           exporting: false,
           lastReceipt: receipt,

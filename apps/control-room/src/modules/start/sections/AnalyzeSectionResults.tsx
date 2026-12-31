@@ -355,7 +355,7 @@ function ResultsBench({ live, partial, recentResults, onOpen, onPickSource, thum
         type="button"
         variant="primary"
       >
-        <ArrowUpRight aria-hidden="true" data-icon="inline-start" size={16} />Open result
+        <ArrowUpRight aria-hidden="true" data-icon="inline-start" size={16} />Open in Analyze
       </Button>
     </div>
   );

@@ -316,6 +316,19 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
     title = str(spec.get("title") or "Magnetic Textures")
     source = manifest.get("source") or {}
     provenance = manifest.get("provenance") or {}
+    expected_binding = {
+        "result_id": manifest.get("result_id"),
+        "result_cache_key": manifest.get("cache_key"),
+        **{key: source.get(key) for key in ("source_id", "run_id", "stage_id", "dataset_revision")},
+        **{key: provenance.get(key) for key in (
+            "requested_execution", "resolved_execution",
+            "requested_analysis_device", "resolved_analysis_device")},
+    }
+    binding = spec.get("provenance_binding")
+    if binding is not None:
+        if not isinstance(binding, Mapping) or any(
+                binding.get(key) != value for key, value in expected_binding.items()):
+            raise ValueError("Report provenance does not match the measured result")
     warnings = list(manifest.get("warnings") or spec.get("warnings") or [])
     slides: list[ppt._SlideSpec] = []
     media: dict[str, bytes] = {}
@@ -332,10 +345,15 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
         page.notes_provenance = {
             "result_id": identity, "source": source, "operation": manifest.get("operation", summary.get("operation")),
             "cache_key": manifest.get("cache_key"), "algorithm_version": manifest.get("algorithm_version"),
+            **{key: value for key, value in expected_binding.items() if key != "result_id"},
             "provenance": provenance, "python_script": provenance.get("python_script"),
             "source_execution_provenance": summary.get("source_execution_provenance")
                 or provenance.get("source_execution_provenance"),
-            "comparison_sources": [{"result_id": m["result_id"], "source": m["source"]} for m in comparands],
+            "comparison_sources": [
+                {"result_id": m["result_id"], "cache_key": m.get("cache_key"),
+                 "source": m["source"], "provenance": m.get("provenance")}
+                for m in comparands
+            ],
             "comparison_sampling": [
                 {"result_id": m["result_id"], "settings_sha256": p["settings_sha256"],
                  "tracks": {k: p["tracks"][k] for k in ("original_count", "sampling")},

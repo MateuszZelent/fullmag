@@ -863,19 +863,39 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{missing}");
     assert!(!workspace_dir.join("no-result.pptx").exists());
 
+    // Legacy files contain one core per frame. Interleaved cores at the same
+    // time must fail rather than be interpreted as one trajectory.
+    let interleaved = workspace_dir.join("interleaved.json");
+    fs::write(&interleaved, serde_json::json!({
+        "schema": "fullmag.skyrmion.v1", "source": "legacy", "layer": 0,
+        "time_kind": "physical_s",
+        "samples": [
+            {"track_id": "a", "time_s": 0.0, "x_m": 50e-9, "y_m": 20e-9, "q": -1.0, "status": "ok"},
+            {"track_id": "b", "time_s": 0.0, "x_m": 90e-9, "y_m": 20e-9, "q": -1.0, "status": "ok"}
+        ]
+    }).to_string()).unwrap();
+    let (status, _, submitted_interleaved) = send_json(
+        &app, "POST", "/v2/analysis/textures/jobs",
+        Some(serde_json::json!({"operation": "track",
+            "source": {"kind": "artifact_path", "path": interleaved.display().to_string()}})),
+    ).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{submitted_interleaved}");
+    let failed = wait_for_terminal_job(&app, submitted_interleaved["job_id"].as_str().unwrap()).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(failed["result_id"].is_null());
+
     let source = workspace_dir.join("trajectory.json");
     fs::write(
         &source,
         serde_json::json!({
-            "schema_version": "fullmag.skyrmion.v1",
+            "schema": "fullmag.skyrmion.v1", "source": "trajectory", "layer": 0,
+            "time_kind": "physical_s",
             "samples": [
-                {"time_s": 0.0, "x_m": 50e-9, "y_m": 20e-9, "q": -1.0},
-                {"time_s": 1.0e-9, "x_m": 60e-9, "y_m": 22e-9, "q": -1.0},
+                {"time_s": 0.0, "x_m": 50e-9, "y_m": 20e-9, "q": -1.0, "status": "ok"},
+                {"time_s": 1.0e-9, "x_m": 60e-9, "y_m": 22e-9, "q": -1.0, "status": "ok"}
             ]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }).to_string(),
+    ).unwrap();
     let (status, _, submitted) = send_json(
         &app,
         "POST",
@@ -888,13 +908,40 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
     let measurement = wait_for_terminal_job(&app, submitted["job_id"].as_str().unwrap()).await;
     assert_eq!(measurement["status"], "completed", "{measurement}");
 
+    let result_id = measurement["result_id"].as_str().unwrap();
+    let (status, _, manifest) = send_json(
+        &app, "GET", &format!("/v2/analysis/textures/results/{result_id}"), None,
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{manifest}");
+    let cache_key = manifest["cache_key"].as_str().unwrap();
+    let revision = manifest["source"]["dataset_revision"].as_str().unwrap();
+    for field in ["expected_result_cache_key", "expected_dataset_revision"] {
+        let mut request = serde_json::json!({
+            "result_id": result_id, "output_filename": "stale.pptx",
+            "output_dir": workspace_dir.display().to_string()
+        });
+        request[field] = serde_json::json!("stale");
+        let (status, _, error) = send_json(&app, "POST", "/v2/analysis/reports/pptx", Some(request)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "pptx_revision_conflict");
+    }
+    let (status, _, source_only) = send_json(
+        &app, "POST", "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({"source": {"kind": "artifact_path", "path": source.display().to_string()},
+            "output_filename": "source-only.pptx", "output_dir": workspace_dir.display().to_string()})),
+    ).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{source_only}");
+    assert!(!workspace_dir.join("source-only.pptx").exists());
+
     // 3. Valid PPTX export succeeds atomically and verifies ZIP/OOXML
     let (status, _, receipt) = send_json(
         &app,
         "POST",
         "/v2/analysis/reports/pptx",
         Some(serde_json::json!({
-            "result_id": measurement["result_id"],
+            "result_id": result_id,
+            "expected_result_cache_key": cache_key,
+            "expected_dataset_revision": revision,
             "output_filename": "skyrmion_modes_report.pptx",
             "output_dir": workspace_dir.display().to_string(),
             "theme": "publication_light",
@@ -914,6 +961,12 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
         "fullmag.topological_report_pptx.v1"
     );
     assert_eq!(receipt["verified_zip_integrity"], true);
+    assert_eq!(receipt["provenance_binding"]["result_id"], result_id);
+    assert_eq!(receipt["provenance_binding"]["result_cache_key"], cache_key);
+    assert_eq!(receipt["provenance_binding"]["source_id"], manifest["source"]["source_id"]);
+    assert_eq!(receipt["provenance_binding"]["dataset_revision"], revision);
+    assert_eq!(receipt["provenance_binding"]["requested_execution"], manifest["provenance"]["requested_execution"]);
+    assert_eq!(receipt["provenance_binding"]["resolved_execution"], manifest["provenance"]["resolved_execution"]);
     assert!(receipt["slide_count"].as_u64().unwrap() >= 4);
     assert_eq!(receipt["plot_provenance_summary"]["data_render_count"], 1);
     assert_eq!(receipt["plot_provenance_summary"]["ui_capture_count"], 1);
@@ -967,6 +1020,15 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
         .unwrap();
     assert_eq!(&dl_bytes[0..4], b"PK\x03\x04");
     assert_eq!(sha256_hex_bytes(&dl_bytes), expected_pptx_sha);
+    {
+        use std::io::Read as _;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&dl_bytes)).unwrap();
+        let mut notes = String::new();
+        archive.by_name("ppt/notesSlides/notesSlide1.xml").unwrap().read_to_string(&mut notes).unwrap();
+        assert!(notes.contains(cache_key) && notes.contains(revision));
+        assert!(notes.contains("requested_execution") && notes.contains("resolved_execution"));
+        assert!(notes.contains("requested_analysis_device") && notes.contains("resolved_analysis_device"));
+    }
 
     // A report receipt and its source stay owned by the original epoch.
     {

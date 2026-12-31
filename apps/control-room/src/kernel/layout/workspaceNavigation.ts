@@ -16,6 +16,11 @@ export interface ExplorerLocation {
 export interface WorkspacePanels {
   readonly drawer?: string | null;
   readonly plugin?: string | null;
+  readonly analysisInstance?: string | null;
+  readonly analysisSource?: string | null;
+  readonly analysisModel?: string | null;
+  readonly analysisView?: string | null;
+  readonly analysisRev?: string | null;
   readonly tool?: string | null;
   readonly surface?: string | null;
   readonly analysisSplit?: string | null;
@@ -122,10 +127,23 @@ class WorkspaceNavigation {
 
   publishPanels(panels: WorkspacePanels, correction = false) {
     const current = this.state.panels;
-    if (this.state.restore || (current.drawer === panels.drawer && current.plugin === panels.plugin &&
-      current.tool === panels.tool && current.surface === panels.surface &&
-      current.analysisSplit === panels.analysisSplit && current.chart === panels.chart &&
-      current.pane === panels.pane)) return;
+    if (
+      this.state.restore ||
+      (current.drawer === panels.drawer &&
+        current.plugin === panels.plugin &&
+        current.analysisInstance === panels.analysisInstance &&
+        current.analysisSource === panels.analysisSource &&
+        current.analysisModel === panels.analysisModel &&
+        current.analysisView === panels.analysisView &&
+        current.analysisRev === panels.analysisRev &&
+        current.tool === panels.tool &&
+        current.surface === panels.surface &&
+        current.analysisSplit === panels.analysisSplit &&
+        current.chart === panels.chart &&
+        current.pane === panels.pane)
+    ) {
+      return;
+    }
     this.update({
       panels: { ...panels, chartInspector: current.chartInspector },
       correctionId: this.state.correctionId + Number(correction),

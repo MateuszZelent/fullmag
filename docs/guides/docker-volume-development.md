@@ -1543,6 +1543,14 @@ commita i zgodnego pakietu. Polecenie
 `just docker-dev-control-checks <source> fdm-cuda-single-layer`
 zapisuje tożsamość pakietu, urządzenia i wyniki w wolumenie grupy.
 
+Polecenie `just docker-dev-control-checks <source> analyze-model-contracts`
+sprawdza modele analityczne w Rust, buduje rozszerzenie PyO3 w prywatnym katalogu
+testów backendu i porównuje jego wyniki z odpowiedziami działającego API v2.
+Wymaga czystego commita i zgodnego pakietu przed testami i po nich.
+Pominięcie testu Pythona przerywa weryfikację. Wynik dotyczy modeli
+analitycznych. Wykonanie solverów FDM i FEM oraz kontrola widoków w przeglądarce
+mają oddzielne testy.
+
 Zakres `just docker-dev-control-checks <source> static-field-probes` sprawdza
 odczyty w zadanym stanie bez kroku integratora. Weryfikuje tożsamość bibliotek
 FDM i FEM oraz modułu `_fullmag_core.so`. Dla sześcianu 2×2×2 uruchamia

@@ -139,7 +139,9 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     const analytical = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="Toggle analytical model"]')!;
     const peaks = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="Toggle discrete eigenmode peaks"]')!;
     const heatmap = Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "Heatmap")!;
-    expect(analytical.getAttribute("aria-checked")).toBe("true");
+    expect(analytical.getAttribute("aria-checked")).toBe("false");
+    act(() => analytical.click());
+    expect(contextStore.get().analyticOverlayEnabled).toBe(true);
     act(() => analytical.click());
     expect(contextStore.get().analyticOverlayEnabled).toBe(false);
     expect(dispersionModuleStore.get().fourierShowHeatmap).toBe(true);

@@ -272,10 +272,33 @@ export type PlanarFieldProbeResource =
 export type PlanarFieldProfileResource =
   components["schemas"]["PlanarFieldProfileResource"];
 export type PostprocessingDataRef = components["schemas"]["PostprocessingDataRef"];
+export type AnalysisInputRef = components["schemas"]["AnalysisInputRef"];
+export type AnalyticalReferencePresentationDto =
+  components["schemas"]["AnalyticalReferencePresentation"];
+export type AnalyticalReferenceBindingDto =
+  components["schemas"]["AnalyticalReferenceBinding"];
 export type PostprocessingDefinition = components["schemas"]["PostprocessingDefinition"];
 export type AnalyticReferenceModelCollectionResource =
   components["schemas"]["AnalyticReferenceModelCollectionResource"];
 export type AnalyticReferenceModelResource = components["schemas"]["AnalyticReferenceModelResource"];
+export type AnalyticalModelLibraryResource =
+  components["schemas"]["AnalyticalModelLibraryResource"];
+export type UserAnalyticalModelWriteRequest =
+  components["schemas"]["UserAnalyticalModelWriteRequest"];
+export type UserAnalyticalModelMutationResource =
+  components["schemas"]["UserAnalyticalModelMutationResource"];
+export type AnalyticalModelLibraryUpdateRequest =
+  components["schemas"]["AnalyticalModelLibraryUpdateRequest"];
+export type AnalyticalModelLibraryDeleteRequest =
+  components["schemas"]["AnalyticalModelLibraryDeleteRequest"];
+export type AnalyticalModelLibraryDeleteResource =
+  components["schemas"]["AnalyticalModelLibraryDeleteResource"];
+export type AnalyticalModelEvaluateRequest = components["schemas"]["EvaluateRequest"];
+export type AnalyticalModelEvaluateResult = components["schemas"]["EvaluateResult"];
+export type AnalyticalModelFitRequest = components["schemas"]["FitRequest"];
+export type AnalyticalModelFitResult = components["schemas"]["FitResult"];
+export type AnalyticalModelValidateRequest = components["schemas"]["ValidateRequest"];
+export type AnalyticalModelValidateResult = components["schemas"]["ValidateResult"];
 export type PostprocessingDefinitionCollectionResource =
   components["schemas"]["PostprocessingDefinitionCollectionResource"];
 export type PostprocessingDefinitionCreateRequest =
@@ -2971,6 +2994,8 @@ export interface TextureResultManifestResourceV2 {
   readonly sourceIdentity?: TextureSourceIdentityV2;
   readonly summary: Readonly<Record<string, unknown>>;
   readonly completeness?: Readonly<Record<string, unknown>>;
+  readonly cache_key?: string | null;
+  readonly dataset_revision?: string | null;
   readonly schema_version: "fullmag.magnetic_textures.v1";
   readonly result_id: string;
   readonly revision: string;
@@ -3052,6 +3077,8 @@ export interface PptxUiCaptureAttachmentV2 {
 }
 
 export interface TopologicalPptxExportRequestV2 {
+  readonly expected_result_cache_key?: string | null;
+  readonly expected_dataset_revision?: string | null;
   readonly result_id?: string | null;
   readonly source?: TextureJobSourceSpecV2 | null;
   readonly run_id?: string | null;
@@ -3069,6 +3096,7 @@ export interface TopologicalPptxExportRequestV2 {
 }
 
 export interface TopologicalPptxExportReceiptV2 {
+  readonly provenance_binding?: components["schemas"]["TopologicalPptxProvenanceBindingV2"] | null;
   readonly schema_version: "fullmag.topological_report_pptx.v1";
   readonly report_id: string;
   readonly download_path?: string;

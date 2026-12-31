@@ -391,7 +391,7 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
       void openAnalyzeForSource(
         {
           source: activeSource,
-          moduleId: "analysis.postprocess",
+          moduleId: "analysis.fft-spectrum",
           focus: { frequencyHz: fit.fResHz },
         },
         kernel?.layout ? { layout: kernel.layout } : undefined,

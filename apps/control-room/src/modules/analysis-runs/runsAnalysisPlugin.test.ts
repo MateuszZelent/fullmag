@@ -333,14 +333,14 @@ describe("analysis-runs pure model & shelf orchestration", () => {
       expect(folderOutcome.source.sweepParameter?.unit).toBe("mT");
     }
 
-    // Standalone .zarr/.h5 selection -> opens standalone-file directly into analysis.postprocess
+    // Standalone .zarr/.h5 selection -> opens standalone-file directly into modular analysis.fft-spectrum
     const fileOutcome = await resolveDirectoryDialogSelection({
       mode: "file",
       targetPath: "/data/sweeps/bias/H_010mT.zarr",
       entry: { name: "H_010mT.zarr", path: "/data/sweeps/bias/H_010mT.zarr", kind: "zarr", readable: true },
     });
     expect(fileOutcome.source.kind).toBe("standalone-file");
-    expect(fileOutcome.moduleId).toBe("analysis.postprocess");
+    expect(fileOutcome.moduleId).toBe("analysis.fft-spectrum");
 
     // Build folder-batch source directly from scan
     const directBatch = buildFolderBatchSourceFromScan(scanResponse);

@@ -24,7 +24,7 @@ MAX_VERIFICATION_ATTEMPTS = 256
 FRONTEND_ACTIVE = "verification/frontend-active.json"
 FRONTEND_HISTORY_SCOPES = (
     "frontend-woodpile", "frontend-stl", "frontend-bdmm", "frontend-materials",
-    "frontend-materials-full", "frontend-microlab-profile", "frontend-magnetic-textures",
+    "frontend-materials-full", "frontend-microlab-profile", "frontend-magnetic-textures", "frontend-analyze",
 )
 
 # Explicit finite set, including preview and recovery branches. The source
@@ -202,7 +202,7 @@ scripts/verify_spin_transport_authoring_parameter_parity.py scripts/ci/run_fem_p
 scripts/ci/run_quadratic_response.py scripts/run_mtj_qualification.py
 scripts/fullmag_storage.py
 scripts/docker_claimed_runtime_checks.py scripts/docker_authoring_contract_checks.py
-scripts/docker_qa_target.py
+scripts/docker_qa_target.py scripts/check_analyze_models.py
 scripts/export_fem_gpu_runtime.sh scripts/windows/run_fullmag_docker.ps1 scripts/make_storage_shell.sh
 scripts/verify_accepted_fem_preparation_runtime.py scripts/just_storage_shell.sh
 scripts/verify_project_active_run_runtime.py scripts/windows/run_fullmag.ps1
