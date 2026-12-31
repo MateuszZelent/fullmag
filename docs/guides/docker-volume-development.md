@@ -686,6 +686,14 @@ domyślnie wykonuje preview; jawne `--apply` zatwierdza wyłącznie
 `failed-confirmed` pod blokadą i CAS. Receipty zachowują nieznany status wyjścia
 producenta, a dalszy start lub odtworzenie usług przechodzi własne bramki.
 
+W Podmanie po restarcie hosta kod 0 przy zerowym `FinishedAt` może oznaczać
+utratę informacji o zakończeniu. Dla `starting-services` kontroler wymaga wtedy
+tego samego magazynu i uprawnień, zmienionej sesji, obu startów sprzed bieżącego
+rozruchu, zgodnej rezerwacji i braku pierwotnego kontenera pomocniczego.
+Sprawdza też log rozpoczęcia kompilacji, pustą sesję oraz brak publikacji i API.
+Zapisuje nieznane kody wyjścia. Po zmianie dowodu między podglądem i zatwierdzeniem
+operacja zostaje zablokowana. Nie usuwaj ręcznie blokady ani rezerwacji.
+
 Jeżeli kompilacja zakończyła się poprawnie, ale proces uruchamiający został
 przerwany, backend może zakończyć się kodem 2 podczas oczekiwania na dopuszczenie
 katalogu sesji Linux. Dla tej sytuacji kontroler sprawdza, czy nadal działa
