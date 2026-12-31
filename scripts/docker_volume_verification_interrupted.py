@@ -131,7 +131,7 @@ def _read_regular(path):
             raise RuntimeError("Linked control parent")
     if not os.path.lexists(path):
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     descriptor = os.open(path, flags)
     try:
         before = os.fstat(descriptor)

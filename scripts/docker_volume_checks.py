@@ -41,7 +41,7 @@ STORAGE_CHECKS = {
     ),
     'storage-p3': (
         'test_docker_disk_budget', 'test_podman_admission', 'test_podman_storage_watch',
-        'test_docker_dev_group_budget',
+        'test_podman_verification_settlement', 'test_docker_dev_group_budget',
         'test_backend_auto_maintenance', 'test_backend_package_backup_retirement',
         'test_docker_worktree_images', 'test_docker_volume_cache_maintenance',
     ),
