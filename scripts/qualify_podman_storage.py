@@ -39,6 +39,17 @@ def compiler_overlap(rows):
     return duration
 
 
+def verify_compiler_pair(old, new, first, previous, again):
+    """Different images can ship the same rustc. Check the actual image transition separately."""
+    require(old != new and first["image"] == new and previous["image"] == old
+            and all(row["hit"] is False and isinstance(row.get("compiler"), str)
+                    and row["compiler"].startswith("rustc ") for row in (first, previous))
+            and all(first[k] == previous[k] for k in ("commit", "runtime"))
+            and all(first[k] != previous[k] for k in ("key", "sha256"))
+            and again == dict(first, hit=True, compiler=None),
+            "image comparison needs two cold compiles of identical sources and a warm restore")
+
+
 def verify_reader_pair(old, new, previous, current):
     modules = [row.get("module") for row in (previous, current)]
     require(old != new and all(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
@@ -454,6 +465,19 @@ class Fixture:
             self.verify(i)
             self.ping(i)
         self.report["T04"] = self.probe(1, "compile-keys", self.image, self.old)
+        # The key matrix above varies fields synthetically. Cross an actual
+        # image boundary as well and authenticate the container before and after each exec.
+        self.start(3, self.old)
+        pair = {}
+        for i, leg in ((1, "current"), (3, "previous"), (1, "repeat")):
+            self.verify(i)
+            pair[leg] = self.probe(i, "image-compiler", self.members[i]["image"], leg)
+            self.verify(i)
+        verify_compiler_pair(self.old, self.image, pair["current"], pair["previous"], pair["repeat"])
+        self.report["T04_images"] = dict(legs=pair, previous=dict(self.members[3]),
+                                         rustc_version_changed=pair["current"]["compiler"] != pair["previous"]["compiler"],
+                                         cuda_compile=False, fullmag_reuse="NOT VERIFIED")
+        self.stop(3)
         for i in (1, 2):
             self.verify(i)
             self.ping(i)

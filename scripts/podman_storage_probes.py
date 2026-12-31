@@ -586,7 +586,7 @@ def _check_fixture_identity(work, inputs, label, expected, native):
     with shared.Store(pool).claim(inputs, timeout=120) as entry:
         cached = entry.lookup_exact()
         if cached is None:
-            data, _ = _compile_fixture(work / ("build-" + label), stamp, native=native)
+            data, compiled = _compile_fixture(work / ("build-" + label), stamp, native=native)
             root = pool / "groups" / hashlib.sha256(label.encode()).hexdigest()
             receipt = payload(root, data)
             receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
@@ -597,7 +597,43 @@ def _check_fixture_identity(work, inputs, label, expected, native):
         entry.restore(result, entry.lookup_exact())
         worker = result / "bin/worker"
         require(_binary_origin(worker) == stamp, "restored version or build identity is stale")
-        return dict(hit=cached is not None, sha256=hashlib.sha256(worker.read_bytes()).hexdigest())
+        report = dict(hit=cached is not None, sha256=hashlib.sha256(worker.read_bytes()).hexdigest())
+        if label.startswith("paired-"):
+            report["compiler"] = compiled["compiler"] if cached is None else None
+        return report
+
+
+def image_compiler(image, leg):
+    """Run the actual compiler from this mounted image, including a warm readback."""
+    import subprocess
+    sys.path.insert(0, "/opt/fullmag")
+    import backend_dev as bd
+    import backend_shared_store as shared
+    require(Path(bd.__file__) == Path("/opt/fullmag/backend_dev.py"), "unexpected backend reader")
+    require(leg in ("current", "previous", "repeat"), "unknown image comparison")
+    source, work = PRIVATE / "paired-repo", PRIVATE / "paired-capture"
+    env = dict(os.environ, GIT_AUTHOR_DATE="2000-01-01T00:00:00Z",
+               GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")
+    def git(*args):
+        return subprocess.check_output(["git", "-C", source, *args], env=env, text=True).strip()
+
+    native = source / "main.rs"
+    if leg != "repeat":
+        source.mkdir()
+        work.mkdir()
+        git("init", "-q")
+        git("config", "user.name", "Fullmag QA")
+        git("config", "user.email", "qualification@example.invalid")
+        native.write_text("pub const SOURCE: u32 = 204;\n")
+        git("add", "main.rs")
+        git("commit", "-qm", "identical fixture")
+    require(not git("status", "--porcelain"), "unexpected changes in image comparison")
+    manifest = bd.capture_live_source_manifest(source, source / ".git", work)
+    inputs = bd._shared_package_identity(manifest, dict(image_id=image), "89-real")
+    require(inputs["resolved_commit"] == git("rev-parse", "HEAD"), "stale image fixture commit")
+    origin = dict(image=image, commit=inputs["resolved_commit"], runtime=inputs["runtime_source_digest"], code=204)
+    result = _check_fixture_identity(work, inputs, "paired-" + leg, origin, native)
+    return dict(image=image, commit=origin["commit"], runtime=origin["runtime"], key=shared.key_for(inputs), **result)
 
 
 def input_keys(*, images=None):
@@ -843,6 +879,7 @@ def main():
                   "cycle": cycle, "rotate": rotate, "lookup": lookup, "restore": restore, "pulse": pulse,
                   "contracts": contracts, "timing": timing, "fault-matrix": fault_matrix,
                   "compile": compiler_publication, "compile-keys": lambda: input_keys(images=sys.argv[2:4]),
+                  "image-compiler": lambda: image_compiler(*sys.argv[2:4]),
                   "input-keys": input_keys, "pressure": lambda: budget_replay(sys.argv[2]),
                   "migration": lambda: cross_version(sys.argv[2])}
         result = (publication(os.environ["PROBE_INDEX"], mode == "same")

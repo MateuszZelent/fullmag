@@ -172,6 +172,21 @@ class EngineInventoryTests(EngineFixture):
                 with self.assertRaises(RuntimeError):
                     probe.verify(0)
 
+    def test_image_change_needs_a_cold_compile_on_each_image_then_exact_warm_restore(self):
+        from qualify_podman_storage import verify_compiler_pair
+        old, new = 'sha256:' + '1' * 64, 'sha256:' + '2' * 64
+        first = dict(image=new, commit='a' * 40, runtime='b' * 64, key='c' * 64, compiler='rustc qa',
+                     sha256='d' * 64, hit=False)
+        previous = dict(first, image=old, key='e' * 64, sha256='f' * 64)
+        again = dict(first, hit=True, compiler=None)
+        verify_compiler_pair(old, new, first, previous, again)
+        for key, value in (("hit", True), ("compiler", None), ("image", new), ("key", first["key"]),
+                           ("sha256", first["sha256"]), ("runtime", '0' * 64), ("commit", '0' * 40)):
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                verify_compiler_pair(old, new, first, dict(previous, **{key: value}), again)
+        with self.assertRaises(RuntimeError):
+            verify_compiler_pair(old, new, first, previous, dict(again, sha256=previous["sha256"]))
+
     def test_compiler_overlap_requires_concurrent_distinct_published_binaries(self):
         from qualify_podman_storage import compiler_overlap
         rows = [dict(index=str(i), start=100 + i, last_alive=200 + i, writer=True, target=i+5,
