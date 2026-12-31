@@ -36,6 +36,12 @@ workery nie wyznacza kolejności wierszy.
   Mapa wymaga jednej osi kartezjańskiej pola, stałej siatki i fizycznej
   gęstości mocy w W/m³. Każda wizyta ma własną relaksację. Nie dopuszcza
   się zamiany siatki ani materiału między etapami.
+- Dla tej pasywnej mapy warunkiem publikacji zbieżnej próbki jest
+  $p_{\mathrm{abs}} \ge 0$. Wartość zerowa jest dopuszczalna.
+  Ujemna moc zatrzymuje publikację pasma i pozostawia surowy wynik
+  do diagnostyki. Należy sprawdzić konwencję fazy i resztę solvera,
+  zwłaszcza w słabym sygnale. Nie stosuje się wartości bezwzględnej
+  ani obcięcia do zera.
 - [Planista](../../crates/fullmag-plan/src/sweep_invalidation.rs) zachowuje
   kolejność próbek i dzieli listę na możliwie równe części. Limit 252
   wynika z budżetu indeksu 1 MiB przy 16 KiB narzutu i 4 KiB na próbkę.

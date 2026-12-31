@@ -4626,6 +4626,12 @@ mod tests {
         let mut wrong: FmrBand = serde_json::from_slice(
             &fs::read(shard_output_dir(dir, shard).join("fmr_band.json")).unwrap()
         ).unwrap();
+        // Residual convergence alone cannot qualify negative passive absorption.
+        wrong.points[0].absorbed_power_density = -1.0;
+        let negative = store(shard, "fmr_band.json", serde_json::to_vec(&wrong).unwrap());
+        assert!(publish(&map, 1, negative).is_err());
+        assert_eq!(map.binary().unwrap(), partial);
+        wrong.points[0].absorbed_power_density = 0.0;
         wrong.resolved_execution["response_parameters"]["excitation"]["phase_rad"] = 0.5.into();
         let file = store(shard, "fmr_band.json", serde_json::to_vec(&wrong).unwrap());
         assert!(publish(&map, 1, file).is_err());

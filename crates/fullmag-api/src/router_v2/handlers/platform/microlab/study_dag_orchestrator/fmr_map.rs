@@ -457,6 +457,11 @@ impl FmrMap {
             }
             for (i, p) in band.points.iter().enumerate() {
                 let j = slot.first + i;
+                if p.converged && p.absorbed_power_density < 0.0 {
+                    return Err(format!(
+                        "Negative absorbed power at passive FMR sample {j}. Check the RF phase convention and solver tolerance."
+                    ));
+                }
                 if p.frequency_index != j
                     || p.frequency_hz != self.frequencies[j]
                     || !p.physical_power_density
