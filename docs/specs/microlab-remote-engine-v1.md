@@ -387,6 +387,18 @@ kwalifikacji obrazu wskazanego przez MicroLab. Sama obecność partycji w
 katalogu nie wystarcza do rezerwacji. Gdy usługa runnerów jest wyłączona,
 Fullmag pokazuje przyczynę i nie zamawia zastępczego zadania.
 
+Dla nowych zgłoszeń Shared Runnera Fullmag pomija w przesyłanej geometrii
+`Woodpile` domyślne `shell_thickness=0`. Pełne pręty zachowują kształt,
+również jako składniki różnicy brył. Dodatnia grubość pozostaje w zgłoszeniu
+i wymaga zgodnej wersji walidatora oraz agenta MicroLaba. Skrypt, zapisany
+projekt i wejście używane przy wznowieniu wcześniejszej próby zachowują
+oryginalne wartości.
+
+Jeżeli MicroLab zwraca błąd HTTP z treścią powyżej 64 KiB, klient odrzuca
+treść i zachowuje status HTTP. Przy zgłaszaniu etapu kody 400, 413 i 422
+oznaczają odmowę przyjęcia. Brak odpowiedzi albo nieczytelne potwierdzenie
+sukcesu nadal wymagają sprawdzenia zadania przed kolejnym Compute.
+
 W trybie **Hybrid** pierwszy odcinek kontynuacji musi trafić na wybrany
 runner. Etapy zdalne korzystają z jednego przydziału. Wejście stanowi
 utrwalony opis sceny w trybie `strict` do 2 MiB. Całe badanie może obejmować

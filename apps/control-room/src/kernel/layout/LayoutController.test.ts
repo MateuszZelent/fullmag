@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 
+import { getBottomDockExpanded, setBottomDockExpanded } from "./bottomDockPreference";
 import { LayoutController } from "./LayoutController";
 import { isCenterModuleVisible } from "./layoutTypes";
 
@@ -73,6 +74,29 @@ describe("LayoutController", () => {
     controller.openSavedResults();
     controller.applyPreset("workspace.results.frequency-domain");
     expect(controller.get().resultsSource).toBe("current");
+  });
+
+  it("honors a collapsed restore but expands explicit requests before publishing layout", () => {
+    const { bus, controller } = setup();
+    setBottomDockExpanded(false, { persist: false });
+    try {
+      controller.replace({ ...controller.get(), activeBottomPanelTab: "logs" });
+      expect(getBottomDockExpanded()).toBe(false);
+      const expanded: boolean[] = [];
+      bus.on("workspace:layout-changed", () => { expanded.push(getBottomDockExpanded()); });
+
+      controller.setBottomPanelTab("operations");
+      setBottomDockExpanded(false, { persist: false });
+      controller.openBottomPanel("logs");
+      expect(expanded).toEqual([true, true]);
+
+      setBottomDockExpanded(false, { persist: false });
+      controller.openBottomPanel("logs");
+      expect(getBottomDockExpanded()).toBe(true);
+      expect(expanded).toHaveLength(2);
+    } finally {
+      setBottomDockExpanded(true, { persist: false });
+    }
   });
 
   it("opens a requested bottom tab in one durable layout transaction", () => {

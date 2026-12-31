@@ -370,6 +370,8 @@ function Test-StagedLayout {
     (Join-Path $StageRoot "web\dev-server.mjs"),
     (Join-Path $StageRoot "web\scripts\dev-server-public-origin.mjs"),
     (Join-Path $StageRoot "web\scripts\resolve-pnpm-invocation.mjs"),
+    (Join-Path $StageRoot "web\scripts\bundle-docs.mjs"),
+    (Join-Path $StageRoot "web\scripts\dev-source-mirror.mjs"),
     (Join-Path $StageRoot "python\site-packages\fullmag\__init__.py"),
     (Join-Path $StageRoot "python\python.exe"),
     (Join-Path $StageRoot "python\python312._pth"),

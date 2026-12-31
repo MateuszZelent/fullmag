@@ -25,6 +25,7 @@ import {
   type PanelMode,
 } from "@/shared/ui/panelFramePreferences";
 import {
+  readStoredPanelLayout,
   ResizableHandle,
   ResizablePanel,
   ResizablePanelGroup,
@@ -426,8 +427,20 @@ export function WorkspaceDockLayout() {
     }
   }, [dockedPanels, dockState.restored]);
 
-  const columns = dockState.layout.columns.filter(
-    (column) => column.slotId !== "viewport-aux" || hasAuxViewportModule,
+  const columns = useMemo(
+    () => dockState.layout.columns.filter(
+      (column) => column.slotId !== "viewport-aux" || hasAuxViewportModule,
+    ),
+    [dockState.layout.columns, hasAuxViewportModule],
+  );
+  const columnLayoutKey = `fullmag-workspace-columns:${surfaceTone === "analyze" ? "analyze-v1" : "retained-v1"}:${columns.map((column) => column.slotId).join("|")}`;
+  // A wider default Inspector can shorten the body and clamp scrollTop before
+  // the group's imperative layout restoration takes effect.
+  const initialColumnLayout = useMemo(
+    () => dockState.restored
+      ? readStoredPanelLayout(columnLayoutKey, columns.length, columns.map((column) => column.slotId))?.layout
+      : undefined,
+    [columnLayoutKey, columns, dockState.restored],
   );
   const move = (id: string, direction: -1 | 1) => {
     const index = columns.findIndex((column) => column.slotId === id);
@@ -509,7 +522,8 @@ export function WorkspaceDockLayout() {
               }
             >
               <ResizablePanelGroup
-                autoSaveId={`fullmag-workspace-columns:${surfaceTone === "analyze" ? "analyze-v1" : "retained-v1"}:${columns.map((column) => column.slotId).join("|")}`}
+                autoSaveId={columnLayoutKey}
+                defaultLayout={initialColumnLayout}
                 direction="horizontal"
                 panelCount={columns.length}
                 groupRef={columnGroup}

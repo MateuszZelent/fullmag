@@ -654,6 +654,9 @@ def validate_options(args):
 
 
 def main():
+    if sys.argv[1:2] == ["--interrupted-microlab"]:
+        from docker_verification_timeout import main as reconcile_timeout
+        return reconcile_timeout(sys.argv[2:] + ["--interrupted-observer"])
     if sys.argv[1:2] == ["--timed-out-microlab"]:
         from docker_verification_timeout import main as reconcile_timeout
         return reconcile_timeout(sys.argv[2:])

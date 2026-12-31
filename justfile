@@ -233,6 +233,10 @@ docker-dev-reconcile-interrupted-verification source_root attempt receipt_sha256
 docker-dev-reconcile-timed-out-verification source_root attempt receipt_sha256 helper_id backend_id apply="false" expected_plan_sha256="":
     @{{storage_python}} "{{repo_root}}/scripts/docker_volume_verification_interrupted.py" --timed-out-microlab --source-root {{quote(source_root)}} --attempt {{quote(attempt)}} --receipt-sha256 {{quote(receipt_sha256)}} --helper-id {{quote(helper_id)}} --backend-id {{quote(backend_id)}}{{if apply == "true" { if expected_plan_sha256 == "" { error("apply requires the exact preview plan digest") } else { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } } else if apply == "false" { if expected_plan_sha256 == "" { "" } else { error("a plan digest requires apply=true") } } else { error("apply must be true or false") } }}
 
+# Reconcile an interrupted MicroLab check with a pinned host observer and a live owner.
+docker-dev-reconcile-interrupted-observer source_root attempt receipt_sha256 helper_id backend_id apply="false" expected_plan_sha256="":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_volume_verification_interrupted.py" --interrupted-microlab --source-root {{quote(source_root)}} --attempt {{quote(attempt)}} --receipt-sha256 {{quote(receipt_sha256)}} --helper-id {{quote(helper_id)}} --backend-id {{quote(backend_id)}}{{if apply == "true" { if expected_plan_sha256 == "" { error("apply requires the exact preview plan digest") } else { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } } else if apply == "false" { if expected_plan_sha256 == "" { "" } else { error("a plan digest requires apply=true") } } else { error("apply must be true or false") } }}
+
 # Confirm one interrupted development only; preview never changes its native receipt.
 docker-dev-reconcile-development request request_sha256 source_root apply="false":
     @{{storage_python}} "{{repo_root}}/scripts/docker_volume_development_interrupted.py" --request {{quote(request)}} --request-sha256 {{quote(request_sha256)}} --source-root {{quote(source_root)}}{{if apply == "true" { " --apply" } else if apply == "false" { "" } else { error("apply must be true or false") } }}
@@ -852,8 +856,24 @@ build-desktop:
 build-desktop-linux-docker:
     ./scripts/build_desktop_linux_container.sh
 
+[positional-arguments]
+build-desktop-linux-podman *args:
+    @./scripts/build_desktop_linux_podman.sh --source-root "{{repo_root}}" "$@"
+
+[positional-arguments]
+test-desktop-linux-podman *args:
+    @./scripts/test_desktop_linux_podman.sh --source-root "{{repo_root}}" "$@"
+
+[positional-arguments]
+diag-desktop-linux-podman *args:
+    @./scripts/test_desktop_linux_podman.sh --source-root "{{repo_root}}" --gui-diag "$@"
+
 package-installer-linux-docker:
     ./scripts/build_installer_linux_container.sh
+
+[positional-arguments]
+build-installer-linux-podman *args:
+    @./scripts/build_installer_linux_podman.sh --source-root "{{repo_root}}" "$@"
 
 check-desktop-linux-deps:
     ./scripts/check_linux_desktop_deps.sh
