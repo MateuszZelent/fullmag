@@ -117,6 +117,27 @@ odmagnesowaniu. Dzięki składowej poprzecznej równowagi różnią się kierunk
 Ten przypadek pozwala sprawdzić pełny przebieg z poziomu API bez kosztu
 obliczania pola odmagnesowującego przy każdej iteracji.
 
+Do niezależnego sprawdzenia takiego wyniku służy
+[skrypt porównawczy](../../scripts/analysis/fmr_field_map_check.py).
+W środowisku z biblioteką Zarr 3 należy podać katalog mapy z odpowiedzi API.
+
+```bash
+python3 scripts/analysis/fmr_field_map_check.py /sciezka/do/fmr-wynik.zarr
+```
+
+Skrypt wymaga 602 zbieżnych próbek, zgodnych skrótów danych i powiązań
+z obiema relaksacjami. Dla jednorodnej odpowiedzi Gilberta wyznacza
+maksima na tej samej siatce oraz szerokość połówkową (FWHM) z interpolacją
+liniową między próbkami. Przyjęte przed próbą kryteria dopuszczają odchylenie
+położenia maksimum i FWHM do 10 MHz. Największy błąd modułu różnicy
+zespolonej podatności oraz największy błąd mocy muszą być mniejsze niż
+0,5% odpowiedniego maksimum wartości bezwzględnej wiersza odniesienia.
+
+| $B_x$ | Maksimum odniesienia | Moc w MW/m³ | FWHM w MHz |
+|---|---:|---:|---:|
+| 50 mT | 1,43 GHz | 2,76324 | 57,846 |
+| 80 mT | 2,26 GHz | 2,77118 | 91,095 |
+
 ### Odrębne wykonania FEM CPU z polem odmagnesowującym
 
 Dla przykładu z filmem 100 × 100 × 10 nm przygotowałem osobne sesje
@@ -166,9 +187,16 @@ między bezpośrednim `study_plan.v2` i skompilowanym planem v4. Plan v2
 identyfikuje wynik przez `step_id`. W v4 wymagane jest odwzorowanie
 identyfikatora wykonania na etap autorski.
 
+W kolejnej próbie worker odrzucił pojedynczy etap oznaczony jako
+`study_pipeline.v3`. Format ten opisuje cały graf z pętlą. Po rozwinięciu
+planu worker otrzymuje samodzielny etap w formacie `study_pipeline.v1`,
+a autorski graf pozostaje w wersji v3. Próba zatrzymała się przed pierwszą
+relaksacją i mapa zachowała wszystkie 602 oznaczenia braku wyniku.
+
 ### Przypadek natywny i wektor początkowy
 
-W skrypcie kontrolnym i w szablonie UI przyjęto te same pola. Oddzielny
+W głównym przykładzie z odmagnesowaniem i w szablonie UI przyjęto
+te same pola 30 i 29 mT. Oddzielny
 test natywny używa pojedynczego tetraedru, pól (50, 0, 0) i (80, 10, 0) mT
 i wyłączonego pola odmagnesowującego. Zmiana kierunku ułatwia wykrycie
 użycia niewłaściwej równowagi. Wyniki tej próby służą do kontroli przepływu
