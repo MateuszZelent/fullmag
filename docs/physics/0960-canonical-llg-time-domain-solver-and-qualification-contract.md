@@ -525,7 +525,9 @@ Without damping `heun` has no stable step. With precession and weak damping
 `rk45` needs a smaller step than `rk4`, although its order is higher.
 Overdamped relaxation and the settle steps of a hysteresis loop run without
 precession. There the largest $\alpha/(1+\alpha^2)$ of the magnet gives the
-limit, and each settle step is checked with its own step and damping.
+limit, and each settle step is checked with its own step and damping. A loop
+that sets no fixed or adaptive step is checked with the runner default of
+0.1 ps.
 
 **Decision.** In strict mode a step above the limit is refused. In extended and
 hybrid mode the run goes on, and the planner note is also printed as a warning
@@ -533,8 +535,11 @@ before the stage starts. The message names the limits of all four solvers. A
 step inside the limit leaves the same numbers in the provenance notes. When the
 limit is not known, the step is accepted with a warning that it was not checked.
 This is the case for `abm3`, without exchange, for the LLB equation, for a
-consistent mass matrix, and for magnetic cells other than first-order
-tetrahedra and prisms.
+consistent mass matrix, for magnetic cells other than first-order tetrahedra
+and prisms, and for overdamped steps with zero damping. It is also the case for
+a FEM plan with a tunnel barrier when the study is a hysteresis loop or the
+solver is not `heun`, `rk4` or `rk23`: its sweep session can replace the solver
+or keep the precession.
 
 **Not included.** The estimate leaves out regional and time-dependent drives,
 the field of a hysteresis loop, DMI, spin torques, thermal noise and the thermal

@@ -3641,6 +3641,9 @@ pub struct FieldWindowIR {
     pub priority: Option<u32>,
 }
 
+/// Time step in seconds of a hysteresis settle step when the study sets no fixed or adaptive step.
+pub const HYSTERESIS_SETTLE_STEP_DT_SECONDS: f64 = 1.0e-13;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SettleStepIR {

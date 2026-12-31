@@ -40,6 +40,8 @@ previous stages):**
   are inherited into `Hysteresis.dynamics` for LLG/dynamics settle steps
   (unless overridden per step by `timestep_s`). On a FEM mesh the planner checks
   each of these fixed steps against the stability limit without precession.
+  Without `dt` or an adaptive step, a settle step uses 0.1 ps. Strict mode refuses
+  the study when this is above the limit of the mesh.
 - **Magnetization continuity**: with `initial_protocol="as_authored"`, the
   hysteresis stage starts directly from the final magnetization state of the
   preceding stage (for example an initial `add_relax(...)`).

@@ -6,7 +6,7 @@
 
 use fullmag_ir::{
     ExecutionMode, FemCellTypeIR, FemPlanIR, IntegratorChoice, ProblemIR, ProvenancePlanIR,
-    SettlePipelineIR, SettleStepIR, StudyIR,
+    SettlePipelineIR, SettleStepIR, StudyIR, HYSTERESIS_SETTLE_STEP_DT_SECONDS,
 };
 
 use crate::error::PlanError;
@@ -70,11 +70,15 @@ pub(crate) fn check_fixed_step(
         return Ok(());
     }
     let warning = ProvenancePlanIR::WARNING;
-    let known = LIMITS
-        .iter()
-        .position(|limit| plan.integrator == Some(limit.0))
-        .ok_or_else(|| "no limit is known for this solver".to_string())
-        .and_then(|solver| Ok((solver, fastest_wave(plan)?)));
+    let known = if sweep_can_replace_solver(&problem.study, plan) {
+        Err("a tunnel barrier sweep can use another solver or keep the precession".to_string())
+    } else {
+        LIMITS
+            .iter()
+            .position(|limit| plan.integrator == Some(limit.0))
+            .ok_or_else(|| "no limit is known for this solver".to_string())
+            .and_then(|solver| Ok((solver, fastest_wave(plan)?)))
+    };
     let (solver, wave) = match known {
         Ok(known) => known,
         Err(reason) => {
@@ -93,6 +97,24 @@ pub(crate) fn check_fixed_step(
             .iter()
             .map(|a| a / (1.0 + a * a))
             .fold(0.0, f64::max);
+        if !step.precession && decay <= 0.0 {
+            notes.push(format!(
+                "{warning}FEM-CPU-NUM-002 the fixed timestep {:.6e} s is not checked against a stability limit: without precession and damping the magnetization does not change",
+                step.size_s
+            ));
+            continue;
+        }
+        // The damping that sets the limits below.
+        let (which, governing) = if step.precession {
+            ("lowest damping", lowest)
+        } else {
+            let fastest = damping
+                .iter()
+                .copied()
+                .find(|a| a / (1.0 + a * a) == decay)
+                .unwrap_or(lowest);
+            ("damping with the fastest decay", fastest)
+        };
         let limits = LIMITS.map(|(integrator, name, any_damping, overdamped)| {
             let limit = if step.precession {
                 any_damping.unwrap_or_else(|| product_at(integrator, lowest)) / wave.rate
@@ -122,7 +144,7 @@ pub(crate) fn check_fixed_step(
             })
             .join(", ");
         let text = format!(
-            "FEM-CPU-NUM-002 the fixed timestep {:.6e} s is {side} the estimated stability limit of {name} on this mesh. {advice}Estimated limits: {list} (lowest damping {lowest:.1e}). The estimate is for linear spin waves with exchange ({:.3e} 1/s, a proven bound except for distorted prisms), the uniform applied field, the demagnetizing field and anisotropy (all together {:.3e} 1/s). It leaves out regional and time-dependent drives, the field of a hysteresis loop, DMI, spin torques, thermal noise and the thermal steps of a hysteresis supervisor. It says nothing about accuracy, thermal statistics or transient growth",
+            "FEM-CPU-NUM-002 the fixed timestep {:.6e} s is {side} the estimated stability limit of {name} on this mesh. {advice}Estimated limits: {list} ({which} {governing:.1e}). The estimate is for linear spin waves with exchange ({:.3e} 1/s, a proven bound except for distorted prisms), the uniform applied field, the demagnetizing field and anisotropy (all together {:.3e} 1/s). It leaves out regional and time-dependent drives, the field of a hysteresis loop, DMI, spin torques, thermal noise and the thermal steps of a hysteresis supervisor. It says nothing about accuracy, thermal statistics or transient growth",
             step.size_s, wave.exchange_rate, wave.rate,
         );
         if stable {
@@ -138,6 +160,20 @@ pub(crate) fn check_fixed_step(
         }
     }
     Ok(())
+}
+
+/// The sweep session of a tunnel barrier replaces every solver except Heun, RK4 and RK23, and it
+/// keeps the precession in some settle steps. See `PersistentFemMtjSession::create`.
+fn sweep_can_replace_solver(study: &StudyIR, plan: &FemPlanIR) -> bool {
+    let barrier = plan
+        .mtj_interfaces
+        .as_ref()
+        .is_some_and(|interfaces| interfaces.tunnel_transport.is_some());
+    let kept = matches!(
+        plan.integrator,
+        Some(IntegratorChoice::Heun | IntegratorChoice::Rk4 | IntegratorChoice::Rk23)
+    );
+    barrier && (!kept || matches!(study, StudyIR::Hysteresis { .. }))
 }
 
 /// Fixed LLG steps of the plan. Adaptive runs, energy minimizers and static probes have none.
@@ -156,9 +192,14 @@ fn fixed_steps(study: &StudyIR, plan: &FemPlanIR) -> Vec<FixedStep> {
         });
         return step.into_iter().collect();
     };
-    // Settle steps run without precession and with their own damping.
+    // Settle steps run without precession and with their own damping. Without any time step the
+    // runner uses its default.
+    let default_s = plan
+        .adaptive_timestep
+        .is_none()
+        .then_some(HYSTERESIS_SETTLE_STEP_DT_SECONDS);
     let settle = |size_s: Option<f64>, damping: f64| {
-        size_s.or(plan.fixed_timestep).map(|size_s| FixedStep {
+        size_s.or(plan.fixed_timestep).or(default_s).map(|size_s| FixedStep {
             size_s,
             damping: Some(damping),
             precession: false,
@@ -852,6 +893,87 @@ mod tests {
             precession: false,
         };
         assert_eq!(fixed_steps(&study, &tetrahedron(1e-8)), vec![step]);
+    }
+
+    #[test]
+    fn a_hysteresis_loop_without_a_time_step_uses_the_default_of_the_runner() {
+        let study: StudyIR = serde_json::from_value(serde_json::json!({
+            "kind": "hysteresis", "sampling": {"outputs": []}
+        }))
+        .expect("hysteresis study");
+        let mut plan = tetrahedron(1e-8);
+        let step = FixedStep {
+            size_s: HYSTERESIS_SETTLE_STEP_DT_SECONDS,
+            damping: Some(1.0),
+            precession: false,
+        };
+        assert_eq!(fixed_steps(&study, &plan), vec![step]);
+        plan.adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+            tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::MaxError,
+            atol: 1e-6,
+            rtol: 0.0,
+            dt_initial: None,
+            dt_min: 1e-18,
+            dt_max: None,
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.2,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        });
+        assert!(fixed_steps(&study, &plan).is_empty());
+    }
+
+    #[test]
+    fn relaxation_without_damping_prints_no_infinite_limit() {
+        let mut plan = tetrahedron(1e-8);
+        plan.material.damping = 0.0;
+        plan.relaxation = Some(RelaxationControlIR {
+            algorithm: RelaxationAlgorithmIR::LlgOverdamped,
+            stop: RelaxStopIR {
+                torque_tolerance_apm: Some(1.0),
+                energy_tolerance_j: None,
+                max_steps: None,
+                max_relaxation_time_s: None,
+            },
+        });
+        let notes = check(ExecutionMode::Strict, &plan, 1e-12).expect("not refused");
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with(ProvenancePlanIR::WARNING));
+        assert!(notes[0].contains("is not checked") && !notes[0].contains("inf"));
+    }
+
+    #[test]
+    fn a_tunnel_barrier_sweep_with_another_solver_is_not_checked() {
+        let time_run = ProblemIR::bootstrap_example().study;
+        let hysteresis: StudyIR = serde_json::from_value(serde_json::json!({
+            "kind": "hysteresis", "sampling": {"outputs": []}
+        }))
+        .expect("hysteresis study");
+        for (barrier, integrator, study, expected) in [
+            (false, IntegratorChoice::Rk45, &time_run, false),
+            (true, IntegratorChoice::Rk45, &time_run, true),
+            (true, IntegratorChoice::Rk4, &time_run, false),
+            (true, IntegratorChoice::Heun, &hysteresis, true),
+            (false, IntegratorChoice::Heun, &hysteresis, false),
+        ] {
+            let mut plan = tetrahedron(1e-8);
+            plan.integrator = Some(integrator);
+            plan.mtj_interfaces = barrier.then(|| fullmag_ir::ResolvedFemMtjInterfacesIR {
+                tunnel_transport: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "operator_version": "test", "engine": "test", "tunnel_barriers": [],
+                        "conduction_object_ids": [], "element_conductivity_spm": [],
+                        "minus_terminal_nodes": [], "plus_terminal_nodes": [],
+                        "linear_rel_tol": 1e-9, "linear_max_iters": 1,
+                        "newton_rel_tol": 1e-9, "newton_max_iters": 1
+                    }))
+                    .expect("tunnel transport"),
+                ),
+                ..Default::default()
+            });
+            assert_eq!(sweep_can_replace_solver(study, &plan), expected, "{barrier} {integrator:?}");
+        }
     }
 
     #[test]

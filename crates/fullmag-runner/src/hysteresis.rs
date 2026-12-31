@@ -13,7 +13,7 @@ use fullmag_ir::{
     AdaptiveRefinementIR, BackendPlanIR, ExecutionPlanIR, FieldOrientationIR, FieldScheduleIR,
     FieldWindowIR, HysteresisAngularFamilyIR, MeasurementAxisIR, ProblemIR, RelaxStopIR,
     RelaxationAlgorithmIR, RelaxationControlIR, SettlePipelineIR, SettleStepIR, StageCompletionIR,
-    StageStopReason, StudyIR,
+    StageStopReason, StudyIR, HYSTERESIS_SETTLE_STEP_DT_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,7 +21,6 @@ use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-const HYSTERESIS_SETTLE_STEP_DT_SECONDS: f64 = 1.0e-13;
 const MU0_H_PER_M: f64 = 1.256_637_061_435_917_2e-6;
 const HYSTERESIS_ZARR_STORE: &str = "hysteresis.zarr";
 const HYSTERESIS_ZARR_M_FIELD: &str = "fields/m";
