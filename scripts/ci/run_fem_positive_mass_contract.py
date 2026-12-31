@@ -472,6 +472,9 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
         (("fullmag-runner", "--features", "fem-gpu", "--lib"), (
             "fem::relax::llg_overdamped::tests::recovery::pausing_after_acceptance_keeps_the_last_step",
             "time_events::tests::resumed_fixed_fem_events_keep_the_original_grid",
+            "schedules::tests::a_resumed_fem_segment_starts_at_the_next_tick_of_the_original_grid",
+            "table_autosave::tests::fem_table_of_a_rebuilt_segment_starts_at_the_next_grid_tick",
+            "artifact_pipeline::tests::a_resumed_stage_autosave_field_waits_for_the_next_tick",
             "native_fem::mesh_preparation::tests::runner_preparation_exercises_native_mesh_space_abi",
             "native_fem::mesh_preparation::tests::runner_preparation_tracks_geometry_independently_of_field_order",
             "native_fem::tests::runner_mesh_pack_borrows_complete_lagrange_geometry_in_si",
@@ -517,6 +520,7 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "orchestrator::llg_pause::tests::fixed_fem_pause_keeps_the_authored_stage",
             "orchestrator::tests::fixed_fem_resume_warns_only_for_a_held_demag_field",
             "step_utils::tests::frozen_spins_replan_keeps_the_paused_fem_field_and_duration",
+            "step_utils::tests::frozen_spins_edit_without_matching_nodes_is_rejected_on_a_copy",
             "dev_smoke::tests::parse_fmmt_header_accepts_complete_v3_geometry",
             "dev_smoke::tests::parse_fmmt_header_rejects_malformed_v3_headers_and_lengths",
             "dev_smoke::tests::parse_fmmt_header_rejects_wrong_v3_edge_support_and_coordinates",

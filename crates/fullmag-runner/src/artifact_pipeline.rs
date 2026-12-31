@@ -2817,7 +2817,9 @@ fn writer_loop(
                     runtime.field_clock = clock.at_origin(origin_s);
                     runtime.table_clock = clock;
                     for cadence in runtime.fields.values_mut() {
-                        cadence.next_time_s = origin_s;
+                        cadence.next_time_s = cadence
+                            .every_seconds
+                            .map_or(origin_s, |period| clock.first_deadline(origin_s, period));
                     }
                 }
             }
@@ -5162,6 +5164,71 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_stage_autosave_field_waits_for_the_next_tick() {
+        let period = 8e-12;
+        // The first segment stored the sample at 168 ps before it paused there.
+        for (start, expected) in [(166.5e-12, vec![168e-12, 176e-12]), (168e-12, vec![176e-12])] {
+            let output = tempfile::tempdir().unwrap();
+            let recording = tempfile::tempdir().unwrap();
+            let context = FieldArtifactContext {
+                snapshot_owner: None,
+                problem_name: "resumed-field-clock".into(),
+                ir_version: "v0".into(),
+                source_hash: None,
+                execution_mode: fullmag_ir::ExecutionMode::Strict,
+                layout: serde_json::json!({"kind": "fdm", "grid_cells": [1, 1, 1]}),
+                magnetization_field_semantics: Ok(None),
+                execution_resolution: None,
+            };
+            let mut pipeline = ArtifactPipeline::start_with_stage_autosave_roots_and_identity_and_field_storage(
+                output.path().into(),
+                recording.path().into(),
+                context,
+                2,
+                Some(physical_field_autosave_config(period)),
+                None,
+                Some("run".into()),
+                FieldArtifactStorage::Json,
+            )
+            .unwrap();
+            let mut recorder =
+                ArtifactRecorder::streaming(ExecutionProvenance::default(), pipeline.sender());
+            let clock = FieldScheduleClock::Fem {
+                origin: 0.0, offset: 0.0, end: 180e-12, resumed_at: Some(start),
+            };
+            recorder.start_field_schedule(start, clock).unwrap();
+            let samples = [(0, start), (1, start + 0.5e-12), (3, 168e-12), (19, 176e-12)];
+            for (step, time) in samples {
+                // 168 ps lies in the past of the second case.
+                if step == 3 && start == 168e-12 {
+                    continue;
+                }
+                let snapshot = FieldSnapshot::new(
+                    "m", step, time, 0.5e-12, 3, "xyz", "sample", "full",
+                    step + 1, vec![0.0, 0.0, 1.0],
+                )
+                .unwrap();
+                recorder.record_field_snapshot(snapshot).unwrap();
+            }
+            drop(recorder);
+            pipeline.finish().unwrap();
+            let index = fs::read_to_string(recording.path().join("state.zarr/continuous/index.jsonl"))
+                .unwrap();
+            let times: Vec<f64> = index
+                .lines()
+                .map(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    row["coordinate"]["time_s"].as_f64().unwrap()
+                })
+                .collect();
+            assert_eq!(times.len(), expected.len(), "{times:?}");
+            for (time, tick) in times.iter().zip(&expected) {
+                assert!((time - tick).abs() < 1e-24, "{time} {tick}");
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_mechanical_initial_field_does_not_consume_the_next_deadline() {
         let output = tempfile::tempdir().expect("temporary field autosave");
         let period = 1e-18;
@@ -5197,7 +5264,7 @@ mod tests {
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Mechanics(origin))),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Mechanics(origin))),
-            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Fem { origin, offset: 0.0, end: origin + 2.0 * period })),
+            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Fem { origin, offset: 0.0, end: origin + 2.0 * period, resumed_at: None })),
         ] {
             let due = if matches!(absolute_clock, Some(FieldScheduleClock::Mechanics(_) | FieldScheduleClock::Fem { .. })) {
                 period

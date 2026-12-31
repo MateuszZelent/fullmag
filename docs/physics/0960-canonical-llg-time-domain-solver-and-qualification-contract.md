@@ -315,7 +315,7 @@ must switch the field off at 1710 ps even after a pause at 818 ps.
 Absolute drive times do not move.
 
 For an interactive fixed-step FEM LLG stage without thermal noise or a
-time-dependent drive, record the accepted step before pausing. The step
+time-dependent input, record the accepted step before pausing. The step
 number, time, table and terminal field must refer to the same state.
 Resume the remaining duration with the interrupted stage's field, solver
 and output definitions. For example, if the field is 75 mT for 400 ps
@@ -329,7 +329,10 @@ skip and loss of the owner can still interrupt a step. An interactive
 `solve` with a time limit uses the same remaining duration as `run`.
 When the user changes Frozen Spins at the pause, update only the selection,
 constraints and source state revision in the interrupted problem. Keep
-the other stage inputs. If the CPU holds the demagnetizing field between
+the other stage inputs. Check and plan the edit on a copy first. A rejected
+edit leaves the stage paused. Time-dependent inputs include field drives,
+antenna currents, spin-orbit torque envelopes, mask fields and Oersted
+fields. If the CPU holds the demagnetizing field between
 updates, it computes a fresh field on resume. This restarts
 `demag_interval_s` at the resume time and can change the trajectory.
 The CLI warns on each such resume. This is a logical resume. To avoid

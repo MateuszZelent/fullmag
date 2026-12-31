@@ -14226,6 +14226,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         &stage,
                         &execution_plan,
                         command.until_seconds,
+                        &artifact_dir,
                     ),
                     command,
                     llg,
@@ -14845,7 +14846,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             let mut resumed_llg = None;
             let mut resumed_fixed_fem = None;
             let frozen_spins_explicit_reactivation = frozen_replan_resume_label.is_some();
-            let (command, resume_label_hint, resumed_waveform_origin_time_s) =
+            let (command, resume_label_hint, mut resumed_waveform_origin_time_s) =
                 if matches!(typed_cmd, Some(fullmag_runner::LiveControlCommand::Resume)) {
                     if let Some(saved) = paused_stage.as_ref().and_then(|paused| paused.llg.as_ref()) {
                         if let Err(error) = saved.require_runtime(interactive_runtime_host.runtime_mut()) {
@@ -15109,6 +15110,37 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 (command, kind)
             };
 
+            // The paused stage can differ from the command template. Check the edit on a copy,
+            // so that a rejected revision leaves the paused stage available for Resume.
+            let mut frozen_fixed_fem = None;
+            if frozen_spins_explicit_reactivation {
+                if let (Some(saved), Some(binding)) = (
+                    paused_stage.as_ref().and_then(|paused| paused.fixed_fem.as_ref()),
+                    command.frozen_spins_runtime_plan_binding.as_ref(),
+                ) {
+                    let candidate =
+                        frozen_spins_candidate(&saved.stage.ir, binding).and_then(|mut ir| {
+                            resolve_active_antenna_stage_outputs(&mut ir, &published_antenna_outputs)?;
+                            Ok(ir)
+                        });
+                    match candidate {
+                        Ok(ir) => {
+                            let mut saved = saved.clone();
+                            saved.stage.ir = ir;
+                            frozen_fixed_fem = Some(saved);
+                        }
+                        Err(error) => {
+                            live_workspace.push_command_log(
+                                &command.command_id,
+                                "error",
+                                format!("Frozen Spins edit rejected, the stage stays paused: {error}"),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+
             match problem_with_frozen_spins_runtime_plan_binding(
                 &interactive_template_ir,
                 &command,
@@ -15152,23 +15184,22 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 }
             }
 
-            // A rejected revision must leave the paused stage available for Resume.
             if frozen_spins_explicit_reactivation {
-                resumed_fixed_fem = paused_stage.take().and_then(|paused| paused.fixed_fem);
-                if let (Some(saved), Some(binding)) = (
-                    resumed_fixed_fem.as_mut(),
-                    command.frozen_spins_runtime_plan_binding.as_ref(),
-                ) {
-                    apply_frozen_spins_binding(&mut saved.stage.ir, binding);
+                let paused = paused_stage.take();
+                if frozen_fixed_fem.is_some() {
+                    resumed_waveform_origin_time_s = paused.map(|paused| paused.waveform_origin_time_s);
                 }
+                resumed_fixed_fem = frozen_fixed_fem;
             }
             let mut resumed_plan = None;
             let mut resumed_output_origin = None;
+            let mut resumed_autosave_root = None;
             let materialized_stage = if let Some((stage, plan)) = resumed_llg {
                 resumed_plan = Some(plan);
                 Ok(Some(stage))
             } else if let Some(saved) = resumed_fixed_fem {
                 resumed_output_origin = Some(saved.output_origin_time_s);
+                resumed_autosave_root = Some(saved.autosave_root);
                 Ok(Some(saved.stage))
             } else {
                 build_interactive_command_stage(&interactive_template_ir, &command)
@@ -15450,8 +15481,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 format!("Executing interactive command: {}", command_kind_label),
             );
             interactive_runtime_host.mark_running();
-            if resumed_output_origin.is_some() {
-                // The resumed segment uses a one-shot solver. Free the idle solver first.
+            // Every segment of a resumable stage uses the same one-shot solver and time frame.
+            let one_shot_fixed_fem = resumed_output_origin.is_some()
+                || PausedFixedFem::supported_plan(&stage, &execution_plan).is_some();
+            if one_shot_fixed_fem {
+                // Free the idle solver first.
                 interactive_runtime_host.release_preview_runtime();
             }
             if let Some(sequence) = active_sequence.as_mut() {
@@ -15585,7 +15619,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         fullmag_runner::StepAction::Continue
                     };
 
-                    let one_shot = resumed_output_origin.is_some()
+                    let one_shot = one_shot_fixed_fem
                         || matches!(&stage.ir.study, StudyIR::Hysteresis { .. })
                         || llg_pause::needs_transport_workflow(&execution_plan)
                         || (!keep_live_llg && llg_pause::requires_live_state(&stage, &execution_plan));
@@ -15635,12 +15669,15 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             )
                         })
                     } else if one_shot {
-                        fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity(
+                        fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root(
                             &stage.ir,
                             &execution_plan,
                             stage_fem_mesh_asset.as_ref().map(|asset| &asset.identity),
                             stage.until_seconds,
                             &current_stage_artifact_dir,
+                            resumed_autosave_root
+                                .as_deref()
+                                .unwrap_or(&current_stage_artifact_dir),
                             field_every_n,
                             &display_selection,
                             Some(interrupt_signal.as_ref()),
@@ -15928,6 +15965,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             &stage,
                             &execution_plan,
                             resumable_command.until_seconds,
+                            resumed_autosave_root
+                                .as_deref()
+                                .unwrap_or(&current_stage_artifact_dir),
                         ),
                         command: resumable_command,
                         llg,

@@ -472,7 +472,10 @@ pub(crate) fn diagnose_initial_backend_plan(
             let mut diagnostic = diagnose_initial_fem_plan(plan)?;
             if resolved_runtime.engine_id == "fem_cpu_native"
                 && plan.fixed_timestep.is_some()
-                && plan.time_stage.output_origin_time_s.is_some()
+                && plan
+                    .time_stage
+                    .output_origin_time_s
+                    .is_some_and(|origin| origin < plan.time_stage.start_time_s)
                 && plan.has_demag_refresh_interval()
             {
                 diagnostic.warnings.push(

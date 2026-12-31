@@ -107,11 +107,14 @@ use the same segment offset for their stored times.
 
 When a fixed-step FEM LLG stage resumes from its accepted field, keep the
 original sampling origin in `TimeStageContextIR.output_origin_time_s`.
-This path stores absolute times. A segment can include its initial field
-and first scalar row. For an 8 ps period starting at zero, a pause at
-166.5 ps leaves the next scheduled sample at 168 ps. A second pause
+This path stores absolute times. The paused segment has already stored its
+last state, so the resumed segment does not store its initial field again.
+Its first scheduled sample is the next tick of the original grid. For an
+8 ps period starting at zero, a pause at 166.5 ps leaves the next scheduled
+sample at 168 ps, and a pause at 168 ps leaves it at 176 ps. A second pause
 keeps the same origin. The segment endpoint is always a separate
-boundary when it falls between ticks.
+boundary when it falls between ticks. All segments use the autosave store
+of the first one.
 
 (table-time-origin-contract)=
 

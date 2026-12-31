@@ -198,7 +198,9 @@ impl TableStore {
                 let sample_period_s = *sample_period_s;
                 let next_sample_t = match clock {
                     FieldScheduleClock::Mechanics(origin) if self.rows.is_empty() => origin,
-                    FieldScheduleClock::Fem { origin, offset, .. } if self.rows.is_empty() => origin - offset,
+                    FieldScheduleClock::Fem { origin, offset, .. } if self.rows.is_empty() => {
+                        clock.first_deadline(origin - offset, sample_period_s)
+                    }
                     _ => self.next_sample_t.expect("time cadence owns next sample time"),
                 };
                 let through = clock.due_through(stats.time, sample_period_s);
@@ -1027,7 +1029,7 @@ mod tests {
         let period = 10e-12_f64;
         let early = end.next_down().next_down().next_down();
         assert_eq!(7.0 * period, end.next_down());
-        let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0, end };
+        let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0, end, resumed_at: None };
         let mut table = TableStore::new(config(period));
         let mut field = 0.0;
         for i in 0..7 {
@@ -1056,7 +1058,7 @@ mod tests {
         let period = 8e-12_f64;
         let end = origin + 2096e-12;
         let offset = origin + 2084e-12;
-        let clock = FieldScheduleClock::Fem { origin, offset, end };
+        let clock = FieldScheduleClock::Fem { origin, offset, end, resumed_at: None };
         let prior = origin + 261.0 * period;
         let mut early = prior;
         for _ in 0..8 {
@@ -1082,7 +1084,7 @@ mod tests {
     #[test]
     fn fem_table_keeps_a_real_last_interval_without_sampling_the_end_early() {
         let end = 2e-12 + 5e-19;
-        let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0, end };
+        let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0, end, resumed_at: None };
         for (period, due) in [(end, false), (2e-12, true)] {
             let mut store = TableStore::new(config(period));
             assert!(store.append_if_due_on_clock(&stats(0, 0.0), clock).unwrap());
@@ -1098,7 +1100,7 @@ mod tests {
         let start = 40e-12;
         let period = 1.5e-12;
         for offset in [start, start + 0.522e-12] {
-            let clock = FieldScheduleClock::Fem { origin: start, offset, end: start + 25.0 * period };
+            let clock = FieldScheduleClock::Fem { origin: start, offset, end: start + 25.0 * period, resumed_at: None };
             let mut store = TableStore::new(config(period));
             if offset == start {
                 assert!(store.append_if_due_on_clock(&stats(1, 0.1e-12), clock).unwrap());
@@ -1112,8 +1114,32 @@ mod tests {
     }
 
     #[test]
+    fn fem_table_of_a_rebuilt_segment_starts_at_the_next_grid_tick() {
+        // Pause between two ticks, and exactly on a tick that is already stored.
+        for (start, ticks) in [(166.5e-12, vec![168e-12, 176e-12]), (168e-12, vec![176e-12])] {
+            let clock = FieldScheduleClock::Fem {
+                origin: 0.0, offset: 0.0, end: 180e-12, resumed_at: Some(start),
+            };
+            let mut table = TableStore::new(config(8e-12));
+            let mut stored = Vec::new();
+            let steps = ((180e-12 - start) / 0.5e-12_f64).round() as u64;
+            for step in 1..=steps {
+                let time = start + step as f64 * 0.5e-12;
+                if table.append_if_due_on_clock(&stats(step, time), clock).unwrap() {
+                    assert_eq!(table.last_row().unwrap().sample_policy, None);
+                    stored.push(time);
+                }
+            }
+            assert_eq!(stored.len(), ticks.len(), "{stored:?}");
+            for (time, tick) in stored.iter().zip(&ticks) {
+                assert!((time - tick).abs() < 1e-24, "{time} {tick}");
+            }
+        }
+    }
+
+    #[test]
     fn fem_table_uses_the_stage_start_after_the_first_accepted_row() {
-        let clock = FieldScheduleClock::Fem { origin: 40e-12, offset: 0.0, end: 43e-12 };
+        let clock = FieldScheduleClock::Fem { origin: 40e-12, offset: 0.0, end: 43e-12, resumed_at: None };
         let mut store = TableStore::new(config(1.5e-12));
         assert!(store.append_if_due_on_clock(&stats(1, 40.1e-12), clock).unwrap());
         assert!(!store.append_if_due_on_clock(&stats(2, 40.522e-12), clock).unwrap());

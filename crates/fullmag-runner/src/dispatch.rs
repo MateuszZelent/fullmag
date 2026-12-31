@@ -4423,9 +4423,11 @@ fn execute_native_fem(
         artifact_writer.as_ref().and_then(|writer| writer.thermal_spectrum_request.as_ref()),
         plan, engine, until_seconds, &mut time_events,
     )?;
+    let clock = FieldScheduleClock::for_fem(plan, plan.time_stage.start_time_s + until_seconds);
     let mut field_schedules = collect_field_schedules(outputs)?;
     for schedule in &mut field_schedules {
-        schedule.next_time = plan.time_stage.start_time_s;
+        schedule.next_time =
+            clock.first_deadline(plan.time_stage.start_time_s, schedule.every_seconds);
     }
     let stage_autosave_initial_table_requested = native_fem_should_initialize_stage_autosave_table(
         artifact_writer
@@ -4742,7 +4744,6 @@ fn execute_native_fem(
     } else {
         ArtifactRecorder::in_memory(provenance.clone())
     };
-    let clock = FieldScheduleClock::for_fem(plan, plan.time_stage.start_time_s + until_seconds);
     if clock != FieldScheduleClock::Solver {
         artifacts.start_field_schedule(plan.time_stage.start_time_s, clock)?;
     }
@@ -4759,7 +4760,8 @@ fn execute_native_fem(
     {
         artifacts.record_stage_autosave_scalar(&current_stats)?;
     }
-    if needs_initial_snapshot && current_stats.step == 0 {
+    // A resumed segment starts from a state that the paused segment already stored.
+    if needs_initial_snapshot && current_stats.step == 0 && !clock.is_resumed() {
         record_native_fem_initial_field_snapshots(
             &mut backend,
             engine,

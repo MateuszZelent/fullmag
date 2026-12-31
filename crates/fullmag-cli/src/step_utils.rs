@@ -2214,6 +2214,18 @@ pub(crate) fn problem_with_frozen_spins_runtime_plan_binding(
     Ok(Some((candidate, binding.source_scene_revision)))
 }
 
+/// Bind a Frozen Spins edit to a copy and check that the copy still has a plan.
+pub(crate) fn frozen_spins_candidate(
+    problem: &ProblemIR,
+    binding: &fullmag_ir::FrozenSpinsRuntimePlanBindingIR,
+) -> Result<ProblemIR> {
+    let mut candidate = problem.clone();
+    apply_frozen_spins_binding(&mut candidate, binding);
+    validate_ir(&candidate)?;
+    fullmag_plan::plan(&candidate).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    Ok(candidate)
+}
+
 pub(crate) fn apply_frozen_spins_binding(
     candidate: &mut ProblemIR,
     binding: &fullmag_ir::FrozenSpinsRuntimePlanBindingIR,
@@ -2808,6 +2820,27 @@ mod tests {
                 [fullmag_ir::FROZEN_SPINS_SOURCE_STATE_REVISION_METADATA_KEY],
             json!(23)
         );
+    }
+
+    #[test]
+    fn frozen_spins_edit_without_matching_nodes_is_rejected_on_a_copy() {
+        let mut paused = fem_target_problem_ir(small_fem_cube_mesh());
+        paused.magnets[0].object_id = Some("track".to_string());
+        let before = paused.clone();
+        let mut command = frozen_spins_binding_command(23);
+        let binding = command.frozen_spins_runtime_plan_binding.as_mut().unwrap();
+        let accepted = frozen_spins_candidate(&paused, binding).expect("the whole track has nodes");
+        assert_eq!(accepted.magnetization_constraints, binding.magnetization_constraints);
+
+        // Keep the expression valid, but select no node of the track.
+        binding.selection_definitions[0].expression = serde_json::from_value(json!({
+            "kind": "not",
+            "expression": {"kind": "in_object", "object_id": "track"}
+        }))
+        .unwrap();
+        let error = frozen_spins_candidate(&paused, binding).unwrap_err().to_string();
+        assert!(error.contains("frozen_spins_fem_lowering_failed"), "{error}");
+        assert_eq!(paused, before);
     }
 
     #[test]
