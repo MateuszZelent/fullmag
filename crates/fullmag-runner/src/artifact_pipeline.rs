@@ -144,6 +144,7 @@ fn single_store_fields(
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ArtifactPipelineSummary {
+    pub solver_trace: Option<Arc<crate::solver_diagnostics::PendingSolverTrace>>,
     pub solver_resume: Option<crate::solver_recovery::ResumeProvenance>,
     pub scalar_rows_written: usize,
     pub field_snapshots_written: usize,
@@ -427,6 +428,14 @@ enum ArtifactJob {
     ScalarRow(StepStats),
     #[cfg_attr(
         not(any(feature = "fem-native", test)),
+        expect(
+            dead_code,
+            reason = "only native FEM time runs stream the solver trace"
+        )
+    )]
+    SolverStep(StepStats),
+    #[cfg_attr(
+        not(any(feature = "fem-native", test)),
         expect(dead_code, reason = "native FEM stage autosave records are produced by the fem-native lane")
     )]
     StageAutosaveScalarRow(StepStats),
@@ -481,9 +490,9 @@ impl ArtifactJob {
         match self {
             ArtifactJob::FieldScheduleStart { .. } => 0,
             ArtifactJob::TerminalHistory(value) => value.to_string().len() as u64,
-            ArtifactJob::ScalarRow(_) | ArtifactJob::StageAutosaveScalarRow(_) => {
-                std::mem::size_of::<StepStats>() as u64
-            }
+            ArtifactJob::ScalarRow(_)
+            | ArtifactJob::StageAutosaveScalarRow(_)
+            | ArtifactJob::SolverStep(_) => std::mem::size_of::<StepStats>() as u64,
             ArtifactJob::FieldSnapshot { snapshot, .. } => snapshot
                 .values
                 .len()
@@ -511,6 +520,8 @@ impl ArtifactJob {
 
 #[derive(Clone)]
 pub(crate) struct ArtifactPipelineSender {
+    #[cfg(any(feature = "fem-native", test))]
+    pub(crate) stream_solver_steps: bool,
     pub(crate) solver_recovery: Option<crate::solver_recovery::StepRecovery>,
     tx: SyncSender<ArtifactJob>,
     queue_depth: Arc<AtomicUsize>,
@@ -527,6 +538,11 @@ pub(crate) struct ArtifactPipelineSender {
 }
 
 impl ArtifactPipelineSender {
+    #[cfg(any(feature = "fem-native", test))]
+    pub(crate) fn send_solver_step(&self, step: StepStats) -> Result<(), RunError> {
+        self.push(ArtifactJob::SolverStep(step)).map(|_| ())
+    }
+
     pub(crate) fn requests_vortex_core(&self) -> bool {
         self.scalars_schema.include_vortex_core
     }
@@ -1196,6 +1212,8 @@ impl ArtifactPipeline {
     pub(crate) fn sender(&self) -> ArtifactPipelineSender {
         ArtifactPipelineSender {
             solver_recovery: None,
+            #[cfg(any(feature = "fem-native", test))]
+            stream_solver_steps: false,
             tx: self
                 .tx
                 .as_ref()
@@ -1632,10 +1650,8 @@ pub(crate) struct ArtifactRecorder {
     field_snapshot_count: usize,
     #[cfg(feature = "fem-native")]
     last_field_samples: std::collections::BTreeMap<String, Option<(u64, f64)>>,
-    /// Every accepted time-domain solver step, independent of user-visible
-    /// scalar/field output cadence.  The diagnostics writer consumes this
-    /// trace after execution; it must not be confused with `RunResult.steps`,
-    /// which intentionally contains only requested output rows.
+    /// The pending accepted step for a streamed FEM run, or the full trace
+    /// for other consumers. Scalar and field cadence are independent.
     solver_steps: Vec<StepStats>,
     cpu_adaptive_attempts: Vec<CpuAdaptiveAttemptBatch>,
     terminal_history_enabled: bool,
@@ -1833,6 +1849,48 @@ impl ArtifactRecorder {
             return pipeline.push(ArtifactJob::StageAutosaveScalarRow(stats.clone()));
         }
         Ok(ArtifactEnqueueMetrics::default())
+    }
+
+    #[cfg(any(feature = "fem-native", test))]
+    pub(crate) fn solver_trace_sender(&self) -> Option<&ArtifactPipelineSender> {
+        self.pipeline
+            .as_ref()
+            .filter(|writer| writer.stream_solver_steps)
+    }
+
+    /// Keep the last accepted step mutable until finalization records its costs.
+    /// The CLI also needs the first row and the first positive timing samples.
+    #[cfg(any(feature = "fem-native", test))]
+    pub(crate) fn record_fem_step(
+        &mut self,
+        stats: StepStats,
+        output: &mut Vec<StepStats>,
+    ) -> Result<(), RunError> {
+        if let Some(writer) = self
+            .pipeline
+            .as_ref()
+            .filter(|writer| writer.stream_solver_steps)
+        {
+            if let Some(previous) = self.solver_steps.pop() {
+                writer.send_solver_step(previous)?;
+            }
+            if let Some((last, earlier)) = output.split_last() {
+                let first_create = last.backend_create_wall_time_ns > 0
+                    && earlier
+                        .iter()
+                        .all(|row| row.backend_create_wall_time_ns == 0);
+                let first_demag = last.demag_solver_apply_wall_time_ns > 0
+                    && earlier
+                        .iter()
+                        .all(|row| row.demag_solver_apply_wall_time_ns == 0);
+                if !earlier.is_empty() && !first_create && !first_demag {
+                    output.pop();
+                }
+            }
+        }
+        self.record_solver_step(&stats);
+        output.push(stats);
+        Ok(())
     }
 
     /// Retain one accepted solver step for the LLG diagnostics artifacts.
@@ -2720,6 +2778,7 @@ fn writer_loop(
     // snapshots use JSON. The pending batch alone controls publication.
     let mut zarr_field_metadata = ZarrFieldMetadataBatch::default();
 
+    let mut solver_writer = None;
     let mut terminal_history: Option<BufWriter<File>> = None;
     let mut history_ordinals = std::collections::BTreeMap::<String, u64>::new();
     let mut scalar_byte_offset = {
@@ -2840,6 +2899,26 @@ fn writer_loop(
                 }
                 let writer = terminal_history.as_mut().ok_or("terminal history event has no header")?;
                 write_terminal_history_line(writer, &value)?;
+            }
+            ArtifactJob::SolverStep(stats) => {
+                let start = Instant::now();
+                if solver_writer.is_none() {
+                    solver_writer = Some(
+                        crate::solver_diagnostics::SolverTraceWriter::new(output_dir)
+                            .map_err(|error| format!("cannot stage solver trace: {error}"))?,
+                    );
+                }
+                solver_writer
+                    .as_mut()
+                    .expect("opened solver trace")
+                    .append(&stats)
+                    .map_err(|error| format!("cannot write solver step {}: {error}", stats.step))?;
+                record_writer_job_time(
+                    &mut summary,
+                    &diagnostics,
+                    ArtifactWriterJobKind::SolverStep,
+                    start.elapsed(),
+                );
             }
             ArtifactJob::ScalarRow(stats) => {
                 let job_start = std::time::Instant::now();
@@ -3275,6 +3354,12 @@ fn writer_loop(
         )?;
     }
 
+    if let Some(writer) = solver_writer {
+        summary.solver_trace = writer
+            .finish()
+            .map_err(|error| format!("cannot close solver trace: {error}"))?
+            .map(Arc::new);
+    }
     if let Some(mut writer) = terminal_history {
         write_terminal_history_line(&mut writer, &serde_json::json!({
             "kind": "seal", "schema_version": "fullmag.runner.output_inventory_seal.v1",
@@ -3474,6 +3559,7 @@ fn write_terminal_cpu_adaptive_attempts(
 
 enum ArtifactWriterJobKind {
     ScalarRow,
+    SolverStep,
     StageAutosaveTableRow,
     FieldSnapshot,
     #[cfg(any(feature = "cuda", feature = "fem-native"))]
@@ -3507,7 +3593,7 @@ fn record_writer_job_time(
                 .scalar_row_writer_wall_time_ns
                 .fetch_add(wall_time_ns, Ordering::Relaxed);
         }
-        ArtifactWriterJobKind::StageAutosaveTableRow => {}
+        ArtifactWriterJobKind::StageAutosaveTableRow | ArtifactWriterJobKind::SolverStep => {}
         ArtifactWriterJobKind::FieldSnapshot => {
             summary.field_snapshot_writer_wall_time_ns = summary
                 .field_snapshot_writer_wall_time_ns
@@ -4340,6 +4426,8 @@ mod tests {
     ) -> ArtifactPipelineSender {
         ArtifactPipelineSender {
             solver_recovery: None,
+            #[cfg(any(feature = "fem-native", test))]
+            stream_solver_steps: false,
             tx,
             queue_depth: Arc::new(AtomicUsize::new(initial_depth)),
             diagnostics: Arc::new(ArtifactPipelineDiagnosticsState::default()),
@@ -4459,6 +4547,66 @@ mod tests {
             .message
             .contains("waiting for terminal solver attempts"));
         stalled.join().expect("stalled receiver exits");
+    }
+
+    #[test]
+    fn fem_trace_keeps_one_mutable_step_and_the_first_timing_samples() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut sender = isolated_pipeline_sender(tx, 0);
+        sender.stream_solver_steps = true;
+        let mut recorder = ArtifactRecorder::streaming(ExecutionProvenance::default(), sender);
+        let mut output = Vec::new();
+        for step in 1..=512 {
+            let stats = StepStats {
+                step,
+                backend_create_wall_time_ns: if step == 2 { 10 } else { 0 },
+                demag_solver_apply_wall_time_ns: if step >= 4 { 25 } else { 0 },
+                ..StepStats::default()
+            };
+            recorder.record_fem_step(stats, &mut output).unwrap();
+            assert!(output.len() <= 4);
+            assert_eq!(recorder.solver_steps.len(), 1);
+            if step > 1 {
+                let ArtifactJob::SolverStep(previous) = rx.try_recv().unwrap() else {
+                    panic!("expected an accepted step");
+                };
+                assert_eq!(previous.step, step - 1);
+            }
+        }
+        let kept: Vec<_> = output.iter().map(|row| row.step).collect();
+        assert_eq!(kept, [1, 2, 4, 512]);
+        let mut last = recorder.take_solver_steps().pop().unwrap();
+        last.finalization_wall_time_ns = 211;
+        recorder
+            .solver_trace_sender()
+            .unwrap()
+            .send_solver_step(last)
+            .unwrap();
+        let ArtifactJob::SolverStep(final_step) = rx.try_recv().unwrap() else {
+            panic!("expected the corrected final step");
+        };
+        assert_eq!(final_step.step, 512);
+        assert_eq!(final_step.finalization_wall_time_ns, 211);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn full_history_consumers_keep_the_fem_output_and_diagnostics() {
+        let mut recorder = ArtifactRecorder::in_memory(ExecutionProvenance::default());
+        let mut output = Vec::new();
+        for step in 1..=9 {
+            recorder
+                .record_fem_step(
+                    StepStats {
+                        step,
+                        ..Default::default()
+                    },
+                    &mut output,
+                )
+                .unwrap();
+        }
+        assert_eq!(output.len(), 9);
+        assert_eq!(recorder.take_solver_steps().len(), 9);
     }
 
     #[test]

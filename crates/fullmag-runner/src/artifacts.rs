@@ -113,7 +113,7 @@ pub(crate) fn solver_diagnostic_trace_artifact(
         return None;
     }
     let payload = SolverDiagnosticTraceArtifact {
-        schema_version: "LLG-TD-ACCEPTED-TRACE-V1".to_string(),
+        schema_version: crate::solver_diagnostics::SOLVER_TRACE_SCHEMA.to_string(),
         steps,
     };
     Some(crate::types::AuxiliaryArtifact {
@@ -130,7 +130,9 @@ fn solver_diagnostic_steps(executed: &ExecutedRun) -> Option<Vec<StepStats>> {
         .and_then(|artifact| {
             serde_json::from_slice::<SolverDiagnosticTraceArtifact>(&artifact.bytes)
                 .ok()
-                .filter(|trace| trace.schema_version == "LLG-TD-ACCEPTED-TRACE-V1")
+                .filter(|trace| {
+                    trace.schema_version == crate::solver_diagnostics::SOLVER_TRACE_SCHEMA
+                })
                 .map(|trace| trace.steps)
         })
 }
@@ -243,6 +245,7 @@ struct RunMetadata<'a> {
     fem_cpu_relaxation_qualification: &'a serde_json::Value,
     fem_gpu_relaxation_qualification: &'a serde_json::Value,
     executed: &'a ExecutedRun,
+    scalar_rows: usize,
     accepted_solver_steps: u64,
     solver_resume: Option<&'a crate::solver_recovery::ResumeProvenance>,
     artifact_pipeline: &'a serde_json::Value,
@@ -308,7 +311,7 @@ impl serde::Serialize for RunMetadata<'_> {
         map.serialize_entry("build_identity", &build_identity_json())?;
         map.serialize_entry("status", &self.executed.result.status)?;
         map.serialize_entry("completion", &self.executed.result.completion)?;
-        map.serialize_entry("scalar_rows", &self.executed.result.steps.len())?;
+        map.serialize_entry("scalar_rows", &self.scalar_rows)?;
         if let Some(probe) = probe {
             map.serialize_entry("static_field_probe", &probe)?;
             map.serialize_entry("accepted_solver_steps", &0usize)?;
@@ -3360,6 +3363,28 @@ fn write_artifacts_with_modal_identity_and_thermal_state(
         None
     };
     let solver_resume = streamed.and_then(|summary| summary.solver_resume.as_ref());
+    let streamed_trace = streamed.and_then(|summary| summary.solver_trace.as_deref());
+    if let (Some(summary), Some(trace)) = (streamed, streamed_trace) {
+        if summary.output_dir.as_deref() != Some(output_dir)
+            || summary.producer_identity.as_ref()
+                != Some(&expected_artifact_producer_identity(problem))
+            || executed
+                .auxiliary_artifacts
+                .iter()
+                .any(|a| a.relative_path == SOLVER_DIAGNOSTIC_TRACE_ARTIFACT)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "streamed solver trace has a conflicting output, producer or duplicate trace",
+            ));
+        }
+        if summary.scalar_rows_written != trace.step_count {
+            eprintln!(
+                "[fullmag-runner] warning: exported {} scalar rows for {} accepted FEM steps",
+                summary.scalar_rows_written, trace.step_count,
+            );
+        }
+    }
     let diagnostic_steps = solver_diagnostic_steps(executed);
     let accepted_steps = diagnostic_steps
         .as_deref()
@@ -3473,7 +3498,14 @@ fn write_artifacts_with_modal_identity_and_thermal_state(
         fem_cpu_relaxation_qualification: &fem_cpu_relaxation_qualification,
         fem_gpu_relaxation_qualification: &fem_gpu_relaxation_qualification,
         executed,
-        accepted_solver_steps: {
+        scalar_rows: streamed
+            .filter(|summary| summary.solver_trace.is_some() && summary.scalar_rows_written > 0)
+            .map_or(executed.result.steps.len(), |summary| {
+                summary.scalar_rows_written
+            }),
+        accepted_solver_steps: if let Some(trace) = streamed_trace {
+            trace.step_count as u64
+        } else {
             let count_advances = match &plan.backend_plan {
                 BackendPlanIR::Fdm(fdm) => {
                     fdm.elastodynamics.is_some()
@@ -3540,12 +3572,12 @@ fn write_artifacts_with_modal_identity_and_thermal_state(
     });
     write_table_autosave_artifacts(output_dir, problem, &executed.result.steps, table_clock)?;
     if should_write_solver_diagnostics(plan, execution_provenance.timestep_policy.as_ref()) {
-        write_solver_diagnostics_artifacts(
-            output_dir,
-            plan,
-            execution_provenance.timestep_policy.as_ref(),
-            accepted_steps,
-        )?;
+        let policy = execution_provenance.timestep_policy.as_ref();
+        if let Some(trace) = streamed_trace {
+            write_solver_metadata(output_dir, plan, policy, trace.step_count, trace.attempt_count)?;
+        } else {
+            write_solver_diagnostics_artifacts(output_dir, plan, policy, accepted_steps)?;
+        }
     }
 
     let initial_time = if matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. }) {
@@ -3789,6 +3821,9 @@ fn write_artifacts_with_modal_identity_and_thermal_state(
         )?;
     }
 
+    if let Some(trace) = streamed_trace {
+        trace.publish(output_dir)?;
+    }
     Ok(())
 }
 
@@ -3810,29 +3845,35 @@ fn should_write_solver_diagnostics(
         )
 }
 
-fn fem_state_representation_name(
-    value: fullmag_quantities::FemStateRepresentation,
-) -> &'static str {
-    match value {
-        fullmag_quantities::FemStateRepresentation::LocalNodeAos => "local_node_aos",
-    }
-}
-
-fn fem_material_field_location_name(
-    value: fullmag_quantities::FemMaterialFieldLocation,
-) -> &'static str {
-    match value {
-        fullmag_quantities::FemMaterialFieldLocation::Scalar => "scalar",
-        fullmag_quantities::FemMaterialFieldLocation::NodalP1 => "nodal_p1",
-        fullmag_quantities::FemMaterialFieldLocation::ElementDg0 => "element_dg0",
-    }
-}
-
 fn write_solver_diagnostics_artifacts(
     output_dir: &Path,
     plan: &fullmag_ir::ExecutionPlanIR,
     timestep_policy: Option<&crate::types::TimestepPolicyProvenance>,
     steps: &[StepStats],
+) -> std::io::Result<()> {
+    let mut csv = crate::solver_diagnostics::SolverCsvWriter::new(
+        &output_dir.join("solver_steps.csv"),
+        &output_dir.join("solver_attempts.csv"),
+    )?;
+    for step in steps {
+        csv.append(step)?;
+    }
+    csv.flush()?;
+    write_solver_metadata(
+        output_dir,
+        plan,
+        timestep_policy,
+        steps.len(),
+        steps.iter().map(|step| step.solver_attempts.len()).sum(),
+    )
+}
+
+fn write_solver_metadata(
+    output_dir: &Path,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    timestep_policy: Option<&crate::types::TimestepPolicyProvenance>,
+    step_count: usize,
+    attempt_count: usize,
 ) -> std::io::Result<()> {
     let policy = match &plan.backend_plan {
         BackendPlanIR::Fem(fem) => serde_json::json!({
@@ -3873,117 +3914,6 @@ fn write_solver_diagnostics_artifacts(
         .unwrap(),
     )?;
 
-    let mut attempts = fs::File::create(output_dir.join("solver_attempts.csv"))?;
-    writeln!(attempts, "attempt,target_step,t_s,dt_attempt_s,eta,max_norm_defect,max_spin_rotation_rad,decision,reason,dt_next_s,demag_solves,demag_iterations,demag_residual,rhs_evals,estimator_order,adaptive_controller_policy_version,error_norm_type,active_node_count,active_measure,normalization_denominator,max_scaled_error,weighted_rms_error")?;
-    for step in steps {
-        for record in &step.solver_attempts {
-            writeln!(
-                attempts,
-                "{},{},{:.17e},{:.17e},{:.17e},{},{},{},{},{:.17e},{},{},{:.17e},{},{},{},{},{},{},{},{},{}",
-                record.attempt,
-                record.target_step,
-                record.time,
-                record.dt_attempt,
-                record.eta,
-                record
-                    .max_norm_defect
-                    .map(|value| format!("{value:.17e}"))
-                    .unwrap_or_default(),
-                record
-                    .max_spin_rotation
-                    .map(|value| format!("{value:.17e}"))
-                    .unwrap_or_default(),
-                record.decision,
-                record.reason,
-                record.dt_next,
-                record.demag_solves,
-                record.demag_iterations,
-                record.demag_residual,
-                record.rhs_evals,
-                record.estimator_order,
-                record
-                    .adaptive_controller_policy_version
-                    .as_deref()
-                    .unwrap_or_default(),
-                record.error_norm_type.as_deref().unwrap_or_default(),
-                record
-                    .active_node_count
-                    .map(|value| value.to_string())
-                    .unwrap_or_default(),
-                record
-                    .active_measure
-                    .map(|value| format!("{value:.17e}"))
-                    .unwrap_or_default(),
-                record
-                    .normalization_denominator
-                    .map(|value| format!("{value:.17e}"))
-                    .unwrap_or_default(),
-                record
-                    .max_scaled_error
-                    .map(|value| format!("{value:.17e}"))
-                    .unwrap_or_default(),
-                record
-                    .weighted_rms_error
-                    .map(|value| format!("{value:.17e}"))
-                    .unwrap_or_default(),
-            )?;
-        }
-    }
-
-    let mut accepted = fs::File::create(output_dir.join("solver_steps.csv"))?;
-    writeln!(accepted, "step,t_s,dt_s,error_estimate,max_error,dt_suggested_s,rejected_attempts,rhs_evals,demag_solves,demag_iterations,demag_residual,e_exchange_j,e_demag_j,e_zeeman_j,e_drive_j,e_anisotropy_j,e_dmi_j,e_total_j,max_rhs_per_s,max_torque_apm,accepted_energy_proof_available,accepted_energy_delta_j,accepted_energy_roundoff_bound_j,accepted_energy_delta_upper_j,armijo_increment_rhs_j,wall_time_ns,accepted,fem_representation_schema_version,fem_state_space,fem_ms_location,fem_a_location,fem_local_node_count,fem_true_node_count,fem_periodic_map_revision,fem_representation_copy_count,fem_gather_scatter_bytes,fem_invalid_space_assertion_count,fem_hot_loop_representation_copy_count,fem_hot_loop_gather_scatter_bytes")?;
-    let mut previous_step = None;
-    for step in steps {
-        let accepted_step = previous_step
-            .map(|previous| step.step > previous)
-            .unwrap_or(step.step > 0);
-        previous_step = Some(step.step);
-        let representation = step.fem_representation_receipt.as_ref();
-        writeln!(
-            accepted,
-            "{},{:.17e},{:.17e},{},{},{},{},{},{},{},{:.17e},{:.17e},{:.17e},{:.17e},{:.17e},{:.17e},{:.17e},{:.17e},{:.17e},{:.17e},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-            step.step,
-            step.time,
-            step.dt,
-            step.error_estimate.map(|value| format!("{value:.17e}")).unwrap_or_default(),
-            step.max_error.map(|value| format!("{value:.17e}")).unwrap_or_default(),
-            step.dt_suggested.map(|value| format!("{value:.17e}")).unwrap_or_default(),
-            step.rejected_attempts,
-            step.rhs_evals,
-            step.demag_solves,
-            step.poisson_iterations,
-            step.poisson_final_residual,
-            step.e_ex,
-            step.e_demag,
-            step.e_ext,
-            step.e_drive,
-            step.e_ani,
-            step.e_dmi,
-            step.e_total,
-            step.max_rhs_norm_per_s.max(step.max_dm_dt),
-            step.max_torque_Apm,
-            step.accepted_energy_proof_available,
-            step.accepted_energy_delta_j.map(|value| format!("{value:.17e}")).unwrap_or_default(),
-            step.accepted_energy_roundoff_bound_j.map(|value| format!("{value:.17e}")).unwrap_or_default(),
-            step.accepted_energy_delta_upper_j.map(|value| format!("{value:.17e}")).unwrap_or_default(),
-            step.armijo_increment_rhs_j.map(|value| format!("{value:.17e}")).unwrap_or_default(),
-            step.wall_time_ns,
-            accepted_step,
-            representation.map(|receipt| receipt.schema_version.to_string()).unwrap_or_default(),
-            representation.map(|receipt| fem_state_representation_name(receipt.state_space)).unwrap_or_default(),
-            representation.map(|receipt| fem_material_field_location_name(receipt.ms_location)).unwrap_or_default(),
-            representation.map(|receipt| fem_material_field_location_name(receipt.a_location)).unwrap_or_default(),
-            representation.map(|receipt| receipt.local_node_count.to_string()).unwrap_or_default(),
-            representation.map(|receipt| receipt.true_node_count.to_string()).unwrap_or_default(),
-            representation.map(|receipt| receipt.periodic_map_revision.to_string()).unwrap_or_default(),
-            representation.map(|receipt| receipt.representation_copy_count.to_string()).unwrap_or_default(),
-            representation.map(|receipt| receipt.gather_scatter_bytes.to_string()).unwrap_or_default(),
-            representation.map(|receipt| receipt.invalid_space_assertion_count.to_string()).unwrap_or_default(),
-            representation.map(|receipt| receipt.hot_loop_representation_copy_count.to_string()).unwrap_or_default(),
-            representation.map(|receipt| receipt.hot_loop_gather_scatter_bytes.to_string()).unwrap_or_default(),
-        )?;
-    }
-
     fs::write(
         output_dir.join("qualification.json"),
         serde_json::to_string_pretty(&serde_json::json!({
@@ -3991,8 +3921,8 @@ fn write_solver_diagnostics_artifacts(
             "status": "not_evaluated",
             "reason": "Scientific qualification is produced by the dedicated qualification gate; artifact creation alone is not evidence of validation.",
             "timestep_qualification": timestep_qualification,
-            "accepted_steps": steps.len(),
-            "attempt_records": steps.iter().map(|step| step.solver_attempts.len()).sum::<usize>(),
+            "accepted_steps": step_count,
+            "attempt_records": attempt_count,
             "checks": [],
         })).unwrap(),
     )?;
@@ -8123,6 +8053,100 @@ mod tests {
         }
     }
 
+    #[test]
+    fn write_artifacts_publishes_the_streamed_trace_and_refuses_a_foreign_one() {
+        use crate::artifact_pipeline::ArtifactPipelineSummary;
+
+        let problem = fullmag_ir::ProblemIR::bootstrap_example();
+        let plan = test_fem_execution_plan();
+        let BackendPlanIR::Fem(fem) = &plan.backend_plan else { unreachable!() };
+        let count = fem.mesh.nodes.len();
+        let row = |step: u64| StepStats {
+            step,
+            time: step as f64 * 1.0e-13,
+            dt: 1.0e-13,
+            rhs_evals: 4,
+            ..StepStats::default()
+        };
+        // The run keeps one row in memory. The trace has all three steps.
+        let executed = ExecutedRun {
+            result: RunResult {
+                status: RunStatus::Completed,
+                steps: vec![row(3)],
+                final_magnetization: vec![[1.0, 0.0, 0.0]; count],
+                completion: None,
+            },
+            initial_magnetization: vec![[1.0, 0.0, 0.0]; count],
+            field_snapshots: Vec::new(),
+            field_snapshot_count: 0,
+            auxiliary_artifacts: Vec::new(),
+            provenance: ExecutionProvenance {
+                execution_engine: "fem_cpu_native".into(),
+                precision: "double".into(),
+                timestep_policy: crate::resolve_timestep_policy(
+                    Some(IntegratorChoice::Rk4),
+                    Some(1.0e-13),
+                    None,
+                    crate::types::TimestepExecutionLane::fem_cpu(ExecutionPrecision::Double),
+                )
+                .ok(),
+                ..Default::default()
+            },
+        };
+        let root = tempfile::tempdir().unwrap();
+        let summary = |name: &str| {
+            let output = root.path().join(name);
+            fs::create_dir_all(&output).unwrap();
+            let mut writer = crate::solver_diagnostics::SolverTraceWriter::new(&output).unwrap();
+            for step in 1..=3 {
+                writer.append(&row(step)).unwrap();
+            }
+            let trace = writer.finish().unwrap().expect("three steps");
+            let summary = ArtifactPipelineSummary {
+                solver_trace: Some(std::sync::Arc::new(trace)),
+                scalar_rows_written: 3,
+                output_dir: Some(output.clone()),
+                producer_identity: Some(expected_artifact_producer_identity(&problem)),
+                ..Default::default()
+            };
+            (output, summary)
+        };
+
+        let (output, streamed) = summary("run");
+        write_artifacts(&output, &problem, &plan, &executed, Some(&streamed)).unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("metadata.json")).unwrap()).unwrap();
+        assert_eq!(metadata["scalar_rows"], 3);
+        assert_eq!(metadata["accepted_solver_steps"], 3);
+        let trace: SolverDiagnosticTraceArtifact = serde_json::from_slice(
+            &fs::read(output.join(SOLVER_DIAGNOSTIC_TRACE_ARTIFACT)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(trace.steps.iter().map(|step| step.step).collect::<Vec<_>>(), [1, 2, 3]);
+        let rows = fs::read_to_string(output.join("solver_steps.csv")).unwrap();
+        assert_eq!(rows.lines().count(), 4, "a header and three steps");
+        assert!(output.join("solver_attempts.csv").is_file());
+
+        let refused = |output: &Path, executed: &ExecutedRun, streamed: &ArtifactPipelineSummary| {
+            let error = write_artifacts(output, &problem, &plan, executed, Some(streamed))
+                .expect_err("a foreign or duplicate trace must be refused");
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+            assert!(!output.join("solver_steps.csv").exists());
+        };
+        let (output, mut streamed) = summary("other_output");
+        streamed.output_dir = Some(root.path().join("elsewhere"));
+        refused(&output, &executed, &streamed);
+        let (output, mut streamed) = summary("other_producer");
+        streamed.producer_identity.as_mut().unwrap().problem_name.push_str("-other");
+        refused(&output, &executed, &streamed);
+        let (output, streamed) = summary("duplicate");
+        let mut duplicate = executed.clone();
+        duplicate
+            .auxiliary_artifacts
+            .push(solver_diagnostic_trace_artifact(vec![row(1)]).unwrap());
+        refused(&output, &duplicate, &streamed);
+    }
+
     fn retained_current_inspection_plan() -> ExecutionPlanIR {
         let mut wire: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/runtime/antenna-standalone-pipeline.json"
@@ -12232,6 +12256,33 @@ mod tests {
     }
 
     #[test]
+    fn scripted_fem_keeps_history_for_a_spectrum_or_a_standalone_table() {
+        let plan = test_fem_execution_plan();
+        let mut problem = fem_execution_problem("cpu", ExecutionMode::Strict);
+        assert!(crate::can_stream_scripted_steps(&problem, &plan));
+        problem.problem_meta.runtime_metadata.insert(
+            "spin_wave_response".into(),
+            serde_json::json!({"analysis": "gamma"}),
+        );
+        assert!(!crate::can_stream_scripted_steps(&problem, &plan));
+        problem
+            .problem_meta
+            .runtime_metadata
+            .remove("spin_wave_response");
+        problem.study.sampling_mut().table_autosave = Some(fullmag_ir::TableAutosaveIR {
+            kind: "table_autosave".into(),
+            table_id: "energy".into(),
+            sample_period_s: Some(1e-12),
+            sample_period_policy: None,
+            resolved_sample_period_s: None,
+            every_steps: None,
+            quantities: vec!["t".into(), "E_total".into()],
+            expressions: vec![],
+        });
+        assert!(!crate::can_stream_scripted_steps(&problem, &plan));
+    }
+
+    #[test]
     fn solver_diagnostics_keep_attempts_separate_from_accepted_steps() {
         let root = std::env::temp_dir().join(format!(
             "fullmag-solver-diagnostics-{}",
@@ -12315,6 +12366,59 @@ mod tests {
                 ..StepStats::default()
             },
         ];
+        // Exercise the same retry and representation records across buffer boundaries.
+        for count in [0, 1, 2, 513] {
+            let target = tempfile::tempdir().unwrap();
+            let reference = tempfile::tempdir().unwrap();
+            let mut rows = Vec::new();
+            for index in 0..count {
+                let mut row = steps[index % steps.len()].clone();
+                row.step = index as u64 + 1;
+                row.time = row.step as f64 * 2.5e-12;
+                for attempt in &mut row.solver_attempts {
+                    attempt.target_step = row.step;
+                }
+                rows.push(row);
+            }
+            if let Some(last) = rows.last_mut() {
+                last.finalization_wall_time_ns = 21;
+                last.wall_time_ns += 21;
+            }
+            let mut writer =
+                crate::solver_diagnostics::SolverTraceWriter::new(target.path()).unwrap();
+            for row in &rows {
+                writer.append(row).unwrap();
+            }
+            let pending = writer.finish().unwrap();
+            let trace = target.path().join(SOLVER_DIAGNOSTIC_TRACE_ARTIFACT);
+            assert!(!trace.exists());
+            let legacy = solver_diagnostic_trace_artifact(rows);
+            if let Some(expected) = legacy {
+                let decoded: SolverDiagnosticTraceArtifact =
+                    serde_json::from_slice(&expected.bytes).unwrap();
+                write_solver_diagnostics_artifacts(
+                    reference.path(),
+                    &test_fem_execution_plan(),
+                    None,
+                    &decoded.steps,
+                )
+                .unwrap();
+                let pending = pending.unwrap();
+                assert_eq!(pending.step_count, count);
+                assert_eq!(pending.attempt_count, count.div_ceil(2) * 2);
+                pending.publish(target.path()).unwrap();
+                assert_eq!(fs::read(trace).unwrap(), expected.bytes);
+                for name in ["solver_steps.csv", "solver_attempts.csv"] {
+                    assert_eq!(
+                        fs::read(target.path().join(name)).unwrap(),
+                        fs::read(reference.path().join(name)).unwrap(),
+                    );
+                }
+            } else {
+                assert_eq!(count, 0);
+                assert!(pending.is_none());
+            }
+        }
         write_solver_diagnostics_artifacts(&root, &test_fem_execution_plan(), None, &steps)
             .unwrap();
         write_solver_diagnostics_artifacts(&replay_root, &test_fem_execution_plan(), None, &steps)

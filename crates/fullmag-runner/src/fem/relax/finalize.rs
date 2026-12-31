@@ -162,7 +162,7 @@ mod tests {
         let finalize = include_str!("finalize.rs");
 
         assert!(direct.contains("artifacts.record_solver_step(&accepted_stats);"));
-        assert!(llg.contains("artifacts.record_solver_step(&stats);"));
+        assert!(llg.contains("artifacts.record_fem_step(stats, steps)?;"));
         assert!(finalize.contains("artifacts.take_solver_steps()"));
         assert!(finalize.contains("solver_diagnostic_trace_artifact(diagnostic_steps)"));
     }
@@ -1348,6 +1348,7 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
         finalization_field_copy_wall_time_ns.saturating_add(elapsed_ns(copy_start));
     finalization_field_copy_bytes =
         finalization_field_copy_bytes.saturating_add(vector3_f64_bytes(final_magnetization.len()));
+    let trace_writer = artifacts.solver_trace_sender().cloned();
     let mut diagnostic_steps = artifacts.take_solver_steps();
     let final_cpu_fixed_coupling = backend.cpu_fixed_coupling_telemetry()?;
     let final_mech_solver = if backend.has_cpu_mechanics() {
@@ -1483,7 +1484,12 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
             .wall_time_ns
             .saturating_add(finalization_wall_time_ns);
     }
-    if let Some(trace) = crate::artifacts::solver_diagnostic_trace_artifact(diagnostic_steps) {
+    if let Some(writer) = trace_writer {
+        for step in diagnostic_steps {
+            writer.send_solver_step(step)?;
+        }
+    } else if let Some(trace) = crate::artifacts::solver_diagnostic_trace_artifact(diagnostic_steps)
+    {
         auxiliary_artifacts.push(trace);
     }
     let status = if finalization.paused {

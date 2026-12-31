@@ -116,6 +116,11 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api log_filter_tests::verbose_switch_enables_only_the_live_sync_target -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::warning_throttle_admits_each_key_once_per_interval_and_counts_repeats -- --exact
 
+      - name: Verify unfinished solver diagnostics stay private
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api artifacts::tests::solver_staging_files_are_not_published_artifacts -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::workspace_archive::tests::the_zip_holds_exactly_the_folder_tree_with_relative_names -- --exact
+
       - name: Verify live spatial fields are captured on demand
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api accepted_live_demand::tests::worker_demand_defaults_to_m_and_can_clear_requested_fields -- --exact

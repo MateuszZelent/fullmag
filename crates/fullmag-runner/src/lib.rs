@@ -282,6 +282,7 @@ pub mod runtime_registry;
 mod scalar_metrics;
 mod static_field_probe;
 mod schedules;
+mod solver_diagnostics;
 mod solver_profile;
 pub mod solver_recovery;
 mod solver_runtime;
@@ -769,6 +770,7 @@ pub use runtime_registry::{
     EngineAvailabilityStatus, HostCapabilityMatrix, HostEngineEntry, RuntimeManifest,
     RuntimeRegistry,
 };
+pub use solver_diagnostics::SOLVER_STAGING_PREFIX;
 pub use solver_profile::{
     current_thread_cpu_time_ns, elapsed_current_thread_cpu_ns, LivePublisherDiagnostics,
     RateMetric, SolverProfileAggregates, SolverProfileConfig, SolverProfileOverheadDiagnostics,
@@ -6431,6 +6433,7 @@ pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -6495,6 +6498,7 @@ pub fn run_with_accepted_step_recovery(
         None,
         None,
         recovery,
+        None,
     )
 }
 
@@ -6528,6 +6532,7 @@ pub fn run_planned_problem_with_live_preview_and_artifact_identity(
         initial_snapshot,
         on_step,
         Some(artifact_identity),
+        None,
         None,
         None,
     )
@@ -6569,7 +6574,7 @@ pub fn run_planned_problem_with_live_preview_and_frozen_stage_context_and_observ
     let initial_snapshot = initial_texture_snapshot_requested(problem)?;
     run_planned_problem_with_live_preview_artifact_context(problem, plan, None, until_seconds,
         output_dir, autosave_root, field_cadence, &display_selection, interrupt_requested,
-        initial_snapshot, on_step, None, Some((frozen, source_frozen_plan)), None)
+        initial_snapshot, on_step, None, Some((frozen, source_frozen_plan)), None, None)
 }
 
 fn live_step_action_with_interrupt<T>(
@@ -6722,6 +6727,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
     artifact_identity: Option<&eigen::FrequencyDomainArtifactIdentity>,
     frozen_stage: Option<(&constraints::FrozenStageContextV1, Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>)>,
     recovery: Option<solver_recovery::StepRecovery>,
+    omitted: Option<&mut OmittedStepCounts>,
 ) -> Result<RunResult, RunError> {
     if matches!(problem.study, fullmag_ir::StudyIR::FloquetStability { .. }) {
         return Err(RunError { message: "floquet_stability requires a completed orbit from the ordered study".into() });
@@ -6825,6 +6831,10 @@ fn run_planned_problem_with_live_preview_artifact_context(
     let artifact_writer = Some(sender.clone());
     let writer_for_lane = |eligible: bool, lane: &str, gpu_uuid: Option<&str>| {
         let mut writer = sender.clone();
+        #[cfg(feature = "fem-native")]
+        if omitted.is_some() && !sender.requests_vortex_core() && sender.thermal_spectrum_request.is_none() {
+            writer.stream_solver_steps = true;
+        }
         if let Some(recovery) = &recovery {
             let sampling = problem.study.sampling();
             if eligible && sampling.table_autosave.is_none() && sampling.stage_autosave.is_none()
@@ -7115,6 +7125,19 @@ fn run_planned_problem_with_live_preview_artifact_context(
     if let Some(recovery) = &recovery {
         pipeline_summary.solver_resume = recovery.resume_provenance()?;
     }
+    if let (Some(counts), Some(trace)) = (omitted, pipeline_summary.solver_trace.as_ref()) {
+        let retained = &executed.result.steps;
+        let retained_rhs: u64 = retained.iter().map(|row| u64::from(row.rhs_evals)).sum();
+        if trace.step_count < retained.len() || trace.rhs_evals < retained_rhs {
+            eprintln!(
+                "[fullmag-runner] warning: FEM trace has {} steps and {} RHS evaluations, \
+                 retained samples have {} steps and {retained_rhs} RHS evaluations",
+                trace.step_count, trace.rhs_evals, retained.len(),
+            );
+        }
+        counts.steps = trace.step_count.saturating_sub(retained.len());
+        counts.rhs_evals = trace.rhs_evals.saturating_sub(retained_rhs);
+    }
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
@@ -7335,6 +7358,80 @@ pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot
     )
 }
 
+/// Totals for accepted steps written to the trace but omitted from the CLI result.
+#[derive(Default)]
+pub struct OmittedStepCounts {
+    pub steps: usize,
+    pub rhs_evals: u64,
+}
+
+fn can_stream_scripted_steps(problem: &ProblemIR, plan: &fullmag_ir::ExecutionPlanIR) -> bool {
+    // The standalone table and spectral analysis consume the full step slice.
+    matches!(&plan.backend_plan, BackendPlanIR::Fem(fem)
+        if fem.relaxation.is_none()
+            && fem.mechanics.is_none()
+            && fem.magnetoelastic.is_none()
+            && fem.mtj_interfaces.is_none())
+        && matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. })
+        && problem.study.sampling().table_autosave.is_none()
+        && !problem
+            .problem_meta
+            .runtime_metadata
+            .contains_key("spin_wave_response")
+}
+
+/// Execute a CLI stage. Native FEM time runs can return only the boundary
+/// and timing samples. The callback and the on-disk diagnostics stay complete.
+/// Use the full-history entry points if later work needs every step in memory.
+pub fn run_scripted_stage_with_live_preview(
+    problem: &ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    fem_mesh_identity: Option<&StageFemMeshIdentity>,
+    until_seconds: f64,
+    output_dir: &Path,
+    autosave_root: &Path,
+    field_every_n: u64,
+    display_selection: &(dyn Fn() -> DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    initial_snapshot: bool,
+    hysteresis_stage_id: Option<&str>,
+    frozen_stage: Option<(
+        &constraints::FrozenStageContextV1,
+        Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>,
+    )>,
+    omitted: &mut OmittedStepCounts,
+    on_step: impl FnMut(StepUpdate) -> StepAction + Send,
+) -> Result<RunResult, RunError> {
+    *omitted = OmittedStepCounts::default();
+    if frozen_stage.is_none()
+        && can_stream_scripted_steps(problem, plan)
+        && !artifacts::is_non_zero_mpi_rank()
+    {
+        return run_planned_problem_with_live_preview_artifact_context(
+            problem,
+            plan,
+            fem_mesh_identity,
+            until_seconds,
+            output_dir,
+            autosave_root,
+            LiveFieldCadence::every_n_steps(field_every_n),
+            display_selection,
+            interrupt_requested,
+            initial_snapshot,
+            on_step,
+            None,
+            None,
+            None,
+            Some(omitted),
+        );
+    }
+    run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root_and_frozen_stage_context(
+        problem, plan, fem_mesh_identity, until_seconds, output_dir, autosave_root,
+        field_every_n, display_selection, interrupt_requested, initial_snapshot,
+        hysteresis_stage_id, frozen_stage, on_step,
+    )
+}
+
 /// Headless full-history stage entry with the existing preview callback owner.
 pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root_and_frozen_stage_context(
     problem: &ProblemIR,
@@ -7358,7 +7455,7 @@ pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot
     }
     run_planned_problem_with_live_preview_artifact_context(problem, plan, fem_mesh_identity,
         until_seconds, output_dir, autosave_root, LiveFieldCadence::every_n_steps(field_every_n),
-        display_selection, interrupt_requested, initial_snapshot, on_step, None, frozen_stage, None)
+        display_selection, interrupt_requested, initial_snapshot, on_step, None, frozen_stage, None, None)
 }
 
 /// Run an FDM problem using a persistent interactive runtime for low-latency
