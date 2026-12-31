@@ -104,7 +104,7 @@ class ReadbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             readback(self.source, self.run, self.sha, previous["sha256"])
 
-    def test_binary_and_zarr_response_must_agree(self):
+    def _response(self):
         root = self.artifacts
         (root / "scalars.csv").write_bytes(b"step,time\n1,0\n")
         for path, width, name in (("vector_xyz_complex", 3, "vector_xyz.bin"),
@@ -118,7 +118,34 @@ class ReadbackTests(unittest.TestCase):
             dest = root / "response/field_payloads/frequency_0000" / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
-        self.assertEqual(verify_response(root)["values"], 10)
+        return root, arr, dest, data
+
+    def test_all_frequency_arrays_must_agree_with_their_binary_copy_and_manifest(self):
+        from shutil import copytree
+        root, *_ = self._response()
+        for store in ("field_payloads.zarr", "field_payloads"):
+            base = root / "response" / store
+            copytree(base / "frequency_0000", base / "frequency_0001")
+        paths = ["response/frequency_points/frequency_0000.json",
+                 "response/frequency_points/frequency_0001.json"]
+        manifest = {"diagnostics": {"completed_frequency_point_count": 2},
+                    "artifacts": {"frequency_point_paths": paths}}
+        self.assertEqual(verify_response(root, manifest)["values"], 20)
+        for count, names in ((True, paths[:1]), (1, paths[:1]), (2, paths[::-1]),
+                             (2, paths[:1] * 2), (3, paths), (None, paths)):
+            with self.subTest(count=count, paths=names), self.assertRaises(ValueError):
+                verify_response(root, {"diagnostics": {"completed_frequency_point_count": count},
+                                       "artifacts": {"frequency_point_paths": names}})
+        other = root / "response/field_payloads/frequency_0001/vector.bin"
+        other.write_bytes(b"!" * other.stat().st_size)
+        with self.assertRaisesRegex(ValueError, "Mismatched response data"):
+            verify_response(root, manifest)
+
+    def test_binary_and_zarr_response_must_agree(self):
+        root, arr, dest, data = self._response()
+        manifest = {"diagnostics": {"completed_frequency_point_count": 1},
+                    "artifacts": {"frequency_point_paths": ["response/frequency_points/frequency_0000.json"]}}
+        self.assertEqual(verify_response(root, manifest)["values"], 10)
         metadata = arr / ".zarray"
         spec = json.loads(metadata.read_bytes())
         spec["shape"][0] = spec["chunks"][0] = 2
@@ -126,13 +153,13 @@ class ReadbackTests(unittest.TestCase):
         dest.write_bytes(data * 2)
         (arr / "0.0.0").write_bytes(data * 2)
         with self.assertRaisesRegex(ValueError, "node counts"):
-            verify_response(root)
+            verify_response(root, manifest)
         spec["shape"][0] = spec["chunks"][0] = 1
         metadata.write_text(json.dumps(spec))
         (arr / "0.0.0").write_bytes(data)
         dest.write_bytes(b"!" * len(data))
         with self.assertRaises(ValueError):
-            verify_response(root)
+            verify_response(root, manifest)
 
     def test_large_finite_vector_stream_is_not_a_json_document(self):
         from podman_storage_readback import vector_digest

@@ -28,7 +28,7 @@ STORAGE_CHECKS = {
         'test_docker_engine_inventory', 'test_docker_storage_inventory',
         'test_docker_group_close', 'test_docker_group_preservation',
         'test_docker_worktree_finish', 'test_docker_retirement_crash_boundary',
-        'test_docker_volume_verification_interrupted',
+        'test_docker_volume_verification_interrupted', 'test_docker_preaccepted_clock',
     ),
     'storage-p1': (
         'test_backend_package_metrics', 'test_backend_package_profile',
@@ -46,7 +46,8 @@ STORAGE_CHECKS = {
         'test_docker_worktree_images', 'test_docker_volume_cache_maintenance',
     ),
     'storage-p4': (
-        'test_docker_storage_writers', 'test_podman_storage_readback', 'test_backend_compiler_cache',
+        'test_docker_storage_writers', 'test_podman_storage_readback', 'test_podman_storage_performance',
+        'test_backend_compiler_cache',
         'test_docker_frontend_cache_named_volume',
         'test_docker_nf_common_volume', 'test_docker_boris_host_admission',
         'test_docker_script_output_permissions', 'test_docker_script_output_mounts', 'test_linux_native_host',

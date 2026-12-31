@@ -500,7 +500,16 @@ class GitIndexReuseTests(unittest.TestCase):
         self.assertEqual(self.receipt.read_bytes(), self.before)
 
     def test_codegen_and_build_version_keep_the_compiled_source_identity(self):
-        import build_version
+        try:
+            import build_version
+        except ModuleNotFoundError as error:
+            if error.name != "tomli":
+                raise
+            # The offline Python 3.10 probe has pip's copy of the TOML parser,
+            # without the wheel builder's isolated build-system dependencies.
+            from pip._vendor import tomli
+            with patch.dict(sys.modules, {"tomli": tomli}):
+                import build_version
         import docker_dev_codegen as codegen
         def execute(container, arguments, **options):
             probe = arguments[2].replace("/build/codegen-source-probe", str(self.build / "probe"))

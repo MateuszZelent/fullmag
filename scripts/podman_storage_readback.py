@@ -93,8 +93,8 @@ def vector_digest(path, size):
                             info.st_mtime_ns, info.st_ctime_ns), vector=True)
 
 
-def verify_response(root):
-    """Check both representations of the single-frequency free FEM fixture."""
+def verify_response(root, manifest):
+    """Check each frequency of the completed FEM sweep in both representations."""
     rows = csv.reader(io.StringIO(_raw(root / "scalars.csv").decode("utf-8")))
     header = next(rows, [])
     require(header[:2] == ["step", "time"] and len(set(header)) == len(header), "Invalid scalar columns")
@@ -104,11 +104,30 @@ def verify_response(root):
                 "Malformed scalar sample")
         count += 1
     require(count, "No scalar samples")
+    points = manifest["diagnostics"].get("completed_frequency_point_count")
+    paths = manifest["artifacts"].get("frequency_point_paths")
+    require(type(points) is int and points > 0 and isinstance(paths, list) and points == len(paths),
+            "Invalid completed frequency count")
+    names = [f"frequency_{index:04d}" for index in range(points)]
+    require(paths == [f"response/frequency_points/{name}.json" for name in names],
+            "Point paths differ from the ordered frequency sweep")
+    for store in ("field_payloads.zarr", "field_payloads"):
+        base = _directory(root / "response" / store)
+        require({p.name for p in base.iterdir() if not p.name.startswith(".")} == set(names),
+                "Stored fields differ from the completed frequency sweep")
     values = 0
     nodes = None
+    for name in names:
+        size, nodes = _verify_frequency(root, name, nodes)
+        values += size
+    return dict(scalar_samples=count, values=values)
+
+
+def _verify_frequency(root, frequency, nodes):
+    values = 0
     for name, width, raw in (("vector_xyz_complex", 3, "vector_xyz.bin"),
                              ("vector_tangent_complex", 2, "vector.bin")):
-        arr = root / "response/field_payloads.zarr/frequency_0000" / name
+        arr = root / "response/field_payloads.zarr" / frequency / name
         spec = read_json(arr / ".zarray")
         shape = spec.get("shape")
         require(isinstance(shape, list) and len(shape) == 3 and all(type(i) is int for i in shape)
@@ -120,11 +139,11 @@ def verify_response(root):
             nodes = shape[0]
         require(nodes == shape[0], "XYZ and tangent node counts differ")
         size = math.prod(shape) * 8
-        binary = root / "response/field_payloads/frequency_0000" / raw
+        binary = root / "response/field_payloads" / frequency / raw
         require(vector_digest(arr / "0.0.0", size) == vector_digest(binary, size),
                 "Mismatched response data")
         values += math.prod(shape)
-    return dict(scalar_samples=count, values=values)
+    return values, nodes
 
 
 def readback(source: Path, run: str, source_sha256: str, previous=None):
@@ -186,7 +205,7 @@ def readback(source: Path, run: str, source_sha256: str, previous=None):
                 and family["resolved_execution"]["resolved_execution_lane"] == "production_" + resolved["device"],
                 "Response identity mismatch")
         require(resolved["backend"] == "fem", "Unexpected response backend")
-        metrics = verify_response(root)
+        metrics = verify_response(root, family)
     hashes = {name: file_hash(selected / name, row) for name, row in sorted(before.items()) if row[0]}
     require(inventory(selected) == before and root_hashes() == outer and digest(_raw(source)) == source_sha256,
             "Output or source changed while reading")
