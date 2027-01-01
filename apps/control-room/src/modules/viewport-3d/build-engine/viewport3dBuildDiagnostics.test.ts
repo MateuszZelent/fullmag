@@ -173,7 +173,7 @@ describe("viewport3dBuildDiagnostics", () => {
       queueWaitMs: 20,
       severity: "warning",
       startTimeMs: 10,
-      timestampMs: 90,
+      timestampMs: Math.round(performance.timeOrigin + 90),
       workerComputeMs: 60,
     });
     expect(record.detail).toMatchObject({
@@ -186,6 +186,32 @@ describe("viewport3dBuildDiagnostics", () => {
       state: "ready",
       workerComputeMs: 60,
     });
+  });
+
+  it("keeps the scheduler's Unix time without a Performance clock", () => {
+    vi.stubGlobal("performance", undefined);
+    try {
+      const record = createDiagnosticRecordFromViewport3DBuildDiagnostic(
+        buildDiagnosticRecord({ finishedAtMs: 1_798_900_000_090 }),
+      );
+      expect(record.timestampMs).toBe(1_798_900_000_090);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("uses the recording date when a relative clock lacks a time origin", () => {
+    const before = Date.now();
+    vi.stubGlobal("performance", { now: () => 90 });
+    try {
+      const record = createDiagnosticRecordFromViewport3DBuildDiagnostic(
+        buildDiagnosticRecord(),
+      );
+      expect(record.timestampMs).toBeGreaterThanOrEqual(before);
+      expect(record.timestampMs).toBeLessThanOrEqual(Date.now());
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("publishes build diagnostics to current subscribers only", () => {
