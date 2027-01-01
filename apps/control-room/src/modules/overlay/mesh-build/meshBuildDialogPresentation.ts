@@ -163,23 +163,22 @@ function resolveStrategyLabel(
   order: number,
   isMixedAcrossObjects: boolean,
 ): string {
-  const orderTag = order === 2 ? "P2" : "P1";
   const tetLabel = order === 2 ? "Tet10" : "Tet4";
   const normalized = strategyRaw?.toLowerCase() ?? "free_tetrahedral";
   if (normalized === "swept_hex") {
     return isMixedAcrossObjects
-      ? `${orderTag} Mixed · Swept hex`
-      : `${orderTag} Hex8 · Swept hex`;
+      ? `Mixed · Swept hex`
+      : `Hex8 · Swept hex`;
   }
   if (normalized === "swept_prism" || normalized === "prismatic") {
     return isMixedAcrossObjects
-      ? `${orderTag} Mixed · Swept prism`
-      : `${orderTag} Prism6 · Swept prism`;
+      ? `Mixed · Swept prism`
+      : `Prism6 · Swept prism`;
   }
   if (normalized === "thin_film_tetrahedral") {
-    return `${orderTag} ${tetLabel} · Thin-film tet`;
+    return `${tetLabel} · Thin-film tet`;
   }
-  return `${orderTag} ${tetLabel} · Free tet`;
+  return `${tetLabel} · Free tet`;
 }
 
 function resolveMetricNumber(
@@ -335,12 +334,11 @@ export function buildFemHeroCards(input: {
       }
     }
     if (uniqueStrategies.length > 1) {
-      const orderTag = order === 2 ? "P2" : "P1";
       const summary =
         uniqueStrategies.length === 2
           ? `${shortStrategyLabel(uniqueStrategies[0]!)} + ${shortStrategyLabel(uniqueStrategies[1]!)}`
           : `${shortStrategyLabel(uniqueStrategies[0]!)} + ${uniqueStrategies.length - 1} more`;
-      topologyValue = `${orderTag} Mixed · ${summary}`;
+      topologyValue = `Mixed · ${summary}`;
     } else if (uniqueStrategies.length === 1) {
       topologyValue = resolveStrategyLabel(uniqueStrategies[0]!, order, false);
     } else {
@@ -350,6 +348,17 @@ export function buildFemHeroCards(input: {
       topologyValue = resolveStrategyLabel(strategy, order, false);
     }
   }
+
+  // Tet4 connectivity can carry quadratic geometry and a P2 field independently.
+  const geometry = study?.fem_geometry_order;
+  const field = study?.fem_magnetization_order;
+  const orders = [
+    geometry === "quadratic" ? "Geometry P2"
+      : geometry === "linear" ? "Geometry P1"
+      : geometry === "auto" ? "Geometry auto" : null,
+    field === 1 || field === 2 ? `Magnetization P${field}` : null,
+  ].filter(Boolean).join(" · ");
+  if (!orders) topologyValue = `P${order} ${topologyValue}`;
 
   const rawOptimize =
     objConfig?.optimize ??
@@ -447,8 +456,8 @@ export function buildFemHeroCards(input: {
     {
       icon: "topology",
       id: "topology",
-      label: "Topology & Optimizer",
-      subline: importedMesh ? "Preserved from file" : optimizerSubline,
+      label: !importedMesh && orders ? `Topology · ${optimizerSubline}` : "Topology & Optimizer",
+      subline: importedMesh ? "Preserved from file" : orders || optimizerSubline,
       value: importedMesh ? "Imported topology" : topologyValue,
     },
     {

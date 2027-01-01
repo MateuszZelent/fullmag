@@ -336,6 +336,13 @@ for the model, mesh and operating system.
 | 2 | Level 0 | 14,500 across all 56 ends |
 | 3 | Level 2 | 1,000 more near one negative Y end |
 
+In the **Build Mesh** summary, **Tet4** describes connectivity. Each
+tetrahedron references four vertices. **Geometry P2** uses additional
+edge points to represent curvature. **Magnetization P2** requests quadratic
+interpolation of the magnetization and requires double precision on the FEM CPU backend.
+For **Geometry auto**, check `mesh_provenance.resolved_geometry_order`
+in the mesh history after the build.
+
 Every run starts from CAD. No earlier result file is required.
 The script uses `body.mesh.woodpile_shell(...)` on a single magnetic
 object with a manual airbox. Set the size limits on the body and
