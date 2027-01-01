@@ -24,6 +24,10 @@ def publish(client, monkeypatch, lane, fault=None, mode='pcss_per_compute'):
         with engine.mpi_reservation(mode=mode, checkpoint=run.parent / "lease", duration="30m") as session:
             r = session.compute(problem(lane), engine=lane, steps=40, result="summary", checkpoint=run,
                                 timeout_s=2, poll_interval_s=.01)
+    return attach_files(queue, monkeypatch, lane, r, fault)
+
+
+def attach_files(queue, monkeypatch, lane, r, fault):
     prefix = f"mpi-v1/{r['request_id']}/trial/12345/{r['solve_id']}/{lane}/"
     count = math.prod(n + int(lane == "fem") for n in queue.solve["model"]["cells"])
     fields = np.zeros(count, dtype=[("id", "<u8"), ("m", "<f8", 3)])
@@ -112,3 +116,50 @@ def test_spatial_output_masks_match_the_original_mesh():
     grid, payload = _encode(nodes, tets, magnetic * 1e-11, magnetic * 800e3, vectors, demag=True)
     ids, active = _expected(SpatialModel(dict(**grid, schema=SCHEMA, engine="fem"), payload))
     assert 0 < ids.size < len(nodes) and np.array_equal(ids, expected) and active.all()
+
+
+@pytest.mark.parametrize("lane", ["fem", "fdm"])
+@pytest.mark.parametrize("mode", ["pcss_per_compute", "pcss_runner", "pcss_reserved",
+                                  "headless", "remote", "remote-controlled", "pool"])
+def test_compute_returns_verified_fields_in_one_call(client, monkeypatch, lane, mode):
+    from contextlib import nullcontext
+    from test_remote_engine_mpi_session import set_reserved_duration
+
+    engine, queue, run = client
+    expected = []
+
+    def publish_once(operation, receipt):
+        if operation == "status_cpu_mpi_solve" and not expected:
+            expected.append(attach_files(queue, monkeypatch, lane, receipt, None))
+
+    queue.modify = publish_once
+    if mode == "pcss_per_compute":
+        context = nullcontext(engine)
+    else:
+        set_reserved_duration(client)
+        context = engine.mpi_reservation(mode=mode, checkpoint=run.parent / "lease", duration="30m")
+    with context as target:
+        receipt = target.compute(problem(lane), engine=lane, steps=40, result="fields",
+                                 checkpoint=run, timeout_s=2, poll_interval_s=.01)
+    output = receipt["outputs"]
+    assert np.array_equal(output["m"], expected[0]["m"])
+    assert output["receipt"]["solve_id"] == receipt["solve_id"]
+    assert queue.calls.count("solve_cpu_mpi") == queue.calls.count("release_cpu_mpi") == 1
+
+
+def test_download_failure_leaves_checkpoint_ready_for_recovery(client, monkeypatch):
+    engine, queue, run = client
+    with monkeypatch.context() as broken:
+        def corrupt(operation, receipt):
+            if operation == "status_cpu_mpi_solve":
+                queue.modify = lambda *_: None
+                attach_files(queue, broken, "fdm", receipt, "corrupt")
+        queue.modify = corrupt
+        with pytest.raises(MicroLabPoolError):
+            engine.compute(problem("fdm"), engine="fdm", steps=40, result="fields",
+                           checkpoint=run, timeout_s=2, poll_interval_s=.01)
+    assert (run / "released.json").exists()
+    attach_files(queue, monkeypatch, "fdm", queue.solve, None)
+    output = engine.mpi_outputs(problem("fdm"), checkpoint=run)
+    assert output["receipt"]["solve_id"] == queue.solve["solve_id"]
+    assert queue.calls.count("solve_cpu_mpi") == queue.calls.count("release_cpu_mpi") == 1

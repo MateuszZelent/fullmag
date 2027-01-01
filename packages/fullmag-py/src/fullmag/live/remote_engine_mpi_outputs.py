@@ -93,7 +93,7 @@ def _table(raw, header, rows):
     return values
 
 
-def _read(client, problem, checkpoint):
+def _read(client, problem, checkpoint, prepared, expected):
     if not checkpoint.is_dir():
         raise MicroLabPoolError("Select the completed Solve checkpoint.")
     ledger = _Checkpoint(checkpoint)
@@ -111,7 +111,9 @@ def _read(client, problem, checkpoint):
              and set(identity) == {"request_id", "solve_id", "task_id", "expected_attempt_id", "expected_slurm_job_id"})
     engine, ranks = saved["engine"], saved["ranks"]
     _require(_valid_rank_count(saved["nodes"], ranks))
-    model = _lower(problem, engine, saved["summary"]["steps"])
+    if expected is not None:
+        _require(_canonical(saved) == _canonical(expected))
+    model = prepared if prepared is not None else _lower(problem, engine, saved["summary"]["steps"])
     _require(_canonical(model) == _canonical(request.get("intent", request)["model"]))
 
     def send(body):
@@ -157,8 +159,8 @@ def _read(client, problem, checkpoint):
                 model=dict(model), receipt=live, sha256={k:v["version"] for k,v in items.items()})
 
 
-def fetch(client, problem, checkpoint: Path):
+def fetch(client, problem, checkpoint: Path, *, prepared=None, expected=None):
     try:
-        return _read(client, problem, checkpoint)
+        return _read(client, problem, checkpoint, prepared, expected)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError) as error:
         raise MicroLabPoolError("Invalid MicroLab MPI result or local checkpoint.") from error

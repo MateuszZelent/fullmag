@@ -684,7 +684,10 @@ class MicroLabRemoteEngine:
         """Run or resume an on-demand CPU MPI time evolution through MicroLab.
 
         The worker supports the qualified CPU MPI model contract.
-        Set result="summary" explicitly. No field archive or Zarr is returned.
+        Select result="summary" for the receipt or result="fields" to include
+        verified final magnetization, trajectory and rank data under "outputs"
+        on success. A failed transfer can be retried with mpi_outputs using
+        the original problem and checkpoint. Neither option creates a Zarr.
         Use a new private checkpoint directory for each independent run. After
         a timeout, call again with the same directory and unchanged problem.
         The wait limit bounds polling, not the Slurm allocation or an in-flight

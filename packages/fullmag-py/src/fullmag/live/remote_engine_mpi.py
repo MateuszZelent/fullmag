@@ -70,8 +70,8 @@ class _Checkpoint:
 
 
 def _intent(client, problem, engine, steps, result, *, mode="pcss_per_compute", explicit_session=False):
-    if result != "summary":
-        raise ValueError("CPU MPI v1 requires an explicit summary result.")
+    if result not in ("summary", "fields"):
+        raise ValueError("Select CPU MPI result='summary' or result='fields'.")
     allocation = client.cpu_mpi_allocation()
     policy = client._synced_policy
     if not allocation or not policy:
@@ -234,7 +234,17 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval,
 
     answer = _solve(ledger, send, pause, identity, nodes, ranks, intent["model"], authorize_solve, reconcile)
     _release(ledger, reservation, pause, task, reconcile)
-    return answer
+    return _with_outputs(client, result, folder, intent["model"], answer)
+
+
+def _with_outputs(client, result, folder, model, answer):
+    if result != "fields" or answer["state"] != "succeeded":
+        return answer
+    from .remote_engine_mpi_outputs import fetch
+
+    # Reuse the exact input mesh. Keep large arrays out of the replay ledger.
+    outputs = fetch(client, None, folder, prepared=model, expected=answer)
+    return dict(answer, outputs=outputs)
 
 
 def _same_worker(old, task):
