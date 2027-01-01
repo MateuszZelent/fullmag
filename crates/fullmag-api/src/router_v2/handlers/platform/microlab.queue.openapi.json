@@ -753,6 +753,69 @@
                     "expected_attempt_id",
                     "expected_slurm_job_id",
                     "solve_id",
+                    "payload_sha256",
+                    "payload_bytes",
+                    "offset",
+                    "accepted_bytes"
+                  ],
+                  "properties": {
+                    "operation": {
+                      "type": "string",
+                      "enum": [
+                        "stage_cpu_mpi_model"
+                      ]
+                    },
+                    "request_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "task_id": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "expected_attempt_id": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+                    },
+                    "expected_slurm_job_id": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,18}$"
+                    },
+                    "solve_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "payload_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "payload_bytes": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 41943040
+                    },
+                    "offset": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "multipleOf": 45000
+                    },
+                    "accepted_bytes": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 45000
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "operation",
+                    "request_id",
+                    "task_id",
+                    "expected_attempt_id",
+                    "expected_slurm_job_id",
+                    "solve_id",
                     "engine",
                     "state",
                     "nodes",

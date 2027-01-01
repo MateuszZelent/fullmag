@@ -39432,6 +39432,20 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        accepted_bytes: number;
+                        expected_attempt_id: string;
+                        expected_slurm_job_id: string;
+                        offset: number;
+                        /** @enum {string} */
+                        operation: "stage_cpu_mpi_model";
+                        payload_bytes: number;
+                        payload_sha256: string;
+                        /** Format: uuid */
+                        request_id: string;
+                        /** Format: uuid */
+                        solve_id: string;
+                        task_id: number;
+                    } | {
                         /** @enum {string} */
                         engine: "fdm" | "fem";
                         expected_attempt_id: string;

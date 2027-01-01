@@ -85867,6 +85867,69 @@
                   "oneOf": [
                     {
                       "additionalProperties": false,
+                      "properties": {
+                        "accepted_bytes": {
+                          "maximum": 45000,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "expected_attempt_id": {
+                          "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                          "type": "string"
+                        },
+                        "expected_slurm_job_id": {
+                          "pattern": "^[1-9][0-9]{0,18}$",
+                          "type": "string"
+                        },
+                        "offset": {
+                          "minimum": 0,
+                          "multipleOf": 45000,
+                          "type": "integer"
+                        },
+                        "operation": {
+                          "enum": [
+                            "stage_cpu_mpi_model"
+                          ],
+                          "type": "string"
+                        },
+                        "payload_bytes": {
+                          "maximum": 41943040,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "payload_sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        },
+                        "request_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "solve_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "task_id": {
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "request_id",
+                        "task_id",
+                        "expected_attempt_id",
+                        "expected_slurm_job_id",
+                        "solve_id",
+                        "payload_sha256",
+                        "payload_bytes",
+                        "offset",
+                        "accepted_bytes"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
                       "description": "Summary is present only for succeeded solves; it contains the total energy and maximum worker RSS.",
                       "properties": {
                         "engine": {
