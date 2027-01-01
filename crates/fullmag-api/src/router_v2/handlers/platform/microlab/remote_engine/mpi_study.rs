@@ -2,6 +2,7 @@
 //! The private checkpoint is retained across failures so an uncertain submission
 //! can only be reconciled, never submitted a second time.
 mod handoff;
+mod lease;
 
 use super::*;
 use serde_json::{json, Value};
@@ -62,7 +63,7 @@ fn state(root: &Path) -> Option<String> {
     data["state"].as_str().map(str::to_owned)
 }
 
-pub(super) fn pending(entry: &HybridRunEntry) -> bool {
+fn bridge_pending(entry: &HybridRunEntry) -> bool {
     entry
         .resolved_stages
         .iter()
@@ -75,6 +76,10 @@ pub(super) fn pending(entry: &HybridRunEntry) -> bool {
                     Some("completed" | "cancelled" | "released_failed" | "rejected")
                 )
         })
+}
+
+pub(super) fn pending(entry: &HybridRunEntry) -> bool {
+    bridge_pending(entry) || lease::pending(entry)
 }
 
 fn save_state(root: &Path, run_id: Uuid, digest: &str, state: &str) -> Result<(), String> {
@@ -223,109 +228,8 @@ fn check_receipt(
     Ok(())
 }
 
-async fn bridge(
-    entry: &HybridRunEntry,
-    stage: &ResolvedHybridStage,
-    handle: &str,
-    force_stop: bool,
-) -> Result<(PathBuf, Value, Uuid, String), String> {
+fn bridge_command() -> Result<std::process::Command, String> {
     use std::process::Stdio;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if !valid_stage_id(&stage.stage_id) {
-        return Err(
-            "The CPU MPI stage ID must contain only letters, digits, dots, underscores or hyphens."
-                .into(),
-        );
-    }
-    let scene = stage
-        .mpi_scene
-        .as_ref()
-        .ok_or("Missing frozen MPI study.")?;
-    entry
-        .policy
-        .require_study_mpi(stage.resolved_target)
-        .map_err(|e| e.message)?;
-    let engine = scene.value["study"]["requested_backend"]
-        .as_str()
-        .filter(|s| matches!(*s, "fem" | "fdm"))
-        .ok_or("Select FEM or FDM for CPU MPI.")?;
-    let id: Uuid = entry
-        .inner
-        .lock()
-        .map_err(|_| "Engine state unavailable.")?
-        .run_id
-        .parse()
-        .map_err(|_| "Invalid run identity.")?;
-    let scene_json = scene.value.to_string();
-    let digest = sha256_hex(scene_json.as_bytes());
-    let root = directory(entry, stage);
-    let parent = root.parent().ok_or("Invalid MPI directory.")?;
-    no_symlink_ancestors(parent)?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let existed = root.exists();
-    private_dir(&root)?;
-    let hashes = pin_files(&root.join("inputs"), &scene.inputs)?;
-    let handoff = handoff::freeze(entry, stage, &root, existed).await?;
-    private_dir(&root.join("mpi"))?;
-    if force_stop || is_run_cancelled(entry) {
-        let cancel = root.join("mpi/cancel");
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(cancel)
-        {
-            Ok(_) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    if existed {
-        let saved = state(&root)
-            .ok_or("Existing MPI attempt has no valid state. Inspect its checkpoint.")?;
-        let file = execution::regular_file(&root.join("bridge-state.json"))?;
-        let identity: Value = serde_json::from_reader(file).map_err(|e| e.to_string())?;
-        check_reply(&identity, id, &digest)?;
-        if saved == "completed" {
-            let receipt = serde_json::from_reader(execution::regular_file(
-                &root.join("bridge-receipt.json"),
-            )?)
-            .map_err(|e| e.to_string())?;
-            check_receipt(
-                &receipt,
-                id,
-                &digest,
-                scene,
-                engine,
-                &entry.policy,
-                &handoff,
-            )?;
-            return Ok((root, receipt, id, digest));
-        }
-        if matches!(saved.as_str(), "cancelled" | "released_failed" | "rejected") {
-            return Err("Previous MPI attempt has ended. Start a new Compute.".into());
-        }
-    } else {
-        if force_stop || is_run_cancelled(entry) {
-            save_state(&root, id, &digest, "cancelled")?;
-            return Err("CPU MPI cancelled before submission.".into());
-        }
-    }
-    let port = std::env::var("FULLMAG_API_PORT")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-        .unwrap_or(8081);
-    if port == 0 {
-        return Err("CPU MPI requires a listening Fullmag API.".into());
-    }
-    let envelope = json!({
-        "schema":SCHEMA, "run_id":id, "scene_json":scene_json, "scene_sha256":digest,
-        "engine":engine, "policy":entry.policy, "local_api_url":format!("http://127.0.0.1:{port}"),
-        "session_handle":handle, "workspace_project_id":entry.study_identity.as_ref().map(|(id, _)| id),
-        "input_directory":root.join("inputs"), "input_sha256":hashes,
-        "output_directory":root, "resume":existed, "handoff":handoff,
-    });
-    let mut encoded = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
-    encoded.push(b'\n');
     let repo = crate::script::repo_root();
     let python_root = crate::script::python_workspace_root(&repo);
     let mut cmd = crate::script::python_command(&python_root).map_err(|e| e.message)?;
@@ -362,6 +266,119 @@ async fn bridge(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+async fn bridge(
+    entry: &HybridRunEntry,
+    stage: &ResolvedHybridStage,
+    handle: &str,
+    force_stop: bool,
+) -> Result<(PathBuf, Value, Uuid, String), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if !valid_stage_id(&stage.stage_id) {
+        return Err(
+            "The CPU MPI stage ID must contain only letters, digits, dots, underscores or hyphens."
+                .into(),
+        );
+    }
+    let scene = stage
+        .mpi_scene
+        .as_ref()
+        .ok_or("Missing frozen MPI study.")?;
+    entry
+        .policy
+        .require_study_mpi(stage.resolved_target)
+        .map_err(|e| e.message)?;
+    let engine = scene.value["study"]["requested_backend"]
+        .as_str()
+        .filter(|s| matches!(*s, "fem" | "fdm"))
+        .ok_or("Select FEM or FDM for CPU MPI.")?;
+    let id: Uuid = entry
+        .inner
+        .lock()
+        .map_err(|_| "Engine state unavailable.")?
+        .run_id
+        .parse()
+        .map_err(|_| "Invalid run identity.")?;
+    let scene_json = scene.value.to_string();
+    let digest = sha256_hex(scene_json.as_bytes());
+    let root = directory(entry, stage);
+    let parent = root.parent().ok_or("Invalid MPI directory.")?;
+    no_symlink_ancestors(parent)?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let existed = root.exists();
+    private_dir(&root)?;
+    let study_lease = lease::ensure(entry, stage, id, existed)?;
+    let hashes = pin_files(&root.join("inputs"), &scene.inputs)?;
+    let handoff = handoff::freeze(entry, stage, &root, existed).await?;
+    private_dir(&root.join("mpi"))?;
+    if force_stop || is_run_cancelled(entry) {
+        let cancel = root.join("mpi/cancel");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(cancel)
+        {
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if existed {
+        let saved = state(&root)
+            .ok_or("Existing MPI attempt has no valid state. Inspect its checkpoint.")?;
+        let file = execution::regular_file(&root.join("bridge-state.json"))?;
+        let identity: Value = serde_json::from_reader(file).map_err(|e| e.to_string())?;
+        check_reply(&identity, id, &digest)?;
+        if saved == "completed" {
+            let receipt = serde_json::from_reader(execution::regular_file(
+                &root.join("bridge-receipt.json"),
+            )?)
+            .map_err(|e| e.to_string())?;
+            check_receipt(
+                &receipt,
+                id,
+                &digest,
+                scene,
+                engine,
+                &entry.policy,
+                &handoff,
+            )?;
+            if !study_lease.is_null() {
+                lease::check_receipt(entry, &receipt)?;
+            }
+            return Ok((root, receipt, id, digest));
+        }
+        if matches!(saved.as_str(), "cancelled" | "released_failed" | "rejected") {
+            return Err("Previous MPI attempt has ended. Start a new Compute.".into());
+        }
+    } else {
+        if force_stop || is_run_cancelled(entry) {
+            save_state(&root, id, &digest, "cancelled")?;
+            return Err("CPU MPI cancelled before submission.".into());
+        }
+    }
+    let port = std::env::var("FULLMAG_API_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(8081);
+    if port == 0 {
+        return Err("CPU MPI requires a listening Fullmag API.".into());
+    }
+    let mut envelope = json!({
+        "schema":SCHEMA, "run_id":id, "scene_json":scene_json, "scene_sha256":digest,
+        "engine":engine, "policy":entry.policy, "local_api_url":format!("http://127.0.0.1:{port}"),
+        "session_handle":handle, "workspace_project_id":entry.study_identity.as_ref().map(|(id, _)| id),
+        "input_directory":root.join("inputs"), "input_sha256":hashes,
+        "output_directory":root, "resume":existed, "handoff":handoff,
+    });
+    if !study_lease.is_null() {
+        envelope["study_lease"] = study_lease;
+    }
+    let mut encoded = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
+    encoded.push(b'\n');
+    let cmd = bridge_command()?;
     let mut child = tokio::process::Command::from(cmd)
         .spawn()
         .map_err(|e| format!("Cannot start managed MPI bridge: {e}"))?;
@@ -479,6 +496,9 @@ async fn bridge(
         &entry.policy,
         &handoff,
     )?;
+    if !envelope["study_lease"].is_null() {
+        lease::check_receipt(entry, &receipt)?;
+    }
     let receipt_bytes = serde_json::to_vec(&receipt).map_err(|e| e.to_string())?;
     write_confined_output_atomic(&root, "bridge-receipt.json", &receipt_bytes)
         .map_err(|e| e.to_string())?;
@@ -486,7 +506,7 @@ async fn bridge(
     Ok((root, receipt, id, digest))
 }
 
-pub(super) async fn execute(
+async fn execute_stage(
     entry: &HybridRunEntry,
     stage: &ResolvedHybridStage,
     stage_dir: &Path,
@@ -544,6 +564,28 @@ pub(super) async fn execute(
     })
 }
 
+pub(super) async fn execute(
+    entry: &HybridRunEntry,
+    stage: &ResolvedHybridStage,
+    stage_dir: &Path,
+    handle: &str,
+) -> Result<StageExecOutcome, String> {
+    let result = execute_stage(entry, stage, stage_dir, handle).await;
+    // Publication, preflight or cancellation can fail after an earlier stage
+    // retained the allocation. Reconcile any uncertain solve first.
+    if entry.resolved_stages.len() > 1
+        && (result.is_err() || stage.stage_index + 1 == entry.resolved_stages.len())
+        && !bridge_pending(entry)
+    {
+        if let Err(error) = lease::release(entry, handle).await {
+            return Err(format!(
+                "MPI Study lease release remains unconfirmed: {error}"
+            ));
+        }
+    }
+    result
+}
+
 pub(super) async fn stop(entry: &HybridRunEntry) -> Result<(), String> {
     if !pending(entry) {
         return Ok(());
@@ -575,6 +617,10 @@ pub(super) async fn stop(entry: &HybridRunEntry) -> Result<(), String> {
                 .unwrap_or_else(|| "MPI release remains unconfirmed.".into()));
         }
     }
+    if bridge_pending(entry) {
+        return Err("MPI solve reconciliation remains unconfirmed.".into());
+    }
+    lease::release(entry, &handle).await?;
     if pending(entry) {
         Err("MPI release remains unconfirmed.".into())
     } else {

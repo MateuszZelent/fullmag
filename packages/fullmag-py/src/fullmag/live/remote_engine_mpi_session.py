@@ -17,7 +17,7 @@ from .microlab_mpi_solve import _layout, _uuid
 from .microlab_pool import MicroLabPool, MicroLabPoolError
 from .remote_engine_mpi import (
     _Checkpoint, _confirm_placement, _confirm_status_placement, _intent, _owner, _placement,
-    _preflight, _release, _solve, _with_outputs,
+    _preflight, _release, _solve, _with_outputs, _PlacementCancelled, _WAITING, _TERMINAL,
 )
 
 
@@ -52,7 +52,7 @@ def _solve_record(ledger, expected):
     return record
 
 
-def _pending_status_only(ledger, request):
+def _pending_status_only(ledger, request, *, solve_root=None, require_root=False):
     """A reopened expired reservation may only read a recorded Solve identity."""
     pending = []
     for path in ledger.path.glob("active-*.json"):
@@ -70,6 +70,8 @@ def _pending_status_only(ledger, request):
             or not Path(active["checkpoint"]).is_absolute()):
         raise MicroLabPoolError("Invalid MPI worker slot.")
     path = Path(active["checkpoint"])
+    if require_root:
+        _check_study_solve_path(path, solve_root)
     if path == ledger.path.absolute() or not path.is_dir() or path.is_symlink():
         raise MicroLabPoolError("Missing or unsafe MPI solve checkpoint.")
     solve = _Checkpoint(path)
@@ -95,6 +97,55 @@ def _pending_status_only(ledger, request):
     return True
 
 
+def _scoped_study(client):
+    scope = getattr(client, "_scoped_mpi_bridge", False)
+    workspace = client.workspace_project_id
+    policy = client._synced_policy
+    return (scope is True and isinstance(workspace, str) and bool(workspace.strip())
+            and isinstance(policy, dict) and policy.get("stage_override_session_id") == workspace)
+
+
+def _study_compute_duration(client):
+    # The on-demand allocation uses the Compute time limit in whole minutes.
+    parts = client.per_compute_time_limit.split(":")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        raise ValueError("Invalid CPU MPI time limit.")
+    hours, minutes, seconds = map(int, parts)
+    duration = hours * 60 + minutes
+    if seconds or minutes >= 60 or not 1 <= duration <= 10080:
+        raise ValueError("CPU MPI requires a positive whole-minute time limit of at most 168 hours.")
+    return duration
+
+
+def _check_study_solve_path(path, root):
+    if root is None:
+        raise MicroLabPoolError("Missing pinned Study solve path.")
+    root = Path(root)
+    if (not root.is_absolute() or path != root or not root.is_dir()
+            or root.resolve(strict=True) != root):
+        raise MicroLabPoolError("The active MPI solve is outside the pinned Study path.")
+
+
+def _unsubmitted_study_slot(ledger, request, index, root):
+    """An active slot can be abandoned only before submission under the lease lock."""
+    active = ledger.read(f"active-{index}.json")
+    if (set(active or {}) != {"checkpoint"} or not isinstance(active["checkpoint"], str)
+            or not Path(active["checkpoint"]).is_absolute()):
+        raise MicroLabPoolError("Invalid active MPI solve checkpoint.")
+    path = Path(active["checkpoint"])
+    _check_study_solve_path(path, root)
+    solve = _Checkpoint(path)
+    record = solve.read("solve-request.json")
+    model = (record or {}).get("model")
+    if (not isinstance(model, dict) or model.get("schema") not in
+            ("fullmag.cpu_mpi.box.v1", "fullmag.cpu_mpi.model.v2")
+            or (model["schema"] == "fullmag.cpu_mpi.model.v2" and request["model_version"] != 2)):
+        raise MicroLabPoolError("Invalid pinned MPI solve request.")
+    _solve_record(solve, dict(model=model, request_id=request["request_id"], owner=request["owner"]))
+    if solve.read("submission.json") is not None or solve.read("result.json") is not None:
+        raise MicroLabPoolError("Resume the unconfirmed solve before releasing this reservation.")
+
+
 class MpiReservation:
     """Reserve once, run sequential solves, and explicitly release the allocation.
 
@@ -105,7 +156,7 @@ class MpiReservation:
     def __init__(self, client, mode: str, checkpoint: Path, duration, model_version: int | None):
         from .remote_engine import parse_reserved_duration_minutes
 
-        if mode not in _MODES or mode == "pcss_per_compute":
+        if mode not in _MODES or (mode == "pcss_per_compute" and not _scoped_study(client)):
             raise ValueError("Select a reusable MicroLab mode. Use compute() for pcss_per_compute.")
         if model_version is not None and (type(model_version) is not int or model_version not in (1, 2)):
             raise ValueError("model_version must be 1 or 2.")
@@ -113,24 +164,38 @@ class MpiReservation:
         self.client = client
         self.mode = mode
         self.path = checkpoint
-        self.duration = parse_reserved_duration_minutes(
-            client.reserved_duration_minutes if duration is None else duration)
+        if mode == "pcss_per_compute":
+            expected_duration = _study_compute_duration(client)
+            if duration is not None and (type(duration) is not int or duration != expected_duration):
+                raise ValueError("The study reservation duration must match the Compute time limit in minutes.")
+            self.duration = expected_duration
+        else:
+            self.duration = parse_reserved_duration_minutes(
+                client.reserved_duration_minutes if duration is None else duration)
         self.ledger = None
         self.request = None
         self.placement = None
+        self.cancelled = False
+        self.released = False
+        self._study_cancelled = None
+        self._study_solve_root = None
 
     def _spec(self):
         c = self.client
         allocation = c.cpu_mpi_allocation()
         policy = c._synced_policy
-        scoped = (getattr(c, "_scoped_mpi_bridge", False)
-                  and c.workspace_project_id == (policy or {}).get("stage_override_session_id"))
+        scoped = _scoped_study(c)
+        if self.mode == "pcss_per_compute" and (not scoped or self.duration != _study_compute_duration(c)):
+            raise MicroLabPoolError("The private Study scope or Compute duration changed.")
         if (not allocation or not policy or (c.workspace_project_id and not scoped)
                 or c.output_directory or c._active_reservation):
             raise MicroLabPoolError("Configure and sync a standalone CPU MPI engine before reserving.")
+        if scoped and self.mode != (c.cpu_mpi.get("mode") or c.routing.resolve("run")):
+            raise MicroLabPoolError("The study reservation mode differs from the Compute policy.")
         defaults = policy.get("pcss_defaults") or {}
         expected = dict(project_id=c.project_id, partition=c.partition, cpu_mpi=c.cpu_mpi,
-                        requested_device="cpu", num_cpus=c.num_cpus, memory_gb=c.memory_gb)
+                        requested_device="cpu", num_cpus=c.num_cpus, memory_gb=c.memory_gb,
+                        per_compute_time_limit=c.per_compute_time_limit)
         if any(_canonical(defaults.get(k)) != _canonical(v) for k, v in expected.items()):
             raise MicroLabPoolError("Remote Engine configuration changed. Call sync_policy again.")
         spec = dict(mode=self.mode, project_id=c.project_id, partition=c.partition,
@@ -207,6 +272,12 @@ class MpiReservation:
                 raise MicroLabPoolError("The MPI reservation checkpoint belongs to a different configuration.")
             self.ledger, self.request = ledger, request
             reservation = self._reservation(send)
+            scoped = _scoped_study(self.client)
+            pending = _pending_status_only(ledger, request, solve_root=self._study_solve_root,
+                                           require_root=scoped)
+            cancel = self._study_cancelled if scoped else None
+            if cancel is not None and not callable(cancel):
+                raise MicroLabPoolError("Invalid Study cancellation callback.")
             if ledger.read("release-request.json") is not None:
                 if not reconcile:
                     raise MicroLabPoolError("This reservation is releasing or released. Open with reconcile=True.")
@@ -224,7 +295,8 @@ class MpiReservation:
                 reserve()
             try:
                 self.placement = _placement(ledger, reservation, pause,
-                    status_only=_pending_status_only(ledger, request))
+                    status_only=pending or getattr(self.client, "_status_only_mpi_bridge", False),
+                    cancel=cancel)
             except ApiError as error:
                 if (getattr(self.client, "_status_only_mpi_bridge", False) or not reconcile or first
                         or error.status != 404 or error.code != "microlab_mpi_reservation_not_found"
@@ -234,7 +306,13 @@ class MpiReservation:
                 if request["owner"] != _owner(self.client, check_policy=True):
                     raise MicroLabPoolError("The MicroLab account or local API changed.")
                 reserve()
-                self.placement = _placement(ledger, reservation, pause)
+                self.placement = _placement(ledger, reservation, pause, cancel=cancel)
+            except _PlacementCancelled as cancelled:
+                self.placement = cancelled.placement
+            if cancel is not None and cancel() and not pending:
+                self.cancelled = True
+                self._release_locked(reservation, pause, reconcile=True, allow_pending=True)
+                self.released = True
         return self
 
     def __enter__(self):
@@ -256,7 +334,8 @@ class MpiReservation:
 
     def compute(self, problem, *, engine, steps, result, checkpoint, timeout_s=900,
                 poll_interval_s=5, reconcile=False):
-        if type(reconcile) is not bool or self.ledger is None or self.placement is None:
+        if (type(reconcile) is not bool or self.ledger is None or self.placement is None
+                or self.cancelled or self.released):
             raise MicroLabPoolError("Open the MPI reservation before computing.")
         intent, _ = _intent(self.client, problem, engine, steps, result, mode=self.mode, explicit_session=True)
         if intent["model"].get("schema") == "fullmag.cpu_mpi.model.v2" and self.model_version != 2:
@@ -326,6 +405,24 @@ class MpiReservation:
         # A failed download must never hold the worker slot or prevent release.
         return _with_outputs(self.client, result, solve_path, intent["model"], answer)
 
+    def _release_locked(self, reservation, pause, *, reconcile, allow_pending=False):
+        for path in self.ledger.path.glob("active-*.json"):
+            index = path.stem.removeprefix("active-")
+            if not index.isdigit() or str(int(index)) != index:
+                raise MicroLabPoolError("Invalid MPI worker slot.")
+            done = self.ledger.read(f"done-{index}.json")
+            if done is not None:
+                if set(done) != {"solve_id"} or not _uuid(done["solve_id"]):
+                    raise MicroLabPoolError("Invalid completed MPI worker slot.")
+                continue
+            if (not _scoped_study(self.client) or self._study_cancelled is None
+                    or not self._study_cancelled()):
+                raise MicroLabPoolError("Resume the unconfirmed solve before releasing this reservation.")
+            _unsubmitted_study_slot(self.ledger, self.request, index, self._study_solve_root)
+        task = self.placement["reservations"][0]
+        pending = allow_pending and task["status"] in _WAITING | _TERMINAL
+        _release(self.ledger, reservation, pause, task, reconcile, allow_pending=pending)
+
     def release(self, *, timeout_s=900, poll_interval_s=5, reconcile=False):
         if type(reconcile) is not bool or self.ledger is None or self.placement is None:
             raise MicroLabPoolError("Open the MPI reservation before releasing.")
@@ -333,11 +430,10 @@ class MpiReservation:
         with _exclusive(self.ledger):
             if self.request["owner"] != _owner(self.client, check_policy=False):
                 raise MicroLabPoolError("The MicroLab account or local API changed.")
-            for path in self.ledger.path.glob("active-*.json"):
-                index = path.stem.removeprefix("active-")
-                if not index.isdigit() or self.ledger.read(f"done-{index}.json") is None:
-                    raise MicroLabPoolError("Resume the unconfirmed solve before releasing this reservation.")
-            _release(self.ledger, self._reservation(send), pause, self.placement["reservations"][0], reconcile)
+            allow_pending = (_scoped_study(self.client) and self._study_cancelled is not None
+                             and self._study_cancelled())
+            self._release_locked(self._reservation(send), pause, reconcile=reconcile, allow_pending=allow_pending)
+            self.released = True
 
     def __exit__(self, exc_type, exc, tb):
         try:

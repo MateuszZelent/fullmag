@@ -198,6 +198,8 @@ jobs:
           packages/fullmag-py/tests/test_microlab_cpu_mpi_topology.py
           packages/fullmag-py/tests/test_microlab_mpi_study_parity.py
           packages/fullmag-py/tests/test_microlab_study_bridge.py
+          packages/fullmag-py/tests/test_microlab_study_lease.py
+          packages/fullmag-py/tests/test_remote_engine_mpi_session.py
           packages/fullmag-py/tests/test_microlab_mpi_handoff.py
           scripts/analysis/test_pcss_cpu_mpi_compare.py
 
