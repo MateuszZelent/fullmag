@@ -664,3 +664,21 @@ def test_v2_reservation_preflight_fails_before_allocation(client, tmp_path):
         engine.mpi_reservation(mode="pcss_reserved", checkpoint=tmp_path / "reservation",
                                duration="30m", model_version=2).open(timeout_s=2, poll_interval_s=.01)
     assert q.calls == ["catalog"]
+
+
+@pytest.mark.parametrize("state", ["DISPATCHING", "CONFIGURING"])
+def test_wait_through_dispatch_and_configuration_before_solve(client, state):
+    _, queue, _ = client
+    queue.change = dict(status=state, allocated_hosts=[], control_host=None,
+                        slurm_job_id=None if state == "DISPATCHING" else "12345")
+
+    def finish_dispatch(op, receipt):
+        if op == "status_cpu_mpi" and queue.change:
+            assert receipt["reservations"][0]["status"] == state
+            assert "solve_cpu_mpi" not in queue.calls
+            queue.change = None
+
+    queue.modify = finish_dispatch
+    assert compute(client)["state"] == "succeeded"
+    assert queue.calls.count("reserve_cpu_mpi") == queue.calls.count("solve_cpu_mpi") == 1
+    assert queue.calls[3:6] == ["status_cpu_mpi", "status_cpu_mpi", "solve_cpu_mpi"]

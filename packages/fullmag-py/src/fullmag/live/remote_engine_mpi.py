@@ -272,7 +272,8 @@ def _placement(ledger, reservation, pause, *, status_only=False):
             check_job(task)
             if task["status"] == "RUNNING" and task["allocated_hosts"]:
                 break
-            if task["status"] not in ("PENDING", "QUEUED", "SUBMITTED", "RUNNING", "placement_unconfirmed"):
+            if task["status"] not in ("PENDING", "QUEUED", "DISPATCHING", "SUBMITTED", "CONFIGURING",
+                                      "RUNNING", "placement_unconfirmed"):
                 raise MicroLabPoolError(f"Check MicroLab reservation {current['request_id']}: {task['status']}")
             pause()
         ledger.claim("placement.json", current)
