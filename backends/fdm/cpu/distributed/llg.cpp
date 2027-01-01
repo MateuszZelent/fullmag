@@ -30,6 +30,22 @@ Vec3 cross(const Vec3& a, const Vec3& b) {
 }
 double norm(const Vec3& a) { return std::hypot(a[0], a[1], a[2]); }
 bool magnetic(const CellMaterial& m) { return m.active && m.ms > 0.0; }
+
+bool reduce_metrics(MPI_Comm comm, double ex, double zeeman, double demag,
+                    double max_torque, double max_unit, LlgMetrics& metrics) {
+    double local[3] = {ex, zeeman, demag}, global[3]{};
+    checked(comm, MPI_Allreduce(local, global, 3, MPI_DOUBLE, MPI_SUM, comm));
+    if (!std::isfinite(global[0]) || !std::isfinite(global[1]) || !std::isfinite(global[2]))
+        return false;
+    LlgMetrics result{};
+    result.exchange_energy = global[0]; result.zeeman_energy = global[1]; result.demag_energy = global[2];
+    local[0] = max_torque; local[1] = max_unit;
+    checked(comm, MPI_Allreduce(local, global, 2, MPI_DOUBLE, MPI_MAX, comm));
+    if (!std::isfinite(global[0]) || !std::isfinite(global[1])) return false;
+    result.max_torque = global[0]; result.max_unit_error = global[1];
+    metrics = result;
+    return true;
+}
 }
 
 bool LlgStepper::prepare() {
@@ -49,14 +65,8 @@ bool LlgStepper::prepare() {
     return ready_;
 }
 
-bool LlgStepper::validate(const std::vector<Vec3>& state, double time, double dt,
-                          const LlgParameters& p) {
-    bool ok = ready_ && state.size() == op_.partition().local_count() &&
-        std::isfinite(time) && std::isfinite(dt) && dt > 0.0 &&
-        std::isfinite(time + dt) && time + dt > time &&
-        std::isfinite(p.alpha) && p.alpha >= 0.0 && std::isfinite(p.alpha*p.alpha) &&
-        std::isfinite(p.gamma0) && p.gamma0 > 0.0;
-    for (double x : p.external) ok = ok && std::isfinite(x);
+bool LlgStepper::valid_state(const std::vector<Vec3>& state) const {
+    bool ok = ready_ && state.size() == op_.partition().local_count();
     if (ok) for (std::size_t i = 0; i < state.size(); ++i) {
         for (double x : state[i]) ok = ok && std::isfinite(x);
         if (magnetic(op_.material()[i])) {
@@ -64,6 +74,17 @@ bool LlgStepper::validate(const std::vector<Vec3>& state, double time, double dt
             ok = ok && std::isfinite(n) && std::abs(n - 1.0) <= 1e-10;
         }
     }
+    return ok;
+}
+
+bool LlgStepper::validate(const std::vector<Vec3>& state, double time, double dt,
+                          const LlgParameters& p) {
+    bool ok = valid_state(state) &&
+        std::isfinite(time) && std::isfinite(dt) && dt > 0.0 &&
+        std::isfinite(time + dt) && time + dt > time &&
+        std::isfinite(p.alpha) && p.alpha >= 0.0 && std::isfinite(p.alpha*p.alpha) &&
+        std::isfinite(p.gamma0) && p.gamma0 > 0.0;
+    for (double x : p.external) ok = ok && std::isfinite(x);
     const auto comm = op_.communicator();
     if (!fullmag::mpi::all_ok(comm, ok)) return false;
     const double values[] = {time, dt, p.alpha, p.gamma0, p.external[0], p.external[1],
@@ -71,24 +92,77 @@ bool LlgStepper::validate(const std::vector<Vec3>& state, double time, double dt
     return same_values(comm, values, 8);
 }
 
-bool LlgStepper::rhs(const std::vector<Vec3>& state, std::uint64_t stage,
-                     const LlgParameters& p, std::vector<Vec3>& k, LlgMetrics* metrics) {
-    double ex = 0.0, zeeman = 0.0, demag = 0.0;
+bool LlgStepper::fields(const std::vector<Vec3>& state, std::uint64_t stage,
+                        const Vec3& external, double& ex, double& zeeman, double& demag) {
     HaloMetrics halo{};
     if (!op_.apply(state, stage, field_, ex, halo)) return false;
-    if (!op_.apply_zeeman(state, p.external, external_, zeeman)) return false;
+    if (!op_.apply_zeeman(state, external, external_, zeeman)) return false;
     if (demag_) {
         DemagMetrics demag_metrics{};
         if (!demag_->apply(state, stage, demag_field_, demag, demag_metrics)) return false;
     }
+    return true;
+}
+
+Vec3 LlgStepper::effective_field(std::size_t i) const {
+    Vec3 h{};
+    for (int c = 0; c < 3; ++c)
+        h[c] = field_[i][c] + external_[i][c] + (demag_ ? demag_field_[i][c] : 0.0);
+    return h;
+}
+
+bool LlgStepper::evaluate(const std::vector<Vec3>& state, std::uint64_t stage,
+                          const Vec3& external, std::vector<Vec3>& effective,
+                          LlgMetrics& metrics, LlgFieldComponents components) {
+    const auto comm = op_.communicator();
+    bool ok = valid_state(state) && &state != &effective && effective.size() == state.size();
+    for (double x : external) ok = ok && std::isfinite(x);
+    const std::array<std::vector<Vec3>*, 3> outputs{components.exchange, components.zeeman, components.demag};
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const auto* out = outputs[i];
+        if (!out) continue;
+        ok = ok && out != &state && out != &effective && out->size() == state.size();
+        for (std::size_t j = 0; j < i; ++j) ok = ok && out != outputs[j];
+    }
+    const double values[] = {external[0], external[1], external[2],
+        components.exchange ? 1.0 : 0.0, components.zeeman ? 1.0 : 0.0, components.demag ? 1.0 : 0.0};
+    if (!fullmag::mpi::all_ok(comm, ok) || !same_values(comm, values, 6)) return false;
+    double ex = 0.0, zeeman = 0.0, demag = 0.0;
+    if (!fields(state, stage, external, ex, zeeman, demag)) return false;
+    double max_torque = 0.0, max_unit = 0.0;
+    for (std::size_t i = 0; i < state.size(); ++i) {
+        if (!magnetic(op_.material()[i])) continue;
+        const Vec3 h = effective_field(i);
+        for (double x : h) ok = ok && std::isfinite(x);
+        const double torque = norm(cross(state[i], h)), unit = std::abs(norm(state[i]) - 1.0);
+        ok = ok && std::isfinite(torque) && std::isfinite(unit);
+        max_torque = std::max(max_torque, torque);
+        max_unit = std::max(max_unit, unit);
+    }
+    if (!fullmag::mpi::all_ok(comm, ok)) return false;
+    LlgMetrics result{};
+    if (!reduce_metrics(comm, ex, zeeman, demag, max_torque, max_unit, result)) return false;
+    for (std::size_t i = 0; i < state.size(); ++i) {
+        effective[i] = magnetic(op_.material()[i]) ? effective_field(i) : Vec3{};
+        if (components.exchange) (*components.exchange)[i] = field_[i];
+        if (components.zeeman) (*components.zeeman)[i] = external_[i];
+        if (components.demag) (*components.demag)[i] = demag_ ? demag_field_[i] : Vec3{};
+    }
+    metrics = result;
+    return true;
+}
+
+bool LlgStepper::rhs(const std::vector<Vec3>& state, std::uint64_t stage,
+                     const LlgParameters& p, std::vector<Vec3>& k, LlgMetrics* metrics) {
+    double ex = 0.0, zeeman = 0.0, demag = 0.0;
+    if (!fields(state, stage, p.external, ex, zeeman, demag)) return false;
     double max_torque = 0.0, max_unit = 0.0;
     bool ok = true;
     const double gamma = -p.gamma0 / (1.0 + p.alpha*p.alpha);
     for (std::size_t i = 0; i < state.size(); ++i) {
         k[i] = {};
         if (!magnetic(op_.material()[i])) continue;
-        Vec3 h{};
-        for (int c = 0; c < 3; ++c) h[c] = field_[i][c] + external_[i][c] + (demag_ ? demag_field_[i][c] : 0.0);
+        const Vec3 h = effective_field(i);
         const Vec3 mxh = cross(state[i], h), damping = cross(state[i], mxh);
         for (int c = 0; c < 3; ++c) {
             k[i][c] = gamma * ((p.precession ? mxh[c] : 0.0) + p.alpha*damping[c]);
@@ -101,18 +175,8 @@ bool LlgStepper::rhs(const std::vector<Vec3>& state, std::uint64_t stage,
     }
     const auto comm = op_.communicator();
     if (!fullmag::mpi::all_ok(comm, ok)) return false;
-    if (metrics) {
-        double local[3] = {ex, zeeman, demag}, global[3]{};
-        checked(comm, MPI_Allreduce(local, global, 3, MPI_DOUBLE, MPI_SUM, comm));
-        metrics->exchange_energy = global[0]; metrics->zeeman_energy = global[1];
-        metrics->demag_energy = global[2];
-        local[0] = max_torque; local[1] = max_unit;
-        checked(comm, MPI_Allreduce(local, global, 2, MPI_DOUBLE, MPI_MAX, comm));
-        metrics->max_torque = global[0]; metrics->max_unit_error = global[1];
-        if (!std::isfinite(metrics->exchange_energy) || !std::isfinite(metrics->zeeman_energy) ||
-            !std::isfinite(metrics->demag_energy))
-            return false; // identical reduced values on every rank
-    }
+    if (metrics)
+        return reduce_metrics(comm, ex, zeeman, demag, max_torque, max_unit, *metrics);
     return true;
 }
 

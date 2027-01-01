@@ -78,6 +78,7 @@ public:
         mass_.Assemble();
     }
     bool magnetic(int dof) const { return mass_[dof] > 0.0; }
+    double magnetic_mass(int dof) const { return mass_[dof]; }
     Field demag(const Field &m) {
         std::array<std::unique_ptr<mfem::GridFunction>,3> grid;
         for (int c = 0; c < 3; ++c) {
@@ -194,6 +195,118 @@ private:
     mfem::FiniteElementSpace &fes_;
 };
 
+// Independent fixed-state check: uniform m has zero exchange field, and
+// the oblique applied field gives a nonzero Zeeman energy and torque.
+bool evaluate_contract(MPI_Comm comm, LlgStepper &stepper, const Field &shape) {
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    Field fixed = shape, output = shape;
+    for (int c = 0; c < 3; ++c) {
+        fixed[c] = c == 0 ? 1.0 : 0.0;
+        output[c] = -17.0;
+    }
+    const Field original = fixed;
+    const LlgPolicy policy{0.1, 2.211e5, {3000.0, 0.0, 4000.0}, true};
+    LlgMetrics metrics;
+    std::string error;
+    bool ok = stepper.evaluate(comm, fixed, policy, output, metrics, error);
+    const double expected_zeeman = -mu0 * 8e5 * (0.75 * length * length * length) * 3000.0;
+    ok = ok && close(metrics.exchange_energy, 0.0, 0.0, 1e-30) &&
+        close(metrics.zeeman_energy, expected_zeeman, 2e-12, 1e-32) &&
+        metrics.demag_energy == 0.0 && close(metrics.max_torque, 4000.0, 1e-9, 1e-6) &&
+        metrics.max_unit_error == 0.0;
+    const double expected_h[3] = {3000.0, 0.0, 4000.0};
+    for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < fixed[c].Size(); ++i)
+            ok = ok && fixed[c][i] == original[c][i] &&
+                close(output[c][i], expected_h[c], 1e-12, 1e-6);
+    // Every rank participates even when only one rank has invalid data.
+    for (auto &v : output) v = -17.0;
+    metrics.exchange_energy = 27.0;
+    metrics.max_torque = 28.0;
+    Field invalid = fixed;
+    if (rank == 0 && invalid[0].Size() > 0)
+        invalid[0][0] = std::numeric_limits<double>::quiet_NaN();
+    const bool bad_state = stepper.evaluate(comm, invalid, policy, output, metrics, error);
+    ok = ok && !bad_state && metrics.exchange_energy == 27.0 && metrics.max_torque == 28.0;
+    for (const auto &v : output)
+        for (int i = 0; i < v.Size(); ++i) ok = ok && v[i] == -17.0;
+    Field wrong_size = output;
+    if (rank == 0) wrong_size[0].SetSize(wrong_size[0].Size() + 1);
+    const bool bad_size = stepper.evaluate(comm, fixed, policy, wrong_size, metrics, error);
+    ok = ok && !bad_size && metrics.exchange_energy == 27.0 && metrics.max_torque == 28.0;
+    // Aliasing must never allow an output write to mutate the input.
+    Field &alias = rank == 0 ? fixed : output;
+    const bool bad_alias = stepper.evaluate(comm, fixed, policy, alias, metrics, error);
+    ok = ok && !bad_alias && metrics.exchange_energy == 27.0 && metrics.max_torque == 28.0;
+    for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < fixed[c].Size(); ++i)
+            ok = ok && fixed[c][i] == original[c][i] && output[c][i] == -17.0;
+    auto inconsistent = policy;
+    if (rank == 0) inconsistent.external[0] += 1.0;
+    const bool bad_policy = stepper.evaluate(comm, fixed, inconsistent, output, metrics, error);
+    ok = ok && !bad_policy && metrics.exchange_energy == 27.0 && metrics.max_torque == 28.0;
+    return fullmag::mpi::all_ok(comm, ok);
+}
+
+// Compare the fixed-state demag field and energy to independently assembled
+// serial MFEM for a uniform magnet, where the exchange contribution vanishes.
+bool evaluate_demag_contract(MPI_Comm comm, LlgStepper &stepper, const Field &shape,
+    SerialReference &serial, mfem::Mesh &mesh, mfem::FiniteElementSpace &serial_space,
+    ParallelSpaces &spaces, const ParallelExchange &exchange) {
+    Field fixed = shape, output = shape, serial_m;
+    const int n = serial_space.GetVSize();
+    for (int c = 0; c < 3; ++c) {
+        fixed[c] = c == 0 ? 1.0 : 0.0;
+        serial_m[c].SetSize(n);
+        serial_m[c] = c == 0 ? 1.0 : 0.0;
+    }
+    const Field original = fixed;
+    const LlgPolicy policy{0.1, 2.211e5, {3000.0, 0.0, 4000.0}, true};
+    LlgMetrics metrics;
+    std::string error;
+    if (!stepper.evaluate(comm, fixed, policy, output, metrics, error)) return false;
+    const Field hd = serial.demag(serial_m);
+    double expected_energy = 0.0, expected_torque = 0.0;
+    for (int i = 0; i < n; ++i) {
+        if (!serial.magnetic(i)) continue;
+        expected_energy -= 0.5 * mu0 * serial.magnetic_mass(i) * hd[0][i];
+        expected_torque = std::max(expected_torque,
+            std::hypot(hd[1][i], hd[2][i] + policy.external[2]));
+    }
+    bool ok = close(metrics.demag_energy, expected_energy, 2e-8, 1e-34) &&
+        close(metrics.max_torque, expected_torque, 2e-8, 1e-4) &&
+        close(metrics.exchange_energy, 0.0, 0.0, 1e-30) &&
+        close(metrics.zeeman_energy, -mu0 * 8e5 * (0.75 * length * length * length) * 3000.0,
+            2e-12, 1e-32);
+    const auto &active = exchange.active_true_dofs();
+    for (int c = 0; c < 3; ++c) {
+        mfem::Vector full(spaces.scalar_space().GetTrueVSize());
+        full = 0.0;
+        for (int i = 0; i < output[c].Size(); ++i) {
+            full[active[i]] = output[c][i];
+            ok = ok && fixed[c][i] == original[c][i];
+        }
+        mfem::ParGridFunction field(&spaces.scalar_space());
+        field.SetFromTrueDofs(full);
+        for (int v = 0; v < spaces.mesh().GetNV(); ++v) {
+            const double *x = spaces.mesh().GetVertex(v);
+            int sv = -1;
+            for (int j = 0; j < mesh.GetNV(); ++j) {
+                const double *y = mesh.GetVertex(j);
+                if (x[0] == y[0] && x[1] == y[1] && x[2] == y[2]) { sv = j; break; }
+            }
+            mfem::Array<int> pd, sd;
+            if (sv < 0) { ok = false; continue; }
+            spaces.scalar_space().GetVertexDofs(v, pd); serial_space.GetVertexDofs(sv, sd);
+            if (pd.Size() != 1 || sd.Size() != 1) { ok = false; continue; }
+            if (!serial.magnetic(sd[0])) continue;
+            ok = ok && close(field[pd[0]], hd[c][sd[0]] + policy.external[c], 2e-8, 1e-4);
+        }
+    }
+    return fullmag::mpi::all_ok(comm, ok);
+}
+
 bool compare(MPI_Comm comm, bool air_rank, bool reject, bool with_demag, int mode) {
     int rank = 0, size = 0;
     MPI_Comm_rank(comm, &rank); MPI_Comm_size(comm, &size);
@@ -255,6 +368,9 @@ bool compare(MPI_Comm comm, bool air_rank, bool reject, bool with_demag, int mod
         local[c].SetSize(static_cast<int>(active.size()));
         for (int i = 0; i < local[c].Size(); ++i) local[c][i] = full[active[i]];
     }
+    if (!with_demag && mode == 0 && !evaluate_contract(comm, *stepper, local)) return false;
+    if (with_demag && mode == 0 && !evaluate_demag_contract(comm, *stepper, local,
+            serial, mesh, serial_space, spaces, exchange)) return false;
     const LlgPolicy policy{mode == 2 ? 0.0 : 0.1, 2.211e5, {0.0,0.0,1e4}, true};
     const double dt = mode == 1 ? 1e-15 : 1e-13;
     double time = 0.0;
@@ -268,6 +384,15 @@ bool compare(MPI_Comm comm, bool air_rank, bool reject, bool with_demag, int mod
             if (rank == 0) invalid_policy.max_iterations = 0;
             LlgStepper invalid_stepper(exchange, poisson, invalid_policy);
             if (!invalid_stepper.prepare(comm, error)) return false;
+            Field output = local;
+            for (auto &v : output) v = -17.0;
+            LlgMetrics untouched;
+            untouched.demag_energy = 27.0;
+            const bool evaluated = invalid_stepper.evaluate(comm, local, policy, output, untouched, error);
+            ok = !evaluated && untouched.demag_energy == 27.0;
+            for (const auto &v : output)
+                for (int i = 0; i < v.Size(); ++i) ok = ok && v[i] == -17.0;
+            if (!fullmag::mpi::all_ok(comm, ok)) return false;
             auto unchanged = local;
             const bool accepted = invalid_stepper.rk4(comm, unchanged, time, dt, policy, metrics, error);
             ok = !accepted && time == 0.0;

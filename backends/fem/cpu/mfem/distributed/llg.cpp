@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <exception>
 #include <limits>
 
@@ -14,6 +15,16 @@ std::array<double,3> cross(const std::array<double,3> &a, const std::array<doubl
     return {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
 }
 double norm(const std::array<double,3> &v) { return std::hypot(v[0], v[1], v[2]); }
+
+// MFEM vectors can be views into a common allocation.
+bool overlaps(const mfem::Vector &a, const mfem::Vector &b) {
+    if (a.Size() == 0 || b.Size() == 0) return false;
+    const auto x = reinterpret_cast<std::uintptr_t>(a.GetData());
+    const auto y = reinterpret_cast<std::uintptr_t>(b.GetData());
+    const auto a_bytes = static_cast<std::uintptr_t>(a.Size()) * sizeof(*a.GetData());
+    const auto b_bytes = static_cast<std::uintptr_t>(b.Size()) * sizeof(*b.GetData());
+    return x <= y ? y - x < a_bytes : x - y < b_bytes;
+}
 
 bool matching_values(MPI_Comm comm, const LlgPolicy &p, double time, double dt) {
     double v[8] = {p.alpha, p.gamma0, p.external[0], p.external[1], p.external[2],
@@ -84,6 +95,7 @@ bool LlgStepper::rhs(MPI_Comm comm, const Field &state, const LlgPolicy &p,
         for (int c = 0; c < 3; ++c) {
             m[c] = state[c][i];
             h[c] = field_[c][i] + p.external[c];
+            ok = ok && std::isfinite(h[c]);
             zeeman -= kMu0 * mass[i] * m[c] * p.external[c];
         }
         const auto mxh = cross(m,h), damping = cross(m,mxh);
@@ -113,6 +125,42 @@ bool LlgStepper::rhs(MPI_Comm comm, const Field &state, const LlgPolicy &p,
         metrics->max_torque = global_max[0];
         metrics->max_unit_error = global_max[1];
     }
+    return true;
+}
+
+bool LlgStepper::evaluate(MPI_Comm comm, const Field &state, const LlgPolicy &p,
+    Field &effective_field, LlgMetrics &metrics, std::string &error) {
+    if (comm == MPI_COMM_NULL) { error = "null MPI communicator"; return false; }
+    bool ok = ready_ && exchange_.ready(comm) &&
+        (!poisson_ || poisson_->ready_for(comm, exchange_.spaces())) &&
+        std::isfinite(p.alpha) && p.alpha >= 0 && std::isfinite(p.alpha*p.alpha) &&
+        std::isfinite(p.gamma0) && p.gamma0 > 0;
+    for (double h : p.external) ok = ok && std::isfinite(h);
+    const int n = static_cast<int>(exchange_.active_true_dofs().size());
+    for (int c = 0; c < 3; ++c) {
+        ok = ok && state[c].Size() == n && effective_field[c].Size() == n;
+        for (int d = 0; d < 3; ++d) {
+            ok = ok && !overlaps(effective_field[c], state[d]);
+            if (c != d) ok = ok && !overlaps(effective_field[c], effective_field[d]);
+        }
+    }
+    if (ok) for (int i = 0; i < n; ++i) {
+        const double length = std::hypot(state[0][i], state[1][i], state[2][i]);
+        ok = ok && std::isfinite(length) && std::abs(length - 1.0) <= 1e-10;
+    }
+    if (!fullmag::mpi::all_ok(comm, ok)) {
+        error = "invalid distributed LLG evaluation state, output or policy"; return false;
+    }
+    if (!fullmag::mpi::all_ok(comm, matching_values(comm, p, 0.0, 1.0))) {
+        error = "distributed LLG evaluation policy differs across ranks"; return false;
+    }
+    // Stage diagnostics and field in the existing workspace before publishing.
+    LlgMetrics staged;
+    if (!rhs(comm, state, p, k_[0], &staged, error)) return false;
+    for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < n; ++i) effective_field[c][i] = field_[c][i] + p.external[c];
+    metrics = staged;
+    error.clear();
     return true;
 }
 

@@ -62,6 +62,26 @@ guards contribute to the maximum acceptance metric.
 Here the maximum runs over magnetic true DOFs. The scalar controller
 uses the shared `LLG-TD-ATTEMPT-V1` decision with order estimate four.
 
+The fixed-state evaluator also reports the Zeeman energy using the
+saturation-weighted lumped quadrature.
+
+```{math}
+:label: eq-fem-cpu-mpi-llg-zeeman
+
+E_{\rm Z}=-\mu_0\int_{\Omega_m}M_s\,\mathbf m\cdot\mathbf H_{\rm ext}\,dV
+```
+
+The integral is evaluated as the sum of the nodal weights times the nodal
+magnetization and constant applied field. The global maximum torque is
+the largest magnitude of the cross product of reduced magnetization and
+effective field.
+
+```{math}
+:label: eq-fem-cpu-mpi-llg-torque
+
+\tau_{\max}=\max_j|\mathbf m_j\times\mathbf H_j|
+```
+
 (symbols-and-si-units)=
 ## Symbols and SI units
 
@@ -89,6 +109,13 @@ uses the shared `LLG-TD-ATTEMPT-V1` decision with order estimate four.
 | $w_j$ | Lumped magnetic volume at an owned true DOF | $\mathrm{m^3}$ |
 | $\mathbf m_j$ | Reduced magnetization at a true DOF | $1$ |
 | $j$ | Magnetic true-DOF index | $1$ |
+| $E_{\rm Z}$ | Zeeman energy | $\mathrm{J}$ |
+| $\mu_0$ | Vacuum permeability | $\mathrm{N\,A^{-2}}$ |
+| $\Omega_m$ | Magnetic region | $\mathrm{m^3}$ |
+| $M_s$ | Saturation magnetization | $\mathrm{A\,m^{-1}}$ |
+| $dV$ | Volume measure | $\mathrm{m^3}$ |
+| $\tau_{\max}$ | Maximum field torque magnitude | $\mathrm{A\,m^{-1}}$ |
+| $\mathbf H_j$ | Effective field at an owned magnetic true DOF | $\mathrm{A\,m^{-1}}$ |
 
 (assumptions-and-validity)=
 ## Assumptions and validity
@@ -179,6 +206,19 @@ An accepted attempt refreshes endpoint fields before publishing the state
 and updating the controller history. The caller owns retry limits and
 physical event boundaries. No FSAL derivative is retained across calls.
 
+The collective `LlgStepper::evaluate` operation evaluates a fixed,
+unit-length magnetization using the same exchange and optional Poisson
+operators as the time stepper. It writes the effective field in amperes
+per metre in owned magnetic true-DOF order and returns global exchange,
+Zeeman and demagnetizing energies in joules and the maximum field torque.
+The caller supplies three distinct output vectors with the same local sizes
+as the input. The input is read only and must not alias the output.
+The evaluator does not advance time or controller history. Invalid inputs
+or a failed field solve leave the output and metrics unchanged on every rank.
+The field is valid only after a successful call. The stepper reuses its
+allocated LLG workspace. The existing Poisson solve retains its own
+allocation behavior.
+
 ### Reserved CPU qualification driver
 
 The legacy v1 driver constructs a Cartesian Tet4/P1 box with a rectangular
@@ -233,6 +273,14 @@ Collective rejection cases check preservation of the accepted state and time,
 including an uninitialized exchange on one rank, a failed Poisson policy
 on one rank and a subsequent valid step. The 100-step and uniform-precession
 cases compare against serial MFEM and the analytical rotation, respectively.
+Fixed-state evaluation is exercised by the existing distributed LLG cases.
+A uniform magnetization with zero exchange and a constant oblique field
+checks the field, Zeeman energy, torque and unchanged input against
+analytical values. A rank-local invalid input and an output size mismatch
+must reject collectively without publishing output. The air-only rank
+participates in the same calls.
+With demagnetization enabled, the field, energy and torque are also compared
+with an independently assembled serial Poisson solve on the same mesh.
 Adaptive tests cover acceptance, an air-only rank, retry, a rank-local
 endpoint failure with Poisson enabled, and inconsistent or nonfinite input.
 The spatial driver tests compare one and three ranks for heterogeneous
@@ -265,6 +313,7 @@ Multi-host execution and production trajectory qualification remain separate gat
 | backends/fem/cpu/mfem/distributed/poisson.cpp | solve_poisson_dirichlet | Refresh demagnetization | Internal source |
 | backends/fem/tests/mpi_llg.cpp | run_llg_contract | Serial comparison | Qualification test |
 | backends/fem/cpu/mfem/distributed/llg.cpp | prepare | Validate operators collectively | Internal source |
+| backends/fem/cpu/mfem/distributed/llg.cpp | evaluate | Evaluate fixed-state fields and energies collectively | Internal source |
 | backends/fem/cpu/mfem/distributed/llg.cpp | rk45 | Collective embedded attempt and atomic endpoint publication | Internal source |
 | backends/fem/tests/mpi_adaptive.cpp | run_adaptive_contract | Acceptance, retry and failure contracts | Qualification test |
 | native/mpi/solve_fem.cpp | load_mesh | Import Tet4 topology and validate material and initial state | Runtime qualification pending |

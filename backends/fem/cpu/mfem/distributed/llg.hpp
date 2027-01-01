@@ -45,6 +45,12 @@ public:
     LlgStepper(ParallelExchange &exchange, ParallelPoisson &poisson, PoissonPolicy policy = {})
         : exchange_(exchange), poisson_(&poisson), poisson_policy_(policy) {}
     bool prepare(MPI_Comm comm, std::string &error);
+    // Collective fixed-state evaluation. Output components must already have
+    // the local active size and must not overlap each other or the input.
+    // On failure neither the output nor metrics is modified.
+    bool evaluate(MPI_Comm comm, const std::array<mfem::Vector,3> &state,
+        const LlgPolicy &policy, std::array<mfem::Vector,3> &effective_field,
+        LlgMetrics &metrics, std::string &error);
     bool rk4(MPI_Comm comm, std::array<mfem::Vector,3> &state, double &time,
         double dt, const LlgPolicy &policy, LlgMetrics &metrics, std::string &error);
     // One collective attempt. History, state and time change only on acceptance.
