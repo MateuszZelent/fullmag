@@ -2265,8 +2265,11 @@ export interface ComputeStageRoutingCatalog {
   readonly max_reserved_minutes: number;
 }
 
+export type MicroLabMpiMode = "pcss_per_compute" | "pcss_reserved" | "pcss_runner" | "headless" | "remote-controlled" | "remote" | "pool";
+
 export interface PcssEngineDefaults {
   readonly cpu_mpi?: {
+    readonly mode?: MicroLabMpiMode;
     readonly nodes: number;
     readonly ranks_per_node: number;
     readonly fabric: "infiniband_required";

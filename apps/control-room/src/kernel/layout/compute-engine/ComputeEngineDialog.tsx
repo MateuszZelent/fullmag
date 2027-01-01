@@ -127,13 +127,14 @@ function AdvancedSettings({ p, target, change, stages, targets, snippet }: {
             onChange={e => change({ idle_auto_release_minutes: e.currentTarget.valueAsNumber })} />
         </label>
       )}
-      {target === "pcss_runner" && (
+      {target === "pcss_runner" && !p.cpu_mpi && (
         <p>Each submission joins the selected runner’s MicroLab queue. Closing this window leaves its allocation running.</p>
       )}
       <label className="fm-ce__field">Local results folder
         <input type="text" value={p.output_directory ?? ""} placeholder="Default Fullmag results folder"
           onChange={e => change({ output_directory: e.target.value || undefined })} />
       </label>
+      {p.cpu_mpi && <p>CPU MPI stores results in the default Fullmag results folder. Clear any custom output directory before applying.</p>}
       {stages.length > 0 && (
         <ol>{stages.map((s,i) => <li key={s.stage_id}>{s.label} · {targets[i] === "local" ? "Local" : "MicroLab"}
           {i > 0 && targets[i - 1] !== targets[i] && " · " + describeHandoff(targets[i - 1], targets[i]).label}
@@ -307,9 +308,13 @@ function useComputeConfiguration(
   const config = { ...computeFormState({
     engine, routing, signedIn, stages, activeSweep, sessionId, catalog, runnerResource, accountLocked, scene: scene.data,
   }), sweeps, setSelectedSweepId };
-  const mpiIssue = useStudyMpiPlan(engine.sessionHandle, routing.policy.pcss_defaults, routing.target,
-    catalog, open && connected && routing.target !== "pcss_runner" && !config.issue);
-  return mpiIssue ? { ...config, issue: mpiIssue, mayApply: false, reserve: false } : config;
+  const mpiPlan = useStudyMpiPlan(engine.sessionHandle, routing.policy.pcss_defaults, routing.target,
+    catalog, open && connected && !config.issue);
+  return { ...config, mpiSummary: mpiPlan.message,
+    issue: mpiPlan.issue ?? config.issue,
+    mayApply: config.mayApply && !mpiPlan.issue,
+    reserve: config.reserve && !routing.policy.pcss_defaults.cpu_mpi };
+
 }
 
 function computeFormState({ engine, routing, signedIn, stages, activeSweep, sessionId, catalog, runnerResource, accountLocked, scene }: {
@@ -344,6 +349,11 @@ function computeFormState({ engine, routing, signedIn, stages, activeSweep, sess
     ? "This session is attached to a shared runner under a different or signed-out MicroLab account. Reconnect that account in HOME → Settings before computing."
     : stale
     ? "The study, account or settings changed. Close this draft and review the current settings."
+    : mode === "hybrid" && p.cpu_mpi
+      ? "CPU MPI requires the entire study to run on MicroLab. Select MicroLab or turn off distribution."
+    : remote && p.cpu_mpi && catalog.mpiStudyEnabled &&
+        (stages.length !== 1 || stages[0].stage_kind !== "run" || stages[0].grouped || stages[0].macro || activeSweep)
+      ? "CPU MPI currently requires one ungrouped Run stage. Multi-stage studies and sweeps need additional support."
     : (remote && signedIn ? studyMpiProblem(scene, p) : null)
       ?? routingProblem(routing, split, stages.length, remote && signedIn ? catalog : null,
       runnerLoading, runnerResource.error, runnerChoices, selectedRunner, continuationRuns, sessionId,
@@ -421,10 +431,12 @@ function RoutingForm({ config, engine, connect, openMicroLab }: {
         )}
         {matchingLease && matchingLease.status !== "releasing" && target === "pcss_reserved" &&
           <p role="status">Using reservation #{matchingLease.task_id} · {matchingLease.status}. Changing resources requires a new reservation.</p>}
-        <AdvancedSettings p={p} target={target} change={change}
+        <AdvancedSettings p={p} target={p.cpu_mpi?.mode === "pcss_reserved" || p.cpu_mpi?.mode === "pcss_runner"
+          ? p.cpu_mpi.mode : target} change={change}
           stages={mode === "hybrid" ? stages : []} targets={targets}
           snippet={draft ? "" : engine.canonicalPythonSnippet} />
       </>}
+      {config.mpiSummary && !issue && <p className="fm-ce__notice" role="status">{config.mpiSummary}</p>}
       {issue && !accountLocked && <p className="fm-ce__notice" role="status">{issue}</p>}
       {signedIn && !accountLocked && <Reservations engine={engine} sessionId={sessionId} />}
     </>

@@ -1,9 +1,9 @@
 import type { RemoteEnginePolicy, ReservedEngineLease } from "@/kernel/api/apiTypes";
 import type { CommandContext, CommandResult } from "@/kernel/commands/commandTypes";
-import { matchesAllocation } from "@/kernel/layout/compute-engine/allocationRules";
+import { matchesAllocation, mpiComputeSettingsProblem } from "@/kernel/layout/compute-engine/allocationRules";
 import { requestComputeEngineDialogOpen } from "@/kernel/layout/compute-engine/computeEngineDialogRequest";
 import {
-  extractStudyDagStages, forSession, studyTargets,
+  extractStudyDagStages, extractStudySweepLoopsFromScene, forSession, studyTargets,
 } from "@/kernel/layout/compute-engine/computeEngineModel";
 import { microLabModule } from "@/kernel/remote/microLabModule";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
@@ -95,7 +95,18 @@ export async function routeStudyCompute(
       if (remoteTargets.has("pcss_runner") && remoteTargets.size !== 1) {
         return settings("A study using a shared runner must route all MicroLab stages through that runner.");
       }
-      if (remoteTargets.has("pcss_per_compute") &&
+      const mpi = policy.pcss_defaults.cpu_mpi;
+      if (mpi) {
+        if (policy.default_target !== "pcss_per_compute" || policy.runner_id || policy.continue_run_id ||
+            Object.keys(policy.stage_overrides).length || targets.some(target => target !== "pcss_per_compute"))
+          return settings("CPU MPI requires the entire study to use its MicroLab MPI route.");
+        const problem = mpiComputeSettingsProblem(policy.pcss_defaults, "pcss_per_compute");
+        if (problem) return settings(problem);
+        if (stages.length !== 1 || stages[0].stage_kind !== "run" || stages[0].grouped || stages[0].macro ||
+            extractStudySweepLoopsFromScene(current.scene).length)
+          return settings("CPU MPI currently requires one ungrouped Run stage. Multi-stage studies and sweeps need additional support.");
+      }
+      if (!mpi && remoteTargets.has("pcss_per_compute") &&
         (!Number.isInteger(policy.pcss_defaults.num_cpus) || policy.pcss_defaults.num_cpus < PCSS_MINIMUM_NUM_CPUS ||
           !Number.isInteger(policy.pcss_defaults.memory_gb) || policy.pcss_defaults.memory_gb < PCSS_MINIMUM_MEMORY_GB)) {
         return settings(`New on-demand MicroLab allocations require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores and ${PCSS_MINIMUM_MEMORY_GB} GB RAM. Update the resources in Compute Engine first.`);

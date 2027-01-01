@@ -4,7 +4,7 @@ import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import { Clock3, Cpu, Gpu, HardDrive, Repeat2, Zap } from "lucide-react";
 import { useId } from "react";
 
-import type { PcssEngineDefaults } from "@/kernel/api/apiTypes";
+import type { MicroLabMpiMode, PcssEngineDefaults } from "@/kernel/api/apiTypes";
 import { MAX_CPU_MPI_NODES, maxRanksPerNode } from "@/kernel/resources/cpuMpiTopology";
 import { describeRunnerPartition, runnerImageIdentity, type RunnerSummary } from "@/kernel/api/microLabRunners";
 import { RunnerCapabilityGroups } from "@/shared/compute/RunnerCapabilityGroups";
@@ -16,8 +16,19 @@ import {
   type RemoteTarget, RESERVED_DURATION_PRESETS,
 } from "./computeEngineModel";
 import type { useEngineProjects } from "./useEngineProjects";
+import { mpiLaunchMode, mpiModeNeedsProject } from "./allocationRules";
 
 type Projects = ReturnType<typeof useEngineProjects>;
+
+const MPI_MODES: readonly { value: MicroLabMpiMode; label: string }[] = [
+  { value: "pcss_per_compute", label: "Remote Solver · On demand" },
+  { value: "pcss_reserved", label: "Remote Solver · Keep reserved" },
+  { value: "pcss_runner", label: "Shared Runner" },
+  { value: "headless", label: "Headless" },
+  { value: "remote-controlled", label: "Remote Controlled" },
+  { value: "remote", label: "Remote" },
+  { value: "pool", label: "Pool" },
+];
 
 interface Props {
   data: PcssEngineDefaults;
@@ -66,15 +77,26 @@ export function ComputeAllocation({
   const automatic = shared && !selectedRunnerId;
   const gpu = data.partition === "proxima";
   const mpi = data.cpu_mpi;
+  const launchMode = mpiLaunchMode(data, target);
+  const projectMode = !!mpi && mpiModeNeedsProject(launchMode);
   const options = RESERVED_DURATION_PRESETS;
   const selectedImage = selectedRunner
     ? runnerImageIdentity({ release: selectedRunner.release, sif_sha256: selectedRunner.sif_sha256 })
     : null;
   return (
     <section className="fm-ce__allocation" aria-label="MicroLab resources">
-      {!shared && <div className="fm-ce__grid">
+      {(!shared || mpi) && <div className="fm-ce__grid">
         <div className="fm-ce__project">
-          {data.project_id == null ? <p>Personal MicroLab allocation · results sync locally.</p> : (
+          {projectMode ? (
+            <label className="fm-ce__field">MicroLab project
+              <select value={data.project_id ?? ""} onChange={event => change({
+                project_id: event.currentTarget.value ? Number(event.currentTarget.value) : undefined,
+              })}>
+                <option value="">Select a project</option>
+                {catalog.projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+              </select>
+            </label>
+          ) : data.project_id == null ? <p>Personal MicroLab allocation · results sync locally.</p> : (
             <><p>Saved MicroLab project {data.project_id}</p>
               <Button size="sm" type="button" onClick={() => change({ project_id: undefined })}>Use personal allocation</Button></>
           )}
@@ -96,7 +118,23 @@ export function ComputeAllocation({
           </span>
         </label>
       </div>}
-      <fieldset className="fm-ce__field">
+      {mpi ? <fieldset className="fm-ce__field">
+        <legend>MPI launch</legend>
+        <label className="fm-ce__field">MicroLab mode
+          <select value={launchMode} onChange={event => {
+            const mode = event.currentTarget.value as MicroLabMpiMode;
+            change({ cpu_mpi: { ...mpi, mode }, ...(mpiModeNeedsProject(mode) ? {} : { project_id: undefined }) }, "pcss_per_compute");
+          }}>
+            {MPI_MODES.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
+        </label>
+        <p>CPU MPI supports one ungrouped Run stage with the verified FEM or FDM model. Multi-stage studies and sweeps need additional support.</p>
+        <p>MicroLab manages the allocation and returns verified results. Project modes require an authorized project.</p>
+        {(launchMode === "pcss_reserved" || launchMode === "pcss_runner") &&
+          <p>Each Compute opens and releases its own MPI allocation. Reuse across Compute calls is unavailable.</p>}
+        {target !== "pcss_per_compute" && <Button type="button" size="sm" onClick={() =>
+          change({ cpu_mpi: { ...mpi, mode: launchMode } }, "pcss_per_compute")}>Update MPI routing</Button>}
+      </fieldset> : <fieldset className="fm-ce__field">
         <legend>Allocation</legend>
         <div className="fm-ce__toggle fm-ce__allocation-toggle">
           <label>
@@ -120,8 +158,8 @@ export function ComputeAllocation({
           : shared
             ? "Queue this study on a runner you already reserved from HOME. No new Slurm allocation is created."
             : "Compute queues a task when needed. Fullmag releases it after copying results."}</p>
-      </fieldset>
-      {shared && (
+      </fieldset>}
+      {shared && !mpi && (
         <div className="fm-ce__runner-select">
           <label className="fm-ce__field">
             Existing MicroLab runner
@@ -188,12 +226,12 @@ export function ComputeAllocation({
           )}
         </div>
       )}
-      {(!gpu && !shared || mpi) && <fieldset className="fm-ce__field">
+      {(!gpu || mpi) && <fieldset className="fm-ce__field">
         <legend>CPU distribution</legend>
         <label>
           <input type="checkbox" checked={!!mpi} onChange={event => change(event.target.checked
-            ? { requested_device: "cpu", cpu_mpi: { nodes: 2, ranks_per_node: 1, fabric: "infiniband_required" } }
-            : { cpu_mpi: undefined })} /> MPI over InfiniBand
+            ? { requested_device: "cpu", project_id: undefined, cpu_mpi: { nodes: 2, ranks_per_node: 1, fabric: "infiniband_required", mode: launchMode } }
+            : { cpu_mpi: undefined }, "pcss_per_compute")} /> MPI over InfiniBand
         </label>
         {mpi && <div className="fm-ce__grid">
           <label className="fm-ce__field">Nodes
@@ -214,7 +252,7 @@ export function ComputeAllocation({
           <p>MicroLab reserves four additional CPU cores per node for services.</p>
         </div>}
       </fieldset>}
-      {(!shared || automatic) && <div className="fm-ce__grid fm-ce__resources">
+      {(!shared || automatic || mpi) && <div className="fm-ce__grid fm-ce__resources">
         <label className="fm-ce__field">{mpi ? "Solver CPUs per node" : "CPU cores"}
           <input type="number" min={mpi ? 6 : hasMatchingReservation ? Math.min(data.num_cpus, PCSS_MINIMUM_NUM_CPUS) : PCSS_MINIMUM_NUM_CPUS} max={mpi ? 124 : 128} required value={data.num_cpus || ""}
             onChange={e => change({ num_cpus: e.currentTarget.valueAsNumber })} />
@@ -223,8 +261,8 @@ export function ComputeAllocation({
           <input type="number" min={hasMatchingReservation ? Math.min(data.memory_gb, PCSS_MINIMUM_MEMORY_GB) : PCSS_MINIMUM_MEMORY_GB} max={1024} required value={data.memory_gb || ""}
             onChange={e => change({ memory_gb: e.currentTarget.valueAsNumber })} />
         </label>
-        <label className="fm-ce__field">{reserved ? "Reservation" : "Time limit"}
-          {reserved ? (
+        <label className="fm-ce__field">{(mpi ? launchMode === "pcss_reserved" || launchMode === "pcss_runner" : reserved) ? "Reservation" : "Time limit"}
+          {(mpi ? launchMode === "pcss_reserved" || launchMode === "pcss_runner" : reserved) ? (
             <select value={data.reserved_duration_minutes} onChange={event => {
               const minutes = Number(event.target.value);
               change({ reserved_duration_minutes: minutes,
@@ -238,7 +276,7 @@ export function ComputeAllocation({
           ) : (
             <span className="fm-ce__with-icon">
               <Clock3 size={14} aria-hidden />
-              <input required value={data.per_compute_time_limit} placeholder="HH:MM:SS"
+              <input required value={data.per_compute_time_limit} placeholder={mpi ? "HH:MM:00" : "HH:MM:SS"}
                 onChange={e => change({ per_compute_time_limit: e.target.value })} />
             </span>
           )}

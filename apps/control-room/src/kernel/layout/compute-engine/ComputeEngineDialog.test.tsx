@@ -12,6 +12,7 @@ import type { RunnerSummary } from "@/kernel/api/microLabRunners";
 
 let measurementId = "two";
 let studyResources: unknown;
+let singleRun = false;
 let activeSessionId: string | null = "session-1";
 const mockRemoteEngine = vi.fn();
 const mockRunners = vi.fn();
@@ -42,7 +43,7 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
     requested_precision: "double",
     compute_resources: studyResources,
     study_pipeline: { nodes: [
-      { id: "one", stage_kind: "relax", label: "Initial state" },
+      ...(singleRun ? [] : [{ id: "one", stage_kind: "relax", label: "Initial state" }]),
       { id: measurementId, stage_kind: "run", label: "Measurement" },
       { id: "hidden", enabled: false, stage_kind: "eigenmodes", label: "Disabled stage" },
     ] },
@@ -77,6 +78,7 @@ describe("ComputeEngineDialog", () => {
     mockQueue.mockReset();
     measurementId = "two";
     studyResources = undefined;
+    singleRun = false;
     activeSessionId = "session-1";
     if (root) {
       await act(async () => {
@@ -211,15 +213,15 @@ describe("ComputeEngineDialog", () => {
       ram: { reservation_bytes: 120 * 1024 ** 3 },
     };
     mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
-      ...policy, pcss_defaults: source === "study" ? { ...policy.pcss_defaults, project_id: 8 }
-        : { ...policy.pcss_defaults, project_id: 8, partition: "standard",
+      ...policy, pcss_defaults: source === "study" ? { ...policy.pcss_defaults }
+        : { ...policy.pcss_defaults, partition: "standard",
         requested_device: "cpu", num_cpus: 6, memory_gb: 24,
         cpu_mpi: { nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" } },
     } });
     mockQueue.mockResolvedValueOnce({ operation: "catalog", enabled: true, temporary_engine_protocol: 1,
       temporary_engine_partitions: ["standard"], partitions: ["standard"], projects: [{ id: 8, name: "Test" }],
       cpu_mpi_max_nodes: limit, cpu_mpi_box_solve_enabled: gateway });
-    const sizing = { operation: "plan_cpu_mpi", mode: "pcss_per_compute", partition: "standard", project_id: 8,
+    const sizing = { operation: "plan_cpu_mpi", mode: "pcss_per_compute", partition: "standard", project_id: null,
       max_workers: 1, num_gpus: 0, allocation: { nodes: 5, ranks_per_node: 1, threads_per_rank: 6,
         schema: "fullmag.microlab.cpu_mpi.v1", memory_mib_per_node: 24576, fabric: "infiniband_required" } };
     mockQueue.mockResolvedValueOnce({ ...sizing, can_submit: false, reasons: ["MPI_RUNTIME_UNQUALIFIED"],
@@ -235,6 +237,119 @@ describe("ComputeEngineDialog", () => {
     expect(button("Apply").disabled).toBe(true);
     expect(createReservation).not.toHaveBeenCalled();
     expect(updatePolicy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["pcss_per_compute", false], ["pcss_reserved", false], ["pcss_runner", false],
+    ["headless", true], ["remote-controlled", true], ["remote", true], ["pool", true],
+  ] as const)("applies qualified %s MPI routing to ordinary Compute", async (mode, needsProject) => {
+    singleRun = true;
+    const { policy, updatePolicy, createReservation } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, partition: "standard", requested_device: "cpu",
+        num_cpus: 6, memory_gb: 24, project_id: needsProject ? 8 : undefined,
+        cpu_mpi: { mode, nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" } },
+    } });
+    mockQueue.mockImplementation(async (_handle, request) => {
+      if (request.operation === "catalog") return {
+        operation: "catalog", enabled: true, temporary_engine_protocol: 1,
+        temporary_engine_partitions: ["standard"], partitions: ["standard"], projects: [{ id: 8, name: "Test" }],
+        cpu_mpi_max_nodes: 15, cpu_mpi_box_solve_enabled: true,
+        cpu_mpi_model_v2_enabled: true, cpu_mpi_study_enabled: true,
+      };
+      if (request.operation !== "plan_cpu_mpi") throw new Error("Unexpected operation");
+      return { ...request, can_submit: false, reasons: ["MPI_RUNTIME_UNQUALIFIED"], budget: {
+        ranks: 5, solver_cpus: 30, allocated_cpus: 50, allocated_cpus_per_node: 10,
+        slurm_cpus_per_task: 10, memory_mib: 122880, concurrent_nodes: 5,
+      } };
+    });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    const select = [...document.querySelectorAll("label")].find(label =>
+      label.textContent?.startsWith("MicroLab mode"))?.querySelector("select");
+    expect(select?.value).toBe(mode);
+    expect([...select!.options].map(option => option.value)).toHaveLength(7);
+    expect(document.body.textContent?.includes("MicroLab project")).toBe(needsProject);
+    expect(document.body.textContent).toContain("30 solver CPUs");
+    expect(button("Apply").disabled).toBe(false);
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).toHaveBeenCalledWith(expect.objectContaining({
+      default_target: "pcss_per_compute",
+      pcss_defaults: expect.objectContaining({ cpu_mpi: expect.objectContaining({ mode }),
+        project_id: needsProject ? 8 : undefined }),
+    }));
+    expect(createReservation).not.toHaveBeenCalled();
+    expect(mockQueue.mock.calls.filter(([, request]) => request.operation !== "catalog")
+      .every(([, request]) => request.operation === "plan_cpu_mpi" && request.mode === mode)).toBe(true);
+  });
+
+  it("requires a project only for project-scoped MPI modes", async () => {
+    const { policy, updatePolicy } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, partition: "standard", requested_device: "cpu",
+        num_cpus: 6, memory_gb: 24,
+        cpu_mpi: { mode: "headless", nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" } },
+    } });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    expect(document.body.textContent).toContain("Select a MicroLab project");
+    expect(button("Apply").disabled).toBe(true);
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).not.toHaveBeenCalled();
+    expect(mockQueue.mock.calls.map(([, request]) => request.operation)).toEqual(["catalog"]);
+  });
+
+  it("blocks unsupported multi-stage MPI studies before requesting resources", async () => {
+    const { policy, updatePolicy } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, partition: "standard", requested_device: "cpu",
+        num_cpus: 6, memory_gb: 24,
+        cpu_mpi: { mode: "pcss_per_compute", nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" } },
+    } });
+    mockQueue.mockResolvedValue({ operation: "catalog", enabled: true, temporary_engine_protocol: 1,
+      temporary_engine_partitions: ["standard"], partitions: ["standard"], projects: [],
+      cpu_mpi_max_nodes: 15, cpu_mpi_box_solve_enabled: true,
+      cpu_mpi_model_v2_enabled: true, cpu_mpi_study_enabled: true });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    expect(document.body.textContent).toContain("one ungrouped Run stage");
+    expect(button("Apply").disabled).toBe(true);
+    expect(mockQueue.mock.calls.map(([, request]) => request.operation)).toEqual(["catalog"]);
+    expect(updatePolicy).not.toHaveBeenCalled();
+  });
+
+  it("clears the project when changing from a project mode to a personal MPI mode", async () => {
+    singleRun = true;
+    const { policy, updatePolicy } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, partition: "standard", requested_device: "cpu",
+        num_cpus: 6, memory_gb: 24, project_id: 8,
+        cpu_mpi: { mode: "headless", nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" } },
+    } });
+    mockQueue.mockImplementation(async (_handle, request) => request.operation === "catalog" ? {
+      operation: "catalog", enabled: true, temporary_engine_protocol: 1,
+      temporary_engine_partitions: ["standard"], partitions: ["standard"], projects: [{ id: 8, name: "Test" }],
+      cpu_mpi_max_nodes: 15, cpu_mpi_box_solve_enabled: true,
+      cpu_mpi_model_v2_enabled: true, cpu_mpi_study_enabled: true,
+    } : { ...request, can_submit: false, reasons: ["MPI_RUNTIME_UNQUALIFIED"], budget: {
+      ranks: 5, solver_cpus: 30, allocated_cpus: 50, allocated_cpus_per_node: 10,
+      slurm_cpus_per_task: 10, memory_mib: 122880, concurrent_nodes: 5,
+    } });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    const select = [...document.querySelectorAll("label")].find(label =>
+      label.textContent?.startsWith("MicroLab mode"))!.querySelector("select")!;
+    await act(async () => {
+      select.value = "pcss_per_compute";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.body.textContent).not.toContain("MicroLab project");
+    expect(button("Apply").disabled).toBe(false);
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).toHaveBeenCalledWith(expect.objectContaining({
+      pcss_defaults: expect.objectContaining({ project_id: undefined,
+        cpu_mpi: expect.objectContaining({ mode: "pcss_per_compute" }) }),
+    }));
   });
 
   it("blocks an older MicroLab before a reservation but keeps Local usable", async () => {
