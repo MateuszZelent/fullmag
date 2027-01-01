@@ -1,4 +1,6 @@
 """On-demand CPU MPI through the authenticated Remote Engine queue."""
+import base64
+from dataclasses import replace
 import hashlib
 import json
 import math
@@ -33,6 +35,8 @@ class Queue:
         self.calls = []
         self.limit = 5
         self.enabled = True
+        self.v2_enabled = False
+        self.chunks = {}
         self.lost = None
         self.offline = None
         self.username = "test-user"
@@ -54,7 +58,8 @@ class Queue:
             raise ApiError(502, "microlab_queue_error", "No confirmed result")
         if op == "catalog":
             return dict(operation=op, enabled=True, projects=[dict(id=31)], partitions=["standard"],
-                        cpu_mpi_box_solve_enabled=self.enabled, cpu_mpi_max_nodes=self.limit)
+                        cpu_mpi_box_solve_enabled=self.enabled, cpu_mpi_max_nodes=self.limit,
+                        cpu_mpi_model_v2_enabled=self.v2_enabled)
         if op == "plan_cpu_mpi":
             self.spec = {k: v for k, v in body.items() if k != "operation"}
             self.sha = hashlib.sha256(json.dumps(body["allocation"], separators=(",", ":"), sort_keys=True).encode()).hexdigest()
@@ -63,10 +68,26 @@ class Queue:
                         budget=dict(ranks=5, solver_cpus=30, allocated_cpus=50, allocated_cpus_per_node=10,
                                     memory_mib=122880, slurm_cpus_per_task=10, concurrent_nodes=5))
         if op == "reserve_cpu_mpi":
-            assert body["spec"] == self.spec and body["duration_minutes"] == 10
+            assert body["spec"] == self.spec and body["duration_minutes"] in (10, 30)
+            self.duration = body["duration_minutes"]
             self.rid = body["request_id"]
         assert body["request_id"] == self.rid
+        if op == "stage_cpu_mpi_model":
+            chunk = base64.b64decode(body["data_b64"], validate=True)
+            key = body["solve_id"], body["payload_sha256"], body["offset"]
+            assert self.chunks.setdefault(key, chunk) == chunk
+            if self.lost == op:
+                self.lost = None
+                raise TimeoutError(op)
+            return {k: v for k, v in body.items() if k != "data_b64"} | {"accepted_bytes": len(chunk)}
         if op == "solve_cpu_mpi":
+            if body["model"]["schema"] == "fullmag.cpu_mpi.model.v2":
+                model = body["model"]
+                chunks = [self.chunks[body["solve_id"], model["payload_sha256"], offset]
+                          for offset in range(0, model["payload_bytes"], 45000)]
+                payload = b"".join(chunks)
+                assert len(payload) == model["payload_bytes"]
+                assert hashlib.sha256(payload).hexdigest() == model["payload_sha256"]
             self.solve = body
         if op == "release_cpu_mpi":
             self.worker.update(status="CANCELLED", allocated_hosts=[], control_host=None)
@@ -82,7 +103,7 @@ class Queue:
                 task.update(status="CANCELLED", allocated_hosts=[], control_host=None)
             if op == "status_cpu_mpi" and self.change:
                 task.update(self.change)
-            return dict(operation=op, request_id=self.rid, spec=self.spec, duration_minutes=10,
+            return dict(operation=op, request_id=self.rid, spec=self.spec, duration_minutes=self.duration,
                         reservations=[task], allocation_sha256=self.sha, can_submit=False)
         assert op in ("solve_cpu_mpi", "status_cpu_mpi_solve")
         assert body["solve_id"] == self.solve["solve_id"]
@@ -141,7 +162,7 @@ def test_remote_solver_one_allocation_one_solve_and_replay(client, lane):
     assert queue.solve["model"]["field_a_m"] == pytest.approx([0., 40000., 12000.])
     assert queue.solve["model"]["gamma0_m_a_s"] == 221100.
     assert queue.calls == ["catalog", "plan_cpu_mpi", "reserve_cpu_mpi", "status_cpu_mpi",
-                           "solve_cpu_mpi", "status_cpu_mpi_solve", "release_cpu_mpi"]
+                           "solve_cpu_mpi", "status_cpu_mpi_solve", "status_cpu_mpi", "release_cpu_mpi"]
     assert compute(client, lane) == result
     assert queue.calls.count("reserve_cpu_mpi") == queue.calls.count("solve_cpu_mpi") == 1
     assert all(b"local-handle" not in p.read_bytes() for p in folder.iterdir() if p.is_file())
@@ -464,3 +485,182 @@ def test_workspace_policy_cannot_be_used_as_an_unscoped_problem(client):
     with pytest.raises(MicroLabPoolError, match="workspace"):
         compute(client)
     assert not queue.calls
+
+
+
+def spatial_problem():
+    p = problem("fdm")
+    magnet = replace(p.magnets[0], geometry=fm.Cylinder(name="body", radius=60e-9, height=24e-9),
+                     m0=fm.texture.vortex(core_radius=10e-9))
+    return replace(p, magnets=[magnet])
+
+
+def spatial_compute(engine, folder, **kwargs):
+    return engine.compute(spatial_problem(), engine="fdm", steps=40, result="summary",
+                          checkpoint=folder, poll_interval_s=.01, timeout_s=2, **kwargs)
+
+
+@pytest.mark.parametrize("reusable", [False, True])
+def test_v2_interrupted_upload_resumes_before_submission(client, tmp_path, reusable):
+    engine, q, folder = client
+    q.v2_enabled = True
+    if reusable:
+        session = engine.mpi_reservation(mode="pcss_reserved", checkpoint=tmp_path / "reservation",
+                                         duration="30m", model_version=2)
+        session.open(timeout_s=2, poll_interval_s=.01)
+        run = lambda: session.compute(spatial_problem(), engine="fdm", steps=40, result="summary",
+                                      checkpoint=folder, timeout_s=2, poll_interval_s=.01)
+    else:
+        run = lambda: spatial_compute(engine, folder)
+    q.lost = "stage_cpu_mpi_model"
+    with pytest.raises(TimeoutError, match="stage_cpu_mpi_model"):
+        run()
+    assert not (folder / "submission.json").exists()
+    assert "solve_cpu_mpi" not in q.calls
+    assert q.chunks
+    if reusable:
+        assert not list((tmp_path / "reservation").glob("active-*.json"))
+    assert run()["state"] == "succeeded"
+    assert q.solve["model"]["schema"] == "fullmag.cpu_mpi.model.v2"
+    assert q.calls.count("solve_cpu_mpi") == 1
+    assert q.calls.count("stage_cpu_mpi_model") >= 2
+    if reusable:
+        session.release(timeout_s=2, poll_interval_s=.01)
+
+
+def test_v2_unavailable_does_not_reserve_and_v1_session_rejects_v2(client, tmp_path):
+    engine, q, folder = client
+    with pytest.raises(MicroLabPoolError, match="v2"):
+        spatial_compute(engine, folder)
+    assert q.calls == ["catalog"]
+    q.v2_enabled = True
+    session = engine.mpi_reservation(mode="pcss_reserved", checkpoint=tmp_path / "reservation",
+                                     duration="30m", model_version=1)
+    session.open(timeout_s=2, poll_interval_s=.01)
+    with pytest.raises(MicroLabPoolError, match="v1"):
+        session.compute(spatial_problem(), engine="fdm", steps=40, result="summary", checkpoint=folder,
+                        timeout_s=2, poll_interval_s=.01)
+    assert "stage_cpu_mpi_model" not in q.calls and "solve_cpu_mpi" not in q.calls
+    session.release(timeout_s=2, poll_interval_s=.01)
+
+
+def test_invalid_local_solve_checkpoint_never_claims_worker(client, tmp_path):
+    engine, q, folder = client
+    session = engine.mpi_reservation(mode="pcss_reserved", checkpoint=tmp_path / "reservation", duration="30m")
+    session.open(timeout_s=2, poll_interval_s=.01)
+    folder.mkdir(mode=0o700)
+    (folder / "solve-request.json").write_text(json.dumps({"solve_id": "invalid"}))
+    with pytest.raises(MicroLabPoolError, match="checkpoint"):
+        session.compute(problem("fdm"), engine="fdm", steps=40, result="summary", checkpoint=folder,
+                        timeout_s=2, poll_interval_s=.01)
+    assert not list((tmp_path / "reservation").glob("active-*.json"))
+    assert "solve_cpu_mpi" not in q.calls
+    session.release(timeout_s=2, poll_interval_s=.01)
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_expired_allocation_resumes_original_solve_by_status_only(client, tmp_path, reopen):
+    engine, q, folder = client
+    q.v2_enabled = True
+    kwargs = dict(mode="pcss_reserved", checkpoint=tmp_path / "reservation", duration="30m", model_version=2)
+    session = engine.mpi_reservation(**kwargs).open(timeout_s=2, poll_interval_s=.01)
+    def run(session):
+        return session.compute(spatial_problem(), engine="fdm", steps=40, result="summary", checkpoint=folder,
+                               timeout_s=2, poll_interval_s=.01)
+    q.lost = "solve_cpu_mpi"
+    with pytest.raises(TimeoutError):
+        run(session)
+    original = dict(q.solve)
+    q.change = dict(status="TIMEOUT", allocated_hosts=[], control_host=None)
+    if reopen:
+        session = engine.mpi_reservation(**kwargs).open(timeout_s=2, poll_interval_s=.01)
+    before = len(q.calls)
+    assert run(session)["state"] == "succeeded"
+    assert q.solve == original
+    assert "solve_cpu_mpi" not in q.calls[before:]
+    assert "stage_cpu_mpi_model" not in q.calls[before:]
+    assert "status_cpu_mpi_solve" in q.calls[before:]
+    # A new solve cannot be started on the expired allocation.
+    with pytest.raises(MicroLabPoolError):
+        session.compute(problem("fdm"), engine="fdm", steps=40, result="summary",
+                        checkpoint=tmp_path / "new", timeout_s=2, poll_interval_s=.01)
+
+
+def test_expired_unknown_solve_cannot_be_replayed(client, tmp_path):
+    engine, q, folder = client
+    session = engine.mpi_reservation(mode="pcss_reserved", checkpoint=tmp_path / "reservation",
+                                     duration="30m").open(timeout_s=2, poll_interval_s=.01)
+    args = dict(engine="fdm", steps=40, result="summary", checkpoint=folder, timeout_s=2, poll_interval_s=.01)
+    q.offline = "solve_cpu_mpi"
+    with pytest.raises(TimeoutError):
+        session.compute(problem("fdm"), **args)
+    q.change = dict(status="TIMEOUT", allocated_hosts=[], control_host=None)
+    reopened = engine.mpi_reservation(mode="pcss_reserved", checkpoint=tmp_path / "reservation",
+                                      duration="30m").open(timeout_s=2, poll_interval_s=.01)
+    with pytest.raises(MicroLabPoolError, match="placement"):
+        reopened.compute(problem("fdm"), reconcile=True, **args)
+    assert q.calls.count("solve_cpu_mpi") == 1
+    assert "status_cpu_mpi_solve" in q.calls
+
+
+def test_reopen_rejects_changed_attempt_even_with_pending_solve(client, tmp_path):
+    engine, q, folder = client
+    kwargs = dict(mode="pcss_reserved", checkpoint=tmp_path / "reservation", duration="30m")
+    session = engine.mpi_reservation(**kwargs).open(timeout_s=2, poll_interval_s=.01)
+    q.lost = "solve_cpu_mpi"
+    with pytest.raises(TimeoutError):
+        session.compute(problem("fdm"), engine="fdm", steps=40, result="summary", checkpoint=folder,
+                        timeout_s=2, poll_interval_s=.01)
+    q.change = dict(status="TIMEOUT", attempt_id="other", allocated_hosts=[], control_host=None)
+    with pytest.raises(MicroLabPoolError, match="changed"):
+        engine.mpi_reservation(**kwargs).open(timeout_s=2, poll_interval_s=.01)
+
+
+@pytest.mark.parametrize("reusable", [False, True])
+def test_bad_v2_chunk_ack_does_not_claim_submission(client, tmp_path, reusable):
+    engine, q, folder = client
+    q.v2_enabled = True
+    if reusable:
+        session = engine.mpi_reservation(mode="pcss_reserved", checkpoint=tmp_path / "reservation",
+                                         duration="30m").open(timeout_s=2, poll_interval_s=.01)
+        run = lambda: session.compute(spatial_problem(), engine="fdm", steps=40, result="summary",
+                                      checkpoint=folder, timeout_s=2, poll_interval_s=.01)
+    else:
+        run = lambda: spatial_compute(engine, folder)
+    def corrupt(op, reply):
+        if op == "stage_cpu_mpi_model":
+            reply["expected_attempt_id"] = "other"
+    q.modify = corrupt
+    with pytest.raises(MicroLabPoolError, match="acknowledge"):
+        run()
+    assert not (folder / "submission.json").exists()
+    assert "solve_cpu_mpi" not in q.calls
+    q.modify = lambda op, reply: None
+    assert run()["state"] == "succeeded"
+    if reusable:
+        session.release(timeout_s=2, poll_interval_s=.01)
+
+
+def test_one_shot_expired_allocation_reads_original_solve(client):
+    engine, q, folder = client
+    q.v2_enabled = True
+    q.lost = "solve_cpu_mpi"
+    with pytest.raises(TimeoutError):
+        spatial_compute(engine, folder)
+    original = dict(q.solve)
+    q.change = dict(status="TIMEOUT", allocated_hosts=[], control_host=None)
+    before = len(q.calls)
+    assert spatial_compute(engine, folder, reconcile=True)["state"] == "succeeded"
+    assert q.solve == original
+    assert "solve_cpu_mpi" not in q.calls[before:]
+    assert "stage_cpu_mpi_model" not in q.calls[before:]
+    assert "status_cpu_mpi_solve" in q.calls[before:]
+    assert "release_cpu_mpi" not in q.calls[before:]
+
+
+def test_v2_reservation_preflight_fails_before_allocation(client, tmp_path):
+    engine, q, _ = client
+    with pytest.raises(MicroLabPoolError, match="v2"):
+        engine.mpi_reservation(mode="pcss_reserved", checkpoint=tmp_path / "reservation",
+                               duration="30m", model_version=2).open(timeout_s=2, poll_interval_s=.01)
+    assert q.calls == ["catalog"]

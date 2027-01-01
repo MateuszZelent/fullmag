@@ -16,7 +16,8 @@ from .microlab_cpu_mpi import _MODES, _canonical, _checked_reservation, _plan
 from .microlab_mpi_solve import _layout, _uuid
 from .microlab_pool import MicroLabPool, MicroLabPoolError
 from .remote_engine_mpi import (
-    _Checkpoint, _confirm_placement, _intent, _owner, _placement, _preflight, _release, _solve,
+    _Checkpoint, _confirm_placement, _confirm_status_placement, _intent, _owner, _placement,
+    _preflight, _release, _solve,
 )
 
 
@@ -37,6 +38,61 @@ def _exclusive(ledger):
         yield
     finally:
         os.close(fd)
+
+
+def _solve_record(ledger, expected):
+    record = ledger.read("solve-request.json")
+    if record is None:
+        if any(p.name != ".lock" for p in ledger.path.iterdir()):
+            raise MicroLabPoolError("Missing solve request in a nonempty checkpoint.")
+        return None
+    if (set(record) != set(expected) | {"solve_id"} or not _uuid(record.get("solve_id"))
+            or _canonical({k: record.get(k) for k in expected}) != _canonical(expected)):
+        raise MicroLabPoolError("The solve checkpoint belongs to a different request.")
+    return record
+
+
+def _pending_status_only(ledger, request):
+    """A reopened expired reservation may only read a recorded Solve identity."""
+    pending = []
+    for path in ledger.path.glob("active-*.json"):
+        index = path.stem.removeprefix("active-")
+        if not index.isdigit() or str(int(index)) != index:
+            raise MicroLabPoolError("Invalid MPI worker slot.")
+        if ledger.read(f"done-{index}.json") is None:
+            pending.append(index)
+    if len(pending) > 1:
+        raise MicroLabPoolError("Multiple unconfirmed MPI worker slots.")
+    if not pending:
+        return False
+    active = ledger.read(f"active-{pending[0]}.json")
+    if (set(active or {}) != {"checkpoint"} or not isinstance(active["checkpoint"], str)
+            or not Path(active["checkpoint"]).is_absolute()):
+        raise MicroLabPoolError("Invalid MPI worker slot.")
+    path = Path(active["checkpoint"])
+    if path == ledger.path.absolute() or not path.is_dir() or path.is_symlink():
+        raise MicroLabPoolError("Missing or unsafe MPI solve checkpoint.")
+    solve = _Checkpoint(path)
+    record = solve.read("solve-request.json")
+    if record is None:
+        return False  # No Solve could have been submitted from this checkpoint.
+    model = record.get("model")
+    if (not isinstance(model, dict) or model.get("schema") not in
+            ("fullmag.cpu_mpi.box.v1", "fullmag.cpu_mpi.model.v2")
+            or (model["schema"] == "fullmag.cpu_mpi.model.v2" and request["model_version"] != 2)):
+        raise MicroLabPoolError("Invalid MPI solve model in checkpoint.")
+    record = _solve_record(solve, dict(model=model, request_id=request["request_id"], owner=request["owner"]))
+    submission = solve.read("submission.json")
+    if submission is None:
+        return False
+    placement = ledger.read("placement.json")
+    if not placement:
+        raise MicroLabPoolError("Missing original MPI placement.")
+    identity, _, _ = _layout(request["request_id"], placement["reservations"][0],
+                              record["solve_id"], placement)
+    if _canonical(submission) != _canonical(identity):
+        raise MicroLabPoolError("Cannot verify the original MPI submission.")
+    return True
 
 
 class MpiReservation:
@@ -140,6 +196,8 @@ class MpiReservation:
                     raise MicroLabPoolError("Another process opened this MPI reservation.")
             if (not _uuid(request.get("request_id")) or _canonical(request.get("spec")) != _canonical(spec)
                     or request.get("duration_minutes") != self.duration
+                    or type(request.get("model_version")) is not int
+                    or request["model_version"] not in (1, 2)
                     or request.get("model_version") != self.model_version
                     or request.get("owner") != _owner(self.client, check_policy=True)):
                 raise MicroLabPoolError("The MPI reservation checkpoint belongs to a different configuration.")
@@ -161,7 +219,8 @@ class MpiReservation:
             if first:
                 reserve()
             try:
-                self.placement = _placement(ledger, reservation, pause)
+                self.placement = _placement(ledger, reservation, pause,
+                    status_only=_pending_status_only(ledger, request))
             except ApiError as error:
                 if (not reconcile or first or error.status != 404
                         or error.code != "microlab_mpi_reservation_not_found"
@@ -182,9 +241,6 @@ class MpiReservation:
         while True:
             active = ledger.read(f"active-{index}.json")
             if active is None:
-                active = {"checkpoint": str(solve_path)}
-                if not ledger.claim(f"active-{index}.json", active):
-                    raise MicroLabPoolError("Another process claimed the MPI worker.")
                 return index
             if ledger.read(f"done-{index}.json") is None:
                 if active != {"checkpoint": str(solve_path)}:
@@ -213,24 +269,42 @@ class MpiReservation:
                 raise MicroLabPoolError("This MPI reservation is releasing or released.")
             if self.request["owner"] != _owner(self.client, check_policy=True):
                 raise MicroLabPoolError("The MicroLab account or local API changed.")
-            reservation = self._reservation(send)
-            placement = reservation("status_cpu_mpi")
-            task = self.placement["reservations"][0]
-            _confirm_placement(task, placement["reservations"][0])
-            slot = self._slot(self.ledger, solve_path)
-            record = solve_ledger.read("solve-request.json")
+            # Validate the local request and submission before claiming a
+            # reusable worker slot. A bad checkpoint must leave the slot free.
             expected = dict(model=intent["model"], request_id=self.request["request_id"],
                             owner=self.request["owner"])
+            record = _solve_record(solve_ledger, expected)
+            task = self.placement["reservations"][0]
+            submitted = solve_ledger.read("submission.json")
+            if submitted is not None:
+                if record is None:
+                    raise MicroLabPoolError("Missing original MPI solve request.")
+                identity, nodes, ranks = _layout(self.request["request_id"], task, record["solve_id"], self.placement)
+                if _canonical(submitted) != _canonical(identity):
+                    raise MicroLabPoolError("Cannot verify the original MPI submission.")
+            reservation = self._reservation(send)
+            placement = reservation("status_cpu_mpi")
+            if submitted is None:
+                _confirm_placement(task, placement["reservations"][0])
+            else:
+                _confirm_status_placement(task, placement["reservations"][0])
             if record is None:
-                if any(p.name != ".lock" for p in solve_ledger.path.iterdir()):
-                    raise MicroLabPoolError("Missing solve request in a nonempty checkpoint.")
                 record = dict(expected, solve_id=str(uuid4()))
                 if not solve_ledger.claim("solve-request.json", record):
                     raise MicroLabPoolError("Another process claimed this solve.")
-            if (not _uuid(record.get("solve_id"))
-                    or _canonical({k: record.get(k) for k in expected}) != _canonical(expected)):
-                raise MicroLabPoolError("The solve checkpoint belongs to a different request.")
             identity, nodes, ranks = _layout(self.request["request_id"], task, record["solve_id"], self.placement)
+            slot = self._slot(self.ledger, solve_path)
+
+            def claim_slot():
+                # Keep the allocation releasable until staging and authorization
+                # finish. Once Solve might be sent, retain this exact checkpoint.
+                name = f"active-{slot}.json"
+                active = {"checkpoint": str(solve_path)}
+                if not self.ledger.claim(name, active) and self.ledger.read(name) != active:
+                    raise MicroLabPoolError("Another process claimed the MPI worker.")
+
+            if submitted is not None:
+                claim_slot()
 
             def authorize(*, replay=False):
                 remaining()
@@ -239,7 +313,8 @@ class MpiReservation:
                 if replay:
                     _confirm_placement(task, reservation("status_cpu_mpi")["reservations"][0])
 
-            answer = _solve(solve_ledger, send, pause, identity, nodes, ranks, intent["model"], authorize, reconcile)
+            answer = _solve(solve_ledger, send, pause, identity, nodes, ranks, intent["model"],
+                            authorize, reconcile, claim_slot=claim_slot)
             self.ledger.claim(f"done-{slot}.json", {"solve_id": record["solve_id"]})
             return answer
 

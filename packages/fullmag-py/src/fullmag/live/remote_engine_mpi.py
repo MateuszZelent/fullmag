@@ -243,7 +243,7 @@ def _same_worker(old, task):
         raise MicroLabPoolError("Reservation attempt changed. Check MicroLab before continuing.")
 
 
-def _placement(ledger, reservation, pause):
+def _placement(ledger, reservation, pause, *, status_only=False):
     def check_job(task):
         if task["slurm_job_id"] is not None:
             ledger.claim("job.json", {"slurm_job_id": task["slurm_job_id"]})
@@ -288,7 +288,10 @@ def _placement(ledger, reservation, pause):
         # Once submitted, reads must still work on the original placement after release.
         if current is None:
             current = reservation("status_cpu_mpi")
-        _confirm_placement(original, current["reservations"][0])
+        if status_only:
+            _confirm_status_placement(original, current["reservations"][0])
+        else:
+            _confirm_placement(original, current["reservations"][0])
     return placement
 
 
@@ -300,7 +303,20 @@ def _confirm_placement(original, live):
         raise MicroLabPoolError("Cannot confirm the original MPI placement before Solve.")
 
 
-def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconcile):
+def _confirm_status_placement(original, live):
+    """Allow only an identity-preserving status read after allocation expiry."""
+    _same_worker(original, live)
+    if live["status"] == "RUNNING":
+        _confirm_placement(original, live)
+    elif (live["status"] not in ("CANCELLED", "TIMEOUT", "COMPLETED")
+          or (live["allocated_hosts"] and
+              (set(live["allocated_hosts"]) != set(original["allocated_hosts"])
+               or live["control_host"] != original["control_host"]))
+          or (not live["allocated_hosts"] and live["control_host"] is not None)):
+        raise MicroLabPoolError("Cannot verify the original MPI attempt for status.")
+
+
+def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconcile, *, claim_slot=None):
     saved = ledger.read("result.json")
     releasing = ledger.read("release-request.json") is not None
     if saved is None and (releasing or ledger.read("released.json") is not None):
@@ -308,6 +324,15 @@ def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconc
     submit = False
     if saved is None and ledger.read("submission.json") is None:
         authorize()
+        # A partial upload is safe to repeat from offset zero for this exact
+        # identity and payload. Record a possible Solve only after staging.
+        if model.get("schema") == "fullmag.cpu_mpi.model.v2":
+            from .microlab_mpi_solve import _stage_model
+
+            _stage_model(send, identity, model)
+            authorize(replay=True)
+        if claim_slot is not None:
+            claim_slot()
         submit = ledger.claim("submission.json", identity)
     if _canonical(ledger.read("submission.json")) != _canonical(identity):
         raise MicroLabPoolError("Cannot verify the original MPI submission.")
@@ -323,10 +348,6 @@ def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconc
         body = dict(operation=op, **identity)
         if submit:
             body["model"] = model
-            if model.get("schema") == "fullmag.cpu_mpi.model.v2":
-                from .microlab_mpi_solve import _stage_model
-
-                _stage_model(send, identity, model)
         # The status request omits the model. Still check solver, steps and end time.
         try:
             received = send(body)
@@ -336,6 +357,11 @@ def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconc
                 raise
             # Only explicit reconciliation may replay an identical, fenced Solve.
             authorize(replay=True)
+            if model.get("schema") == "fullmag.cpu_mpi.model.v2":
+                from .microlab_mpi_solve import _stage_model
+
+                _stage_model(send, identity, model)
+                authorize(replay=True)
             submit, reconcile = True, False
             continue
         reconcile = False
@@ -362,8 +388,14 @@ def _release(ledger, reservation, pause, task, reconcile):
         if done.get("operation") not in ("release_cpu_mpi", "status_cpu_mpi"):
             raise MicroLabPoolError("Invalid MPI release receipt.")
         current = reservation(done["operation"], saved=done, **release)
-    elif ledger.claim("release-request.json", release):
-        current = reservation("release_cpu_mpi", **release)
+    elif ledger.read("release-request.json") is None:
+        # A Solve may have been recovered after the allocation expired.
+        # Read the original attempt before deciding whether a release is needed.
+        current = reservation("status_cpu_mpi")
+        live = current["reservations"][0]
+        _confirm_status_placement(task, live)
+        if ledger.claim("release-request.json", release) and live["status"] == "RUNNING":
+            current = reservation("release_cpu_mpi", **release)
     else:
         current = reservation("status_cpu_mpi")
         if (reconcile and _canonical(ledger.read("release-request.json")) == _canonical(release)
