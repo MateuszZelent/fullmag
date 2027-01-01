@@ -77,7 +77,9 @@ def _intent(client, problem, engine, steps, result, *, mode="pcss_per_compute", 
     if not allocation or not policy:
         raise MicroLabPoolError("Configure CPU MPI and sync_policy before Compute.")
     defaults = policy["pcss_defaults"]
-    if client.workspace_project_id or policy.get("stage_override_session_id"):
+    scope = getattr(client, "_scoped_mpi_bridge", False)
+    if ((client.workspace_project_id or policy.get("stage_override_session_id"))
+            and not (scope and client.workspace_project_id == policy.get("stage_override_session_id"))):
         raise MicroLabPoolError("Use run_current_study for a workspace session.")
     if (mode not in _MODES or (not explicit_session and mode != "pcss_per_compute")
             or client.routing.stage_overrides or policy.get("stage_overrides")
@@ -97,7 +99,13 @@ def _intent(client, problem, engine, steps, result, *, mode="pcss_per_compute", 
     spec = dict(mode=mode, project_id=client.project_id, partition=client.partition,
                 num_gpus=0, allocation=allocation, max_workers=1)
     plan = _plan(spec)
-    model = _lower(problem, engine, steps)
+    prepared = getattr(client, "_prepared_spatial_mpi", None)
+    if prepared is not None:
+        source, prepared_engine, prepared_steps, model = prepared
+        if source is not problem or prepared_engine != engine or prepared_steps != steps:
+            raise ValueError("The prepared spatial model belongs to another study.")
+    else:
+        model = _lower(problem, engine, steps)
     if not _fits_partition(model, plan["budget"]["ranks"]):
         raise ValueError("The grid cannot be partitioned across the configured MPI ranks.")
     return dict(model=model, spec=spec, duration_minutes=hours * 60 + minutes), plan
@@ -125,13 +133,20 @@ def _preflight(send, spec, plan, *, model_version=1):
     return model_version
 
 
+def _state_policy(client, state):
+    if getattr(client, "_scoped_mpi_bridge", False):
+        policies = state.get("session_policies") or {}
+        return policies.get(client.workspace_project_id)
+    return state.get("policy")
+
+
 def _owner(client, *, check_policy):
     state = client.state()
     auth = state.get("auth_preflight") or {}
     user = auth.get("username")
     if auth.get("signed_in") is not True or not isinstance(user, str) or not user:
         raise MicroLabPoolError("Sign in to MicroLab before computing.")
-    if check_policy and _canonical(state.get("policy")) != _canonical(client._synced_policy):
+    if check_policy and _canonical(_state_policy(client, state)) != _canonical(client._synced_policy):
         raise MicroLabPoolError("Remote Engine policy changed. Review the current settings.")
     return hashlib.sha256(_canonical([client._require_transport().base_url, user])).hexdigest()
 
@@ -173,6 +188,8 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval,
     request = ledger.read("request.json")
     first = False
     if request is None:
+        if getattr(client, "_status_only_mpi_bridge", False):
+            raise MicroLabPoolError("Missing original MPI request for recovery.")
         if any(ledger.path.iterdir()):
             raise MicroLabPoolError("Missing request in a nonempty MPI checkpoint.")
         if reconcile:
@@ -214,7 +231,8 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval,
     try:
         placement = _placement(ledger, reservation, pause)
     except ApiError as error:
-        if (not reconcile or first or error.status != 404 or error.code != "microlab_mpi_reservation_not_found"
+        if (getattr(client, "_status_only_mpi_bridge", False) or not reconcile or first
+                or error.status != 404 or error.code != "microlab_mpi_reservation_not_found"
                 or any(ledger.read(name) is not None for name in ("reservation.json", "job.json", "placement.json",
                                                                  "submission.json", "result.json"))):
             raise
@@ -232,7 +250,8 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval,
             _confirm_placement(task, current["reservations"][0])
         authorize()
 
-    answer = _solve(ledger, send, pause, identity, nodes, ranks, intent["model"], authorize_solve, reconcile)
+    answer = _solve(ledger, send, pause, identity, nodes, ranks, intent["model"], authorize_solve, reconcile,
+                    status_only=getattr(client, "_status_only_mpi_bridge", False))
     _release(ledger, reservation, pause, task, reconcile)
     return _with_outputs(client, result, folder, intent["model"], answer)
 
@@ -327,7 +346,10 @@ def _confirm_status_placement(original, live):
         raise MicroLabPoolError("Cannot verify the original MPI attempt for status.")
 
 
-def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconcile, *, claim_slot=None):
+def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconcile, *,
+           claim_slot=None, status_only=False):
+    if status_only and ledger.read("submission.json") is None:
+        raise MicroLabPoolError("Missing original MPI submission for recovery.")
     saved = ledger.read("result.json")
     releasing = ledger.read("release-request.json") is not None
     if saved is None and (releasing or ledger.read("released.json") is not None):
@@ -363,7 +385,7 @@ def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconc
         try:
             received = send(body)
         except ApiError as error:
-            if (not reconcile or submit or saved is not None or error.status != 502
+            if (status_only or not reconcile or submit or saved is not None or error.status != 502
                     or error.code != "microlab_queue_error"):
                 raise
             # Only explicit reconciliation may replay an identical, fenced Solve.

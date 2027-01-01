@@ -10,6 +10,28 @@ mod frozen;
 mod journal;
 mod mesh;
 pub(super) use mesh::MeshCapture;
+#[cfg(unix)]
+pub(super) use delivery::{publish_mpi_store, read_beneath};
+
+/// Freeze model-relative FEM inputs using the same bounded, no-follow reader
+/// as a shared runner. The caller stages these bytes into a private directory.
+pub(super) fn freeze_mpi_scene(
+    root: &Path,
+    scene: Value,
+    first: &str,
+) -> Result<(Value, Vec<(String, Arc<Vec<u8>>)>), ApiError> {
+    let (segment, bytes) = MeshCapture::default().freeze(root, scene, first)?;
+    if segment.meshes.len() != bytes.len() {
+        return Err(invalid("Invalid captured MPI mesh."));
+    }
+    let inputs = segment.meshes.iter().zip(bytes).map(|(mesh, data)| {
+        if data.len() as u64 != mesh.size || sha256_hex(&data) != mesh.sha256 {
+            return Err(invalid("Captured MPI mesh changed."));
+        }
+        Ok((mesh.name.clone(), data))
+    }).collect::<Result<Vec<_>, ApiError>>()?;
+    Ok((segment.scene, inputs))
+}
 mod submit;
 
 pub(super) use binding::{validate_policy, State};

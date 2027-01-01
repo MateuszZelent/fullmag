@@ -139,12 +139,33 @@ def _spatial_fdm(problem, ir, materials):
     from fullmag.model.problem import _object_transform_for_magnet_geometry
     from fullmag.runtime.initial_state import prepare_initial_magnetization
 
-    hints = ir["backend_policy"]["discretization_hints"]
-    grid = hints["fdm"]
-    if (hints["fem"] is not None or not grid or set(grid) != {"cell","default_cell"}
-            or grid["cell"] != grid["default_cell"] or not all(1e-12 <= h <= 1e-3 for h in grid["cell"])):
-        raise ValueError("An explicit uniform FDM grid is required.")
-    spacing = grid["cell"]
+    hints = ir["backend_policy"]["discretization_hints"] or {}
+    grid = hints.get("fdm")
+    if (hints.get("fem") is not None or hints.get("hybrid") is not None or not isinstance(grid, dict)
+            or set(grid) - {"cell", "default_cell", "per_magnet", "demag"}):
+        raise ValueError("An explicit uniform FDM grid without custom boundary settings is required.")
+    default = grid.get("cell", grid.get("default_cell"))
+    if "cell" in grid and "default_cell" in grid and grid["cell"] != grid["default_cell"]:
+        raise ValueError("Inconsistent default FDM grids.")
+    per_magnet = grid.get("per_magnet") or {}
+    names = {mag["name"] for mag in ir["magnets"]}
+    if (not isinstance(per_magnet, dict) or set(per_magnet) - names
+            or any(not isinstance(value, dict) or set(value) != {"cell"} for value in per_magnet.values())):
+        raise ValueError("Invalid per-magnet FDM grids.")
+    spacings = [per_magnet.get(name, {}).get("cell", default) for name in sorted(names)]
+    if (not spacings or any(s != spacings[0] for s in spacings) or not isinstance(spacings[0], list)
+            or len(spacings[0]) != 3 or not all(type(h) in (float, int) and 1e-12 <= h <= 1e-3 for h in spacings[0])):
+        raise ValueError("All magnets must share an explicit uniform FDM grid.")
+    spacing = spacings[0]
+    demag = grid.get("demag") or {}
+    if (not isinstance(demag, dict) or set(demag) - {"strategy", "mode", "fft_backend", "common_cell_size"}
+            or demag.get("strategy", "auto") not in ("auto", "single_grid")
+            or demag.get("mode", "auto") not in ("auto", "three_d")
+            or demag.get("fft_backend", "auto") != "auto"
+            or demag.get("common_cell_size", spacing) != spacing):
+        raise ValueError("CPU MPI requires a single uniform FDM demagnetization grid.")
+    from fullmag.model.discretization import FDM
+    normalized_grid = FDM(cell=spacing)
     frame = ir["problem_meta"]["runtime_metadata"]["domain_frame"]
     size, center = frame["effective_extent"], frame["effective_center"]
     ratios = [w/h for w,h in zip(size,spacing,strict=True)]
@@ -167,7 +188,7 @@ def _spatial_fdm(problem, ir, materials):
         if mag.get("mesh_recipe") is not None:
             raise ValueError("FEM meshing policy on an FDM magnet.")
         asset = realize_fdm_grid_asset(
-            geom, problem.discretization.fdm,
+            geom, normalized_grid,
             study_universe=problem.runtime_metadata.get("study_universe"),
         )
         offsets = (np.asarray(asset.origin) - origin) / np.asarray(spacing)
@@ -210,8 +231,9 @@ def _spatial_fdm(problem, ir, materials):
 
 def lower_spatial(problem, ir, engine, steps):
     policy = ir["backend_policy"]
+    hints = policy["discretization_hints"] or {}
     if (not 1 <= steps <= 100000 or policy["requested_backend"] != engine
-            or policy["execution_precision"] != "double" or policy["discretization_hints"]["hybrid"] is not None):
+            or policy["execution_precision"] != "double" or hints.get("hybrid") is not None):
         raise ValueError("Unsupported spatial CPU MPI execution policy.")
     controls = _controls(ir["study"])
     energy = _energy(ir["energy_terms"], engine)

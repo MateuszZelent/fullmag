@@ -364,7 +364,7 @@ def test_lost_http_response_never_replays_a_mutation(tmp_path, op, failure):
 def test_resume_before_first_solve_rechecks_live_placement(client, monkeypatch, change):
     from fullmag.live import remote_engine_mpi
 
-    def interrupt(*args):
+    def interrupt(*args, **kwargs):
         raise InterruptedError
 
     _, queue, folder = client

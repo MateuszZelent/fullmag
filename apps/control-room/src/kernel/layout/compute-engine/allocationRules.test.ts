@@ -23,7 +23,7 @@ const defaults: PcssEngineDefaults = {
 };
 
 describe("PCSS allocation resources", () => {
-  const mpi = { ...defaults, num_cpus: 6,
+  const mpi = { ...defaults, project_id: undefined, num_cpus: 6,
     cpu_mpi: { nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" as const } };
 
   it.each(["fem", "fdm"])("loads the %s study's distributed request without editing the model", backend => {
@@ -59,6 +59,13 @@ describe("PCSS allocation resources", () => {
       expect(allocationProblem(defaults, target, personal)).toContain("unavailable");
       expect(allocationProblem({ ...defaults, project_id: 0 }, target, catalog)).toContain("unavailable");
     }
+  });
+
+  it("does not pass a saved project to a personal MPI reservation", () => {
+    const saved = { ...mpi, project_id: 8 };
+    expect(allocationProblem(saved, "pcss_per_compute", catalog)).toContain("personal");
+    expect(allocationProblem({ ...saved, cpu_mpi: { ...mpi.cpu_mpi, mode: "pool" } },
+      "pcss_per_compute", catalog)).toBeNull();
   });
 
   it("counts service cores separately from the six simulation cores on each host", () => {

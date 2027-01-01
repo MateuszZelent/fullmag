@@ -371,6 +371,9 @@ jobs:
           pnpm --dir apps/control-room exec vitest run
           src/kernel/resources/microLabQueue.test.ts
           src/modules/start/sections/MicroLabCpuMpi.test.tsx
+          src/kernel/layout/compute-engine/ComputeEngineDialog.test.tsx
+          src/kernel/layout/compute-engine/allocationRules.test.ts
+          src/kernel/runtime/computeEngineRun.test.ts
 
       - name: Install Chromium for browser fixture smoke
         run: pnpm --dir apps/control-room exec playwright install --with-deps chromium

@@ -81,7 +81,7 @@ fn verified_manifest(root: &Path, script_sha: &str, device: &str) -> Result<Valu
     }))
 }
 
-fn local_outputs(root: &Path) -> Result<Vec<PoolOutputFile>, String> {
+pub(super) fn local_outputs(root: &Path) -> Result<Vec<PoolOutputFile>, String> {
     let mut pending = vec![root.join("results.zarr")];
     let mut files = Vec::new();
     while let Some(dir) = pending.pop() {
@@ -1269,6 +1269,7 @@ impl HybridEngineCoordinator {
                 inputs.extend_from_slice(&shard.input_files);
                 let one = ResolvedHybridStage {
                     scene: None,
+                    mpi_scene: None,
                     stage_index: stage.stage_index,
                     stage_id: shard.shard_id.clone(),
                     label: shard.label.clone(),

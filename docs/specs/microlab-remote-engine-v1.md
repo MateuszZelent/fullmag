@@ -59,12 +59,45 @@ Wszystkie liczby węzłów od 1 do 15 dopuszczają jeden proces na węzeł.
 Dla 2 i 3 węzłów można też wybrać po dwa procesy. Limit konta może być niższy.
 Podział CPU przez liczbę procesów na węzeł musi być całkowity.
 
-Zwykły Remote Solver sprawdza zgodność planu z MicroLabem przed przydziałem.
-Obecna brama Box nie potrafi wykonać pełnego badania ani zwrócić kompletu
-artefaktów. Dla tej konfiguracji plan zawiera blokadę. Wznowienie badania,
-dołączenie do rezerwacji i ponowne użycie istniejącego wykonawcy podlegają tej
-samej kontroli. Samo ustawienie liczby węzłów nie uprawnia do powielenia
-skryptu na każdym z nich ani do uruchomienia badania na jednym węźle.
+### Zwykłe Compute z MPI
+
+W **Study → Compute Engine** wybierz CPU, partycję `standard` lub
+`proxima-cpu` i **MPI over InfiniBand**. W sekcji **MPI launch** wskaż tryb.
+Ustaw liczbę węzłów, procesów, CPU solvera oraz pamięć na węzeł. Zatwierdź
+**Apply** i uruchom **Compute**. Tryby osobiste używają katalogu tymczasowego
+MicroLaba. W pozostałych trybach wybierz projekt, do którego masz dostęp.
+
+| Tryb MPI w MicroLabie | Projekt |
+| --- | --- |
+| `pcss_per_compute`, `pcss_reserved`, `pcss_runner` | bez projektu |
+| `headless`, `remote-controlled`, `remote`, `pool` | wymagany |
+
+Fullmag zapisuje wybór w `pcss_defaults.cpu_mpi.mode`. Trasa badania
+`pcss_per_compute` przekazuje jedną wersję sceny do wykonawcy MPI.
+Wszystkie tryby korzystają z bramy MicroLaba. Compute zakłada i zwalnia
+własny przydział MPI, także w trybach rezerwacji i współdzielonego
+wykonawcy. Nie przejmuje istniejących sesji interaktywnych ani pracowników.
+Ponowne użycie jednego przydziału w kilku wywołaniach obsługuje SDK.
+
+Dostępność zależy od `cpu_mpi_study_enabled`, `cpu_mpi_model_v2_enabled`
+i limitu węzłów konta. Wymagany jest jeden etap **Run** w FEM lub FDM CPU,
+tryb strict, podwójna precyzja i RK4 albo RK45. Brama obsługuje wymianę,
+jednorodne stałe pole zewnętrzne i opcjonalną demagnetyzację. W FEM używa
+czworościanów pierwszego rzędu i dla demagnetyzacji wymaga modelu Poissona
+z warunkiem Dirichleta. Pozostałe operatory, sekwencje etapów, dodatkowe
+akcje i własne harmonogramy zapisu nie są obsługiwane. Niezgodny model
+ma zostać odrzucony przed rezerwacją. Fullmag nie uruchamia w zamian
+kilku kopii badania jednowęzłowego.
+
+Po weryfikacji wyników Fullmag publikuje lokalne `results.zarr`. Tabela
+zawiera próbki w zadanym odstępie, a pole magnetyzacji tylko stan końcowy.
+Dla RK45 liczba przedziałów próbkowania nie określa liczby kroków solvera.
+Katalog `artifacts` zawiera również `mpi.json`, dane modelu, tabelę,
+zużycie pamięci i czas poszczególnych procesów. Gdy stan przydziału jest
+nieznany, zachowaj katalog próby i sprawdź pierwotne zgłoszenie w MicroLabie.
+Automatyczne odtwarzanie badania MPI po restarcie API pozostaje niedostępne.
+
+### Zgodność żądania z zasobami
 
 `engine.cpu_mpi_resources(pool_id=...)` zwraca standardowe
 `fm.ComputeResources` dla `study.resources(...)`. Przygotowanie żądania
@@ -212,19 +245,18 @@ potwierdzenie Solve i odczyt stanu FDM oraz FEM. Nie składa zadań na PCSS.
 
 Metoda `compute` w `fm.remote_engine` prowadzi pojedynczy Run od sprawdzenia
 modelu i zasobów przez rezerwację do zwolnienia węzłów. Wymaga trybu
-`pcss_per_compute`, aktywnej sesji MicroLaba oraz jawnej zgody na wynik
-`summary`. Obsługuje niżej opisany model Box RK4 dla FEM i FDM. Nie zwraca
-pól ani archiwum Zarr. Pełne badania z przycisku Compute w Control Room
-nadal wymagają wykonawcy obsługującego wszystkie etapy i wyniki.
+`pcss_per_compute` i aktywnej sesji MicroLaba. Model Box RK4 udostępnia
+podsumowanie. Dla modelu przestrzennego v2 wybierz `result="fields"`,
+aby odebrać także pole końcowe i przebiegi.
 
-Przykład korzysta z istniejącego obiektu `problem` i identyfikatora projektu
-`project_id`. Wejście do kontekstu zapisuje ustawienia Remote Engine w lokalnym
+Przykład korzysta z istniejącego obiektu `problem` bez projektu.
+Wejście do kontekstu zapisuje ustawienia Remote Engine w lokalnym
 Fullmagu. Podaj adres tej instancji, w której zalogowano się do MicroLaba.
 
 ```python
 with fm.remote_engine(
     routing=fm.StageRoutingPolicy(default="pcss_per_compute"),
-    project_id=project_id, local_api_url=local_api_url,
+    local_api_url=local_api_url,
     device="cpu", partition="standard", num_cpus=6, memory_gb=24,
     cpu_mpi={"nodes": 5, "ranks_per_node": 1, "fabric": "infiniband_required"},
     per_compute_time_limit="00:10:00",

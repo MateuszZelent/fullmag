@@ -152,6 +152,47 @@ describe("Compute Engine command dispatch", () => {
     expect(createRun).not.toHaveBeenCalled();
   });
 
+  it("submits a six-CPU-per-node MPI study through current_study", async () => {
+    const { context, createRun, state, policy, submit } = fixture();
+    const mpi = { ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: undefined,
+      partition: "standard" as const, requested_device: "cpu" as const, num_cpus: 6, memory_gb: 24,
+      cpu_mpi: { mode: "pcss_per_compute" as const, nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" as const } } };
+    state.mockResolvedValueOnce({ policy: mpi, auth_preflight: { signed_in: true }, reservations: [], runs: [] });
+    const single = { ...input, scene: { revision: 12, study: { stages: [{ kind: "run", stage_id: "t1" }] } } };
+    expect(await routeStudyCompute(context, single)).toMatchObject({ status: "completed" });
+    expect(createRun.mock.calls[0][1]).toMatchObject({
+      current_study: { session_id: sessionId, scene_revision: 12 }, expected_policy: mpi,
+    });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("rejects a multi-stage MPI study after a scene change", async () => {
+    const { context, createRun, state, policy } = fixture();
+    const mpi = { ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: undefined,
+      partition: "standard" as const, requested_device: "cpu" as const, num_cpus: 6, memory_gb: 24,
+      cpu_mpi: { mode: "pcss_per_compute" as const, nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" as const } } };
+    state.mockResolvedValueOnce({ policy: mpi, auth_preflight: { signed_in: true }, reservations: [], runs: [] });
+    expect(await routeStudyCompute(context, input)).toMatchObject({
+      status: "failed", message: expect.stringContaining("one ungrouped Run stage"),
+    });
+    expect(createRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { per_compute_time_limit: "01:00:30" },
+    { output_directory: "/custom/results" },
+    { project_id: 38 },
+  ])("rejects incompatible MPI settings before submission %#", async overrides => {
+    const { context, createRun, state, policy } = fixture();
+    const mpi = { ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: undefined,
+      partition: "standard" as const, requested_device: "cpu" as const, num_cpus: 6, memory_gb: 24,
+      cpu_mpi: { mode: "pcss_per_compute" as const, nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" as const },
+      ...overrides } };
+    state.mockResolvedValueOnce({ policy: mpi, auth_preflight: { signed_in: true }, reservations: [], runs: [] });
+    expect(await routeStudyCompute(context, input)).toMatchObject({ status: "failed" });
+    expect(createRun).not.toHaveBeenCalled();
+  });
+
   it("does not route without a selected shared runner or when PCSS stages mix targets", async () => {
     const { context, createRun, state, policy } = fixture();
     const shared = setStudyRouting(policy, "pcss", "pcss_runner", [], sessionId);

@@ -118,7 +118,7 @@ def _fits_partition(model: dict[str, Any], ranks: int) -> bool:
     return any(ranks % px == 0 and ranks // px <= ny for px in range(1, min(nx, ranks) + 1))
 
 
-def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
+def _lower(problem: Any, engine: str, steps: int, *, force_spatial: bool = False) -> dict[str, Any]:
     # Only a canonical Problem is accepted; never execute or upload a script.
     from fullmag.init.preset_eval_v2 import evaluate_preset_texture_v2
     from fullmag.model.problem import BackendTarget, ParallelExecutionPolicy, Problem
@@ -188,8 +188,8 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
         raise ValueError("Unsupported physics or ProblemIR version")
     try:
         geom, region, material, magnet = (ir["geometry"]["entries"], ir["regions"], ir["materials"], ir["magnets"])
-        fem_hint = ir["backend_policy"]["discretization_hints"].get("fem") or {}
-        if (len(geom) != 1 or len(region) != 1 or len(material) != 1 or len(magnet) != 1
+        fem_hint = (ir["backend_policy"]["discretization_hints"] or {}).get("fem") or {}
+        if (force_spatial or len(geom) != 1 or len(region) != 1 or len(material) != 1 or len(magnet) != 1
                 or geom[0].get("kind") != "box"
                 # An authored FEM airbox is part of the mesh, even around a box.
                 or (engine == "fem" and metadata.get("study_universe") is not None)

@@ -570,7 +570,7 @@ mod implementation {
         Ok((size, format!("{:x}", hash.finalize())))
     }
 
-    pub(in super::super) fn read_beneath(
+    pub(in super::super::super) fn read_beneath(
         root: &Path,
         relative: &str,
         limit: u64,
@@ -1353,6 +1353,38 @@ mod implementation {
         sync_dir(&root)
     }
 
+    /// Atomically expose a complete MPI Zarr store after local verification.
+    pub(in super::super::super) fn publish_mpi_store(
+        staging: &Path,
+        parent: &Path,
+    ) -> Result<(), String> {
+        // A private staging directory can mask the operator's inherited ACL.
+        // Restore access only to the new Zarr tree. The lease stays private.
+        fn sync_store(root: &Path, relative: &str) -> Result<(), String> {
+            let dir = anchored(root, relative, false)?;
+            for name in directory_names(&dir)? {
+                match dir_entry_kind(&dir, &name)? {
+                    Some(kind) if kind == libc::S_IFDIR as u32 => {
+                        sync_store(root, &format!("{relative}/{name}"))?;
+                    }
+                    Some(kind) if kind == libc::S_IFREG as u32 => {
+                        let file = open_at(&dir, &name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+                        result_access::publish(&file).map_err(io_error)?;
+                        file.sync_all().map_err(io_error)?;
+                    }
+                    _ => return Err("Invalid entry in MPI results.".into()),
+                }
+            }
+            result_access::publish(&dir.dir_fd).map_err(io_error)?;
+            sync_dir(&dir)
+        }
+        let from = anchored(staging, "", false)?;
+        let to = anchored(parent, "", false)?;
+        sync_store(staging, "results.zarr")?;
+        rename_noreplace(&from, "results.zarr", &to, "results.zarr")?;
+        sync_dir(&to)
+    }
+
     fn publish_payload(parent: &Path, payload: &Path, target_name: &str) -> Result<(), String> {
         let work_parent = payload.parent().ok_or("Runner payload has no parent.")?;
         let from = anchored(work_parent, "", false)?;
@@ -1838,7 +1870,10 @@ mod implementation {
 }
 
 #[cfg(unix)]
-pub(super) use implementation::{read_beneath, receive, Delivery};
+pub(in super::super) use implementation::{publish_mpi_store, read_beneath};
+
+#[cfg(unix)]
+pub(super) use implementation::{receive, Delivery};
 
 #[cfg(unix)]
 pub(super) const fn supported_platform() -> bool {

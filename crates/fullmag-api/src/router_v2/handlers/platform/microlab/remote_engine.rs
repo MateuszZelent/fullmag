@@ -3,6 +3,12 @@
 
 mod execution;
 mod mpi_policy;
+mod mpi_study;
+mod mpi_study_artifacts;
+
+pub(super) fn study_enabled() -> bool {
+    mpi_study::available()
+}
 use mpi_policy::{CpuMpiAllocation, CpuMpiDefaults};
 mod reservation;
 mod shared;
@@ -783,9 +789,16 @@ impl RemoteEnginePolicy {
         } else {
             format!("{{\n{}\n    }}", override_lines.join("\n"))
         };
-        let cpu_mpi_line = self.pcss_defaults.cpu_mpi.as_ref().map(|mpi| {
-            format!(r#"    cpu_mpi={{"nodes": {}, "ranks_per_node": {}, "fabric": "infiniband_required"}},"#,
-                mpi.nodes, mpi.ranks_per_node) + "\n"
+        let mpi = self.pcss_defaults.cpu_mpi.as_ref();
+        let project_required = mpi.and_then(|m| m.mode).is_some_and(|mode| mode.requires_project());
+        let project_setup = if project_required {
+            "# Set the authorized MicroLab project ID before running this example.\nproject_id = None\nif project_id is None:\n    raise ValueError(\"Set project_id to your MicroLab project ID.\")\n\n"
+        } else { "" };
+        let project_line = if project_required { "    project_id=project_id,\n" } else { "" };
+        let cpu_mpi_line = mpi.map(|mpi| {
+            let mode = mpi.mode.map(|m| format!(", \"mode\": {:?}", m.as_str())).unwrap_or_default();
+            format!("    cpu_mpi={{\"nodes\": {}, \"ranks_per_node\": {}, \"fabric\": \"infiniband_required\"{mode}}},\n",
+                mpi.nodes, mpi.ranks_per_node)
         }).unwrap_or_default();
 
         format!(
@@ -800,14 +813,14 @@ routing = fm.StageRoutingPolicy(
     stage_overrides={overrides_block},
 )
 
-# Opt-in MicroLab PCSS Remote Engine (fails closed if MicroLab is disabled or signed out)
+{project_setup}# Opt-in MicroLab PCSS Remote Engine (fails closed if MicroLab is disabled or signed out)
 with fm.remote_engine(
     routing=routing,
     partition="{partition_str}",
     device="{device}",
     num_cpus={num_cpus},
     memory_gb={memory_gb},
-{cpu_mpi_line}    reserved_duration="{duration_hms}",
+{project_line}{cpu_mpi_line}    reserved_duration="{duration_hms}",
     idle_auto_release_minutes={idle_guard},
     pool_max_workers={pool_workers},
     per_compute_time_limit="{per_compute_tl}",
@@ -821,6 +834,8 @@ with fm.remote_engine(
             num_cpus = self.pcss_defaults.num_cpus,
             memory_gb = self.pcss_defaults.memory_gb,
             cpu_mpi_line = cpu_mpi_line,
+            project_setup = project_setup,
+            project_line = project_line,
             idle_guard = self.pcss_defaults.idle_auto_release_minutes,
             pool_workers = self.pcss_defaults.pool_max_workers,
             per_compute_tl = self.pcss_defaults.per_compute_time_limit,
@@ -1165,6 +1180,8 @@ pub(super) struct HybridStageRunInput {
     // Only the backend may freeze a study into a runner segment.
     #[serde(skip)]
     scene: Option<shared::Segment>,
+    #[serde(skip)]
+    mpi_scene: Option<mpi_study::Scene>,
     // Captured by the server, never deserialized from a browser request.
     #[serde(skip)]
     mesh_bytes: Vec<Arc<Vec<u8>>>,
@@ -1240,6 +1257,7 @@ struct PersistedCoordinatorState {
 #[derive(Clone)]
 struct ResolvedHybridStage {
     scene: Option<shared::Segment>,
+    mpi_scene: Option<mpi_study::Scene>,
     stage_index: usize,
     stage_id: String,
     label: String,
@@ -1933,7 +1951,12 @@ impl HybridEngineCoordinator {
             }
             let (resolved_target, source) =
                 policy.resolve_stage_target(&stage.stage_id, &norm_kind, stage.target_override);
-            if let Err(error) = policy.require_legacy_worker(resolved_target) {
+            let admission = if policy.pcss_defaults.cpu_mpi.is_some() && resolved_target.is_remote() {
+                policy.require_study_mpi(resolved_target)
+            } else {
+                policy.require_legacy_worker(resolved_target)
+            };
+            if let Err(error) = admission {
                 if !blockers.contains(&error.message) {
                     blockers.push(error.message);
                 }
@@ -2120,6 +2143,9 @@ impl HybridEngineCoordinator {
             ));
         }
         if let Some(study) = req.current_study.as_ref() {
+            if policy.pcss_defaults.cpu_mpi.is_some() {
+                policy.check_mpi_request(&req, &study.session_id)?;
+            }
             if !req.stages.is_empty()
                 || !req.shared_assets.is_empty()
                 || req.expected_policy.is_none()
@@ -2176,7 +2202,7 @@ impl HybridEngineCoordinator {
 
         let scoped = policy.for_workspace(req.workspace_project_id.as_deref());
         for (idx, st) in req.stages.iter().enumerate() {
-            if st.scene.is_none() && (st.script_source.trim().is_empty() || st.script_source.len() > MAX_SCRIPT_BYTES) {
+            if st.scene.is_none() && st.mpi_scene.is_none() && (st.script_source.trim().is_empty() || st.script_source.len() > MAX_SCRIPT_BYTES) {
                 return Err(bad_request(
                     "remote_engine_invalid_script",
                     format!("Stage '{}' script_source must be 1 B..=1 MiB.", st.stage_id),
@@ -2186,7 +2212,11 @@ impl HybridEngineCoordinator {
                 validate_stage(&mut ids, &st.stage_id, &st.stage_kind)?;
             let (resolved_target, _) =
                 scoped.resolve_stage_target(&st.stage_id, &norm_kind, st.target_override);
-            policy.require_legacy_worker(resolved_target)?;
+            if st.mpi_scene.is_some() && canonical_study {
+                policy.require_study_mpi(resolved_target)?;
+            } else {
+                policy.require_legacy_worker(resolved_target)?;
+            }
 
             if (resolved_target == EngineTarget::PcssRunner) != st.scene.is_some()
                 || (resolved_target == EngineTarget::PcssRunner && (!canonical_study || policy.runner_id.is_none()))
@@ -2252,13 +2282,15 @@ impl HybridEngineCoordinator {
 
             resolved_stages.push(ResolvedHybridStage {
                 scene: st.scene.clone(),
+                mpi_scene: st.mpi_scene.clone(),
                 stage_index: idx,
                 stage_id: st.stage_id.clone(),
                 label: st.label.clone(),
                 stage_kind: norm_kind.clone(),
                 resolved_target,
                 planned_workers,
-                script_sha256: st.scene.as_ref().map(shared::Segment::digest)
+                script_sha256: st.mpi_scene.as_ref().map(|s| s.sha256())
+                    .or_else(|| st.scene.as_ref().map(shared::Segment::digest))
                     .unwrap_or_else(|| sha256_hex(st.script_source.as_bytes())),
                 script_source: st.script_source.clone(),
                 input_files,
@@ -2526,7 +2558,11 @@ impl HybridEngineCoordinator {
             }
             HybridRunControlAction::ResumeFromFailedStage => {
                 for stage in &entry.resolved_stages {
-                    entry.policy.require_legacy_worker(stage.resolved_target)?;
+                    if stage.mpi_scene.is_some() {
+                        entry.policy.require_study_mpi(stage.resolved_target)?;
+                    } else {
+                        entry.policy.require_legacy_worker(stage.resolved_target)?;
+                    }
                 }
                 let resume_idx = {
                     let mut guard = entry.inner.lock().map_err(|_| coordinator_unavailable())?;
@@ -2614,7 +2650,9 @@ impl HybridEngineCoordinator {
                 Some(started),
                 None,
             );
-            let stage_result = match stage.resolved_target {
+            let stage_result = if stage.mpi_scene.is_some() {
+                mpi_study::execute(&entry, stage, &stage_dir, &handle).await
+            } else { match stage.resolved_target {
                 EngineTarget::Local => execution::local(&entry, stage, &stage_dir).await,
                 EngineTarget::PcssRunner => self.execute_runner_stage(&entry, stage, &stage_dir).await,
                 _ => match self
@@ -2629,7 +2667,7 @@ impl HybridEngineCoordinator {
                     }
                     Err(_) => Err("Sign in to MicroLab and resume this run.".into()),
                 },
-            };
+            }};
 
             let ended = unix_time_ms();
             match stage_result {
@@ -2651,7 +2689,7 @@ impl HybridEngineCoordinator {
                 }
                 Err(err_msg) => {
                     let needs_recovery =
-                        shared::unconfirmed(&entry) || entry.attempts.lock().map(|a| !a.is_empty()).unwrap_or(true)
+                        mpi_study::pending(&entry) || shared::unconfirmed(&entry) || entry.attempts.lock().map(|a| !a.is_empty()).unwrap_or(true)
                             || entry
                                 .submissions
                                 .lock()
@@ -2706,7 +2744,9 @@ impl HybridEngineCoordinator {
     async fn finish_cancellation(&self, entry: &HybridRunEntry) {
         // Only the executor (or the sole failed -> cancelling transition) calls this
         // after waiting for all local children and shard drivers to return.
-        let result = if entry.shared.is_some() {
+        let result = if entry.resolved_stages.iter().any(|s| s.mpi_scene.is_some()) {
+            mpi_study::stop(entry).await.map(|_| shared::StopOutcome::Stopped)
+        } else if entry.shared.is_some() {
             self.stop_runner_step(entry).await
         } else {
             self.reconcile_stops(entry).await.map(|_| shared::StopOutcome::Stopped)
