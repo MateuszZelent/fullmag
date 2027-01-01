@@ -7233,7 +7233,7 @@ impl GpuInteractiveFemPreviewRuntime {
                 // Subtracting and adding the segment start can move an accepted time by one ULP.
                 artifacts.start_field_schedule(
                     0.0,
-                    FieldScheduleClock::Fem { origin: output_origin, offset: base_time, end: stage_end_s, resumed_at: None },
+                    FieldScheduleClock::live_fem_segment(output_origin, base_time, stage_end_s),
                 )?;
                 FieldScheduleClock::Fem { origin: output_origin, offset: 0.0, end: stage_end_s, resumed_at: None }
             }

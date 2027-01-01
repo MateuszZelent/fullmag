@@ -384,7 +384,7 @@ pub(crate) enum FieldScheduleClock {
     Solver,
     Mechanics(f64),
     // Keep the absolute stage origin across pauses. Interactive times are relative to the segment.
-    // `resumed_at` is the absolute start of a rebuilt segment whose earlier samples are stored.
+    // `resumed_at` is the absolute start of a resumed segment whose earlier samples are stored.
     Fem { origin: f64, offset: f64, end: f64, resumed_at: Option<f64> },
 }
 
@@ -422,6 +422,18 @@ impl FieldScheduleClock {
             Self::Fem { origin, offset: 0.0, end, resumed_at: (start > origin).then_some(start) }
         } else {
             Self::Solver
+        }
+    }
+
+    /// Return the clock of a live segment with times relative to `start`.
+    /// `start` is after `origin` only when the stage resumes after a pause.
+    #[cfg(any(feature = "fem-gpu", test))]
+    pub(crate) fn live_fem_segment(origin: f64, start: f64, end: f64) -> Self {
+        Self::Fem {
+            origin,
+            offset: start,
+            end,
+            resumed_at: (start > origin).then_some(start),
         }
     }
 
