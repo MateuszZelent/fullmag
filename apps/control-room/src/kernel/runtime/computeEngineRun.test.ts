@@ -231,14 +231,34 @@ describe("Compute Engine command dispatch", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
-  it("rejects a multi-stage MPI study after a scene change", async () => {
+  it.each(["pcss_per_compute", "pcss_reserved", "pcss_runner", "headless", "remote-controlled", "remote", "pool"] as const)(
+    "submits a linear Run sequence through %s MPI as one study", async mode => {
+      const { context, createRun, state, policy, submit } = fixture();
+      const projectId = ["headless", "remote-controlled", "remote", "pool"].includes(mode) ? 38 : undefined;
+      const mpi = { ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: projectId,
+        partition: "standard" as const, requested_device: "cpu" as const, num_cpus: 6, memory_gb: 24,
+        cpu_mpi: { mode, nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" as const } } };
+      state.mockResolvedValueOnce({ policy: mpi, auth_preflight: { signed_in: true }, reservations: [], runs: [] });
+      const linear = { ...input, scene: { revision: 12, study: { study_pipeline: { nodes: [
+        { node_kind: "primitive", id: "first", stage_kind: "run", payload: { until_seconds: 1 } },
+        { node_kind: "primitive", id: "second", stage_kind: "run", payload: { until_seconds: 2 } },
+      ] } } } };
+      expect(await routeStudyCompute(context, linear)).toMatchObject({ status: "completed" });
+      expect(createRun).toHaveBeenCalledOnce();
+      expect(createRun.mock.calls[0][1]).toMatchObject({ expected_policy: mpi,
+        current_study: { session_id: sessionId, scene_revision: 12 } });
+      expect(submit).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a non-Run MPI study after a scene change", async () => {
     const { context, createRun, state, policy } = fixture();
     const mpi = { ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: undefined,
       partition: "standard" as const, requested_device: "cpu" as const, num_cpus: 6, memory_gb: 24,
       cpu_mpi: { mode: "pcss_per_compute" as const, nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" as const } } };
     state.mockResolvedValueOnce({ policy: mpi, auth_preflight: { signed_in: true }, reservations: [], runs: [] });
     expect(await routeStudyCompute(context, input)).toMatchObject({
-      status: "failed", message: expect.stringContaining("one ungrouped Run stage"),
+      status: "failed", message: expect.stringContaining("linear sequence of Run stages"),
     });
     expect(createRun).not.toHaveBeenCalled();
   });

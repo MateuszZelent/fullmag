@@ -3,7 +3,7 @@ import type { CommandContext, CommandResult } from "@/kernel/commands/commandTyp
 import { matchesAllocation, mpiComputeSettingsProblem } from "@/kernel/layout/compute-engine/allocationRules";
 import { requestComputeEngineDialogOpen } from "@/kernel/layout/compute-engine/computeEngineDialogRequest";
 import {
-  extractStudyDagStages, extractStudySweepLoopsFromScene, forSession, studyTargets,
+  cpuMpiStudyStagesProblem, extractStudyDagStages, forSession, studyTargets,
 } from "@/kernel/layout/compute-engine/computeEngineModel";
 import { microLabModule } from "@/kernel/remote/microLabModule";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
@@ -131,9 +131,8 @@ export async function routeStudyCompute(
           return settings("CPU MPI requires the entire study to use its MicroLab MPI route.");
         const problem = mpiComputeSettingsProblem(policy.pcss_defaults, "pcss_per_compute");
         if (problem) return settings(problem);
-        if (stages.length !== 1 || stages[0].stage_kind !== "run" || stages[0].grouped || stages[0].macro ||
-            extractStudySweepLoopsFromScene(current.scene).length)
-          return settings("CPU MPI currently requires one ungrouped Run stage. Multi-stage studies and sweeps need additional support.");
+        const stagesProblem = cpuMpiStudyStagesProblem(current.scene);
+        if (stagesProblem) return settings(stagesProblem);
       }
       if (!mpi && remoteTargets.has("pcss_per_compute") &&
         (!Number.isInteger(policy.pcss_defaults.num_cpus) || policy.pcss_defaults.num_cpus < PCSS_MINIMUM_NUM_CPUS ||

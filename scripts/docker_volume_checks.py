@@ -1168,6 +1168,7 @@ FMR_COMMANDS = (
 )
 
 MICROLAB_PROFILE_TESTS = (
+    'src/kernel/layout/compute-engine/computeEngineModel.test.ts',
     'src/kernel/runtime/computeEngineRun.test.ts',
     'src/kernel/layout/compute-engine/ComputeEngineDialog.test.tsx',
     'src/kernel/layout/compute-engine/allocationRules.test.ts',
@@ -1180,6 +1181,7 @@ MICROLAB_PROFILE_TESTS = (
     'src/modules/start/sections/MicroLabSection.test.tsx',
 )
 MICROLAB_PROFILE_FILES = (
+    'src/kernel/layout/compute-engine/computeEngineModel.ts',
     'src/kernel/runtime/computeEngineRun.ts',
     'src/kernel/resources/cpuMpiTopology.ts',
     'src/kernel/layout/compute-engine/ComputeAllocation.tsx',

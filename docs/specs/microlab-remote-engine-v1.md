@@ -74,20 +74,35 @@ MicroLaba. W pozostałych trybach wybierz projekt, do którego masz dostęp.
 
 Fullmag zapisuje wybór w `pcss_defaults.cpu_mpi.mode`. Trasa badania
 `pcss_per_compute` przekazuje jedną wersję sceny do wykonawcy MPI.
-Wszystkie tryby korzystają z bramy MicroLaba. Compute zakłada i zwalnia
-własny przydział MPI, także w trybach rezerwacji i współdzielonego
-wykonawcy. Nie przejmuje istniejących sesji interaktywnych ani pracowników.
-Ponowne użycie jednego przydziału w kilku wywołaniach obsługuje SDK.
+Każdy aktywny etap **Run** otrzymuje osobny przydział MPI przez bramę
+MicroLaba, również w trybach rezerwacji i współdzielonego wykonawcy.
+Fullmag zwalnia ten przydział po etapie. Nie przejmuje istniejących sesji
+interaktywnych ani pracowników. Ponowne użycie jednego przydziału w kilku
+wywołaniach obsługuje SDK.
 
 Dostępność zależy od `cpu_mpi_study_enabled`, `cpu_mpi_model_v2_enabled`
-i limitu węzłów konta. Wymagany jest jeden etap **Run** w FEM lub FDM CPU,
-tryb strict, podwójna precyzja i RK4 albo RK45. Brama obsługuje wymianę,
-jednorodne stałe pole zewnętrzne i opcjonalną demagnetyzację. W FEM używa
-czworościanów pierwszego rzędu i dla demagnetyzacji wymaga modelu Poissona
-z warunkiem Dirichleta. Pozostałe operatory, sekwencje etapów, dodatkowe
-akcje i własne harmonogramy zapisu nie są obsługiwane. Niezgodny model
-ma zostać odrzucony przed rezerwacją. Fullmag nie uruchamia w zamian
-kilku kopii badania jednowęzłowego.
+i limitu węzłów konta. Można uruchomić pojedynczy **Run** albo płaską
+sekwencję do 128 etapów **Run** w FEM lub FDM CPU. Wymagane są tryb strict,
+podwójna precyzja i RK4 albo RK45. Brama obsługuje wymianę, jednorodne stałe
+pole zewnętrzne i opcjonalną demagnetyzację. W FEM używa czworościanów
+pierwszego rzędu i dla demagnetyzacji wymaga modelu Poissona z warunkiem
+Dirichleta. Pozostałe operatory, grupy, makra, przemiatania parametrów,
+dodatkowe akcje i własne harmonogramy zapisu pozostają poza tym zakresem.
+Każdy segment przechodzi sprawdzenie modelu przed swoją rezerwacją.
+Błąd zatrzymuje sekwencję. Wyniki ukończonych etapów pozostają dostępne.
+
+Przykład dwóch kolejnych etapów w skonfigurowanym badaniu ze stałym polem
+
+```python
+study.stages.add_run(stage_id="start", until=2e-13)
+study.stages.add_run(stage_id="finish", until=2e-13)
+```
+
+Czas każdego etapu liczy się od zera. Drugi etap rozpoczyna się od końcowej
+magnetyzacji pierwszego, po sprawdzeniu układu siatki, numeracji, materiałów
+i skrótów plików. Każdy etap inicjuje własny integrator. RK45 nie przenosi
+historii regulatora kroku. W sekwencji nie można podać ręcznego stanu
+początkowego ani zastąpić stanu pomiędzy etapami.
 
 W FEM wykonawca MPI przygotowuje siatkę z zapisanej sceny i jej plików
 źródłowych. Nie trzeba wcześniej generować lokalnego podglądu siatki.
@@ -95,8 +110,11 @@ Trwająca budowa, nieaktualna wersja sceny i pozostałe błędy modelu nadal
 blokują Compute. Jeśli przy zgłoszeniu zmieni się trasa na lokalną lub
 bez MPI, obliczenia bez wymaganej siatki lokalnej nie wystartują.
 
-Po weryfikacji wyników Fullmag publikuje lokalne `results.zarr`. Tabela
-zawiera próbki w zadanym odstępie, a pole magnetyzacji tylko stan końcowy.
+Po weryfikacji Fullmag publikuje osobne `results.zarr` każdego etapu.
+Tabela zawiera próbki w zadanym odstępie. Każdy etap zapisuje
+`artifacts/m_final.json`. Od drugiego etapu `artifacts/m_initial.json`
+zawiera również przekazane pole początkowe, a `mpi.json` identyfikuje
+źródło tego pola w sekcji `handoff`.
 Dla RK45 liczba przedziałów próbkowania nie określa liczby kroków solvera.
 Katalog `artifacts` zawiera również `mpi.json`, dane modelu, tabelę,
 zużycie pamięci i czas poszczególnych procesów. Gdy stan przydziału jest

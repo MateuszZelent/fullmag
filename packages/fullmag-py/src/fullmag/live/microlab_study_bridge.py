@@ -131,7 +131,7 @@ def prepare(scene, engine, source_root):
                                  include_legacy_relax_stages=True) as captured:
         stages = captured.loaded.stages
         if len(stages) != 1:
-            raise ValueError("CPU MPI requires one Run stage. Multi-stage studies are not yet supported.")
+            raise ValueError("Each frozen CPU MPI segment must contain exactly one Run stage.")
         stage = stages[0]
         if (stage.entrypoint_kind != "flat_run" or stage.action is not None
                 or stage.output_every_seconds is not None or stage.table_autosave is not None
@@ -232,12 +232,54 @@ def read_only_client(policy, local_api_url, session_handle, workspace_project_id
         raise
 
 
+def _continue_model(problem, model, envelope):
+    """Load only the previous verified stage snapshot, never a scene-supplied path."""
+    from .microlab_mpi_handoff import apply_handoff
+    from .microlab_mpi_spatial import SpatialModel
+
+    link = envelope["handoff"]
+    if (not isinstance(link, dict) or set(link) != {"stage_id", "stage_index", "scene_sha256", "files"}
+            or type(link["stage_index"]) is not int or link["stage_index"] < 0
+            or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", link["stage_id"])
+            or not re.fullmatch(r"[a-f0-9]{64}", link["scene_sha256"])
+            or set(link["files"]) != {"mpi.json", "model.bin", "m_final.json"}):
+        raise ValueError("Invalid MPI continuation identity.")
+    folder = verify_inputs(Path(envelope["output_directory"]) / "handoff", link["files"])
+
+    def read(name):
+        data = (folder / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != link["files"][name]:
+            raise ValueError("MPI handoff changed during preparation.")
+        return data
+
+    receipt = json.loads(read("mpi.json"))
+    if (receipt["schema"] != SCHEMA or receipt["run_id"] != envelope["run_id"]
+            or receipt["scene_sha256"] != link["scene_sha256"]
+            or receipt["engine"] != envelope["engine"]
+            or receipt["model"]["payload_sha256"] != link["files"]["model.bin"]):
+        raise ValueError("MPI continuation belongs to another study.")
+    previous = SpatialModel(receipt["model"], read("model.bin"))
+    if dict(previous) != receipt["model"]:
+        raise ValueError("MPI continuation model changed.")
+    previous.grid_origin_m = receipt.get("grid_origin_m")
+    model.grid_origin_m = _grid_origin(problem, model)
+    field = json.loads(read("m_final.json"))
+    if (field["provenance"]["scene_sha256"] != link["scene_sha256"]
+            or field["provenance"]["execution"]["solve_id"] != receipt["solve_id"]
+            or field["step"] != receipt["steps"]
+            or field["time"] != receipt["summary"]["time_s"]):
+        raise ValueError("MPI continuation must use the preceding final sample.")
+    return apply_handoff(model, previous, field)
+
+
 @contextmanager
 def _prepare_client(scene, envelope, inputs, fresh):
     # Only failures before entering the caller can be known to precede submission.
     with ExitStack() as stack:
         try:
             problem, steps, model = stack.enter_context(prepare(scene, envelope["engine"], inputs))
+            if envelope.get("handoff") is not None:
+                model = _continue_model(problem, model, envelope)
         except Exception as error:
             if fresh:
                 reason = "environment_preflight_failed" if isinstance(error, (ImportError, OSError)) else "model_preflight_failed"
@@ -328,8 +370,10 @@ def _grid_origin(problem, model):
     return np.asarray(frame["effective_center"]) - np.asarray(model["cells"]) * np.asarray(model["spacing_m"]) * .5
 
 
-def _binding(path, run_id, digest):
+def _binding(path, run_id, digest, handoff=None):
     identity = dict(schema=SCHEMA, run_id=run_id, scene_sha256=digest)
+    if handoff is not None:
+        identity["handoff"] = handoff
     if path.exists():
         if path.is_symlink() or not path.is_file():
             raise ValueError("Invalid study checkpoint.")
@@ -415,7 +459,7 @@ def _release_unsubmitted(client, mode, checkpoint, model, defaults):
 def execute(envelope):
     expected = {"schema", "scene_json", "scene_sha256", "policy", "local_api_url",
                 "session_handle", "input_directory", "input_sha256", "output_directory", "run_id", "engine"}
-    if not isinstance(envelope, dict) or set(envelope) - expected - {"resume", "workspace_project_id"} or not expected <= set(envelope):
+    if not isinstance(envelope, dict) or set(envelope) - expected - {"resume", "workspace_project_id", "handoff"} or not expected <= set(envelope):
         raise ValueError("Invalid study bridge request.")
     if envelope["schema"] != SCHEMA or type(envelope.get("resume", False)) is not bool:
         raise ValueError("Unsupported study bridge version.")
@@ -446,7 +490,7 @@ def execute(envelope):
     except FileExistsError:
         fresh = False
     _private_directory(checkpoint)
-    started_at = _binding(checkpoint / "binding.json", run_id, digest)
+    started_at = _binding(checkpoint / "binding.json", run_id, digest, envelope.get("handoff"))
     if (target / "cancel").exists() and not envelope.get("resume", False):
         if any(checkpoint.rglob("request.json")):
             raise ValueError("An existing reservation requires reconciliation before cancellation.")
@@ -502,8 +546,11 @@ def execute(envelope):
                 raise BridgeCancelled()
             spec = dict(mode=mode, project_id=defaults.get("project_id"), partition=defaults["partition"],
                         allocation=client.cpu_mpi_allocation(), num_gpus=0, max_workers=1)
-            return publish(root, run_id, revision, digest, model, result, spec,
-                           grid_origin_m=_grid_origin(problem, model), started_at=started_at)
+            receipt = publish(root, run_id, revision, digest, model, result, spec,
+                              grid_origin_m=_grid_origin(problem, model), started_at=started_at)
+            if envelope.get("handoff") is not None:
+                receipt["handoff"] = envelope["handoff"]
+            return receipt
         finally:
             client.__exit__(None, None, None)
 
