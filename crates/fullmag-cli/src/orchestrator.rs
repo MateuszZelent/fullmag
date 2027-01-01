@@ -3802,6 +3802,7 @@ fn replace_continuation_after_synthetic_stage(
 }
 
 struct StageProgressHeartbeat {
+    activity: fullmag_runner::StageActivity,
     snapshot: Arc<Mutex<crate::stage_heartbeat::StageHeartbeatProgress>>,
     stop_tx: Option<mpsc::Sender<()>>,
     join_handle: Option<JoinHandle<()>>,
@@ -3822,6 +3823,8 @@ impl StageProgressHeartbeat {
             crate::stage_heartbeat::StageHeartbeatProgress::new(&initial_update),
         ));
         let (stop_tx, stop_rx) = mpsc::channel();
+        let activity = fullmag_runner::StageActivity::default();
+        let thread_activity = activity.clone();
         let thread_snapshot = Arc::clone(&snapshot);
         let join_handle = std::thread::Builder::new()
             .name(format!(
@@ -3856,9 +3859,11 @@ impl StageProgressHeartbeat {
                     Some(idle_for),
                     progress.hysteresis_field_m_t,
                 );
-                eprintln!("{terminal_line}");
-                let heartbeat_message =
+                let detail = thread_activity.description();
+                eprintln!("{terminal_line}{detail}");
+                let mut heartbeat_message =
                     format_stage_heartbeat_message(&ui_label, &progress.stats, idle_for);
+                heartbeat_message.push_str(&detail);
                 live_workspace.update(|state| {
                     state.session.status = if progress.finished {
                         "completed".to_string()
@@ -3889,6 +3894,7 @@ impl StageProgressHeartbeat {
             })
             .expect("stage heartbeat thread should spawn");
         Self {
+            activity,
             snapshot,
             stop_tx: Some(stop_tx),
             join_handle: Some(join_handle),
@@ -13577,6 +13583,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         } else {
             None
         };
+        let stage_activity = stage_heartbeat
+            .as_ref()
+            .map(|heartbeat| heartbeat.activity.clone())
+            .unwrap_or_default();
         let mut on_step = |update: fullmag_runner::StepUpdate| {
             if !update.finished
                 && stage_elapsed_seconds(update.stats.time, stage_start_time_s, stage_time_frame)
@@ -13736,7 +13746,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             })
         } else if use_live_callback {
             if supports_dynamic_live_preview(&execution_plan.backend_plan) {
-                fullmag_runner::run_scripted_stage_with_live_preview(
+                stage_activity.observe(|| fullmag_runner::run_scripted_stage_with_live_preview(
                     &stage.ir,
                     &execution_plan,
                     stage_fem_mesh_asset.as_ref().map(|asset| &asset.identity),
@@ -13755,10 +13765,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     step_recovery,
                     &mut omitted,
                     &mut on_step,
-                )
+                ))
             } else {
                 let mut live_cadence = LiveProgressCadence::default();
-                fullmag_runner::run_planned_problem_with_callback_and_hysteresis_stage_id_and_relax_handoff(
+                stage_activity.observe(|| fullmag_runner::run_planned_problem_with_callback_and_hysteresis_stage_id_and_relax_handoff(
                     &stage.ir,
                     &execution_plan,
                     stage.until_seconds,
@@ -13811,7 +13821,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         );
                         fullmag_runner::StepAction::Continue
                     },
-                )
+                ))
             }
         } else {
             fullmag_runner::run_planned_problem_with_hysteresis_stage_id(
@@ -23435,6 +23445,7 @@ mod tests {
             crate::stage_heartbeat::StageHeartbeatProgress::new(&initial),
         ));
         let mut heartbeat = StageProgressHeartbeat {
+            activity: fullmag_runner::StageActivity::default(),
             snapshot: std::sync::Arc::clone(&snapshot),
             stop_tx: None,
             join_handle: None,

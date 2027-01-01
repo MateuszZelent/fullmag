@@ -53,6 +53,12 @@ pub(crate) fn execute(
     if writer.as_ref().is_some_and(ArtifactPipelineSender::has_accepted_step_fields) {
         return Err(error("Lagrange P2 supports scalar iteration history and final magnetization only"));
     }
+    let observer = writer.as_ref().and_then(ArtifactPipelineSender::activity);
+    let report = |phase| {
+        if let Some(activity) = &observer {
+            activity.runner(phase);
+        }
+    };
     let mut artifacts = match writer {
         Some(sender) => ArtifactRecorder::streaming(provenance, sender),
         None => ArtifactRecorder::in_memory(provenance),
@@ -74,10 +80,12 @@ pub(crate) fn execute(
             ..Default::default()
         };
         super::scalars::ensure_fem_object_scalars(&mut row, plan);
+        report("queueing Newton sample");
         if let Err(e) = artifacts.record_scalar(&row) {
             record_error = Some(e);
             return true;
         }
+        report("publishing Newton step");
         let stop = live.as_mut().is_some_and(|sink| {
             let action = (sink.on_step)(StepUpdate {
                 stats: row.clone(), grid: sink.grid, fem_mesh_generation_id: context.generation_id(),
@@ -89,10 +97,12 @@ pub(crate) fn execute(
             });
             !matches!(action, StepAction::Continue)
         });
+        report("native Newton solve");
         residuals.push(sample.residual);
         steps.push(row);
         stop
     };
+    report("native Newton solve");
     let solution = lagrange_p2::solve(Problem {
         mesh: &plan.mesh, material: mat, state: &plan.initial_magnetization, bias: plan.external_field,
         gamma: plan.gyromagnetic_ratio, demag: plan.demag_realization, air: plan.air_box_config.as_ref(),
@@ -101,6 +111,7 @@ pub(crate) fn execute(
         rf_rtol: 1e-9, refinements: 10,
         budget,
     }, interrupt, &mut observe);
+    report("checking Newton result");
     if let Some(err) = record_error { return Err(err); }
     let mut solution = solution?;
     let last = &solution.stats;
@@ -118,6 +129,7 @@ pub(crate) fn execute(
         relative_path: "diagnostics/lagrange_p2.v1.json".into(),
         bytes: serde_json::to_vec_pretty(&solution.report).map_err(|e| error(e.to_string()))?,
     };
+    report("building equilibrium snapshot");
     let [map, receipt] = snapshot_artifacts(
         solution.snapshot.ok_or_else(|| error("Missing Lagrange P2 endpoint binding"))?,
         last.active_nodes, &solution.m, last.steps.into(), plan.time_stage.start_time_s,
@@ -129,6 +141,7 @@ pub(crate) fn execute(
         Some(&unavailable.message),
         steps.last().ok_or_else(|| error("Missing accepted Newton step"))?,
     )?;
+    report("returning equilibrium");
     let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
     Ok(ExecutedRun {
         result: RunResult {
