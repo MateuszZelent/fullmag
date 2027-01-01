@@ -76,3 +76,36 @@ demagnetization, with precession enabled. Other interactions, time-varying
 fields, periodic boundaries, frozen spins and arbitrary stage graphs need
 their own representation and qualification. CPU MPI source support does
 not establish cluster or production qualification.
+
+## Reading completed fields through MicroLab
+
+With a MicroLab build that signs MPI outputs, keep the same problem and pass
+the directory used by the individual `compute` call to `mpi_outputs`. An
+on-demand solve can be read after its reservation has been released. A
+reusable reservation has one checkpoint for the lease and a different
+checkpoint per solve. Use the latter for retrieval.
+
+```python
+# engine is an authenticated fm.remote_engine context with CPU MPI enabled.
+receipt = engine.compute(problem, engine="fem", steps=40, result="summary",
+                         checkpoint=run_directory)
+if receipt["state"] == "succeeded":
+    output = engine.mpi_outputs(problem, checkpoint=run_directory)
+    vertex_ids = output["ids"]
+    m = output["m"]  # dimensionless, one xyz vector per ID
+    samples = dict(zip(output["trajectory_columns"], output["trajectory"].T))
+    rank_data = dict(zip(output["resource_columns"], output["resources"].T))
+```
+
+The client rechecks the owner, model, attempt and successful receipt. It reads
+the signed file list via `results` and uses the existing binary chunk endpoint.
+MicroLab checks the current grant and each block against the signed output.
+The client checks the complete file hashes, global IDs, unit vectors, sample
+times and final summary before returning any arrays. Empty ranks are valid.
+An interrupted read can be repeated without submitting another solve.
+
+The field contains the **last** sample only. The arrays live in memory.
+They do not contain a Zarr archive, intermediate fields or integrator
+history. The checkpoint records submission state. It is not a physical
+restart file. Older workers whose receipts have no artifact manifest cannot
+provide these arrays.

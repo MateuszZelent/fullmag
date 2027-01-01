@@ -696,6 +696,19 @@ class MicroLabRemoteEngine:
 
         return compute(self, problem, engine, steps, result, Path(checkpoint), timeout_s, poll_interval_s, reconcile)
 
+    def mpi_outputs(self, problem: Any, *, checkpoint: str | Path) -> dict[str, Any]:
+        """Read a completed Solve's final field and tables without reserving or replaying it.
+
+        Pass the original model and its individual compute checkpoint. The returned
+        ids array indexes global FDM cells or magnetic FEM vertices, and m has
+        shape (len(ids), 3). The trajectory and resources arrays include named
+        columns in trajectory_columns and resource_columns. This requires a
+        MicroLab worker that signed the output manifest at completion.
+        """
+        from .remote_engine_mpi_outputs import fetch
+
+        return fetch(self, problem, Path(checkpoint))
+
     def mpi_reservation(
         self, *, mode: str, checkpoint: str | Path, duration: int | str | None = None, model_version: int | None = None,
     ):
