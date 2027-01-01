@@ -21,6 +21,7 @@ struct Execution {
 
 #[derive(Default)]
 pub(super) struct Harness {
+    pub(super) interrupted_poll: AtomicBool,
     first_band_started: AtomicBool,
     second_relax_finished: AtomicBool,
     notify: Notify,
@@ -331,6 +332,8 @@ async fn two_field_fmr_bands_keep_their_own_handoff_across_parallel_relaxation()
     let finished = wait_for_terminal_run(&orchestrator, &submitted.pool_id).await;
     assert_eq!(finished.pool.status, PoolStatus::Completed);
     assert_eq!(finished.pool.completed_tasks, 6);
+    assert!(fmr.interrupted_poll.load(Ordering::SeqCst));
+    assert!(finished.pool.shards.iter().all(|shard| shard.attempts == 1));
     assert!(finished.pool.workers.iter().all(|w| w.status == "released"));
     let hooks = orchestrator.recorded_shard_events(&submitted.pool_id, TEST_OWNER_ID).unwrap();
     assert_eq!(hooks.len(), 6);

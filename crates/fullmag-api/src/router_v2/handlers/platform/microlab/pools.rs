@@ -2799,7 +2799,8 @@ impl PoolManager {
 
             let mut delay = self.timings.command_initial_poll;
             let mut finished = false;
-            for _ in 0..self.timings.max_command_polls {
+            let mut interrupted_reads = 0;
+            for poll_index in 0..self.timings.max_command_polls {
                 if self.is_cancelled(entry) {
                     let mut stop_req = client
                         .post(format!(
@@ -2823,7 +2824,37 @@ impl PoolManager {
                 if let Some(ref scope) = *session_scope {
                     poll_req = poll_req.header(SESSION_SCOPE_HEADER, scope);
                 }
-                let poll_resp = send_worker_request(poll_req, session_scope).await?;
+                // Do not turn a broken status read into another Solve. Keep the
+                // original scope and command ID until the worker responds.
+                let mut observed_scope = session_scope.clone();
+                let response = send_worker_request(poll_req, &mut observed_scope).await;
+                let poll_resp = match response {
+                    Ok(resp) if !entry.driver.is_local()
+                        && matches!(resp.status().as_u16(), 500 | 502 | 503 | 504) =>
+                    {
+                        Err(classify_http_failure(resp, REMOTE_COMMAND_READ).await)
+                    }
+                    other => other,
+                };
+                let poll_resp = match poll_resp {
+                    Ok(resp) => {
+                        *session_scope = observed_scope;
+                        resp
+                    }
+                    Err(ShardExecError::Transient(_)) if !entry.driver.is_local() => {
+                        interrupted_reads += 1;
+                        if interrupted_reads > 3 || poll_index + 1 == self.timings.max_command_polls {
+                            return Err(ShardExecError::Deterministic {
+                                summary: "Lost contact with the accepted worker command.".into(),
+                                details: "Could not confirm Solve status after repeated reads.".into(),
+                            });
+                        }
+                        tokio::time::sleep(self.timings.command_max_poll).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                interrupted_reads = 0;
                 let detail: serde_json::Value =
                     parse_worker_json(poll_resp, "poll command").await?;
                 if detail["command_id"].as_str().is_some_and(|id| id != command_id) {
@@ -3460,6 +3491,7 @@ pub(super) async fn parse_worker_json<T: serde::de::DeserializeOwned>(
         .map_err(|err| ShardExecError::Transient(format!("Invalid JSON during {stage}: {err}")))
 }
 
+const REMOTE_COMMAND_READ: &str = "remote command read";
 const REMOTE_SESSION_CREATE: &str = "remote session create";
 
 async fn classify_http_failure(resp: reqwest::Response, stage: &'static str) -> ShardExecError {
@@ -3475,11 +3507,14 @@ async fn classify_http_failure(resp: reqwest::Response, stage: &'static str) -> 
     );
     let body_text = resp.text().await.unwrap_or_default();
     // MicroLab can report a connected tunnel before its upstream speaks HTTP.
-    // Only retry this bare proxy error before any model or Solve is submitted.
-    // The existing shard budget bounds retries and refreshes the tunnel grant.
-    if stage == REMOTE_SESSION_CREATE && status == StatusCode::INTERNAL_SERVER_ERROR
+    // A GET may be repeated in place. Only an empty session creation
+    // may use the shard retry budget for this bare proxy failure.
+    if matches!(stage, REMOTE_COMMAND_READ | REMOTE_SESSION_CREATE) && status == StatusCode::INTERNAL_SERVER_ERROR
         && body_text.trim() == "Internal Server Error"
     {
+        if stage == REMOTE_COMMAND_READ {
+            return ShardExecError::Transient("Remote worker status read interrupted.".into());
+        }
         tokio::time::sleep(Duration::from_secs(5)).await;
         return ShardExecError::Transient("Remote worker disconnected during session creation.".into());
     }
@@ -4577,9 +4612,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bare_proxy_500_is_retryable_only_during_remote_session_creation() {
+    async fn bare_proxy_500_is_retryable_only_for_remote_session_start_or_status_read() {
         for (stage, body, retry) in [
             (REMOTE_SESSION_CREATE, "Internal Server Error", true),
+            (REMOTE_COMMAND_READ, "Internal Server Error", true),
             (REMOTE_SESSION_CREATE, r#"{"message":"Internal Server Error"}"#, false),
             ("session create", "Internal Server Error", false),
             ("solve", "Internal Server Error", false),

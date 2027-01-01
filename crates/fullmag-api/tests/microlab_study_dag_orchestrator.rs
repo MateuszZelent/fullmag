@@ -484,6 +484,11 @@ async fn spawn_fake_worker_server(
                 move |AxumState(st): AxumState<Arc<FakeWorkerServerState>>,
                       headers: HeaderMap| async move {
                     check_auth(&headers, &st.expected_bearer)?;
+                    if let Some(fmr) = &st.harness.fmr {
+                        if !fmr.interrupted_poll.swap(true, Ordering::SeqCst) {
+                            return Err(StatusCode::BAD_GATEWAY);
+                        }
+                    }
                     let (failed, dev) = {
                         let sess = st.session.lock().unwrap();
                         (sess.solve_failed.clone(), sess.device.clone())
