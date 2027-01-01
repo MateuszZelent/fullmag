@@ -573,6 +573,9 @@ fn admission_receipt(
 
 pub trait PoolControlDriver: Send + Sync + 'static {
     fn is_local(&self) -> bool { false }
+    fn release_catalog<'a>(&'a self, _token: &'a str) -> BoxFuture<'a, Option<Vec<serde_json::Value>>> {
+        Box::pin(async { None })
+    }
     fn finish_pool<'a>(&'a self, _pool_id: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
@@ -793,7 +796,45 @@ fn cancellation_confirmed(reply: &serde_json::Value) -> Option<bool> {
     }
 }
 
+// Only an owner-scoped project worker can close a pending receipt.
+// Absence from the bounded catalog is never evidence of release.
+fn apply_release_receipt(worker: &mut PoolWorkerStatus, project: u64, rows: &[serde_json::Value]) -> bool {
+    let Some(task) = worker.task_id else { return false };
+    if worker.status != "release_unconfirmed" || worker.current_shard_id.is_some() {
+        return false;
+    }
+    let mut matching = rows.iter().filter(|row| row["id"].as_u64() == Some(task));
+    let Some(row) = matching.next() else { return false };
+    if matching.next().is_some() || row["project_id"].as_u64() != Some(project)
+        || !matches!(row["status"].as_str(), Some("CANCELLED" | "COMPLETED" | "FAILED" | "TIMEOUT"))
+    {
+        return false;
+    }
+    worker.status = "released".into();
+    worker.last_error = None;
+    true
+}
+
 impl PoolControlDriver for ReqwestPoolControlDriver {
+    fn release_catalog<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<Vec<serde_json::Value>>> {
+        Box::pin(async move {
+            if self.temporary_engine { return None; }
+            let mut response = self.microlab_client().ok()?.post(QUEUE_URL)
+                .bearer_auth(token).json(&serde_json::json!({"operation":"catalog"}))
+                .timeout(Duration::from_secs(15)).send().await.ok()?;
+            if !response.status().is_success() { return None; }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if bytes.len() + chunk.len() > 4 * 1024 * 1024 { return None; }
+                bytes.extend_from_slice(&chunk);
+            }
+            #[derive(Deserialize)]
+            struct Catalog { operation: String, workers: Vec<serde_json::Value> }
+            let catalog: Catalog = serde_json::from_slice(&bytes).ok()?;
+            (catalog.operation == "catalog").then_some(catalog.workers)
+        })
+    }
+
     fn resolve_worker<'a>(
         &'a self,
         access_token: &'a str,
@@ -1388,7 +1429,10 @@ impl PoolManager {
                         if let Some(worker) = guard.workers.iter_mut().find(|w| w.task_id == Some(tid)
                             && matches!(w.status.as_str(), "cancelling" | "release_unconfirmed")) {
                             match result {
-                                Ok(()) => worker.status = "cancelled".into(),
+                                Ok(()) => {
+                                    worker.status = "cancelled".into();
+                                    worker.last_error = None;
+                                }
                                 Err(error) => {
                                     worker.status = "release_unconfirmed".into();
                                     worker.last_error = workspace::redact_and_truncate(Some(error),256);
@@ -1852,6 +1896,36 @@ impl PoolManager {
         if checkpoint_published {
             if let Ok(mut guard) = entry.inner.lock() {
                 guard.publication_complete = true;
+            }
+        }
+        if entry.fmr_map.is_some() && !entry.driver.is_local() {
+            self.reconcile_fmr_releases(&entry).await;
+        }
+    }
+
+    // The scheduler can take a full five-minute cycle to publish accounting.
+    // Poll once per pool after publication, without issuing another cancellation.
+    async fn reconcile_fmr_releases(&self, entry: &PoolEntry) {
+        for delay in [5, 10, 15, 30, 45, 60, 60, 60, 60, 60] {
+            let pending = || entry.inner.lock().ok().and_then(|guard| {
+                guard.workers.iter().any(|w| w.status == "release_unconfirmed")
+                    .then(|| (guard.owner_id, guard.access_token.clone()))
+            });
+            if pending().is_none() { return; }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let Some((owner, token)) = pending() else { return };
+            let Some(rows) = entry.driver.release_catalog(&token).await else { continue };
+            let mut changed = false;
+            if let Ok(mut guard) = entry.inner.lock() {
+                let project = guard.project_id;
+                for worker in &mut guard.workers {
+                    changed |= apply_release_receipt(worker, project, &rows);
+                }
+                if changed { guard.touch(); }
+            }
+            if changed {
+                sync_fmr_release_receipts(entry);
+                self.invalidate_owner_history(owner);
             }
         }
     }
@@ -4506,6 +4580,30 @@ mod tests {
         for bad in ["../out", "a//b", "/abs", "C:/file", ".fullmag/hidden"] {
             assert!(output_path_parts(bad).is_err());
         }
+    }
+
+    #[test]
+    fn delayed_release_requires_a_unique_terminal_project_worker() {
+        let row = serde_json::json!({"id": 7909, "project_id": 26, "status": "CANCELLED"});
+        let mut worker = PoolWorkerStatus {
+            slot: 1, task_id: Some(7909), status: "release_unconfirmed".into(),
+            current_shard_id: None, last_error: Some("release not confirmed".into()),
+        };
+        for rows in [
+            serde_json::json!([]),
+            serde_json::json!([row, row]),
+            serde_json::json!([{"id":7909,"project_id":26,"status":"RUNNING"}]),
+            serde_json::json!([{"id":7910,"project_id":26,"status":"CANCELLED"}]),
+            serde_json::json!([{"id":7909,"project_id":27,"status":"CANCELLED"}]),
+        ] {
+            assert!(!apply_release_receipt(&mut worker, 26, rows.as_array().unwrap()));
+            assert!(worker.last_error.is_some());
+        }
+        assert!(apply_release_receipt(&mut worker, 26, &[row.clone()]));
+        assert_eq!(worker.status, "released");
+        assert_eq!(worker.last_error, None);
+        worker.status = "cancelling".into();
+        assert!(!apply_release_receipt(&mut worker, 26, &[row]));
     }
 
     #[test]
