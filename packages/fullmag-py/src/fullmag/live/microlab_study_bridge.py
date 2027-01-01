@@ -456,10 +456,170 @@ def _release_unsubmitted(client, mode, checkpoint, model, defaults):
     _release(ledger, reservation, pause, placement["reservations"][0], False)
 
 
+def _study_scope(envelope, *, release=False):
+    """Keep a single private, run-bound reservation outside the stage output trees."""
+    from .remote_engine_mpi import _Checkpoint
+
+    scope = envelope["study_lease"]
+    if not isinstance(scope, dict) or set(scope) != {"stage_index", "stage_count", "directory"}:
+        raise ValueError("Invalid MPI study allocation.")
+    i, n = scope["stage_index"], scope["stage_count"]
+    run_id = envelope["run_id"]
+    folder = _private_directory(Path(scope["directory"]))
+    if (str(UUID(run_id)) != run_id or UUID(run_id).int == 0
+            or type(i) is not int or type(n) is not int or not (2 <= n <= 128 and 0 <= i < n)
+            or folder.name != "mpi-lease" or folder.parent.name != "hybrid-" + run_id
+            or not envelope.get("workspace_project_id")):
+        raise ValueError("Invalid MPI lease owner or stage range.")
+    if not release:
+        root = Path(envelope["output_directory"])
+        if (root.parent.parent != folder.parent or root.name != "mpi-attempt"
+                or not root.parent.name.startswith(f"stage_{i:02d}_")):
+            raise ValueError("MPI stage is outside its study directory.")
+    ledger = _Checkpoint(folder)
+    binding = dict(run_id=run_id, stage_count=n, workspace_project_id=envelope["workspace_project_id"],
+                   policy_sha256=hashlib.sha256(_canonical(envelope["policy"])).hexdigest())
+    if not release and not i and not envelope.get("resume"):
+        if (folder / "lease").exists() or not ledger.claim("binding.json", binding):
+            raise ValueError("A new study cannot reuse an existing MPI lease.")
+    elif ledger.read("binding.json") != binding:
+        raise ValueError("MPI allocation belongs to another study.")
+    return folder / "lease", i, n
+
+
+def _study_session(envelope, client, mode, lease, *, existing, reconcile, solve=None, cancel=None):
+    """Only the first fresh stage is permitted to reserve a worker."""
+    if existing:
+        _private_directory(lease)
+        if not (lease / "request.json").is_file():
+            raise ValueError("Missing original MPI reservation request.")
+    client._status_only_mpi_bridge = existing
+    duration = None if mode == "pcss_per_compute" else _duration(mode, envelope["policy"]["pcss_defaults"])
+    session = client.mpi_reservation(mode=mode, checkpoint=lease, duration=duration, model_version=2)
+    session._study_cancelled = cancel.exists if cancel is not None else lambda: True
+    session._study_solve_root = solve
+    session.open(timeout_s=604800, reconcile=reconcile)
+    if getattr(session, "released", False):
+        raise BridgeCancelled()
+    return session
+
+
+def _release_study(envelope):
+    """Release a terminal worker even if no subsequent stage could be prepared."""
+    lease, _, _ = _study_scope(envelope, release=True)
+    client, mode = read_only_client(envelope["policy"], envelope["local_api_url"],
+                                    envelope["session_handle"], envelope["workspace_project_id"])
+    try:
+        session = _study_session(envelope, client, mode, lease, existing=True, reconcile=True)
+        session.release(timeout_s=3600, reconcile=True)
+    finally:
+        client.__exit__(None, None, None)
+    raise BridgeCancelled()
+
+
+def _previous_solve(envelope, lease, index):
+    from .remote_engine_mpi import _Checkpoint
+
+    link = envelope.get("handoff")
+    if not index:
+        if link is not None:
+            raise ValueError("Unexpected handoff on the first MPI stage.")
+        return
+    if not link or link["stage_index"] != index - 1:
+        raise ValueError("Missing previous MPI stage.")
+    _private_directory(lease)
+    ledger = _Checkpoint(lease)
+    raw = (Path(envelope["output_directory"]) / "handoff" / "mpi.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != link["files"]["mpi.json"]:
+        raise ValueError("MPI predecessor receipt changed.")
+    prior = json.loads(raw)
+    placement = ledger.read("placement.json")
+    request = ledger.read("request.json")
+    if (not request or not placement or not ledger.read("reservation.json")
+            or ledger.read(f"done-{index-1}.json") != {"solve_id": prior["solve_id"]}
+            or request["request_id"] != prior["request_id"]):
+        raise ValueError("MPI predecessor does not belong to this reservation.")
+    task, = placement["reservations"]
+    if (task["task_id"] != prior["task_id"] or task["attempt_id"] != prior["expected_attempt_id"]
+            or task["slurm_job_id"] != prior["expected_slurm_job_id"]):
+        raise ValueError("MPI task, attempt or job changed between stages.")
+
+
+def _study_solve(envelope, client, mode, problem, model, checkpoint):
+    lease, i, count = _study_scope(envelope)
+    _previous_solve(envelope, lease, i)
+    resume = envelope.get("resume", False)
+    solve = checkpoint / "solve"
+    cancel = checkpoint.parent / "cancel"
+    releasing = (lease / "release-request.json").is_file()
+    if not resume and (releasing or solve.exists()):
+        raise ValueError("Cannot submit another Solve from this checkpoint.")
+    submitted = (solve / "submission.json").is_file()
+    if resume and not submitted and not cancel.exists():
+        raise ValueError("Cannot replay a missing MPI submission.")
+    session = _study_session(envelope, client, mode, lease, existing=bool(i) or resume, reconcile=resume,
+                             solve=solve, cancel=cancel)
+    client._status_only_mpi_bridge = resume
+    if cancel.exists() and not submitted:
+        session.release(timeout_s=3600, reconcile=resume)
+        raise BridgeCancelled()
+    if releasing:
+        # A previous release may have lost its response. Read only the original signed outputs.
+        from .remote_engine_mpi_outputs import fetch
+        from .remote_engine_mpi import _Checkpoint
+        saved = _Checkpoint(solve).read("result.json")
+        if not saved or saved["request_id"] != session.request["request_id"]:
+            raise ValueError("Missing terminal Solve for this MPI reservation.")
+        session.release(timeout_s=3600, reconcile=True)
+        if saved["state"] != "succeeded":
+            raise ReleasedFailure()
+        if cancel.exists():
+            raise BridgeCancelled()
+        if i + 1 != count:
+            raise ReleasedFailure()
+        return dict(saved, outputs=fetch(client, None, solve, prepared=model, expected=saved))
+
+    try:
+        result = session.compute(problem, engine=model["engine"], steps=model["steps"],
+                                 result="summary", checkpoint=solve, timeout_s=604800, reconcile=resume)
+    except Exception:
+        # An unanswered Solve retains its exact worker and checkpoint. A rejected
+        # upload or a terminal failure has no running work to protect.
+        if not (solve / "submission.json").exists():
+            session.release(timeout_s=3600, reconcile=resume)
+        raise
+    # A terminal solve is releasable independently of artifact availability.
+    # A Stop must not get stuck retrying a failed download.
+    if cancel.exists() or result["state"] != "succeeded":
+        session.release(timeout_s=3600, reconcile=resume)
+        if cancel.exists():
+            raise BridgeCancelled()
+        return result
+    try:
+        from .remote_engine_mpi import _with_outputs
+        result = _with_outputs(client, "fields", solve, model, result)
+    except Exception as exc:
+        session.release(timeout_s=3600, reconcile=resume)
+        if cancel.exists():
+            raise BridgeCancelled() from exc
+        if i + 1 != count:
+            raise ReleasedFailure() from exc
+        raise  # The final stage can still recover signed artifacts after release.
+    if i + 1 == count or cancel.exists():
+        session.release(timeout_s=3600, reconcile=resume)
+    return result
+
+
 def execute(envelope):
+    if isinstance(envelope, dict) and envelope.get("release_only") is True:
+        if (set(envelope) != {"schema", "run_id", "scene_sha256", "policy", "session_handle",
+                              "workspace_project_id", "local_api_url", "study_lease", "release_only"}
+                or envelope["schema"] != SCHEMA):
+            raise ValueError("Invalid MPI release request.")
+        _release_study(envelope)
     expected = {"schema", "scene_json", "scene_sha256", "policy", "local_api_url",
                 "session_handle", "input_directory", "input_sha256", "output_directory", "run_id", "engine"}
-    if not isinstance(envelope, dict) or set(envelope) - expected - {"resume", "workspace_project_id", "handoff"} or not expected <= set(envelope):
+    if not isinstance(envelope, dict) or set(envelope) - expected - {"resume", "workspace_project_id", "handoff", "study_lease"} or not expected <= set(envelope):
         raise ValueError("Invalid study bridge request.")
     if envelope["schema"] != SCHEMA or type(envelope.get("resume", False)) is not bool:
         raise ValueError("Unsupported study bridge version.")
@@ -502,44 +662,47 @@ def execute(envelope):
         try:
             resume = envelope.get("resume", False)
             client._status_only_mpi_bridge = resume
-            solve = checkpoint / ("compute" if mode == "pcss_per_compute" else "solve")
-            request = solve / ("request.json" if mode == "pcss_per_compute" else "solve-request.json")
-            if not resume and request.exists():
-                raise ValueError("Existing solve checkpoint requires explicit recovery.")
-            submitted = request.is_file() and (solve / "submission.json").is_file()
-            if resume and (target / "cancel").exists() and not submitted:
-                _release_unsubmitted(client, mode, checkpoint, model, defaults)
-                raise BridgeCancelled()
-            if resume and not submitted:
-                raise ValueError("No submitted solve to reconcile. Inspect the retained reservation checkpoint.")
             client._prepared_spatial_mpi = (problem, model["engine"], steps, model)
-            if resume and mode != "pcss_per_compute":
-                lease = checkpoint / "lease"
-                if not all((lease / name).is_file() for name in
-                           ("request.json", "reservation.json", "placement.json")):
-                    raise ValueError("Missing original MPI reservation checkpoint.")
-            if mode == "pcss_per_compute":
-                result = client.compute(problem, engine=model["engine"], steps=steps, result="fields",
-                                        checkpoint=solve, timeout_s=604800, reconcile=resume)
+            if envelope.get("study_lease") is not None:
+                result = _study_solve(envelope, client, mode, problem, model, checkpoint)
             else:
-                duration = _duration(mode, defaults)
-                session = client.mpi_reservation(mode=mode, checkpoint=checkpoint / "lease",
-                                                 duration=max(30, duration), model_version=2)
-                releasing = (checkpoint / "lease" / "release-request.json").is_file()
-                session.open(timeout_s=604800, reconcile=resume)
-                result = None
-                try:
-                    if resume and releasing:
-                        # The solve is already terminal. Read the original signed outputs.
-                        from .remote_engine_mpi_outputs import fetch
-                        saved = json.loads((solve / "result.json").read_bytes())
-                        result = dict(saved, outputs=fetch(client, None, solve, prepared=model, expected=saved))
-                    else:
-                        result = session.compute(problem, engine=model["engine"], steps=steps, result="fields",
-                                                 checkpoint=solve, timeout_s=604800, reconcile=resume)
-                finally:
-                    if not resume or result is not None:
-                        session.release(timeout_s=3600, reconcile=resume)
+                solve = checkpoint / ("compute" if mode == "pcss_per_compute" else "solve")
+                request = solve / ("request.json" if mode == "pcss_per_compute" else "solve-request.json")
+                if not resume and request.exists():
+                    raise ValueError("Existing solve checkpoint requires explicit recovery.")
+                submitted = request.is_file() and (solve / "submission.json").is_file()
+                if resume and (target / "cancel").exists() and not submitted:
+                    _release_unsubmitted(client, mode, checkpoint, model, defaults)
+                    raise BridgeCancelled()
+                if resume and not submitted:
+                    raise ValueError("No submitted solve to reconcile. Inspect the retained reservation checkpoint.")
+                if resume and mode != "pcss_per_compute":
+                    lease = checkpoint / "lease"
+                    if not all((lease / name).is_file() for name in
+                               ("request.json", "reservation.json", "placement.json")):
+                        raise ValueError("Missing original MPI reservation checkpoint.")
+                if mode == "pcss_per_compute":
+                    result = client.compute(problem, engine=model["engine"], steps=steps, result="fields",
+                                            checkpoint=solve, timeout_s=604800, reconcile=resume)
+                else:
+                    duration = _duration(mode, defaults)
+                    session = client.mpi_reservation(mode=mode, checkpoint=checkpoint / "lease",
+                                                     duration=max(30, duration), model_version=2)
+                    releasing = (checkpoint / "lease" / "release-request.json").is_file()
+                    session.open(timeout_s=604800, reconcile=resume)
+                    result = None
+                    try:
+                        if resume and releasing:
+                            # The solve is already terminal. Read the original signed outputs.
+                            from .remote_engine_mpi_outputs import fetch
+                            saved = json.loads((solve / "result.json").read_bytes())
+                            result = dict(saved, outputs=fetch(client, None, solve, prepared=model, expected=saved))
+                        else:
+                            result = session.compute(problem, engine=model["engine"], steps=steps, result="fields",
+                                                     checkpoint=solve, timeout_s=604800, reconcile=resume)
+                    finally:
+                        if not resume or result is not None:
+                            session.release(timeout_s=3600, reconcile=resume)
             if result.get("state") != "succeeded":
                 raise ReleasedFailure()
             if (target / "cancel").exists():

@@ -285,6 +285,8 @@
     }
   ],
   "sources": [
+    {"id": "fdm_mpi_llg_evaluate", "path": "backends/fdm/cpu/distributed/llg.cpp", "symbol": "LlgStepper::evaluate", "responsibility": "Ewaluacja pola i energii bez kroku czasowego.", "backend": "FDM CPU MPI", "evidence_status": "source candidate; runtime qualification pending"},
+    {"id": "fdm_mpi_llg_evaluate_test", "path": "backends/fdm/tests/mpi_llg_cases.hpp", "symbol": "evaluate_case", "responsibility": "Niezależna kontrola analityczna i kolektywne odrzucenie.", "backend": "FDM CPU MPI test", "evidence_status": "test source; runtime qualification pending"},
     {"id": "fdm_mpi_reserved_solve", "path": "native/mpi/solve_fdm.cpp", "symbol": "solve_fdm", "responsibility": "Steruje RK4 i redukuje średnią magnetyzacji.", "backend": "FDM CPU MPI", "evidence_status": "source-visible; cluster qualification pending"},
     {"id": "fdm_mpi_demag_binding", "path": "backends/fdm/cpu/distributed/demag_fft.cpp", "symbol": "DemagOperator::cells", "responsibility": "Identify the bound cell operator.", "backend": "FDM CPU MPI candidate"},
     {"id": "fdm_mpi_llg_prepare", "path": "backends/fdm/cpu/distributed/llg.cpp", "symbol": "LlgStepper::prepare", "responsibility": "Agree on demagnetization mode and binding before collectives.", "backend": "FDM CPU MPI candidate"},

@@ -74,11 +74,19 @@ MicroLaba. W pozostałych trybach wybierz projekt, do którego masz dostęp.
 
 Fullmag zapisuje wybór w `pcss_defaults.cpu_mpi.mode`. Trasa badania
 `pcss_per_compute` przekazuje jedną wersję sceny do wykonawcy MPI.
-Każdy aktywny etap **Run** otrzymuje osobny przydział MPI przez bramę
-MicroLaba, również w trybach rezerwacji i współdzielonego wykonawcy.
-Fullmag zwalnia ten przydział po etapie. Nie przejmuje istniejących sesji
-interaktywnych ani pracowników. Ponowne użycie jednego przydziału w kilku
-wywołaniach obsługuje SDK.
+We wszystkich siedmiu trybach jedno Study korzysta z jednego przydziału
+MPI. Limit czasu obejmuje całą sekwencję. Fullmag otwiera własny przydział
+przez MicroLaba i sprawdza jego identyfikator, próbę, numer zadania oraz
+przyznane węzły przed kolejnym Solve. Każdy etap ma osobny identyfikator
+Solve i osobne wyniki. Zmiana przydziału zatrzymuje badanie. Compute nie
+przejmuje istniejących sesji interaktywnych ani pracowników.
+
+Między etapami węzły pozostają przydzielone, lecz procesy MPI kończą się.
+Fullmag odbiera i sprawdza wynik, następnie przekazuje kolejny model ze
+stanem początkowym przez MicroLaba. Po ostatnim etapie zwalnia przydział.
+Przy anulowaniu lub błędzie czeka na potwierdzenie stanu rozpoczętego
+Solve. Jeśli odpowiedź zaginęła, zachowuje identyfikatory do uzgodnienia
+stanu z MicroLabem. Ponowienie nie może utworzyć zastępczej rezerwacji.
 
 Dostępność zależy od `cpu_mpi_study_enabled`, `cpu_mpi_model_v2_enabled`
 i limitu węzłów konta. Można uruchomić pojedynczy **Run** albo płaską
@@ -88,7 +96,8 @@ pole zewnętrzne i opcjonalną demagnetyzację. W FEM używa czworościanów
 pierwszego rzędu i dla demagnetyzacji wymaga modelu Poissona z warunkiem
 Dirichleta. Pozostałe operatory, grupy, makra, przemiatania parametrów,
 dodatkowe akcje i własne harmonogramy zapisu pozostają poza tym zakresem.
-Każdy segment przechodzi sprawdzenie modelu przed swoją rezerwacją.
+Pierwszy model przechodzi sprawdzenie przed rezerwacją, a następne przed
+przekazaniem każdego z nich do wykonawcy.
 Błąd zatrzymuje sekwencję. Wyniki ukończonych etapów pozostają dostępne.
 
 Przykład dwóch kolejnych etapów w skonfigurowanym badaniu ze stałym polem

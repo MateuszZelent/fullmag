@@ -67,6 +67,114 @@ Field serial_step(const GridPlan& plan, const std::vector<CellMaterial>& mat,
     return out;
 }
 
+// Independent analytic checkerboard. Each cell has one x neighbor and
+// zero, one or two y neighbors, including neighbors owned by other ranks.
+bool evaluate_case(MPI_Comm comm, int rank, int size) {
+    constexpr double mu0 = 4.0 * 3.14159265358979323846e-7;
+    constexpr double a = 1.3e-11, ms = 8e5, h = 2e-9;
+    const GridPlan plan{{2,3,1}, {h,h,h}};
+    const auto part = build_grid_partition(plan, rank, size);
+    std::vector<CellMaterial> mat(part.local_count(), {a, ms, true});
+    Field state(part.local_count()), effective(part.local_count(), Vec3{7,8,9});
+    for (size_t i = 0; i < state.size(); ++i) {
+        const auto g = part.global_id(i);
+        state[i] = ((g % 2 + g / 2) % 2 == 0) ? Vec3{1,0,0} : Vec3{0,1,0};
+    }
+    const auto original = state;
+    const Vec3 external{1200,-900,10000};
+    ExchangeOperator op(part, mat, comm);
+    LlgStepper stepper(op);
+    if (!stepper.prepare()) return false;
+    LlgMetrics metrics{};
+    Field exchange(state.size()), zeeman(state.size()), demag_field(state.size());
+    const LlgFieldComponents components{&exchange, &zeeman, &demag_field};
+    if (!stepper.evaluate(state, 71, external, effective, metrics, components)) return false;
+    bool ok = state == original;
+    const double k = 2*a/(mu0*ms*h*h);
+    double expected_torque = 0;
+    for (size_t i = 0; i < state.size(); ++i) {
+        const auto g = part.global_id(i), y = g / 2;
+        const double degree = 1.0 + (y > 0 ? 1.0 : 0.0) + (y + 1 < 3 ? 1.0 : 0.0);
+        const bool x_axis = (g % 2 + y) % 2 == 0;
+        const Vec3 expected = x_axis ? Vec3{external[0]-degree*k, external[1]+degree*k, external[2]} :
+                                      Vec3{external[0]+degree*k, external[1]-degree*k, external[2]};
+        for (int c = 0; c < 3; ++c) {
+            ok = close_to(effective[i][c], expected[c], 1e-8, 1e-12) && ok;
+            ok = close_to(exchange[i][c], expected[c] - external[c], 1e-8, 1e-12) &&
+                 zeeman[i][c] == external[c] && demag_field[i][c] == 0.0 && ok;
+        }
+    }
+    for (size_t y = 0; y < 3; ++y) for (size_t x = 0; x < 2; ++x) {
+        const double degree = 1.0 + (y > 0 ? 1.0 : 0.0) + (y + 1 < 3 ? 1.0 : 0.0);
+        const double transverse = (x+y) % 2 == 0 ? external[1] : external[0];
+        expected_torque = std::max(expected_torque, std::hypot(external[2], degree*k+transverse));
+    }
+    // Seven bonds, each with squared difference 2; three cells per axis.
+    ok = close_to(metrics.exchange_energy, 14*a*h, 1e-32, 1e-11) && ok;
+    ok = close_to(metrics.zeeman_energy, -mu0*ms*h*h*h*3*(external[0]+external[1]),
+                  1e-35, 1e-11) && ok;
+    ok = metrics.demag_energy == 0.0 && metrics.max_unit_error == 0.0 &&
+         metrics.normalized_error == 0.0 && metrics.dt_next == 0.0 && ok;
+    ok = close_to(metrics.max_torque, expected_torque, 1e-8, 1e-12) && ok;
+
+    const auto before_field = effective;
+    const auto before_metrics = metrics;
+    auto invalid = state;
+    if (rank == 0) invalid[0][0] = std::numeric_limits<double>::quiet_NaN();
+    ok = !stepper.evaluate(invalid, 72, external, effective, metrics) && ok;
+    if (rank == 0) invalid[0] = {0,0,0};
+    ok = !stepper.evaluate(invalid, 72, external, effective, metrics) && ok;
+    Vec3 inconsistent = external;
+    if (rank == 0) inconsistent[0] += 1;
+    ok = !stepper.evaluate(state, 72, inconsistent, effective, metrics) && ok;
+    ok = !stepper.evaluate(state, rank == 0 ? 72 : 73, external, effective, metrics) && ok;
+    auto short_output = effective;
+    if (rank == 0) short_output.pop_back();
+    ok = !stepper.evaluate(state, 72, external, short_output, metrics) && ok;
+    ok = !stepper.evaluate(state, 72, external, state, metrics) && ok;
+    ok = !stepper.evaluate(state, 72, external, effective, metrics, {&effective, nullptr, nullptr}) && ok;
+    ok = !stepper.evaluate(state, 72, external, effective, metrics, {&exchange, &exchange, nullptr}) && ok;
+    ok = !stepper.evaluate(state, 72, external, effective, metrics,
+                           {rank == 0 ? nullptr : &exchange, nullptr, nullptr}) && ok;
+    ok = state == original && effective == before_field &&
+         metrics.exchange_energy == before_metrics.exchange_energy &&
+         metrics.zeeman_energy == before_metrics.zeeman_energy &&
+         metrics.max_torque == before_metrics.max_torque && ok;
+
+    // A single magnetic cube in air has N = I/3. Its self field is known
+    // independently of the FFT implementation and the partition.
+    const GridPlan cube_plan{{3,3,1}, {h,h,h}};
+    const auto cube_part = build_grid_partition(cube_plan, rank, size);
+    std::vector<CellMaterial> cube_mat(cube_part.local_count(), {0,0,false});
+    Field cube_state(cube_part.local_count()), cube_field(cube_part.local_count());
+    for (size_t i = 0; i < cube_state.size(); ++i) if (cube_part.global_id(i) == 0) {
+        cube_mat[i] = {0,ms,true}; cube_state[i] = {1,0,0};
+    }
+    const auto cube_before = cube_state;
+    ExchangeOperator cube_op(cube_part, cube_mat, comm);
+    DemagOperator demag(cube_op);
+    LlgStepper cube(cube_op, &demag);
+    if (!cube.prepare()) return false;
+    LlgMetrics cube_metrics{};
+    Field cube_demag(cube_state.size());
+    if (!cube.evaluate(cube_state, 74, {0,0,external[2]}, cube_field, cube_metrics,
+                       {nullptr, nullptr, &cube_demag})) return false;
+    ok = cube_state == cube_before && ok;
+    for (size_t i = 0; i < cube_state.size(); ++i) {
+        const Vec3 expected = cube_part.global_id(i) == 0 ? Vec3{-ms/3,0,external[2]} : Vec3{};
+        for (int c = 0; c < 3; ++c)
+            ok = close_to(cube_field[i][c], expected[c], 1e-8, 1e-11) && ok;
+        if (cube_part.global_id(i) == 0)
+            ok = close_to(cube_demag[i][0], -ms/3, 1e-8, 1e-11) &&
+                 close_to(cube_demag[i][1], 0, 1e-8, 0) &&
+                 close_to(cube_demag[i][2], 0, 1e-8, 0) && ok;
+    }
+    ok = close_to(cube_metrics.demag_energy, mu0*ms*ms*h*h*h/6, 1e-35, 1e-11) &&
+         cube_metrics.exchange_energy == 0.0 && cube_metrics.zeeman_energy == 0.0 &&
+         close_to(cube_metrics.max_torque, external[2], 1e-8, 1e-11) && ok;
+    return fullmag::mpi::all_ok(comm, ok);
+}
+
 bool run(MPI_Comm comm, int rank, int size, const char* mode) {
     if (size < 2) return false;
     const GridPlan plan{{17,13,1}, {2e-9,3e-9,4e-9}};
@@ -189,6 +297,10 @@ bool run(MPI_Comm comm, int rank, int size, const char* mode) {
         const auto floor = stepper.rk45(local, time, 1e-13, p, policy, 1e-14, 1.0, false, metrics);
         ok = floor == StepResult::failed && time == 0 && local == before && ok;
     } else return false;
+    // The existing RK4 CTests run this independent observation contract on
+    // both two and three ranks.
+    if (std::strcmp(mode, "--rk4") == 0)
+        ok = evaluate_case(comm, rank, size) && ok;
     return fullmag::mpi::all_ok(comm, ok);
 }
 } // namespace llg_test

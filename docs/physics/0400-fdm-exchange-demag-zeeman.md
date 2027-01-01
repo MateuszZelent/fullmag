@@ -1080,6 +1080,36 @@ odrzucenie RK45 i błąd wejścia na jednej randze. Wyniki na jednym hoście nie
 kwalifikują transportu InfiniBand ani skalowania na węzłach PCSS. Stan wykonania
 bramek należy odczytać z aktualnych wyników testów i kwalifikacji klastra.
 
+### Ewaluacja stanu FDM CPU MPI
+
+Pole i energie można wyznaczyć dla ustalonej magnetyzacji bez kroku LLG i bez
+zmiany czasu. Ewaluacja wykorzystuje te same operatory wymiany, pola Zeemana i
+opcjonalnego odmagnesowania co prawa strona LLG. Zwraca pole efektywne w
+$\mathrm{A\,m^{-1}}$ dla własnych komórek każdej rangi. Poza obszarem
+magnetycznym zwracane pole efektywne jest zerowe. Energie wymiany, Zeemana i
+odmagnesowania w $\mathrm{J}$ oraz maksimum normy iloczynu wektorowego
+magnetyzacji i pola są globalne. Maksimum ma jednostkę
+$\mathrm{A\,m^{-1}}$ i nie obejmuje współczynnika żyromagnetycznego.
+Bez operatora odmagnesowania jego wkład wynosi zero. To kontrakt wewnętrzny
+operatora, bez odrębnego publicznego konstruktora Python ani nowego pola IR.
+
+Wywołanie jest kolektywne. Wszystkie rangi muszą podać ten sam identyfikator
+ewaluacji i pole zewnętrzne, a lokalny stan musi mieć właściwy rozmiar i
+skończone wartości. Magnetyzacja aktywnych komórek musi być jednostkowa.
+Bufor wyjściowy musi być osobny i mieć rozmiar lokalnej partycji. Opcjonalne
+bufory pól wymiany, Zeemana i odmagnesowania również muszą być rozłączne i
+mieć ten rozmiar. Rangi uzgadniają wybór buforów. Pole odmagnesowania w
+buforze składowym obejmuje także powietrze. Przy wyłączonym operatorze
+odmagnesowania jest zerowe. Błąd na dowolnej randze odrzuca wywołanie na
+wszystkich rangach. Dane wejściowe pozostają niezmienione.
+Zakres testów obejmuje wymianę, pole Zeemana i odmagnesowanie.
+
+Testy kontraktu porównują pole, energie i maksymalny moment z niezależnym
+wynikiem dla dwóch sąsiednich kierunków magnetyzacji oraz jednorodnego pola
+zewnętrznego. Osobno sprawdzają odrzucenie błędnego stanu, niezgodnego pola,
+identyfikatora oraz nieprawidłowego bufora na jednej randze. Test splotu
+odmagnesowania pozostaje oddzielną bramką operatora.
+
 ### Sterownik FDM CPU MPI dla zarezerwowanych węzłów
 
 Sterownik uruchamia rozproszony operator wymiany na jednej lub wielu
@@ -1452,6 +1482,8 @@ For this topic, `Exchange + Demag + Zeeman` are now executable in the public FDM
 | fdm_mpi_reserved_solve | `native/mpi/solve_fdm.cpp` | `solve_fdm` | Steruje RK4 i RK45, redukuje średnią i zachowuje indeksy punktów. | FDM CPU MPI | Kwalifikacja klastra wymagana |
 | fdm_mpi_scaled | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::rk45_scaled` | Stosuje skalę tolerancji względnej i ogranicza krok do granicy próbki. | FDM CPU MPI | Kwalifikacja wymagana |
 | fdm_mpi_spatial_test | `native/mpi/tests/spatial.py` | `run` | Porównuje wyniki przestrzenne i rozwiązanie analityczne na jednej i trzech rangach. | FDM CPU MPI | Kwalifikacja wymagana |
+| fdm_mpi_llg_evaluate | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::evaluate` | Wyznacza pole i globalne energie ustalonego stanu. | FDM CPU MPI | Test analityczny MPI |
+| fdm_mpi_llg_evaluate_test | `backends/fdm/tests/mpi_llg_cases.hpp` | `evaluate_case` | Sprawdza wartości analityczne i kolektywne odrzucenie. | FDM CPU MPI | Test kontraktu MPI |
 | fdm_mpi_llg_rhs | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::rhs` | Składa pola i oblicza pochodną LLG. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
 | fdm_mpi_fft_test | `backends/fdm/tests/mpi_demag_cases.hpp` | `serial_step` | Porównuje krok z bezpośrednim splotem. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
 | fdm_mpi_demag_binding | `backends/fdm/cpu/distributed/demag_fft.cpp` | `DemagOperator::cells` | Udostępnia tożsamość właściciela komórek. | FDM CPU MPI | Test powiązania |

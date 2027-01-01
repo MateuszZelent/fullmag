@@ -94,6 +94,34 @@
       "sources": [
         "reserved_driver"
       ]
+    },
+    {
+      "id": "eq-fem-cpu-mpi-llg-zeeman",
+      "symbols": [
+        "Ez",
+        "mu",
+        "region",
+        "Ms",
+        "m",
+        "Hext",
+        "dV"
+      ],
+      "sources": [
+        "evaluate",
+        "exchange"
+      ]
+    },
+    {
+      "id": "eq-fem-cpu-mpi-llg-torque",
+      "symbols": [
+        "torque",
+        "m",
+        "Hj",
+        "j"
+      ],
+      "sources": [
+        "evaluate"
+      ]
     }
   ],
   "symbols": [
@@ -228,6 +256,48 @@
       "latex": "j",
       "meaning": "Magnetic true-DOF index",
       "si_unit": "1"
+    },
+    {
+      "id": "Ez",
+      "latex": "E_{\\rm Z}",
+      "meaning": "Zeeman energy",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "mu",
+      "latex": "\\mu_0",
+      "meaning": "Vacuum permeability",
+      "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "region",
+      "latex": "\\Omega_m",
+      "meaning": "Magnetic region",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "Ms",
+      "latex": "M_s",
+      "meaning": "Saturation magnetization",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "dV",
+      "latex": "dV",
+      "meaning": "Volume measure",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "torque",
+      "latex": "\\tau_{\\max}",
+      "meaning": "Maximum field torque magnitude",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "Hj",
+      "latex": "\\mathbf H_j",
+      "meaning": "Effective field at an owned magnetic true DOF",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
     }
   ],
   "sources": [
@@ -296,6 +366,12 @@
       "path": "native/mpi/tests/spatial.py",
       "symbol": "run",
       "responsibility": "Compare spatial and analytic results across ranks"
+    },
+    {
+      "id": "evaluate",
+      "path": "backends/fem/cpu/mfem/distributed/llg.cpp",
+      "symbol": "evaluate",
+      "responsibility": "Evaluate fixed-state fields and global diagnostics without advancing the state"
     }
   ],
   "public_api": {

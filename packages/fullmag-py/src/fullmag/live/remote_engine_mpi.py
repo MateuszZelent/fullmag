@@ -272,7 +272,16 @@ def _same_worker(old, task):
         raise MicroLabPoolError("Reservation attempt changed. Check MicroLab before continuing.")
 
 
-def _placement(ledger, reservation, pause, *, status_only=False):
+_WAITING = frozenset({"PENDING", "QUEUED", "DISPATCHING", "SUBMITTED", "CONFIGURING"})
+_TERMINAL = frozenset({"CANCELLED", "TIMEOUT", "COMPLETED"})
+
+
+class _PlacementCancelled(Exception):
+    def __init__(self, placement):
+        self.placement = placement
+
+
+def _placement(ledger, reservation, pause, *, status_only=False, cancel=None):
     def check_job(task):
         if task["slurm_job_id"] is not None:
             ledger.claim("job.json", {"slurm_job_id": task["slurm_job_id"]})
@@ -299,6 +308,16 @@ def _placement(ledger, reservation, pause, *, status_only=False):
                 saved = ledger.read("reservation.json")
             _same_worker(saved["reservations"][0], task)
             check_job(task)
+            if (cancel is not None and cancel() and task["status"] not in _WAITING | _TERMINAL
+                    and not (task["status"] == "RUNNING" and task["allocated_hosts"])):
+                raise MicroLabPoolError("Cannot safely cancel an unconfirmed MPI placement.")
+            if cancel is not None and cancel() and task["status"] in _WAITING | _TERMINAL:
+                # The authenticated receipt pins the exact attempt and job even
+                # when the scheduler has not assigned hosts yet.
+                if any(ledger.path.glob("active-*.json")):
+                    raise MicroLabPoolError("An unconfirmed solve prevents cancelling this placement.")
+                ledger.claim("placement.json", current)
+                raise _PlacementCancelled(ledger.read("placement.json"))
             if task["status"] == "RUNNING" and task["allocated_hosts"]:
                 break
             if task["status"] not in ("PENDING", "QUEUED", "DISPATCHING", "SUBMITTED", "CONFIGURING",
@@ -318,7 +337,11 @@ def _placement(ledger, reservation, pause, *, status_only=False):
         # Once submitted, reads must still work on the original placement after release.
         if current is None:
             current = reservation("status_cpu_mpi")
-        if status_only:
+        if original["status"] in _WAITING:
+            if cancel is None or not cancel():
+                raise MicroLabPoolError("The queued MPI placement is only valid for cancellation.")
+            _confirm_cancel_placement(original, current["reservations"][0])
+        elif status_only:
             _confirm_status_placement(original, current["reservations"][0])
         else:
             _confirm_placement(original, current["reservations"][0])
@@ -413,7 +436,21 @@ def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconc
     return answer
 
 
-def _release(ledger, reservation, pause, task, reconcile):
+def _confirm_cancel_placement(original, live):
+    """Check a queued attempt before cancelling it by its exact identity."""
+    if original["slurm_job_id"] != live["slurm_job_id"]:
+        raise MicroLabPoolError("The queued MPI job changed before cancellation.")
+    _same_worker(original, live)
+    if live["status"] in _WAITING | _TERMINAL | {"cancellation_requested"}:
+        if live["allocated_hosts"] or live["control_host"] is not None:
+            raise MicroLabPoolError("Unexpected placement for the queued MPI attempt.")
+    elif live["status"] == "RUNNING":
+        _confirm_placement(live, live)
+    else:
+        raise MicroLabPoolError("Cannot verify the queued MPI attempt for cancellation.")
+
+
+def _release(ledger, reservation, pause, task, reconcile, *, allow_pending=False):
     release = dict(task_id=task["task_id"], expected_attempt_id=task["attempt_id"],
                    expected_slurm_job_id=task["slurm_job_id"])
     done = ledger.read("released.json")
@@ -426,20 +463,29 @@ def _release(ledger, reservation, pause, task, reconcile):
         # Read the original attempt before deciding whether a release is needed.
         current = reservation("status_cpu_mpi")
         live = current["reservations"][0]
-        _confirm_status_placement(task, live)
-        if ledger.claim("release-request.json", release) and live["status"] == "RUNNING":
+        confirm = _confirm_cancel_placement if allow_pending else _confirm_status_placement
+        confirm(task, live)
+        if ledger.claim("release-request.json", release) and live["status"] in (
+                {"RUNNING"} | (_WAITING if allow_pending else frozenset())):
             current = reservation("release_cpu_mpi", **release)
     else:
         current = reservation("status_cpu_mpi")
         if (reconcile and _canonical(ledger.read("release-request.json")) == _canonical(release)
-                and current["reservations"][0]["status"] == "RUNNING"):
-            _same_worker(task, current["reservations"][0])
+                and current["reservations"][0]["status"] in (
+                    {"RUNNING"} | (_WAITING if allow_pending else frozenset()))):
+            confirm = _confirm_cancel_placement if allow_pending else _confirm_status_placement
+            confirm(task, current["reservations"][0])
             current = reservation("release_cpu_mpi", **release)
     if _canonical(ledger.read("release-request.json")) != _canonical(release):
         raise MicroLabPoolError("The MPI release refers to a different attempt.")
     while True:
         latest = current["reservations"][0]
         _same_worker(task, latest)
+        if allow_pending:
+            # A cancellation response can omit placement while the scheduler
+            # is stopping the job. The pinned job identity must still match.
+            if task["slurm_job_id"] != latest["slurm_job_id"]:
+                raise MicroLabPoolError("The queued MPI job changed during cancellation.")
         if latest["status"] in ("CANCELLED", "TIMEOUT", "COMPLETED"):
             ledger.claim("released.json", current)
             return
