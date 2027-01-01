@@ -192,6 +192,9 @@ pub(crate) struct NativeDrivenFrequencyResponseMfemOperatorProblem<'a> {
     pub h_drive_tangent_real: Option<&'a [f64]>,
     pub h_drive_tangent_imag: Option<&'a [f64]>,
     pub observable_node_volumes_m3: Option<&'a [f64]>,
+    /// `sum(V_i |h_i|^2)` of the full RF field, including its part along m0.
+    /// Open CPU rows carry their own copy and ignore this one.
+    pub applied_field_norm_sq_a2_m: Option<f64>,
     pub excitation_kind: Option<&'a str>,
 }
 
@@ -2172,6 +2175,16 @@ fn solve_native_driven_frequency_response_impl(
                     &mut ffi_result.inner,
                 )
             }
+        } else if let Some(norm_sq) = mfem_operator.and_then(|p| p.applied_field_norm_sq_a2_m) {
+            ffi::fullmag_fem_frequency_domain_solve_driven_response_v16(
+                &ffi_request,
+                identity,
+                mfem_apply_demag_tangent_with_potential,
+                &direct_options,
+                linearization_physics_ptr,
+                norm_sq,
+                &mut ffi_result.inner,
+            )
         } else {
             ffi::fullmag_fem_frequency_domain_solve_driven_response_v15(
                 &ffi_request,
@@ -7088,6 +7101,7 @@ mod tests {
                 h_drive_tangent_real: None,
                 h_drive_tangent_imag: None,
                 observable_node_volumes_m3: None,
+                applied_field_norm_sq_a2_m: None,
                 excitation_kind: None,
             }),
         })
@@ -7177,6 +7191,7 @@ mod tests {
                 h_drive_tangent_real: None,
                 h_drive_tangent_imag: None,
                 observable_node_volumes_m3: None,
+                applied_field_norm_sq_a2_m: None,
                 excitation_kind: None,
             }),
         })
@@ -7300,6 +7315,7 @@ mod tests {
                 h_drive_tangent_real: None,
                 h_drive_tangent_imag: None,
                 observable_node_volumes_m3: None,
+                applied_field_norm_sq_a2_m: None,
                 excitation_kind: None,
             }),
         })
@@ -7441,6 +7457,7 @@ mod tests {
                 h_drive_tangent_real: None,
                 h_drive_tangent_imag: None,
                 observable_node_volumes_m3: None,
+                applied_field_norm_sq_a2_m: None,
                 excitation_kind: None,
             }),
         })
@@ -7965,6 +7982,7 @@ mod tests {
                 h_drive_tangent_real: None,
                 h_drive_tangent_imag: None,
                 observable_node_volumes_m3: None,
+                applied_field_norm_sq_a2_m: None,
                 excitation_kind: None,
             }),
         })
@@ -8093,6 +8111,7 @@ mod tests {
                 h_drive_tangent_real: None,
                 h_drive_tangent_imag: None,
                 observable_node_volumes_m3: None,
+                applied_field_norm_sq_a2_m: None,
                 excitation_kind: None,
             }),
         })
@@ -8212,6 +8231,7 @@ mod tests {
                 h_drive_tangent_real: None,
                 h_drive_tangent_imag: None,
                 observable_node_volumes_m3: None,
+                applied_field_norm_sq_a2_m: None,
                 excitation_kind: None,
             }),
         })
@@ -8317,6 +8337,7 @@ mod tests {
                 h_drive_tangent_real: None,
                 h_drive_tangent_imag: None,
                 observable_node_volumes_m3: None,
+                applied_field_norm_sq_a2_m: None,
                 excitation_kind: None,
             }),
         })

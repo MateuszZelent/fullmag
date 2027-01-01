@@ -893,7 +893,7 @@ double production_frequency_response_relative_tolerance() noexcept
     return env_positive_double_alias(
         "FULLMAG_FEM_FREQUENCY_RESPONSE_RTOL",
         "FULLMAG_FMR_RESPONSE_RTOL",
-        1.0e-3);
+        kProductionFrequencyResponseDefaultRelativeTolerance);
 }
 
 double production_frequency_response_absolute_tolerance() noexcept
@@ -7106,7 +7106,14 @@ ResponsePointObservableJson build_response_point_observable_json(
     const AppliedFieldProjection *projection = nullptr,
     double gamma0 = 0.0) noexcept
 {
-    const bool calibrated = projection != nullptr && projection->calibrated;
+    // ABI v16 keeps the tangent drive h and adds the norm of the full field.
+    // It needs no projection, which would rotate h as if it were a torque.
+    const double linearized_field_norm_sq =
+        projection == nullptr && linearization_physics != nullptr
+        ? linearization_physics->applied_field_norm_sq_a2_m
+        : 0.0;
+    const bool calibrated = linearized_field_norm_sq != 0.0 ||
+        (projection != nullptr && projection->calibrated);
     const double *moments = projection ? projection->control_moments_am2 : nullptr;
     if (projection != nullptr) {
         if (!drive_real || tangent_dof_count % 2 != 0 ||
@@ -7199,7 +7206,9 @@ ResponsePointObservableJson build_response_point_observable_json(
 
     if (calibrated) {
         // The transverse norm cannot exceed the integrated norm of the full drive.
-        const double norm = projection->field_norm_sq_a2_m;
+        const double norm = projection != nullptr
+            ? projection->field_norm_sq_a2_m
+            : linearized_field_norm_sq;
         if (!use_volume_weights || !std::isfinite(norm) || norm <= 0.0 ||
             !std::isfinite(drive_norm_squared) || drive_norm_squared > norm * (1.0 + 1.e-8)
             || !ms_values_finite || !(has_ms_field || has_uniform_ms)) return {};
@@ -7232,7 +7241,7 @@ ResponsePointObservableJson build_response_point_observable_json(
     if (!std::isfinite(susceptibility_real) ||
         !std::isfinite(susceptibility_imag) ||
         !std::isfinite(absorbed_power)) {
-        if (projection != nullptr) return {};
+        if (projection != nullptr || calibrated) return {};
         out.susceptibility_tensor = "[[0.0,0.0]]";
         out.absorbed_power_density = 0.0;
     } else {
@@ -10672,6 +10681,10 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
                 request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
                     ? request.linearization_physics
                     : nullptr);
+        if (observables.susceptibility_tensor.empty()) {
+            std::snprintf(error_message, 128, "invalid periodic-airbox RF field norm or magnetic measure");
+            return FrequencyDomainStatus::artifact_error;
+        }
         std::string delta_phi_complex;
         if (!append_complex_response_array(
                 delta_phi_complex,

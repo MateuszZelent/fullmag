@@ -96,13 +96,20 @@ def test_production_cpu_frequency_response_defaults_are_not_low_iteration_debug_
     source = DRIVEN_RESPONSE_SOLVER.read_text(encoding="utf-8")
     header = PRODUCTION_CPU_DRIVEN_RESPONSE.read_text(encoding="utf-8")
 
-    assert '"FULLMAG_FMR_RESPONSE_RTOL",\n        1.0e-3' in source
+    assert (
+        '"FULLMAG_FMR_RESPONSE_RTOL",\n'
+        "        kProductionFrequencyResponseDefaultRelativeTolerance" in source
+    )
     assert '"FULLMAG_FMR_RESPONSE_MAX_ITERATIONS",\n        8192' in source
     assert (
         '"FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS",\n            max_iterations'
         in source
     )
-    assert "double relative_tolerance = 1.0e-3;" in header
+    assert "kProductionFrequencyResponseDefaultRelativeTolerance = 1.0e-6;" in header
+    assert (
+        "double relative_tolerance = kProductionFrequencyResponseDefaultRelativeTolerance;"
+        in header
+    )
     assert "std::uint64_t max_iterations = 8192;" in header
     assert "std::uint64_t restart_iterations = 8192;" in header
 
@@ -140,7 +147,7 @@ def test_periodic_airbox_fmr_runtime_target_uses_real_antidot_example() -> None:
     assert "FULLMAG_FMR_FREQUENCIES_GHZ=" in target
     assert "FULLMAG_FMR_RELAX_MAX_STEPS=" in target
     assert 'FULLMAG_FMR_DEMAG_MAX_ITERATIONS="${FULLMAG_FMR_DEMAG_MAX_ITERATIONS:-500}"' in target
-    assert 'FULLMAG_FMR_RESPONSE_RTOL="${FULLMAG_FMR_RESPONSE_RTOL:-1e-3}"' in target
+    assert 'FULLMAG_FMR_RESPONSE_RTOL="${FULLMAG_FMR_RESPONSE_RTOL:-}"' in target
     assert (
         'FULLMAG_FMR_RESPONSE_MAX_ITERATIONS="${FULLMAG_FMR_RESPONSE_MAX_ITERATIONS:-8192}"'
         in target
@@ -182,12 +189,12 @@ def test_full_antidot_frequency_driven_target_uses_gpu_solver_controls() -> None
         'FULLMAG_FEM_FREQUENCY_RESPONSE_DELTA_PHI_FLUX_MAX_TOLERANCE_T="${FULLMAG_FEM_FREQUENCY_RESPONSE_DELTA_PHI_FLUX_MAX_TOLERANCE_T:-2e-2}"'
         in target
     )
-    assert 'FULLMAG_FMR_DEMAG_RTOL="${FULLMAG_FMR_DEMAG_RTOL:-1e-4}"' in target
+    assert 'FULLMAG_FMR_DEMAG_RTOL="${FULLMAG_FMR_DEMAG_RTOL:-}"' in target
     assert (
         'FULLMAG_FMR_DEMAG_MAX_ITERATIONS="${FULLMAG_FMR_DEMAG_MAX_ITERATIONS:-1000}"'
         in target
     )
-    assert 'FULLMAG_FMR_RESPONSE_RTOL="${FULLMAG_FMR_RESPONSE_RTOL:-1e-3}"' in target
+    assert 'FULLMAG_FMR_RESPONSE_RTOL="${FULLMAG_FMR_RESPONSE_RTOL:-}"' in target
     assert (
         'FULLMAG_FMR_RESPONSE_MAX_ITERATIONS="${FULLMAG_FMR_RESPONSE_MAX_ITERATIONS:-8192}"'
         in target
@@ -810,12 +817,12 @@ def test_simple_periodic_antidot_frequency_driven_target_runs_new_plain_script()
     assert "FULLMAG_FMR_DEVICE=gpu" in target
     assert "FULLMAG_FDM_EXECUTION=cpu" in target
     assert 'FULLMAG_GMSH_THREADS="${FULLMAG_GMSH_THREADS:-1}"' in target
-    assert 'FULLMAG_FMR_DEMAG_RTOL="${FULLMAG_FMR_DEMAG_RTOL:-1e-4}"' in target
+    assert 'FULLMAG_FMR_DEMAG_RTOL="${FULLMAG_FMR_DEMAG_RTOL:-}"' in target
     assert (
         'FULLMAG_FMR_DEMAG_MAX_ITERATIONS="${FULLMAG_FMR_DEMAG_MAX_ITERATIONS:-1000}"'
         in target
     )
-    assert 'FULLMAG_FMR_RESPONSE_RTOL="${FULLMAG_FMR_RESPONSE_RTOL:-1e-3}"' in target
+    assert 'FULLMAG_FMR_RESPONSE_RTOL="${FULLMAG_FMR_RESPONSE_RTOL:-}"' in target
     assert (
         'FULLMAG_FMR_RESPONSE_MAX_ITERATIONS="${FULLMAG_FMR_RESPONSE_MAX_ITERATIONS:-8192}"'
         in target
@@ -861,8 +868,7 @@ def test_periodic_antidot_frequency_driven_example_uses_gpu_transition() -> None
     assert "equilibrium_torque_tolerance_a_per_m" in example
     assert "minimum_element_size=0.5e-9" not in example
     assert "maximum_element_size=3e-9" not in example
-    assert "rtol=1e-4" in example
-    assert "max_iterations=1000" in example
+    assert "fem_demag_solver(" not in example
     assert "tolA=equilibrium_torque_tolerance_a_per_m" in example
     assert "include_demag=True" in example
     assert 'magnetostatic_bc="periodic_airbox_k0"' in example
@@ -900,7 +906,7 @@ def test_periodic_airbox_gpu_runtime_target_is_artifact_backed() -> None:
         'FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE="${FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE:-hybrid_cpu_poisson}"'
         in target
     )
-    assert 'FULLMAG_FMR_RESPONSE_RTOL="${FULLMAG_FMR_RESPONSE_RTOL:-1e-3}"' in target
+    assert 'FULLMAG_FMR_RESPONSE_RTOL="${FULLMAG_FMR_RESPONSE_RTOL:-}"' in target
     assert (
         'FULLMAG_FMR_RESPONSE_MAX_ITERATIONS="${FULLMAG_FMR_RESPONSE_MAX_ITERATIONS:-8192}"'
         in target
@@ -1425,7 +1431,7 @@ def test_periodic_airbox_gpu_device_poisson_parity_target_is_strict_device_backe
     assert "examples/fem_frequency_response_gpu_periodic_airbox_smoke.py" in target
     assert "FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE=device_hypre_poisson" in target
     assert "FULLMAG_FEM_GPU_DEMAG_MODE=device_hypre_poisson" in target
-    assert 'FULLMAG_FMR_DEMAG_RTOL="${FULLMAG_FMR_DEMAG_RTOL:-1e-10}"' in target
+    assert 'FULLMAG_FMR_DEMAG_RTOL="${FULLMAG_FMR_DEMAG_RTOL:-}"' in target
     assert 'FULLMAG_FMR_DEMAG_MAX_ITERATIONS="${FULLMAG_FMR_DEMAG_MAX_ITERATIONS:-2000}"' in target
     assert "FULLMAG_FMR_RESPONSE_PRECONDITIONER_VARIANT=none" in target
     assert 'FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS="${FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS:-128}"' in target

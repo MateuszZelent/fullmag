@@ -131,12 +131,8 @@ study.runtime_metadata(
 # Interactions, mesh, and solver
 study.b_ext(10e-3, 0.0, 0.0)
 study.demag(realization="poisson_robin")
-study.fem_demag_solver(
-    solver="CG",
-    preconditioner="AMG",
-    rtol=1e-4,
-    max_iterations=1000,
-)
+# Author no demag tolerance: relaxation and the response have different
+# requirements, and each resolves its own default.
 study.objects.mesh.defaults(
     algorithm_2d=6,
     algorithm_3d=1,

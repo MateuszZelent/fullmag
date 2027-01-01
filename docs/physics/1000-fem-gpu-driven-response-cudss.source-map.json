@@ -438,6 +438,13 @@
       "evidence_status": "abi"
     },
     {
+      "id": "abi-solve-v16",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_frequency_domain_solve_driven_response_v16",
+      "responsibility": "C ABI v16 entry point: v15 plus the integrated norm of the full applied field, so that susceptibility uses the same normalization as the open CPU lane.",
+      "evidence_status": "contract_test"
+    },
+    {
       "id": "abi-solve-v14",
       "path": "backends/fem/src/api.cpp",
       "symbol": "fullmag_fem_frequency_domain_solve_driven_response_v14",
@@ -529,7 +536,7 @@
         "default": "None",
         "si_unit": "1",
         "validation": "positive finite value",
-        "meaning": "Relative Euclidean residual tolerance certifying both magnetic and Poisson blocks (defaults to $10^{-10}$ for `cuDSS` direct certification when unspecified)",
+        "meaning": "Relative Euclidean residual tolerance certifying both magnetic and Poisson blocks (defaults to $10^{-6}$ on every lane when unspecified, including `cuDSS` certification)",
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "stages[*].solver_policy.rtol"
       },

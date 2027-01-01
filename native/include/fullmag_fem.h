@@ -4428,11 +4428,29 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_v15(
     fullmag_fem_frequency_domain_solve_result *out_result
 );
 
+/* As v15, with the integrated norm of the full applied RF field
+ * sum_i V_i |h_i|^2 [A^2 m], including the part parallel to m0. V_i are the
+ * observable_node_volumes_m3, which are required together with the tangent
+ * drive field. The published susceptibility then uses the same applied-field
+ * normalization as the open CPU entry points. v15 normalizes by the tangent
+ * field only. The phase convention is exp(+i omega t). */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_v16(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics,
+    double applied_field_norm_sq_a2_m,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
 /* Nonperiodic production CPU P1 only, without DMI. Both arrays are borrowed
  * for this call and have node_count entries in compact magnetic node order.
  * Exchange edge stiffness is the signed off-diagonal K_A,ij [J]. Row scales
  * are 2/(mu0 Ms_i V_i), and the longitudinal shift is m0 dot
- * (H_ex0 + H_demag0 + H_ani0) [A/m]. The Zeeman block handles H_ext. */
+ * (H_ex0 + H_demag0 + H_ani0) [A/m]. The Zeeman block handles H_ext. The
+ * adapter removes m0 dot H_ani0 from the row again, because the anisotropy
+ * block built from the request already subtracts it. */
 FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,

@@ -520,6 +520,11 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "frequency_response::p2_tests::mapped_dg0_rejects_stale_map_unbound_state_and_unsupported_rf",
             "frequency_response::p2_tests::mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response",
             "frequency_response::p2_tests::mapped_dg0_response_matches_dense_gilbert_fields_and_absorption",
+            "frequency_response::tests::periodic_airbox_demag_provider_backend_plan_uses_default_response_demag_policy",
+            "frequency_response::localized_rf_audit_tests::native_production_cpu_kittel_susceptibility_power_and_anisotropy_match_analytical_llg",
+            "frequency_response::rf_observables_tests::open_p1_native_sweep_uses_physical_drive_lumped_volume_and_passive_phase",
+            "frequency_response::rf_observables_tests::cpu_susceptibility_uses_the_full_field_norm_with_open_and_general_rows",
+            "frequency_response::rf_observables_tests::field_normalization_integrates_the_actual_profile_including_longitudinal_field",
         )),
         (("fullmag-cli", "--features", "fem-gpu", "--bin", "fullmag"), (
             "interactive_runtime_host::tests::unrelated_command_cannot_clear_pending_stage_interrupt",
