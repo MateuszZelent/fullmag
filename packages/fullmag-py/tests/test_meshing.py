@@ -11846,6 +11846,27 @@ class FieldStackAcceptanceTests(unittest.TestCase):
             ["conformal_occ_delaunay_degenerate_retry_frontal"],
         )
 
+    def test_build_report_keeps_local_tet_optimization_non_degraded(self) -> None:
+        left = fm.Box(2.0, 2.0, 2.0, name="left")
+        report = _build_shared_domain_build_report(
+            [left],
+            fm.FEM(order=1, hmax=20e-9),
+            airbox=AirboxOptions(maximum_element_size=100e-9),
+            mesh_workflow=None,
+            per_object_recipes=None,
+            size_fields=[],
+            region_markers=[{"geometry_name": "left", "marker": 1}],
+            build_mode="conformal_occ",
+            fallbacks_triggered=["conformal_occ_local_tet_optimization"],
+            mesh_options=MeshOptions(algorithm_3d=ALGO_3D_DELAUNAY),
+        )
+
+        self.assertFalse(report.degraded)
+        self.assertEqual(
+            report.fallbacks_triggered,
+            ["conformal_occ_local_tet_optimization"],
+        )
+
     def test_conformal_occ_hxt_degenerate_retries_delaunay(self) -> None:
         left = fm.Box((20e-9, 20e-9, 10e-9), name="left")
         calls: list[int] = []

@@ -271,6 +271,42 @@ po przejściu z Delaunaya na HXT. Pozostałe zakończone F wykonano
 Delaunayem. Te próby dotyczą geometrii i lokalności. Nie wyznaczono
 z nich zbieżności rozwiązania fizycznego.
 
+## Ponowienie trzech gęstych siatek po naprawie optymalizacji OCC
+
+Pomiar z 2 stycznia 2027, Gmsh 4.15.2, liniowe Tet4, bez Solve.
+Przed poprawką kontrola `woodpile-qualify-C0.5` w próbie
+`5e197dfb04ed412988fc71c84fe338cb` odrzuciła najpierw element Delaunaya
+o wyznaczniku 9,556 × 10⁻³¹ m³, potem element HXT o wyznaczniku
+1,062 × 10⁻³¹ m³. Automatyczna trzecia próba Frontal przekroczyła
+4096 MiB po 235,56 s od startu procesu. W osobnej sesji UI bez
+automatycznego limitu proces osiągnął 32,6 GiB i wymagał anulowania.
+Z logu sesji UI nie da się samodzielnie ustalić końcowego algorytmu.
+
+Po poprawce kontrola C0.5 `8fdc2ea7d57c49928cb3ff2cb4777788` zmieściła
+się w 4096 MiB. Pierwszy raport błędnie oznaczył optymalizację jako
+degradację. Po korekcie raportu `woodpile-qualify-dense` w próbie
+`78ac7920bcab4ff8908a8b6aabf3e6fa` wymaga również braku degradacji.
+Budżet tej grupy wynosił 8192 MiB i 600 s na przypadek.
+W obu pomiarach C0.5 skrót topologii wyniósł
+`7d1d277d0e018d34439c6515db675885d4444a7edf42b327fc5b683229950c36`.
+
+| Próba | Promień reguły [nm] | Algorytm | Tet4 materiał / powietrze | Budowa / test [s] | Szczyt [GiB] | Mediana w środku [nm] |
+|---|---:|---|---:|---:|---:|---:|
+| C0.5 | 20 | Delaunay | 1 350 393 / 305 445 | 175,24 / 206,96 | 1,635 | 0,825 |
+| F0.5-C0.5 | 10 | HXT | 210 712 / 233 603 | 21,11 / 28,94 | 0,479 | 0,883 |
+| F1-C0.5 | 10 | HXT | 209 668 / 229 328 | 20,44 / 27,95 | 0,473 | 0,883 |
+
+Wszystkie trzy próby ukończył pierwszy algorytm po optymalizacji
+(wykryto odpowiednio 22, 36 i 1 cienki element). Zachowano próg
+wyznacznika i docelowy rozmiar 0,5 nm. Każda siatka ma jeden spójny
+materiał, jedno spójne powietrze i zero odwróconych lub zdegenerowanych
+komórek. Zmierzono dziewięć skrzyżowań. W kolumnie mediany mierzymy
+najdłuższą krawędź elementu w oknie rdzenia, które dla C0.5 ma promień
+12 nm, a dla F ma 10 nm. W ośmiu pozostałych oknach stosunek median do
+odpowiedniego archiwalnego tła A wyniósł 0,985–1,022 dla C0.5,
+1,016–1,155 dla F0.5 i 1,025–1,087 dla F1. To porównanie opisowe
+z wcześniejszą serią, bez wnioskowania o lokalności B/A lub zbieżności RF.
+
 ## Powłoka Ni
 
 Źródłem wymiarów jest [praca Guo, Lenz, Gołębiewskiego i współautorów](https://pmc.ncbi.nlm.nih.gov/articles/PMC12862454/).

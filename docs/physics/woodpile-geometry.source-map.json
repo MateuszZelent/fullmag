@@ -412,6 +412,24 @@
       "responsibility": "objętości FEM i własność"
     },
     {
+      "id": "tetra_p1_geometry",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "tetra_p1_geometry",
+      "responsibility": "próg wyznacznika w RF"
+    },
+    {
+      "id": "conformal_occ_degenerate_retry",
+      "path": "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py",
+      "symbol": "_conformal_occ_degenerate_retry",
+      "responsibility": "wybór algorytmu po degeneracji"
+    },
+    {
+      "id": "repair_local_tet_slivers",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py",
+      "symbol": "_repair_local_tet_slivers",
+      "responsibility": "optymalizacja cienkich czworościanów"
+    },
+    {
       "id": "woodpile_fragment_rows",
       "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py",
       "symbol": "_woodpile_fragment_rows",

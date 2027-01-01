@@ -71,6 +71,7 @@ from ._gmsh_swept import (
 )
 from ._gmsh_extraction import recertify_tet4_quality_reports
 from ._gmsh_types import (
+    RF_P1_VOLUME_FLOOR_M3,
     MeshQualityReport,
     _MIXED_CELL_LOCAL_FACETS,
     _NEUTRAL_OBJECT_MESH_CONTROLS,
@@ -1395,6 +1396,8 @@ def _conformal_occ_degenerate_retry(
     attempted_algorithms: set[int],
 ) -> tuple[int, str, str] | None:
     algorithm_3d = int(options.algorithm_3d)
+    if options.has_active_local_rules and {ALGO_3D_DELAUNAY, ALGO_3D_HXT} <= attempted_algorithms:
+        return None
     if int(algorithm_3d) == ALGO_3D_HXT:
         if ALGO_3D_DELAUNAY in attempted_algorithms:
             return (
@@ -1432,21 +1435,17 @@ def _execution_mesh_volume_epsilon(mesh: MeshData) -> float:
     The native validator scales its absolute tetra-volume threshold from the
     largest domain span.  Running the same check before publishing a Python
     generated mesh keeps OCC retry decisions consistent with execution-time
-    validation instead of accepting a locally non-degenerate sliver.  The
-    legacy Rust ``MeshTopology`` builder also rejects determinants at or below
-    its absolute ``1e-30`` zero threshold.  Include that floor here as a
-    volume so a conformal OCC attempt cannot reach the builder with a sliver
-    that passed the global airbox-scaled check.
+    validation instead of accepting a locally non-degenerate sliver.  The P1 RF geometry
+    routine also guards against absolute determinants at or below 1e-30 in SI units.
     """
     if mesh.nodes.size == 0:
         return 1.0e-18
     bbox_scale = float(np.max(np.ptp(mesh.nodes, axis=0)))
     scale = bbox_scale if bbox_scale > 0.0 else 1.0
-    rust_engine_volume_floor = 1.0e-30 / 6.0
     return max(
         np.finfo(np.float64).tiny,
         scale**3 * 1.0e-18,
-        rust_engine_volume_floor,
+        RF_P1_VOLUME_FLOOR_M3,
     )
 
 
@@ -5269,6 +5268,8 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                                     # OCC returns MeshData coordinates in SI metres.
                                     _evidence_coordinate_scale_to_m=1.0,
                                 )
+                                if result.local_slivers_optimized:
+                                    fallbacks_triggered.append("conformal_occ_local_tet_optimization")
                                 emit_progress_event(
                                     {
                                         "kind": "mesh_build_phase",

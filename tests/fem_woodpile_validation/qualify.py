@@ -471,6 +471,8 @@ def run_case(case):
     for array in (mesh.nodes, mesh.elements, mesh.element_markers):
         topology.update(np.ascontiguousarray(array).view(np.uint8))
     limits = mesh_violations(case, measurements, coverage)
+    if report.degraded:
+        limits.append("degraded mesh realization")
     return dict(status="measured" if not limits else "failed", violations=limits,
                 gmsh_version=gmsh.__version__, build_seconds=build_seconds,
                 topology_sha256=topology.hexdigest(), build_mode=report.build_mode,

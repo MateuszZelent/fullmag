@@ -40,6 +40,17 @@ try another 3D algorithm when a candidate mesh contains a degenerate
 tetrahedron. Extraction and quality checks run again for the new mesh.
 The elapsed time in a Gmsh activity message can restart at zero.
 
+For a local rule on a conformal tetrahedral mesh, Delaunay and HXT can
+optimize very thin elements before validation. This automatic repair runs
+only when you have not selected an optimizer. A successful build records
+`conformal_occ_local_tet_optimization` in the report. The size targets
+and validation thresholds stay in effect.
+
+If both algorithms fail the determinant check, the build stops with the
+element details. Fullmag avoids an automatic third attempt with Frontal
+because it can use substantially more memory. You can still select
+Frontal explicitly.
+
 Use **Observe current build** to follow the same request. A periodic
 activity message can repeat while the generator is busy. It gives no
 element count or estimate of time remaining. Before submitting another

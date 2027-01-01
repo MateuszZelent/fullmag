@@ -630,6 +630,40 @@ class WoodpileOwnershipTests(unittest.TestCase):
         self.assertEqual(sorted(ids), sorted(mesh.cell_global_ordinals[mesh.element_markers != 0].tolist()))
 
 
+class LocalOccRetryTests(unittest.TestCase):
+    def test_existing_positional_fallback_reason_is_preserved(self):
+        from fullmag.meshing._gmsh_types import SharedDomainMeshResult
+
+        report = SharedDomainMeshResult(None, {}, {}, {}, [], [], {}, [], None, [], 1, 10, "reason")
+        self.assertEqual(report.algorithm_3d_fallback_reason, "reason")
+        self.assertFalse(report.local_slivers_optimized)
+
+    def test_local_fields_do_not_fall_through_to_frontal(self):
+        from fullmag.meshing._gmsh_types import MeshOptions
+        from fullmag.meshing.asset_pipeline import _conformal_occ_degenerate_retry
+
+        for first, second in ((1, 10), (10, 1)):
+            options = MeshOptions(algorithm_3d=first, size_fields=[{"rule_id": "joints"}])
+            self.assertEqual(_conformal_occ_degenerate_retry(options, {first})[0], second)
+            self.assertIsNone(_conformal_occ_degenerate_retry(options, {first, second}))
+        self.assertEqual(_conformal_occ_degenerate_retry(MeshOptions(), {1, 10})[0], 4)
+
+    def test_local_sliver_repair_observes_occ_units(self):
+        from unittest.mock import Mock
+        from fullmag.meshing._gmsh_occ import _repair_local_tet_slivers
+
+        for det, expected in ((9.555631e-31, True), (1.061996e-31, True),
+                              (1.001e-30, False), (0., False), (-1.e-31, False)):
+            native = Mock()
+            native.getElementsByType.return_value = ([1], [1, 2, 3, 4])
+            native.getElementQualities.return_value = [det * 1.e18 / 6.]
+            self.assertEqual(_repair_local_tet_slivers(native, 1.e6), expected)
+            if expected:
+                native.optimize.assert_called_once_with("", niter=3)
+            else:
+                native.optimize.assert_not_called()
+
+
 class WoodpileOccTests(unittest.TestCase):
     def setUp(self):
         try:

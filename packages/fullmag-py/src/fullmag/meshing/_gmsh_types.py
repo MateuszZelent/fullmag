@@ -530,6 +530,8 @@ ALGO_2D_FRONTAL_QUADS = 8
 
 # 3D algorithm constants
 ALGO_3D_DELAUNAY = 1
+# SI volume corresponding to the P1 RF geometry determinant guard.
+RF_P1_VOLUME_FLOOR_M3 = 1.0e-30 / 6.0
 ALGO_3D_FRONTAL = 4
 ALGO_3D_MMG3D = 7
 ALGO_3D_HXT = 10
@@ -647,6 +649,11 @@ class MeshOptions:
     periodic_pair_ids: list[str] = field(default_factory=list)
     # Resolved body targets in metres for implicit air grading only.
     _airbox_body_sizes: tuple[tuple[str, float], ...] = field(default=(), kw_only=True, repr=False)
+
+    @property
+    def has_active_local_rules(self) -> bool:
+        return any(field.get("rule_id") and field.get("_gmsh_status") != "skipped"
+                   for field in self.size_fields)
 
     def __post_init__(self) -> None:
         # ``MeshOptions`` is the typed boundary between authoring metadata and
@@ -9972,3 +9979,4 @@ class SharedDomainMeshResult:
     algorithm_3d_requested: int | None = None
     algorithm_3d_effective: int | None = None
     algorithm_3d_fallback_reason: str | None = None
+    local_slivers_optimized: bool = False
