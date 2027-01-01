@@ -122,6 +122,10 @@ def changes(samples):
         if (sample["store"] != previous["store"] or sample["volume_list_changed"]
                 or previous["volume_list_changed"]):
             continue
+        if "volume_bytes" in sample:
+            a, b = previous["volume_bytes"], sample["volume_bytes"]
+            result[day] = {name: b.get(name, 0) - a.get(name, 0) for name in sorted(a.keys() | b.keys())}
+            continue
         old = {row["id"]: row for row in previous["packages"]}
         result[day] = {row["id"]: package_change(old[row["id"]], row)
                        for row in sample["packages"] if row["id"] in old}
@@ -167,9 +171,13 @@ def timestamp(value):
     return dt.datetime.fromtimestamp(value, dt.timezone.utc).isoformat()
 
 
-def _daily_sample(binding, day, start, now):
+def _daily_sample(binding, day, start, now, *, allocations=False):
     """Retry transient scans before sealing a slot. Never rewrite a published day."""
     attempts = []
+    if getattr(binding, "engine", None) == "podman" and allocations:
+        from podman_retention_audit import measure
+        return dict(schema=SCHEMA, day=day, epoch=now, observed_utc=timestamp(now), store=binding.store_sha256,
+                    late_seconds=now - start - day * DAY, prior_attempts=[], **measure(binding))
     observed = sample(binding)
     for delay in (5, 15):
         if (not observed["volume_list_changed"] and observed["packages"]
@@ -216,6 +224,7 @@ def run(binding, args):
         pinned = os.fstat(fd)
         if pinned.st_uid != os.getuid() or pinned.st_mode & 0o077:
             raise ValueError("unsafe observation permissions")
+        allocation_mode = getattr(args, "allocations", False) is True
         samples = {}
         for day in range(DAYS + 1):
             try:
@@ -224,6 +233,8 @@ def run(binding, args):
                 continue
             if (item["day"], item["store"], item["schema"]) != (day, args.store, SCHEMA):
                 raise ValueError("observation identity changed")
+            if ("volume_bytes" in item) != allocation_mode:
+                raise ValueError("observation scope mismatch")
             samples[day] = item
         now = int(time.time())
         if not samples and args.action != "start":
@@ -235,7 +246,7 @@ def run(binding, args):
         if args.action == "start" and samples and day:
             raise ValueError("watch already running")
         if args.action != "status" and day <= DAYS and day not in samples:
-            item = _daily_sample(binding, day, start, now)
+            item = _daily_sample(binding, day, start, now, allocations=allocation_mode)
             if day == 0:
                 start = item["epoch"]
                 item["late_seconds"] = 0
@@ -259,6 +270,7 @@ def run(binding, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("start", "sample", "status"))
+    parser.add_argument("--allocations", action="store_true")
     parser.add_argument("--store", required=True)
     parser.add_argument("--main-checkout")
     parser.add_argument("--run", required=True)
