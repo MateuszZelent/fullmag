@@ -71,11 +71,57 @@ class EventGcTests(unittest.TestCase):
     def publish(self, index):
         candidate = self.root / str(index)
         with self.store.claim({"n": index}) as entry:
-            entry.publish(candidate, payload(candidate))
+            receipt = payload(candidate)
+            receipt["shared_package"] = dict(schema=shared.SCHEMA, key=entry.key,
+                                             inputs={"n": index}, reuse="publisher")
+            entry.publish(candidate, receipt)
         return candidate / "bin/worker"
 
     def run_gc(self, **args):
         return self.store.collect(bounded=True, automatic=True, **args)
+
+    def test_automatic_budget_counts_only_exclusive_payload_and_keeps_two_newest(self):
+        pinned = self.root / "0/bin/worker"
+        keys = []
+        for i in range(1, 6):
+            self.publish(i).unlink()
+            key = shared.key_for({"n": i})
+            os.utime(self.root / "artifacts" / key, (i, i))
+            keys.append(key)
+        with patch.object(shared, "EXCLUSIVE_BUDGET", 0):
+            preview = self.run_gc(preview=True)
+            self.assertEqual(preview["preview"]["evictions"], keys[:2])
+            self.assertTrue(preview["preview"]["more"])
+            self.assertEqual(len(list((self.root / "artifacts").iterdir())), 6)
+            first = self.run_gc()
+            self.assertEqual(first["evicted"], keys[:2])
+            self.assertEqual(first["state"], "deferred-busy")
+            second = self.run_gc()
+            self.assertEqual(second["evicted"], keys[2:3])
+            self.assertEqual(second["exclusive_payload_bytes"], 2 * pinned.stat().st_blocks * 512)
+            self.assertEqual(self.run_gc()["gc_action"], "coalesced")
+            self.assertEqual(pinned.stat().st_nlink, 2)
+            for key in keys[-2:]:
+                self.assertTrue(shared.Entry(self.store, key).read())
+        self.assertEqual(self.run_gc()["gc_action"], "scanned")
+
+    def test_group_growth_preserves_exact_reuse_and_warm_slots(self):
+        for i in (1, 2):
+            self.publish(i).unlink()
+        result = self.run_gc(max_entries=2)
+        self.assertEqual(result["indexed"], [shared.key_for({"n": 0})])
+        for i in range(3):
+            with self.store.claim({"n": i}) as entry:
+                self.assertIsNotNone(entry.lookup_exact())
+        self.assertEqual((self.root / "0/bin/worker").stat().st_nlink, 2)
+
+    def test_legacy_and_manual_limits_do_not_enable_exclusive_budget(self):
+        for i in range(1, 5):
+            self.publish(i).unlink()
+        with patch.object(shared, "EXCLUSIVE_BUDGET", 0):
+            legacy = shared.Store(self.root, reference_index=False)
+            self.assertFalse(legacy.collect(automatic=True, bounded=True)["evicted"])
+            self.assertFalse(self.store.collect(bounded=True)["evicted"])
 
     def test_only_one_inventory_for_a_wave_of_processes(self):
         ctx = mp.get_context("fork")

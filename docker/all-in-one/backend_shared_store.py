@@ -204,6 +204,9 @@ def _seal_artifact(path, record):
 # just because a metadata comparison exceeded its admission budget.
 GC_RECHECK_SECONDS = 2.0
 GC_BATCH = 2
+# Only autonomous reference-aware workers charge unshared payload blocks.
+EXCLUSIVE_BUDGET = 16 * 1024**3
+WARM_PUBLISHERS = 2
 MAX_REFERENCES = 16
 MAX_REFERENCE_BYTES = 64 * 1024**3
 
@@ -484,6 +487,8 @@ class _GcEvent:
         self.fd = fd
         self.preview = preview
         self.policy = (entries, size, store.reference_index, preview)
+        if store.reference_index:
+            self.policy += (EXCLUSIVE_BUDGET, WARM_PUBLISHERS)
         self.name = f"user.fullmag.gc-v1-{int(store.reference_index)}-{int(preview)}"
         self.links = os.fstat(fd).st_mtime_ns
         self.pressure = _gc_pressure(self.root)
@@ -610,6 +615,7 @@ class Store:
             releases = []
             reference_bytes = 0
             reference_count = 0
+            exclusive = {}
             sources = [self.root / "artifacts"]
             if bounded and self.reference_index and (not preview or index in before):
                 sources.append(index)
@@ -630,10 +636,32 @@ class Store:
                         reference_count += 1
                         reference_bytes += size
                     else:
+                        # Never select mixed-link or legacy entries for the extra
+                        # physical limit. Existing global limits remain independent.
+                        if (leader is not None and self.reference_index and free and _publisher(manifest)
+                                and all(before[path / _relative(r["path"])][5] == 1
+                                        for r in manifest["receipt"]["artifacts"])):
+                            exclusive[path.name] = free
                         entries.append((free == 0, before[path][7], path.name, item, size,
                                         pinned and _publisher(manifest)))
             initial_bytes = total = sum(row[4] for row in entries)
             entries.sort(key=lambda row: row[:3])
+            # Select by publication time, with a deterministic key tie-breaker.
+            # Do not charge a linked current or rollback to the warm cache.
+            remaining = sum(exclusive.values())
+            cold = set()
+            for _, _, key, *_ in entries:
+                if remaining <= EXCLUSIVE_BUDGET or len(exclusive) - len(cold) <= WARM_PUBLISHERS:
+                    break
+                if key in exclusive:
+                    remaining -= exclusive[key]
+                    cold.add(key)
+            # Under the normal logical limits, move fully linked publishers
+            # to the exact lookup index before sacrificing the last hot keys.
+            exclusive_bytes = sum(exclusive.values())
+            if exclusive and max_entries >= WARM_PUBLISHERS:
+                newest = [row[2] for row in entries if row[2] in exclusive][-WARM_PUBLISHERS:]
+                entries.sort(key=lambda row: (row[2] not in cold, row[2] in newest))
             evictions = []
             indexed = []
             pending = False
@@ -643,9 +671,9 @@ class Store:
                 for item in releases:
                     if item.read() is None:
                         raise StoreBusy("package reference disappeared")
-            for n, (_, _, key, item, size, pinned) in enumerate(entries):
-                if len(entries) - n <= max_entries and total <= max_bytes:
-                    break
+            for _, _, key, item, size, pinned in entries:
+                if key not in cold and len(entries) - len(evictions) <= max_entries and total <= max_bytes:
+                    continue
                 if bounded and len(releases) + len(evictions) >= GC_BATCH:
                     pending = True
                     break
@@ -664,6 +692,7 @@ class Store:
                     retired = self.root / "staging" / ("evicted-" + key + "-" + uuid.uuid4().hex)
                 evictions.append((item.path, retired))
                 total -= size
+                exclusive_bytes -= exclusive.get(key, 0)
 
             detached = [(item.path, self.root / "staging" / ("evicted-" + item.key + "-" + uuid.uuid4().hex))
                         for item in releases]
@@ -689,9 +718,13 @@ class Store:
                         "released_references": [], "cache_logical_bytes": initial_bytes,
                         **({"gc_action": "scanned", "gc_recorded": event.finish()} if event else {}),
                         "staging_retained": sorted(p.name for p in (self.root / "staging").iterdir()),
+                        **({"exclusive_payload_bytes": sum(exclusive.values())}
+                           if leader is not None and self.reference_index else {}),
                         "preview": {"evictions": [p.name for p, _ in evictions],
                                     "index": indexed, "releases": [item.key for item in releases],
-                                    "remaining_bytes": total, "more": pending}}
+                                    "remaining_bytes": total, "more": pending,
+                                    **({"remaining_exclusive_bytes": exclusive_bytes}
+                                       if leader is not None and self.reference_index else {})}}
             # A ready candidate may be a hardlink to the cache payload.
             # Legacy publishers compare ctime during recovery, so keep EX
             # through the final unlink, not just the namespace detach.
@@ -716,6 +749,8 @@ class Store:
         return {"schema": SCHEMA, **({"gc_action": "scanned", "gc_recorded": recorded} if event else {}),
                 "evicted": [path.name for path, _ in evictions],
                 "cache_logical_bytes": total, "staging_retained": retained,
+                **({"exclusive_payload_bytes": exclusive_bytes}
+                   if leader is not None and self.reference_index else {}),
                 "indexed": indexed, "released_references": [item.key for item in releases],
                 **({"state": "deferred-busy", "reason": "verification batch exhausted"} if pending else {})}
 

@@ -183,7 +183,23 @@ odzyskanego po zmianie nazwy lub usunięciu jednego linku może wynosić zero.
 
 ### Dodatkowy indeks odwołań do pakietów
 
-**Nowa grupa domyślnie używa tylko `artifacts` do wyszukiwania pakietów.**
+Nowa grupa rootless Podmana domyślnie używa dodatkowego indeksu. Zachowana
+konfiguracja istniejącej grupy nadal ma pierwszeństwo. W trybie z indeksem
+automatyczny GC nakłada dodatkowy miękki budżet 16 GiB na odtwarzalne
+pakiety producentów w `artifacts`, których każdy plik payload ma jedno
+dowiązanie. Liczy przydzielone bloki, bez manifestów i katalogów. Pole
+`exclusive_payload_bytes` mierzy ten koszt po operacji, w podglądzie przed
+operacją. `preview.remaining_exclusive_bytes` prognozuje wynik jednej partii.
+GC weryfikuje najwyżej dwa wpisy w partii i ponawia odroczoną pracę.
+Kolejność wyznacza czas modyfikacji katalogu publikacji, a przy remisie klucz.
+Budżet fizyczny pozostawia dwa najnowsze wpisy. Nadal obowiązują nadrzędne
+limity logiczne. Przy ich przekroczeniu preferowane jest przeniesienie dowodu
+powiązanego pakietu do indeksu przed utratą dwóch ostatnich wolnych wpisów.
+Usunięty wpis może wymagać ponownego zbudowania przy powrocie do starego
+commita. Zmiana budżetu unieważnia znacznik poprzedniego skanu.
+
+Nowa grupa Docker oraz grupa z jawnym `FULLMAG_DEV_PACKAGE_REFERENCES=0`
+domyślnie używa tylko `artifacts` do wyszukiwania pakietów.
 Jej worker zachowuje limit 8 wpisów i 64 GiB oraz nie dodaje ani nie wycofuje
 wpisów z `maintenance-v1/references`. Zmiana trybu jednej grupy nie usuwa
 wcześniejszych dowodów. Odzyskanie przerwanej operacji może odczytać istniejący

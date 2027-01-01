@@ -70,6 +70,14 @@ class NativeContractIntegrationTests(unittest.TestCase):
             with self.assertRaises(volume.BuildControlError):
                 volume._recovery_cache_inputs(args, document)
 
+    def test_fresh_podman_defaults_to_references_without_migrating_retained_groups(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(volume, "container_engine", return_value="podman"):
+            self.assertTrue(volume.package_references(None))
+            self.assertFalse(volume.package_references(False))
+            self.assertTrue(volume.package_references(True))
+            os.environ[volume.PACKAGE_REFERENCES_ENV] = "0"
+            self.assertFalse(volume.package_references(None))
+
     def test_reference_index_is_opt_in_independently_of_preview(self):
         name = "FULLMAG_DEV_PACKAGE_REFERENCES"
         service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
