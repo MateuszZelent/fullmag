@@ -93,7 +93,7 @@ export interface MeshGeometryDiagnostics {
   resolution: number | null;
   curve: CadSampleEstimate | null;
   surface: CadSampleEstimate | null;
-  domains: Array<{ marker: number; count: number }>;
+  domains: Array<{ marker: number; count: number; volumeM3: number | null }>;
 }
 
 function positive(value: unknown): number | null {
@@ -119,7 +119,7 @@ function sampledCad(value: unknown, resolution: number | null): CadSampleEstimat
   return { samples, maximum, upperEstimate };
 }
 
-function domainCounts(stats: Record<string, unknown>): MeshGeometryDiagnostics["domains"] {
+function domainCounts(stats: Record<string, unknown>, order: 1 | 2): MeshGeometryDiagnostics["domains"] {
   const total = count(asRecord(stats.global)?.element_count);
   if (!total || !Array.isArray(stats.scopes)) return [];
   const domains: MeshGeometryDiagnostics["domains"] = [];
@@ -133,7 +133,14 @@ function domainCounts(stats: Record<string, unknown>): MeshGeometryDiagnostics["
     if (marker === null || !Number.isSafeInteger(marker) || marker < 0 || marker > 0xffffffff ||
         markers.has(marker) || !cells) return [];
     markers.add(marker);
-    domains.push({ marker, count: cells });
+    const volume = asRecord(scope.volume);
+    const definition = order === 2
+      ? "quadratic_tet10_jacobian_integral"
+      : "absolute_canonical_tetrahedral_decomposition";
+    const volumeM3 = volume?.unit === "m^3" && volume.definition === definition
+      ? positive(volume.total)
+      : null;
+    domains.push({ marker, count: cells, volumeM3 });
     sum += cells;
   }
   return sum === total ? domains : [];
@@ -158,7 +165,7 @@ export function normalizeMeshGeometryDiagnostics(
     minRelativeDetJ: positive(report.min_relative_det_j),
     curve: sampledCad(report.curve, resolution),
     surface: sampledCad(report.surface, resolution),
-    domains: domainCounts(stats),
+    domains: domainCounts(stats, order),
   };
 }
 

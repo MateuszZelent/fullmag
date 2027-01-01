@@ -343,6 +343,16 @@ interpolation of the magnetization and requires double precision on the FEM CPU 
 For **Geometry auto**, check `mesh_provenance.resolved_geometry_order`
 in the mesh history after the build.
 
+To check the nickel volume, choose **Mesh → Quality → Open quality gates**.
+Expand **Geometry mapping → Cells and volume by domain**. In this example,
+**Domain 1** is nickel. **Air** includes the hollow cores and the surrounding air.
+Compare the same domain across builds. Splitting elements on the existing
+quadratic mapping can increase the cell count while preserving its volume.
+For quadratic geometry the panel uses the integral of the Tet10 Jacobian.
+**Volume unavailable** means the report lacks a valid total in cubic metres
+with the matching geometry definition. The panel never substitutes the
+volume of a straight tetrahedron for a curved one.
+
 Every run starts from CAD. No earlier result file is required.
 The script uses `body.mesh.woodpile_shell(...)` on a single magnetic
 object with a manual airbox. Set the size limits on the body and

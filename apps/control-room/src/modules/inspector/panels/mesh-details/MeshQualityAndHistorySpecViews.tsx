@@ -372,6 +372,14 @@ export function QualityGatesSpecView({
   );
 }
 
+function formatDomainVolume(volumeM3: number | null): string {
+  if (volumeM3 == null) return "Volume unavailable";
+  const cubicMicrons = volumeM3 * 1e18;
+  return cubicMicrons >= 1e-3 && cubicMicrons < 1e7
+    ? `${cubicMicrons.toPrecision(7)} µm³`
+    : `${volumeM3.toExponential(6)} m³`;
+}
+
 export function MeshGeometryDiagnosticsView({
   geometry,
 }: {
@@ -408,12 +416,15 @@ export function MeshGeometryDiagnosticsView({
       ) : <small>No CAD samples recorded.</small>}
       {geometry.domains.length > 0 && (
         <details>
-          <summary>Cells by domain · {formatCountClean(geometry.domains.length)}</summary>
+          <summary>Cells and volume by domain · {formatCountClean(geometry.domains.length)}</summary>
           <dl className="grid min-w-0 grid-cols-2 gap-1">
-            {geometry.domains.map(({ marker, count }) => (
+            {geometry.domains.map(({ marker, count, volumeM3 }) => (
               <div className="contents" key={marker}>
                 <dt>{marker === 0 ? "Air" : `Domain ${marker}`}</dt>
-                <dd className="text-right tabular-nums">{formatCountClean(count)}</dd>
+                <dd className="min-w-0 text-right tabular-nums">
+                  <div>{formatCountClean(count)} cells</div>
+                  <div>{formatDomainVolume(volumeM3)}</div>
+                </dd>
               </div>
             ))}
           </dl>

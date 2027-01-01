@@ -305,7 +305,12 @@ vi.mock(
               min_det_j_m3: 1.2e-29, min_relative_det_j: 0.41, resolution_m: 1e-14,
               surface: { samples: 40, maximum_m: 1.1e-10, upper_estimate_m: 1.1001e-10 },
             },
-            scopes: [{ marker: 0, element_count: 19 }, { marker: 7, element_count: 81 }],
+            scopes: [
+              { marker: 0, element_count: 19 },
+              { marker: 7, element_count: 81, volume: {
+                unit: "m^3", definition: "quadratic_tet10_jacobian_integral", total: 4.804338e-18,
+              } },
+            ],
             global: {
               edge_length: { max: 8e-9, mean: 3.42e-9, min: 1.5e-9, std: 1.1e-9 },
               element_count: 100,
@@ -546,6 +551,16 @@ import {
 
 describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tree", () => {
   let harness: MountedWave5TestDom;
+
+  function expectDomainVolumes() {
+    const row = (label: string) => findElement(harness.container,
+      (el) => el.tagName === "DT" && el.textContent === label,
+    )?.parentElement?.textContent;
+    expect(row("Air")).toContain("19 cells");
+    expect(row("Air")).toContain("Volume unavailable");
+    expect(row("Domain 7")).toContain("81 cells");
+    expect(row("Domain 7")).toContain("4.804338 µm³");
+  }
 
   beforeEach(() => {
     resetPersistedInspectorModeTabs();
@@ -1558,6 +1573,7 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(harness.container.textContent).toContain("shared-domain-v2");
     expect(harness.container.textContent).toContain("Geometry order 2");
     expect(harness.container.textContent).toContain("Domain 7");
+    expectDomainVolumes();
     expect(harness.container.textContent).toContain("18,400");
     expect(harness.container.textContent).toContain("960");
   });
@@ -1754,6 +1770,7 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(harness.container.textContent).toContain("Shell thickness remains unverified");
     expect(harness.container.textContent).toContain("Air");
     expect(harness.container.textContent).toContain("Domain 7");
+    expectDomainVolumes();
 
     const failedGates = findElements(
       harness.container,

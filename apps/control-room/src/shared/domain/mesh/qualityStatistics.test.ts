@@ -263,6 +263,25 @@ describe("geometry statistics for the published mesh", () => {
     expect(normalizeMeshGeometryDiagnostics({}, "g1")).toBeNull();
   });
 
+  it("keeps integrated domain volumes with the original geometry and history only", () => {
+    const volume = { unit: "m^3", definition: "quadratic_tet10_jacobian_integral", total: 4.804338e-18 };
+    const withVolume = (v: unknown, order = 2) => ({
+      ...stats, geometry_diagnostics: { ...diagnostics, resolved_order: order },
+      scopes: [stats.scopes[0], { ...stats.scopes[1], volume: v }, stats.scopes[2]],
+    });
+    const data = withVolume(volume);
+    const geometry = normalizeMeshGeometryDiagnostics(data, "g1");
+    expect(geometry?.domains[1]?.volumeM3).toBe(volume.total);
+    expect(geometry?.domains[0]?.volumeM3).toBeNull();
+    expect(normalizeMeshBuildHistory([{ mesh_generation_id: "g1", mesh_statistics: data }])[0]?.geometry).toEqual(geometry);
+    const flat = { ...volume, definition: "absolute_canonical_tetrahedral_decomposition" };
+    expect(normalizeMeshGeometryDiagnostics(withVolume(flat, 1), "g1")?.domains[1]?.volumeM3).toBe(volume.total);
+    for (const bad of [flat, undefined, { ...volume, unit: "nm^3" }, { total: 5 },
+      ...[0, -1, NaN, Infinity, "3"].map(total => ({ ...volume, total }))]) {
+      expect(normalizeMeshGeometryDiagnostics(withVolume(bad), "g1")?.domains[1]?.volumeM3).toBeNull();
+    }
+  });
+
   it("avoids inferring missing samples or accepting inconsistent counts and bounds", () => {
     const missing = { ...stats, scopes: stats.scopes.slice(0, 1) };
     expect(normalizeMeshGeometryDiagnostics(missing, "g1")?.domains).toEqual([]);
