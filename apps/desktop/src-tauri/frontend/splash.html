@@ -10,34 +10,38 @@
       :root {
         color-scheme: light dark;
         --splash-solid-bg: #0d0d16;
-        --splash-surface: rgb(16 18 32 / 0.94);
         --splash-surface-opaque: #121422;
+        --splash-backdrop-core: rgb(10 13 27 / 0.94);
+        --splash-backdrop-mid: rgb(14 18 36 / 0.88);
+        --splash-backdrop-outer: rgb(18 23 44 / 0.74);
+        --splash-top-sheen: rgb(186 218 255 / 0.10);
+        --splash-mist-fdm: rgb(56 189 248 / 0.22);
+        --splash-mist-fem: rgb(217 70 239 / 0.20);
+        --splash-mist-shadow: rgb(4 7 18 / 0.44);
         --splash-border: rgb(148 163 184 / 0.16);
         --splash-highlight: rgb(255 255 255 / 0.08);
-        --splash-text-primary: #e6ecff;
-        --splash-text-secondary: #a8b5d4;
-        --splash-text-muted: #8492b5;
-        --splash-pill-bg: rgb(255 255 255 / 0.05);
-        --splash-pill-border: rgb(205 214 244 / 0.12);
-        --splash-track: rgb(148 163 184 / 0.2);
-        --splash-grid-dot: rgb(137 180 250 / 0.14);
-        --splash-glow-fdm: rgb(56 189 248 / 0.16);
-        --splash-glow-fem: rgb(217 70 239 / 0.15);
-        --splash-glow-core: rgb(137 180 250 / 0.11);
-        --splash-guide-stroke: rgb(137 180 250 / 0.48);
-        --splash-error-bg: rgb(243 139 168 / 0.1);
-        --splash-error-border: rgb(243 139 168 / 0.34);
+        --splash-text-primary: #eef3ff;
+        --splash-text-secondary: #c2d0ea;
+        --splash-text-muted: #98a9cc;
+        --splash-pill-bg: rgb(255 255 255 / 0.07);
+        --splash-pill-border: rgb(205 214 244 / 0.15);
+        --splash-track: rgb(148 163 184 / 0.24);
+        --splash-progress-glow: drop-shadow(0 0 6px rgb(168 85 247 / 0.42));
+        --splash-grid-dot: rgb(137 180 250 / 0.15);
+        --splash-glow-fdm: rgb(56 189 248 / 0.22);
+        --splash-glow-fem: rgb(217 70 239 / 0.20);
+        --splash-glow-core: rgb(137 180 250 / 0.13);
+        --splash-guide-stroke: rgb(137 180 250 / 0.50);
+        --splash-error-bg: rgb(20 17 34 / 0.84);
+        --splash-error-tint: rgb(243 139 168 / 0.12);
+        --splash-error-border: rgb(243 139 168 / 0.36);
         --splash-error-text: #f592ad;
-        --splash-btn-bg: rgb(255 255 255 / 0.06);
-        --splash-btn-border: rgb(205 214 244 / 0.2);
-        --splash-btn-hover: rgb(255 255 255 / 0.12);
+        --splash-btn-bg: rgb(255 255 255 / 0.07);
+        --splash-btn-border: rgb(205 214 244 / 0.22);
+        --splash-btn-hover: rgb(255 255 255 / 0.14);
         --splash-btn-primary-bg: #89b4fa;
         --splash-btn-primary-fg: #11111b;
         --splash-focus: #89b4fa;
-        --splash-shadow:
-          0 2px 6px rgb(4 6 14 / 0.35),
-          0 10px 22px rgb(4 6 14 / 0.42),
-          0 18px 24px -10px rgb(4 6 14 / 0.5);
         --splash-ease-soft: cubic-bezier(0.3, 0.7, 0.2, 1);
         --splash-spring: linear(
           0, 0.014 1.5%, 0.058 3.2%, 0.228 6.8%, 0.946 18%, 1.045 25%,
@@ -50,40 +54,47 @@
       @media (prefers-color-scheme: light) {
         :root {
           --splash-solid-bg: #e9ecf3;
-          --splash-surface: rgb(246 247 251 / 0.96);
           --splash-surface-opaque: #f5f6fa;
+          --splash-backdrop-core: rgb(250 251 255 / 0.95);
+          --splash-backdrop-mid: rgb(242 246 254 / 0.90);
+          --splash-backdrop-outer: rgb(232 238 252 / 0.76);
+          --splash-top-sheen: rgb(255 255 255 / 0.76);
+          --splash-mist-fdm: rgb(14 165 233 / 0.17);
+          --splash-mist-fem: rgb(192 38 211 / 0.15);
+          --splash-mist-shadow: rgb(30 41 82 / 0.16);
           --splash-border: rgb(76 79 105 / 0.18);
           --splash-highlight: rgb(255 255 255 / 0.94);
-          --splash-text-primary: #1e243d;
-          --splash-text-secondary: #4c4f69;
-          --splash-text-muted: #585c71;
-          --splash-pill-bg: rgb(76 79 105 / 0.06);
-          --splash-pill-border: rgb(76 79 105 / 0.14);
-          --splash-track: rgb(76 79 105 / 0.16);
-          --splash-grid-dot: rgb(30 102 245 / 0.12);
-          --splash-glow-fdm: rgb(14 165 233 / 0.14);
-          --splash-glow-fem: rgb(192 38 211 / 0.12);
-          --splash-glow-core: rgb(99 102 241 / 0.08);
-          --splash-guide-stroke: rgb(30 102 245 / 0.42);
-          --splash-error-bg: rgb(210 15 57 / 0.08);
+          --splash-text-primary: #141b33;
+          --splash-text-secondary: #373f5c;
+          --splash-text-muted: #505875;
+          --splash-pill-bg: rgb(255 255 255 / 0.68);
+          --splash-pill-border: rgb(76 79 105 / 0.16);
+          --splash-track: rgb(76 79 105 / 0.18);
+          --splash-progress-glow: drop-shadow(0 0 5px rgb(124 58 237 / 0.24));
+          --splash-grid-dot: rgb(30 102 245 / 0.13);
+          --splash-glow-fdm: rgb(14 165 233 / 0.18);
+          --splash-glow-fem: rgb(192 38 211 / 0.15);
+          --splash-glow-core: rgb(99 102 241 / 0.09);
+          --splash-guide-stroke: rgb(30 102 245 / 0.44);
+          --splash-error-bg: rgb(250 251 255 / 0.90);
+          --splash-error-tint: rgb(210 15 57 / 0.08);
           --splash-error-border: rgb(210 15 57 / 0.28);
           --splash-error-text: #b4082d;
-          --splash-btn-bg: rgb(76 79 105 / 0.06);
+          --splash-btn-bg: rgb(255 255 255 / 0.78);
           --splash-btn-border: rgb(76 79 105 / 0.24);
-          --splash-btn-hover: rgb(76 79 105 / 0.12);
+          --splash-btn-hover: rgb(76 79 105 / 0.10);
           --splash-btn-primary-bg: #1e66f5;
           --splash-btn-primary-fg: #ffffff;
           --splash-focus: #1e66f5;
-          --splash-shadow:
-            0 2px 6px rgb(30 36 61 / 0.12),
-            0 10px 20px rgb(30 36 61 / 0.16),
-            0 18px 24px -10px rgb(30 36 61 / 0.18);
         }
       }
 
       @media (prefers-reduced-transparency: reduce) {
         :root {
-          --splash-surface: var(--splash-surface-opaque);
+          --splash-backdrop-core: var(--splash-surface-opaque);
+          --splash-backdrop-mid: var(--splash-surface-opaque);
+          --splash-backdrop-outer: var(--splash-surface-opaque);
+          --splash-error-bg: var(--splash-surface-opaque);
         }
       }
 
@@ -109,7 +120,6 @@
       }
 
       body {
-        padding: 24px;
         display: grid;
         place-items: center;
       }
@@ -119,36 +129,147 @@
         background: var(--splash-solid-bg);
       }
 
-      html[data-opaque-window] body {
-        padding: 0;
-      }
-
+      /* Frameless floating splash canvas: generous feathered perimeter with ZERO hard outer frame */
       .fm-splash-card {
         position: relative;
         width: 100%;
         height: 100%;
         display: grid;
         grid-template-rows: auto minmax(0, 1fr) auto;
-        padding: 18px 24px 20px;
+        padding: 64px 76px 62px;
         gap: 6px;
-        border-radius: 24px;
-        border: 1px solid var(--splash-border);
-        background:
-          radial-gradient(ellipse 56% 62% at 28% 48%, var(--splash-glow-fdm), transparent 68%),
-          radial-gradient(ellipse 56% 62% at 72% 48%, var(--splash-glow-fem), transparent 68%),
-          radial-gradient(ellipse 46% 42% at 50% 50%, var(--splash-glow-core), transparent 70%),
-          var(--splash-surface);
-        box-shadow:
-          inset 0 1px 0 var(--splash-highlight),
-          var(--splash-shadow);
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none;
         contain: layout style paint;
         overflow: hidden;
         opacity: 1;
         scale: 1;
         transition-property: opacity, scale;
-        transition-duration: 220ms, 340ms;
+        transition-duration: 240ms, 360ms;
         transition-timing-function: ease-out, var(--splash-ease-soft);
         cursor: default;
+      }
+
+      /* Wide ambient atmospheric mist strictly bounded inside [2%..98%] so all 4 window edges stay alpha=0 */
+      .fm-splash-card::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: 0;
+        pointer-events: none;
+        background:
+          radial-gradient(ellipse 30% 38% at 34% 49%, var(--splash-mist-fdm) 0%, transparent 94%),
+          radial-gradient(ellipse 30% 38% at 66% 49%, var(--splash-mist-fem) 0%, transparent 94%),
+          radial-gradient(ellipse 46% 46% at 50% 51%, var(--splash-mist-shadow) 0%, transparent 94%);
+      }
+
+      /* Photoshop-style organically gradient-feathered floating backdrop (rich plateau under content -> 0% edges) */
+      .fm-splash-backdrop {
+        position: absolute;
+        inset: 0;
+        z-index: 0;
+        pointer-events: none;
+        background:
+          radial-gradient(ellipse 52% 26% at 50% 18%, var(--splash-top-sheen) 0%, transparent 74%),
+          radial-gradient(ellipse 44% 50% at 30% 50%, var(--splash-glow-fdm) 0%, transparent 72%),
+          radial-gradient(ellipse 44% 50% at 70% 50%, var(--splash-glow-fem) 0%, transparent 72%),
+          radial-gradient(ellipse 42% 38% at 50% 50%, var(--splash-glow-core) 0%, transparent 70%),
+          radial-gradient(
+            ellipse 76% 74% at 50% 50%,
+            var(--splash-backdrop-core) 0%,
+            var(--splash-backdrop-mid) 64%,
+            var(--splash-backdrop-outer) 100%
+          );
+        -webkit-mask-image:
+          linear-gradient(
+            90deg,
+            transparent 0%,
+            transparent 1.5%,
+            rgb(0 0 0 / 0.08) 4%,
+            rgb(0 0 0 / 0.36) 7%,
+            rgb(0 0 0 / 0.74) 9.5%,
+            rgb(0 0 0 / 0.94) 12%,
+            black 15.5%,
+            black 84.5%,
+            rgb(0 0 0 / 0.94) 88%,
+            rgb(0 0 0 / 0.74) 90.5%,
+            rgb(0 0 0 / 0.36) 93%,
+            rgb(0 0 0 / 0.08) 96%,
+            transparent 98.5%,
+            transparent 100%
+          ),
+          linear-gradient(
+            180deg,
+            transparent 0%,
+            transparent 2%,
+            rgb(0 0 0 / 0.08) 5%,
+            rgb(0 0 0 / 0.36) 8.5%,
+            rgb(0 0 0 / 0.74) 11.5%,
+            rgb(0 0 0 / 0.94) 14.5%,
+            black 18.5%,
+            black 81.5%,
+            rgb(0 0 0 / 0.94) 85.5%,
+            rgb(0 0 0 / 0.74) 88.5%,
+            rgb(0 0 0 / 0.36) 91.5%,
+            rgb(0 0 0 / 0.08) 95%,
+            transparent 98%,
+            transparent 100%
+          ),
+          radial-gradient(
+            ellipse 70% 72% at 50% 50%,
+            black 68%,
+            rgb(0 0 0 / 0.86) 80%,
+            rgb(0 0 0 / 0.36) 91%,
+            rgb(0 0 0 / 0.06) 96.5%,
+            transparent 100%
+          );
+        -webkit-mask-composite: source-in, source-in;
+        mask-image:
+          linear-gradient(
+            90deg,
+            transparent 0%,
+            transparent 1.5%,
+            rgb(0 0 0 / 0.08) 4%,
+            rgb(0 0 0 / 0.36) 7%,
+            rgb(0 0 0 / 0.74) 9.5%,
+            rgb(0 0 0 / 0.94) 12%,
+            black 15.5%,
+            black 84.5%,
+            rgb(0 0 0 / 0.94) 88%,
+            rgb(0 0 0 / 0.74) 90.5%,
+            rgb(0 0 0 / 0.36) 93%,
+            rgb(0 0 0 / 0.08) 96%,
+            transparent 98.5%,
+            transparent 100%
+          ),
+          linear-gradient(
+            180deg,
+            transparent 0%,
+            transparent 2%,
+            rgb(0 0 0 / 0.08) 5%,
+            rgb(0 0 0 / 0.36) 8.5%,
+            rgb(0 0 0 / 0.74) 11.5%,
+            rgb(0 0 0 / 0.94) 14.5%,
+            black 18.5%,
+            black 81.5%,
+            rgb(0 0 0 / 0.94) 85.5%,
+            rgb(0 0 0 / 0.74) 88.5%,
+            rgb(0 0 0 / 0.36) 91.5%,
+            rgb(0 0 0 / 0.08) 95%,
+            transparent 98%,
+            transparent 100%
+          ),
+          radial-gradient(
+            ellipse 70% 72% at 50% 50%,
+            black 68%,
+            rgb(0 0 0 / 0.86) 80%,
+            rgb(0 0 0 / 0.36) 91%,
+            rgb(0 0 0 / 0.06) 96.5%,
+            transparent 100%
+          );
+        mask-composite: intersect;
       }
 
       @supports (transition-timing-function: linear(0, 1)) {
@@ -199,13 +320,32 @@
         }
       }
 
+      /* Opaque fallback for non-composited Xvfb CI and WSLg X11 */
       html[data-opaque-window] .fm-splash-card {
+        padding: 18px 24px 20px;
+        border: 1px solid var(--splash-border);
         border-radius: 0;
+        background: var(--splash-surface-opaque);
         box-shadow: inset 0 1px 0 var(--splash-highlight);
+      }
+
+      html[data-opaque-window] .fm-splash-card::before {
+        display: none;
+      }
+
+      html[data-opaque-window] .fm-splash-backdrop {
+        background:
+          radial-gradient(ellipse 56% 62% at 28% 48%, var(--splash-glow-fdm), transparent 68%),
+          radial-gradient(ellipse 56% 62% at 72% 48%, var(--splash-glow-fem), transparent 68%),
+          radial-gradient(ellipse 46% 42% at 50% 50%, var(--splash-glow-core), transparent 70%),
+          var(--splash-surface-opaque);
+        -webkit-mask-image: none;
+        mask-image: none;
       }
 
       /* Top brand row */
       .fm-splash-header {
+        position: relative;
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -268,6 +408,7 @@
         min-height: 0;
         display: grid;
         place-items: center;
+        z-index: 2;
       }
 
       .fm-splash-stage {
@@ -409,13 +550,15 @@
       /* Error panel (replaces stage + progress when sidecar boot fails) */
       .fm-splash-error {
         width: 100%;
-        max-width: 500px;
+        max-width: 484px;
         display: grid;
         gap: 12px;
         padding: 16px 18px;
         border-radius: 16px;
         border: 1px solid var(--splash-error-border);
-        background: var(--splash-error-bg);
+        background:
+          linear-gradient(180deg, var(--splash-error-tint), transparent 100%),
+          var(--splash-error-bg);
         text-align: left;
         opacity: 1;
         translate: 0 0;
@@ -536,8 +679,9 @@
         display: none;
       }
 
-      /* Bottom status & progress strip (~48px) */
+      /* Bottom status & progress strip (~36px) */
       .fm-splash-footer {
+        position: relative;
         display: grid;
         gap: 8px;
         min-height: 36px;
@@ -556,6 +700,7 @@
         overflow: clip;
         container-type: inline-size;
         background: var(--splash-track);
+        filter: var(--splash-progress-glow);
         --progress-bar-indeterminate-size: 32%;
         --progress-bar-indeterminate-animation-duration: 1.4s;
       }
@@ -632,10 +777,15 @@
 
       @media (forced-colors: active) {
         .fm-splash-card {
+          padding: 18px 24px 20px;
           background: Canvas;
           color: CanvasText;
-          border-color: CanvasText;
+          border: 1px solid CanvasText;
           box-shadow: none;
+        }
+        .fm-splash-card::before,
+        .fm-splash-backdrop {
+          display: none;
         }
         .fm-splash-stage {
           background-image: none;
@@ -645,6 +795,7 @@
         }
         .fm-splash-progress {
           appearance: auto;
+          filter: none;
         }
         .fm-splash-btn {
           background: ButtonFace;
@@ -661,6 +812,7 @@
   </head>
   <body>
     <main class="fm-splash-card" data-splash-card data-act="build">
+      <div class="fm-splash-backdrop" aria-hidden="true"></div>
       <header class="fm-splash-header">
         <div class="fm-splash-brand">
           <picture class="fm-splash-brand__mark" aria-hidden="true">
@@ -732,9 +884,7 @@
             </svg>
             <h1 class="fm-splash-error__title" id="fm-splash-error-title">Couldn’t start Fullmag</h1>
           </div>
-          <p class="fm-splash-error__detail" data-splash-error-detail>
-            The local compute engine did not respond in time.
-          </p>
+          <p class="fm-splash-error__detail" data-splash-error-detail>The local compute engine did not respond in time.</p>
           <div class="fm-splash-error__actions">
             <button
               type="button"

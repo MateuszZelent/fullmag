@@ -69,6 +69,10 @@ describe("desktop Tauri splash brand sync and HTML/CSP contract", () => {
     expect(splashHtml).toContain('data-splash-action="retry"');
     expect(splashHtml).toContain('data-splash-action="open-log"');
     expect(splashHtml).toContain('data-splash-action="quit"');
+    // Feathered transparent backdrop must dissolve to transparent edges with no hard card border.
+    expect(splashHtml).toContain('class="fm-splash-backdrop"');
+    expect(splashHtml).toMatch(/\.fm-splash-card\s*\{[^}]*border:\s*0;[^}]*background:\s*transparent;/);
+    expect(splashHtml).toContain("mask-composite: intersect;");
     // .fm-splash-aura must fill the stage with bounded elliptical gradients (no clipped pill box).
     expect(splashHtml).toMatch(/\.fm-splash-aura\s*\{[^}]*inset:\s*0;[^}]*radial-gradient\(ellipse /);
     expect(splashHtml).not.toContain("::view-transition-");

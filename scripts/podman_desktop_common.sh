@@ -39,6 +39,112 @@ PODMAN_ENGINE_MODE=""
 PODMAN_ENGINE_URL=""
 PODMAN_CMD=()
 PODMAN_DESKTOP_ACTIVE_CTX_DIR=""
+PODMAN_DESKTOP_SOURCE_IDENTITY_ENV_ARGS=()
+
+# Resolve canonical source build identity on the host so `fullmag-build-info`
+# inside a read-only container (especially from a git worktree whose `.git`
+# pointer lies outside `/src-ro`) stamps a valid 40-hex commit and 64-hex
+# snapshot SHA-256 shared identically by `fullmag`, `fullmag-api`, and
+# `fullmag-ui`. Without this, `fullmag-ui` standalone sidecar attach rejects
+# `commit=unknown` with an API source/contract mismatch.
+podman_desktop_resolve_source_identity() {
+  local source_root="$1"
+  PODMAN_DESKTOP_SOURCE_IDENTITY_ENV_ARGS=()
+
+  if [[ -n "${FULLMAG_SOURCE_GIT_COMMIT:-}" || -n "${FULLMAG_SOURCE_WORKTREE_STATE:-}" || -n "${FULLMAG_SOURCE_SNAPSHOT_SHA256:-}" ]]; then
+    if [[ "${FULLMAG_SOURCE_GIT_COMMIT:-}" =~ ^[0-9a-f]{40}$ && \
+          ( "${FULLMAG_SOURCE_WORKTREE_STATE:-}" == "clean" || "${FULLMAG_SOURCE_WORKTREE_STATE:-}" == "dirty" ) && \
+          "${FULLMAG_SOURCE_SNAPSHOT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+      PODMAN_DESKTOP_SOURCE_IDENTITY_ENV_ARGS=(
+        -e "FULLMAG_SOURCE_GIT_COMMIT=${FULLMAG_SOURCE_GIT_COMMIT}"
+        -e "FULLMAG_SOURCE_WORKTREE_STATE=${FULLMAG_SOURCE_WORKTREE_STATE}"
+        -e "FULLMAG_SOURCE_SNAPSHOT_SHA256=${FULLMAG_SOURCE_SNAPSHOT_SHA256}"
+      )
+      return 0
+    fi
+    podman_desktop_die "FULLMAG_SOURCE_GIT_COMMIT (40 lowercase hex), FULLMAG_SOURCE_WORKTREE_STATE (clean|dirty), and FULLMAG_SOURCE_SNAPSHOT_SHA256 (64 lowercase hex) must be set together and valid."
+  fi
+
+  local parsed=""
+  parsed="$(python3 -B - "$source_root" <<'PY' 2>/dev/null || true
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+root = Path(sys.argv[1]).resolve()
+
+def emit(commit: str, state: str, sha: str) -> None:
+    if (
+        re.fullmatch(r"[0-9a-f]{40}", commit)
+        and state in ("clean", "dirty")
+        and re.fullmatch(r"[0-9a-f]{64}", sha)
+    ):
+        print(f"{commit}\t{state}\t{sha}")
+
+helper = root / "scripts" / "capture_source_snapshot_identity.py"
+if helper.is_file():
+    proc = subprocess.run(
+        [sys.executable, "-B", str(helper), "--repo-root", str(root), "--ignore-non-runtime-dirty"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            data = json.loads(proc.stdout)
+            commit = str(data.get("head_commit_full", "")).lower()
+            state = "dirty" if data.get("source_snapshot_dirty") else "clean"
+            sha = str(data.get("source_snapshot_sha256", "")).lower()
+            emit(commit, state, sha)
+            sys.exit(0)
+        except Exception:
+            pass
+
+head = subprocess.run(
+    ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+    capture_output=True,
+    text=True,
+)
+if head.returncode != 0:
+    sys.exit(0)
+commit = head.stdout.strip().lower()
+if not re.fullmatch(r"[0-9a-f]{40}", commit):
+    sys.exit(0)
+status = subprocess.run(
+    ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=normal"],
+    capture_output=True,
+    text=True,
+)
+state = "dirty" if status.returncode == 0 and status.stdout.strip() else "clean"
+diff = subprocess.run(
+    ["git", "-C", str(root), "diff", "HEAD"],
+    capture_output=True,
+)
+h = hashlib.sha256()
+h.update(commit.encode("ascii"))
+h.update(b"\0")
+h.update(state.encode("ascii"))
+h.update(b"\0")
+h.update((status.stdout or "").encode("utf-8", errors="replace"))
+h.update(b"\0")
+h.update(diff.stdout or b"")
+emit(commit, state, h.hexdigest())
+PY
+)"
+  if [[ -n "$parsed" ]]; then
+    local commit="" state="" snapshot=""
+    IFS=$'\t' read -r commit state snapshot <<< "$parsed"
+    if [[ "$commit" =~ ^[0-9a-f]{40}$ && ( "$state" == "clean" || "$state" == "dirty" ) && "$snapshot" =~ ^[0-9a-f]{64}$ ]]; then
+      PODMAN_DESKTOP_SOURCE_IDENTITY_ENV_ARGS=(
+        -e "FULLMAG_SOURCE_GIT_COMMIT=${commit}"
+        -e "FULLMAG_SOURCE_WORKTREE_STATE=${state}"
+        -e "FULLMAG_SOURCE_SNAPSHOT_SHA256=${snapshot}"
+      )
+    fi
+  fi
+}
 
 podman_desktop_cleanup_ctx() {
   if [[ -n "${PODMAN_DESKTOP_ACTIVE_CTX_DIR:-}" && -d "${PODMAN_DESKTOP_ACTIVE_CTX_DIR}" ]]; then

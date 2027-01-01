@@ -876,6 +876,10 @@ test-desktop-linux-podman *args:
 diag-desktop-linux-podman *args:
     @./scripts/test_desktop_linux_podman.sh --source-root "{{repo_root}}" --gui-diag "$@"
 
+[positional-arguments]
+run-desktop-linux-podman *args:
+    @./scripts/run_desktop_linux_podman.sh --source-root "{{repo_root}}" "$@"
+
 package-installer-linux-docker:
     ./scripts/build_installer_linux_container.sh
 

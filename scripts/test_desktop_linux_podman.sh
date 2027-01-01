@@ -358,6 +358,7 @@ EOF
 )"
 fi
 
+podman_desktop_resolve_source_identity "$SOURCE_ROOT"
 RUN_ARGS=(
   "${PODMAN_CMD[@]}" run --rm
   -v "${SOURCE_ROOT}:/src-ro:ro"
@@ -367,6 +368,9 @@ RUN_ARGS=(
   -e "CARGO_TARGET_DIR=${PODMAN_DESKTOP_CONTAINER_TARGET_DIR}"
   -e "RUSTUP_TOOLCHAIN=stable"
 )
+if [[ ${#PODMAN_DESKTOP_SOURCE_IDENTITY_ENV_ARGS[@]} -gt 0 ]]; then
+  RUN_ARGS+=("${PODMAN_DESKTOP_SOURCE_IDENTITY_ENV_ARGS[@]}")
+fi
 
 if [[ "$GUI_DIAG" == "1" ]]; then
   RUN_ARGS+=(

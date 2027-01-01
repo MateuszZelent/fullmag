@@ -202,6 +202,7 @@ scripts/verify_spin_transport_authoring_parameter_parity.py scripts/ci/run_fem_p
 scripts/ci/run_quadratic_response.py scripts/run_mtj_qualification.py
 scripts/fullmag_storage.py
 scripts/build_desktop_linux_podman.sh scripts/build_installer_linux_podman.sh
+scripts/run_desktop_linux_podman.sh
 scripts/test_desktop_linux_podman.sh scripts/podman_desktop_common.sh
 scripts/docker_claimed_runtime_checks.py scripts/docker_authoring_contract_checks.py
 scripts/docker_qa_target.py scripts/check_analyze_models.py

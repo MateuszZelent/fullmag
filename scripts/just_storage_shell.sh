@@ -15,7 +15,7 @@ fi
 
 podman_desktop_positional=0
 if [ "$#" -ge 2 ]; then
-  podman_desktop_body='^\./scripts/(build_desktop_linux_podman|test_desktop_linux_podman|build_installer_linux_podman)\.sh --source-root "[^"]+"( --gui-diag)? "\$@"$'
+  podman_desktop_body='^\./scripts/(build_desktop_linux_podman|test_desktop_linux_podman|build_installer_linux_podman|run_desktop_linux_podman)\.sh --source-root "[^"]+"( --gui-diag)? "\$@"$'
   if [[ "$1" =~ ${podman_desktop_body} ]]; then
     podman_desktop_positional=1
   else
@@ -100,7 +100,7 @@ fi
 # caches in dedicated Podman named volumes. Skip prepare-links --compat so
 # `<repo>/target` and `<repo>/.fullmag` symlinks are never created in the tree.
 if [ "${podman_desktop_positional}" -eq 1 ]; then
-  podman_desktop_pattern='^\./scripts/(build_desktop_linux_podman|test_desktop_linux_podman|build_installer_linux_podman)\.sh --source-root "([^"]+)"( --gui-diag)? "\$@"$'
+  podman_desktop_pattern='^\./scripts/(build_desktop_linux_podman|test_desktop_linux_podman|build_installer_linux_podman|run_desktop_linux_podman)\.sh --source-root "([^"]+)"( --gui-diag)? "\$@"$'
   if [[ ! "${recipe}" =~ ${podman_desktop_pattern} ]]; then
     echo "[fullmag just] invalid Podman desktop recipe" >&2
     exit 2

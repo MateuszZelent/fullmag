@@ -26,7 +26,7 @@ pub(crate) const SPLASH_WINDOW_LABEL: &str = "splash";
 pub(crate) const SPLASH_WINDOW_TITLE: &str = "Fullmag Startup";
 pub(crate) const STARTUP_STATE_EVENT: &str = "desktop-startup:state";
 
-pub(crate) const TRANSPARENT_SIZE: (f64, f64) = (640.0, 410.0);
+pub(crate) const TRANSPARENT_SIZE: (f64, f64) = (700.0, 460.0);
 pub(crate) const OPAQUE_SIZE: (f64, f64) = (592.0, 362.0);
 const SPLASH_SHOW_FALLBACK_MS: u64 = 250;
 const SPLASH_CLOSE_FALLBACK_MS: u64 = 450;
@@ -114,12 +114,17 @@ pub(crate) fn resolve_visual_config(
     transparent_override: Option<bool>,
     linux_composited: bool,
     is_wslg: bool,
+    linux_wayland: bool,
 ) -> SplashVisualConfig {
     let use_transparent = match transparent_override {
         Some(forced) => forced,
         None => match platform {
             HostPlatform::Windows => true,
-            HostPlatform::Linux => linux_composited && !is_wslg,
+            // Native Wayland on WSLg submits 32-bit ARGB8888 surfaces directly to
+            // Weston without XWayland's 32px XWM frame/shadow wrapper, whereas
+            // non-composited headless CI (Xvfb + Fluxbox) and WSLg X11 fall back
+            // to the opaque card unless explicitly overridden.
+            HostPlatform::Linux => linux_composited && (!is_wslg || linux_wayland),
             HostPlatform::Other => false,
         },
     };
@@ -149,6 +154,34 @@ fn is_linux_screen_composited() -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn is_linux_wayland_display() -> bool {
+    extern "C" {
+        fn gdk_display_get_default() -> *mut std::ffi::c_void;
+        fn g_type_name_from_instance(instance: *mut std::ffi::c_void) -> *const std::ffi::c_char;
+    }
+    // SAFETY: Tauri's GTK backend initializes GDK before `.setup()` runs.
+    // `gdk_display_get_default()` returns NULL if no display is available, and
+    // `g_type_name_from_instance` returns a static NUL-terminated type name for
+    // any valid GTypeInstance (such as `GdkWaylandDisplay` or `GdkX11Display`).
+    unsafe {
+        let display = gdk_display_get_default();
+        if display.is_null() {
+            return false;
+        }
+        let name = g_type_name_from_instance(display);
+        if name.is_null() {
+            return false;
+        }
+        std::ffi::CStr::from_ptr(name).to_str() == Ok("GdkWaylandDisplay")
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_linux_wayland_display() -> bool {
+    false
+}
+
 fn detect_is_wslg() -> bool {
     std::env::var_os("WSL_DISTRO_NAME").is_some() || Path::new("/mnt/wslg").exists()
 }
@@ -163,17 +196,17 @@ pub(crate) fn detect_visual_config() -> SplashVisualConfig {
     };
     let env_override = std::env::var("FULLMAG_SPLASH_TRANSPARENT").ok();
     let forced = parse_transparent_override(env_override.as_deref());
-    let linux_composited = if platform == HostPlatform::Linux && forced.is_none() {
-        is_linux_screen_composited()
-    } else {
-        false
-    };
-    let is_wslg = if platform == HostPlatform::Linux && forced.is_none() {
-        detect_is_wslg()
-    } else {
-        false
-    };
-    resolve_visual_config(platform, forced, linux_composited, is_wslg)
+    let (linux_composited, is_wslg, linux_wayland) =
+        if platform == HostPlatform::Linux && forced.is_none() {
+            (
+                is_linux_screen_composited(),
+                detect_is_wslg(),
+                is_linux_wayland_display(),
+            )
+        } else {
+            (false, false, false)
+        };
+    resolve_visual_config(platform, forced, linux_composited, is_wslg, linux_wayland)
 }
 
 pub(crate) fn preview_mode_enabled() -> bool {
@@ -985,36 +1018,51 @@ mod tests {
 
     #[test]
     fn visual_config_respects_platform_compositor_wslg_and_override() {
-        // Windows defaults to transparent floating card.
-        let win = resolve_visual_config(HostPlatform::Windows, None, false, false);
+        // Windows defaults to transparent floating splash.
+        let win = resolve_visual_config(HostPlatform::Windows, None, false, false, false);
         assert!(win.transparent && !win.opaque);
         assert_eq!((win.width, win.height), TRANSPARENT_SIZE);
         assert_eq!(win.background, Color(0, 0, 0, 0));
 
-        // Linux with compositor and without WSLg uses transparent floating card.
-        let linux_ok = resolve_visual_config(HostPlatform::Linux, None, true, false);
-        assert!(linux_ok.transparent && !linux_ok.opaque);
-        assert_eq!((linux_ok.width, linux_ok.height), TRANSPARENT_SIZE);
+        // Native Linux with compositor uses transparent floating splash (X11 or Wayland).
+        let linux_x11_ok = resolve_visual_config(HostPlatform::Linux, None, true, false, false);
+        assert!(linux_x11_ok.transparent && !linux_x11_ok.opaque);
+        assert_eq!((linux_x11_ok.width, linux_x11_ok.height), TRANSPARENT_SIZE);
+        let linux_wl_ok = resolve_visual_config(HostPlatform::Linux, None, true, false, true);
+        assert!(linux_wl_ok.transparent && !linux_wl_ok.opaque);
+        assert_eq!((linux_wl_ok.width, linux_wl_ok.height), TRANSPARENT_SIZE);
 
-        // Linux without compositor (e.g. Xvfb + Fluxbox) falls back to opaque card.
-        let linux_xvfb = resolve_visual_config(HostPlatform::Linux, None, false, false);
+        // Linux without compositor (e.g. Xvfb + Fluxbox headless CI) falls back to opaque card.
+        let linux_xvfb = resolve_visual_config(HostPlatform::Linux, None, false, false, false);
         assert!(!linux_xvfb.transparent && linux_xvfb.opaque);
         assert_eq!((linux_xvfb.width, linux_xvfb.height), OPAQUE_SIZE);
         assert_eq!(linux_xvfb.background, desktop_window::APP_DARK_BG);
 
-        // Linux under WSLg falls back to opaque card even if compositor reports true.
-        let linux_wslg = resolve_visual_config(HostPlatform::Linux, None, true, true);
-        assert!(!linux_wslg.transparent && linux_wslg.opaque);
-        assert_eq!((linux_wslg.width, linux_wslg.height), OPAQUE_SIZE);
+        // Linux under WSLg Wayland uses genuine per-pixel transparent floating splash.
+        let linux_wslg_wl = resolve_visual_config(HostPlatform::Linux, None, true, true, true);
+        assert!(linux_wslg_wl.transparent && !linux_wslg_wl.opaque);
+        assert_eq!((linux_wslg_wl.width, linux_wslg_wl.height), TRANSPARENT_SIZE);
+        assert_eq!(linux_wslg_wl.background, Color(0, 0, 0, 0));
+
+        // Linux under WSLg Wayland still requires a composited screen.
+        let linux_wslg_wl_uncomposited =
+            resolve_visual_config(HostPlatform::Linux, None, false, true, true);
+        assert!(!linux_wslg_wl_uncomposited.transparent && linux_wslg_wl_uncomposited.opaque);
+
+        // Linux under WSLg X11 falls back to opaque card to avoid XWayland XWM frame artifacts.
+        let linux_wslg_x11 = resolve_visual_config(HostPlatform::Linux, None, true, true, false);
+        assert!(!linux_wslg_x11.transparent && linux_wslg_x11.opaque);
+        assert_eq!((linux_wslg_x11.width, linux_wslg_x11.height), OPAQUE_SIZE);
 
         // Explicit FULLMAG_SPLASH_TRANSPARENT override wins over heuristics.
-        let forced_on = resolve_visual_config(HostPlatform::Linux, Some(true), false, true);
+        let forced_on = resolve_visual_config(HostPlatform::Linux, Some(true), false, true, false);
         assert!(forced_on.transparent && !forced_on.opaque);
-        let forced_off = resolve_visual_config(HostPlatform::Windows, Some(false), true, false);
+        let forced_off =
+            resolve_visual_config(HostPlatform::Windows, Some(false), true, false, true);
         assert!(!forced_off.transparent && forced_off.opaque);
 
         // Other OS falls back to safe opaque card by default.
-        let other = resolve_visual_config(HostPlatform::Other, None, true, false);
+        let other = resolve_visual_config(HostPlatform::Other, None, true, false, true);
         assert!(!other.transparent && other.opaque);
     }
 
