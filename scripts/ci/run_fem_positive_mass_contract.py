@@ -470,6 +470,7 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "tests::frequency_domain_driven_response_solver_option_abi_fields_and_flags_layout",
         )),
         (("fullmag-runner", "--features", "fem-gpu", "--lib"), (
+            "fem::relax::llg_overdamped::tests::recovery::adaptive_checkpoint_accepts_an_extended_event_step",
             "fem::relax::llg_overdamped::tests::recovery::pausing_after_acceptance_keeps_the_last_step",
             "time_events::tests::resumed_fixed_fem_events_keep_the_original_grid",
             "schedules::tests::a_resumed_fem_segment_starts_at_the_next_tick_of_the_original_grid",

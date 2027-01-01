@@ -55,6 +55,7 @@ struct ScriptOutputStorageLease {
     /// the lease, also when the run fails.
     unsaved: Option<UnsavedRunDirectory>,
     recovery: Option<crate::script_recovery::ScriptRecovery>,
+    recovery_initial: Option<LoadedInitialMagnetizationState>,
 }
 
 /// Working files of a run whose script saves nothing.
@@ -142,6 +143,7 @@ impl ScriptOutputStorageLease {
             lease: Some(lease),
             unsaved: None,
             recovery: None,
+            recovery_initial: None,
         }
     }
 
@@ -283,7 +285,7 @@ fn prepare_script_output_storage(
         OutputDataFormatIR::Hdf5 => "results",
     };
     let default_output_dir = script_path.with_extension(extension);
-    let (lease, recovery) = if continuing {
+    let (lease, recovery, recovery_initial) = if continuing {
         let mut resolved = config.clone();
         let policy = serde_json::to_value(&settings)?;
         for problem in std::iter::once(&mut resolved.ir)
@@ -313,7 +315,7 @@ fn prepare_script_output_storage(
         else {
             return Ok(None);
         };
-        (lease, Some(recovery))
+        (lease, Some(recovery), initial)
     } else {
         let lease = fullmag_runner::project_storage::ProjectStorageLease::prepare(
             &settings,
@@ -322,11 +324,12 @@ fn prepare_script_output_storage(
             run_id,
         )
         .map_err(|error| anyhow!("failed to prepare project output storage: {error}"))?;
-        (lease, None)
+        (lease, None, None)
     };
     let mut storage_lease = ScriptOutputStorageLease::new(lease);
     storage_lease.unsaved = unsaved;
     storage_lease.recovery = recovery;
+    storage_lease.recovery_initial = recovery_initial;
     let resolved = serde_json::to_value(storage_lease.resolved())?;
     let settings_value = serde_json::to_value(&settings)?;
     let source_dir = script_dir.canonicalize()?.to_string_lossy().into_owned();
@@ -11193,7 +11196,12 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 if stages.is_empty() {
                     bail!("script did not produce any executable stages");
                 }
-                let initial_magnetization_override = initial_magnetization_state_override(&args)?;
+                // Use exactly the values hashed by the continuation request.
+                let initial_magnetization_override = if storage_lease.recovery.is_some() {
+                    storage_lease.recovery_initial.take()
+                } else {
+                    initial_magnetization_state_override(&args)?
+                };
                 apply_initial_magnetization_state_override(
                     &mut stages[0].ir,
                     initial_magnetization_override.as_ref(),

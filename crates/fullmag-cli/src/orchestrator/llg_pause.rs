@@ -164,7 +164,6 @@ impl PausedFixedFem {
             || fem.mechanics.is_some()
             || fem.magnetoelastic.is_some()
             || requires_live_state(stage, plan)
-            || has_time_dependent_fem_input(fem)
         {
             return None;
         }
@@ -201,6 +200,7 @@ pub(super) fn requires_live_state(stage: &ResolvedScriptStage, plan: &ExecutionP
     }
     let (temperature, adaptive) = match &plan.backend_plan {
         BackendPlanIR::Fdm(p) => (p.temperature, p.adaptive_timestep.is_some()),
+        BackendPlanIR::Fem(p) if has_time_dependent_fem_input(p) => return true,
         BackendPlanIR::Fem(p) => (p.temperature, p.adaptive_timestep.is_some()),
         _ => return false,
     };
@@ -315,6 +315,8 @@ mod tests {
             };
             change(fem);
             assert!(PausedFixedFem::supported_plan(&stage, &plan).is_none());
+            assert!(PausedLlg::pause_state(&stage, &plan, false).1.is_some());
+            assert!(PausedLlg::pause_state(&stage, &plan, true).0.is_some());
         };
         refused(|fem| fem.oersted_time_dep_kind = 1);
         refused(|fem| {
