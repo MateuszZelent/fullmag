@@ -1488,7 +1488,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
   );
   const discretizationKind = sessionDiscretization?.toUpperCase() ?? null;
   const meshQualityLegend = sceneProps.meshQualityOverlayVisible && sceneProps.topologyModel?.quadraticGeometry
-    ? "Quality map unavailable · no Tet10 Jacobian data"
+    ? "No per-cell Tet10 Jacobian map"
     : resolveViewport3DMeshQualityLegend(
         sceneProps.meshQualityOverlayVisible,
         meshQualityMetric,

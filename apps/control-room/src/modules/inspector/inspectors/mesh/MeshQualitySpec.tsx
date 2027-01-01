@@ -509,7 +509,7 @@ export function MeshQualityInspectorSpecPanel({
           ? [{
               id: "tet10-value-unavailable",
               text: quadraticNotice,
-              title: hasFailure ? "Corner mesh checks failed" : "Curved cell quality unavailable",
+              title: hasFailure ? "Corner mesh checks failed" : "Per-cell Jacobian map unavailable",
               tone: hasFailure ? "err" : "info",
             }]
           : hasFailure
@@ -551,7 +551,7 @@ export function MeshQualityInspectorSpecPanel({
             },
           ],
           summary: () =>
-            quadraticNotice ? "No Tet10 bounds" : hasFailure
+            quadraticNotice ? "No per-cell map" : hasFailure
               ? `${mixedCertificate.familyGates.filter((g) => g.status === "failed").length + checks.filter((c) => c.status === "failed").length} failed`
               : "Quality gates",
           title: quadraticNotice ? "Tet10 Jacobian" : hasMixedTopology ? "Quality gates & Mixed-P1 certificate" : "Quality gates",

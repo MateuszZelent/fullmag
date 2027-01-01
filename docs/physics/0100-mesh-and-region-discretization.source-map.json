@@ -704,7 +704,9 @@
       "sources": [
         "occ-report-value",
         "occ-report-test",
-        "occ-report-ui"
+        "occ-report-ui",
+        "occ-domain-bounds",
+        "occ-domain-bounds-test"
       ]
     },
     {
@@ -2996,6 +2998,20 @@
       "symbol": "test_build_statistics_use_only_the_final_samples_and_final_domain_markers",
       "responsibility": "Kontrola po ponowieniu budowy",
       "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-domain-bounds",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py",
+      "symbol": "_relative_bounds_by_marker",
+      "responsibility": "Rozkład dolnej granicy po odjęciu marginesu w każdej domenie",
+      "backend": "Python / FEM"
+    },
+    {
+      "id": "occ-domain-bounds-test",
+      "path": "packages/fullmag-py/tests/test_quadratic_mesh_data.py",
+      "symbol": "test_relative_bounds_follow_the_final_markers_and_survive_reordering",
+      "responsibility": "Kontrola percentyli, zmiany markerów i permutacji elementów",
+      "backend": "Python / FEM"
     },
     {
       "id": "occ-report-ui",

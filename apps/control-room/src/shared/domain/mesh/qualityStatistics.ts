@@ -93,7 +93,12 @@ export interface MeshGeometryDiagnostics {
   resolution: number | null;
   curve: CadSampleEstimate | null;
   surface: CadSampleEstimate | null;
-  domains: Array<{ marker: number; count: number; volumeM3: number | null }>;
+  domains: Array<{
+    marker: number;
+    count: number;
+    volumeM3: number | null;
+    relativeDetJ: { min: number; p05: number; median: number } | null;
+  }>;
 }
 
 function positive(value: unknown): number | null {
@@ -140,10 +145,35 @@ function domainCounts(stats: Record<string, unknown>, order: 1 | 2): MeshGeometr
     const volumeM3 = volume?.unit === "m^3" && volume.definition === definition
       ? positive(volume.total)
       : null;
-    domains.push({ marker, count: cells, volumeM3 });
+    domains.push({ marker, count: cells, volumeM3, relativeDetJ: null });
     sum += cells;
   }
   return sum === total ? domains : [];
+}
+
+function withTet10Bounds(
+  domains: MeshGeometryDiagnostics["domains"], report: Record<string, unknown>,
+): MeshGeometryDiagnostics["domains"] {
+  const rows = asRecord(report.relative_det_j_by_marker);
+  const globalMin = positive(report.min_relative_det_j);
+  if (!rows || !globalMin || !positive(report.min_det_j_m3) ||
+      Object.keys(rows).length !== domains.length) return domains;
+
+  // Return the unmodified counts on any inconsistency. Partial sets would
+  // make a domain comparison look complete after reclassification.
+  const result: MeshGeometryDiagnostics["domains"] = [];
+  let minimum = Infinity;
+  for (const domain of domains) {
+    const row = asRecord(rows[String(domain.marker)]);
+    if (!row || row.element_count !== domain.count) return domains;
+    const min = positive(row.min);
+    const p05 = positive(row.p05);
+    const median = positive(row.median);
+    if (!min || !p05 || !median || min > p05 || p05 > median) return domains;
+    minimum = Math.min(minimum, min);
+    result.push({ ...domain, relativeDetJ: { min, p05, median } });
+  }
+  return minimum === globalMin ? result : domains;
 }
 
 /** The mesh generation owns both the diagnostics and the domain counts. */
@@ -156,6 +186,7 @@ export function normalizeMeshGeometryDiagnostics(
       report?.schema_version !== "mesh_geometry_diagnostics.v1") return null;
   const order = report.resolved_order;
   if (order !== 1 && order !== 2) return null;
+  const domains = domainCounts(stats, order);
   const rawResolution = asNumber(report.resolution_m);
   const resolution = order === 2 && rawResolution !== null && rawResolution >= 0
     ? rawResolution : null;
@@ -165,7 +196,7 @@ export function normalizeMeshGeometryDiagnostics(
     minRelativeDetJ: positive(report.min_relative_det_j),
     curve: sampledCad(report.curve, resolution),
     surface: sampledCad(report.surface, resolution),
-    domains: domainCounts(stats, order),
+    domains: order === 2 ? withTet10Bounds(domains, report) : domains,
   };
 }
 

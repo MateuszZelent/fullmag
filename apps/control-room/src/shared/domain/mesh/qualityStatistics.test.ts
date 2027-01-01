@@ -282,6 +282,25 @@ describe("geometry statistics for the published mesh", () => {
     }
   });
 
+  it("requires complete Tet10 bounds for exactly the current domains", () => {
+    const air = { element_count: 4, min: 0.41, p05: 0.53, median: 0.86 };
+    const ni = { element_count: 11, min: 0.6, p05: 0.72, median: 0.93 };
+    const sample = (rows: unknown, order = 2) => normalizeMeshGeometryDiagnostics({
+      ...stats, geometry_diagnostics: {
+        ...diagnostics, resolved_order: order, relative_det_j_by_marker: rows,
+      },
+    }, "g1")?.domains;
+    expect(sample({ 7: ni, 0: air })?.map(d => d.relativeDetJ?.p05)).toEqual([0.53, 0.72]);
+    for (const bad of [undefined, { 0: air }, { 0: air, 7: ni, 9: ni },
+      { 0: { ...air, min: 0.4 }, 7: ni },
+      ...[{ element_count: 9 }, { min: 0 }, { min: 0.75 }, { median: Infinity }, { p05: 0.94 }]
+        .map(change => ({ 0: air, 7: { ...ni, ...change } })),
+    ]) {
+      expect(sample(bad)?.map(d => d.relativeDetJ)).toEqual([null, null]);
+    }
+    expect(sample({ 7: ni, 0: air }, 1)?.map(d => d.relativeDetJ)).toEqual([null, null]);
+  });
+
   it("avoids inferring missing samples or accepting inconsistent counts and bounds", () => {
     const missing = { ...stats, scopes: stats.scopes.slice(0, 1) };
     expect(normalizeMeshGeometryDiagnostics(missing, "g1")?.domains).toEqual([]);
