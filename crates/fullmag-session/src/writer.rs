@@ -188,6 +188,18 @@ impl ReadTransaction {
         Ok(guard)
     }
 
+    /// Pin the final service snapshot without scheduling a writer release on Drop.
+    /// A shared lock excludes mutations through terminal publication and reply.
+    /// Even a same-host abandoned writer is insufficient proof of a clean drain.
+    pub fn acquire_for_drain(root: &Path) -> Result<Self> {
+        let guard = Self::acquire_validated(root)?;
+        let owner = read_owner_record(root)?.context("missing session writer at terminal drain")?;
+        if !owner.released {
+            bail!("session writer release is unconfirmed at terminal drain");
+        }
+        Ok(guard)
+    }
+
     /// Check the writer admission record without acquiring EX or publishing an owner.
     pub fn validate_writer_admission(&self) -> Result<()> {
         validate_existing_writer_admission(&self.root)
@@ -569,6 +581,38 @@ pub(crate) fn require_local_filesystem(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_observation_requires_released_writer_without_rewriting_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let writer = Writer::new(root.to_owned());
+        let mut active = writer.acquire().unwrap();
+        let blocked = ReadTransaction::acquire_for_drain(root).err().unwrap();
+        assert!(blocked.is::<StoreWriterBusy>());
+        let mut previous = read_owner_record(root).unwrap().unwrap();
+        assert!(active.finish().unwrap());
+        let path = root.join(OWNER_RECORD_PATH);
+        let before = fs::read(&path).unwrap();
+        let fence = ReadTransaction::acquire_for_drain(root).unwrap();
+        let observer = ReadTransaction::acquire(root).unwrap();
+        assert!(writer.acquire().err().unwrap().is::<StoreWriterBusy>());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(observer);
+        drop(fence);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        for host in [previous.host.clone(), "foreign-drain-host".to_string()] {
+            previous.host = host;
+            write_owner_record(root, &previous).unwrap();
+            let raw = fs::read(&path).unwrap();
+            let error = ReadTransaction::acquire_for_drain(root).err().unwrap();
+            assert!(!error.is::<StoreWriterBusy>());
+            assert_eq!(fs::read(&path).unwrap(), raw);
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(ReadTransaction::acquire_for_drain(root).is_err());
+        assert!(!path.exists());
+    }
 
     #[test]
     fn publication_barriers_for_writer_acquisition_and_release() {

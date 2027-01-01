@@ -920,15 +920,18 @@ async fn join_compute_node_sample(
 fn terminal_pool_transaction(
     store: &SessionStore,
     inventory: Option<Arc<HostInventoryOwner>>,
-) -> Result<fullmag_session::WriteTransaction> {
-    // All sampling futures have joined. Release the host ledger before taking the
-    // session writer so Drained and its reply cannot precede a later ledger write.
+) -> Result<fullmag_session::ReadTransaction> {
+    // All sampling futures have joined. Retire the ledger writer first.
+    // The terminal snapshot must exclude writers, but never start a new
+    // write whose release could be interrupted after the drain reply.
     if let Some(inventory) = inventory {
         Arc::try_unwrap(inventory)
             .map_err(|_| anyhow::anyhow!("compute-node sample still holds the host inventory owner"))?
             .release_for_drain()?;
     }
-    fullmag_runtime_control::retry_store_writer_busy(|| store.write_transaction())
+    fullmag_runtime_control::retry_store_writer_busy(|| {
+        fullmag_session::ReadTransaction::acquire_for_drain(store.root())
+    })
 }
 
 fn defer_control_result(
@@ -4896,7 +4899,15 @@ mod tests {
         let inventory = Arc::new(ledger.try_acquire_inventory_owner().unwrap().unwrap());
         // A sample retaining the lease must prevent terminal pool publication.
         assert!(terminal_pool_transaction(&store, Some(Arc::clone(&inventory))).is_err());
+        let session_owner = store.root().join("WRITER.owner.json");
+        let before = std::fs::read(&session_owner).unwrap();
         let terminal = terminal_pool_transaction(&store, Some(inventory)).unwrap();
+        // This is the exact interval in which the caller can see Drained.
+        // Even abrupt process exit here must leave no release to publish.
+        assert_eq!(std::fs::read(&session_owner).unwrap(), before);
+        let observer = store.read_transaction().unwrap();
+        assert!(store.write_transaction().is_err());
+        drop(observer);
         let read_owner = || std::fs::read(ledger_root.join("WRITER.owner.json")).unwrap();
         let released = read_owner();
         let header: serde_json::Value = serde_json::from_slice(&released).unwrap();
@@ -4905,6 +4916,7 @@ mod tests {
         lock.try_lock_shared().expect("the terminal fence left a host writer active");
         drop(lock);
         drop(terminal);
+        assert_eq!(std::fs::read(&session_owner).unwrap(), before);
         assert_eq!(read_owner(), released, "terminal cleanup reacquired the host writer");
         assert!(terminal_pool_transaction(&store, None).is_ok());
     }

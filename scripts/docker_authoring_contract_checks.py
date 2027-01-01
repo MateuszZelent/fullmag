@@ -724,6 +724,7 @@ def _relaxation_contracts_passed(output):
 
 STORAGE_TESTS = {
     'fullmag-session': (
+        'writer::tests::terminal_observation_requires_released_writer_without_rewriting_owner',
         'docker_desktop_storage::tests::development_receipt_allows_large_packages_but_still_bounds_reads',
         'docker_desktop_storage::fem_library_tests::loaded_executable_mapping_matches_its_open_file',
         'docker_desktop_storage::fem_library_tests::restore_crash_and_gc_during_hash_require_a_stable_final_read',
@@ -751,6 +752,8 @@ STORAGE_TESTS = {
         'accepts_gpu_cudss_auto_pbc_and_relaxed_equilibrium_while_rejecting_gpu_to_cpu_fallback',
     ),
     'fullmag-api': (
+        'entry::tests::terminal_pool_fence_requires_durable_host_inventory_release',
+        'entry::tests::terminal_pool_fence_rejects_missing_generation_and_membership_changes',
         'development_accepted_restore::terminal_observation::tests::'
         'private_input_rejects_unknown_and_incomplete_controls',
         'development_accepted_restore::terminal_observation::tests::'
@@ -1110,7 +1113,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
               for crate, target in (
                   ('fullmag-session', ('--lib',)),
                   ('fullmag-runner', ('--lib',)),
-                  ('fullmag-api', ('--bin', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker')),
+                  ('fullmag-api', ('--bin', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker',
+                                   '--bin', 'fullmag-runtime-service')),
               )),
         ),
         "accepted-runtime-ownership-contracts": tuple(

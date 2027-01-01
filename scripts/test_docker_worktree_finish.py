@@ -211,6 +211,26 @@ class WorktreeFinishTests(unittest.TestCase):
                 finish.finish({}, 'task', 'owner')
             create.assert_not_called()
 
+    def test_explicit_diagnostic_helper_keeps_original_receipt_and_source_pins(self):
+        image = 'sha256:' + 'b' * 64
+        old = 'sha256:' + 'a' * 64
+        receipt = dict(state='succeeded', image_id=old, compose_project='group', control_volume='control')
+        instance = SimpleNamespace(project='group', volume='control', image=image,
+                                   read=lambda *a, **k: receipt)
+        selected = Path(__file__).resolve().parents[1]
+        previous = finish.retirement_helper_binding(instance, selected)
+        self.assertEqual(previous['image_id'], old)
+        with patch.dict('os.environ', {'FULLMAG_CLOSE_DIAGNOSTIC_TERMINAL_SHA256': 'c' * 64}):
+            instance.diagnostic_helper_image = image
+            updated = finish.retirement_helper_binding(instance, selected)
+            self.assertEqual(updated, dict(previous, image_id=image, original_image_id=old))
+            with patch.dict(receipt, state='failed-confirmed'):
+                with self.assertRaises(control.BuildControlError):
+                    finish.retirement_helper_binding(instance, selected)
+            instance.diagnostic_helper_image = 'latest'
+            with self.assertRaises(control.BuildControlError):
+                finish.retirement_helper_binding(instance, selected)
+
     def test_explicit_local_helper_retires_source_only_without_compose(self):
         image = 'sha256:' + 'a' * 64
         identity = {'checkout_kind': 'worktree', 'source_root': '/legacy-source'}

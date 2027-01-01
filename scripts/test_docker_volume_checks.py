@@ -600,6 +600,10 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         required = authoring.STORAGE_TESTS
         fem = 'frequency_response::accepted_artifacts::output_publication_tests::publishes_auto_gpu_cudss_with_native_solver_provenance'
         fdm = 'accepted_study_worker::completion_receipt_tests::fdm_gpu_charge_receipt_reopens_without_magnetic_steps'
+        drain = 'entry::tests::terminal_pool_fence_requires_durable_host_inventory_release'
+        session = 'writer::tests::terminal_observation_requires_released_writer_without_rewriting_owner'
+        self.assertIn(drain, required['fullmag-api'])
+        self.assertIn(session, required['fullmag-session'])
         self.assertIn(fem, required['fullmag-runner'])
         self.assertIn(fdm, required['fullmag-api'])
         worker = 'worker_startup_gate::tests::runtime_children_reject_mixed_source_capsules'
@@ -611,7 +615,7 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         cpu = ('frequency_response::accepted_artifacts::output_publication_tests::'
                'open_cpu_labels_are_resolved_from_the_drive_without_replacing_phase')
         self.assertIn(cpu, required['fullmag-runner'])
-        for missing in (None, fem, fdm, worker, fields, cudss, cpu):
+        for missing in (None, fem, fdm, worker, fields, cudss, cpu, drain, session):
             with self.subTest(missing=missing):
                 results = [python] + [passed(*(n for n in required[crate] if n != missing))
                                       for crate in ('fullmag-session', 'fullmag-runner', 'fullmag-api')]
@@ -619,6 +623,8 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                 for command in receipt['commands'][1:]:
                     self.assertIn('--exact', command)
                     crate = command[command.index('-p') + 1]
+                    if crate == 'fullmag-api':
+                        self.assertIn('fullmag-runtime-service', command)
                     self.assertEqual(command[command.index('--exact') + 1:], list(required[crate]))
                 if missing:
                     self.assertIn('Required storage', receipt['error'])
