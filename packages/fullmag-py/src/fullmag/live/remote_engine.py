@@ -426,6 +426,8 @@ class MicroLabRemoteEngine:
     session_handle: Optional[str] = field(default=None, repr=False)
     cli_token: Optional[str] = field(default=None, repr=False)
     request_timeout_s: float = 30.0
+    # Optional, non-secret metadata for MicroLab activity logs.
+    client_context: Optional[Mapping[str, Any]] = field(default=None, repr=False)
 
     _transport: Optional[HttpTransport] = field(default=None, init=False, repr=False)
     _resolved_handle: Optional[str] = field(default=None, init=False, repr=False)

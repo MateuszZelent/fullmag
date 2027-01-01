@@ -322,6 +322,7 @@ fn restore(reference: &SavedRunRef, fs_policy: &PoolFsPolicy) -> Option<HybridRu
         inner.ended_at_ms = Some(unix_time_ms());
     }
     Some(HybridRunEntry {
+        client_instance_id: binding.client_instance_id,
         owner_id: reference.owner,
         username: String::new(),
         credentials: Mutex::new((String::new(), String::new())),
@@ -392,6 +393,7 @@ mod tests {
                 lanes: vec!["fdm:double".into()],
                 device: "cpu".into(),
                 sif_sha256: "a".repeat(64),
+            context_enabled: false,
             },
             run_id: id,
             previous: None,

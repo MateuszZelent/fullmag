@@ -331,6 +331,7 @@ mod tests {
             lanes: vec!["fdm:double".into()],
             device: "cpu".into(),
             sif_sha256: "a".repeat(64),
+            context_enabled: false,
         };
         let body = input_body(&pending, &binding).unwrap();
         assert_eq!(body["execution"]["device"], "auto");
@@ -347,6 +348,17 @@ async fn submit(
 ) -> Result<(), String> {
     if pending.receipt.is_some() {
         return Ok(());
+    }
+    if binding.context_enabled {
+        let mut context = json!({"client_instance_id":binding.client_instance_id,
+            "session_id":binding.session_id,"run_id":pending.input["run_id"],
+            "stage_id":pending.input["step_id"]});
+        if let Some(name) = pending.input["scene"]["scene"]["name"].as_str() {
+            context["model_name"] = json!(name);
+        }
+        super::super::super::queue::client_context::emit(
+            client.sessions, client.handle, binding.task_id, "run_requested", context,
+        ).await;
     }
     let path = format!("/{}/steps", binding.runner_id);
     let response = client

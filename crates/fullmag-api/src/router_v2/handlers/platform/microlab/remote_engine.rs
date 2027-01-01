@@ -1286,6 +1286,7 @@ struct EngineSubmission {
 }
 
 struct HybridRunEntry {
+    client_instance_id: Uuid,
     shared: Option<shared::Run>,
     policy: RemoteEnginePolicy,
     canonical_study: bool,
@@ -1303,6 +1304,27 @@ struct HybridRunEntry {
     resolved_stages: Vec<ResolvedHybridStage>,
     inner: Mutex<HybridRunInner>,
     notify: Notify,
+}
+
+impl HybridRunEntry {
+    fn client_context(&self, stage: &ResolvedHybridStage) -> serde_json::Value {
+        let mut context = serde_json::json!({
+            "client_instance_id": self.client_instance_id,
+            "client_version": env!("CARGO_PKG_VERSION"), "stage_id": stage.stage_id,
+        });
+        let scene = stage.mpi_scene.as_ref().map(|s| &s.value)
+            .or_else(|| stage.scene.as_ref().map(|s| &s.scene));
+        if let Some(name) = scene.and_then(|s| s["scene"]["name"].as_str()) {
+            context["model_name"] = serde_json::json!(name);
+        }
+        if let Some((session, _)) = &self.study_identity {
+            context["session_id"] = serde_json::json!(session);
+        }
+        if let Ok(inner) = self.inner.lock() {
+            context["run_id"] = serde_json::json!(inner.run_id);
+        }
+        context
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -2372,12 +2394,16 @@ impl HybridEngineCoordinator {
             })
             .collect();
         let now = unix_time_ms();
-        let shared = if policy.runner_id.is_some() {
+        let (shared, client_instance_id) = {
             let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-            Some(shared::Run::prepare(&guard, &policy, &req, user.id, &resolved_stages)?)
-        } else { None };
+            let shared = if policy.runner_id.is_some() {
+                Some(shared::Run::prepare(&guard, &policy, &req, user.id, &resolved_stages)?)
+            } else { None };
+            (shared, guard.shared.client_instance_id())
+        };
         let runner_id = policy.runner_id;
         let entry = Arc::new(HybridRunEntry {
+            client_instance_id,
             shared,
             canonical_study,
             study_identity: req

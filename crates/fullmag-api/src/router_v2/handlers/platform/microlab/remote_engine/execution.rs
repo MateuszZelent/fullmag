@@ -587,6 +587,12 @@ impl HybridEngineCoordinator {
         }
         self.probe_worker(grant, entry.policy.pcss_defaults.requested_device)
             .await?;
+        let handle = entry.credentials.lock().ok().map(|c| c.0.clone());
+        if let Some(handle) = &handle {
+            super::super::queue::client_context::emit(
+                &self.sessions, handle, attempt.task_id, "attached", entry.client_context(stage),
+            ).await;
+        }
         let mut worker = Worker {
             client: self.driver.worker_http_client()?.clone(),
             token: grant.token.clone(),
@@ -656,6 +662,11 @@ impl HybridEngineCoordinator {
             }
             let op = format!("solve/{}/{device}/{initial}", stage.script_sha256);
             // After a lost reply, reconcile the same attempt, never submit a new job.
+            if let Some(handle) = &handle {
+                super::super::queue::client_context::emit(
+                    &self.sessions, handle, attempt.task_id, "run_requested", entry.client_context(stage),
+                ).await;
+            }
             attempt.queued = true;
             let reply = Worker::json(worker.request(reqwest::Method::POST, &op)).await?;
             if reply["id"] != attempt.id {
@@ -1155,6 +1166,11 @@ impl HybridEngineCoordinator {
                 .cancel_worker(&fresh, entry.owner_id, task)
                 .await;
             self.sessions.invalidate_history_cache(entry.owner_id);
+            if cancelled.is_ok() {
+                super::super::queue::client_context::emit(
+                    &self.sessions, &handle, task, "detached", entry.client_context(stage),
+                ).await;
+            }
             if let Err(error) = cancelled {
                 let reason = result
                     .err()

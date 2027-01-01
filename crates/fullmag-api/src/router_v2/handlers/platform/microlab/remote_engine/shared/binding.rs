@@ -13,6 +13,10 @@ struct Detach {
     runner_id: Uuid,
     binding_id: Uuid,
     request_id: Uuid,
+    #[serde(default)]
+    context: Option<(u64, Uuid, String)>,
+    #[serde(default)]
+    context_enabled: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,7 +29,7 @@ pub(in super::super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            client_instance_id: Uuid::new_v4(),
+            client_instance_id: super::super::super::queue::client_context::instance_id(),
             sessions: BTreeMap::new(),
             pending: Vec::new(),
         }
@@ -33,6 +37,10 @@ impl Default for State {
 }
 
 impl State {
+    pub(in super::super) fn client_instance_id(&self) -> Uuid {
+        self.client_instance_id
+    }
+
     pub(in super::super) fn normalize_shared_requested_devices(&mut self) {
         for route in self.sessions.values_mut() {
             route.policy.normalize_shared_requested_device();
@@ -105,6 +113,8 @@ impl State {
                 runner_id: binding.runner_id,
                 binding_id: binding.binding_id,
                 request_id: Uuid::new_v4(),
+                context: Some((binding.task_id, binding.client_instance_id, binding.session_id)),
+                context_enabled: binding.context_enabled,
             });
         }
     }
@@ -212,6 +222,7 @@ fn describe(
         lanes,
         device: device.to_owned(),
         sif_sha256,
+        context_enabled: false,
     })
 }
 
@@ -282,6 +293,19 @@ impl HybridEngineCoordinator {
             self.flush_pending(client, Some(rid)).await?;
             let value = client.json(&format!("/{rid}?limit=1"), None).await?;
             let mut binding = describe(&value, &policy, &session, client_id)?;
+            // Readiness advertises the optional protocol separately from runner detail.
+            let scope = &policy.pcss_defaults;
+            let partition = json!(scope.partition);
+            let readiness = match (scope.project_id, partition.as_str()) {
+                (Some(id), Some(p)) => Some(format!("/readiness?project_id={id}&partition={p}")),
+                (None, Some(p)) => Some(format!("/readiness?partition={p}")),
+                _ => None,
+            };
+            binding.context_enabled = if let Some(path) = readiness {
+                tokio::time::timeout(Duration::from_secs(3), client.json(&path, None))
+                    .await.ok().and_then(Result::ok)
+                    .is_some_and(|v| v["client_context_protocol"] == 1)
+            } else { false };
             if let Some(previous) = policy.continue_run_id {
                 let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
                 continuation(&guard, client.owner, &binding, previous)?;
@@ -305,6 +329,12 @@ impl HybridEngineCoordinator {
                 .and_then(|v| v.parse::<Uuid>().ok())
                 .filter(|id| !id.is_nil())
                 .ok_or_else(invalid_reply)?;
+            if binding.context_enabled {
+                super::super::super::queue::client_context::emit(
+                    client.sessions, client.handle, binding.task_id, "attached",
+                    json!({"client_instance_id":binding.client_instance_id,"session_id":binding.session_id}),
+                ).await;
+            }
             Some(binding)
         } else {
             None
@@ -363,6 +393,14 @@ impl HybridEngineCoordinator {
                 || reply["detached"] != true
             {
                 return Err(invalid_reply());
+            }
+            if item.context_enabled {
+                if let Some((task, instance, session)) = &item.context {
+                    super::super::super::queue::client_context::emit(
+                        client.sessions, client.handle, *task, "detached",
+                        json!({"client_instance_id":instance,"session_id":session}),
+                    ).await;
+                }
             }
             self.change_routes(|state| state.pending.retain(|p| p.request_id != item.request_id))?;
         }

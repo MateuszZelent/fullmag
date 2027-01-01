@@ -111,8 +111,10 @@ def _intent(client, problem, engine, steps, result, *, mode="pcss_per_compute", 
     return dict(model=model, spec=spec, duration_minutes=hours * 60 + minutes), plan
 
 
-def _preflight(send, spec, plan, *, model_version=1):
+def _preflight(send, spec, plan, *, model_version=1, client=None):
     catalog = send({"operation": "catalog"})
+    if client is not None:
+        client._client_context_supported = type(catalog.get("client_context_protocol")) is int and catalog["client_context_protocol"] == 1
     limit = catalog.get("cpu_mpi_max_nodes")
     if (catalog.get("operation") != "catalog" or catalog.get("enabled") is not True
             or spec["partition"] not in (catalog.get("partitions") or [])
@@ -194,7 +196,7 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval,
             raise MicroLabPoolError("Missing request in a nonempty MPI checkpoint.")
         if reconcile:
             raise MicroLabPoolError("Reconciliation requires an existing checkpoint.")
-        _preflight(send, spec, plan, model_version=2 if intent["model"].get("schema") == "fullmag.cpu_mpi.model.v2" else 1)
+        _preflight(send, spec, plan, model_version=2 if intent["model"].get("schema") == "fullmag.cpu_mpi.model.v2" else 1, client=client)
         request = dict(intent=intent, request_id=str(uuid4()), solve_id=str(uuid4()),
                        owner=_owner(client, check_policy=True))
         remaining()
@@ -242,6 +244,9 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval,
         placement = _placement(ledger, reservation, pause)
     remaining()
     task = placement["reservations"][0]
+    from .microlab_client_context import notify
+    if task["status"] == "RUNNING":
+        notify(client, task, "attached")
     identity, nodes, ranks = _layout(rid, task, request["solve_id"], placement)
 
     def authorize_solve(*, replay=False):
@@ -250,9 +255,15 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval,
             _confirm_placement(task, current["reservations"][0])
         authorize()
 
-    answer = _solve(ledger, send, pause, identity, nodes, ranks, intent["model"], authorize_solve, reconcile,
+    def solve_send(body):
+        if body["operation"] == "solve_cpu_mpi":
+            notify(client, task, "run_requested", body["solve_id"])
+        return send(body)
+
+    answer = _solve(ledger, solve_send, pause, identity, nodes, ranks, intent["model"], authorize_solve, reconcile,
                     status_only=getattr(client, "_status_only_mpi_bridge", False))
     _release(ledger, reservation, pause, task, reconcile)
+    notify(client, task, "detached")
     return _with_outputs(client, result, folder, intent["model"], answer)
 
 

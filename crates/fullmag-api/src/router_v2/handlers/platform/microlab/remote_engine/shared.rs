@@ -52,6 +52,8 @@ struct Binding {
     lanes: Vec<String>,
     device: String,
     sif_sha256: String,
+    #[serde(default)]
+    context_enabled: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,6 +296,7 @@ mod tests {
             lanes: vec!["fdm:double".into()],
             device: "gpu".into(),
             sif_sha256: "a".repeat(64),
+            context_enabled: false,
         };
         let base = RemoteEnginePolicy {
             default_target: EngineTarget::PcssRunner,

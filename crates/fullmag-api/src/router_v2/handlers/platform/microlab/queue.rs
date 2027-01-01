@@ -4,6 +4,7 @@ use axum::response::IntoResponse;
 use std::sync::OnceLock;
 
 mod cpu_mpi;
+pub(super) mod client_context;
 
 const QUEUE_URL: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks/fullmag";
 const CHUNK_URL: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks/fullmag/chunk";
@@ -164,6 +165,7 @@ pub enum Partition {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Catalog {},
+    ClientContext { payload: serde_json::Value },
     PlanCpuMpi(cpu_mpi::Request),
     ReserveCpuMpi(cpu_mpi::reservations::Reserve),
     StatusCpuMpi {
@@ -285,7 +287,10 @@ enum Reply {
     StageCpuMpiModel(cpu_mpi::solve::StageReceipt),
     SolveCpuMpi(cpu_mpi::solve::Receipt),
     StatusCpuMpiSolve(cpu_mpi::solve::Receipt),
+    ClientContext {},
     Catalog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_context_protocol: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpu_mpi_max_nodes: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -725,7 +730,9 @@ async fn send(
         )
         .await
         .map_err(|_| unavailable())?;
-    if reply.status != StatusCode::OK {
+    if reply.status != StatusCode::OK
+        && !(url == client_context::URL && reply.status == StatusCode::NO_CONTENT)
+    {
         if inspect_mpi_error
             && reply.status == StatusCode::NOT_FOUND
             && reply.bytes.len() <= MAX_MPI_ERROR_BYTES
@@ -1167,6 +1174,11 @@ async fn queue(
     Json(command): Json<Command>,
 ) -> Result<Json<Reply>, ApiError> {
     match &command {
+        Command::ClientContext { payload } => {
+            let _ = tokio::time::timeout(Duration::from_secs(3),
+                client_context::forward(&sessions, transport.as_ref(), &headers, payload)).await;
+            return Ok(Json(Reply::ClientContext {}));
+        }
         Command::Cancel { task_id } => {
             let reply =
                 execute_cancel_task(&sessions, transport.as_ref(), &headers, *task_id).await?;
@@ -1224,6 +1236,7 @@ async fn queue(
                 return Err(failure(StatusCode::UNPROCESSABLE_ENTITY));
             }
         }
+        Command::ClientContext { .. } => unreachable!(),
         Command::Catalog {}
         | Command::Connect { .. }
         | Command::ConnectSession { .. }

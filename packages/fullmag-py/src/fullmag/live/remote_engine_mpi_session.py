@@ -257,7 +257,7 @@ class MpiReservation:
                 if (getattr(self.client, "_status_only_mpi_bridge", False)
                         or any(p.name != ".lock" for p in ledger.path.iterdir()) or reconcile):
                     raise MicroLabPoolError("Missing request in MPI reservation checkpoint.")
-                self.model_version = _preflight(send, spec, plan, model_version=self.model_version)
+                self.model_version = _preflight(send, spec, plan, model_version=self.model_version, client=self.client)
                 request = dict(request_id=str(uuid4()), spec=spec, duration_minutes=self.duration,
                                model_version=self.model_version, owner=_owner(self.client, check_policy=True))
                 remaining()
@@ -309,6 +309,9 @@ class MpiReservation:
                 self.placement = _placement(ledger, reservation, pause, cancel=cancel)
             except _PlacementCancelled as cancelled:
                 self.placement = cancelled.placement
+            if self.placement["reservations"][0]["status"] == "RUNNING":
+                from .microlab_client_context import notify
+                notify(self.client, self.placement["reservations"][0], "attached")
             if cancel is not None and cancel() and not pending:
                 self.cancelled = True
                 self._release_locked(reservation, pause, reconcile=True, allow_pending=True)
@@ -398,7 +401,14 @@ class MpiReservation:
                 if replay:
                     _confirm_placement(task, reservation("status_cpu_mpi")["reservations"][0])
 
-            answer = _solve(solve_ledger, send, pause, identity, nodes, ranks, intent["model"],
+            from .microlab_client_context import notify
+
+            def solve_send(body):
+                if body["operation"] == "solve_cpu_mpi":
+                    notify(self.client, task, "run_requested", body["solve_id"])
+                return send(body)
+
+            answer = _solve(solve_ledger, solve_send, pause, identity, nodes, ranks, intent["model"],
                             authorize, reconcile, claim_slot=claim_slot,
                             status_only=getattr(self.client, "_status_only_mpi_bridge", False))
             self.ledger.claim(f"done-{slot}.json", {"solve_id": record["solve_id"]})
@@ -422,6 +432,8 @@ class MpiReservation:
         task = self.placement["reservations"][0]
         pending = allow_pending and task["status"] in _WAITING | _TERMINAL
         _release(self.ledger, reservation, pause, task, reconcile, allow_pending=pending)
+        from .microlab_client_context import notify
+        notify(self.client, task, "detached")
 
     def release(self, *, timeout_s=900, poll_interval_s=5, reconcile=False):
         if type(reconcile) is not bool or self.ledger is None or self.placement is None:

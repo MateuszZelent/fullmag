@@ -244,6 +244,8 @@ pub(super) async fn release(entry: &HybridRunEntry, handle: &str) -> Result<(), 
             .ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(8081)),
         "session_handle":handle, "workspace_project_id":entry.study_identity.as_ref().map(|(id, _)| id),
         "study_lease":{"directory":dir, "stage_index":0, "stage_count":entry.resolved_stages.len()},
+        "client_context": {"client_instance_id":entry.client_instance_id,
+            "run_id":id,"session_id":entry.study_identity.as_ref().map(|(id, _)| id)},
         "release_only":true,
     });
     let reply = invoke_release(&envelope).await?;
