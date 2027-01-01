@@ -79,18 +79,24 @@ not establish cluster or production qualification.
 
 ## Reading completed fields through MicroLab
 
-With a MicroLab build that signs MPI outputs, keep the same problem and pass
-the directory used by the individual `compute` call to `mpi_outputs`. An
-on-demand solve can be read after its reservation has been released. A
-reusable reservation has one checkpoint for the lease and a different
-checkpoint per solve. Use the latter for retrieval.
+With a MicroLab build that signs MPI outputs, use `result="fields"` on
+`engine.compute` or on a reusable reservation's `compute`. A successful
+receipt includes the verified arrays under `outputs`. The client reuses
+the exact mesh it sent. On demand, it releases the allocation before
+downloading. On a reusable reservation, it frees the solve slot first.
+
+Use `result="summary"` to defer the download. To fetch the fields later
+or recover from a transfer error, call
+`engine.mpi_outputs(problem, checkpoint=run_directory)` with the original
+problem and the individual solve checkpoint. A reusable reservation has a
+separate checkpoint for the lease. Retrieval never needs a new allocation.
 
 ```python
 # engine is an authenticated fm.remote_engine context with CPU MPI enabled.
-receipt = engine.compute(problem, engine="fem", steps=40, result="summary",
+receipt = engine.compute(problem, engine="fem", steps=40, result="fields",
                          checkpoint=run_directory)
 if receipt["state"] == "succeeded":
-    output = engine.mpi_outputs(problem, checkpoint=run_directory)
+    output = receipt["outputs"]
     vertex_ids = output["ids"]
     m = output["m"]  # dimensionless, one xyz vector per ID
     samples = dict(zip(output["trajectory_columns"], output["trajectory"].T))

@@ -17,7 +17,7 @@ from .microlab_mpi_solve import _layout, _uuid
 from .microlab_pool import MicroLabPool, MicroLabPoolError
 from .remote_engine_mpi import (
     _Checkpoint, _confirm_placement, _confirm_status_placement, _intent, _owner, _placement,
-    _preflight, _release, _solve,
+    _preflight, _release, _solve, _with_outputs,
 )
 
 
@@ -316,7 +316,8 @@ class MpiReservation:
             answer = _solve(solve_ledger, send, pause, identity, nodes, ranks, intent["model"],
                             authorize, reconcile, claim_slot=claim_slot)
             self.ledger.claim(f"done-{slot}.json", {"solve_id": record["solve_id"]})
-            return answer
+        # A failed download must never hold the worker slot or prevent release.
+        return _with_outputs(self.client, result, solve_path, intent["model"], answer)
 
     def release(self, *, timeout_s=900, poll_interval_s=5, reconcile=False):
         if type(reconcile) is not bool or self.ledger is None or self.placement is None:

@@ -248,7 +248,7 @@ export function ComputeAllocation({
         <HardDrive size={17} aria-hidden />
         <div>
           <strong>Results on this computer</strong>
-          <p>MicroLab uses temporary project scratch. Fullmag verifies the local files before removing the remote copy.</p>
+          <p>MicroLab runs the solver in a temporary working directory. Fullmag verifies the results when it downloads them.</p>
         </div>
       </div>
     </section>
