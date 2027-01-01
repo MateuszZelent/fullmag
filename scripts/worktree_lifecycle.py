@@ -277,6 +277,26 @@ def close_worktree(
             after_retirement=finalize,
         )
         container_cleanup = record["group_close"] if remove_containers else None
+        retirement = record["docker_cache_retirement"]
+        if (remove_containers and retirement.get("control_preserved") is True
+                and retirement.get("engine_binding", {}).get("engine") == "podman"
+                and cleanup_ephemera and not allow_unmerged):
+            from podman_closed_store import archive_locked, primary_endpoint
+            if not primary_endpoint(main_repo, retirement["engine_binding"]):
+                record["podman_archive"] = {"state": "isolated-store-preserved", "removal_authorized": False}
+            else:
+                # The completed retirement remains independently replayable. Never
+                # replace its pinned observation with a later archive estimate.
+                confirmation = os.environ.get("FULLMAG_QA_RETIRE_CONFIRM")
+                path = Path(layout["storage_root"]) / "index" / (layout["worktree_id"] + ".json")
+                try:
+                    record["podman_archive"] = archive_locked(layout, record, confirmation)
+                except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                    record["podman_archive"] = {"state": "blocked", "reason": str(error),
+                                                "removal_authorized": False}
+                    storage.atomic_json(path, record)
+                    raise LifecycleError(f"Closed group preserved, archive blocked: {error}") from error
+                storage.atomic_json(path, record)
 
         worktree_removed = False
         branch_deleted: str | None = None
