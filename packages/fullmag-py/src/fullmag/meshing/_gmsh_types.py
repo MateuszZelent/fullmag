@@ -4035,6 +4035,30 @@ class OccGeometryBuild:
         return result
 
 
+def _marker_digest(markers: NDArray[np.uint32]) -> bytes:
+    return hashlib.sha256(np.ascontiguousarray(markers, dtype="<u4")).digest()
+
+
+def _relative_bounds_by_marker(
+    markers: NDArray[np.uint32], safe: NDArray[np.float64],
+) -> dict[str, dict[str, int | float]]:
+    """Reduce the validated Tet10 bounds without retaining a second cell column."""
+    order = np.argsort(markers, kind="stable")
+    grouped = markers[order]
+    ends = np.flatnonzero(grouped[1:] != grouped[:-1]) + 1
+    result = {}
+    start = 0
+    for end in np.append(ends, len(order)):
+        values = safe[order[start:end]]
+        p05, median = np.percentile(values, (5, 50), overwrite_input=True)
+        result[str(int(grouped[start]))] = {
+            "element_count": int(values.size), "min": float(values.min()),
+            "p05": float(p05), "median": float(median),
+        }
+        start = end
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class MeshData:
     """Canonical typed variable-arity FEM topology in CSR layout."""
@@ -4070,6 +4094,9 @@ class MeshData:
     occ_build: OccGeometryBuild | None = None
     # One private cell measure (8 bytes) from validation, never a JSON column.
     _det_bounds: tuple[str, float, float, NDArray[np.float64]] | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+    _domain_bounds: tuple[bytes, dict[str, dict[str, int | float]]] | None = field(
         default=None, init=False, repr=False, compare=False,
     )
 
@@ -4227,10 +4254,15 @@ class MeshData:
         if self.occ_build is not None and self.occ_build.geometry_sha256 == key:
             data.update(self.occ_build.to_dict())
         if self._det_bounds is not None:
-            if self._det_bounds[0] != key:
-                # The dataclass is frozen, but its NumPy inputs may be views.
+            if (self._det_bounds[0] != key or self._domain_bounds is None
+                    or self._domain_bounds[0] != _marker_digest(self.element_markers)):
+                # Geometry and material labels can be independently mutable NumPy views.
                 self.validate()
             _, physical, relative, _ = self._det_bounds
+            if self._domain_bounds is not None:
+                data["relative_det_j_by_marker"] = {
+                    marker: row.copy() for marker, row in self._domain_bounds[1].items()
+                }
         elif self.quadratic_geometry is None and signed_volumes.size:
             physical, relative = float(np.min(signed_volumes)) * 6., 1.
         else:
@@ -5505,9 +5537,13 @@ class MeshData:
                     marker: _quality_with_curved_volumes(report, volumes[self.element_markers == marker])
                     for marker, report in self.per_domain_quality.items()
                 })
+            safe = quality.lower_bound - quality.roundoff_margin
             object.__setattr__(self, "_det_bounds", (
-                self._geometry_sha256(), quality.minimum_det_j_m3,
-                float(np.min(quality.lower_bound - quality.roundoff_margin)), volumes,
+                self._geometry_sha256(), quality.minimum_det_j_m3, float(safe.min()), volumes,
+            ))
+            object.__setattr__(self, "_domain_bounds", (
+                _marker_digest(self.element_markers),
+                _relative_bounds_by_marker(self.element_markers, safe),
             ))
         if mixed_cells and (
             self.periodic_boundary_pairs

@@ -353,6 +353,24 @@ For quadratic geometry the panel uses the integral of the Tet10 Jacobian.
 with the matching geometry definition. The panel never substitutes the
 volume of a straight tetrahedron for a curved one.
 
+For a new Tet10 build, the same section shows **Relative det J bound**.
+Read the minimum, fifth percentile and median separately for each domain.
+These dimensionless values compare the Jacobian determinant with the
+one from the straight corner tetrahedron. Each cell has the same weight.
+The lower bound includes the numerical safety margin. A positive bound
+supports local orientation, but very thin cells can still have poor
+shape quality. Inspect the corner metrics separately. The domain
+summaries do not provide a per-cell Jacobian map.
+
+Python exposes these summaries in
+`mesh_statistics.geometry_diagnostics.relative_det_j_by_marker`.
+Use the marker as a decimal string, for example `"1"` for this nickel
+domain. Each entry contains `element_count`, `min`, `p05` and `median`.
+A saved project from an earlier version can lack these entries. Build
+the mesh in a separate copy to obtain new statistics while keeping the
+original mesh for comparison. The panel omits the distribution if the
+reported domains, cell counts or global minimum disagree.
+
 Every run starts from CAD. No earlier result file is required.
 The script uses `body.mesh.woodpile_shell(...)` on a single magnetic
 object with a manual airbox. Set the size limits on the body and

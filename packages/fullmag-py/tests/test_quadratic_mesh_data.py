@@ -61,6 +61,48 @@ class TestQuadraticMeshData(unittest.TestCase):
             with self.assertRaises(ValueError):
                 QuadraticGeometry.from_ir(malformed)
 
+    def test_relative_bounds_follow_the_final_markers_and_survive_reordering(self):
+        base = unit_tet()
+        # Independent translates with a different edge bow. For midpoint
+        # x = 1/2 + d the affine-relative minimum is 1 - 4d before roundoff.
+        offsets = np.array([[0., 0, 0], [3., 0, 0], [6., 0, 0]])
+        maps = [geometry(v) for v in (.50, .625, .5625)]
+        mesh = MeshData.from_legacy_tet4(
+            nodes=np.vstack([base.nodes + off for off in offsets]),
+            elements=[[4*i+j for j in range(4)] for i in range(3)],
+            element_markers=[7, 0, 7],
+            boundary_faces=np.vstack([base.boundary_faces + 4*i for i in range(3)]),
+            boundary_markers=np.tile(base.boundary_markers, 3),
+            quadratic_geometry=QuadraticGeometry(
+                np.vstack([g.edges + 4*i for i, g in enumerate(maps)]),
+                np.vstack([g.points_m + off for g, off in zip(maps, offsets)]),
+            ),
+        )
+
+        def bounds(m):
+            return m.statistics_ir("domain")["geometry_diagnostics"]["relative_det_j_by_marker"]
+
+        report = bounds(mesh)
+        self.assertEqual(set(report), {"0", "7"})
+        self.assertEqual(report["7"]["element_count"], 2)
+        for key, value in (("min", .75), ("p05", .7625), ("median", .875)):
+            self.assertAlmostEqual(report["7"][key], value, places=11)
+            self.assertAlmostEqual(report["0"][key], .5, places=11)
+        # Transport and reclassification must not inherit stale marker summaries.
+        report["7"]["min"] = -1.
+        self.assertGreater(bounds(mesh)["7"]["min"], 0.)
+        perm = [1, 2, 0]
+        reordered = replace(mesh, cell_nodes=mesh.elements[perm].ravel(),
+                            element_markers=mesh.element_markers[perm].copy())
+        self.assertEqual(bounds(mesh), bounds(reordered))
+        # Moving the curved cell changes the minimum even with unchanged counts.
+        mesh.element_markers[:] = [0, 7, 7]
+        self.assertAlmostEqual(bounds(mesh)["0"]["min"], 1., places=11)
+        self.assertAlmostEqual(bounds(mesh)["7"]["min"], .5, places=11)
+        mesh.element_markers[:] = [0, 7, 0]
+        self.assertEqual(bounds(mesh)["0"], bounds(reordered)["7"])
+        self.assertEqual(bounds(mesh)["7"], bounds(reordered)["0"])
+
     def test_quadratic_measures_and_exterior_incidence(self):
         # The two maps have det J = h^3 (1 + 0.8 eta) in physical
         # coordinates. The shared, explicitly labelled face is reversed.

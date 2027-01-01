@@ -303,6 +303,10 @@ vi.mock(
             geometry_diagnostics: {
               schema_version: "mesh_geometry_diagnostics.v1", resolved_order: 2, attempt_count: 2,
               min_det_j_m3: 1.2e-29, min_relative_det_j: 0.41, resolution_m: 1e-14,
+              relative_det_j_by_marker: {
+                "0": { element_count: 19, min: 0.61, p05: 0.73, median: 0.97 },
+                "7": { element_count: 81, min: 0.41, p05: 0.62, median: 0.89 },
+              },
               surface: { samples: 40, maximum_m: 1.1e-10, upper_estimate_m: 1.1001e-10 },
             },
             scopes: [
@@ -557,6 +561,8 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
       (el) => el.tagName === "DT" && el.textContent === label,
     )?.parentElement?.textContent;
     expect(row("Air")).toContain("19 cells");
+    expect(row("Air")).toContain("0.6100 / 0.7300 / 0.9700");
+    expect(row("Domain 7")).toContain("0.4100 / 0.6200 / 0.8900");
     expect(row("Air")).toContain("Volume unavailable");
     expect(row("Domain 7")).toContain("81 cells");
     expect(row("Domain 7")).toContain("4.804338 µm³");

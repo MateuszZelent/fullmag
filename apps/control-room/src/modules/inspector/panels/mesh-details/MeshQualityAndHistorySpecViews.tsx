@@ -418,13 +418,22 @@ export function MeshGeometryDiagnosticsView({
         <details>
           <summary>Cells and volume by domain · {formatCountClean(geometry.domains.length)}</summary>
           <dl className="grid min-w-0 grid-cols-2 gap-1">
-            {geometry.domains.map(({ marker, count, volumeM3 }) => (
+            {geometry.domains.map(({ marker, count, volumeM3, relativeDetJ }) => (
               <div className="contents" key={marker}>
                 <dt>{marker === 0 ? "Air" : `Domain ${marker}`}</dt>
                 <dd className="min-w-0 text-right tabular-nums">
                   <div>{formatCountClean(count)} cells</div>
                   <div>{formatDomainVolume(volumeM3)}</div>
                 </dd>
+                {relativeDetJ && (
+                  <dd className="col-span-2 min-w-0 pb-2">
+                    <div>Relative det J bound · Min / P05 / Median</div>
+                    <div className="tabular-nums">
+                      {[relativeDetJ.min, relativeDetJ.p05, relativeDetJ.median]
+                        .map(value => value.toPrecision(4)).join(" / ")}
+                    </div>
+                  </dd>
+                )}
               </div>
             ))}
           </dl>
