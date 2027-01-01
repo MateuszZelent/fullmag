@@ -1231,13 +1231,27 @@ fn env_positive_f64_alias(primary: &str, alias: &str, fallback: f64) -> f64 {
         .unwrap_or(fallback)
 }
 
+/// Inner Poisson tolerance when the study does not author a demag policy.
+/// Every Krylov step applies this solve, so its error bounds the residual the
+/// outer solve can reach. Keep it well below the 1e-6 response default.
+#[cfg(any(feature = "fem-native", test))]
+const FREQUENCY_RESPONSE_DEFAULT_DEMAG_RTOL: f64 = 1.0e-10;
+
+#[cfg(any(feature = "fem-native", test))]
+fn default_frequency_response_demag_solver_policy() -> fullmag_ir::FemLinearSolverPolicy {
+    fullmag_ir::FemLinearSolverPolicy {
+        rtol: FREQUENCY_RESPONSE_DEFAULT_DEMAG_RTOL,
+        ..Default::default()
+    }
+}
+
 #[cfg(any(feature = "fem-native", test))]
 fn frequency_response_demag_solver_policy_with_overrides(
     policy: Option<fullmag_ir::FemLinearSolverPolicy>,
     rtol_override: Option<f64>,
     max_iterations_override: Option<u64>,
 ) -> Option<fullmag_ir::FemLinearSolverPolicy> {
-    let mut policy = policy.unwrap_or_default();
+    let mut policy = policy.unwrap_or_else(default_frequency_response_demag_solver_policy);
     if let Some(rtol) = rtol_override.filter(|value| value.is_finite() && *value > 0.0) {
         policy.rtol = rtol;
     }
@@ -1252,7 +1266,7 @@ fn frequency_response_demag_solver_policy_with_overrides(
 fn frequency_response_demag_solver_policy(
     policy: Option<fullmag_ir::FemLinearSolverPolicy>,
 ) -> Option<fullmag_ir::FemLinearSolverPolicy> {
-    let base = policy.unwrap_or_default();
+    let base = policy.unwrap_or_else(default_frequency_response_demag_solver_policy);
     let rtol = env_positive_f64_alias(
         "FULLMAG_FEM_FREQUENCY_RESPONSE_DEMAG_RTOL",
         "FULLMAG_FMR_DEMAG_RTOL",
@@ -8030,7 +8044,7 @@ mod tests {
 
         assert_eq!(policy.solver, "CG");
         assert_eq!(policy.preconditioner, "AMG");
-        assert_eq!(policy.rtol, 1.0e-8);
+        assert_eq!(policy.rtol, 1.0e-10);
         assert_eq!(policy.max_iterations, 500);
     }
 

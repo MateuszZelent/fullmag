@@ -96,13 +96,20 @@ def test_production_cpu_frequency_response_defaults_are_not_low_iteration_debug_
     source = DRIVEN_RESPONSE_SOLVER.read_text(encoding="utf-8")
     header = PRODUCTION_CPU_DRIVEN_RESPONSE.read_text(encoding="utf-8")
 
-    assert '"FULLMAG_FMR_RESPONSE_RTOL",\n        1.0e-3' in source
+    assert (
+        '"FULLMAG_FMR_RESPONSE_RTOL",\n'
+        "        kProductionFrequencyResponseDefaultRelativeTolerance" in source
+    )
     assert '"FULLMAG_FMR_RESPONSE_MAX_ITERATIONS",\n        8192' in source
     assert (
         '"FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS",\n            max_iterations'
         in source
     )
-    assert "double relative_tolerance = 1.0e-3;" in header
+    assert "kProductionFrequencyResponseDefaultRelativeTolerance = 1.0e-6;" in header
+    assert (
+        "double relative_tolerance = kProductionFrequencyResponseDefaultRelativeTolerance;"
+        in header
+    )
     assert "std::uint64_t max_iterations = 8192;" in header
     assert "std::uint64_t restart_iterations = 8192;" in header
 

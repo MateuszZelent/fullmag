@@ -893,7 +893,7 @@ double production_frequency_response_relative_tolerance() noexcept
     return env_positive_double_alias(
         "FULLMAG_FEM_FREQUENCY_RESPONSE_RTOL",
         "FULLMAG_FMR_RESPONSE_RTOL",
-        1.0e-3);
+        kProductionFrequencyResponseDefaultRelativeTolerance);
 }
 
 double production_frequency_response_absolute_tolerance() noexcept

@@ -10,6 +10,11 @@ namespace fullmag::fem::frequency_domain {
 
 constexpr std::uint64_t kProductionCpuGmresResidualHistoryCapacity = 64;
 constexpr std::uint64_t kProductionCpuDrivenResponseDefaultProgressIntervalIterations = 128;
+// Applied on every production lane, including direct cuDSS certification, when
+// neither the request nor the environment sets a tolerance. The response error
+// is the residual amplified by up to ~1/alpha near resonance, so 1e-3 is not
+// sufficient for low-damping materials. See docs/physics/0700.
+constexpr double kProductionFrequencyResponseDefaultRelativeTolerance = 1.0e-6;
 
 using ProductionCpuFrequencyDomainApply =
     FrequencyDomainStatus (*)(void *user_data, const double *in, double *out, char error_message[128]);
@@ -93,7 +98,7 @@ struct ProductionCpuDrivenResponseProblem {
     ProductionCpuFrequencyDomainComplexApply apply_complex_stiffness = nullptr;
     ProductionCpuFrequencyDomainComplexApply apply_complex_mass = nullptr;
     void *operator_user_data = nullptr;
-    double relative_tolerance = 1.0e-3;
+    double relative_tolerance = kProductionFrequencyResponseDefaultRelativeTolerance;
     double absolute_tolerance = 0.0;
     std::uint64_t max_iterations = 8192;
     std::uint64_t restart_iterations = 8192;

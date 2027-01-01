@@ -462,6 +462,21 @@ Production driven-response solvers must report both tracked Krylov residuals
 and recomputed true residuals when available. A tracked GMRES residual alone is
 not enough to publish convergence.
 
+When the study sets no response tolerance, every production lane certifies
+`||f - A q|| / ||f|| <= 1e-6`. Near resonance the operator amplifies a residual
+by up to about `1/alpha`, so the earlier default `1e-3` did not bound the
+spectrum of a low-damping material. In a 1D exchange-line surrogate with
+`alpha = 1e-3` and 53 frequencies, compared with exact LU, the largest relative
+error of the absorbed power was `3e-1` for `1e-3` and `3e-4` for `1e-6`.
+Dynamic demagnetization is itself an iterative Poisson solve inside every
+Krylov step, and its error limits the residual that the outer iteration can
+reach. Without an authored `study.fem_demag_solver(...)` policy the response
+provider therefore uses an inner relative tolerance of `1e-10`. In the same
+surrogate with a nonlocal term, an inner error of `1e-8` left 1 of 40 points
+above `1e-6`, and `1e-10` left none down to `alpha = 2e-4`. These numbers
+come from an independent surrogate, not from the production binary. An authored
+response or demag tolerance is always used unchanged.
+
 For long production GMRES runs, Fullmag applies the v5 stagnation guard:
 
 ```text
