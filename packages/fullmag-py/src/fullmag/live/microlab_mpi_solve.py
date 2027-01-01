@@ -124,8 +124,22 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
     from fullmag.model.problem import BackendTarget, ParallelExecutionPolicy, Problem
     from fullmag.world import StudyBuilder, _state
     if isinstance(problem, StudyBuilder):
-        if _state._declared_stages:
-            raise ValueError("Declared study stages are not supported; use a single time evolution")
+        if _state._has_sweep_nodes or _state._active_sweep_stack:
+            raise ValueError("A sweep needs a separate MPI solve per point.")
+        stages = _state._declared_stages
+        if stages:
+            stage = stages[0]
+            if (len(stages) != 1 or stage.entrypoint_kind != "flat_run" or stage.action is not None
+                    or stage.magnetization_assignments or stage.output_every_seconds is not None
+                    or stage.table_autosave is not None or stage.autosave is not None):
+                raise ValueError("CPU MPI requires one time evolution without additional outputs or actions.")
+            # Freeze exactly what add_run captured, including fields and solver controls.
+            model = _lower(problem.to_problem(stage_index=0), engine, steps)
+            duration = stage.default_until_seconds
+            if (duration is None or not math.isfinite(duration)
+                    or not math.isclose(steps * model["dt_s"], duration, rel_tol=1e-12)):
+                raise ValueError("Step count and sample interval must match the declared run duration.")
+            return model
         problem = problem.to_problem()
     if not isinstance(problem, Problem):
         raise TypeError("problem must be a Fullmag Problem or StudyBuilder")
@@ -139,6 +153,21 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
     if r.cpu_threads is not None or r.parallel_execution != ParallelExecutionPolicy():
         raise ValueError("CPU MPI thread and worker settings must come from the reservation")
     metadata = problem.runtime_metadata
+    if "mesh_workflow" in metadata:
+        # A linear inherited mesh default may repeat the canonical FEM hints.
+        # Reject build operations, custom regions and any unrepresented policy.
+        fem = getattr(problem.discretization, "fem", None)
+        if engine != "fem" or fem is None or fem.order != 1 or fem.mesh is not None:
+            raise ValueError("Unsupported MPI mesh workflow.")
+        h = fem.maximum_element_size
+        expected = dict(explicit_mesh_api=True, build_requested=False, build_target="mesh",
+                        fem=dict(order=1, hmax=h, mesh=None), operations=[],
+                        mesh_options=dict(maximum_element_size=h),
+                        default_mesh=dict(hmax=h, maximum_element_size=h, order=1),
+                        per_geometry=[dict(geometry=m.name, mode="inherit") for m in problem.magnets])
+        if _canonical(metadata["mesh_workflow"]) != _canonical(expected):
+            raise ValueError("The mesh workflow must match the inherited linear FEM grid.")
+        metadata = {k: v for k, v in metadata.items() if k != "mesh_workflow"}
     if (set(metadata) - {"interactive_session_requested", "script_api_surface", "authored_demag_realization", "study_universe"}
             or metadata.get("interactive_session_requested", False) is not False
             or metadata.get("script_api_surface", "study") != "study"):
