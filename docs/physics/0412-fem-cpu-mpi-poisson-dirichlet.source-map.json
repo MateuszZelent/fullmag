@@ -161,6 +161,12 @@
       "responsibility": "Compare with serial MFEM"
     },
     {
+      "id": "spatial",
+      "path": "native/mpi/tests/spatial.py",
+      "symbol": "run",
+      "responsibility": "Compare fields from one and five MPI ranks"
+    },
+    {
       "id": "spaces",
       "path": "backends/fem/cpu/mfem/distributed/mesh.hpp",
       "symbol": "current",

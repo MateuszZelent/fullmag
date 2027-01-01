@@ -97,7 +97,8 @@ def run(worker, launcher, flag, engine, method, case):
     with tempfile.TemporaryDirectory(prefix="fullmag-mpi-v2-") as tmp:
         base = Path(tmp)
         reference = None
-        for ranks in (1, 3):
+        layouts = (1, 3, 5) if (engine, method, case) == ("fem", "rk45", "demag") else (1, 3)
+        for ranks in layouts:
             path = base / str(ranks)
             path.mkdir()
             initial, dt, alpha, gamma = fixture(path, engine, method, case)
@@ -134,7 +135,8 @@ def run(worker, launcher, flag, engine, method, case):
                     for key in a:
                         tol = 1e-20 if key.endswith("_j") else 1e-7
                         assert math.isclose(a[key], b[key], rel_tol=2e-7, abs_tol=tol), (key, a, b)
-            reference = fields, samples
+            if reference is None:
+                reference = fields, samples
         # Invalid data must fail collectively before any output is published.
         bad = base / "invalid"
         bad.mkdir()

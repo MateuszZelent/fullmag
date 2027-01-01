@@ -1,7 +1,15 @@
 # FEM CPU MPI — Poisson demagnetization with Dirichlet boundaries
 
 This internal CPU qualification operator uses a conforming Tet4/P1 airbox.
-It is not connected to production dispatch.
+The MicroLab CPU MPI worker uses this operator for a spatial FEM model
+with explicit air. Production Study dispatch remains separate.
+
+| Realization | Scope |
+|---|---|
+| FEM CPU | Distributed Tet4/P1 qualification, fixed exterior Dirichlet |
+| FEM GPU | Separate implementation, outside this qualification |
+| FDM CPU | Separate grid operator, outside this qualification |
+| FDM GPU | Separate grid operator, outside this qualification |
 
 (problem-statement)=
 ## Problem statement
@@ -131,9 +139,20 @@ Unsupported combinations remain outside this qualification scope.
 ## Discrete realization
 
 MFEM assembles diffusion and the magnetization-gradient source on shared
-true DOFs. Exterior essential DOFs are eliminated globally. CG with BoomerAMG
-solves the resulting hypre matrix. The residual is recomputed from the
-assembled operator, with global norms. The magnetic field is recovered by
+true DOFs. Exterior essential DOFs are eliminated globally. The first
+CG solve uses BoomerAMG for up to 64 iterations within the total budget
+(default 500). After the solve all ranks recompute the Euclidean norm
+of the load minus the assembled matrix applied to the potential. The
+acceptance limit is the larger of the absolute tolerance (default zero)
+and the relative tolerance (default 1e-10) times the original global
+load norm. An exactly zero load gives zero potential without iterations.
+
+If a finite iterate misses this limit, one correction uses CG with diagonal
+scaling on the same operator, with the recomputed residual as load. If the
+residual has not decreased, start that correction from zero with the original
+load. Only the unused iteration budget is available. The final potential
+must pass the original global residual and both energy checks. A failed
+solve leaves the caller's previous result unchanged. The magnetic field is recovered by
 lumped projection of the element gradients onto magnetic P1 nodes, summing
 shared contributions before division. Energy is evaluated from the global
 potential and source. Air-only ranks participate in every collective.
@@ -152,7 +171,12 @@ The production dispatcher remains unchanged.
 
 The C++ contract compares potential, magnetic field and energy with an
 independent serial MFEM solve on the same mesh. It covers an interface
-source, an air-only rank and collective rejection of invalid input. The
+source, an air-only rank and collective rejection of invalid input.
+A one-iteration AMG budget forces the correction path. The test compares
+against serial MFEM and checks the residual and total iteration count.
+A single total iteration must reject an unconverged candidate on every rank.
+The spatial worker test also compares one and five ranks for adaptive
+FEM with demagnetization. The
 rejection test also checks direct field recovery after a coordinate change,
 with the old potential size still matching the old space. The exchange
 contract separately checks invalidation after mesh refinement. Managed
@@ -182,4 +206,5 @@ studies remain separate scientific gates.
 | backends/fem/cpu/mfem/distributed/poisson.cpp | solve_poisson_dirichlet | Assemble and solve | Internal source |
 | backends/fem/cpu/mfem/distributed/field_recovery.cpp | recover_parallel_demag | Recover shared magnetic field | Internal source |
 | backends/fem/tests/mpi_poisson.cpp | run_poisson_contract | Compare with serial MFEM | Qualification test |
+| native/mpi/tests/spatial.py | run | Check adaptive demagnetization on five ranks | Qualification test |
 | backends/fem/cpu/mfem/distributed/mesh.hpp | current | Check mesh and space revisions | Internal source |
