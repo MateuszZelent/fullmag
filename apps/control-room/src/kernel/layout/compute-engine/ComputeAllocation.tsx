@@ -128,7 +128,7 @@ export function ComputeAllocation({
             {MPI_MODES.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
           </select>
         </label>
-        <p>CPU MPI supports one ungrouped Run stage with the verified FEM or FDM model. Multi-stage studies and sweeps need additional support.</p>
+        <p>CPU MPI supports a linear sequence of Run stages with default magnetization continuation for verified FEM or FDM models. Groups, macros and sweeps are unavailable.</p>
         <p>MicroLab manages the allocation and returns verified results. Project modes require an authorized project.</p>
         {(launchMode === "pcss_reserved" || launchMode === "pcss_runner") &&
           <p>Each Compute opens and releases its own MPI allocation. Reuse across Compute calls is unavailable.</p>}

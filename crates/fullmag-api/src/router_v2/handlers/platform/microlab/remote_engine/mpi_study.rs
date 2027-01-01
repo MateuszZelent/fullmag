@@ -1,6 +1,8 @@
 //! Run a frozen ordinary Study through the authenticated MicroLab MPI gateway.
 //! The private checkpoint is retained across failures so an uncertain submission
 //! can only be reconciled, never submitted a second time.
+mod handoff;
+
 use super::*;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -119,11 +121,13 @@ fn private_dir(_: &Path) -> Result<(), String> {
     Err("CPU MPI Study execution requires a Linux Fullmag backend.".into())
 }
 
-fn stage_inputs(root: &Path, scene: &Scene) -> Result<BTreeMap<String, String>, String> {
-    let input = root.join("inputs");
-    private_dir(&input)?;
+fn pin_files(
+    input: &Path,
+    files: &[(String, Arc<Vec<u8>>)],
+) -> Result<BTreeMap<String, String>, String> {
+    private_dir(input)?;
     let mut hashes = BTreeMap::new();
-    for (name, bytes) in &scene.inputs {
+    for (name, bytes) in files {
         if name.is_empty()
             || Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name.as_str())
             || name.contains(['/', '\\', ':'])
@@ -204,6 +208,7 @@ fn check_receipt(
     scene: &Scene,
     engine: &str,
     policy: &RemoteEnginePolicy,
+    handoff: &Value,
 ) -> Result<(), String> {
     if receipt["schema"] != SCHEMA
         || receipt["run_id"] != id.to_string()
@@ -211,6 +216,7 @@ fn check_receipt(
         || receipt["engine"] != engine
         || receipt["scene_revision"] != scene.value["revision"]
         || receipt["spec"] != expected_spec(policy)?
+        || &receipt["handoff"] != handoff
     {
         return Err("MPI result does not match the frozen study and allocation.".into());
     }
@@ -258,7 +264,8 @@ async fn bridge(
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let existed = root.exists();
     private_dir(&root)?;
-    let hashes = stage_inputs(&root, scene)?;
+    let hashes = pin_files(&root.join("inputs"), &scene.inputs)?;
+    let handoff = handoff::freeze(entry, stage, &root, existed).await?;
     private_dir(&root.join("mpi"))?;
     if force_stop || is_run_cancelled(entry) {
         let cancel = root.join("mpi/cancel");
@@ -283,7 +290,15 @@ async fn bridge(
                 &root.join("bridge-receipt.json"),
             )?)
             .map_err(|e| e.to_string())?;
-            check_receipt(&receipt, id, &digest, scene, engine, &entry.policy)?;
+            check_receipt(
+                &receipt,
+                id,
+                &digest,
+                scene,
+                engine,
+                &entry.policy,
+                &handoff,
+            )?;
             return Ok((root, receipt, id, digest));
         }
         if matches!(saved.as_str(), "cancelled" | "released_failed" | "rejected") {
@@ -307,7 +322,7 @@ async fn bridge(
         "engine":engine, "policy":entry.policy, "local_api_url":format!("http://127.0.0.1:{port}"),
         "session_handle":handle, "workspace_project_id":entry.study_identity.as_ref().map(|(id, _)| id),
         "input_directory":root.join("inputs"), "input_sha256":hashes,
-        "output_directory":root, "resume":existed,
+        "output_directory":root, "resume":existed, "handoff":handoff,
     });
     let mut encoded = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
     encoded.push(b'\n');
@@ -455,7 +470,15 @@ async fn bridge(
         .into());
     }
     let receipt = reply["receipt"].clone();
-    check_receipt(&receipt, id, &digest, scene, engine, &entry.policy)?;
+    check_receipt(
+        &receipt,
+        id,
+        &digest,
+        scene,
+        engine,
+        &entry.policy,
+        &handoff,
+    )?;
     let receipt_bytes = serde_json::to_vec(&receipt).map_err(|e| e.to_string())?;
     write_confined_output_atomic(&root, "bridge-receipt.json", &receipt_bytes)
         .map_err(|e| e.to_string())?;
@@ -536,11 +559,17 @@ pub(super) async fn stop(entry: &HybridRunEntry) -> Result<(), String> {
         .iter()
         .filter(|s| s.mpi_scene.is_some())
     {
-        if !pending(entry) {
-            break;
+        let root = directory(entry, stage);
+        if !root.join("bridge-state.json").exists()
+            || matches!(
+                state(&root).as_deref(),
+                Some("completed" | "cancelled" | "released_failed" | "rejected")
+            )
+        {
+            continue;
         }
         let result = bridge(entry, stage, &handle, true).await;
-        if pending(entry) {
+        if state(&root).as_deref() == Some("unconfirmed") {
             return Err(result
                 .err()
                 .unwrap_or_else(|| "MPI release remains unconfirmed.".into()));

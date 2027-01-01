@@ -143,6 +143,53 @@ fn decode_field(r: &Value, model: &[u8], fields: &[u8]) -> Result<(Value, Vec<[f
     Ok((layout, values))
 }
 
+#[cfg(unix)]
+fn verified_initial(
+    root: &Path,
+    receipt: &Value,
+    identity: &Value,
+    layout: &Value,
+    model: &[u8],
+) -> Result<Vec<[f64; 3]>, String> {
+    #[derive(serde::Deserialize)]
+    struct Previous {
+        state_identity: Value,
+        values: Vec<[f64; 3]>,
+    }
+    let bytes =
+        super::shared::read_beneath(root, "mpi-attempt/handoff/m_final.json", 128 * 1024 * 1024)?;
+    if receipt["handoff"]["files"]["m_final.json"] != sha256_hex(&bytes) {
+        return Err("The previous magnetic field has changed.".into());
+    }
+    let previous: Previous = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if &previous.state_identity != identity
+        || identity["sample_count"] != previous.values.len() as u64
+    {
+        return Err("MPI continuation layout changed.".into());
+    }
+    for (i, vector) in previous.values.iter().enumerate() {
+        let start = if layout["backend"] == "fem" {
+            let id = layout["global_vertex_ids"][i]
+                .as_u64()
+                .ok_or("Missing FEM vertex ID.")?;
+            id as usize * 48 + 24
+        } else {
+            i * 40 + 16
+        };
+        let row = model
+            .get(start..start + 24)
+            .ok_or("Missing MPI initial state.")?;
+        if vector
+            .iter()
+            .enumerate()
+            .any(|(axis, v)| word(row, axis) != v.to_le_bytes())
+        {
+            return Err("MPI solver input does not match the previous final field.".into());
+        }
+    }
+    Ok(previous.values)
+}
+
 fn table<const N: usize>(
     data: &[u8],
     header: &str,
@@ -295,9 +342,12 @@ pub(super) fn publish(
         "execution_engine":format!("{}_cpu_mpi",r["engine"].as_str().unwrap_or_default()),
         "allocation":allocation,"microlab_mode":r["spec"]["mode"],"solve_id":r["solve_id"],
         "task_id":r["task_id"],"job":r["expected_slurm_job_id"],"ranks":ranks});
-    let provenance = json!({"execution":resolved,"scene_sha256":scene_sha,"revision":revision,
+    let mut provenance = json!({"execution":resolved,"scene_sha256":scene_sha,"revision":revision,
         "integrator":model["integrator"],"sample_interval_s":dt,"field_samples":"final_only",
         "step_kind":"sampling_interval","model_sha256":model["payload_sha256"]});
+    if !r["handoff"].is_null() {
+        provenance["handoff"] = r["handoff"].clone();
+    }
     state.begin_stage(
         &mut writer,
         stage_id,
@@ -352,6 +402,31 @@ pub(super) fn publish(
         provenance: Value,
         state_identity: Value,
         values: &'a [[f64; 3]],
+    }
+    #[cfg(unix)]
+    if !r["handoff"].is_null() {
+        let initial = verified_initial(root, r, &identity, &layout, &payload)?;
+        let mut start = std::io::BufWriter::new(
+            fs::File::create_new(artifacts.join("m_initial.json")).map_err(io)?,
+        );
+        let mut origin = provenance.clone();
+        origin["field_samples"] = json!("initial");
+        serde_json::to_writer(
+            &mut start,
+            &Field {
+                observable: "m",
+                unit: "1",
+                step: 0,
+                time: 0.,
+                solver_dt: 0.,
+                layout: layout.clone(),
+                provenance: origin,
+                state_identity: identity.clone(),
+                values: &initial,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        start.flush().map_err(io)?;
     }
     let mut out =
         std::io::BufWriter::new(fs::File::create_new(artifacts.join("m_final.json")).map_err(io)?);
@@ -453,6 +528,41 @@ mod tests {
             "run-17",
             "auto",
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn continuation_publishes_only_the_exact_preceding_field() {
+        for spin in [1.0, -1.0] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut r = fixture(root);
+            let payload = fs::read(root.join("mpi-attempt/mpi/model.bin")).unwrap();
+            let raw = fs::read(root.join("mpi-attempt/mpi/fields.bin")).unwrap();
+            let (layout, _) = decode_field(&r, &payload, &raw).unwrap();
+            let identity = json!({"schema_version":"magnetization_state.v1","backend":"fdm","sample_count":1,
+                "layout_sha256":sha256_hex(&serde_json::to_vec(&layout).unwrap())});
+            let prev =
+                serde_json::to_vec(&json!({"state_identity":identity,"values":[[spin,0.,0.]]}))
+                    .unwrap();
+            let folder = root.join("mpi-attempt/handoff");
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("m_final.json"), &prev).unwrap();
+            r["handoff"] = json!({"stage_id":"before","stage_index":0,"files":{"m_final.json":sha256_hex(&prev)}});
+            let published = emit(root, &r);
+            if spin < 0. {
+                assert!(published.is_err());
+                assert!(!root.join("results.zarr").exists());
+            } else {
+                published.unwrap();
+                let initial: Value = serde_json::from_slice(
+                    &fs::read(root.join("results.zarr/artifacts/m_initial.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(initial["values"], json!([[1., 0., 0.]]));
+                assert_eq!(initial["provenance"]["handoff"], r["handoff"]);
+            }
+        }
     }
 
     #[test]

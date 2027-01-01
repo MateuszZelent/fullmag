@@ -21,7 +21,7 @@ import { allocationProblem, matchesAllocation, studyMpiProblem, studyResources, 
 import { matchIdleRunner } from "./matchIdleRunner";
 import { ComputeAllocation } from "./ComputeAllocation";
 import {
-  canSplitStudy, describeHandoff, extractActiveSweepLoopFromScene, extractStudyDagStages,
+  canSplitStudy, cpuMpiStudyStagesProblem, describeHandoff, extractActiveSweepLoopFromScene, extractStudyDagStages,
   forSession, runnerStudyProblem, setStudyRouting, studyMode, studyTargets, extractStudySweepLoopsFromScene,
   type ActiveStudySweepSummary, type ComputeMode, type RemoteTarget, type StudyDagStageItem,
 } from "./computeEngineModel";
@@ -351,10 +351,8 @@ function computeFormState({ engine, routing, signedIn, stages, activeSweep, sess
     ? "The study, account or settings changed. Close this draft and review the current settings."
     : mode === "hybrid" && p.cpu_mpi
       ? "CPU MPI requires the entire study to run on MicroLab. Select MicroLab or turn off distribution."
-    : remote && p.cpu_mpi && catalog.mpiStudyEnabled &&
-        (stages.length !== 1 || stages[0].stage_kind !== "run" || stages[0].grouped || stages[0].macro || activeSweep)
-      ? "CPU MPI currently requires one ungrouped Run stage. Multi-stage studies and sweeps need additional support."
-    : (remote && signedIn ? studyMpiProblem(scene, p) : null)
+    : (remote && p.cpu_mpi && catalog.mpiStudyEnabled ? cpuMpiStudyStagesProblem(scene) : null)
+      ?? (remote && signedIn ? studyMpiProblem(scene, p) : null)
       ?? routingProblem(routing, split, stages.length, remote && signedIn ? catalog : null,
       runnerLoading, runnerResource.error, runnerChoices, selectedRunner, continuationRuns, sessionId,
       Boolean(matchingLease))

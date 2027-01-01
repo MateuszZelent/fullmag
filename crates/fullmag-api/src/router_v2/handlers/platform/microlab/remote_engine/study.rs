@@ -203,6 +203,263 @@ fn segments(
     Ok(result)
 }
 
+// Each MPI invocation materializes exactly one Run. Its successor receives the
+// verified final magnetization through the runtime handoff, never an authored
+// file or a replay of earlier stages.
+fn mpi_linear_error() -> ApiError {
+    invalid("CPU MPI requires a linear sequence of supported Run stages without groups, sweeps, actions, overrides or manual state inputs.")
+}
+
+fn empty_mpi_value(value: &serde_json::Value) -> bool {
+    value.is_null()
+        || value.as_str().is_some_and(str::is_empty)
+        || value.as_array().is_some_and(Vec::is_empty)
+        || value.as_object().is_some_and(|o| o.is_empty())
+}
+
+fn check_mpi_run_payload(
+    payload: &std::collections::BTreeMap<String, serde_json::Value>,
+    id: &str,
+) -> Result<(), ApiError> {
+    for (key, value) in payload {
+        let valid = match key.as_str() {
+            "kind" => value == "run",
+            "stage_id" | "id" => value == id,
+            "entrypoint_kind" => value == "flat_run",
+            "enabled" => value.is_boolean(),
+            "label" | "integrator" => value.is_string(),
+            "fixed_timestep" | "adaptive_timestep" | "until_seconds" => true,
+            // A disabled or empty sampling policy adds no output requests.
+            "sampling" => {
+                value.is_null()
+                    || value.as_object().is_some_and(|o| {
+                        o.len() == 1
+                            && o.get("outputs")
+                                .is_some_and(|v| v.as_array().is_some_and(Vec::is_empty))
+                    })
+            }
+            "interactive_session_requested" | "wait_for_solve" => value == false,
+            // The Python exporter emits these unset fields for a Run.
+            "algorithm" | "relax_algorithm" | "torque_tolerance" | "energy_tolerance"
+            | "max_steps" | "demag_interval_s" | "spin_wave_response" => {
+                empty_mpi_value(value)
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(mpi_linear_error());
+        }
+    }
+    Ok(())
+}
+
+fn check_mpi_flat_stage(
+    stage: &fullmag_authoring::SceneStudyStageState,
+    id: &str,
+) -> Result<(), ApiError> {
+    if normalize_stage_kind(&stage.kind) != "run" || stage.entrypoint_kind != "flat_run" {
+        return Err(mpi_linear_error());
+    }
+    // Reject typed fields belonging to other stage kinds instead of dropping
+    // them while constructing the one-stage document.
+    let mut remainder = stage.clone();
+    remainder.kind.clear();
+    remainder.entrypoint_kind.clear();
+    remainder.integrator.clear();
+    remainder.fixed_timestep = Default::default();
+    remainder.adaptive_timestep = None;
+    remainder.until_seconds = Default::default();
+    remainder.extra.clear();
+    if remainder != Default::default() {
+        return Err(mpi_linear_error());
+    }
+    check_mpi_run_payload(&stage.extra, id)
+}
+
+fn same_mpi_control(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    fn number(v: &serde_json::Value) -> Option<f64> {
+        v.as_f64()
+            .or_else(|| v.as_str()?.parse().ok())
+            .filter(|n: &f64| n.is_finite())
+    }
+    match (number(a), number(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+fn mpi_segments(
+    scene: &SceneDocument,
+    policy: &RemoteEnginePolicy,
+) -> Result<Vec<(Step, SceneDocument)>, ApiError> {
+    policy.require_study_mpi(EngineTarget::PcssPerCompute)?;
+    policy.check_study_resources(scene)?;
+    if !matches!(scene.study.requested_backend.as_str(), "fem" | "fdm")
+        || scene.study.requested_precision != "double"
+        || scene.study.requested_mode != "strict"
+        || scene.study.parallel_execution != Default::default()
+        || scene.study.table_autosave.is_some()
+    {
+        return Err(mpi_linear_error());
+    }
+
+    let mut result = Vec::new();
+    let mut ids = HashSet::new();
+    let mut add = |id: &str, label: &str, mut segment: SceneDocument| -> Result<(), ApiError> {
+        if !mpi_study::valid_stage_id(id)
+            || policy.resolve_stage_target(id, "run", None).0 != EngineTarget::PcssPerCompute
+        {
+            return Err(mpi_linear_error());
+        }
+        segment.study.wait_for_solve = Some(false);
+        segment.study.interactive_session_requested = Some(false);
+        segment.study.output_storage = None;
+        result.push((
+            Step {
+                id: id.into(),
+                kind: "run".into(),
+                label: if label.trim().is_empty() {
+                    "Run".into()
+                } else {
+                    label.into()
+                },
+                target: EngineTarget::PcssPerCompute,
+            },
+            segment,
+        ));
+        Ok(())
+    };
+
+    if let Some(pipeline) = &scene.study.study_pipeline {
+        if pipeline.nodes.len() > 128 {
+            return Err(mpi_linear_error());
+        }
+        // A flat shadow must agree with the authoritative pipeline. Otherwise
+        // slicing it could change which physics the materializer sees.
+        if !scene.study.stages.is_empty() && scene.study.stages.len() != pipeline.nodes.len() {
+            return Err(mpi_linear_error());
+        }
+        for (index, node) in pipeline.nodes.iter().enumerate() {
+            let StudyPipelineNode::Primitive(p) = node else {
+                return Err(mpi_linear_error());
+            };
+            if p.stage_kind != fullmag_authoring::StudyPrimitiveStageKind::Run
+                || !mpi_study::valid_stage_id(&p.id)
+                || !ids.insert(p.id.clone())
+            {
+                return Err(mpi_linear_error());
+            }
+            check_mpi_run_payload(&p.payload, &p.id)?;
+            if p.payload
+                .get("enabled")
+                .is_some_and(|v| v.as_bool() != Some(true))
+            {
+                return Err(mpi_linear_error());
+            }
+            if let Some(flat) = scene.study.stages.get(index) {
+                if flat
+                    .extra
+                    .get("stage_id")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(p.id.as_str())
+                    || flat
+                        .extra
+                        .get("enabled")
+                        .is_some_and(|v| v.as_bool() != Some(p.enabled))
+                {
+                    return Err(mpi_linear_error());
+                }
+                check_mpi_flat_stage(flat, &p.id)?;
+                let flat = serde_json::to_value(flat).map_err(|_| mpi_linear_error())?;
+                for key in [
+                    "integrator",
+                    "fixed_timestep",
+                    "adaptive_timestep",
+                    "until_seconds",
+                ] {
+                    if let Some(value) = flat.get(key).filter(|v| !empty_mpi_value(v)) {
+                        if !p
+                            .payload
+                            .get(key)
+                            .is_some_and(|v| same_mpi_control(value, v))
+                        {
+                            return Err(mpi_linear_error());
+                        }
+                    }
+                }
+            }
+            if !p.enabled {
+                continue;
+            }
+            let mut segment = scene.clone();
+            let nodes = &mut segment.study.study_pipeline.as_mut().unwrap().nodes;
+            nodes.truncate(0);
+            let mut primitive = p.clone();
+            primitive
+                .payload
+                .entry("kind".into())
+                .or_insert_with(|| "run".into());
+            primitive
+                .payload
+                .entry("entrypoint_kind".into())
+                .or_insert_with(|| "flat_run".into());
+            primitive
+                .payload
+                .entry("stage_id".into())
+                .or_insert_with(|| p.id.clone().into());
+            nodes.push(StudyPipelineNode::Primitive(primitive));
+            if !segment.study.stages.is_empty() {
+                segment.study.stages = vec![segment.study.stages[index].clone()];
+            }
+            add(&p.id, &p.label, segment)?;
+        }
+    } else {
+        if scene.study.stages.len() > 128 {
+            return Err(mpi_linear_error());
+        }
+        for (index, stage) in scene.study.stages.iter().enumerate() {
+            let fallback = format!("scene-stage-{index}");
+            let id = stage
+                .extra
+                .get("stage_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&fallback);
+            if !ids.insert(id.to_string()) {
+                return Err(mpi_linear_error());
+            }
+            check_mpi_flat_stage(stage, id)?;
+            if stage.extra.get("enabled").is_some_and(|v| !v.is_boolean()) {
+                return Err(mpi_linear_error());
+            }
+            if stage
+                .extra
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            {
+                continue;
+            }
+            let mut segment = scene.clone();
+            let mut frozen = stage.clone();
+            frozen.extra.insert("stage_id".into(), id.into());
+            segment.study.stages = vec![frozen];
+            let label = stage
+                .extra
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Run");
+            add(id, label, segment)?;
+        }
+    }
+    if result.is_empty()
+        || result.len() > 128
+        || (result.len() > 1 && scene.study.initial_state.is_some())
+    {
+        return Err(mpi_linear_error());
+    }
+    Ok(result)
+}
+
 pub(super) async fn capture(
     app: &crate::AppState,
     study: &CurrentStudy,
@@ -265,23 +522,12 @@ pub(super) fn export(
     policy: &RemoteEnginePolicy,
 ) -> Result<Vec<HybridStageRunInput>, ApiError> {
     let mut capture = shared::MeshCapture::default();
-    if policy.pcss_defaults.cpu_mpi.is_some() {
-        policy.require_study_mpi(EngineTarget::PcssPerCompute)?;
-        if !matches!(scene.study.requested_backend.as_str(), "fem" | "fdm")
-            || scene.study.requested_precision != "double"
-            || scene.study.requested_mode != "strict"
-        {
-            return Err(invalid("Select FEM or FDM with double precision and strict mode for CPU MPI."));
-        }
-        let steps = steps(scene, policy)?;
-        if steps.len() != 1 || steps[0].kind != "run" || steps[0].target != EngineTarget::PcssPerCompute {
-            return Err(invalid("CPU MPI currently requires one Run stage routed to PCSS Per Compute."));
-        }
-        if !mpi_study::valid_stage_id(&steps[0].id) {
-            return Err(invalid("The CPU MPI stage ID must contain only letters, digits, dots, underscores or hyphens."));
-        }
-    }
-    segments(scene, policy)?
+    let segments = if policy.pcss_defaults.cpu_mpi.is_some() {
+        mpi_segments(scene, policy)?
+    } else {
+        segments(scene, policy)?
+    };
+    segments
         .into_iter()
         .map(|(step, scene)| {
             let mut mpi_scene = None;
@@ -339,6 +585,161 @@ mod tests {
         SweepInitialStateSeed, SweepLoopNode, SweepStatePolicy, STUDY_PIPELINE_VERSION_V3,
     };
     use std::collections::BTreeMap;
+
+    fn mpi_test_policy() -> RemoteEnginePolicy {
+        let mut policy = RemoteEnginePolicy::default();
+        policy.pcss_defaults.partition = Partition::Standard;
+        policy.pcss_defaults.requested_device = RequestedDevice::Cpu;
+        policy.pcss_defaults.num_cpus = 24;
+        policy.pcss_defaults.memory_gb = 64;
+        policy.pcss_defaults.cpu_mpi = Some(CpuMpiDefaults {
+            nodes: 2,
+            ranks_per_node: 1,
+            fabric: super::super::mpi_policy::CpuMpiFabric::InfinibandRequired,
+            mode: None,
+        });
+        policy
+            .stage_kind_routes
+            .insert("run".into(), EngineTarget::PcssPerCompute);
+        policy
+    }
+
+    fn mpi_test_scene() -> SceneDocument {
+        serde_json::from_value(serde_json::json!({
+            "revision": 7,
+            "study": {
+                "requested_backend": "fem",
+                "requested_device": "cpu",
+                "requested_precision": "double",
+                "requested_mode": "strict",
+                "study_pipeline": {
+                    "version": "study_pipeline.v3",
+                    "nodes": [
+                        {"node_kind": "primitive", "id": "pulse", "label": "Pulse",
+                         "stage_kind": "run", "payload": {"until_seconds": 1e-12,
+                         "wait_for_solve": false, "interactive_session_requested": false,
+                         "sampling": {"outputs": []}, "demag_interval_s": ""}},
+                        {"node_kind": "primitive", "id": "decay", "label": "Decay",
+                         "stage_kind": "run", "payload": {"until_seconds": 2e-12}}
+                    ]
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn mpi_segments_preserve_order_and_stage_configuration() {
+        let scene = mpi_test_scene();
+        let policy = mpi_test_policy();
+        let segments = mpi_segments(&scene, &policy).unwrap();
+        assert_eq!(segments.len(), 2);
+        for (index, (step, segment)) in segments.iter().enumerate() {
+            let (id, duration) = [("pulse", 1e-12), ("decay", 2e-12)][index];
+            assert_eq!(step.id, id);
+            assert_eq!(step.kind, "run");
+            assert_eq!(step.target, EngineTarget::PcssPerCompute);
+            assert_eq!(segment.revision, scene.revision);
+            let nodes = &segment.study.study_pipeline.as_ref().unwrap().nodes;
+            assert_eq!(nodes.len(), 1);
+            let StudyPipelineNode::Primitive(node) = &nodes[0] else {
+                panic!("expected Run")
+            };
+            assert_eq!(node.id, id);
+            assert_eq!(node.payload["until_seconds"], serde_json::json!(duration));
+            assert_eq!(node.payload["stage_id"], id);
+            assert_eq!(node.payload["entrypoint_kind"], "flat_run");
+            assert!(segment.study.initial_state.is_none());
+        }
+
+        let flat: SceneDocument = serde_json::from_value(serde_json::json!({
+            "revision": 7,
+            "study": {"requested_backend": "fdm", "requested_device": "cpu",
+                "stages": [
+                    {"kind": "run", "entrypoint_kind": "flat_run", "until_seconds": 1e-12},
+                    {"kind": "run", "entrypoint_kind": "flat_run", "until_seconds": 2e-12,
+                     "stage_id": "decay"}
+                ]}
+        }))
+        .unwrap();
+        let segments = mpi_segments(&flat, &policy).unwrap();
+        assert_eq!(segments[0].0.id, "scene-stage-0");
+        assert_eq!(segments[1].0.id, "decay");
+        assert_eq!(segments[0].1.study.stages.len(), 1);
+        assert_eq!(segments[1].1.study.stages.len(), 1);
+        assert_eq!(
+            segments[0].1.study.stages[0].extra["stage_id"],
+            "scene-stage-0"
+        );
+    }
+
+    #[test]
+    fn mpi_segments_reject_unsafe_or_ambiguous_studies() {
+        let policy = mpi_test_policy();
+        let source = serde_json::to_value(mpi_test_scene()).unwrap();
+        let reject = |value: serde_json::Value| {
+            let scene: SceneDocument = serde_json::from_value(value).unwrap();
+            assert!(mpi_segments(&scene, &policy).is_err());
+        };
+        for node in [
+            serde_json::json!({"node_kind": "group", "id": "group", "label": "Group", "children": []}),
+            serde_json::json!({"node_kind": "macro", "id": "macro", "label": "Macro", "macro_kind": "relax_run"}),
+            serde_json::json!({"node_kind": "sweep", "id": "sweep", "label": "Sweep", "axes": [],
+                "state_policy": {"kind": "independent"}, "children": []}),
+            serde_json::json!({"node_kind": "primitive", "id": "relax", "label": "Relax", "stage_kind": "relax"}),
+            serde_json::json!({"node_kind": "primitive", "id": "field", "label": "Field", "stage_kind": "set_field"}),
+        ] {
+            let mut value = source.clone();
+            value["study"]["study_pipeline"]["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(node);
+            reject(value);
+        }
+        for (key, payload) in [
+            ("interactive_session_requested", serde_json::json!(true)),
+            ("wait_for_solve", serde_json::json!(true)),
+            ("initial_state_ref", serde_json::json!("old")),
+            (
+                "initial_state",
+                serde_json::json!({"kind": "authored_initial_state"}),
+            ),
+            (
+                "initial_state_overlay",
+                serde_json::json!({"kind": "override"}),
+            ),
+            (
+                "magnetization_assignments",
+                serde_json::json!({"assignments": []}),
+            ),
+            ("inputs", serde_json::json!([{"port_id": "m"}])),
+            ("autosave", serde_json::json!({"enabled": true})),
+            (
+                "parallel_execution",
+                serde_json::json!({"mode": "adaptive"}),
+            ),
+        ] {
+            let mut value = source.clone();
+            value["study"]["study_pipeline"]["nodes"][1]["payload"][key] = payload;
+            reject(value);
+        }
+        let mut duplicate = source.clone();
+        duplicate["study"]["study_pipeline"]["nodes"][1]["id"] = serde_json::json!("pulse");
+        reject(duplicate);
+        let mut initial = source.clone();
+        initial["study"]["initial_state"] =
+            serde_json::json!({"source_path": "old.zarr", "format": "zarr"});
+        reject(initial);
+        let mut parallel = source.clone();
+        parallel["study"]["parallel_execution"] = serde_json::json!({"mode": "adaptive"});
+        reject(parallel);
+        let mut conflicting = source;
+        conflicting["study"]["stages"] = serde_json::json!([
+            {"kind": "run", "entrypoint_kind": "flat_run", "stage_id": "pulse", "until_seconds": 9e-12},
+            {"kind": "run", "entrypoint_kind": "flat_run", "stage_id": "decay", "until_seconds": 2e-12}
+        ]);
+        reject(conflicting);
+    }
 
     #[test]
     fn active_sweep_loop_in_scene_fails_closed_to_study_dag_orchestrator() {

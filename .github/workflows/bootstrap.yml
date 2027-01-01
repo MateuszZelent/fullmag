@@ -374,6 +374,7 @@ jobs:
           src/kernel/layout/compute-engine/ComputeEngineDialog.test.tsx
           src/kernel/layout/compute-engine/allocationRules.test.ts
           src/kernel/runtime/computeEngineRun.test.ts
+          src/kernel/layout/compute-engine/computeEngineModel.test.ts
 
       - name: Install Chromium for browser fixture smoke
         run: pnpm --dir apps/control-room exec playwright install --with-deps chromium

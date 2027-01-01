@@ -3,6 +3,7 @@ import { buildAddStudyPipelineSweepMergePatch } from "@/shared/domain/study/swee
 
 import {
   canSplitStudy,
+  cpuMpiStudyStagesProblem,
   forSession,
   setStudyRouting,
   runnerStudyProblem,
@@ -264,6 +265,35 @@ describe("computeEngineModel", () => {
     expect(describeHandoff("pcss_reserved", "pcss_reserved").zeroBounce).toBe(false);
     expect(describeHandoff("pcss_reserved", "pcss_per_compute").direction).toBe("remote_to_remote_via_local");
     expect(describeHandoff("pcss_per_compute", "local").label).toMatch(/local/i);
+  });
+
+  it("accepts only a linear sequence of Run stages with default continuation for MPI", () => {
+    const run = (id: string, payload: Record<string, unknown> = {}) =>
+      ({ node_kind: "primitive", id, stage_kind: "run", payload });
+    const scene = (...nodes: unknown[]) => ({ study: { study_pipeline: { nodes } } });
+    expect(cpuMpiStudyStagesProblem(scene(run("a")))).toBeNull();
+    expect(cpuMpiStudyStagesProblem(scene(run("a"), run("b")))).toBeNull();
+    expect(cpuMpiStudyStagesProblem(scene(run("a"), { node_kind: "group", enabled: false }))).not.toBeNull();
+    expect(cpuMpiStudyStagesProblem(scene(run("a"), { ...run("b"), enabled: false }))).toBeNull();
+    const pair = scene(run("a"), run("b"));
+    expect(cpuMpiStudyStagesProblem({ study: { ...pair.study, initial_state: { source_path: "old.zarr" } } })).not.toBeNull();
+    expect(cpuMpiStudyStagesProblem(scene(run("a", { initial_state_ref: "old" })))).not.toBeNull();
+    expect(cpuMpiStudyStagesProblem(scene(run("a", { wait_for_solve: false })))).toBeNull();
+    expect(cpuMpiStudyStagesProblem({ study: { stages: [{ kind: "run" }, { kind: "time_evolution" }] } })).toBeNull();
+    for (const node of [
+      { node_kind: "group", children: [run("b")] },
+      { node_kind: "macro", macro_kind: "relax_run" },
+      { node_kind: "sweep", enabled: true },
+      { node_kind: "primitive", id: "b", stage_kind: "relax" },
+      { node_kind: "primitive", id: "b", enabled: false, stage_kind: "eigenmodes" },
+      { node_kind: "primitive", id: "b", stage_kind: "set_field" },
+    ]) expect(cpuMpiStudyStagesProblem(scene(run("a"), node))).not.toBeNull();
+    for (const payload of [
+      { initial_state_ref: "saved-m" }, { initial_state: { kind: "authored_initial_state" } },
+      { initial_state_overlay: { kind: "override" } }, { inputs: [{ port_id: "m" }] },
+    ]) expect(cpuMpiStudyStagesProblem(scene(run("a"), run("b", payload)))).not.toBeNull();
+    expect(cpuMpiStudyStagesProblem(scene(run("a"), run("a")))).not.toBeNull();
+    expect(cpuMpiStudyStagesProblem(scene())).not.toBeNull();
   });
 
   it("routes actual enabled stages only and scopes hybrid overrides to one study", () => {

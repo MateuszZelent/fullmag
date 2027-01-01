@@ -13,6 +13,7 @@ import type { RunnerSummary } from "@/kernel/api/microLabRunners";
 let measurementId = "two";
 let studyResources: unknown;
 let singleRun = false;
+let linearRuns = false;
 let activeSessionId: string | null = "session-1";
 const mockRemoteEngine = vi.fn();
 const mockRunners = vi.fn();
@@ -43,9 +44,9 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
     requested_precision: "double",
     compute_resources: studyResources,
     study_pipeline: { nodes: [
-      ...(singleRun ? [] : [{ id: "one", stage_kind: "relax", label: "Initial state" }]),
+      ...(singleRun ? [] : [{ id: "one", stage_kind: linearRuns ? "run" : "relax", label: "Initial state" }]),
       { id: measurementId, stage_kind: "run", label: "Measurement" },
-      { id: "hidden", enabled: false, stage_kind: "eigenmodes", label: "Disabled stage" },
+      { id: "hidden", enabled: false, stage_kind: singleRun || linearRuns ? "run" : "eigenmodes", label: "Disabled stage" },
     ] },
   } } }),
 }));
@@ -79,6 +80,7 @@ describe("ComputeEngineDialog", () => {
     measurementId = "two";
     studyResources = undefined;
     singleRun = false;
+    linearRuns = false;
     activeSessionId = "session-1";
     if (root) {
       await act(async () => {
@@ -312,14 +314,14 @@ describe("ComputeEngineDialog", () => {
       cpu_mpi_model_v2_enabled: true, cpu_mpi_study_enabled: true });
     await mountDialog();
     await act(async () => radio("pcss").click());
-    expect(document.body.textContent).toContain("one ungrouped Run stage");
+    expect(document.body.textContent).toContain("linear sequence of Run stages");
     expect(button("Apply").disabled).toBe(true);
     expect(mockQueue.mock.calls.map(([, request]) => request.operation)).toEqual(["catalog"]);
     expect(updatePolicy).not.toHaveBeenCalled();
   });
 
   it("clears the project when changing from a project mode to a personal MPI mode", async () => {
-    singleRun = true;
+    linearRuns = true;
     const { policy, updatePolicy } = setup();
     mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
       ...policy, pcss_defaults: { ...policy.pcss_defaults, partition: "standard", requested_device: "cpu",

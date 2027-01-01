@@ -324,6 +324,40 @@ export function extractStudyDagStages(scene: unknown): readonly StudyDagStageIte
   return extracted;
 }
 
+/** The MPI bridge preserves state only between consecutive primitive Run stages. */
+export function cpuMpiStudyStagesProblem(scene: unknown): string | null {
+  const unsupported = "CPU MPI requires a linear sequence of Run stages without groups, macros or sweeps.";
+  const override = "CPU MPI requires default magnetization continuation between Run stages.";
+  const root = record(scene);
+  const study = record(root.study ?? record(root.scene).study ?? root);
+  const pipeline = study.study_pipeline;
+  const nodes = pipeline != null ? record(pipeline).nodes : study.stages;
+  if (!Array.isArray(nodes) || nodes.length > 128) return unsupported;
+  let active = 0;
+  const ids = new Set<string>();
+  for (const [index, value] of nodes.entries()) {
+    const node = record(value);
+    if ((node.node_kind != null && node.node_kind !== "primitive") || Array.isArray(node.children) ||
+        typeof node.macro_kind === "string") return unsupported;
+    const kind = pipeline != null ? node.stage_kind : node.kind;
+    if (typeof kind !== "string" || normalizeStageKindForUi(kind) !== "run") return unsupported;
+    const rawId = pipeline != null ? node.id : node.stage_id ?? `scene-stage-${index}`;
+    if (typeof rawId !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(rawId) ||
+        rawId === "." || rawId === ".." || ids.has(rawId)) {
+      return "CPU MPI requires distinct, valid Run stage IDs.";
+    }
+    const payload = pipeline != null ? record(node.payload) : node;
+    if (["initial_state_ref", "initial_state", "initial_state_overlay", "state_source", "start_from",
+         "magnetization_assignments", "initial_magnetization", "stage_magnetization_assignments", "inputs"]
+        .some(key => Object.hasOwn(payload, key))) return override;
+    if (payload.interactive_session_requested === true || payload.wait_for_solve === true) return unsupported;
+    ids.add(rawId);
+    if (node.enabled !== false) active++;
+  }
+  if (active > 1 && study.initial_state != null) return override;
+  return active ? null : unsupported;
+}
+
 /** Informative preflight. The coordinator rechecks the frozen study and the image pin. */
 export function runnerStudyProblem(
   scene: unknown,
