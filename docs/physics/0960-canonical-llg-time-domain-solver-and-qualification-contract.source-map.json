@@ -666,6 +666,11 @@
       "scope": "A pause between output ticks preserves the original schedule."
     },
     {
+      "path": "crates/fullmag-runner/src/table_autosave.rs",
+      "symbol": "fem_table_of_a_live_segment_resumes_at_the_next_grid_tick",
+      "scope": "A table of a live segment waits for the next tick and does not store the pause state again."
+    },
+    {
       "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
       "symbol": "llg_pause_retains_thermal_stream_and_rejects_lost_runtime",
       "scope": "A thermal stage retains the resolved entropy seed and interval offset, and a missing runtime cannot be silently replaced."

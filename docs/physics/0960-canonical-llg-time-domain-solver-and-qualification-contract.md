@@ -1338,6 +1338,7 @@ increment, while each relaxation must independently hold a strict certificate.
 | `crates/fullmag-runner/src/fem/relax/llg_overdamped.rs` | `pausing_after_acceptance_keeps_the_last_step` | Check the terminal step and time after a pause. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `fixed_fem_pause_keeps_the_authored_stage` | Check the original stage and the remaining duration on resume. |
 | `crates/fullmag-runner/src/time_events.rs` | `resumed_fixed_fem_events_keep_the_original_grid` | Check the next sample after a pause between ticks. |
+| `crates/fullmag-runner/src/table_autosave.rs` | `fem_table_of_a_live_segment_resumes_at_the_next_grid_tick` | Check the first table row after a live pause, also on a stored tick. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `llg_pause_retains_thermal_stream_and_rejects_lost_runtime` | Odrzucenie wznowienia po utracie solvera i kontrola ziarna oraz przesunięcia. |
 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | Expose the public study-level solver authoring API. |
 | `crates/fullmag-plan/src/validate.rs` | `planned_study_controls` | Resolve the automatic time integrator and keep the request. |

@@ -1138,6 +1138,45 @@ mod tests {
     }
 
     #[test]
+    fn fem_table_of_a_live_segment_resumes_at_the_next_grid_tick() {
+        let origin = 40e-12;
+        let end = origin + 10e-12;
+        // A new stage, a pause between two ticks, and a pause on a tick that is already stored.
+        for (pause, ticks) in [
+            (0.0, vec![0.0, 2e-12, 4e-12, 6e-12, 8e-12, 10e-12]),
+            (3e-12, vec![4e-12, 6e-12, 8e-12, 10e-12]),
+            (4e-12, vec![6e-12, 8e-12, 10e-12]),
+        ] {
+            let start = origin + pause;
+            let clock = FieldScheduleClock::live_fem_segment(origin, start, end);
+            let mut table = TableStore::new(config(2e-12));
+            let mut stored = Vec::new();
+            let steps = ((end - start) / 0.5e-12_f64).round() as u64;
+            for step in 0..=steps {
+                let time = step as f64 * 0.5e-12;
+                if table.append_if_due_on_clock(&stats(step, time), clock).unwrap() {
+                    assert_eq!(table.last_row().unwrap().sample_policy, None);
+                    stored.push(pause + time);
+                }
+            }
+            assert_eq!(stored.len(), ticks.len(), "pause {pause}: {stored:?}");
+            for (time, tick) in stored.iter().zip(&ticks) {
+                assert!((time - tick).abs() < 1e-24, "{time} {tick}");
+            }
+        }
+    }
+
+    #[test]
+    fn fem_table_keeps_the_final_state_of_a_short_live_segment() {
+        let clock = FieldScheduleClock::live_fem_segment(0.0, 2.5e-12, 4e-12);
+        let mut table = TableStore::new(config(2e-12));
+        let due = table.append_if_due_on_clock(&stats(1, 0.5e-12), clock);
+        assert!(!due.unwrap());
+        assert!(table.append_final_if_needed(&stats(1, 0.5e-12)).unwrap());
+        assert_eq!(table.revision(), 1);
+    }
+
+    #[test]
     fn fem_table_uses_the_stage_start_after_the_first_accepted_row() {
         let clock = FieldScheduleClock::Fem { origin: 40e-12, offset: 0.0, end: 43e-12, resumed_at: None };
         let mut store = TableStore::new(config(1.5e-12));
