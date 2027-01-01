@@ -38,7 +38,7 @@ export function MicroLabProjectPicker({ projects, value, select, id, onClear }: 
               }
             }}>
             <Folder size={15} aria-hidden="true" />
-            <span title={current?.name}>{current?.name ?? (onClear ? "No PCSS project" : "Search projects…")}</span>
+            <span title={current?.name}>{current?.name ?? (onClear ? "No MicroLab project" : "Search projects…")}</span>
             <ChevronsUpDown size={14} aria-hidden="true" />
           </Button>
         </PopoverTrigger>
@@ -51,9 +51,9 @@ export function MicroLabProjectPicker({ projects, value, select, id, onClear }: 
             <CommandInput ref={input} value={query} onValueChange={setQuery} placeholder="Project name or ID…" />
             <CommandList>
               <CommandEmpty>No projects match this search.</CommandEmpty>
-              {onClear && matches("No PCSS project sync to this computer", query) && (
+              {onClear && matches("No MicroLab project sync to this computer", query) && (
                 <CommandItem value="no-pcss-project" onSelect={() => { onClear(); setOpen(false); setQuery(""); }}>
-                  <span>No PCSS project · sync to this computer</span>
+                  <span>No MicroLab project · sync to this computer</span>
                   {value === null && <Check size={14} aria-hidden="true" />}
                 </CommandItem>
               )}

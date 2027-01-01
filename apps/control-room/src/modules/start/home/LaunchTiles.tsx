@@ -73,7 +73,7 @@ export function LaunchTiles({ disabledReasons, onRunCommand }: LaunchTilesProps)
               </span>
               {!solver && <ChevronRight className="fm-quick-arrow" size={14} aria-hidden="true" />}
               <span className="fm-start-tile__desc" id={descriptionId}>
-                {remote ? "Queue a PCSS session or connect to a Fullmag server." : tile.description}
+                {remote ? "Queue a MicroLab session or connect to a Fullmag server." : tile.description}
               </span>
               <span className="fm-start-tile__foot">
                 <span

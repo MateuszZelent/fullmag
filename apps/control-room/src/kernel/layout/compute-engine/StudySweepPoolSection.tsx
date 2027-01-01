@@ -214,16 +214,16 @@ export function StudySweepPoolSection({
     ? "Sweep workers cannot run MPI studies. Select a single-host study and allocation to use this pool."
     : null;
   const validationProblem = mpiProblem ?? (!local && !signedIn
-    ? "Sign in to MicroLab to plan and launch PCSS study sweep pools."
-    : !local && catalog.loading ? "Loading your PCSS projects…"
+    ? "Sign in to MicroLab to plan and launch study sweep pools."
+    : !local && catalog.loading ? "Loading your MicroLab projects…"
     : !local && catalog.error ? catalog.error
     : !sessionId ? "Open a committed Fullmag session before launching a study sweep pool."
     : sweep.sceneRevision === null ? "Commit or reload the scene so the sweep pool can pin a scene revision."
-    : !local && !projectId ? "Select a PCSS project to store sweep pool scratch and Zarr outputs."
+    : !local && !projectId ? "Select a MicroLab project to store sweep pool scratch and Zarr outputs."
     : !local && catalog.projects.length > 0 && !catalog.projects.some(p => p.id === projectId)
-      ? "The selected project is unavailable. Choose an available PCSS project."
+      ? "The selected project is unavailable. Choose an available MicroLab project."
     : !local && catalog.partitions.length > 0 && !catalog.partitions.includes(partition)
-      ? "Select an available PCSS partition."
+      ? "Select an available MicroLab partition."
     : gpuPartitionProblem ?? fmrInputProblem ?? (
       sweep.isFmrFieldMap && (!Number.isInteger(memoryGb) || memoryGb < 1 || memoryGb > 2048)
         ? "Choose 1 to 2048 GiB for the FMR worker memory budget."
@@ -366,7 +366,7 @@ export function StudySweepPoolSection({
   );
 
   const restoreUnavailable = restoreTarget && !restoreTarget.local && !signedIn
-    ? "Sign in to restore the saved PCSS pool."
+    ? "Sign in to restore the saved MicroLab pool."
     : typeof getSweepRun !== "function" ? "The saved pool cannot be loaded." : null;
   const restoreError = restoreUnavailable ?? restoreFailure;
 
@@ -649,7 +649,7 @@ export function StudySweepPoolSection({
         <div className="fm-ce__sweep-title">
           <GitFork size={16} aria-hidden="true" />
           <div>
-            <strong>{local ? "Parametric Study Sweep — Local" : "Parametric Study Sweep — PCSS Parallel Pool"}</strong>
+            <strong>{local ? "Parametric Study Sweep — Local" : "Parametric Study Sweep — MicroLab Parallel Pool"}</strong>
             <p>
               {sweep.label} · {sweep.axesSummary}
             </p>
@@ -704,7 +704,7 @@ export function StudySweepPoolSection({
             if (nextLocal) setPartition(requestedDevice === "gpu" ? "proxima" : "proxima-cpu");
           }}>
           <option value="local">Local</option>
-          <option value="pcss" disabled={initialLocal}>PCSS parallel pool</option>
+          <option value="pcss" disabled={initialLocal}>MicroLab parallel pool</option>
         </select>
       </label>
 
@@ -766,7 +766,7 @@ export function StudySweepPoolSection({
         <div className="fm-ce__results">
           <div>
             <strong>Connect MicroLab for parallel sweep pools</strong>
-            <p>Sign in to PCSS MicroLab to run Pilot (#0) sizing and parallel Slurm pools.</p>
+            <p>Sign in to MicroLab to run Pilot (#0) sizing and parallel Slurm pools.</p>
           </div>
           <Button onClick={onConnect} type="button">
             Open settings
@@ -812,9 +812,9 @@ export function StudySweepPoolSection({
             </fieldset>
 
             {!local && <label className="fm-ce__field">
-              PCSS partition
+              MicroLab partition
               <select
-                aria-label="Sweep PCSS partition"
+                aria-label="Sweep MicroLab partition"
                 disabled={busy}
                 onChange={(e) => setPartition(e.currentTarget.value as MicroLabPoolPartition)}
                 value={partition}

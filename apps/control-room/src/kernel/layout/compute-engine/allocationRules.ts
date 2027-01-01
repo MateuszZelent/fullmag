@@ -63,13 +63,13 @@ export function allocationProblem(
 ): string | null {
   if (catalog.loading) return "Loading your projects…";
   if (catalog.error) return catalog.error;
-  if (!catalog.projects.length) return "You don’t have access to a project with PCSS storage.";
+  if (!catalog.projects.length) return "You don’t have access to a project with MicroLab storage.";
   if (!catalog.projects.some(project => project.id === data.project_id)) {
     return data.project_id ? "The saved project is unavailable. Choose another project."
-      : "Select a project to use its PCSS allocation.";
+      : "Select a project to use its MicroLab allocation.";
   }
   if (!catalog.partitions.includes(data.partition)) {
-    return "Select an available PCSS partition.";
+    return "Select an available MicroLab partition.";
   }
   const problem = validateGpuPartitionChoice(data.requested_device, data.partition);
   if (problem) return problem;
@@ -89,10 +89,10 @@ export function allocationProblem(
       return "Choose 6–124 solver CPUs per node, divided evenly between ranks.";
   }
   if (!mpi && !hasMatchingReservation && data.num_cpus < PCSS_MINIMUM_NUM_CPUS) {
-    return `New PCSS allocations require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores.`;
+    return `New MicroLab allocations require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores.`;
   }
   if ((mpi || !hasMatchingReservation) && data.memory_gb < PCSS_MINIMUM_MEMORY_GB) {
-    return `New PCSS allocations require at least ${PCSS_MINIMUM_MEMORY_GB} GB RAM.`;
+    return `New MicroLab allocations require at least ${PCSS_MINIMUM_MEMORY_GB} GB RAM.`;
   }
   if (target === "pcss_reserved") {
     if (!Number.isInteger(data.reserved_duration_minutes) || data.reserved_duration_minutes < 30 ||

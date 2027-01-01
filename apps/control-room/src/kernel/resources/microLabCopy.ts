@@ -29,7 +29,7 @@ export function fileParts(path: string) {
     parts.length > 65 ||
     !parts.every((part) => part.length > 0 && part !== "." && part !== ".." && !/[\\:\x00-\x1f]/.test(part))
   )
-    throw new Error("Invalid PCSS result path");
+    throw new Error("Invalid MicroLab result path");
   return parts;
 }
 
@@ -57,10 +57,23 @@ function expectedBlockSize(file: RemoteFile, offset: number) {
   return Math.min(BLOCK, file.size - offset);
 }
 
+// Resolve once per batch. A previous download keeps its original resume journal.
+export async function resolveCopyFolder(folder: FileSystemDirectoryHandle, taskId: number) {
+  const name = "Fullmag-MicroLab-" + taskId;
+  for (const candidate of [name, "Fullmag-PCSS-" + taskId]) {
+    try {
+      return await folder.getDirectoryHandle(candidate);
+    } catch (error) {
+      if ((error as Error).name !== "NotFoundError") throw error;
+    }
+  }
+  return folder.getDirectoryHandle(name, { create: true });
+}
+
 // An opaque remote version plus a digest of every committed block lets a later
 // login resume without trusting a file merely because its length is right.
 export async function copyFile(
-  folder: FileSystemDirectoryHandle,
+  job: FileSystemDirectoryHandle,
   taskId: number,
   file: RemoteFile,
   read: ReadBlock,
@@ -69,9 +82,8 @@ export async function copyFile(
   signal.throwIfAborted();
   const parts = fileParts(file.path);
   if (!Number.isSafeInteger(file.size) || file.size < 0 || !/^[a-f0-9]{64}$/.test(file.version))
-    throw new Error("Invalid PCSS result metadata");
+    throw new Error("Invalid MicroLab result metadata");
   const basename = parts.pop()!;
-  const job = await folder.getDirectoryHandle("Fullmag-PCSS-" + taskId, { create: true });
   const [records, results, key] = await Promise.all([
     job.getDirectoryHandle(".fullmag-resume", { create: true }),
     job.getDirectoryHandle("results", { create: true }),
@@ -118,7 +130,7 @@ export async function copyFile(
       signal.throwIfAborted();
       const bytes = await read({ task_id: taskId, path: file.path, version: file.version, offset });
       signal.throwIfAborted();
-      if (bytes.byteLength !== expectedBlockSize(file, offset)) throw new Error("Incomplete PCSS block");
+      if (bytes.byteLength !== expectedBlockSize(file, offset)) throw new Error("Incomplete MicroLab block");
       const digest = await sha256(bytes);
       await writer.write({ type: "write", position: offset, data: bytes });
       hashes.push(digest);

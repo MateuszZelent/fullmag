@@ -108,11 +108,11 @@ export function MicroLabLaunchForm({
   }
 
   const error = !project ? "Choose a project with available scratch storage."
-    : !partition ? "Choose an available PCSS partition."
+    : !partition ? "Choose an available MicroLab partition."
     : !Number.isInteger(prefs.cpus) || prefs.cpus < PCSS_MINIMUM_NUM_CPUS || prefs.cpus > 128
-      ? `Choose at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores for a new Fullmag PCSS allocation.`
+      ? `Choose at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores for a new Fullmag allocation.`
       : !Number.isInteger(prefs.memory) || prefs.memory < PCSS_MINIMUM_MEMORY_GB || prefs.memory > 1024
-        ? `Choose at least ${PCSS_MINIMUM_MEMORY_GB} GB RAM for a new Fullmag PCSS allocation.`
+        ? `Choose at least ${PCSS_MINIMUM_MEMORY_GB} GB RAM for a new Fullmag allocation.`
     : !name[mode].trim() ? "Enter a name."
     : !validTime(prefs.time) ? "Use HH:MM:SS between 00:00:01 and 168:00:00."
     : !remote && !validScripts(paths) ? "Enter 1–100 relative .py paths under fullmag_scratch, one per line."
@@ -207,8 +207,8 @@ export function MicroLabLaunchForm({
         </div>
         {!catalog.projects.length && <p role="status">No projects with accessible scratch storage are available for this account.</p>}
         <div className="fm-ml-field">
-          <span>Queue · PCSS <span className="fm-ml-hint">/ Slurm partition</span></span>
-          <RadioGroup orientation="horizontal" aria-label="PCSS partition" className="fm-ml-partitions"
+          <span>Queue · MicroLab <span className="fm-ml-hint">/ Slurm partition</span></span>
+          <RadioGroup orientation="horizontal" aria-label="MicroLab partition" className="fm-ml-partitions"
             value={partition ?? ""} onValueChange={value => update({ partition: choices.find(item => item === value) ?? null })}>
             {choices.map(item => (
               <RadioGroupItem value={item} key={item} tabIndex={partition === item || (!partition && choices[0] === item) ? 0 : -1}>
@@ -243,10 +243,10 @@ export function MicroLabLaunchForm({
             <span>Results</span>
             <div className="fm-ml-destination" role="group" aria-label="Result storage">
               <Button type="button" variant="ghost" aria-pressed={!folder} onClick={() => setFolder(null)}>
-                <Database size={15} aria-hidden="true" /> PCSS only
+                <Database size={15} aria-hidden="true" /> MicroLab only
               </Button>
               <Button type="button" variant="ghost" aria-pressed={!!folder} disabled={!canCopy} onClick={() => void pick()}>
-                <FolderDown size={15} aria-hidden="true" /><span>{folder ? "PCSS + " + folder.name : "PCSS + local folder…"}</span>
+                <FolderDown size={15} aria-hidden="true" /><span>{folder ? "MicroLab + " + folder.name : "MicroLab + local folder…"}</span>
               </Button>
             </div>
             <p>{!canCopy ? "Local copies require Chrome or Edge with folder access on localhost."
@@ -275,7 +275,7 @@ export function MicroLabLaunchForm({
       </fieldset>
       <footer>
         <a href={webUi.href} target="_blank" rel="noopener noreferrer">
-          WebUI on PCSS <ExternalLink size={13} aria-hidden="true" />
+          WebUI on MicroLab <ExternalLink size={13} aria-hidden="true" />
         </a>
         <Button type="submit" variant="primary" disabled={pending}>
           {pending ? "Submitting…" : remote ? "Queue Remote session" : "Queue tasks"}

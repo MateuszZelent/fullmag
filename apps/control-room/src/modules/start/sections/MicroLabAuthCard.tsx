@@ -267,7 +267,7 @@ export function MicroLabAuthCard({ client, onSettings }: MicroLabAuthCardProps) 
       <div className="fm-ml-auth-card">
         <div className="fm-ml-auth-card__pitch">
           <div className="fm-ml-emblem"><Cpu aria-hidden="true" size={25} /></div>
-          <h2 className="fm-ml-auth-card__title" id="fm-ml-onboarding-title">PCSS MicroLab</h2>
+          <h2 className="fm-ml-auth-card__title" id="fm-ml-onboarding-title">MicroLab</h2>
           <p className="fm-ml-auth-card__lead">Use Proxima GPUs and CPU nodes for simulations and parameter sweeps.</p>
           <ul className="fm-ml-auth-card__features">
             <li className="fm-ml-auth-card__feature" data-domain="visualization">

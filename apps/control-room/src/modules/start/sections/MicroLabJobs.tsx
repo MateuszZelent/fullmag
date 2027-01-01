@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import {
   ArrowDown,
   ArrowUp,
@@ -63,10 +64,10 @@ export function useCopyFolder(queue: MicroLabQueue) {
   const [folder, setFolder] = useState<FileSystemDirectoryHandle | null>(null);
   const [pickerError, setPickerError] = useState(false);
 
-  async function pick(taskId?: number) {
+  async function pick(taskId?: number, terminal = false) {
     try {
       const chosen = await selectCopyFolder();
-      if (taskId) queue.attach(taskId, chosen, true);
+      if (taskId) queue.attach(taskId, chosen, { copyOnly: true, terminal });
       else setFolder(chosen);
       setPickerError(false);
     } catch (error) {
@@ -173,7 +174,7 @@ function CompactRow({
   readonly job: Workload;
   readonly waiting: readonly number[];
   readonly view: (id: number) => void;
-  readonly pick?: (id: number) => void;
+  readonly pick?: (id: number, terminal: boolean) => void;
   readonly queue: MicroLabQueue;
   readonly snapshot: MicroLabQueueSnapshot;
 }) {
@@ -244,7 +245,7 @@ function CompactRow({
           {pick && job.slurm && (
             <Button
               aria-label={`Copy or resume results for ${job.name} #${job.id}`}
-              onClick={() => pick(job.id)}
+              onClick={() => pick(job.id, job.isTerminal)}
               size="icon"
               title="Copy or resume results in a local folder"
               type="button"
@@ -257,7 +258,7 @@ function CompactRow({
       )}
       {job.record && <JobLog job={job} queue={queue} />}
       <JobTimeline job={job} />
-      {error && <p className="fm-ml-row__error" role="alert">{error}</p>}
+      {error && <p className="fm-ml-row__error" role="alert">{microLabMessage(error)}</p>}
     </li>
   );
 }
@@ -561,7 +562,7 @@ export function MicroLabJobs({
               <SelectContent>
                 <SelectItem value="all">All modes</SelectItem>
                 <SelectItem value="Remote">Remote Control Room</SelectItem>
-                <SelectItem value="WebUI">PCSS WebUI</SelectItem>
+                <SelectItem value="WebUI">MicroLab WebUI</SelectItem>
                 <SelectItem value="Headless">Headless &amp; Sweeps</SelectItem>
                 <SelectItem value="With UI">With UI</SelectItem>
                 {distinctPartitions.map((part) => (
@@ -643,7 +644,7 @@ export function MicroLabJobs({
         >
           <table className="fm-ml-table">
             <caption className="sr-only" id={captionId}>
-              {caption ?? "PCSS MicroLab workloads"}
+              {caption ?? "MicroLab workloads"}
             </caption>
             <thead>
               <tr>
@@ -744,9 +745,9 @@ export function MicroLabJobs({
                             {job.name}
                           </strong>
                           {(job.scriptPath || job.errorSummary) && (
-                            <span className="fm-ml-tr__sub" title={job.errorSummary ?? job.scriptPath ?? undefined}>
+                            <span className="fm-ml-tr__sub" title={job.errorSummary ? microLabMessage(job.errorSummary) : job.scriptPath ?? undefined}>
                               {job.isFailure && job.errorSummary
-                                ? job.errorSummary
+                                ? microLabMessage(job.errorSummary)
                                 : job.scriptPath}
                             </span>
                           )}
@@ -755,7 +756,7 @@ export function MicroLabJobs({
                       <JobTimeline job={job} />
                       {joinError && (
                         <p className="fm-ml-row__error" role="alert">
-                          {joinError}
+                          {microLabMessage(joinError)}
                         </p>
                       )}
                     </td>
@@ -887,7 +888,7 @@ export function MicroLabJobs({
                         {canCopy && job.sourceKind === "task" && (
                           <Button
                             aria-label={`Sync results folder for ${job.name} #${job.id}`}
-                            onClick={() => void pick(job.id)}
+                            onClick={() => void pick(job.id, job.isTerminal)}
                             size="icon"
                             title="Copy or resume SHA-256 verified results to a local folder"
                             type="button"

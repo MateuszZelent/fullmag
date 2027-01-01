@@ -34,12 +34,12 @@ export function useEngineProjects(handle: string | null) {
         throw new Error("MicroLab needs an update to run temporary Compute Engine jobs. You can still use Local.");
       }
       if (!reply.enabled || !reply.partitions?.length) {
-        throw new Error("No PCSS partition is currently available for Fullmag.");
+        throw new Error("No MicroLab partition is currently available for Fullmag.");
       }
       const verified = new Set(reply.temporary_engine_partitions);
       const partitions = reply.partitions.filter(p => verified.has(p));
       if (!partitions.length) {
-        throw new Error("No PCSS image has passed Compute Engine verification yet. You can still use Local.");
+        throw new Error("No MicroLab image has passed Compute Engine verification yet. You can still use Local.");
       }
       setSelection({ handle, generation, projects: reply.projects, partitions, mpiLimit: reply.cpu_mpi_max_nodes,
         mpiBoxEnabled: reply.cpu_mpi_box_solve_enabled });

@@ -67,7 +67,7 @@ export function MicroLabConnection({ username, status, saved, lastSync, expiry, 
         <button aria-label="MicroLab connection" className="fm-ml-account" data-healthy={status === "Connected"} type="button">
           <span className="fm-ml-emblem"><Server aria-hidden="true" size={20} /></span>
           <span>
-            <strong>PCSS MicroLab <ChevronDown aria-hidden="true" size={13} /></strong>
+            <strong>MicroLab <ChevronDown aria-hidden="true" size={13} /></strong>
             <span>@{username} · {status}</span>
           </span>
         </button>
@@ -75,7 +75,7 @@ export function MicroLabConnection({ username, status, saved, lastSync, expiry, 
       <DialogContent className="fm-home-dialog fm-prefs-link-dialog">
         <DialogHeader>
           <DialogTitle>MicroLab connection</DialogTitle>
-          <DialogDescription>PCSS · @{username}</DialogDescription>
+          <DialogDescription>MicroLab · @{username}</DialogDescription>
         </DialogHeader>
         <dl className="fm-prefs-connection">
           <div><dt>Connection</dt><dd>{status}</dd></div>

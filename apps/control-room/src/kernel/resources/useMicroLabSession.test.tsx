@@ -195,6 +195,22 @@ describe("useMicroLabSession resilience, pause, host token vault, and toast aler
     expect(api.workspace).toHaveBeenCalledTimes(baselineCalls + 1);
   });
 
+  it("shows a nonzero allocation exit even if the task status says COMPLETED", async () => {
+    await act(async () => root.render(<Probe />));
+    await act(async () => { await latest.signIn(token); });
+    api.workspace.mockResolvedValueOnce(makeWorkspace({
+      tasks: [],
+      history_tasks: [{
+        id: 20, name: "B_ext sweep", mode: "headless", project_id: 2,
+        slurm_job_id: "9002", status: "COMPLETED", progress: 40, exit_code: 1,
+      }],
+    }));
+    await act(async () => { await latest.refresh(); });
+    const items = toastStore.getSnapshot().items;
+    expect(items.some((item) => item.dedupeKey === "ml-done-task:20")).toBe(false);
+    expect(items.some((item) => item.variant === "error" && item.title.includes("exit code 1"))).toBe(true);
+  });
+
   it("fires toastStore notifications for Ready, Completed, and Failed workload transitions and focuses Inspector", async () => {
     await act(async () => root.render(<Probe />));
     await act(async () => {

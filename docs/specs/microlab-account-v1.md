@@ -18,7 +18,7 @@
 6. **Sign out** blokuje automatyczne wznowienie. Wspólny profil Windows zachowuje tę decyzję po restarcie i w innych lokalnych buildach.
    Żeby wrócić, wybierz **Resume with saved host token** lub zaloguj się ponownie.
    **Forget saved host token** (lub `DELETE /v2/platform/microlab/session?forget_host=true`) usuwa dodatkowo zaszyfrowany token z dysku hosta.
-   Pozostałe obliczenia na PCSS i sam token CLI po stronie MicroLabu pozostają bez zmian. Token można unieważnić w ustawieniach MicroLabu.
+   Pozostałe obliczenia w MicroLabie i sam token CLI po stronie MicroLabu pozostają bez zmian. Token można unieważnić w ustawieniach MicroLabu.
    Jeżeli token trafił do rozmowy, logu lub zrzutu ekranu, unieważnij go i utwórz nowy.
 
 ## Zapamiętanie konta na lokalnym hoście (UI, Linux/WSL i Windows)
@@ -61,16 +61,19 @@ W obu trybach API może wykorzystać aktualny uchwyt z `/dev/shm/fullmag-microla
    wymaga GPU. MicroLab zwraca dostępne partycje wraz z listą projektów.
    Wpisz fragment nazwy, np. `lodz` dla Łodzi. Strzałki zmieniają zaznaczenie,
    Enter zatwierdza projekt, a Escape zamyka listę.
-3. Podaj nazwę, liczbę CPU, RAM i limit czasu. **PCSS only** zachowuje wyniki
-   w `workspace/scratch/fullmag_scratch`. **PCSS + local folder…** dodatkowo kopiuje
+3. Podaj nazwę, liczbę CPU, RAM i limit czasu. **MicroLab only** zachowuje wyniki
+   w `workspace/scratch/fullmag_scratch`. **MicroLab + local folder…** dodatkowo kopiuje
    gotowe wyniki do wskazanego katalogu. Po ponownym otwarciu programu wskaż go
-   ponownie, żeby wznowić kopiowanie. Dane na PCSS pozostają na miejscu.
+   ponownie, żeby wznowić kopiowanie. Dane w MicroLabie pozostają na miejscu.
+   Nowy katalog kopii nosi nazwę `Fullmag-MicroLab-<id>`. Gdy w wybranym folderze
+   istnieje tylko katalog zadania ze starszej wersji, Fullmag wznawia w nim
+   pobieranie z zachowaniem zapisanych sum kontrolnych.
 4. Kliknij **Queue Remote session** raz. W oknie oczekiwania widzisz,
    czy zadanie jest w kolejce, startuje, czy czeka na połączenie. Możesz zamknąć
    formularz i wrócić przez **View status**. Kiedy Slurm
    przydzieli zasoby, a MicroLab przygotuje połączenie, Fullmag otworzy kartę.
    Możesz utworzyć model lub otworzyć model, który już działa w tej sesji.
-5. Zamknięcie okna pozostawia zadanie na PCSS. W tym samym profilu na tym samym
+5. Zamknięcie okna pozostawia zadanie w MicroLabie. W tym samym profilu na tym samym
    komputerze i pod tym samym adresem lokalnego Fullmaga aplikacja ponownie
    sprawdzi konto, wróci do oczekiwania albo otworzy ostatni model. Wznowienie
    używa dotychczasowego zadania, bez ponownego zlecenia i bez tworzenia modelu.
@@ -84,8 +87,8 @@ W obu trybach API może wykorzystać aktualny uchwyt z `/dev/shm/fullmag-microla
 
 **Headless tasks** kolejkuje od 1 do 100 ścieżek do skryptów Python względem
 `workspace/scratch/fullmag_scratch`. Zadania kończą się po wykonaniu skryptów.
-**WebUI on PCSS** otwiera formularz MicroLabu z szablonem Fullmaga. W tej sesji
-przeglądarka korzysta z interfejsu uruchomionego na PCSS.
+**WebUI on MicroLab** otwiera formularz MicroLabu z szablonem Fullmaga. W tej sesji
+przeglądarka korzysta z interfejsu uruchomionego w MicroLabie.
 
 ## Widoczność w aplikacji
 
@@ -112,7 +115,35 @@ Po wyłączeniu modułu zapisane połączenia MicroLab są ukryte. Wspólny prof
 pozwala wznowić dostęp po ponownym włączeniu, jeśli konto wciąż jest ważne,
 użytkownik się nie wylogował i zezwolił na automatyczne logowanie.
 Bezpośrednie połączenia HTTP i HTTPS pozostają dostępne. Wyłączenie modułu
-nie kończy prac na PCSS ani nie unieważnia tokenu CLI w MicroLabie.
+nie kończy prac w MicroLabie ani nie unieważnia tokenu CLI w MicroLabie.
+
+## Sprawdzanie wyników po zakończeniu zadania
+
+W **Home → MicroLab → History** wybierz **Inspect** przy zadaniu.
+W **Diagnostics** sprawdź stan alokacji, kod zakończenia i dziennik Fullmaga.
+Kod 0 dotyczy alokacji. Proces obliczeń mógł wcześniej zgłosić błąd.
+Przy anulowaniu przed startem Inspector pozostawia niewykonane kroki bez potwierdzenia.
+
+Gdy zapis Zarr kończy się błędem, odszukaj w dzienniku numer etapu
+(`stage index` liczony od zera) i nazwę operacji. `publish table` oznacza
+zapis tabeli, `publish continuous index` publikację indeksu, a `publish stage
+manifest` publikację metadanych etapu. Przy atomowym zapisie metadanych
+komunikat zawiera też nazwę pliku oraz operację, np. `sync file` lub
+`replace destination`. Zachowaj pełny komunikat z kodem systemowym.
+Sam kod wejścia/wyjścia nie identyfikuje uszkodzonego podzespołu.
+
+W **Files** kliknij **Check published files**. Fullmag pobiera pierwszą stronę
+listy wyników dla tego zadania. Nie wybiera katalogu, nie pobiera zawartości
+plików i nie uruchamia obliczeń. Gdy są kolejne strony, liczba jest dolną
+granicą. Pusta lista oznacza brak wyników udostępnionych do synchronizacji.
+Dane częściowe mogą nadal istnieć po stronie MicroLaba. Po błędzie odczytu
+aplikacja sygnalizuje brak odpowiedzi i pozwala powtórzyć sprawdzenie.
+
+**Choose local sync folder…** rozpoczyna kopiowanie i sprawdzanie sum SHA-256.
+Potwierdzenie wymaga co najmniej jednego zweryfikowanego pliku. Dla zadania
+zakończonego synchronizacja kończy się po przejściu wszystkich stron. Dla
+aktywnego zadania lub zaplanowanego ponowienia Fullmag nadal sprawdza,
+czy pojawiły się kolejne wyniki.
 
 ## Dostęp do kolejki, anulowanie i inspekcja błędów
 
@@ -126,7 +157,7 @@ Control Room wywołuje `POST /v2/platform/microlab/queue` przez lokalne API:
 
 ### Autonomiczna pula równoległych sesji headless (`/v2/platform/microlab/pools`)
 
-Gdy moduł MicroLab jest włączony i zalogowany lokalnie (`ServerDeploymentMode::Local` + ważny `x-fullmag-microlab-session`), główny Fullmag może autonomicznie zrównoleglać `M` punktów obliczeniowych (np. `eigensolve` w pętli po polu zewnętrznym `B_ext` z wcześniej zrelaksowanym stanem) na `N` równoległych workerach `mode: "remote-controlled"` na PCSS:
+Gdy moduł MicroLab jest włączony i zalogowany lokalnie (`ServerDeploymentMode::Local` + ważny `x-fullmag-microlab-session`), główny Fullmag może autonomicznie zrównoleglać `M` punktów obliczeniowych (np. `eigensolve` w pętli po polu zewnętrznym `B_ext` z wcześniej zrelaksowanym stanem) na `N` równoległych workerach `mode: "remote-controlled"` w MicroLabie:
 
 - `GET /v2/platform/microlab/pools` zwraca podsumowania pul zalogowanego użytkownika (`{ pools: MicroLabPoolSummary[] }`).
 - `POST /v2/platform/microlab/pools` waliduje regułę linii GPU (`requested_device="gpu"` wymaga partycji `"proxima"` — próba użycia `"proxima-cpu"` lub `"standard"` kończy się błędem fail-closed `400 microlab_gpu_partition_required` bez cichego fallbacku do CPU) oraz zawężenie ścieżek `local_path` i `output_directory` do dozwolonych katalogów danych użytkownika. Alokuje `min(max_workers, M)` workerów z idempotentnym `request_id` i uruchamia dynamiczny przydział zadań (`work-stealing`), jak tylko pierwszy worker osiągnie gotowość tunelu (`connect -> ready: true`).

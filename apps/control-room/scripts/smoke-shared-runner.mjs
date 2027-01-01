@@ -149,7 +149,7 @@ export async function queueTwo(fixture, scenes, record) {
   for (const [index, id] of receipt.ids.entries()) {
     await ctx.slot(id);
     const modal = await ctx.engine();
-    await modal.getByText("PCSS", { exact: true }).first().click();
+    await modal.locator(".fm-ce__modes").getByText("MicroLab", { exact: true }).click();
     await modal.getByText("Shared runner", { exact: true }).click();
     await modal.locator('select[name="shared-runner"]').selectOption(runner);
     await snapshot("attach-" + index);

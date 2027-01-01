@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -17,7 +18,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { MicroLabLogReply } from "@/kernel/api/apiTypes";
 import type { MicroLabQueue, MicroLabQueueSnapshot } from "@/kernel/resources/microLabQueue";
@@ -28,7 +29,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 import { TooltipProvider } from "@/shared/ui/Tooltip";
 
 import { JobTimeline } from "./MicroLabJobDetails";
-import { formatDurationMs, type Workload } from "./microLabActivity";
+import { formatDurationMs, phaseFromStatus, type Workload } from "./microLabActivity";
 
 export interface MicroLabWorkloadInspectorProps {
   readonly workload: Workload;
@@ -38,7 +39,7 @@ export interface MicroLabWorkloadInspectorProps {
   readonly embeddedInSheet?: boolean;
   readonly onClose: () => void;
   readonly onOpenWorkload: (workload: Workload) => void;
-  readonly onPickSyncFolder?: (taskId: number) => void;
+  readonly onPickSyncFolder?: (taskId: number, terminal: boolean) => void;
   readonly onCloneToLauncher?: (workload: Workload) => void;
   readonly onRequestCancel: (workload: Workload) => void;
 }
@@ -69,9 +70,49 @@ function statePillTone(workload: Workload): InspectorStateTone | undefined {
   }
 }
 
+function PublishedFiles({ queue, taskId }: { queue: MicroLabQueue; taskId: number }) {
+  const request = useRef<AbortController | null>(null);
+  const [result, setResult] = useState<{ queue: MicroLabQueue; message: string | null } | null>(null);
+  const current = result?.queue === queue ? result : null;
+  const checking = current?.message === null;
+  useEffect(() => () => request.current?.abort(), [queue, taskId]);
+
+  async function check() {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const setMessage = (message: string | null) => setResult({ queue, message });
+    setMessage(null);
+    try {
+      const { count, more } = await queue.publishedFiles(taskId, controller.signal);
+      if (controller.signal.aborted) return;
+      if (count === 0) {
+        setMessage(more ? "The first page is empty. Later pages may contain files."
+          : "No completed results are available to sync.");
+        return;
+      }
+      setMessage(`${more ? "At least " : ""}${count} published ${count === 1 ? "file" : "files"} available to sync.`);
+    } catch {
+      if (!controller.signal.aborted) setMessage("Could not check published files. Try again.");
+    }
+  }
+
+  return (
+    <div className="fm-ml-log-empty">
+      <Button disabled={checking} onClick={check} size="sm" type="button" variant="secondary">
+        <RefreshCw aria-hidden="true" data-icon="inline-start" size={14} />
+        Check published files
+      </Button>
+      <p role="status">
+        {checking ? "Checking…" : current?.message ?? "Check for completed results without downloading files."}
+      </p>
+    </div>
+  );
+}
+
 function exitCodeMeaning(exitCode: number | null | undefined): string | null {
   if (exitCode == null) return null;
-  if (exitCode === 0) return "Clean exit (0)";
+  if (exitCode === 0) return "Allocation exit code 0";
   if (exitCode === 137) return "SIGKILL (137) — typically Slurm cgroup Out-Of-Memory or walltime kill";
   if (exitCode === 143) return "SIGTERM (143) — cancelled or Slurm job preemption";
   if (exitCode === 139) return "SIGSEGV (139) — native segmentation fault";
@@ -123,9 +164,9 @@ export function MicroLabWorkloadInspector({
     const controller = new AbortController();
     void queue.fetchTaskDetails(workload.id, controller.signal);
     return () => controller.abort();
-  }, [queue, workload.sourceKind, workload.id, workload.status]);
+  }, [queue, workload.sourceKind, workload.id, workload.status, workload.slurm]);
 
-  // Lazy-fetch PCSS queue log (`Command::Log`) when the workload carries a PCSS activity record.
+  // Fetch a queue log only for a MicroLab activity record.
   const logScopeKey = `${workload.key}:${workload.slurm ?? ""}:${workload.status}`;
   useEffect(() => {
     if (!workload.record) return;
@@ -181,12 +222,18 @@ export function MicroLabWorkloadInspector({
     workload.isFailure || errorSummary || errorDetails || stderrTail || stateReason || pcssDiagnostic,
   );
 
+  const terminal = workload.isTerminal;
+  const status = terminal && details && phaseFromStatus(details.status) === "Ended"
+    ? details.status : workload.status;
+  const completed = workload.isCompleted && status.toUpperCase() === "COMPLETED"
+    && (exitCode == null || exitCode === 0);
+  const stopped = terminal && !completed;
   const canJoinWebUi =
     workload.kind === "WebUI" &&
     workload.phase === "Running" &&
     Boolean(workload.record && workload.slurm);
   const canOpenInteractive =
-    !workload.isTerminal &&
+    !terminal &&
     (workload.kind === "Remote" ||
       canJoinWebUi ||
       (workload.kind === "WebUI" && Boolean(workload.accessUrl)));
@@ -195,7 +242,7 @@ export function MicroLabWorkloadInspector({
   const isConnectedRemote =
     workload.kind === "Remote" && Boolean(queueSnapshot.activeConnections[workload.id]);
 
-  const stepIndex = workload.isTerminal
+  const stepIndex = terminal
     ? transfer?.verified
       ? 4
       : 3
@@ -205,14 +252,22 @@ export function MicroLabWorkloadInspector({
         ? 1
         : 0;
 
+  const executionStarted = startedAtMs != null || completed;
+  const finishedSteps = [
+    stepIndex > 0,
+    terminal ? Boolean(workload.slurm) || executionStarted : stepIndex > 1,
+    terminal && executionStarted,
+    completed,
+    Boolean(transfer?.verified),
+  ];
   const pipelineStages = [
     "Submitted to MicroLab queue",
     "Slurm allocation provisioned",
     workload.kind === "Headless" ? "Executing headless calculation" : "Interactive runtime active",
-    workload.isFailure
-      ? `Terminated (${workload.status})`
-      : workload.isCompleted
-        ? "Calculation completed"
+    stopped
+      ? `Allocation ended (${status})`
+      : completed
+        ? "Allocation completed"
         : "Completion checkpoint",
     transfer?.verified
       ? `Verified SHA-256 in ${transfer.folderName}`
@@ -225,7 +280,7 @@ export function MicroLabWorkloadInspector({
     const reportLines = [
       `Workload: ${workload.name} (${workload.kind} #${workload.id})`,
       `Project: ${workload.project}`,
-      `Status: ${workload.status} (${workload.phase})`,
+      `Status: ${status} (${terminal ? "Ended" : workload.phase})`,
       workload.slurm ? `Slurm Job ID: ${workload.slurm}` : null,
       workload.partition ? `Partition: ${workload.partition}` : null,
       workload.resources ? `Resources: ${workload.resources}` : null,
@@ -247,11 +302,8 @@ export function MicroLabWorkloadInspector({
 
   const KindIcon = KIND_ICONS[workload.kind];
   const domainAttr = workload.kind === "Headless" ? "study" : "visualization";
-  const pillTone = statePillTone(workload);
-  const statusText =
-    workload.phase === "Ended" || workload.phase === "Other"
-      ? workload.status
-      : workload.phase;
+  const pillTone = stopped ? "err" : statePillTone(workload);
+  const statusText = terminal || workload.phase === "Other" ? status : workload.phase;
 
   const resourceFact =
     [
@@ -441,7 +493,7 @@ export function MicroLabWorkloadInspector({
               >
                 <AlertTriangle aria-hidden="true" size={15} />
                 <div>
-                  <strong>{errorSummary ?? stateReason ?? `Workload failed (${workload.status})`}</strong>
+                  <strong>{microLabMessage(errorSummary ?? stateReason ?? `Workload failed (${status})`)}</strong>
                   {exitCode != null && <p>{exitCodeMeaning(exitCode)}</p>}
                 </div>
               </div>
@@ -456,9 +508,9 @@ export function MicroLabWorkloadInspector({
                   <h3 className="fm-ml-inspector__section-title">Execution &amp; Sync Pipeline</h3>
                   <ol className="fm-ml-stepper">
                     {pipelineStages.map((label, idx) => {
-                      const done = idx < stepIndex || (idx === 3 && workload.isCompleted);
+                      const done = finishedSteps[idx];
                       const current = idx === stepIndex;
-                      const failedStep = idx === 3 && workload.isFailure;
+                      const failedStep = idx === 3 && stopped;
                       return (
                         <li
                           aria-current={current ? "step" : undefined}
@@ -553,17 +605,17 @@ export function MicroLabWorkloadInspector({
                   {exitCode != null || stateReason ? (
                     <div className="fm-ml-diag-meta">
                       {exitCode != null && (
-                        <Badge variant={exitCode === 0 ? "success" : "danger"}>
+                        <Badge variant={exitCode === 0 ? "secondary" : "danger"}>
                           {exitCodeMeaning(exitCode)}
                         </Badge>
                       )}
-                      {stateReason && <Badge variant="secondary">Reason: {stateReason}</Badge>}
+                      {stateReason && <Badge variant="secondary">Reason: {microLabMessage(stateReason)}</Badge>}
                     </div>
                   ) : null}
 
                   {pcssDiagnostic && (
                     <p className="fm-ml-note" role="status">
-                      {pcssDiagnostic}
+                      {microLabMessage(pcssDiagnostic)}
                     </p>
                   )}
 
@@ -572,7 +624,7 @@ export function MicroLabWorkloadInspector({
                       <summary>Exception &amp; Traceback</summary>
                       <div className="fm-ml-log-details__body">
                         <pre className="fm-ml-log-well">
-                          <code>{errorDetails ?? errorSummary}</code>
+                          <code>{errorDetails ?? (errorSummary && microLabMessage(errorSummary))}</code>
                         </pre>
                       </div>
                     </details>
@@ -609,7 +661,7 @@ export function MicroLabWorkloadInspector({
                       <div className="fm-ml-log-empty" role="status">
                         <p>
                           {workload.sourceKind === "session"
-                            ? "Interactive WebUI session logs live inside the PCSS container allocation."
+                            ? "Interactive session logs are available in the MicroLab WebUI."
                             : "No exceptions or log tails reported for this task."}
                         </p>
                       </div>
@@ -619,13 +671,16 @@ export function MicroLabWorkloadInspector({
 
               <TabsContent value="files">
                 <div className="fm-ml-inspector__section">
-                  <h3 className="fm-ml-inspector__section-title">SHA-256 Local Result Sync</h3>
+                  <h3 className="fm-ml-inspector__section-title">Result files</h3>
+                  {workload.sourceKind === "task" && (
+                    <PublishedFiles key={logScopeKey} queue={queue} taskId={workload.id} />
+                  )}
                   {transfer ? (
                     <div className="fm-ml-sync-card">
                       <div className="fm-ml-sync-card__head">
-                        <strong>Fullmag-PCSS-{workload.id}</strong>
+                        <strong>Workload #{workload.id}</strong>
                         <Badge variant={transfer.verified ? "success" : "accent"}>
-                          {transfer.verified ? "SHA-256 verified" : "Watching / Syncing"}
+                          {transfer.verified ? "SHA-256 verified" : transfer.active ? "Watching / Syncing" : "No files copied"}
                         </Badge>
                       </div>
                       <p className="fm-ml-note">
@@ -649,18 +704,18 @@ export function MicroLabWorkloadInspector({
                         </ul>
                       ) : (
                         <p className="fm-ml-note">
-                          Waiting for completed Zarr blocks from MicroLab scratch…
+                          {transfer.active ? "Waiting for published files…" : "No completed results were available at the last sync."}
                         </p>
                       )}
                     </div>
                   ) : (
                     <div className="fm-ml-log-empty">
                       <p>
-                        Results remain stored in your PCSS project scratch space. Mirror them to a local directory with per-block SHA-256 verification.
+                        Only files from completed runs are available for sync. Fullmag verifies each downloaded block with SHA-256.
                       </p>
                       {workload.sourceKind === "task" && onPickSyncFolder && (
                         <Button
-                          onClick={() => onPickSyncFolder(workload.id)}
+                          onClick={() => onPickSyncFolder(workload.id, terminal)}
                           size="sm"
                           type="button"
                           variant="secondary"
@@ -700,7 +755,7 @@ export function MicroLabWorkloadInspector({
 
             {workload.sourceKind === "task" && onPickSyncFolder && (
               <Button
-                onClick={() => onPickSyncFolder(workload.id)}
+                onClick={() => onPickSyncFolder(workload.id, terminal)}
                 size="sm"
                 type="button"
                 variant="secondary"
@@ -715,14 +770,14 @@ export function MicroLabWorkloadInspector({
                 onClick={() => onCloneToLauncher(workload)}
                 size="sm"
                 type="button"
-                variant={workload.isTerminal ? "primary" : "ghost"}
+                variant={terminal ? "primary" : "ghost"}
               >
                 <RotateCcw aria-hidden="true" data-icon="inline-start" size={13} />
                 {workload.isFailure ? "Retry in Launcher" : "Clone"}
               </Button>
             )}
 
-            {!workload.isTerminal && (
+            {!terminal && (
               <Button
                 onClick={() => onRequestCancel(workload)}
                 size="sm"

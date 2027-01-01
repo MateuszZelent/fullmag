@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 import type {
@@ -125,7 +126,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
           ...(entry.snapshot.handle === sessionHandle ? {} : DEFAULT_SNAPSHOT),
           handle: sessionHandle,
           loadError: cause instanceof Error
-            ? cause.message
+            ? microLabMessage(cause.message)
             : "Unable to load Compute Engine state from local Fullmag host.",
         });
       }
@@ -169,7 +170,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
         updateStoreEntry(remoteEngineApi, { handle: sessionHandle, state: next });
         return next;
       } catch (cause) {
-        const msg = cause instanceof Error ? cause.message : "Failed to save Compute Engine policy.";
+        const msg = cause instanceof Error ? microLabMessage(cause.message) : "Failed to save Compute Engine policy.";
         setError(msg);
         toast.error("Compute Engine policy rejected", msg);
         return null;
@@ -183,7 +184,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
   const createReservation = useCallback(
     async (req: CreateReservationRequest): Promise<ReservedEngineLease | null> => {
       if (!remoteEngineApi || !sessionHandle) {
-        setError("Sign in to MicroLab before reserving a PCSS engine.");
+        setError("Sign in to MicroLab before reserving a compute engine.");
         return null;
       }
       setBusyAction("reserve");
@@ -191,15 +192,15 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
       try {
         const lease = await remoteEngineApi.createReservation(sessionHandle, req);
         toast.success(
-          `PCSS Reserved Engine queued: ${lease.name}`,
+          `MicroLab compute engine queued: ${lease.name}`,
           `Time limit ${lease.time_limit} on ${lease.partition} (${lease.requested_device.toUpperCase()}).`,
         );
         await refresh();
         return lease;
       } catch (cause) {
-        const msg = cause instanceof Error ? cause.message : "Failed to reserve PCSS engine.";
+        const msg = cause instanceof Error ? microLabMessage(cause.message) : "Failed to reserve a MicroLab compute engine.";
         setError(msg);
-        toast.error("PCSS reservation failed", msg);
+        toast.error("MicroLab reservation failed", msg);
         return null;
       } finally {
         setBusyAction(null);
@@ -214,7 +215,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
       req: ReservationControlRequest,
     ): Promise<ReservedEngineLease | null> => {
       if (!remoteEngineApi || !sessionHandle) {
-        setError("Sign in to MicroLab to manage PCSS reservations.");
+        setError("Sign in to MicroLab to manage reservations.");
         return null;
       }
       setBusyAction(`reservation:${reservationId}`);
@@ -227,7 +228,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
         );
         if (req.action === "release") {
           toast.info(
-            `Released PCSS reservation "${updated.name}"`,
+            `Released MicroLab reservation "${updated.name}"`,
             "MicroLab confirmed that the task is no longer active.",
           );
         } else if (req.action === "attach") {
@@ -241,7 +242,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
         await refresh();
         return updated;
       } catch (cause) {
-        const msg = cause instanceof Error ? cause.message : "Reservation action failed.";
+        const msg = cause instanceof Error ? microLabMessage(cause.message) : "Reservation action failed.";
         setError(msg);
         toast.error("Reservation update failed", msg);
         return null;
@@ -262,7 +263,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
         await refresh();
         return updated;
       } catch (cause) {
-        const msg = cause instanceof Error ? cause.message : "Hybrid run action failed.";
+        const msg = cause instanceof Error ? microLabMessage(cause.message) : "Hybrid run action failed.";
         setError(msg);
         return null;
       } finally {
@@ -301,7 +302,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
         );
         return run;
       } catch (cause) {
-        const msg = cause instanceof Error ? cause.message : "Failed to launch study sweep pool.";
+        const msg = cause instanceof Error ? microLabMessage(cause.message) : "Failed to launch study sweep pool.";
         setError(msg);
         toast.error("Study sweep launch rejected", msg);
         return null;
@@ -337,7 +338,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
       try {
         return await microLabApi.cancelStudySweepRun(local ? null : sessionHandle, poolId);
       } catch (cause) {
-        const msg = cause instanceof Error ? cause.message : "Failed to cancel the sweep.";
+        const msg = cause instanceof Error ? microLabMessage(cause.message) : "Failed to cancel the sweep.";
         setError(msg);
         toast.error("Study sweep cancellation rejected", msg);
         return null;
@@ -368,7 +369,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
         );
         return run;
       } catch (cause) {
-        const msg = cause instanceof Error ? cause.message : "Failed to retry sweep cases.";
+        const msg = cause instanceof Error ? microLabMessage(cause.message) : "Failed to retry sweep cases.";
         setError(msg);
         toast.error("Study sweep retry rejected", msg);
         return null;

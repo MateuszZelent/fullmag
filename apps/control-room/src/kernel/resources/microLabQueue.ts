@@ -5,7 +5,7 @@ import type {
 } from "../api/apiTypes";
 import type { RemoteTab } from "./microLabResume";
 import { remoteBackends } from "../remote/remoteBackends";
-import { copyFile } from "./microLabCopy";
+import { copyFile, resolveCopyFolder } from "./microLabCopy";
 import { checkedSolve, type CpuMpiSolveCommand } from "./microLabCpuMpiSolve";
 export { parseCpuMpiBox, type CpuMpiBox, type CpuMpiSolveCommand, type CpuMpiSolveReply } from "./microLabCpuMpiSolve";
 import type { MicroLabClient } from "./useMicroLabSession";
@@ -62,7 +62,15 @@ type Transfer = {
   copied: Map<string, string>;
   controller: AbortController;
   busy?: boolean;
+  terminal?: boolean;
 };
+
+function isTerminalTask(status: string) {
+  return [
+    "COMPLETED", "CANCELLED", "FAILED", "ERROR", "TIMEOUT", "OUT_OF_MEMORY",
+    "NODE_FAIL", "BOOT_FAIL", "PREEMPTED", "DEADLINE", "REVOKED",
+  ].includes(status.toUpperCase());
+}
 
 const unavailable = "MicroLab queue unavailable. Refresh to try again.";
 const initial: MicroLabQueueSnapshot = {
@@ -350,7 +358,7 @@ export class MicroLabQueue {
         await this.attach(result.ids[0]!, folder);
       } else {
         if (folder && result.ids.length === 1) {
-          this.attach(result.ids[0]!, folder, true);
+          this.attach(result.ids[0]!, folder, { copyOnly: true });
         }
         this.#patch({
           status: `Queued ${result.ids.length} ${result.ids.length === 1 ? "task" : "independent tasks"}. MicroLab IDs: ${result.ids.slice(0, 4).join(", ")}${result.ids.length > 4 ? "…" : ""}`,
@@ -404,10 +412,16 @@ export class MicroLabQueue {
     signal?: AbortSignal,
   ): Promise<MicroLabTaskDetailsReply | null> => {
     if (this.#closed) return null;
+    // A retried task can keep its ID while its allocation and outcome change.
+    this.#details.delete(taskId);
     this.#patch({ detailsLoadingId: taskId });
     try {
       const reply = await this.#command({ operation: "details", task_id: taskId }, signal);
-      if (reply.operation !== "details") return null;
+      signal?.throwIfAborted();
+      if (reply.operation !== "details" || reply.task_id !== taskId) {
+        this.#patch({ detailsLoadingId: null });
+        return null;
+      }
       this.#details.set(taskId, reply);
       this.#patch({ detailsLoadingId: null });
       return reply;
@@ -419,24 +433,26 @@ export class MicroLabQueue {
     }
   };
 
-  attach = (taskId: number, folder: FileSystemDirectoryHandle | null, onlyCopy = false) => {
+  attach = (
+    taskId: number,
+    folder: FileSystemDirectoryHandle | null,
+    options?: { copyOnly: true; terminal?: boolean },
+  ) => {
     if (this.#closed) return;
+    const onlyCopy = options?.copyOnly;
+    if (folder) {
+      this.#transfers.get(taskId)?.controller.abort();
+      this.#transfers.set(taskId, {
+        folder, copied: new Map(), controller: new AbortController(), terminal: options?.terminal,
+      });
+      this.#patch({ copying: `Checking #${taskId} for completed results → ${folder.name}` });
+    }
     const existingConn = !onlyCopy ? this.#active.get(taskId) : undefined;
     if (existingConn && remoteBackends.getSnapshot().connections.some((c) => c.id === existingConn)) {
-      if (folder) {
-        this.#transfers.get(taskId)?.controller.abort();
-        this.#transfers.set(taskId, { folder, copied: new Map(), controller: new AbortController() });
-        this.#patch({ copying: `Watching #${taskId} for completed results → ${folder.name}` });
-        void this.refresh();
-      }
+      if (folder) void this.refresh();
       remoteBackends.closeDialog();
       remoteBackends.activate(existingConn);
       return;
-    }
-    if (folder) {
-      this.#transfers.get(taskId)?.controller.abort();
-      this.#transfers.set(taskId, { folder, copied: new Map(), controller: new AbortController() });
-      this.#patch({ copying: `Watching #${taskId} for completed results → ${folder.name}` });
     }
     let saved: Promise<void> | void = undefined;
     if (!onlyCopy) {
@@ -485,21 +501,41 @@ export class MicroLabQueue {
     });
   }
 
+  async #resultPage(taskId: number, cursor: number, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const result = await this.#command({ operation: "results", task_id: taskId, cursor }, signal);
+    signal.throwIfAborted();
+    if (
+      result.operation !== "results" ||
+      !Array.isArray(result.files) ||
+      (result.next_cursor !== null &&
+        (!Number.isSafeInteger(result.next_cursor) || result.next_cursor <= cursor))
+    ) {
+      throw new Error("Invalid result page");
+    }
+    return result;
+  }
+
+  // Inspect one page only. This never attaches a transfer or opens a worker.
+  async publishedFiles(taskId: number, signal: AbortSignal) {
+    const page = await this.#resultPage(taskId, 0, signal);
+    return { count: page.files.length, more: page.next_cursor !== null };
+  }
+
   async #copy(id: number, transfer: Transfer) {
     let cursor: number | null = 0;
     const { controller, folder, copied } = transfer;
     const signal = controller.signal;
     let newlyCopied = 0;
+    let job: FileSystemDirectoryHandle | undefined;
     do {
-      const result: MicroLabQueueReply = await this.#command({ operation: "results", task_id: id, cursor });
-      signal.throwIfAborted();
-      if (result.operation !== "results" || (result.next_cursor !== null && result.next_cursor <= cursor))
-        throw new Error("Invalid result page");
+      const result = await this.#resultPage(id, cursor, signal);
       for (const file of result.files) {
         if (copied.get(file.path) === file.version) continue;
         this.#patch({ copying: `Copying #${id} · ${file.path} → ${folder.name}` });
+        job ??= await resolveCopyFolder(folder, id);
         await copyFile(
-          folder,
+          job,
           id,
           file,
           (request) => this.client.chunk(this.#handle, request, signal),
@@ -514,10 +550,12 @@ export class MicroLabQueue {
       folderName: folder.name,
       files: [...copied.keys()],
       active: false,
-      verified: true,
+      verified: copied.size > 0,
     });
     this.#patch({
-      copying: `Workload #${id} · ${copied.size} files verified in ${folder.name}. PCSS copy retained.`,
+      copying: copied.size
+        ? `Workload #${id} · ${copied.size} files verified in ${folder.name}.`
+        : `No published files for #${id}.`,
     });
     if (newlyCopied > 0) {
       this.onEvent?.({
@@ -594,15 +632,7 @@ export class MicroLabQueue {
       for (const worker of result.workers) {
         seenWorkerIds.add(worker.id);
         this.#restored.delete(worker.id);
-        const terminal = !retrying.has(worker.id) && [
-          "COMPLETED",
-          "CANCELLED",
-          "FAILED",
-          "ERROR",
-          "TIMEOUT",
-          "OUT_OF_MEMORY",
-          "NODE_FAIL",
-        ].includes(worker.status);
+        const terminal = !retrying.has(worker.id) && isTerminalTask(worker.status);
         if (this.#waiting.has(worker.id)) {
           if (worker.status === "RUNNING") connecting.push(this.#connect(worker));
           if (terminal) {
@@ -621,9 +651,13 @@ export class MicroLabQueue {
         void this.#syncResults(worker.id, transfer, terminal);
       }
       for (const [taskId, transfer] of this.#transfers) {
-        if (!seenWorkerIds.has(taskId)) {
-          void this.#syncResults(taskId, transfer, false);
-        }
+        if (seenWorkerIds.has(taskId)) continue;
+        // A history-only task need not appear in workers. Never end a scheduled retry.
+        const row = result.activity?.find((item) => item.mode !== "remote" && item.id === taskId);
+        const terminal = row
+          ? isTerminalTask(row.status) && !row.next_retry_at
+          : transfer.terminal === true;
+        void this.#syncResults(taskId, transfer, terminal);
       }
       for (const taskId of this.#restored) {
         this.#waiting.delete(taskId);

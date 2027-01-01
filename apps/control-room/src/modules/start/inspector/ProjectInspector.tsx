@@ -54,8 +54,8 @@ const INSPECTOR_HINTS: Readonly<Record<StartSection, InspectorHint>> = {
   },
   microlab: {
     icon: Server,
-    title: "Fullmag on PCSS",
-    body: "Use Remote to work here with a PCSS backend, or open WebUI to work entirely on PCSS. Both sessions reserve resources until stopped or timed out. Headless tasks finish with the calculation. Signing out leaves jobs running.",
+    title: "Fullmag on MicroLab",
+    body: "Use Remote to connect this workspace to MicroLab, or open WebUI to run the whole session there. Both sessions reserve resources until stopped or timed out. Headless tasks finish with the calculation. Signing out leaves jobs running.",
   },
   settings: {
     icon: Settings,

@@ -451,12 +451,13 @@ it("offers both ways to queue work only after a supported catalog reply", async 
   expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toBe(
     "https://amucontainers.orion.zfns.eu.org/dashboard/jobs/create?template=fullmag.template&project=8",
   );
-  expect(host.textContent).toContain("PCSS only");
+  expect(host.textContent).toContain("MicroLab only");
+  expect(host.textContent).not.toContain("PCSS");
   const headless = Array.from(host.querySelectorAll("button")).find(b => b.textContent?.includes("Headless tasks"));
   await act(async () => headless!.click());
   expect(host.querySelector("textarea")).not.toBeNull();
   expect(host.textContent).toContain("workspace/scratch/fullmag_scratch");
-  expect(host.textContent).not.toContain("PCSS only");
+  expect(host.textContent).not.toContain("MicroLab only");
 });
 
 it("keeps the original script and asks for a new selection when a cloned task's project or GPU queue disappeared", async () => {
@@ -475,7 +476,7 @@ it("keeps the original script and asks for a new selection when a cloned task's 
   await act(async () => clone.click());
   const form = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-queue-form')!;
   expect(form.querySelector("textarea")?.value).toBe("sweep/bias.py");
-  expect(form.querySelector('[aria-label="PCSS partition"] [aria-checked="true"]')).toBeNull();
+  expect(form.querySelector('[aria-label="MicroLab partition"] [aria-checked="true"]')).toBeNull();
   await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
   expect(form.textContent).toContain("Choose a project");
   expect(api.queue.mock.calls.some(([, request]) => request?.operation === "enqueue")).toBe(false);
@@ -490,7 +491,7 @@ it("keeps Proxima CPU in the WebUI link and the Remote submission", async () => 
   await launch();
   expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toContain("partition=proxima-cpu");
   expect(host.textContent).not.toContain("H100");
-  expect(host.querySelector('[aria-label="PCSS partition"]')).not.toBeNull();
+  expect(host.querySelector('[aria-label="MicroLab partition"]')).not.toBeNull();
   api.queue.mockResolvedValueOnce({ operation: "enqueue", ids: [17] });
   await act(async () => { host.querySelector("form.fm-queue-form")!.dispatchEvent(
     new Event("submit", { bubbles: true, cancelable: true }),
@@ -727,12 +728,19 @@ it("shows a WebUI join action and failed PCSS submissions with distinct dates, d
   const historyTab = await tab("History");
   expect(historyTab.textContent).toContain("Run B");
   expect(historyTab.textContent).toContain("Batch");
-  expect(historyTab.textContent).toContain("PCSS");
+  expect(historyTab.textContent).toContain("MicroLab");
+  expect(historyTab.textContent).not.toContain("PCSS");
   expect(historyTab.querySelector('time[datetime="2026-12-15T14:06:39Z"]')).toBeTruthy();
   const inspectRunB = historyTab.querySelector<HTMLButtonElement>('[aria-label="Inspect Run B #17"]')!;
   expect(api.queue.mock.calls.some(([, cmd]) => cmd.operation === "log")).toBe(false);
   await act(async () => inspectRunB.click());
-  expect(host.textContent).toContain("No PCSS log is available.");
+  expect(host.textContent).toContain("No MicroLab log is available.");
+  expect(host.textContent).not.toContain("No PCSS log");
+  await tab("Overview");
+  const steps = host.querySelectorAll(".fm-ml-stepper__item");
+  expect(steps).toHaveLength(5);
+  expect(steps[1]!.hasAttribute("data-done")).toBe(false);
+  expect(steps[2]!.hasAttribute("data-done")).toBe(false);
 });
 
 it("explains that Retry failed shards requires a Study Sweep DAG pool when backend returns microlab_study_sweep_run_not_found", async () => {
@@ -793,4 +801,47 @@ it("explains that Retry failed shards requires a Study Sweep DAG pool when backe
   expect(host.textContent).toContain(
     "Selective shard retry is available for pools launched from a Study Sweep DAG (Study → Compute Engine)",
   );
+});
+
+it("separates allocation exit from calculation success and checks files before picking a folder", async () => {
+  await signIn();
+  api.workspace.mockResolvedValue({
+    ...workspace,
+    history_tasks: [{
+      ...workspace.history_tasks![0]!, status: "CANCELLED", exit_code: 0, error_summary: null, error_details: null,
+    }],
+  });
+  let checks = 0;
+  api.queue.mockImplementation(async (_h, cmd) => {
+    if (cmd.operation === "details") return { operation: "details", task_id: 90, status: "CANCELLED", exit_code: 0 };
+    if (cmd.operation === "results") {
+      checks++;
+      if (checks === 1) throw new Error("offline");
+      if (checks === 2) return { operation: "results", files: [], next_cursor: null };
+      if (checks === 3) return { operation: "results", files: [], next_cursor: 1 };
+      return { operation: "results", files: [{ path: "x", size: 1, version: "a".repeat(64) }], next_cursor: 1 };
+    }
+    return { operation: "catalog", enabled: true, workers: [], projects: [] };
+  });
+  await show();
+  await tab("History");
+  await act(async () => findButton("Inspect Eigenmode B_ext pool #90").click());
+  const inspector = host.querySelector('[data-slot="inspector-root"]')!;
+  expect(inspector.textContent).toContain("Allocation ended (CANCELLED)");
+  await tab("Diagnostics");
+  expect(inspector.textContent).toContain("Allocation exit code 0");
+  expect(inspector.textContent).not.toContain("Clean exit");
+  await tab("Files");
+  expect(checks).toBe(0);
+  expect(inspector.textContent).not.toContain("Results remain stored");
+  const check = () => act(async () => findButton("Check published files").click());
+  await check();
+  expect(inspector.textContent).toContain("Could not check published files");
+  await check();
+  expect(inspector.textContent).toContain("No completed results are available to sync");
+  await check();
+  expect(inspector.textContent).toContain("Later pages may contain files");
+  await check();
+  expect(inspector.textContent).toContain("At least 1 published file");
+  expect(api.chunk).not.toHaveBeenCalled();
 });

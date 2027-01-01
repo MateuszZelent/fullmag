@@ -271,7 +271,7 @@ describe("Compute Engine command dispatch", () => {
       runs: [{ workspace_project_id: sessionId, status: "failed", recovery }],
     });
     expect(await routeStudyCompute(context, input)).toMatchObject({
-      status: "failed", message: expect.stringContaining("previous PCSS task"),
+      status: "failed", message: expect.stringContaining("previous MicroLab task"),
     });
     expect(createRun).not.toHaveBeenCalled();
   });

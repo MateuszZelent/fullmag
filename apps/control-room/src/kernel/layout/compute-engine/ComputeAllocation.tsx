@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import { Clock3, Cpu, Gpu, HardDrive, Repeat2, Zap } from "lucide-react";
 import { useId } from "react";
 
@@ -43,8 +44,8 @@ function runnerPartitionLabel(runner: RunnerSummary): string {
 function runnerProgress(runner: RunnerSummary): string {
   if (runner.busy) return "Processing queued work";
   if (runner.state === "ready") return "Ready for work";
-  if (runner.state === "starting") return "Starting on PCSS";
-  return "Waiting for PCSS";
+  if (runner.state === "starting") return "Starting on MicroLab";
+  return "Waiting for MicroLab";
 }
 
 function runnerRemainingLabel(seconds: number | null | undefined): string | null {
@@ -71,7 +72,7 @@ export function ComputeAllocation({
     ? runnerImageIdentity({ release: selectedRunner.release, sif_sha256: selectedRunner.sif_sha256 })
     : null;
   return (
-    <section className="fm-ce__allocation" aria-label="PCSS resources">
+    <section className="fm-ce__allocation" aria-label="MicroLab resources">
       {!shared && <div className="fm-ce__grid">
         <div className="fm-ce__project">
           <MicroLabProjectPicker id={id} projects={catalog.projects}
@@ -124,7 +125,7 @@ export function ComputeAllocation({
       {shared && (
         <div className="fm-ce__runner-select">
           <label className="fm-ce__field">
-            Existing PCSS runner
+            Existing MicroLab runner
             <select name="shared-runner" value={selectedRunnerId}
               disabled={runnerLoading || runners.length === 0}
               onChange={event => selectRunner?.(event.currentTarget.value)}>
@@ -162,7 +163,7 @@ export function ComputeAllocation({
             <div className="fm-ce__runner-summary" role="status">
               {!selectedRunnerId && <p>Automatic selection · Apply pins this study to the runner shown below.</p>}
               <strong>{selectedRunner.name} · task {selectedRunner.task_id}</strong>
-              <p>{selectedRunner.project_id == null ? "No PCSS project · results sync locally" : `Project ${selectedRunner.project_id}`} · {runnerPartitionLabel(selectedRunner)} · {selectedRunner.configuration.num_cpus} CPU · {selectedRunner.configuration.memory_gb} GB · {selectedRunner.configuration.time_limit}</p>
+              <p>{selectedRunner.project_id == null ? "No MicroLab project · results sync locally" : `Project ${selectedRunner.project_id}`} · {runnerPartitionLabel(selectedRunner)} · {selectedRunner.configuration.num_cpus} CPU · {selectedRunner.configuration.memory_gb} GB · {selectedRunner.configuration.time_limit}</p>
               <RunnerImageIdentity compact image={selectedImage} />
               <p>{runnerProgress(selectedRunner)} · {selectedRunner.ready_count} waiting · {selectedRunner.staging_count} preparing · {selectedRunner.pending_deliveries} {selectedRunner.pending_deliveries === 1 ? "result" : "results"} to collect{runnerRemainingLabel(selectedRunner.remaining_seconds) ? ` · ${runnerRemainingLabel(selectedRunner.remaining_seconds)}` : ""}</p>
               <RunnerCapabilityGroups
@@ -173,7 +174,7 @@ export function ComputeAllocation({
             </div>
           ) : runnerError ? (
             <div className="fm-ce__results fm-ce__runner-empty" role="alert">
-              <div><strong>Could not load shared runners</strong><p>{runnerError}</p></div>
+              <div><strong>Could not load shared runners</strong><p>{microLabMessage(runnerError)}</p></div>
               <Button type="button" size="sm" variant="secondary" onClick={refreshRunners}>Retry</Button>
             </div>
           ) : !runnerLoading && runners.length === 0 ? (
@@ -252,7 +253,7 @@ export function ComputeAllocation({
         <HardDrive size={17} aria-hidden />
         <div>
           <strong>Results on this computer</strong>
-          <p>PCSS uses temporary project scratch. Fullmag verifies the local files before removing the remote copy.</p>
+          <p>MicroLab uses temporary project scratch. Fullmag verifies the local files before removing the remote copy.</p>
         </div>
       </div>
     </section>

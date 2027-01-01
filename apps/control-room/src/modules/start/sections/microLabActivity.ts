@@ -357,7 +357,7 @@ export function activity(workspace: MicroLabWorkspaceResource | undefined, catal
       resources:
         existing?.resources ??
         [
-          "PCSS",
+          "MicroLab",
           record.partition,
           record.partition === "proxima" ? "H100 GPU" : "CPU",
           record.time_limit,

@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import {
   AlertTriangle,
   Check,
@@ -90,7 +91,7 @@ function statusVariant(state: string): "default" | "success" | "warning" | "dang
 function explainReadiness(reason: string): string {
   switch (reason) {
     case "RUNNER_IMAGE_VERIFYING":
-      return "The PCSS image check is still in progress. Availability will update automatically.";
+      return "The MicroLab image check is still in progress. Availability will update automatically.";
     case "RUNNER_IMAGE_UNQUALIFIED_OR_UNAVAILABLE":
       return "No verified Fullmag runner image is available for this partition. Choose another partition or ask a MicroLab administrator to verify the image.";
     case "RUNNER_SUBMISSION_UNKNOWN":
@@ -100,7 +101,7 @@ function explainReadiness(reason: string): string {
     case "RUNNER_DISABLED":
       return "MicroLab is not accepting shared runner reservations.";
     case "RUNNER_WORKER_OR_STORAGE_UNAVAILABLE":
-      return "MicroLab cannot reach the PCSS worker or storage. Retrying automatically.";
+      return "MicroLab cannot reach the worker or storage. Retrying automatically.";
     case "RUNNER_SCRATCH_QUOTA":
       return "There is not enough free space in project scratch for a new runner.";
     case "RUNNER_SCRATCH_UNAVAILABLE":
@@ -177,13 +178,13 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     ? runners.items.find(item => item.runner_id === runners.readiness?.existing_runner_id)
     : undefined;
   const violations = {
-    project: preferences.project != null && !selectedProject && "Choose an available project or no PCSS project.",
+    project: preferences.project != null && !selectedProject && "Choose an available project or no MicroLab project.",
     partition: !selectedPartition && "Choose a partition reported by MicroLab.",
     name: !preferences.name.trim() && "Enter a name for this shared runner.",
     cpus: (!Number.isInteger(preferences.cpus) || preferences.cpus < PCSS_MINIMUM_NUM_CPUS || preferences.cpus > 128) &&
-      `Choose between ${PCSS_MINIMUM_NUM_CPUS} and 128 CPU cores for a new Fullmag PCSS allocation.`,
+      `Choose between ${PCSS_MINIMUM_NUM_CPUS} and 128 CPU cores for a new Fullmag allocation.`,
     memoryGb: (!Number.isInteger(preferences.memoryGb) || preferences.memoryGb < PCSS_MINIMUM_MEMORY_GB || preferences.memoryGb > 1024) &&
-      `Choose between ${PCSS_MINIMUM_MEMORY_GB} and 1024 GB RAM for a new Fullmag PCSS allocation.`,
+      `Choose between ${PCSS_MINIMUM_MEMORY_GB} and 1024 GB RAM for a new Fullmag allocation.`,
     timeLimit: !parseTimeLimit(preferences.timeLimit) && "Use HH:MM:SS between 00:30:00 and 168:00:00.",
     idleSeconds: (!Number.isInteger(preferences.idleSeconds) || preferences.idleSeconds < 0 || preferences.idleSeconds > 604800) &&
       "Enter 0 to keep the runner until wall time ends, or 1 to 604800 seconds to release it when idle.",
@@ -332,19 +333,19 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
       <DialogContent className="fm-home-dialog fm-ml-launch-sheet fm-runner-dialog">
         <DialogHeader className="fm-ml-launch-sheet__head">
           <DialogTitle>Reserve a runner</DialogTitle>
-          <DialogDescription>Choose resources and optionally a PCSS project. Availability is checked automatically.</DialogDescription>
+          <DialogDescription>Choose resources and optionally a MicroLab project. Availability is checked automatically.</DialogDescription>
           <DialogClose asChild>
             <Button className="fm-ml-launch-close" aria-label="Close reservation" size="sm" type="button" variant="ghost">Close</Button>
           </DialogClose>
         </DialogHeader>
         <div className="fm-ml-launch-sheet__body">
-          {runners.error && <p className="fm-runner-notice fm-runner-notice--error" role="alert">{runners.error}</p>}
+          {runners.error && <p className="fm-runner-notice fm-runner-notice--error" role="alert">{microLabMessage(runners.error)}</p>}
           {!catalog ? (
-            <div className="fm-runner-empty" role="status">Loading MicroLab projects and PCSS queues…</div>
+            <div className="fm-runner-empty" role="status">Loading MicroLab projects and queues…</div>
           ) : runners.pendingReservation && !runners.submitting ? (
             <div className="fm-runner-empty" role="status">A reservation is awaiting confirmation. Close this form to review and retry the same request.</div>
           ) : !partitions.length ? (
-            <div className="fm-runner-empty" role="status">MicroLab did not report any available PCSS partitions. A queue will not be guessed.</div>
+            <div className="fm-runner-empty" role="status">MicroLab did not report any available partitions. A queue will not be guessed.</div>
           ) : (
             <form aria-busy={runners.submitting} className="fm-runner-form" noValidate onSubmit={reserve}>
               <fieldset disabled={runners.submitting || Boolean(runners.pendingReservation)}>
@@ -357,8 +358,8 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                 </div>
 
                 <fieldset className="fm-runner-partitions" disabled={runners.submitting || Boolean(runners.pendingReservation)}>
-                  <legend>PCSS partition</legend>
-                  <RadioGroup {...fieldStatus("partition")} aria-label="PCSS partition" className="fm-runner-partitions__options" onValueChange={value => {
+                  <legend>MicroLab partition</legend>
+                  <RadioGroup {...fieldStatus("partition")} aria-label="MicroLab partition" className="fm-runner-partitions__options" onValueChange={value => {
                     const partition = partitions.find(item => item === value) ?? null;
                     if (partition) update({ partition });
                   }} value={selectedPartition ?? ""}>
@@ -408,7 +409,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                   <div className="fm-runner-readiness" role="status">
                     <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={15} />
                     <div>
-                      <strong>Verifying the Fullmag image on PCSS</strong>
+                      <strong>Verifying the Fullmag image on MicroLab</strong>
                       <p>This can take several minutes. Availability updates automatically. No resources are reserved yet.</p>
                     </div>
                   </div>
@@ -472,9 +473,9 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     <section aria-labelledby={`${id}-title`} className="fm-runner-panel">
       <header className="fm-runner-panel__header">
         <div>
-          <span className="fm-runner-panel__eyebrow">PCSS · shared compute</span>
+          <span className="fm-runner-panel__eyebrow">MicroLab · shared compute</span>
           <h2 id={`${id}-title`}>Shared runners</h2>
-          <p>Share one PCSS allocation across simulations. Calculations run one at a time.</p>
+          <p>Share one MicroLab allocation across simulations. Calculations run one at a time.</p>
         </div>
         <div className="fm-runner-panel__header-actions">
           <Badge variant={activeCount ? "success" : "secondary"}>{activeCount} active</Badge>
@@ -486,7 +487,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
         </div>
       </header>
 
-      {runners.error && <p className="fm-runner-notice fm-runner-notice--error" role="alert"><AlertTriangle aria-hidden="true" size={15} />{runners.error}</p>}
+      {runners.error && <p className="fm-runner-notice fm-runner-notice--error" role="alert"><AlertTriangle aria-hidden="true" size={15} />{microLabMessage(runners.error)}</p>}
 
       {runners.pendingReservation && (
         <section className="fm-runner-pending" aria-labelledby={`${id}-pending-title`}>
@@ -494,7 +495,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
             <Badge variant="warning">Awaiting confirmation</Badge>
             <h3 id={`${id}-pending-title`}>A reservation request may still be processing</h3>
             <p>
-              {runners.pendingReservation.request.name} · {runners.pendingReservation.request.project_id == null ? "No PCSS project" : `project #${runners.pendingReservation.request.project_id}`} · {runners.pendingReservation.request.partition}.
+              {runners.pendingReservation.request.name} · {runners.pendingReservation.request.project_id == null ? "No MicroLab project" : `project #${runners.pendingReservation.request.project_id}`} · {runners.pendingReservation.request.partition}.
               The same request ID is saved on this device. It will not be sent again until you choose Retry.
             </p>
             <code>{runners.pendingReservation.request.request_id}</code>
@@ -509,20 +510,20 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
       {confirmation && (
         <div className="fm-runner-notice fm-runner-notice--success" role="status">
           <Check aria-hidden="true" size={15} />
-          <span>Reservation <a href={`#runner-${confirmation.runner_id}`}>#{confirmation.task_id}</a> accepted. In each simulation, open Compute Engine → PCSS → Shared runner.</span>
+          <span>Reservation <a href={`#runner-${confirmation.runner_id}`}>#{confirmation.task_id}</a> accepted. In each simulation, open Compute Engine → MicroLab → Shared runner.</span>
         </div>
       )}
 
       <section className="fm-runner-list" aria-labelledby={`${id}-list-title`}>
         <div className="fm-runner-section-heading">
-          <div><h3 id={`${id}-list-title`}>Your runners</h3><p>Closing this window leaves allocations running on PCSS.</p></div>
+          <div><h3 id={`${id}-list-title`}>Your runners</h3><p>Closing this window leaves allocations running on MicroLab.</p></div>
         </div>
         {(runners.loading || (runners.updatedAtMs == null && !runners.error)) && runners.items.length === 0 ? (
           <div className="fm-runner-empty" role="status"><LoaderCircle aria-hidden="true" className="fm-runner-spin" size={16} /> Loading runner list…</div>
         ) : runners.items.length === 0 ? (
           <div className="fm-runner-empty"><Server aria-hidden="true" size={18} /><strong>No shared runners yet</strong><span>Choose a partition and optionally a project, then check availability.</span></div>
         ) : (
-          <ul className="fm-runner-cards" aria-label="Shared PCSS runners">
+          <ul className="fm-runner-cards" aria-label="Shared MicroLab runners">
             {runners.items.map(runner => (
               <li className="fm-runner-card" id={`runner-${runner.runner_id}`} key={runner.runner_id}>
                 <RunnerCard
@@ -621,7 +622,7 @@ function RunnerCard({
       <header className="fm-runner-card__header">
         <div className="fm-runner-card__identity">
           <span className="fm-runner-card__mark"><Server aria-hidden="true" size={16} /></span>
-          <div><h4>{runner.name}</h4><p>{projectName ?? (runner.project_id == null ? "No PCSS project" : `Project #${runner.project_id}`)} · {describeRunnerPartition(runner.configuration.partition)}</p></div>
+          <div><h4>{runner.name}</h4><p>{projectName ?? (runner.project_id == null ? "No MicroLab project" : `Project #${runner.project_id}`)} · {describeRunnerPartition(runner.configuration.partition)}</p></div>
         </div>
         <Badge variant={statusVariant(runner.state)}>{runner.busy && runner.state === "ready" ? "Running" : readableState(runner.state)}</Badge>
       </header>
@@ -709,7 +710,7 @@ function RunnerCard({
           {!log ? <p role="status"><LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> Loading Slurm log…</p> : (
             <>
               {log.reason && <p className="fm-runner-log-reason"><AlertTriangle aria-hidden="true" size={14} />{log.reason.replaceAll("_", " ")}</p>}
-              {log.diagnostic && <p>{log.diagnostic}</p>}
+              {log.diagnostic && <p>{microLabMessage(log.diagnostic)}</p>}
               {log.stdout && <><h5>Standard output</h5><pre>{log.stdout}</pre></>}
               {log.stderr && <><h5>Standard error</h5><pre>{log.stderr}</pre></>}
               {log.truncated && <p className="fm-runner-hint">The log is truncated to the latest available output.</p>}

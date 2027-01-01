@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import { CheckCircle2, CircleAlert, LoaderCircle, RotateCw, Square } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -41,7 +42,7 @@ export function Reservations({ engine, sessionId }: { engine: Engine; sessionId?
           <span className="fm-ce__status" data-state={lease.status}>{lease.status}</span>
         </div>
         <p>Project #{lease.project_id} · {lease.num_cpus} cores · {lease.memory_gb} GB · {lifetime(lease, engine.receivedAt)}</p>
-        {lease.last_error && <p role="alert">{lease.last_error}</p>}
+        {lease.last_error && <p role="alert">{microLabMessage(lease.last_error)}</p>}
         <div className="fm-ce__line">
           {confirm === id ? (
             <>
@@ -157,8 +158,8 @@ export function ComputeActivity({ engine, run }: ActivityProps) {
       {active && <progress aria-label="Completed study segments" max={run.total_stages} value={run.completed_stages} />}
       {run.recovery === "resume_or_stop" && <p>Use Resume to check the same task or retrieve its results. Stop requests cancellation if it is still running.</p>}
       {run.recovery === "confirm_stop" && <p>MicroLab has not confirmed the stop. Use Retry stop to check the same task.</p>}
-      {message && <p role="alert">{message}</p>}
-      {problem && <div role="alert">{problem} <Button size="sm" type="button" onClick={() => retry(v => v + 1)}>Retry</Button></div>}
+      {message && <p role="alert">{microLabMessage(message)}</p>}
+      {problem && <div role="alert">{microLabMessage(problem)} <Button size="sm" type="button" onClick={() => retry(v => v + 1)}>Retry</Button></div>}
       <details>
         <summary>Local results and execution details</summary>
         <code>{run.output_directory}</code>

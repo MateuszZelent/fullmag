@@ -1,5 +1,6 @@
 "use client";
 
+import { microLabMessage } from "@/kernel/remote/microLabDisplay";
 import { useEffect, useId, useState } from "react";
 import { Clock3, FileText, RefreshCw } from "lucide-react";
 
@@ -95,7 +96,7 @@ export function JobLog({ job, queue }: { job: Workload; queue: MicroLabQueue }) 
       </Button>
       {open && <section className="fm-ml-log" id={id} aria-label={`Job log #${job.id}`}>
         <header>
-          <strong>{job.slurm ? `PCSS · Slurm ${job.slurm}` : `MicroLab · #${job.id}`}</strong>
+          <strong>{job.slurm ? `MicroLab · Slurm ${job.slurm}` : `MicroLab · #${job.id}`}</strong>
           <Button type="button" variant="ghost" size="sm" disabled={tail === "loading"} onClick={() => void load()}>
             <RefreshCw size={13} aria-hidden="true" /> Refresh log
           </Button>
@@ -103,7 +104,7 @@ export function JobLog({ job, queue }: { job: Workload; queue: MicroLabQueue }) 
         {tail === "loading" && <p role="status">Loading log…</p>}
         {tail === "error" && <p role="alert">Could not read the log. Refresh the queue and check access.</p>}
         {tail && typeof tail === "object" && <>
-          {tail.diagnostic && <p role="status">{tail.diagnostic}</p>}
+          {tail.diagnostic && <p role="status">{microLabMessage(tail.diagnostic)}</p>}
           {tail.truncated && <p>Showing the end of each log, up to 16 KiB.</p>}
           {tail.stderr && <><strong>Standard error</strong><pre tabIndex={0}>{tail.stderr}</pre></>}
           {tail.stdout && <><strong>Standard output</strong><pre tabIndex={0}>{tail.stdout}</pre></>}
