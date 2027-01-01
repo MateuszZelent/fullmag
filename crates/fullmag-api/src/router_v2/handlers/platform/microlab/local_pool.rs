@@ -356,7 +356,7 @@ impl PoolControlDriver for LocalPoolControlDriver {
     fn enqueue_worker<'a>(
         &'a self,
         _access_token: &'a str,
-        _project_id: u64,
+        _project_id: Option<u64>,
         _name: &'a str,
         _partition: Partition,
         _num_cpus: u32,
@@ -783,11 +783,11 @@ mod tests {
         let user_id = user.session_id;
         let driver = LocalPoolControlDriver::start(state.clone()).unwrap();
         let slot_a = driver
-            .enqueue_worker("", 0, "a", Partition::ProximaCpu, 1, 1, "", Uuid::new_v4())
+            .enqueue_worker("", None, "a", Partition::ProximaCpu, 1, 1, "", Uuid::new_v4())
             .await
             .unwrap();
         let slot_b = driver
-            .enqueue_worker("", 0, "b", Partition::ProximaCpu, 1, 1, "", Uuid::new_v4())
+            .enqueue_worker("", None, "b", Partition::ProximaCpu, 1, 1, "", Uuid::new_v4())
             .await
             .unwrap();
         assert_ne!(slot_a, slot_b);

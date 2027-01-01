@@ -4540,6 +4540,9 @@ mod tests {
         ] {
             let body = worker_enqueue_body(true, Some(1), "test-engine", partition, 8, 32, "01:00:00", id);
             assert_eq!(body["workspace"], "temporary");
+            let personal = worker_enqueue_body(true, None, "personal", partition, 8, 32, "01:00:00", id);
+            assert_eq!(personal["workspace"], "temporary");
+            assert_eq!(personal.get("project_id"), Some(&serde_json::Value::Null));
             let ordinary = worker_enqueue_body(false, Some(1), "pool", partition, 8, 32, "01:00:00", id);
             assert!(ordinary.get("workspace").is_none());
             assert_eq!(body["operation"], "enqueue");
