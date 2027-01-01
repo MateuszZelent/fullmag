@@ -21,11 +21,13 @@ struct Execution {
 
 #[derive(Default)]
 pub(super) struct Harness {
+    pub(super) interrupted_poll: AtomicBool,
     first_band_started: AtomicBool,
     second_relax_finished: AtomicBool,
     notify: Notify,
     timeline: Mutex<Vec<(String, bool)>>,
     executions: Mutex<Vec<Execution>>,
+    imports: Mutex<Vec<(usize, usize)>>,
 }
 
 impl Harness {
@@ -90,6 +92,8 @@ pub(super) fn routes(router: Router<Arc<FakeWorkerServerState>>) -> Router<Arc<F
                 let imported = decode_handoff(&payload)?;
                 let pin = json!({"artifact_id": format!("fem-relax-{}", imported.case),
                     "content_sha256": imported.hash});
+                st.harness.fmr.as_ref().unwrap().imports.lock().unwrap()
+                    .push((st.worker_slot, imported.case));
                 st.session.lock().unwrap().fmr_imported = Some(imported);
                 Ok::<_, StatusCode>(Json(pin))
             }),
@@ -328,11 +332,18 @@ async fn two_field_fmr_bands_keep_their_own_handoff_across_parallel_relaxation()
     let finished = wait_for_terminal_run(&orchestrator, &submitted.pool_id).await;
     assert_eq!(finished.pool.status, PoolStatus::Completed);
     assert_eq!(finished.pool.completed_tasks, 6);
+    assert!(fmr.interrupted_poll.load(Ordering::SeqCst));
+    assert!(finished.pool.shards.iter().all(|shard| shard.attempts == 1));
     assert!(finished.pool.workers.iter().all(|w| w.status == "released"));
     let hooks = orchestrator.recorded_shard_events(&submitted.pool_id, TEST_OWNER_ID).unwrap();
     assert_eq!(hooks.len(), 6);
     assert!(hooks.iter().all(|(_, status)| *status == ShardStatus::Completed));
 
+    // Both workers need field 0. Its second band and the next Relax share
+    // one worker and must not import the same signed envelope twice.
+    let imports = fmr.imports.lock().unwrap().clone();
+    assert_eq!(imports.iter().filter(|(_, case)| *case == 0).count(), 2);
+    assert_eq!(imports.iter().collect::<std::collections::HashSet<_>>().len(), imports.len());
     let executions = fmr.executions.lock().unwrap().clone();
     assert_eq!(executions.len(), 6);
     let relax = |case| executions.iter().find(|e| e.case == case && e.first.is_none()).unwrap();

@@ -3409,6 +3409,13 @@ pub(crate) fn materialize_resolved_study_inputs(
     store: &SessionStore,
     accepted_step: &AcceptedWorkerStep,
 ) -> Result<ExecutionPlanIR> {
+    // Dispatch, replay and terminal observations must bind the same certified
+    // Relax artifact. Never fall back to the authored state on a bad pin.
+    if matches!(&accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::Fem(_)) {
+        if let Some(plan) = crate::accepted_relax_equilibrium::materialize_fmr_map_handoff(store, accepted_step)? {
+            return Ok(plan);
+        }
+    }
     fullmag_runtime_control::materialize_accepted_worker_execution_plan(store, accepted_step)
 }
 

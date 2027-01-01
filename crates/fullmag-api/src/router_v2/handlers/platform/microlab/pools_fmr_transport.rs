@@ -66,9 +66,36 @@ async fn bounded_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|e| failure(format!("Invalid {stage}: {e}")))
 }
 
+// One verified CAS reference per warm session. The source digest is computed
+// by the staged-file reader, including on retries. Never cache envelope bytes.
+pub(super) struct ImportedRelax {
+    source_sha256: String,
+    scope: String,
+    pin: HandoffPin,
+}
+
+impl ImportedRelax {
+    fn lookup(&self, source: &str, scope: Option<&str>) -> Option<&HandoffPin> {
+        (scope == Some(self.scope.as_str()) && self.source_sha256 == source).then_some(&self.pin)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_handoff_is_bound_to_both_scope_and_verified_content() {
+        let cached = ImportedRelax {
+            source_sha256: "a".repeat(64),
+            scope: "first".into(),
+            pin: HandoffPin { artifact_id: "state".into(), content_sha256: "b".repeat(64) },
+        };
+        assert!(cached.lookup(&"a".repeat(64), Some("first")).is_some());
+        assert!(cached.lookup(&"c".repeat(64), Some("first")).is_none());
+        assert!(cached.lookup(&"a".repeat(64), Some("other")).is_none());
+        assert!(cached.lookup(&"a".repeat(64), None).is_none());
+    }
 
     #[test]
     fn handoff_pin_cannot_inject_script_or_path_syntax() {
@@ -93,6 +120,7 @@ pub(super) async fn bind_script(
     spec: &ResolvedShardSpec,
     carried: &[ResolvedStagedFile],
     local: bool,
+    cached: &mut Option<ImportedRelax>,
 ) -> Result<(String, Option<String>), ShardExecError> {
     let script = &spec.script_source;
     if !script.contains("__FULLMAG_RELAX_HANDOFF_ARTIFACT_ID__") {
@@ -109,6 +137,11 @@ pub(super) async fn bind_script(
         .ok_or_else(|| failure("FMR handoff input is missing."))?;
     if inputs.next().is_some() {
         return Err(failure("FMR handoff input is ambiguous."));
+    }
+    if !local {
+        if let Some(pin) = cached.as_ref().and_then(|entry| entry.lookup(&input.sha256, scope.as_deref())) {
+            return bind_pin(script, pin);
+        }
     }
     let value: serde_json::Value = serde_json::from_slice(&input.bytes)
         .map_err(|_| failure("Invalid FMR handoff transport."))?;
@@ -153,7 +186,19 @@ pub(super) async fn bind_script(
         serde_json::from_value(value)
             .map_err(|_| failure("Invalid local FMR handoff reference."))?
     };
-    if !valid_pin(&pin) {
+    let bound = bind_pin(script, &pin)?;
+    if !local {
+        *cached = scope.as_ref().map(|value| ImportedRelax {
+            source_sha256: input.sha256.clone(),
+            scope: value.clone(),
+            pin,
+        });
+    }
+    Ok(bound)
+}
+
+fn bind_pin(script: &str, pin: &HandoffPin) -> Result<(String, Option<String>), ShardExecError> {
+    if !valid_pin(pin) {
         return Err(failure("Invalid FMR handoff CAS pin."));
     }
     let script = script
@@ -165,7 +210,7 @@ pub(super) async fn bind_script(
     if script.contains("__FULLMAG_RELAX_HANDOFF_") {
         return Err(failure("Unresolved FMR handoff placeholder."));
     }
-    Ok((script, Some(pin.content_sha256)))
+    Ok((script, Some(pin.content_sha256.clone())))
 }
 
 pub(super) async fn export_output(

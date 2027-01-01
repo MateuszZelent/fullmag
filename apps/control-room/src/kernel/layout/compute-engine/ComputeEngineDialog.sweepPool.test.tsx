@@ -419,6 +419,42 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
       expect(findButtonByText("Launch Sweep Pool").disabled).toBe(false);
       expect(mockPlanStudySweep).toHaveBeenCalledTimes(1);
       expect(mockPlanStudySweep.mock.calls[0][0].fmr_mesh_nodes).toBeUndefined();
+      await act(async () => findButtonByText("8 bands").click());
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(mockPlanStudySweep.mock.calls.at(-1)?.[0].fmr_max_band_size).toBe(38);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps polling for delayed FMR release without resubmitting cancellation", async () => {
+    vi.useFakeTimers();
+    try {
+      activeScene = makeSweepScene({ policyKind: "independent", count: 2 });
+      setupEngine();
+      const pool = makePoolDetail({
+        status: "completed", total_tasks: 1, completed_tasks: 1, failed_tasks: 0,
+        workers: [{ slot: 0, task_id: 42, status: "release_unconfirmed" }],
+        shards: [{ shard_id: "one", label: "RF", status: "completed",
+          worker_task_id: 42, elapsed_ms: 42000, attempts: 1, output_files: [] }],
+      });
+      const run = { pool_id: "auto-release", pool,
+        plan: { sweep_node_id: "sweep_bias_field", fmr_frequency_bands: [{ start_index: 0 }] } };
+      mockLaunchStudySweep.mockResolvedValue(run);
+      mockGetStudySweepRun.mockResolvedValue({
+        ...run, pool: { ...pool, workers: [{ slot: 0, task_id: 42, status: "released" }] },
+      });
+      await mountDialog();
+      await act(async () => findButtonByText("Launch Sweep Pool").click());
+      expect(document.body.textContent).toContain("Task 42");
+      expect(document.body.textContent).toContain("1 completed");
+      expect(document.body.textContent).toContain("42s");
+      expect(document.body.textContent).toContain("Waiting for MicroLab");
+      await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+      expect(document.body.textContent).toContain("All workers released");
+      await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+      expect(mockGetStudySweepRun).toHaveBeenCalledTimes(1);
+      expect(mockCancelStudySweepRun).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

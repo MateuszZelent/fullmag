@@ -3890,6 +3890,7 @@ async fn post_study_sweep_run<S: StudySweepHost>(
     let response = orchestrator
         .submit_compiled_sweep_direct(&scene, req, plan, pool_req, user_id, username, access_token, local_driver)
         .await?;
+    orchestrator.pool_manager.observe_sweep_session(&response.pool_id, user_id, &headers);
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
@@ -3914,7 +3915,9 @@ async fn get_study_sweep_run(
 ) -> Result<Json<StudySweepDagRunResponse>, ApiError> {
     let (user_id, _, _) =
         authenticate_sweep_request(&orchestrator, &headers, orchestrator.run_is_local(&pool_id)).await?;
-    orchestrator.get_run_direct(&pool_id, user_id).map(Json)
+    let run = orchestrator.get_run_direct(&pool_id, user_id)?;
+    orchestrator.pool_manager.observe_sweep_session(&pool_id, user_id, &headers);
+    Ok(Json(run))
 }
 
 async fn post_study_sweep_cancel(
@@ -3955,6 +3958,7 @@ async fn post_study_sweep_retry<S: StudySweepHost>(
     let response = orchestrator
         .retry_run_with_state(&pool_id, user_id, username, access_token, retry_req, local_driver, local_capacity)
         .await?;
+    orchestrator.pool_manager.observe_sweep_session(&response.pool_id, user_id, &headers);
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
@@ -4734,6 +4738,25 @@ mod tests {
         assert_eq!(preview.fmr_frequency_bands.len(), 301);
         assert_eq!(preview.total_dag_shards, 302);
         assert!(dag.dag_nodes.iter().all(|node| node.case_index == 0));
+    }
+
+    #[test]
+    fn fmr_scaling_uses_identical_eight_bands_at_each_worker_count() {
+        let (scene, mut req) = field_map_fixture();
+        req.fmr_max_band_size = Some(38);
+        for workers in [1, 2, 4] {
+            req.max_workers = workers;
+            let plan = plan_study_sweep_dag(&scene, &req).unwrap();
+            assert_eq!(plan.total_dag_shards, 18);
+            assert_eq!(plan.fmr_frequency_bands.len(), 8);
+            let mut cursor = 0;
+            for band in plan.fmr_frequency_bands {
+                assert_eq!(band.start_index, cursor);
+                assert!((37..=38).contains(&(band.end_index_exclusive - cursor)));
+                cursor = band.end_index_exclusive;
+            }
+            assert_eq!(cursor, 301);
+        }
     }
 
     #[test]

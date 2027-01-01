@@ -349,6 +349,7 @@ struct ActiveWorkerSession {
     session_scope: Option<String>,
     effective_execution: serde_json::Value,
     portable_fem_relax_handoff_ready: bool,
+    imported_relax: Option<fmr_transport::ImportedRelax>,
     uploaded_shared_files: HashSet<(String, String)>,
 }
 
@@ -573,6 +574,9 @@ fn admission_receipt(
 
 pub trait PoolControlDriver: Send + Sync + 'static {
     fn is_local(&self) -> bool { false }
+    fn release_catalog<'a>(&'a self, _token: &'a str) -> BoxFuture<'a, Option<Vec<serde_json::Value>>> {
+        Box::pin(async { None })
+    }
     fn finish_pool<'a>(&'a self, _pool_id: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
@@ -793,7 +797,45 @@ fn cancellation_confirmed(reply: &serde_json::Value) -> Option<bool> {
     }
 }
 
+// Only an owner-scoped project worker can close a pending receipt.
+// Absence from the bounded catalog is never evidence of release.
+fn apply_release_receipt(worker: &mut PoolWorkerStatus, project: u64, rows: &[serde_json::Value]) -> bool {
+    let Some(task) = worker.task_id else { return false };
+    if worker.status != "release_unconfirmed" || worker.current_shard_id.is_some() {
+        return false;
+    }
+    let mut matching = rows.iter().filter(|row| row["id"].as_u64() == Some(task));
+    let Some(row) = matching.next() else { return false };
+    if matching.next().is_some() || row["project_id"].as_u64() != Some(project)
+        || !matches!(row["status"].as_str(), Some("CANCELLED" | "COMPLETED" | "FAILED" | "TIMEOUT"))
+    {
+        return false;
+    }
+    worker.status = "released".into();
+    worker.last_error = None;
+    true
+}
+
 impl PoolControlDriver for ReqwestPoolControlDriver {
+    fn release_catalog<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<Vec<serde_json::Value>>> {
+        Box::pin(async move {
+            if self.temporary_engine { return None; }
+            let mut response = self.microlab_client().ok()?.post(QUEUE_URL)
+                .bearer_auth(token).json(&serde_json::json!({"operation":"catalog"}))
+                .timeout(Duration::from_secs(15)).send().await.ok()?;
+            if !response.status().is_success() { return None; }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if bytes.len() + chunk.len() > 4 * 1024 * 1024 { return None; }
+                bytes.extend_from_slice(&chunk);
+            }
+            #[derive(Deserialize)]
+            struct Catalog { operation: String, workers: Vec<serde_json::Value> }
+            let catalog: Catalog = serde_json::from_slice(&bytes).ok()?;
+            (catalog.operation == "catalog").then_some(catalog.workers)
+        })
+    }
+
     fn resolve_worker<'a>(
         &'a self,
         access_token: &'a str,
@@ -1002,6 +1044,7 @@ struct PoolInner {
     owner_id: i64,
     username: String,
     access_token: String,
+    renewal_handle: Option<String>,
     name: String,
     status: PoolStatus,
     project_id: u64,
@@ -1388,7 +1431,10 @@ impl PoolManager {
                         if let Some(worker) = guard.workers.iter_mut().find(|w| w.task_id == Some(tid)
                             && matches!(w.status.as_str(), "cancelling" | "release_unconfirmed")) {
                             match result {
-                                Ok(()) => worker.status = "cancelled".into(),
+                                Ok(()) => {
+                                    worker.status = "cancelled".into();
+                                    worker.last_error = None;
+                                }
                                 Err(error) => {
                                     worker.status = "release_unconfirmed".into();
                                     worker.last_error = workspace::redact_and_truncate(Some(error),256);
@@ -1688,6 +1734,7 @@ impl PoolManager {
                 owner_id: user_id,
                 username,
                 access_token,
+                renewal_handle: None,
                 name,
                 status: PoolStatus::Provisioning,
                 project_id: req.project_id,
@@ -1763,6 +1810,38 @@ impl PoolManager {
         Ok(entry)
     }
 
+    // Bind only the authenticated owner of this remote map. Never put a
+    // session handle in the durable sweep journal or in worker metadata.
+    pub(super) fn observe_sweep_session(&self, id: &str, owner: i64, headers: &HeaderMap) {
+        let Ok(entry) = self.lookup_owned_pool(id, owner) else { return };
+        if entry.fmr_map.is_none() || entry.driver.is_local() { return; }
+        let Some((handle, token)) = self.sweep_session(owner, headers) else { return };
+        let Ok(mut pool) = entry.inner.lock() else { return };
+        if !pool.status.is_terminal() || pool.workers.iter().any(|w| w.status == "release_unconfirmed") {
+            pool.access_token = token;
+            pool.renewal_handle = Some(handle);
+        }
+    }
+
+    fn sweep_session(&self, owner: i64, headers: &HeaderMap) -> Option<(String, String)> {
+        let handle = session_handle(headers).ok()?;
+        let session = self.sessions.as_ref()?.registry.lock().ok()?.session(&handle).ok()?;
+        (session.user_id == owner).then(|| (handle, session.access_token.clone()))
+    }
+
+    async fn renew_sweep_session(&self, entry: &PoolEntry) {
+        let Some(sessions) = &self.sessions else { return };
+        let Some((handle, previous)) = entry.inner.lock().ok().and_then(|pool| {
+            pool.renewal_handle.clone().map(|h| (h, pool.access_token.clone()))
+        }) else { return };
+        let Ok(token) = sessions.ensure_fresh_access_token(&handle, &previous).await else { return };
+        let Ok(mut pool) = entry.inner.lock() else { return };
+        // A newer authenticated request or manual cancellation wins the race.
+        if pool.renewal_handle.as_ref() == Some(&handle) && pool.access_token == previous {
+            pool.access_token = token;
+        }
+    }
+
     async fn run_pool_orchestrator(self: Arc<Self>, entry: Arc<PoolEntry>) {
         let worker_count = match entry.inner.lock() {
             Ok(guard) => guard.workers.len(),
@@ -1778,8 +1857,20 @@ impl PoolManager {
             }));
         }
 
-        for handle in handles {
-            let _ = handle.await;
+        let workers = async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        };
+        tokio::pin!(workers);
+        loop {
+            tokio::select! {
+                _ = &mut workers => break,
+                _ = tokio::time::sleep(Duration::from_secs(180)),
+                    if entry.fmr_map.is_some() && !entry.driver.is_local() => {
+                        self.renew_sweep_session(&entry).await;
+                    }
+            }
         }
 
         // Finalize any remaining queued shards if all worker slots failed to provision.
@@ -1852,6 +1943,36 @@ impl PoolManager {
         if checkpoint_published {
             if let Ok(mut guard) = entry.inner.lock() {
                 guard.publication_complete = true;
+            }
+        }
+        if entry.fmr_map.is_some() && !entry.driver.is_local() {
+            self.reconcile_fmr_releases(&entry).await;
+        }
+    }
+
+    // The scheduler can take a full five-minute cycle to publish accounting.
+    // Poll once per pool after publication, without issuing another cancellation.
+    async fn reconcile_fmr_releases(&self, entry: &PoolEntry) {
+        for delay in [5, 10, 15, 30, 45, 60, 60, 60, 60, 60] {
+            let pending = || entry.inner.lock().ok().and_then(|guard| {
+                guard.workers.iter().any(|w| w.status == "release_unconfirmed")
+                    .then(|| (guard.owner_id, guard.access_token.clone()))
+            });
+            if pending().is_none() { return; }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let Some((owner, token)) = pending() else { return };
+            let Some(rows) = entry.driver.release_catalog(&token).await else { continue };
+            let mut changed = false;
+            if let Ok(mut guard) = entry.inner.lock() {
+                let project = guard.project_id;
+                for worker in &mut guard.workers {
+                    changed |= apply_release_receipt(worker, project, &rows);
+                }
+                if changed { guard.touch(); }
+            }
+            if changed {
+                sync_fmr_release_receipts(entry);
+                self.invalidate_owner_history(owner);
             }
         }
     }
@@ -2110,7 +2231,19 @@ impl PoolManager {
 
             let spec = &entry.shard_specs[shard_idx];
             let shard_out_dir = shard_output_dir(&output_dir, &spec.shard_id);
-            let outcome = match resolve_carried_artifacts(&entry, &output_dir, spec) {
+            // Never block the async control plane on handoff file I/O and hashing.
+            let inputs = if spec.carry_artifacts_from.is_empty() {
+                Ok(Vec::new())
+            } else {
+                let source = entry.clone();
+                let directory = output_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    resolve_carried_artifacts(&source, &directory, &source.shard_specs[shard_idx])
+                }).await.unwrap_or_else(|_| Err(ShardExecError::Transient(
+                    "The carried input reader stopped before verification.".into(),
+                )))
+            };
+            let outcome = match inputs {
                 Ok(carried_files) => {
                     self.execute_shard_with_worker(
                         &entry,
@@ -2304,7 +2437,8 @@ impl PoolManager {
     async fn finish_allocation(
         &self, entry:&PoolEntry, slot:usize, token:&str, owner:i64, task:u64, status:&str, error:Option<String>,
     ) {
-        let released = entry.driver.cancel_worker(token,owner,task).await;
+        let current = entry.inner.lock().ok().map(|pool| pool.access_token.clone());
+        let released = entry.driver.cancel_worker(current.as_deref().unwrap_or(token),owner,task).await;
         self.invalidate_owner_history(owner);
         match released {
             Ok(()) => self.mark_worker_finished(
@@ -2397,6 +2531,9 @@ impl PoolManager {
             *active_session = None;
         }
         if let Err(ShardExecError::Transient(_)) = &res {
+            // A long-running pool may have renewed its login since allocation.
+            let current = entry.inner.lock().ok().map(|pool| pool.access_token.clone());
+            let access_token = current.as_deref().unwrap_or(access_token);
             // Refresh tunnel token via `connect` before returning so next retry has a fresh grant.
             match entry
                 .driver
@@ -2484,7 +2621,8 @@ impl PoolManager {
                 &mut session_scope,
             )
             .await?;
-            let create_doc: serde_json::Value = parse_worker_json(create_resp, "session create").await?;
+            let stage = if entry.driver.is_local() { "session create" } else { REMOTE_SESSION_CREATE };
+            let create_doc: serde_json::Value = parse_worker_json(create_resp, stage).await?;
             let session_id = create_doc["session_id"].as_str().filter(|s| !s.is_empty())
                 .ok_or_else(|| ShardExecError::Deterministic {
                     summary: "Worker did not publish its session identity.".into(),
@@ -2564,6 +2702,7 @@ impl PoolManager {
                 effective_execution,
                 portable_fem_relax_handoff_ready: create_status["portable_fem_relax_handoff_ready"]
                     .as_bool().unwrap_or(false),
+                imported_relax: None,
                 uploaded_shared_files: HashSet::new(),
             }
         };
@@ -2625,6 +2764,7 @@ impl PoolManager {
 
         let (script_source, imported_pin) = fmr_transport::bind_script(
             client, base_url, token, session_scope, spec, carried_files, entry.driver.is_local(),
+            &mut worker_sess.imported_relax,
         ).await?;
         let script_sha256 = sha256_hex(script_source.as_bytes());
         let uploaded_script = upload_verified_file(
@@ -2709,7 +2849,8 @@ impl PoolManager {
 
             let mut delay = self.timings.command_initial_poll;
             let mut finished = false;
-            for _ in 0..self.timings.max_command_polls {
+            let mut interrupted_reads = 0;
+            for poll_index in 0..self.timings.max_command_polls {
                 if self.is_cancelled(entry) {
                     let mut stop_req = client
                         .post(format!(
@@ -2733,7 +2874,37 @@ impl PoolManager {
                 if let Some(ref scope) = *session_scope {
                     poll_req = poll_req.header(SESSION_SCOPE_HEADER, scope);
                 }
-                let poll_resp = send_worker_request(poll_req, session_scope).await?;
+                // Do not turn a broken status read into another Solve. Keep the
+                // original scope and command ID until the worker responds.
+                let mut observed_scope = session_scope.clone();
+                let response = send_worker_request(poll_req, &mut observed_scope).await;
+                let poll_resp = match response {
+                    Ok(resp) if !entry.driver.is_local()
+                        && matches!(resp.status().as_u16(), 500 | 502 | 503 | 504) =>
+                    {
+                        Err(classify_http_failure(resp, REMOTE_COMMAND_READ).await)
+                    }
+                    other => other,
+                };
+                let poll_resp = match poll_resp {
+                    Ok(resp) => {
+                        *session_scope = observed_scope;
+                        resp
+                    }
+                    Err(ShardExecError::Transient(_)) if !entry.driver.is_local() => {
+                        interrupted_reads += 1;
+                        if interrupted_reads > 3 || poll_index + 1 == self.timings.max_command_polls {
+                            return Err(ShardExecError::Deterministic {
+                                summary: "Lost contact with the accepted worker command.".into(),
+                                details: "Could not confirm Solve status after repeated reads.".into(),
+                            });
+                        }
+                        tokio::time::sleep(self.timings.command_max_poll).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                interrupted_reads = 0;
                 let detail: serde_json::Value =
                     parse_worker_json(poll_resp, "poll command").await?;
                 if detail["command_id"].as_str().is_some_and(|id| id != command_id) {
@@ -3370,6 +3541,9 @@ pub(super) async fn parse_worker_json<T: serde::de::DeserializeOwned>(
         .map_err(|err| ShardExecError::Transient(format!("Invalid JSON during {stage}: {err}")))
 }
 
+const REMOTE_COMMAND_READ: &str = "remote command read";
+const REMOTE_SESSION_CREATE: &str = "remote session create";
+
 async fn classify_http_failure(resp: reqwest::Response, stage: &'static str) -> ShardExecError {
     let status = resp.status();
     let is_transient = matches!(
@@ -3382,6 +3556,18 @@ async fn classify_http_failure(resp: reqwest::Response, stage: &'static str) -> 
             | StatusCode::UNAUTHORIZED
     );
     let body_text = resp.text().await.unwrap_or_default();
+    // MicroLab can report a connected tunnel before its upstream speaks HTTP.
+    // A GET may be repeated in place. Only an empty session creation
+    // may use the shard retry budget for this bare proxy failure.
+    if matches!(stage, REMOTE_COMMAND_READ | REMOTE_SESSION_CREATE) && status == StatusCode::INTERNAL_SERVER_ERROR
+        && body_text.trim() == "Internal Server Error"
+    {
+        if stage == REMOTE_COMMAND_READ {
+            return ShardExecError::Transient("Remote worker status read interrupted.".into());
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        return ShardExecError::Transient("Remote worker disconnected during session creation.".into());
+    }
     let redacted =
         workspace::redact_and_truncate(Some(body_text), 4096).unwrap_or_else(|| status.to_string());
     if is_transient {
@@ -4288,6 +4474,22 @@ mod tests {
     use super::super::{MicroLabAuthenticator, MicroLabUser, UpstreamError, UpstreamToken, SESSION_HEADER};
     use super::*;
 
+    #[tokio::test]
+    async fn sweep_session_cannot_switch_owners_or_reuse_a_signed_out_handle() {
+        let sessions = Arc::new(MicroLabSessions::with_authenticator(Arc::new(MockPoolAuth)));
+        let login = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        let manager = PoolManager::new(sessions.clone());
+        let mut headers = HeaderMap::new();
+        assert!(manager.sweep_session(TEST_USER_ID, &headers).is_none());
+        headers.insert(SESSION_HEADER, login.session_handle.parse().unwrap());
+        assert!(manager.sweep_session(TEST_USER_ID + 1, &headers).is_none());
+        let (handle, token) = manager.sweep_session(TEST_USER_ID, &headers).unwrap();
+        assert_eq!(handle, login.session_handle);
+        assert_eq!(token, "mock-pool-access-token");
+        sessions.sign_out(&handle).unwrap();
+        assert!(manager.sweep_session(TEST_USER_ID, &headers).is_none());
+    }
+
     #[test]
     fn remote_fmr_requires_explicit_portable_handoff_readiness() {
         let missing = serde_json::json!({});
@@ -4476,6 +4678,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bare_proxy_500_is_retryable_only_for_remote_session_start_or_status_read() {
+        for (stage, body, retry) in [
+            (REMOTE_SESSION_CREATE, "Internal Server Error", true),
+            (REMOTE_COMMAND_READ, "Internal Server Error", true),
+            (REMOTE_SESSION_CREATE, r#"{"message":"Internal Server Error"}"#, false),
+            ("session create", "Internal Server Error", false),
+            ("solve", "Internal Server Error", false),
+        ] {
+            let response = axum::http::Response::builder().status(500).body(body).unwrap();
+            let failure = classify_http_failure(response.into(), stage).await;
+            assert_eq!(matches!(failure, ShardExecError::Transient(_)), retry);
+        }
+    }
+
+    #[tokio::test]
     async fn artifact_tree_retains_all_chunks_beyond_old_file_and_depth_limits() {
         let dir = tempfile::tempdir().unwrap();
         let app = Router::new()
@@ -4506,6 +4723,30 @@ mod tests {
         for bad in ["../out", "a//b", "/abs", "C:/file", ".fullmag/hidden"] {
             assert!(output_path_parts(bad).is_err());
         }
+    }
+
+    #[test]
+    fn delayed_release_requires_a_unique_terminal_project_worker() {
+        let row = serde_json::json!({"id": 7909, "project_id": 26, "status": "CANCELLED"});
+        let mut worker = PoolWorkerStatus {
+            slot: 1, task_id: Some(7909), status: "release_unconfirmed".into(),
+            current_shard_id: None, last_error: Some("release not confirmed".into()),
+        };
+        for rows in [
+            serde_json::json!([]),
+            serde_json::json!([row, row]),
+            serde_json::json!([{"id":7909,"project_id":26,"status":"RUNNING"}]),
+            serde_json::json!([{"id":7910,"project_id":26,"status":"CANCELLED"}]),
+            serde_json::json!([{"id":7909,"project_id":27,"status":"CANCELLED"}]),
+        ] {
+            assert!(!apply_release_receipt(&mut worker, 26, rows.as_array().unwrap()));
+            assert!(worker.last_error.is_some());
+        }
+        assert!(apply_release_receipt(&mut worker, 26, &[row.clone()]));
+        assert_eq!(worker.status, "released");
+        assert_eq!(worker.last_error, None);
+        worker.status = "cancelling".into();
+        assert!(!apply_release_receipt(&mut worker, 26, &[row]));
     }
 
     #[test]
@@ -5473,6 +5714,7 @@ mod tests {
                 owner_id: 1,
                 username: "u".to_string(),
                 access_token: "t".to_string(),
+                renewal_handle: None,
                 name: "symlink-test".to_string(),
                 status: PoolStatus::Running,
                 project_id: 1,

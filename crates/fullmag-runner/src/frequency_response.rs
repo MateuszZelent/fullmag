@@ -1789,8 +1789,14 @@ fn preserve_interrupted_frequency_response_progress_artifact_if_needed(
 #[cfg(any(feature = "fem-native", test))]
 fn patch_frequency_response_manifest_equilibrium_provenance(
     output_dir: &Path,
+    status: NativeFrequencyDomainStatus,
     provenance: Option<&fullmag_ir::FemFrequencyDomainEquilibriumProvenanceIR>,
 ) -> std::io::Result<()> {
+    // Failed solves can exit before a manifest is published. Preserve the
+    // native diagnostic instead of replacing it with a secondary file error.
+    if !matches!(status, NativeFrequencyDomainStatus::Ok | NativeFrequencyDomainStatus::Interrupted) {
+        return Ok(());
+    }
     let Some(provenance) = provenance else {
         return Ok(());
     };
@@ -3214,6 +3220,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     })?;
     patch_frequency_response_manifest_equilibrium_provenance(
         output_dir,
+        native_result.status,
         plan.equilibrium_provenance.as_ref(),
     )
     .map_err(|err| RunError {
@@ -7487,6 +7494,27 @@ mod tests {
     }
 
     #[test]
+    fn frequency_response_manifest_does_not_mask_native_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let provenance = m5_equilibrium_provenance_fixture();
+        for status in [
+            NativeFrequencyDomainStatus::ValidationError,
+            NativeFrequencyDomainStatus::OperatorError,
+            NativeFrequencyDomainStatus::SolveError,
+            NativeFrequencyDomainStatus::ArtifactError,
+            NativeFrequencyDomainStatus::Unavailable,
+        ] {
+            patch_frequency_response_manifest_equilibrium_provenance(
+                dir.path(), status, Some(&provenance),
+            ).unwrap();
+        }
+        let missing = patch_frequency_response_manifest_equilibrium_provenance(
+            dir.path(), NativeFrequencyDomainStatus::Ok, Some(&provenance),
+        ).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn frequency_response_manifest_preserves_m5_equilibrium_provenance() {
         let unique_suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -7507,6 +7535,7 @@ mod tests {
 
         patch_frequency_response_manifest_equilibrium_provenance(
             &output_dir,
+            NativeFrequencyDomainStatus::Ok,
             Some(&m5_equilibrium_provenance_fixture()),
         )
         .expect("M5 equilibrium provenance should patch manifest");
