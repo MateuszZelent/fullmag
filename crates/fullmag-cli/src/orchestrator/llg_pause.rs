@@ -115,6 +115,80 @@ pub(super) struct PausedLlg {
     plan: ExecutionPlanIR,
 }
 
+/// A fixed-step script can rebuild from the accepted field. The command
+/// template belongs to the last script stage, which can have a different field.
+#[derive(Debug, Clone)]
+pub(super) struct PausedFixedFem {
+    pub(super) stage: ResolvedScriptStage,
+    pub(super) output_origin_time_s: f64,
+    /// Each segment continues the autosave store of the first one.
+    pub(super) autosave_root: PathBuf,
+}
+
+/// These inputs change with time, but do not appear as a stage drive.
+/// A rebuilt solver would restart their local clock.
+fn has_time_dependent_fem_input(fem: &fullmag_ir::FemPlanIR) -> bool {
+    let dynamic = |envelope: &Option<fullmag_ir::TimeEnvelopeIR>| {
+        envelope
+            .as_ref()
+            .is_some_and(|envelope| !matches!(envelope, fullmag_ir::TimeEnvelopeIR::Constant { .. }))
+    };
+    fem.oersted_time_dep_kind != 0
+        || fem.mask_field_term_bases.iter().any(|basis| basis.time_dependent)
+        || fem.spin_torque_contract.as_ref().is_some_and(|torque| {
+            dynamic(&torque.sot_envelope)
+                || matches!(
+                    &torque.sot_drive,
+                    Some(fullmag_ir::PrescribedSotV1DriveIR::SignedScalar { envelope, .. })
+                        if dynamic(envelope)
+                )
+        })
+}
+
+impl PausedFixedFem {
+    pub(super) fn supported_plan<'a>(
+        stage: &ResolvedScriptStage,
+        plan: &'a ExecutionPlanIR,
+    ) -> Option<&'a fullmag_ir::FemPlanIR> {
+        let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
+            return None;
+        };
+        if !matches!(
+            stage.ir.study,
+            StudyIR::TimeEvolution {
+                dynamics: DynamicsIR::Llg { .. },
+                ..
+            }
+        ) || fem.fixed_timestep.is_none()
+            || fem.time_stage.static_field_probe.is_some()
+            || fem.mechanics.is_some()
+            || fem.magnetoelastic.is_some()
+            || requires_live_state(stage, plan)
+            || has_time_dependent_fem_input(fem)
+        {
+            return None;
+        }
+        Some(fem)
+    }
+
+    pub(super) fn capture(
+        stage: &ResolvedScriptStage,
+        plan: &ExecutionPlanIR,
+        remaining_s: Option<f64>,
+        autosave_root: &Path,
+    ) -> Option<Box<Self>> {
+        let fem = Self::supported_plan(stage, plan)?;
+        let remaining_s = remaining_s?;
+        let mut stage = stage.clone();
+        stage.until_seconds = remaining_s;
+        Some(Box::new(Self {
+            stage,
+            output_origin_time_s: fem.time_stage.output_origin_time_s(),
+            autosave_root: autosave_root.to_path_buf(),
+        }))
+    }
+}
+
 pub(super) fn requires_live_state(stage: &ResolvedScriptStage, plan: &ExecutionPlanIR) -> bool {
     if !matches!(
         stage.ir.study,
@@ -210,6 +284,65 @@ impl PausedLlg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_fem_pause_keeps_the_authored_stage() {
+        let root = Path::new("run");
+        let ir = ProblemIR::bootstrap_example();
+        let mut plan = fullmag_plan::plan(&ir).unwrap();
+        let mut stage = ResolvedScriptStage::solver(ir, 400e-12, "flat_run");
+        stage.ir.energy_terms = vec![fullmag_ir::EnergyTermIR::Zeeman {
+            b: [0.0, 0.0, 0.075],
+        }];
+        assert!(PausedFixedFem::capture(&stage, &plan, Some(230e-12), root).is_none());
+        let mut fem = fullmag_ir::FemPlanIR::default();
+        fem.fixed_timestep = Some(0.5e-12);
+        fem.time_stage.start_time_s = 10e-12;
+        fem.time_stage.waveform_origin_time_s = Some(0.0);
+        plan.backend_plan = BackendPlanIR::Fem(fem);
+        let saved = PausedFixedFem::capture(&stage, &plan, Some(230e-12), root).unwrap();
+        assert_eq!(saved.stage.until_seconds, 230e-12);
+        assert_eq!(saved.stage.ir.energy_terms, stage.ir.energy_terms);
+        assert_eq!(saved.stage.entrypoint_kind, "flat_run");
+        assert_eq!(saved.output_origin_time_s, 10e-12);
+        assert_eq!(saved.autosave_root, root);
+
+        // A rebuilt solver would restart the local clock of these inputs.
+        let refused = |change: fn(&mut fullmag_ir::FemPlanIR)| {
+            let mut plan = plan.clone();
+            let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else {
+                unreachable!()
+            };
+            change(fem);
+            assert!(PausedFixedFem::supported_plan(&stage, &plan).is_none());
+        };
+        refused(|fem| fem.oersted_time_dep_kind = 1);
+        refused(|fem| {
+            fem.mask_field_term_bases = vec![fullmag_ir::ResolvedMaskFieldTermBasisIR {
+                drive_id: "mask".into(),
+                term_index: 0,
+                time_origin: fullmag_ir::FieldTimeOriginIR::StageLocal,
+                time_expression: "t".into(),
+                time_program: Vec::new(),
+                time_dependent: true,
+                field_xyz: Vec::new(),
+                projection_signature: String::new(),
+            }];
+        });
+
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else {
+            unreachable!()
+        };
+        fem.time_stage.start_time_s = 180e-12;
+        fem.time_stage.output_origin_time_s = Some(saved.output_origin_time_s);
+        let again = PausedFixedFem::capture(&saved.stage, &plan, Some(80e-12), root).unwrap();
+        assert_eq!(again.output_origin_time_s, 10e-12);
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else {
+            unreachable!()
+        };
+        fem.temperature = Some(300.0);
+        assert!(PausedFixedFem::capture(&stage, &plan, Some(230e-12), root).is_none());
+    }
 
     #[test]
     fn llg_pause_retains_thermal_stream_and_rejects_lost_runtime() {

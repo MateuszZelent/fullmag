@@ -18,9 +18,25 @@ struct CurrentLiveControlState {
     queue: VecDeque<SessionCommand>,
 }
 
-fn latch_running_interrupt_request(signal: &AtomicBool, requests_interrupt: bool) {
-    if requests_interrupt {
-        signal.store(true, Ordering::Release);
+#[derive(Clone, Default)]
+struct RunningInterruptSignals {
+    any: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl RunningInterruptSignals {
+    fn request(&self, command: &fullmag_runner::LiveControlCommand) {
+        if crate::command_bridge::is_interrupt_command(command) {
+            if !matches!(command, fullmag_runner::LiveControlCommand::Pause) {
+                self.cancel.store(true, Ordering::Release);
+            }
+            self.any.store(true, Ordering::Release);
+        }
+    }
+
+    fn clear(&self) {
+        self.any.store(false, Ordering::Relaxed);
+        self.cancel.store(false, Ordering::Relaxed);
     }
 }
 
@@ -30,7 +46,7 @@ pub(super) struct CurrentLiveDisplaySelectionHandle {
     owner_lost: Arc<AtomicBool>,
     command_polling_ready: Arc<AtomicBool>,
     running_interrupt: Arc<Mutex<Option<InteractiveStageInterrupt>>>,
-    running_interrupt_requested: Arc<AtomicBool>,
+    signals: RunningInterruptSignals,
     owner_session_id: Option<String>,
     grid_refresh_command_id: Option<String>,
     grid_refresh_command_refused: Arc<AtomicBool>,
@@ -46,7 +62,7 @@ impl Clone for CurrentLiveDisplaySelectionHandle {
             owner_lost: Arc::clone(&self.owner_lost),
             command_polling_ready: Arc::clone(&self.command_polling_ready),
             running_interrupt: Arc::clone(&self.running_interrupt),
-            running_interrupt_requested: Arc::clone(&self.running_interrupt_requested),
+            signals: self.signals.clone(),
             owner_session_id: self.owner_session_id.clone(),
             grid_refresh_command_id: self.grid_refresh_command_id.clone(),
             grid_refresh_command_refused: Arc::clone(&self.grid_refresh_command_refused),
@@ -118,7 +134,7 @@ impl CurrentLiveDisplaySelectionHandle {
             owner_lost: Arc::new(AtomicBool::new(false)),
             command_polling_ready: Arc::new(AtomicBool::new(false)),
             running_interrupt: Arc::new(Mutex::new(None)),
-            running_interrupt_requested: Arc::new(AtomicBool::new(false)),
+            signals: RunningInterruptSignals::default(),
             owner_session_id: session_id,
             grid_refresh_command_id,
             grid_refresh_command_refused: Arc::new(AtomicBool::new(false)),
@@ -141,8 +157,8 @@ impl CurrentLiveDisplaySelectionHandle {
                     {
                         worker_owner_lost.store(true, Ordering::Release);
                         worker
-                            .running_interrupt_requested
-                            .store(true, Ordering::Release);
+                            .signals
+                            .request(&fullmag_runner::LiveControlCommand::Close);
                         eprintln!(
                             "[fullmag-host] stopping command poller after owned session ended (owner={owner_session_id})"
                         );
@@ -182,12 +198,7 @@ impl CurrentLiveDisplaySelectionHandle {
                         // Parse into typed command to determine control classification
                         let typed = crate::command_bridge::classify_command(&command);
                         if let Some(ref typed_cmd) = typed {
-                            let requests_interrupt =
-                                crate::command_bridge::is_interrupt_command(typed_cmd);
-                            latch_running_interrupt_request(
-                                &worker.running_interrupt_requested,
-                                requests_interrupt,
-                            );
+                            worker.signals.request(typed_cmd);
                         }
                         let (lock, cvar) = &*worker.shared;
                         let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -205,8 +216,8 @@ impl CurrentLiveDisplaySelectionHandle {
                     Err(error) if error.downcast_ref::<LiveControlWaitConflict>().is_some() => {
                         worker_owner_lost.store(true, Ordering::Release);
                         worker
-                            .running_interrupt_requested
-                            .store(true, Ordering::Release);
+                            .signals
+                            .request(&fullmag_runner::LiveControlCommand::Close);
                         eprintln!("[fullmag-host] stopping command poller after control wait conflict: {error:#}");
                         worker.stop.store(true, Ordering::Release);
                         break;
@@ -351,8 +362,7 @@ impl CurrentLiveDisplaySelectionHandle {
         if let Ok(mut slot) = self.running_interrupt.lock() {
             *slot = None;
         }
-        self.running_interrupt_requested
-            .store(false, Ordering::Relaxed);
+        self.signals.clear();
     }
 
     pub(super) fn take_running_interrupt(&self) -> Option<InteractiveStageInterrupt> {
@@ -362,8 +372,13 @@ impl CurrentLiveDisplaySelectionHandle {
             .and_then(|mut slot| slot.take())
     }
 
-    pub(super) fn running_interrupt_signal(&self) -> Arc<AtomicBool> {
-        self.running_interrupt_requested.clone()
+    pub(super) fn running_interrupt_signal(&self, pause_at_step_boundary: bool) -> Arc<AtomicBool> {
+        // Native FEM treats an interrupted step as cancellation. Its callback can pause.
+        if pause_at_step_boundary {
+            self.signals.cancel.clone()
+        } else {
+            self.signals.any.clone()
+        }
     }
 
     pub(super) fn process_running_control(&self) -> Option<fullmag_runner::StepAction> {
@@ -374,8 +389,7 @@ impl CurrentLiveDisplaySelectionHandle {
             );
             return Some(fullmag_runner::StepAction::Stop);
         }
-        self.running_interrupt_requested
-            .store(false, Ordering::Relaxed);
+        self.signals.clear();
         loop {
             // Only commands that are safe to consume inside the current step
             // may leave the queue here. Run/relax/resume are planning commands;
@@ -728,6 +742,10 @@ impl InteractiveRuntimeHost {
 
     pub(super) fn replace_base_problem(&mut self, base_problem: ProblemIR) {
         self.base_problem = base_problem;
+        self.release_preview_runtime();
+    }
+
+    pub(super) fn release_preview_runtime(&mut self) {
         self.runtime = None;
     }
 
@@ -1329,10 +1347,10 @@ fn apply_step_stats_to_idle_live_state(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_step_stats_to_idle_live_state, latch_running_interrupt_request,
-        current_live_control_wait_query_parameters, is_expected_grid_refresh_command,
-        scalar_row_from_stats, CurrentLiveControlState,
+        apply_step_stats_to_idle_live_state, current_live_control_wait_query_parameters,
+        is_expected_grid_refresh_command, scalar_row_from_stats, CurrentLiveControlState,
         CurrentLiveDisplaySelectionHandle, InteractivePreviewStatus, InteractiveRuntimeHost,
+        RunningInterruptSignals,
     };
     use crate::live_workspace::{
         bootstrap_live_state, CurrentLivePublisher, LocalLiveWorkspace, LocalLiveWorkspaceState,
@@ -1495,7 +1513,7 @@ mod tests {
             owner_lost: Arc::new(AtomicBool::new(false)),
             command_polling_ready: Arc::new(AtomicBool::new(true)),
             running_interrupt: Arc::new(Mutex::new(None)),
-            running_interrupt_requested: Arc::new(AtomicBool::new(false)),
+            signals: RunningInterruptSignals::default(),
             owner_session_id: None,
             grid_refresh_command_id: None,
             grid_refresh_command_refused: Arc::new(AtomicBool::new(false)),
@@ -1506,10 +1524,36 @@ mod tests {
 
     #[test]
     fn unrelated_command_cannot_clear_pending_stage_interrupt() {
-        let signal = AtomicBool::new(false);
-        latch_running_interrupt_request(&signal, true);
-        latch_running_interrupt_request(&signal, false);
-        assert!(signal.load(Ordering::Acquire));
+        use fullmag_runner::LiveControlCommand::{Break, Resume};
+        let control = test_control_handle();
+        control.signals.request(&Break);
+        control.signals.request(&Resume);
+        assert!(control
+            .running_interrupt_signal(false)
+            .load(Ordering::Acquire));
+        assert!(control
+            .running_interrupt_signal(true)
+            .load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fixed_fem_defers_only_pause_to_the_step_callback() {
+        use fullmag_runner::LiveControlCommand::{Break, Close, Pause, SkipStage};
+        let control = test_control_handle();
+        let worker = control.clone();
+        let fixed = control.running_interrupt_signal(true);
+        let other = control.running_interrupt_signal(false);
+        for cancel in [Break, Close, SkipStage] {
+            worker.signals.request(&Pause);
+            assert!(other.load(Ordering::Acquire));
+            assert!(!fixed.load(Ordering::Acquire));
+            worker.signals.request(&cancel);
+            worker.signals.request(&Pause);
+            assert!(fixed.load(Ordering::Acquire));
+            control.clear_running_interrupt();
+            assert!(!fixed.load(Ordering::Acquire));
+            assert!(!other.load(Ordering::Acquire));
+        }
     }
 
     #[test]
@@ -1816,7 +1860,7 @@ mod tests {
             owner_lost: Arc::new(AtomicBool::new(false)),
             command_polling_ready: Arc::new(AtomicBool::new(true)),
             running_interrupt: Arc::new(Mutex::new(None)),
-            running_interrupt_requested: Arc::new(AtomicBool::new(false)),
+            signals: RunningInterruptSignals::default(),
             owner_session_id: None,
             grid_refresh_command_id: None,
             grid_refresh_command_refused: Arc::new(AtomicBool::new(false)),
@@ -1901,7 +1945,7 @@ mod tests {
             owner_lost: Arc::new(AtomicBool::new(false)),
             command_polling_ready: Arc::new(AtomicBool::new(true)),
             running_interrupt: Arc::new(Mutex::new(None)),
-            running_interrupt_requested: Arc::new(AtomicBool::new(false)),
+            signals: RunningInterruptSignals::default(),
             owner_session_id: None,
             grid_refresh_command_id: None,
             grid_refresh_command_refused: Arc::new(AtomicBool::new(false)),

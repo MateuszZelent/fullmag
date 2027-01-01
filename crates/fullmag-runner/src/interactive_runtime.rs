@@ -688,6 +688,7 @@ mod tests {
             origin: pause.stage_origin(segment),
             offset: 0.0,
             end: start + 3000.0 * period,
+            resumed_at: None,
         };
         assert_eq!(fields[0].next_time, tick);
         assert!(!clock.output_due(&fields[0], early));
@@ -7232,9 +7233,9 @@ impl GpuInteractiveFemPreviewRuntime {
                 // Subtracting and adding the segment start can move an accepted time by one ULP.
                 artifacts.start_field_schedule(
                     0.0,
-                    FieldScheduleClock::Fem { origin: output_origin, offset: base_time, end: stage_end_s },
+                    FieldScheduleClock::Fem { origin: output_origin, offset: base_time, end: stage_end_s, resumed_at: None },
                 )?;
-                FieldScheduleClock::Fem { origin: output_origin, offset: 0.0, end: stage_end_s }
+                FieldScheduleClock::Fem { origin: output_origin, offset: 0.0, end: stage_end_s, resumed_at: None }
             }
             _ => FieldScheduleClock::Solver,
         };

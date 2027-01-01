@@ -50,6 +50,7 @@ pub(crate) fn time_stage_context(
             .runtime_metadata
             .get("stage_waveform_origin_time_s")
             .and_then(Value::as_f64),
+        output_origin_time_s: None,
         study_kind: problem.study.kind(),
     })
 }

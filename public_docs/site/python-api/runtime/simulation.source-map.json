@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/runtime/simulation.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "5dcba00a8964417d3dea5a1274d2dec53ff6d943"
   },
   "backend_matrix": [
     {
@@ -33,6 +33,12 @@
       "path": "packages/fullmag-py/src/fullmag/runtime/simulation.py",
       "symbol": "class Simulation",
       "responsibility": "Plan, IR export, and execution lifecycle."
+    },
+    {
+      "id": "source-2",
+      "path": "crates/fullmag-runner/src/project_storage.rs",
+      "symbol": "ProjectStorageLease",
+      "responsibility": "Reject script continuation outside the headless CLI."
     }
   ],
   "public_api": {
@@ -152,7 +158,7 @@
         "type": "`str | None`",
         "default": "`None`",
         "si_unit": "$1$",
-        "validation": "Optional collision policy (`\"timestamp\"`, `\"overwrite\"`, `\"fail\"`)",
+        "validation": "Optional collision policy (`\"timestamp\"` or `\"error\"`)",
         "meaning": "Behavior when the output directory already exists",
         "backend_support": "FEM/FDM CPU/GPU runtime",
         "problem_ir": "`output_storage.existing_output`"

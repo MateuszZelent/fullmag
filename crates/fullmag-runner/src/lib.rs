@@ -282,6 +282,8 @@ pub mod runtime_registry;
 mod scalar_metrics;
 mod static_field_probe;
 mod schedules;
+#[cfg(feature = "fem-native")]
+mod script_recovery;
 mod solver_diagnostics;
 mod solver_profile;
 pub mod solver_recovery;
@@ -6837,15 +6839,21 @@ fn run_planned_problem_with_live_preview_artifact_context(
         }
         if let Some(recovery) = &recovery {
             let sampling = problem.study.sampling();
-            if eligible && sampling.table_autosave.is_none() && sampling.stage_autosave.is_none()
+            let worker_outputs=sampling.table_autosave.is_none() && sampling.stage_autosave.is_none()
+                && !sender.has_physical_time_stage_autosave_table();
+            if eligible && (recovery.script_outputs() || worker_outputs)
                 && frozen_stage.is_none() && !sender.requests_vortex_core()
                 && !sender.has_accepted_step_autosave_schedules()
-                && !sender.has_physical_time_stage_autosave_table()
             {
+                #[cfg(feature="fem-native")]
+                if recovery.script_outputs() {
+                    script_recovery::check_outputs(problem,&runtime_outputs)?;
+                    writer.begin_script(recovery.script_directory())?;
+                }
                 writer.solver_recovery = Some(recovery.for_lane(
                     lane, gpu_uuid, fem_mesh_identity.map(StageFemMeshIdentity::generation_id),
                 )?);
-            } else if recovery.is_resuming() {
+            } else if recovery.is_resuming() || recovery.script_outputs() {
                 return Err(RunError {
                     message: "The selected solver cannot restore this checkpoint with the current outputs.".into(),
                 });
@@ -6971,7 +6979,11 @@ fn run_planned_problem_with_live_preview_artifact_context(
                 None
             };
             #[cfg(feature = "fem-native")]
-            let eligible = fem::relax::supports_step_recovery(fem, &runtime_outputs);
+            let eligible = if recovery.as_ref().is_some_and(|r| r.script_outputs()) {
+                fem::relax::supports_script_recovery(fem, &runtime_outputs)
+            } else {
+                fem::relax::supports_step_recovery(fem, &runtime_outputs)
+            };
             #[cfg(not(feature = "fem-native"))]
             let eligible = false;
             let artifact_writer = writer_for_lane(
@@ -7380,6 +7392,57 @@ fn can_stream_scripted_steps(problem: &ProblemIR, plan: &fullmag_ir::ExecutionPl
             .contains_key("spin_wave_response")
 }
 
+/// Check the final time stage before a preceding relaxation starts. The
+/// resolved native lane checks the actual configuration again at dispatch.
+pub fn validate_script_recovery_plan(
+    problem: &ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Result<(), RunError> {
+    if !can_stream_scripted_steps(problem, plan) {
+        return Err(RunError {
+            message: "script continuation requires a native FEM time stage with Zarr outputs"
+                .into(),
+        });
+    }
+    #[cfg(feature = "fem-native")]
+    if let BackendPlanIR::Fem(fem) = &plan.backend_plan {
+        let outputs = runtime_outputs_with_table_autosave(problem, plan);
+        script_recovery::check_outputs(problem, &outputs)?;
+        if fem::relax::supports_script_recovery(fem, &outputs) {
+            return Ok(());
+        }
+        let requested = plan
+            .provenance
+            .integrator_resolution
+            .as_ref()
+            .and_then(|r| r.requested_integrator)
+            .map(|method| method.as_str())
+            .unwrap_or("unspecified");
+        let resolved = fem.integrator.map(integrator_choice_name).unwrap_or("none");
+        if fem.llb.is_some() {
+            return Err(RunError {
+                message: format!(
+                    "FEM LLB does not support script continuation (requested {requested}, resolved {resolved}). \
+                     The LLG checkpoint requires unit magnetization at active nodes."
+                ),
+            });
+        }
+        return Err(RunError {
+            message: format!(
+                "the selected FEM plan cannot resume a script (requested {requested}, resolved {resolved}). \
+                 Use heun or rk4 with fix_dt, or adaptive rk23 with dt_max. \
+                 Use P1 magnetization (order=1) and double precision. For demagnetization, \
+                 use Robin or Dirichlet Poisson without demag_interval_s. \
+                 Thermal noise requires fix_dt and a fixed seed. \
+                 Spin torque, frozen spins, periodic meshes and antenna currents cannot resume."
+            ),
+        });
+    }
+    Err(RunError {
+        message: "script continuation requires native FEM support".into(),
+    })
+}
+
 /// Execute a CLI stage. Native FEM time runs can return only the boundary
 /// and timing samples. The callback and the on-disk diagnostics stay complete.
 /// Use the full-history entry points if later work needs every step in memory.
@@ -7399,6 +7462,7 @@ pub fn run_scripted_stage_with_live_preview(
         &constraints::FrozenStageContextV1,
         Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>,
     )>,
+    recovery: Option<solver_recovery::StepRecovery>,
     omitted: &mut OmittedStepCounts,
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
@@ -7421,9 +7485,16 @@ pub fn run_scripted_stage_with_live_preview(
             on_step,
             None,
             None,
-            None,
+            recovery,
             Some(omitted),
         );
+    }
+    if recovery.is_some() {
+        return Err(RunError {
+            message:
+                "script continuation requires a native FEM time stage with standard Zarr outputs"
+                    .into(),
+        });
     }
     run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root_and_frozen_stage_context(
         problem, plan, fem_mesh_identity, until_seconds, output_dir, autosave_root,

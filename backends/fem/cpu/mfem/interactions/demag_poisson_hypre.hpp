@@ -24,6 +24,9 @@ struct Context;
  */
 bool demag_poisson_hypre_has_warm_start(const Context &ctx);
 
+// The nonperiodic iterate uses the full true-DOF layout, including edge values.
+mfem::Vector *accepted_poisson_solution(Context &ctx);
+
 // Reset the Poisson iterate to the same zero state before an energy line-search
 // evaluation. This makes the approximate demag energy history-independent.
 void reset_demag_poisson_hypre_initial_guess(Context &ctx);

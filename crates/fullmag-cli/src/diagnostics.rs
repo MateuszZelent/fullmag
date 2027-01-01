@@ -469,7 +469,22 @@ pub(crate) fn diagnose_initial_backend_plan(
                     resolved_runtime.engine_id,
                 );
             }
-            diagnose_initial_fem_plan(plan)
+            let mut diagnostic = diagnose_initial_fem_plan(plan)?;
+            if resolved_runtime.engine_id == "fem_cpu_native"
+                && plan.fixed_timestep.is_some()
+                && plan
+                    .time_stage
+                    .output_origin_time_s
+                    .is_some_and(|origin| origin < plan.time_stage.start_time_s)
+                && plan.has_demag_refresh_interval()
+            {
+                diagnostic.warnings.push(
+                    "Resuming fixed-step FEM recalculates the demagnetizing field and restarts \
+                     demag_interval_s. The trajectory can differ from an uninterrupted run."
+                        .into(),
+                );
+            }
+            Ok(diagnostic)
         }
         BackendPlanIR::FemEigen(plan) => {
             if plan.is_elastic_only() {

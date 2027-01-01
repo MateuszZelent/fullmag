@@ -34,11 +34,10 @@ pub(crate) fn regional_field_drive_artifact(
         return Ok(None);
     }
     let stage_end_time_s = time_stage.start_time_s + until_seconds;
-    let schedule = crate::time_events::build_resolved_stage_event_schedule_with_origin(
+    let schedule = crate::time_events::build_resolved_stage_events(
         drives,
         &[],
-        time_stage.start_time_s,
-        time_stage.waveform_origin_time_s(),
+        time_stage,
         stage_end_time_s,
         outputs,
         crate::schedules::OUTPUT_TIME_TOLERANCE,
@@ -137,6 +136,7 @@ mod tests {
                 active_stage_id: Some("run".into()),
                 start_time_s: 10e-12,
                 waveform_origin_time_s: None,
+                output_origin_time_s: None,
                 study_kind: StudyKindIR::TimeEvolution,
             },
             3e-12,
@@ -183,6 +183,7 @@ mod tests {
                 active_stage_id: Some("run".into()),
                 start_time_s: 10.5,
                 waveform_origin_time_s: Some(10.0),
+                output_origin_time_s: None,
                 study_kind: StudyKindIR::TimeEvolution,
             },
             2.5,

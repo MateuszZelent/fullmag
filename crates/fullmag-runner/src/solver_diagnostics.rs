@@ -2,10 +2,12 @@
 //! until the runner has drained the queue and validated the artifact producer.
 
 use crate::artifacts::SOLVER_DIAGNOSTIC_TRACE_ARTIFACT;
+#[cfg(feature = "fem-native")]
+use crate::script_recovery::{TraceDigest, TracePrefix, TRACE};
 use crate::types::StepStats;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// Private directories for in-progress solver diagnostics.
@@ -15,6 +17,7 @@ pub(crate) const SOLVER_TRACE_SCHEMA: &str = "LLG-TD-ACCEPTED-TRACE-V1";
 #[derive(Debug)]
 pub(crate) struct PendingSolverTrace {
     directory: TempDir,
+    trace: PathBuf,
     pub step_count: usize,
     pub attempt_count: usize,
     pub rhs_evals: u64,
@@ -33,22 +36,81 @@ impl PendingSolverTrace {
             staged.join("attempts.part"),
             output_dir.join("solver_attempts.csv"),
         )?;
-        fs::rename(staged.join("trace.part"), trace)
+        fs::rename(&self.trace, trace)
+    }
+}
+
+struct TraceFile {
+    file: File,
+    #[cfg(feature = "fem-native")]
+    digest: Option<TraceDigest>,
+}
+
+impl Write for TraceFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = self.file.write(bytes)?;
+        #[cfg(feature = "fem-native")]
+        if let Some(digest) = self.digest.as_mut() {
+            digest.update(&bytes[..count]);
+        }
+        Ok(count)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
 pub(crate) struct SolverTraceWriter {
-    json: BufWriter<File>,
+    json: BufWriter<TraceFile>,
     csv: SolverCsvWriter,
     pending: PendingSolverTrace,
 }
 
 impl SolverTraceWriter {
     pub(crate) fn new(output_dir: &Path) -> io::Result<Self> {
-        let directory = tempfile::Builder::new()
+        let directory = Self::directory(output_dir)?;
+        let path = directory.path().join("trace.part");
+        let file = TraceFile {
+            file: File::create_new(&path)?,
+            #[cfg(feature = "fem-native")]
+            digest: None,
+        };
+        Self::open(directory, path, file)
+    }
+
+    fn directory(output_dir: &Path) -> io::Result<TempDir> {
+        tempfile::Builder::new()
             .prefix(SOLVER_STAGING_PREFIX)
-            .tempdir_in(output_dir)?;
-        let mut json = BufWriter::new(File::create(directory.path().join("trace.part"))?);
+            .tempdir_in(output_dir)
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn for_script(output_dir: &Path, control: &Path) -> io::Result<Self> {
+        let directory = Self::directory(output_dir)?;
+        let path = control.join(TRACE);
+        let digest = TraceDigest::new(control, output_dir).map_err(io::Error::other)?;
+        // A crash can remove the temporary CSVs. The solver rows must survive it.
+        let file = TraceFile {
+            file: File::create_new(&path)?,
+            digest: Some(digest),
+        };
+        Self::open(directory, path, file)
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn checkpoint(&mut self) -> io::Result<TracePrefix> {
+        self.json.flush()?;
+        let file = self.json.get_ref();
+        file.file.sync_all()?;
+        Ok(file
+            .digest
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no script solver trace"))?
+            .prefix())
+    }
+
+    fn open(directory: TempDir, trace: PathBuf, file: TraceFile) -> io::Result<Self> {
+        let mut json = BufWriter::new(file);
         write!(
             json,
             "{{\"schema_version\":\"{SOLVER_TRACE_SCHEMA}\",\"steps\":["
@@ -62,6 +124,7 @@ impl SolverTraceWriter {
             csv,
             pending: PendingSolverTrace {
                 directory,
+                trace,
                 step_count: 0,
                 attempt_count: 0,
                 rhs_evals: 0,

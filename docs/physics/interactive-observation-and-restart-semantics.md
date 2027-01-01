@@ -237,6 +237,7 @@ study.stages.add_relax(
 | `StageAutosave.format` | `str` | `"zarr"` | $1$ | jedno z `zarr`, `hdf5`, `txt`; `txt` zabrania pól | format artefaktu autosave | zależnie od formatu i stage/lane | `sampling.stage_autosave.format` |
 | `StageAutosave.table` | `TableAutosave \| None` | `None` | $1$ | `TableAutosave` lub `None`; co najmniej table albo jedno field | polityka tabeli zaakceptowanych próbek | według stage/lane | `sampling.stage_autosave.table` |
 | `StageAutosave.fields` | `Sequence[FieldAutosave]` | `()` | $1$ | wyłącznie `FieldAutosave`, unikalne quantity; co najmniej table albo jedno field; brak pól dla `txt` | jawna lista pól autosave; `m` jest obserwacyjnym nośnikiem pierwotnym | według stage/lane | `sampling.stage_autosave.fields[]` |
+| `OutputStorage.existing_output` | `str` | `"timestamp"` | $1$ | timestamp, error or continue | Select the policy for an existing result. | Headless FEM scripts with Zarr for continue. | `problem_meta.runtime_metadata.output_storage.existing_output` |
 
 (problem-ir)=
 ## 6. `ProblemIR`, planner i proweniencja
@@ -250,6 +251,57 @@ resolved execution pozostają oddzielne i są częścią proweniencji batchu.
 Brak implementacji `ObservationRuntime` nie może promować capability.
 Capability matrix rozdziela source presence, executability, validation i
 production qualification dla każdego z czterech lane'ów.
+
+### 6.1. Standalone FEM time scripts
+
+`study.storage(existing_output="continue", data_format="zarr")` selects
+accepted-step recovery for a headless script. The default is `timestamp`.
+The storage setting belongs to `problem_meta.runtime_metadata.output_storage`.
+It does not add a time event. The checkpoint, output cursors and predecessor
+identity belong to the run. The two attempts use separate result directories.
+
+If the first launch fails before it saves any state, the user can correct
+the inputs and start a new attempt at the same output path. Check the
+original owner and both attempts before starting over. A completed result,
+a relaxation receipt or a saved step still requires the original request.
+A damaged checkpoint without a valid generation blocks the retry.
+
+For {eq}`eq-resume-trajectory`, the state includes the FP64 reduced
+magnetization at each P1 node, the accepted step number, absolute time in
+seconds, and the waveform origin in seconds. A prescribed drive uses the same
+time argument after restart. A fixed-seed Brown field draws the next interval
+from the same seed and the sum of the initial interval offset and the
+accepted step count. A rejected attempt does not advance this count.
+
+Keep the accepted timestep and the next proposal separately, both in seconds.
+For adaptive RK23 also keep the previous dimensionless error norm and its
+validity flag, the controller bounds and the rejection counter. See
+[the adaptive controller](0960-canonical-llg-time-domain-solver-and-qualification-contract.md).
+An output event can shorten the accepted step without changing the next
+proposal. Replacing the proposal with the measured step changes the trajectory.
+
+For FEM LLG on CPU or GPU, use fixed Heun, fixed RK4 or deterministic
+adaptive RK23. The checkpoint requires unit magnetization at active nodes.
+LLB evolves its magnitude, so neither the script nor the worker can use
+this checkpoint for LLB. Thermal recovery requires a fixed step and an
+explicit positive seed. The demagnetizing field must be fresh. A completed
+relaxation can supply the initial state through its own verified Zarr target. Reject
+held fields, coupled stages and incomplete output schedules. A new FEM
+worker job without recovery support runs without step checkpoints. The
+FDM contract is unchanged.
+
+A truncated iterative Poisson solve depends on its initial guess. For CPU
+Robin and Dirichlet demagnetization, save the last scalar potential in A
+on all true degrees of freedom, including any edge values. The P1 vertex
+observable cannot represent a higher-order potential. For RK23, also keep
+the first derivative in $\mathrm{s}^{-1}$ if the accepted endpoint supplies
+it. Restore both after the startup snapshot. This keeps the next linear
+solve on the same path and avoids a second evaluation of a valid derivative.
+
+Invalidate other caches, including the GPU endpoint. A fresh field evaluation
+can cost another solve.
+Treat the script path as `LogicalResume` until each deterministic case has
+independent trajectory evidence. The general `ExactResume` status is unchanged.
 
 (round-trip-and-failure-semantics)=
 ## 7. Round-trip i semantyka błędów
@@ -334,6 +386,17 @@ Obecny status persistent observation pozostaje kontraktem
 jest unit/integration proof checkpointu FDM CPU coupled M3; nie kwalifikuje on
 całej lane ani pozostałych kontraktów tej strony.
 
+For a standalone script, compare a continuous reference and a run with
+checkpointing enabled. Then stop a disposable run on and between sample
+times. Resume it twice. Compare the mesh, accepted clocks, retries, drive
+phase, table coordinates and all magnetization frames. Check the first
+post-restart thermal interval and RK23 proposal separately. On CPU compare
+the Poisson residual and iteration count from the first new step. Test both
+Robin and Dirichlet boundaries with the same linear tolerance. Require one copy
+of every boundary sample. The verified prefix must survive an incomplete
+tail. Reject changed inputs, a modified prefix and a second writer. A
+checkpoint can cover only records flushed through its accepted state.
+
 (limitations)=
 ## 11. Ograniczenia, kompletność i prace odroczone
 
@@ -397,3 +460,14 @@ całej lane ani pozostałych kontraktów tej strony.
 | publiczne `TableAutosave` | `packages/fullmag-py/src/fullmag/model/study.py` | `class TableAutosave` | authoring, walidacja i lowering tabeli | wszystkie | source presence; bez promocji runtime |
 | publiczne `FieldAutosave` | `packages/fullmag-py/src/fullmag/model/study.py` | `class FieldAutosave` | authoring, walidacja i lowering pola | wszystkie | source presence; bez promocji runtime |
 | publiczne `StageAutosave` | `packages/fullmag-py/src/fullmag/model/study.py` | `class StageAutosave` | authoring, walidacja i lowering polityki stage | wszystkie | source presence; bez promocji runtime |
+| script-policy | `packages/fullmag-py/src/fullmag/model/output_storage.py` | `class OutputStorage` | Select opt-in script recovery and validate the output format. | FEM | source, runtime qualification pending |
+| script-attempt | `crates/fullmag-cli/src/script_recovery.rs` | `ScriptRecovery` | Bind the storage owner, build, plan and prior result. | FEM | source, runtime qualification pending |
+| script-prefix | `crates/fullmag-runner/src/script_recovery.rs` | `OutputPrefix` | Replay the recorded solver sequence and Zarr samples. | FEM | source, runtime qualification pending |
+| script-gate | `crates/fullmag-runner/src/fem/relax/mod.rs` | `supports_recovery` | Check whether the solver can restore the state. | FEM | source, runtime qualification pending |
+| script-llg | `crates/fullmag-runner/src/fem/relax/llg_overdamped.rs` | `save_fem_llg_checkpoint` | Bind the accepted clock, next proposal and field cursors. | FEM | source, runtime qualification pending |
+| script-native | `backends/fem/cpu/mfem/runtime/state_io.cpp` | `int context_restore_accepted_state_v2` | Validate the accepted state and invalidate field caches. | FEM | source, runtime qualification pending |
+| script-poisson | `backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp` | `accepted_poisson_solution` | Access the full CPU Poisson iterate. | FEM CPU | source, runtime qualification pending |
+| script-poisson-record | `backends/fem/cpu/mfem/runtime/state_io.cpp` | `context_restore_cpu_poisson_v1` | Restore the Poisson iterate and a valid first RK23 derivative. | FEM CPU | source, runtime qualification pending |
+| script-controller | `backends/fem/cpu/mfem/runtime/accepted_control.hpp` | `capture` | Bind the native integration policy and controller history. | FEM | source, runtime qualification pending |
+| script-thermal | `backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp` | `deterministic_thermal_seed` | Address each Brown interval by accepted step on the CPU. | FEM | source, runtime qualification pending |
+| script-thermal-gpu | `backends/fem/gpu/cuda/integrators/rk/rk_thermal_field.cu` | `gpu_rk_compute_thermal_field_contribution` | Use the same interval clock on the GPU. | FEM | source, runtime qualification pending |

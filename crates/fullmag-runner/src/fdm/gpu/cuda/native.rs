@@ -7084,6 +7084,7 @@ mod tests {
             active_stage_id: None,
             start_time_s: 0.25,
             waveform_origin_time_s: None,
+            output_origin_time_s: None,
             study_kind: fullmag_ir::StudyKindIR::TimeEvolution,
         };
         plan.solved_antenna_drive_bases = vec![fullmag_ir::ResolvedSolvedAntennaDriveBasisIR {

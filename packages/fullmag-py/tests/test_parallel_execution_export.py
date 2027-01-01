@@ -89,19 +89,33 @@ class ParallelExecutionExportTests(unittest.TestCase):
                 self.assertFalse(path.with_name("model.py.fullmag.tmp").exists())
 
 
+    def test_continue_is_opt_in_and_requires_zarr(self):
+        self.assertEqual(fm.OutputStorage().existing_output, "timestamp")
+        with self.assertRaisesRegex(ValueError, "existing_output"):
+            fm.OutputStorage(existing_output="overwrite")
+        with self.assertRaisesRegex(ValueError, "zarr"):
+            fm.OutputStorage(existing_output="continue", data_format="hdf5")
+        storage = fm.OutputStorage(existing_output="continue")
+        self.assertEqual(fm.OutputStorage.from_ir(storage.to_ir()), storage)
+
     def test_output_storage_and_parallel_policy_survive_both_exports(self):
+        for policy in ("error", "continue"):
+            with self.subTest(existing_output=policy):
+                self._check_storage_exports(policy)
+
+    def _check_storage_exports(self, policy):
         from fullmag.runtime.script_builder import (
             export_builder_draft, render_scene_document_as_script)
         from fullmag.runtime.scene_document import build_scene_document_from_builder
 
         storage = fm.OutputStorage(
             output_dir="results", temp_dir="scratch", cleanup="never",
-            existing_output="error")
+            existing_output=policy)
         source = MODEL.replace(
             'study.parallel_execution(mode="adaptive", max_cpu_percent=75, max_workers=3)',
             'study.parallel_execution(mode="adaptive", max_cpu_percent=75, max_workers=3)'
             '.storage(output_dir="results", temp_dir="scratch", cleanup="never", '
-            'existing_output="error")')
+            f'existing_output="{policy}")')
         with TemporaryDirectory() as directory:
             path = Path(directory) / "model.py"
             path.write_text(source, encoding="utf-8")

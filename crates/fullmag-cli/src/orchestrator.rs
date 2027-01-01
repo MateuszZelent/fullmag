@@ -29,7 +29,7 @@ use crate::step_utils::*;
 use crate::types::*;
 
 mod llg_pause;
-use llg_pause::PausedLlg;
+use llg_pause::{PausedFixedFem, PausedLlg};
 mod manual_remesh;
 use manual_remesh::execute_manual_interactive_remesh;
 mod antenna_external_lead_inspection;
@@ -54,6 +54,7 @@ struct ScriptOutputStorageLease {
     /// Private folder of a run that requested no output. It disappears with
     /// the lease, also when the run fails.
     unsaved: Option<UnsavedRunDirectory>,
+    recovery: Option<crate::script_recovery::ScriptRecovery>,
 }
 
 /// Working files of a run whose script saves nothing.
@@ -140,6 +141,7 @@ impl ScriptOutputStorageLease {
         Self {
             lease: Some(lease),
             unsaved: None,
+            recovery: None,
         }
     }
 
@@ -196,7 +198,7 @@ fn prepare_script_output_storage(
     args: &ScriptCli,
     script_path: &Path,
     run_id: &str,
-) -> Result<(ScriptOutputStorageLease, OutputStorageIR, serde_json::Value)> {
+) -> Result<Option<(ScriptOutputStorageLease, OutputStorageIR, serde_json::Value)>> {
     let authored = collect_authored_output_storage(config)?;
     let mut settings = authored.clone().unwrap_or_default();
     if authored.is_none() && args.data_format.is_none() {
@@ -240,7 +242,19 @@ fn prepare_script_output_storage(
     // keeps nothing. A folder on the command line asks for the result files.
     // A Control Room session may ask for output later and an attached run
     // belongs to another process, so both keep their result folder.
+    let continuing = settings.existing_output == fullmag_ir::ExistingOutputIR::Continue;
+    let attached = std::env::var("FULLMAG_ATTACHED_SESSION_ID")
+        .is_ok_and(|value| !value.trim().is_empty());
+    if continuing && (!args.headless || args.checkpoint_only || attached) {
+        bail!(
+            "existing_output='continue' requires a standalone headless FEM script with Zarr output"
+        );
+    }
+    if continuing && crate::script_recovery::is_distributed(|name| std::env::var(name).ok()) {
+        bail!("existing_output='continue' does not support more than one MPI process");
+    }
     let unsaved = if args.headless
+        && !continuing
         && !args.checkpoint_only
         && args.output_dir.is_none()
         && args.temp_dir.is_none()
@@ -269,15 +283,50 @@ fn prepare_script_output_storage(
         OutputDataFormatIR::Hdf5 => "results",
     };
     let default_output_dir = script_path.with_extension(extension);
-    let lease = fullmag_runner::project_storage::ProjectStorageLease::prepare(
-        &settings,
-        &default_output_dir,
-        script_dir,
-        run_id,
-    )
-    .map_err(|error| anyhow!("failed to prepare project output storage: {error}"))?;
+    let (lease, recovery) = if continuing {
+        let mut resolved = config.clone();
+        let policy = serde_json::to_value(&settings)?;
+        for problem in std::iter::once(&mut resolved.ir)
+            .chain(resolved.stages.iter_mut().map(|stage| &mut stage.ir))
+        {
+            problem
+                .problem_meta
+                .runtime_metadata
+                .insert("output_storage".into(), policy.clone());
+        }
+        // The default output target is filled in when the stages materialize.
+        let stages = materialize_script_stages_for_mode(resolved, false)?;
+        let initial = initial_magnetization_state_override(args)?;
+        let request = crate::script_recovery::Request::from_script(
+            config,
+            &stages,
+            initial.as_ref().map(|state| state.values.as_slice()),
+        )?;
+        let Some((lease, recovery)) = crate::script_recovery::ScriptRecovery::prepare(
+            &settings,
+            &default_output_dir,
+            script_dir,
+            run_id,
+            request,
+            config.ir.problem_meta.source_hash.clone(),
+        )?
+        else {
+            return Ok(None);
+        };
+        (lease, Some(recovery))
+    } else {
+        let lease = fullmag_runner::project_storage::ProjectStorageLease::prepare(
+            &settings,
+            &default_output_dir,
+            script_dir,
+            run_id,
+        )
+        .map_err(|error| anyhow!("failed to prepare project output storage: {error}"))?;
+        (lease, None)
+    };
     let mut storage_lease = ScriptOutputStorageLease::new(lease);
     storage_lease.unsaved = unsaved;
+    storage_lease.recovery = recovery;
     let resolved = serde_json::to_value(storage_lease.resolved())?;
     let settings_value = serde_json::to_value(&settings)?;
     let source_dir = script_dir.canonicalize()?.to_string_lossy().into_owned();
@@ -303,7 +352,7 @@ fn prepare_script_output_storage(
     for stage in &mut config.stages {
         attach_storage_metadata(&mut stage.ir);
     }
-    Ok((storage_lease, settings, resolved))
+    Ok(Some((storage_lease, settings, resolved)))
 }
 
 fn prepare_grid_operation_storage(
@@ -8384,11 +8433,23 @@ pub(crate) fn run_manifest_from_steps(
 struct PausedInteractiveStage {
     command: SessionCommand,
     llg: Option<Box<PausedLlg>>,
+    fixed_fem: Option<Box<PausedFixedFem>>,
     source_kind: String,
     checkpoint_ref: Option<String>,
     checkpoint_resume_error: Option<String>,
     waveform_origin_time_s: f64,
     requires_exact_waveform_clock: bool,
+}
+
+fn stage_elapsed_seconds(
+    time: f64,
+    stage_start_time_s: f64,
+    frame: fullmag_runner::StageStepTimeFrame,
+) -> f64 {
+    match frame {
+        fullmag_runner::StageStepTimeFrame::StageLocal => time,
+        fullmag_runner::StageStepTimeFrame::Absolute => time - stage_start_time_s,
+    }
 }
 
 fn elapsed_stage_seconds(
@@ -8399,10 +8460,7 @@ fn elapsed_stage_seconds(
     let Some(last) = result.steps.last() else {
         return Ok(0.0);
     };
-    let elapsed = match frame {
-        fullmag_runner::StageStepTimeFrame::StageLocal => last.time,
-        fullmag_runner::StageStepTimeFrame::Absolute => last.time - stage_start_time_s,
-    };
+    let elapsed = stage_elapsed_seconds(last.time, stage_start_time_s, frame);
     if !elapsed.is_finite() || elapsed < 0.0 {
         bail!("runner reported an invalid elapsed stage time {elapsed}");
     }
@@ -11001,7 +11059,12 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         if let Some(command_id) = grid_refresh_command_id.as_deref() {
             prepare_grid_operation_storage(&workspace_dir, command_id, &script_path)?
         } else {
-            prepare_script_output_storage(&mut script_config, &args, &script_path, &run_id)?
+            let Some(storage) =
+                prepare_script_output_storage(&mut script_config, &args, &script_path, &run_id)?
+            else {
+                return Ok(());
+            };
+            storage
         };
     workspace_dir = storage_lease.resolved().output_dir.clone();
     if storage_lease.unsaved.is_none() {
@@ -11238,6 +11301,20 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         script_requested_interactive,
         args.headless,
     );
+    if storage_lease.recovery.is_some() {
+        if interactive_requested {
+            bail!("script continuation requires a standalone headless run");
+        }
+        let stage = stages.last().context("missing script time stage")?;
+        let plan = stage_execution_plans
+            .last()
+            .context("missing script time plan")?;
+        if stages.len() > 1 {
+            crate::script_recovery::check_relaxation(&stages[0].ir, &stage_execution_plans[0])?;
+        }
+        fullmag_runner::validate_script_recovery_plan(&stage.ir, plan)
+            .map_err(|error| anyhow!(error.message))?;
+    }
     if interactive_requested
         && stage_execution_plans.iter().any(|plan| {
             matches!(&plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_))
@@ -12847,6 +12924,19 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             stage_count,
             &stage.entrypoint_kind,
         );
+        let restored_relaxation = if let Some(recovery) =
+            storage_lease.recovery.as_ref().filter(|_| !is_final_stage)
+        {
+            if adaptive_mesh_settings(&stage.ir)
+                .is_some_and(|s| s.enabled && s.policy == "auto" && s.max_passes > 0)
+            {
+                bail!("script continuation requires a fixed relaxation mesh");
+            }
+            recovery.restore_relaxation(&stage.ir, &execution_plan, &current_stage_artifact_dir)?
+        } else {
+            None
+        };
+        let replayed_relaxation = restored_relaxation.is_some();
         fs::create_dir_all(&current_stage_artifact_dir).with_context(|| {
             format!(
                 "failed to create stage artifact dir {}",
@@ -12855,37 +12945,39 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         })?;
         let floquet_source_directory =
             resolve_floquet_orbit_source_directory(&stage, &accepted_floquet_orbit_directories)?;
-        if output_paths.is_sibling_zarr_bundle {
-            initialize_zarr_group(
+        if !replayed_relaxation {
+            if output_paths.is_sibling_zarr_bundle {
+                initialize_zarr_group(
+                    &current_stage_artifact_dir,
+                    serde_json::json!({
+                        "fullmag_role": "stage_artifacts",
+                        "stage_index": stage_index,
+                        "entrypoint_kind": stage.entrypoint_kind,
+                    }),
+                )?;
+                initialize_zarr_group(
+                    &current_stage_artifact_dir.join("fields"),
+                    serde_json::json!({"fullmag_role": "sampled_fields"}),
+                )?;
+            }
+            if synthetic_action.is_none() {
+                execute_antenna_spectrum_requests(
+                    &stage.ir,
+                    &artifact_dir,
+                    &current_stage_artifact_dir,
+                    None,
+                )?;
+            }
+            write_sampling_resolution_stage_record(
                 &current_stage_artifact_dir,
-                serde_json::json!({
-                    "fullmag_role": "stage_artifacts",
-                    "stage_index": stage_index,
-                    "entrypoint_kind": stage.entrypoint_kind,
-                }),
+                stage
+                    .ir
+                    .problem_meta
+                    .runtime_metadata
+                    .get("sampling_resolution"),
             )?;
-            initialize_zarr_group(
-                &current_stage_artifact_dir.join("fields"),
-                serde_json::json!({"fullmag_role": "sampled_fields"}),
-            )?;
-        }
-        if synthetic_action.is_none() {
-            execute_antenna_spectrum_requests(
-                &stage.ir,
-                &artifact_dir,
-                &current_stage_artifact_dir,
-                None,
-            )?;
-        }
-        write_sampling_resolution_stage_record(
-            &current_stage_artifact_dir,
-            stage
-                .ir
-                .problem_meta
-                .runtime_metadata
-                .get("sampling_resolution"),
-        )?;
 
+        }
         let mut stage_fem_mesh_asset = if stage_index == 0 {
             initial_fem_mesh_asset.take()
         } else {
@@ -13002,7 +13094,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         });
 
         if let Some(action) = synthetic_action {
-            let synthetic_interrupt_signal = display_selection_handle.running_interrupt_signal();
+            let synthetic_interrupt_signal =
+                display_selection_handle.running_interrupt_signal(false);
             let synthetic_stage_output_dir = if matches!(
                 &action, ResolvedScriptStageAction::AntennaExternalLeadInspection { .. }
             ) {
@@ -13475,8 +13568,25 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         )?;
         let mut live_cadence = LiveProgressCadence::default();
         let display_selection = || display_selection_handle.display_selection_snapshot();
-        let interrupt_signal = display_selection_handle.running_interrupt_signal();
+        let interrupt_signal = display_selection_handle.running_interrupt_signal(
+            interactive_requested
+                && PausedFixedFem::supported_plan(&stage, &execution_plan).is_some(),
+        );
+        let checkpoint_stop = if is_final_stage && storage_lease.recovery.is_some() {
+            crate::script_launch::arm_checkpoint_stop()
+        } else {
+            None
+        };
         let mut on_step = |update: fullmag_runner::StepUpdate| {
+            if !update.finished
+                && stage_elapsed_seconds(update.stats.time, stage_start_time_s, stage_time_frame)
+                    < stage.until_seconds
+                && checkpoint_stop
+                    .as_ref()
+                    .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return fullmag_runner::StepAction::Stop;
+            }
             let callback_start = solver_profile_callback_start(&live_workspace);
             let _callback_nvtx = nvtx_range::Range::new(b"fem.host.callback\0");
             let finished = update.finished && is_session_final_stage;
@@ -13571,10 +13681,23 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         {
             bail!("spectral analysis stages are not checkpoint-only execution stages");
         }
+        let step_recovery =
+            if let Some(recovery) = storage_lease.recovery.as_ref().filter(|_| is_final_stage) {
+                if !use_live_callback
+                    || !supports_dynamic_live_preview(&execution_plan.backend_plan)
+                    || synthetic_action.is_some()
+                    || !matches!(stage.ir.study, StudyIR::TimeEvolution { .. })
+                {
+                    bail!("this script stage cannot resume a native FEM time run");
+                }
+                Some(recovery.bind(&execution_plan, &stage.ir, stage.until_seconds, stage_index)?)
+            } else {
+                None
+            };
         let mut omitted = fullmag_runner::OmittedStepCounts::default();
-        let stage_execution_result = if let Some(source_directory) =
-            floquet_source_directory.as_deref()
-        {
+        let stage_execution_result = if let Some(completed) = restored_relaxation {
+            Ok(completed)
+        } else if let Some(source_directory) = floquet_source_directory.as_deref() {
             fullmag_runner::run_planned_floquet_stability(
                 &stage.ir,
                 &execution_plan,
@@ -13629,6 +13752,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         context,
                         headless_frozen_continuation.as_ref().and_then(|source| source.source_plan.as_ref()),
                     )),
+                    step_recovery,
                     &mut omitted,
                     &mut on_step,
                 )
@@ -13698,6 +13822,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 Some(&current_stage_id),
             )
         };
+        drop(checkpoint_stop);
         if let Some(trace) = stage_cuda_trace {
             if let Err(error) = trace.finish(&run_id, &current_stage_id) {
                 if stage_execution_result.is_ok() {
@@ -14012,7 +14137,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 "Relaxation did not converge; the next eigen stage requested equilibrium_acceptance=\"force\" and will linearize around the non-equilibrium state (note 0830)".to_string(),
             );
         }
-        let needs_modal_certificate = !has_bidirectional_mechanics
+        let needs_modal_certificate = !replayed_relaxation
+            && !has_bidirectional_mechanics
             && matches!(&execution_plan.backend_plan,
                 BackendPlanIR::Fem(fem) if needs_modal_relaxation_certificate(
                     fem, next_is_driven_rf.get(stage_index).copied().unwrap_or(false),
@@ -14162,6 +14288,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         if stage_result.status == fullmag_runner::RunStatus::Cancelled
             || stage_result.status == fullmag_runner::RunStatus::Paused
         {
+            // A headless continuation has no interactive command loop. Keep
+            // the attempt open for a retry instead of marking it complete.
+            if storage_lease.recovery.is_some() {
+                scripted_cancelled = true;
+            }
             let interrupted_at_unix_ms = unix_time_millis()?;
             let interrupted_status = if stage_result.status == fullmag_runner::RunStatus::Cancelled
             {
@@ -14223,21 +14354,27 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     &stage_result,
                     elapsed_seconds,
                 )
-                    .map(|command| PausedInteractiveStage {
-                        command,
-                        llg,
-                        source_kind: stage.entrypoint_kind.clone(),
-                        checkpoint_ref: None,
-                        checkpoint_resume_error,
-                        waveform_origin_time_s: stage
-                            .ir
-                            .problem_meta
-                            .runtime_metadata
-                            .get("stage_waveform_origin_time_s")
-                            .and_then(serde_json::Value::as_f64)
-                            .unwrap_or(stage_start_time_s),
-                        requires_exact_waveform_clock: has_time_dependent_stage_drive(&stage.ir),
-                    });
+                .map(|command| PausedInteractiveStage {
+                    fixed_fem: PausedFixedFem::capture(
+                        &stage,
+                        &execution_plan,
+                        command.until_seconds,
+                        &artifact_dir,
+                    ),
+                    command,
+                    llg,
+                    source_kind: stage.entrypoint_kind.clone(),
+                    checkpoint_ref: None,
+                    checkpoint_resume_error,
+                    waveform_origin_time_s: stage
+                        .ir
+                        .problem_meta
+                        .runtime_metadata
+                        .get("stage_waveform_origin_time_s")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(stage_start_time_s),
+                    requires_exact_waveform_clock: has_time_dependent_stage_drive(&stage.ir),
+                });
             }
             live_workspace.update(|state| {
                 let previous_stage_execution = state.stage_execution.clone();
@@ -14302,6 +14439,20 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             break;
         }
 
+        if !is_final_stage
+            && !replayed_relaxation
+            && !stage_failed
+            && stage_result.status == fullmag_runner::RunStatus::Completed
+        {
+            if let Some(recovery) = storage_lease.recovery.as_ref() {
+                recovery.save_relaxation(
+                    &stage.ir,
+                    &execution_plan,
+                    &current_stage_artifact_dir,
+                    &stage_result,
+                )?;
+            }
+        }
         let stage_status = if stage_failed { "failed" } else { "completed" };
         if let StudyIR::NonlinearDispersion { orbit, .. } = &stage.ir.study {
             let output_phase_count = if stage_failed { 0 } else { orbit.output_phase_count };
@@ -14631,9 +14782,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     );
                     continue;
                 }
-                if let Some(paused) = paused_stage.take() {
+                if let Some(paused) = paused_stage.as_ref() {
                     let resumed = match bind_frozen_spins_replan_to_paused_command(
-                        paused.command,
+                        paused.command.clone(),
                         &command,
                     ) {
                         Ok(resumed) => resumed,
@@ -14840,7 +14991,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
 
             let mut resumed_llg = None;
-            let (command, resume_label_hint, resumed_waveform_origin_time_s) =
+            let mut resumed_fixed_fem = None;
+            let frozen_spins_explicit_reactivation = frozen_replan_resume_label.is_some();
+            let (command, resume_label_hint, mut resumed_waveform_origin_time_s) =
                 if matches!(typed_cmd, Some(fullmag_runner::LiveControlCommand::Resume)) {
                     if let Some(saved) = paused_stage.as_ref().and_then(|paused| paused.llg.as_ref()) {
                         if let Err(error) = saved.require_runtime(interactive_runtime_host.runtime_mut()) {
@@ -14871,6 +15024,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             paused.command.until_seconds.context("Missing paused LLG duration")?,
                         )?);
                     }
+                    resumed_fixed_fem = paused.fixed_fem;
                     (
                         paused.command,
                         Some(format!("resume ({})", paused.source_kind)),
@@ -14879,9 +15033,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 } else {
                     (command, frozen_replan_resume_label, None)
                 };
-            let frozen_spins_explicit_reactivation = resume_label_hint
-                .as_deref()
-                .is_some_and(|label| label.starts_with("Frozen Spins hot-apply"));
 
             if command.kind == "load_state" {
                 if paused_stage.is_some() {
@@ -14947,6 +15098,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
 
             if paused_stage.is_some()
+                && !frozen_spins_explicit_reactivation
                 && matches!(
                     typed_cmd,
                     Some(fullmag_runner::LiveControlCommand::Run { .. })
@@ -15105,6 +15257,37 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 (command, kind)
             };
 
+            // The paused stage can differ from the command template. Check the edit on a copy,
+            // so that a rejected revision leaves the paused stage available for Resume.
+            let mut frozen_fixed_fem = None;
+            if frozen_spins_explicit_reactivation {
+                if let (Some(saved), Some(binding)) = (
+                    paused_stage.as_ref().and_then(|paused| paused.fixed_fem.as_ref()),
+                    command.frozen_spins_runtime_plan_binding.as_ref(),
+                ) {
+                    let candidate =
+                        frozen_spins_candidate(&saved.stage.ir, binding).and_then(|mut ir| {
+                            resolve_active_antenna_stage_outputs(&mut ir, &published_antenna_outputs)?;
+                            Ok(ir)
+                        });
+                    match candidate {
+                        Ok(ir) => {
+                            let mut saved = saved.clone();
+                            saved.stage.ir = ir;
+                            frozen_fixed_fem = Some(saved);
+                        }
+                        Err(error) => {
+                            live_workspace.push_command_log(
+                                &command.command_id,
+                                "error",
+                                format!("Frozen Spins edit rejected, the stage stays paused: {error}"),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+
             match problem_with_frozen_spins_runtime_plan_binding(
                 &interactive_template_ir,
                 &command,
@@ -15148,10 +15331,23 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 }
             }
 
+            if frozen_spins_explicit_reactivation {
+                let paused = paused_stage.take();
+                if frozen_fixed_fem.is_some() {
+                    resumed_waveform_origin_time_s = paused.map(|paused| paused.waveform_origin_time_s);
+                }
+                resumed_fixed_fem = frozen_fixed_fem;
+            }
             let mut resumed_plan = None;
+            let mut resumed_output_origin = None;
+            let mut resumed_autosave_root = None;
             let materialized_stage = if let Some((stage, plan)) = resumed_llg {
                 resumed_plan = Some(plan);
                 Ok(Some(stage))
+            } else if let Some(saved) = resumed_fixed_fem {
+                resumed_output_origin = Some(saved.output_origin_time_s);
+                resumed_autosave_root = Some(saved.autosave_root);
+                Ok(Some(saved.stage))
             } else {
                 build_interactive_command_stage(&interactive_template_ir, &command)
             };
@@ -15298,6 +15494,12 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             } else {
                 let mut plan = fullmag_plan::plan(&stage.ir).map_err(|error| anyhow!(error.to_string()))?;
                 bind_mapped_fem_continuation(&mut plan, mapped_fem)?;
+                if let Some(origin) = resumed_output_origin {
+                    let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else {
+                        bail!("The paused fixed-step FEM stage requires its original backend");
+                    };
+                    fem.time_stage.output_origin_time_s = Some(origin);
+                }
                 plan
             };
             let thermal_continues = matches!(&stage.ir.study, StudyIR::TimeEvolution { .. })
@@ -15426,6 +15628,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 format!("Executing interactive command: {}", command_kind_label),
             );
             interactive_runtime_host.mark_running();
+            // Every segment of a resumable stage uses the same one-shot solver and time frame.
+            let one_shot_fixed_fem = resumed_output_origin.is_some()
+                || PausedFixedFem::supported_plan(&stage, &execution_plan).is_some();
+            if one_shot_fixed_fem {
+                // Free the idle solver first.
+                interactive_runtime_host.release_preview_runtime();
+            }
             if let Some(sequence) = active_sequence.as_mut() {
                 sequence.mark_current_materialized_kind(&stage.entrypoint_kind);
             }
@@ -15474,7 +15683,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 if supports_dynamic_live_preview(&execution_plan.backend_plan) {
                     let mut live_cadence = LiveProgressCadence::default();
                     let display_selection = || running_control.display_selection_snapshot();
-                    let interrupt_signal = running_control.running_interrupt_signal();
+                    let interrupt_signal = running_control.running_interrupt_signal(
+                        PausedFixedFem::supported_plan(&stage, &execution_plan).is_some(),
+                    );
                     let mut on_step = |update| {
                         let callback_start = solver_profile_callback_start(&live_workspace);
                         let _callback_nvtx = nvtx_range::Range::new(b"fem.host.callback\0");
@@ -15555,7 +15766,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         fullmag_runner::StepAction::Continue
                     };
 
-                    let one_shot = matches!(&stage.ir.study, StudyIR::Hysteresis { .. })
+                    let one_shot = one_shot_fixed_fem
+                        || matches!(&stage.ir.study, StudyIR::Hysteresis { .. })
                         || llg_pause::needs_transport_workflow(&execution_plan)
                         || (!keep_live_llg && llg_pause::requires_live_state(&stage, &execution_plan));
                     let mut preparation_error = None;
@@ -15604,12 +15816,15 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             )
                         })
                     } else if one_shot {
-                        fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity(
+                        fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root(
                             &stage.ir,
                             &execution_plan,
                             stage_fem_mesh_asset.as_ref().map(|asset| &asset.identity),
                             stage.until_seconds,
                             &current_stage_artifact_dir,
+                            resumed_autosave_root
+                                .as_deref()
+                                .unwrap_or(&current_stage_artifact_dir),
                             field_every_n,
                             &display_selection,
                             Some(interrupt_signal.as_ref()),
@@ -15844,7 +16059,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 // "solve" can denote a dynamic stage. Use its resolved duration,
                 // never the relaxation command's remaining step budget.
                 let mut paused_command = command.clone();
-                if keep_live_llg {
+                if keep_live_llg
+                    || PausedFixedFem::supported_plan(&stage, &execution_plan).is_some()
+                {
                     paused_command.kind = "run".to_string();
                     paused_command.until_seconds = Some(stage.until_seconds);
                 }
@@ -15891,6 +16108,14 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         }
                     }
                     paused_stage = Some(PausedInteractiveStage {
+                        fixed_fem: PausedFixedFem::capture(
+                            &stage,
+                            &execution_plan,
+                            resumable_command.until_seconds,
+                            resumed_autosave_root
+                                .as_deref()
+                                .unwrap_or(&current_stage_artifact_dir),
+                        ),
                         command: resumable_command,
                         llg,
                         source_kind: command.kind.clone(),
@@ -16622,7 +16847,20 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         print_script_summary(&summary, storage_lease.unsaved.is_none());
         println!("{}", script_ui_summary(launch_control_room, &summary.session_id));
     }
-    storage_lease.finish(true)?;
+    // Keep the private files of a stopped continuation, as after a failure.
+    storage_lease.finish(
+        storage_lease.recovery.is_none()
+            || final_status == fullmag_runner::RunStatus::Completed,
+    )?;
+    if let Some(recovery) = storage_lease.recovery.as_mut() {
+        match final_status {
+            fullmag_runner::RunStatus::Completed => recovery.complete()?,
+            fullmag_runner::RunStatus::Cancelled => {
+                crate::script_launch::mark_failure(crate::script_launch::ExitKind::Stopped);
+            }
+            _ => {}
+        }
+    }
 
     Ok(())
 }
@@ -23336,6 +23574,45 @@ mod tests {
                 .map(|values| values.len()),
             Some(node_count * 3)
         );
+    }
+
+    #[test]
+    fn fixed_fem_resume_warns_only_for_a_held_demag_field() {
+        let warning_count = |engine: &str, origin, interval| {
+            let mut plan = tiny_shared_domain_fem_plan();
+            let BackendPlanIR::Fem(fem) = &mut plan else {
+                unreachable!()
+            };
+            fem.fe_order = 2;
+            fem.initial_magnetization = vec![[1., 0., 0.]; 20];
+            fem.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+            fem.time_stage.start_time_s = 140.5e-12;
+            fem.time_stage.output_origin_time_s = origin;
+            fem.field_refresh = Some(fullmag_ir::FieldRefreshPolicyIR {
+                demag_interval_s: interval,
+            });
+            let accelerator = if engine == "fem_cpu_native" {
+                "cpu"
+            } else {
+                "gpu"
+            };
+            let runtime = fullmag_runner::RuntimeEngineInfo {
+                backend_family: "fem".into(),
+                engine_id: engine.into(),
+                engine_label: engine.into(),
+                accelerator: accelerator.into(),
+            };
+            crate::diagnostics::diagnose_initial_backend_plan(&plan, &runtime)
+                .unwrap()
+                .warnings
+                .iter()
+                .filter(|message| message.contains("demag_interval_s"))
+                .count()
+        };
+        assert_eq!(warning_count("fem_cpu_native", None, Some(5e-12)), 0);
+        assert_eq!(warning_count("fem_cpu_native", Some(0.), None), 0);
+        assert_eq!(warning_count("fem_cpu_native", Some(0.), Some(5e-12)), 1);
+        assert_eq!(warning_count("fem_native_gpu", Some(0.), Some(5e-12)), 0);
     }
 
     #[test]

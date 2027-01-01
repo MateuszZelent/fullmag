@@ -423,6 +423,13 @@ fn relative_location(base: &Path, root: &Path, location: &str) -> String {
 }
 
 enum ArtifactJob {
+    #[cfg(feature = "fem-native")]
+    BeginScript(PathBuf),
+    #[cfg(feature = "fem-native")]
+    Checkpoint {
+        last: Box<StepStats>,
+        acknowledgement: mpsc::Sender<crate::script_recovery::OutputPrefix>,
+    },
     FieldScheduleStart { origin_s: f64, clock: FieldScheduleClock },
     TerminalHistory(serde_json::Value),
     ScalarRow(StepStats),
@@ -513,6 +520,8 @@ impl ArtifactJob {
             ArtifactJob::UpdateProvenance { .. } => 0,
             #[cfg(test)]
             ArtifactJob::TestWriterBarrier { .. } => 0,
+            #[cfg(feature = "fem-native")]
+            ArtifactJob::BeginScript(_) | ArtifactJob::Checkpoint { .. } => 0,
             ArtifactJob::Shutdown => 0,
         }
     }
@@ -538,6 +547,17 @@ pub(crate) struct ArtifactPipelineSender {
 }
 
 impl ArtifactPipelineSender {
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn begin_script(&self, control: &Path) -> Result<(), RunError> {
+        if !self.stream_solver_steps {
+            return Err(RunError {
+                message: "script continuation requires the streamed FEM solver trace".into(),
+            });
+        }
+        self.push(ArtifactJob::BeginScript(control.to_path_buf()))?;
+        Ok(())
+    }
+
     #[cfg(any(feature = "fem-native", test))]
     pub(crate) fn send_solver_step(&self, step: StepStats) -> Result<(), RunError> {
         self.push(ArtifactJob::SolverStep(step)).map(|_| ())
@@ -1371,6 +1391,8 @@ struct StageAutosaveRuntime {
     completion_target: Option<StageAutosaveCompletionTarget>,
     /// Folder of the active stage below the autosave root (the file for HDF5).
     fields_location: String,
+    #[cfg(feature = "fem-native")]
+    frame_index: Option<crate::script_recovery::FrameWriter>,
 }
 
 struct FieldCadenceState {
@@ -1463,6 +1485,8 @@ impl StageAutosaveRuntime {
             last_stats: None,
             completion_target: None,
             fields_location: String::new(),
+            #[cfg(feature = "fem-native")]
+            frame_index: None,
         };
         let (completion_target, fields_location) = {
             let manifest = runtime.state.begin_stage(
@@ -1515,6 +1539,14 @@ impl StageAutosaveRuntime {
         &mut self, snapshot: &FieldSnapshot, schedule_time_s: f64, field_storage: FieldArtifactStorage,
     ) -> Result<bool, String> {
         if !self.fields.contains_key(&snapshot.name) { return Ok(false); }
+        // Replay uses a host snapshot for the same component-major Zarr field
+        // that native FEM writes directly in a live script.
+        #[cfg(feature = "fem-native")]
+        let field_storage = if self.frame_index.is_some() {
+            FieldArtifactStorage::Zarr
+        } else {
+            field_storage
+        };
         let layout = FieldSampleLayout {
             component_count: usize::from(snapshot.component_count),
             component_order: snapshot.component_order.clone(),
@@ -1606,6 +1638,10 @@ impl StageAutosaveRuntime {
             name,
             values,
         )?;
+        #[cfg(feature = "fem-native")]
+        if let Some(index) = self.frame_index.as_mut() {
+            index.append(step, time, solver_dt, values)?;
+        }
         Ok(true)
     }
 
@@ -1665,6 +1701,26 @@ pub(crate) struct ArtifactRecorder {
 }
 
 impl ArtifactRecorder {
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn checkpoint_outputs(
+        &self,
+    ) -> Result<crate::script_recovery::OutputPrefix, RunError> {
+        let writer = self.solver_trace_sender().ok_or_else(|| RunError {
+            message: "missing FEM solver writer".into(),
+        })?;
+        let last = self.solver_steps.last().ok_or_else(|| RunError {
+            message: "missing accepted step at the script checkpoint".into(),
+        })?;
+        let (acknowledgement, rx) = mpsc::channel();
+        writer.push(ArtifactJob::Checkpoint {
+            last: Box::new(last.clone()),
+            acknowledgement,
+        })?;
+        rx.recv().map_err(|_| RunError {
+            message: "the FEM output writer failed before the checkpoint".into(),
+        })
+    }
+
     #[cfg(feature = "fem-native")]
     pub(crate) fn solver_recovery(&self) -> Option<crate::solver_recovery::StepRecovery> {
         self.pipeline.as_ref()?.solver_recovery.clone()
@@ -2779,6 +2835,8 @@ fn writer_loop(
     let mut zarr_field_metadata = ZarrFieldMetadataBatch::default();
 
     let mut solver_writer = None;
+    #[cfg(feature = "fem-native")]
+    let mut script_initial = None;
     let mut terminal_history: Option<BufWriter<File>> = None;
     let mut history_ordinals = std::collections::BTreeMap::<String, u64>::new();
     let mut scalar_byte_offset = {
@@ -2876,7 +2934,9 @@ fn writer_loop(
                     runtime.field_clock = clock.at_origin(origin_s);
                     runtime.table_clock = clock;
                     for cadence in runtime.fields.values_mut() {
-                        cadence.next_time_s = origin_s;
+                        cadence.next_time_s = cadence
+                            .every_seconds
+                            .map_or(origin_s, |period| clock.first_deadline(origin_s, period));
                     }
                 }
             }
@@ -2899,6 +2959,57 @@ fn writer_loop(
                 }
                 let writer = terminal_history.as_mut().ok_or("terminal history event has no header")?;
                 write_terminal_history_line(writer, &value)?;
+            }
+            #[cfg(feature = "fem-native")]
+            ArtifactJob::BeginScript(control) => {
+                if let Some(runtime) = stage_autosave
+                    .as_mut()
+                    .filter(|runtime| !runtime.fields.is_empty())
+                {
+                    if runtime.fields.len() != 1 || !single_store.contains("m") {
+                        return Err(
+                            "script continuation requires a single Zarr magnetization series"
+                                .into(),
+                        );
+                    }
+                    runtime.frame_index = Some(crate::script_recovery::FrameWriter::new(
+                        &control,
+                        &autosave_root.join(&runtime.fields_location).join("m"),
+                    )?);
+                }
+                solver_writer = Some(
+                    crate::solver_diagnostics::SolverTraceWriter::for_script(output_dir, &control)
+                        .map_err(|e| format!("cannot start script solver trace: {e}"))?,
+                );
+            }
+            #[cfg(feature = "fem-native")]
+            ArtifactJob::Checkpoint {
+                last,
+                acknowledgement,
+            } => {
+                let trace = solver_writer
+                    .as_mut()
+                    .ok_or("missing script writer")?
+                    .checkpoint()
+                    .map_err(|e| format!("cannot commit the script solver trace: {e}"))?;
+                let frames = if let Some(runtime) = stage_autosave.as_mut() {
+                    runtime.flush_field_metadata_pending()?;
+                    runtime
+                        .frame_index
+                        .as_mut()
+                        .map(|index| index.checkpoint())
+                        .transpose()?
+                } else {
+                    None
+                };
+                acknowledgement
+                    .send(crate::script_recovery::OutputPrefix {
+                        trace,
+                        frames,
+                        initial: script_initial.clone(),
+                        last,
+                    })
+                    .map_err(|_| "the solver stopped before the checkpoint")?;
             }
             ArtifactJob::SolverStep(stats) => {
                 let start = Instant::now();
@@ -2983,6 +3094,10 @@ fn writer_loop(
                 );
             }
             ArtifactJob::StageAutosaveScalarRow(stats) => {
+                #[cfg(feature = "fem-native")]
+                if stats.step == 0 && solver_writer.is_some() {
+                    script_initial = Some(Box::new(stats.clone()));
+                }
                 let job_start = std::time::Instant::now();
                 let runtime = stage_autosave
                     .as_mut()
@@ -5310,6 +5425,71 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_stage_autosave_field_waits_for_the_next_tick() {
+        let period = 8e-12;
+        // The first segment stored the sample at 168 ps before it paused there.
+        for (start, expected) in [(166.5e-12, vec![168e-12, 176e-12]), (168e-12, vec![176e-12])] {
+            let output = tempfile::tempdir().unwrap();
+            let recording = tempfile::tempdir().unwrap();
+            let context = FieldArtifactContext {
+                snapshot_owner: None,
+                problem_name: "resumed-field-clock".into(),
+                ir_version: "v0".into(),
+                source_hash: None,
+                execution_mode: fullmag_ir::ExecutionMode::Strict,
+                layout: serde_json::json!({"kind": "fdm", "grid_cells": [1, 1, 1]}),
+                magnetization_field_semantics: Ok(None),
+                execution_resolution: None,
+            };
+            let mut pipeline = ArtifactPipeline::start_with_stage_autosave_roots_and_identity_and_field_storage(
+                output.path().into(),
+                recording.path().into(),
+                context,
+                2,
+                Some(physical_field_autosave_config(period)),
+                None,
+                Some("run".into()),
+                FieldArtifactStorage::Json,
+            )
+            .unwrap();
+            let mut recorder =
+                ArtifactRecorder::streaming(ExecutionProvenance::default(), pipeline.sender());
+            let clock = FieldScheduleClock::Fem {
+                origin: 0.0, offset: 0.0, end: 180e-12, resumed_at: Some(start),
+            };
+            recorder.start_field_schedule(start, clock).unwrap();
+            let samples = [(0, start), (1, start + 0.5e-12), (3, 168e-12), (19, 176e-12)];
+            for (step, time) in samples {
+                // 168 ps lies in the past of the second case.
+                if step == 3 && start == 168e-12 {
+                    continue;
+                }
+                let snapshot = FieldSnapshot::new(
+                    "m", step, time, 0.5e-12, 3, "xyz", "sample", "full",
+                    step + 1, vec![0.0, 0.0, 1.0],
+                )
+                .unwrap();
+                recorder.record_field_snapshot(snapshot).unwrap();
+            }
+            drop(recorder);
+            pipeline.finish().unwrap();
+            let index = fs::read_to_string(recording.path().join("state.zarr/continuous/index.jsonl"))
+                .unwrap();
+            let times: Vec<f64> = index
+                .lines()
+                .map(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    row["coordinate"]["time_s"].as_f64().unwrap()
+                })
+                .collect();
+            assert_eq!(times.len(), expected.len(), "{times:?}");
+            for (time, tick) in times.iter().zip(&expected) {
+                assert!((time - tick).abs() < 1e-24, "{time} {tick}");
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_mechanical_initial_field_does_not_consume_the_next_deadline() {
         let output = tempfile::tempdir().expect("temporary field autosave");
         let period = 1e-18;
@@ -5345,7 +5525,7 @@ mod tests {
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Mechanics(origin))),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Mechanics(origin))),
-            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Fem { origin, offset: 0.0, end: origin + 2.0 * period })),
+            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Fem { origin, offset: 0.0, end: origin + 2.0 * period, resumed_at: None })),
         ] {
             let due = if matches!(absolute_clock, Some(FieldScheduleClock::Mechanics(_) | FieldScheduleClock::Fem { .. })) {
                 period

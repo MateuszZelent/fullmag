@@ -4446,14 +4446,19 @@ fn execute_native_fem(
     #[cfg(not(feature = "fem-native"))]
     let is_resuming_solver_state = false;
     #[cfg(feature = "fem-native")]
-    if solver_recovery.is_some() {
+    if let Some(recovery) = solver_recovery.as_ref() {
         let unsupported_recovery_artifacts = artifact_writer.as_ref().is_some_and(|writer| {
             writer.has_accepted_step_autosave_schedules()
-                || writer.has_physical_time_stage_autosave_table()
+                || (!recovery.script_outputs() && writer.has_physical_time_stage_autosave_table())
                 || writer.requests_vortex_core()
                 || writer.thermal_spectrum_request.is_some()
         });
-        if !crate::fem::relax::supports_step_recovery(plan, outputs)
+        let eligible = if recovery.script_outputs() {
+            crate::fem::relax::supports_script_recovery(plan, outputs)
+        } else {
+            crate::fem::relax::supports_step_recovery(plan, outputs)
+        };
+        if !eligible
             || unsupported_recovery_artifacts
             || vortex_terminal_override.is_some()
             || crate::fdm::multilayer::outputs_request_vortex_core(outputs)
@@ -4494,9 +4499,11 @@ fn execute_native_fem(
         artifact_writer.as_ref().and_then(|writer| writer.thermal_spectrum_request.as_ref()),
         plan, engine, until_seconds, &mut time_events,
     )?;
+    let clock = FieldScheduleClock::for_fem(plan, plan.time_stage.start_time_s + until_seconds);
     let mut field_schedules = collect_field_schedules(outputs)?;
     for schedule in &mut field_schedules {
-        schedule.next_time = plan.time_stage.start_time_s;
+        schedule.next_time =
+            clock.first_deadline(plan.time_stage.start_time_s, schedule.every_seconds);
     }
     let stage_autosave_initial_table_requested = native_fem_should_initialize_stage_autosave_table(
         artifact_writer
@@ -4813,7 +4820,6 @@ fn execute_native_fem(
     } else {
         ArtifactRecorder::in_memory(provenance.clone())
     };
-    let clock = FieldScheduleClock::for_fem(plan, plan.time_stage.start_time_s + until_seconds);
     if clock != FieldScheduleClock::Solver {
         artifacts.start_field_schedule(plan.time_stage.start_time_s, clock)?;
     }
@@ -4825,12 +4831,14 @@ fn execute_native_fem(
         }
     }
     if stage_autosave_initial_table_requested
+        && !is_resuming_solver_state
         && current_stats.step == 0
         && current_stats.time == 0.0
     {
         artifacts.record_stage_autosave_scalar(&current_stats)?;
     }
-    if needs_initial_snapshot && current_stats.step == 0 {
+    // A resumed segment starts from a state that the paused segment already stored.
+    if needs_initial_snapshot && current_stats.step == 0 && !clock.is_resumed() {
         record_native_fem_initial_field_snapshots(
             &mut backend,
             engine,

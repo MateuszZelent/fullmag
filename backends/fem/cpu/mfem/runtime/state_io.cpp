@@ -10,6 +10,8 @@
 #include "context.hpp"
 #include "core/fem_field_buffers.hpp"
 #include "cpu/mfem/relaxation/direct_energy_increment.hpp"
+#include "cpu/mfem/integrators/rk_explicit.hpp"
+#include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
 #include "cpu/mfem/interactions/stt.hpp"
@@ -34,6 +36,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <string>
 #include <utility>
@@ -821,23 +824,35 @@ int context_copy_linearization_field_f64(
 
 namespace {
 
-bool supports_accepted_state(const Context &ctx, std::string &error)
+bool supports_accepted_state(const Context &ctx, bool has_control, std::string &error)
 {
     if (ctx.base_plan.fe_order == 2u) {
-        error = "P2 magnetization does not support fixed-step LLG controller recovery";
+        error = "P2 magnetization does not support LLG controller recovery";
         return false;
     }
+    const auto integrator = ctx.base_plan.integrator;
+    const bool adaptive = ctx.adaptive_dt.enabled;
+    const bool thermal = ctx.thermal_brown.temperature > 0.0;
     if (ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE ||
-        (ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_HEUN &&
-         ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_RK4) ||
+        (adaptive ? integrator != FULLMAG_FEM_INTEGRATOR_RK23_BS
+                  : integrator != FULLMAG_FEM_INTEGRATOR_HEUN && integrator != FULLMAG_FEM_INTEGRATOR_RK4) ||
         !(ctx.base_plan.dt_seconds > 0.0) || !std::isfinite(ctx.base_plan.dt_seconds) ||
-        ctx.adaptive_dt.enabled || ctx.demag.enabled || ctx.thermal_brown.temperature > 0.0 ||
-        (ctx.llb.enabled && ctx.llb.enable_thermal_noise)) {
-        error = "accepted-state recovery supports only FP64 fixed-step Heun/RK4 without adaptive stepping, demag, or thermal noise";
+        (thermal && (adaptive || !ctx.thermal_brown.seed)) || ctx.llb.enabled) {
+        error = "accepted-state recovery requires FP64 fixed Heun/RK4 with an explicit seed for noise or deterministic adaptive RK23";
+        return false;
+    }
+    if (accepted_control::extended(ctx) && (!has_control || has_relax_stop_criteria(ctx))) {
+        error = "this time-domain stage requires the complete accepted control record and no Relax stop policy";
+        return false;
+    }
+    if (ctx.demag.enabled && (ctx.demag.field_refresh.has_demag_interval_s ||
+        (ctx.demag.realization != FULLMAG_FEM_DEMAG_AIRBOX_ROBIN &&
+         ctx.demag.realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET))) {
+        error = "accepted-state recovery requires a fresh Robin or Dirichlet demag field at each evaluation";
         return false;
     }
     if (ctx.frozen_spins.enabled() || ctx.mesh.periodic_reduced_node_count != 0 ||
-        !ctx.zeeman.regional_drives.empty() || ctx.oersted.has_cylinder ||
+        ctx.oersted.has_cylinder ||
         ctx.oersted.has_explicit_field || ctx.oersted.has_scaled_basis_field ||
         ctx.oersted.has_stage_callback || ctx.stage_transport.has_stage_callback ||
         ctx.tunnel_transport.enabled || ctx.tier2_spin_transport.enabled ||
@@ -858,10 +873,10 @@ int restore_accepted_state(
     uint64_t accepted_step,
     double accepted_time_s,
     double waveform_origin_time_s,
-    const accepted_control::Record *control,
+    const accepted_control::TimeRecord *control,
     std::string &error)
 {
-    if (!supports_accepted_state(ctx, error)) {
+    if (!supports_accepted_state(ctx, control != nullptr, error)) {
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (m_xyz == nullptr) {
@@ -893,7 +908,9 @@ int restore_accepted_state(
         return FULLMAG_FEM_ERR_INTERNAL;
     }
     std::vector<double> restored_m(m_xyz, m_xyz + static_cast<size_t>(len));
-    constexpr double unit_roundoff_budget = 8.0 * std::numeric_limits<double>::epsilon();
+    // Accepted nodes can be 8 epsilon from unit length: the step normalization
+    // skips smaller errors. Leave room for a different rounding of the norm.
+    constexpr double unit_roundoff_budget = 16.0 * std::numeric_limits<double>::epsilon();
     for (size_t node = 0; node < static_cast<size_t>(ctx.mesh.n_nodes); ++node) {
         const size_t base = node * 3u;
         const double x = restored_m[base];
@@ -905,7 +922,7 @@ int restore_accepted_state(
         }
         const bool active = ctx.mesh.magnetic_node_mask.empty() ||
             ctx.mesh.magnetic_node_mask[node] != 0u;
-        if (active && std::abs(std::hypot(std::hypot(x, y), z) - 1.0) > unit_roundoff_budget) {
+        if (active && std::abs(vector_norm3(x, y, z) - 1.0) > unit_roundoff_budget) {
             error = "accepted-state restore requires bit-preserving unit magnetization on active nodes";
             return FULLMAG_FEM_ERR_INVALID;
         }
@@ -944,7 +961,17 @@ int restore_accepted_state(
     ctx.gpu_state.device.rk.endpoint_operator_signature = 0;
     ctx.gpu_state.device.fields.accepted_observables_valid = false;
     if (control != nullptr) {
-        accepted_control::install(ctx, *control);
+        accepted_control::install(ctx, control->state);
+        if (ctx.adaptive_dt.enabled) {
+            ctx.adaptive_dt.prev_error_norm = control->prev_error_norm.real();
+            ctx.adaptive_dt.has_prev_error_norm = control->has_prev_error_norm.integer() != 0;
+        }
+        // The next Brown draw belongs to interval_offset + accepted_step.
+        ctx.thermal_brown.raw_draw_valid = false;
+        ctx.thermal_brown.accepted_interval_index = UINT64_MAX;
+        ctx.thermal_brown.last_refresh_time = -1.0;
+        ctx.thermal_brown.last_refresh_dt = -1.0;
+        ctx.gpu_state.device.fields.h_therm_cache_valid = false;
     }
     return FULLMAG_FEM_OK;
 }
@@ -968,6 +995,143 @@ int context_restore_accepted_state_v1(
         ctx, m_xyz, len, accepted_step, accepted_time_s, waveform_origin_time_s, nullptr, error);
 }
 
+#if FULLMAG_HAS_MFEM_STACK
+namespace {
+
+using accepted_control::Word;
+
+struct CpuPoissonHeader {
+    Word step;
+    Word potential_dofs;
+    Word derivative_size;
+};
+
+mfem::Vector *checkpoint_iterate(Context &ctx)
+{
+    if (!ctx.demag.enabled || ctx.gpu_state.device.lifecycle.allocated ||
+        ctx.state.step_count == 0 || has_relax_stop_criteria(ctx)) {
+        return nullptr;
+    }
+    return accepted_poisson_solution(ctx);
+}
+
+} // namespace
+#endif
+
+int context_export_cpu_poisson_v1(
+    Context &ctx,
+    uint8_t *out,
+    uint64_t capacity,
+    uint64_t *written,
+    std::string &error)
+{
+    if (written != nullptr) {
+        *written = 0;
+    }
+#if FULLMAG_HAS_MFEM_STACK
+    const auto *solution = checkpoint_iterate(ctx);
+    const auto &ws = ctx.stepper.workspace;
+    if (written == nullptr || solution == nullptr || solution->Size() <= 0 ||
+        (ws.fsal_valid && ws.k[0].size() != ctx.state.m_xyz.size())) {
+        error = "CPU Poisson checkpoint requires the accepted iterate and a valid derivative size";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const size_t count = static_cast<size_t>(solution->Size());
+    const size_t derivative = ws.fsal_valid ? ws.k[0].size() : 0;
+    const uint64_t size = sizeof(CpuPoissonHeader) + (count + derivative) * sizeof(Word);
+    if (out == nullptr && capacity == 0) {
+        *written = size;
+        return FULLMAG_FEM_OK;
+    }
+    if (out == nullptr || capacity < size) {
+        error = "CPU Poisson checkpoint buffer is too small";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const CpuPoissonHeader header{
+        Word::integer(ctx.state.step_count), Word::integer(count), Word::integer(derivative)};
+    std::memcpy(out, &header, sizeof(header));
+    const auto *potential = audited_host_read(*solution);
+    for (size_t i = 0; i < count + derivative; ++i) {
+        const double entry = i < count ? potential[i] : ws.k[0][i - count];
+        if (!std::isfinite(entry)) {
+            error = "cannot save a non-finite CPU Poisson record";
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        const Word value = Word::real(entry);
+        std::memcpy(out + sizeof(header) + i * sizeof(Word), &value, sizeof(value));
+    }
+    *written = size;
+    return FULLMAG_FEM_OK;
+#else
+    (void)ctx;
+    (void)out;
+    (void)capacity;
+    error = "CPU Poisson checkpoints require MFEM";
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
+int context_restore_cpu_poisson_v1(
+    Context &ctx,
+    const uint8_t *data,
+    uint64_t len,
+    std::string &error)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    auto *solution = checkpoint_iterate(ctx);
+    CpuPoissonHeader header{};
+    if (solution == nullptr || solution->Size() <= 0 || data == nullptr || len < sizeof(header)) {
+        error = "CPU Poisson restore requires an initialized solve and a complete checkpoint";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::memcpy(&header, data, sizeof(header));
+    const size_t count = static_cast<size_t>(solution->Size());
+    const uint64_t derivative = header.derivative_size.integer();
+    const auto &tableau = tableau_for_integrator(ctx.base_plan.integrator);
+    if (header.step.integer() != ctx.state.step_count || header.potential_dofs.integer() != count ||
+        (derivative != 0 && (!tableau.fsal || derivative != ctx.state.m_xyz.size())) ||
+        len != sizeof(header) + (count + derivative) * sizeof(Word)) {
+        error = "CPU Poisson checkpoint has the wrong step or vector size";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const auto read = [&](size_t i) {
+        Word value{};
+        std::memcpy(&value, data + sizeof(header) + i * sizeof(Word), sizeof(value));
+        return value.real();
+    };
+    for (size_t i = 0; i < count + derivative; ++i) {
+        if (!std::isfinite(read(i))) {
+            error = "CPU Poisson checkpoint contains a non-finite value";
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+    auto &ws = ctx.stepper.workspace;
+    if (derivative != 0) {
+        try {
+            stepper_workspace_allocate(ws, ctx.state.m_xyz.size(), tableau.stages);
+        } catch (const std::exception &e) {
+            error = std::string("cannot restore the RK workspace: ") + e.what();
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        for (size_t i = 0; i < derivative; ++i) {
+            ws.k[0][i] = read(count + i);
+        }
+    }
+    ws.fsal_valid = derivative != 0;
+    auto *potential = audited_host_write(*solution);
+    for (size_t i = 0; i < count; ++i) {
+        potential[i] = read(i);
+    }
+    return FULLMAG_FEM_OK;
+#else
+    (void)ctx;
+    (void)data;
+    (void)len;
+    error = "CPU Poisson checkpoints require MFEM";
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
 int context_export_accepted_control_v1(
     const Context &ctx,
     uint64_t accepted_step,
@@ -980,11 +1144,12 @@ int context_export_accepted_control_v1(
     if (written != nullptr) {
         *written = 0;
     }
-    if (written == nullptr || out == nullptr || capacity < sizeof(accepted_control::Record)) {
+    const size_t size = accepted_control::record_size(ctx);
+    if (written == nullptr || out == nullptr || capacity < size) {
         error = "accepted control export requires a sufficiently large output buffer and a written length";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    if (!supports_accepted_state(ctx, error)) {
+    if (!supports_accepted_state(ctx, true, error)) {
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (accepted_step == 0 || accepted_step != ctx.state.step_count ||
@@ -992,13 +1157,13 @@ int context_export_accepted_control_v1(
         error = "accepted control export requires the current accepted step and absolute time";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    const auto record = accepted_control::capture(ctx);
-    if (!accepted_control::valid(record, record.binding)) {
+    const auto record = accepted_control::capture_time(ctx);
+    if (!accepted_control::valid_time(record, ctx, record.state.binding)) {
         error = "accepted control history is incomplete or invalid";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    std::memcpy(out, &record, sizeof(record));
-    *written = sizeof(record);
+    std::memcpy(out, &record, size);
+    *written = size;
     return FULLMAG_FEM_OK;
 }
 
@@ -1013,18 +1178,19 @@ int context_restore_accepted_state_v2(
     uint64_t control_len,
     std::string &error)
 {
-    if (control == nullptr || control_len != sizeof(accepted_control::Record)) {
+    if (control == nullptr || control_len != accepted_control::record_size(ctx)) {
         error = "accepted-state V2 requires the complete native control record";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    accepted_control::Record record{};
-    std::memcpy(&record, control, sizeof(record));
+    accepted_control::TimeRecord record{};
+    std::memcpy(&record, control, static_cast<size_t>(control_len));
     const auto expected = accepted_control::binding(ctx, accepted_step, accepted_time_s, waveform_origin_time_s);
-    if (!accepted_control::valid(record, expected)) {
+    if (!accepted_control::valid_time(record, ctx, expected)) {
         error = "accepted-state V2 control record is invalid or does not match the step, time, or stage policy";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    if (record.tightenings.integer() == 0 && record.dt_s.real() != ctx.base_plan.dt_seconds) {
+    if (!ctx.adaptive_dt.enabled && record.state.tightenings.integer() == 0 &&
+        record.state.dt_s.real() != ctx.base_plan.dt_seconds) {
         error = "accepted-state V2 fixed timestep does not match the initialized plan";
         return FULLMAG_FEM_ERR_INVALID;
     }

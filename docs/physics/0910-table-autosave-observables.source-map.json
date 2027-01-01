@@ -634,7 +634,13 @@
       "id": "fem-output-clock",
       "path": "crates/fullmag-runner/src/schedules.rs",
       "symbol": "FieldScheduleClock",
-      "responsibility": "Use the same grid for FEM field and table samples."
+      "responsibility": "Keep the original grid for FEM fields and tables when a fixed-step stage resumes."
+    },
+    {
+      "id": "fem-sampling-origin",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "TimeStageContextIR",
+      "responsibility": "Distinguish the sampling origin from the segment start and the waveform origin."
     },
     {
       "id": "fem-local-output-clock",

@@ -803,6 +803,8 @@ impl From<TempCleanupArg> for TempCleanupIR {
 pub(crate) enum ExistingOutputArg {
     Timestamp,
     Error,
+    /// Start or resume a headless FEM script with Zarr output.
+    Continue,
 }
 
 impl From<ExistingOutputArg> for ExistingOutputIR {
@@ -810,6 +812,7 @@ impl From<ExistingOutputArg> for ExistingOutputIR {
         match value {
             ExistingOutputArg::Timestamp => Self::Timestamp,
             ExistingOutputArg::Error => Self::Error,
+            ExistingOutputArg::Continue => Self::Continue,
         }
     }
 }

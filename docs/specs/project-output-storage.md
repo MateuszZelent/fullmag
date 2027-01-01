@@ -15,7 +15,7 @@ Eksport skryptu i ponowny import zachowują wszystkie pola.
 | `temp_dir` | Katalog nadrzędny prywatnych danych tymczasowych | `.fullmag-tmp` obok katalogu wyników |
 | `data_format` | Format tablic pól i tabel etapów | `zarr`; `h5` normalizowane do `hdf5` |
 | `cleanup` | Usuwanie prywatnego tmp po zakończonym wykonaniu | `on_success`; również `always`, `never` |
-| `existing_output` | Reakcja na zajęty katalog konkretnego wykonania | `timestamp`; również `error` |
+| `existing_output` | Policy for an existing result | `timestamp` (default), `error`, or `continue` (headless FEM only) |
 
 Ścieżki nie mogą być puste, zawierać NUL ani komponentu `..`. UI wymaga ścieżek absolutnych
 na hoście backendu. Runtime dodatkowo odmawia dowiązań i Windows junction/reparse points
@@ -96,6 +96,74 @@ Requested policy pozostaje niezmieniona w `output_storage`. `resolved_output_sto
 rejestruje pełne skuteczne ścieżki, prywatny tmp, format i identyfikator wykonania;
 `output_storage_source_dir` wyjaśnia bazę ścieżek względnych. Nie używa się zmiany globalnych
 zmiennych `TMPDIR`/`TEMP` do sterowania równoległymi wykonaniami w procesie Pythona.
+
+### Continue a headless FEM script
+
+Set the policy **before the first run**. Use the same result path on each launch.
+
+```python
+study.storage(data_format="zarr", existing_output="continue")
+```
+
+The native CLI also accepts `--headless --existing-output continue`. In Docker
+DEV, use a single rank and pass a stable `--output-dir` on the writable result
+mount. Do not combine it with `--output-group`. That option reserves a fresh
+directory for each launch and sets `--existing-output error`. A launch with
+more than one MPI process is refused. The UI, the Python execution helper and
+`--checkpoint-only` do not start a continuation.
+
+The inputs that must not change include the shared mesh or geometry and the
+values in the `--initial-magnetization-state` file.
+
+Use one P1 FP64 LLG time stage with physical-time Zarr tables or magnetization
+fields. LLB does not support continuation. A completed uncoupled FEM
+relaxation without currents can precede the LLG stage. It must use P1
+magnetization and any method except `tangent_newton`. If the relaxation has an
+autosave policy, set `format="zarr"` and `layout="separate"` in it; the default
+`continuous` layout is refused. Use separate targets for the two stages. Both
+stages save to `results` if the script names no target, and the
+CLI refuses that before the first stage starts. Vortex diagnostics cannot resume. See [the state and solver limits](../physics/interactive-observation-and-restart-semantics.md).
+
+The runner saves the first nonterminal accepted step and then checks for
+a new checkpoint every 60 seconds of wall time. A managed stop request
+during the time stage asks the runner to save at an accepted step. After
+a crash, the runner uses a verified checkpoint. It can repeat work after
+that step. If no checkpoint exists yet, it starts again. It reuses a
+verified completed relaxation. When a retry reuses this state, the equilibrium
+certificate for antenna analysis stays in `artifacts/antenna/accepted_equilibria/`
+of the attempt that ran the relaxation.
+
+If the CLI refuses the first launch before it saves a checkpoint or a
+completed relaxation, correct the inputs and use the same output path.
+The next launch starts in a new sibling directory. The CLI keeps the
+previous files. It checks both the latest attempt and its fallback for
+saved state before it accepts a different request.
+
+Keep the original directory, its hidden recovery files and its sibling
+attempts together. A retry writes a new sibling. The CLI prints its path.
+A completed result returns without another solve. To reuse saved state,
+keep the same build, solver, mesh, physical inputs, sampling, end time and
+device, including the GPU UUID. To extend the run, select a new output and supply an explicit
+initial state. A live writer, incompatible inputs or damaged required
+data stop the retry.
+
+In `artifacts/metadata.json`, `solver_resume.step` identifies the last
+accepted step from the previous attempt. On repeated restarts,
+`earlier_restart_steps` lists the older boundaries. The native transfer
+and representation counters start again after each boundary. An empty
+device cache can require another field evaluation on the first new step.
+The trace includes that cost. For CPU Robin and Dirichlet solves, each
+checkpoint also stores the full scalar potential and a reusable RK23
+derivative when available. Budget one FP64 value per potential degree
+of freedom and up to three more per magnetization node.
+
+Before device selection, the CLI checks space for two slots and a temporary
+replacement. Each slot allows 8 MiB for control data and 24 bytes per P1
+magnetization node. For Poisson, add 8 bytes per potential degree of freedom
+and, for RK23, 24 bytes per magnetization node. On tetrahedral meshes the P2
+potential count includes all vertices and edges, also in air. The estimate
+can count shared edges and faces more than once on mixed meshes. Keep extra
+space for the new result and the replay of the saved data.
 
 ### Zapis tylko magnetyzacji z wybranego etapu
 

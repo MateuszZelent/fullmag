@@ -50,6 +50,10 @@ struct Header {
     step: u64,
     time_s: f64,
     binary_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_slot: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier_restart_steps: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -66,7 +70,8 @@ pub struct CheckpointSource {
     pub sha256: String,
 }
 
-/// The published continuation carries only the new attempt's samples.
+/// Workers publish one attempt. A script includes earlier samples, with
+/// native transfer counters that restart after each saved boundary.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ResumeProvenance {
     previous_attempt_id: String,
@@ -75,6 +80,8 @@ pub(crate) struct ResumeProvenance {
     pub(crate) step: u64,
     time_s: f64,
     earlier_samples_included: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    earlier_restart_steps: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +93,7 @@ pub struct StepRecovery {
     source: Option<CheckpointSource>,
     restored: Arc<OnceLock<ResumeProvenance>>,
     cadence: Arc<CheckpointCadence>,
+    next_script_slot: Option<Arc<Mutex<usize>>>,
 }
 
 #[derive(Debug)]
@@ -239,8 +247,16 @@ fn verified_slot(
     let header: Header = serde_json::from_slice(&bytes).map_err(error)?;
     validate_clock(header.step, header.time_s)?;
     if header.owner != *owner
-        || header.step % 2 != slot as u64
+        || header.script_slot.unwrap_or((header.step % 2) as usize) != slot
         || header.build_sha256 != build_hash()
+        || header
+            .earlier_restart_steps
+            .iter()
+            .any(|&s| s == 0 || s >= header.step)
+        || header
+            .earlier_restart_steps
+            .windows(2)
+            .any(|w| w[0] >= w[1])
     {
         return Err(error("checkpoint identity, generation or build changed"));
     }
@@ -280,6 +296,35 @@ fn verified_slot(
     })
 }
 
+fn latest_verified(dir: &Path, owner: &CheckpointOwner, storage_bytes: u64) -> Option<Verified> {
+    (0..SLOTS.len())
+        .filter_map(|slot| verified_slot(dir, owner, slot, storage_bytes / 3).ok())
+        .max_by_key(|record| record.header.step)
+}
+
+impl Verified {
+    fn saved_step(self) -> SavedStep {
+        SavedStep {
+            step: self.header.step,
+            time_s: self.header.time_s,
+            sha256: self.sha256,
+        }
+    }
+
+    #[cfg(feature = "fem-native")]
+    fn verify_script_outputs(&mut self, dir: &Path) -> Result<(), RunError> {
+        self.file
+            .seek(SeekFrom::Start(self.payload_offset))
+            .map_err(error)?;
+        let json = BufReader::new((&mut self.file).take(self.json_bytes));
+        crate::fem::relax::llg_overdamped::verify_script_outputs(
+            dir,
+            json,
+            self.header.binary_bytes,
+        )
+    }
+}
+
 /// Verify both generations independently. A torn newer write cannot hide
 /// the last complete, correctly scoped generation.
 pub fn latest_with_budget(
@@ -287,23 +332,40 @@ pub fn latest_with_budget(
     owner: &CheckpointOwner,
     storage_bytes: u64,
 ) -> Result<Option<SavedStep>, RunError> {
-    let mut current = None;
-    for i in 0..SLOTS.len() {
-        let Ok(record) = verified_slot(dir, owner, i, storage_bytes / 3) else {
-            continue;
+    Ok(latest_verified(dir, owner, storage_bytes).map(Verified::saved_step))
+}
+
+/// Only a script stopped before its first published checkpoint may start over.
+pub fn latest_script_step(
+    dir: &Path,
+    owner: &CheckpointOwner,
+) -> Result<Option<SavedStep>, RunError> {
+    if let Some(record) = latest_verified(dir, owner, u64::MAX) {
+        #[cfg(feature = "fem-native")]
+        let record = {
+            let mut record = record;
+            record.verify_script_outputs(dir)?;
+            record
         };
-        if current
-            .as_ref()
-            .is_none_or(|prior: &SavedStep| prior.step < record.header.step)
-        {
-            current = Some(SavedStep {
-                step: record.header.step,
-                time_s: record.header.time_s,
-                sha256: record.sha256,
-            });
+        return Ok(Some(record.saved_step()));
+    }
+    if !dir.is_dir() {
+        return Err(error(format!(
+            "missing checkpoint directory {}",
+            dir.display()
+        )));
+    }
+    for name in SLOTS {
+        match fs::symlink_metadata(dir.join(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(error(e)),
+            Ok(_) => return Err(error(format!(
+                "damaged checkpoint in {}. Keep the prior result and select a new output directory.",
+                dir.display()
+            ))),
         }
     }
-    Ok(current)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -340,6 +402,7 @@ impl StepRecovery {
             max_bytes: storage_bytes / 3,
             source,
             restored: Arc::default(),
+            next_script_slot: None,
             cadence: CheckpointCadence::new(MIN_CHECKPOINT_INTERVAL),
         })
     }
@@ -348,6 +411,30 @@ impl StepRecovery {
     pub fn with_checkpoint_interval(mut self, interval: Duration) -> Self {
         self.cadence = CheckpointCadence::new(interval);
         self
+    }
+
+    /// Only a standalone script owns a replayable output prefix. Worker
+    /// attempts keep their own output and recovery policies.
+    pub fn with_script_outputs(mut self) -> Self {
+        self.next_script_slot = Some(Arc::new(Mutex::new(1)));
+        self
+    }
+
+    pub(crate) fn script_outputs(&self) -> bool {
+        self.next_script_slot.is_some()
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn script_directory(&self) -> &Path {
+        &self.directory
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn script_source_directory(&self) -> Result<&Path, RunError> {
+        self.source
+            .as_ref()
+            .map(|source| source.directory.as_path())
+            .ok_or_else(|| error("no prior script attempt"))
     }
 
     pub(crate) fn for_lane(
@@ -399,7 +486,24 @@ impl StepRecovery {
         binary: &[u8],
     ) -> Result<(), RunError> {
         validate_clock(step, time_s)?;
-        let destination = checked_slot(&self.directory, SLOTS[(step % 2) as usize])?;
+        // Two minute-spaced saves can have the same step parity. Alternate
+        // script generations only after publication. Keep the worker format.
+        let next = self
+            .next_script_slot
+            .as_ref()
+            .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner));
+        let script_slot = next.as_deref().copied();
+        let destination = checked_slot(
+            &self.directory,
+            SLOTS[script_slot.unwrap_or((step % 2) as usize)],
+        )?;
+        let mut earlier_restart_steps = Vec::new();
+        if let Some(origin) = self.restored.get().filter(|r| r.earlier_samples_included) {
+            earlier_restart_steps.clone_from(&origin.earlier_restart_steps);
+            if origin.step < step {
+                earlier_restart_steps.push(origin.step);
+            }
+        }
         let header = serde_json::to_vec(&Header {
             owner: self.owner.clone(),
             execution_sha256: self.execution_sha256.clone(),
@@ -407,6 +511,8 @@ impl StepRecovery {
             step,
             time_s,
             binary_bytes: binary.len() as u64,
+            script_slot,
+            earlier_restart_steps,
         })
         .map_err(error)?;
         if header.len() > HEADER_LIMIT {
@@ -438,6 +544,9 @@ impl StepRecovery {
         File::open(&self.directory)
             .and_then(|f| f.sync_all())
             .map_err(error)?;
+        if let Some(mut slot) = next {
+            *slot ^= 1;
+        }
         self.cadence.restart();
         Ok(())
     }
@@ -451,10 +560,13 @@ impl StepRecovery {
             else {
                 continue;
             };
-            if record.sha256 == from.sha256
-                && record.header.execution_sha256 == self.execution_sha256
-            {
-                return Ok(Some(record));
+            if record.sha256 == from.sha256 {
+                if record.header.execution_sha256 == self.execution_sha256 {
+                    return Ok(Some(record));
+                }
+                if self.script_outputs() {
+                    return Err(error("the plan, mesh, solver lane or device changed. Use the same execution settings and GPU UUID."));
+                }
             }
         }
         Err(error(
@@ -502,7 +614,8 @@ impl StepRecovery {
             checkpoint_sha256: record.sha256.clone(),
             step: record.header.step,
             time_s: record.header.time_s,
-            earlier_samples_included: false,
+            earlier_samples_included: self.script_outputs(),
+            earlier_restart_steps: record.header.earlier_restart_steps.clone(),
         });
         Ok(Some((
             record.header.step,
@@ -527,6 +640,7 @@ impl StepRecovery {
             max_bytes: 256 * 1024 * 1024,
             source: None,
             restored: Arc::default(),
+            next_script_slot: None,
             cadence: CheckpointCadence::new(Duration::ZERO),
         }
     }

@@ -103,6 +103,9 @@ impl AcceptedProjectStorage {
         settings
             .validate()
             .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
+        if settings.existing_output == fullmag_ir::ExistingOutputIR::Continue {
+            bail!("existing_output='continue' requires a headless FEM script. Use worker recovery for an accepted run.");
+        }
         let expected = match settings.data_format {
             fullmag_ir::OutputDataFormatIR::Zarr => fullmag_ir::AutosaveFormatIR::Zarr,
             fullmag_ir::OutputDataFormatIR::Hdf5 => fullmag_ir::AutosaveFormatIR::Hdf5,

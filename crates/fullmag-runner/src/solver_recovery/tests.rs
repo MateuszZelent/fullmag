@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn repeated_script_resume_records_the_counter_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = StepRecovery::for_test(dir.path()).with_script_outputs();
+    writer.save(3, 3e-13, &[1_u64]).unwrap();
+    let second = writer.resume_for_test();
+    second.restore::<Vec<u64>>().unwrap().unwrap();
+    second.save(9, 9e-13, &[2_u64]).unwrap();
+    let third = second.resume_for_test();
+    third.restore::<Vec<u64>>().unwrap().unwrap();
+    third.save(12, 1.2e-12, &[3_u64]).unwrap();
+    let last = third.resume_for_test();
+    last.restore::<Vec<u64>>().unwrap().unwrap();
+    let origin = last.resume_provenance().unwrap().unwrap();
+    assert_eq!(origin.step, 12);
+    assert_eq!(origin.earlier_restart_steps, [3, 9]);
+}
+
+#[test]
+fn sparse_script_saves_keep_the_previous_generation_at_equal_step_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = StepRecovery::for_test(dir.path()).with_script_outputs();
+    writer.save(1, 1e-13, &[1_u64]).unwrap();
+    writer.clone().save(701, 7.01e-11, &[2_u64]).unwrap();
+    writer.save(905, 9.05e-11, &[3_u64]).unwrap();
+    let pinned = writer.resume_for_test();
+    assert_eq!(pinned.restore::<Vec<u64>>().unwrap().unwrap().0, 905);
+    fs::write(dir.path().join(SLOTS[1]), b"torn").unwrap();
+    assert!(pinned.restore::<Vec<u64>>().is_err());
+    let previous = writer.resume_for_test();
+    assert_eq!(previous.restore::<Vec<u64>>().unwrap().unwrap().0, 701);
+    assert!(
+        previous
+            .resume_provenance()
+            .unwrap()
+            .unwrap()
+            .earlier_samples_included
+    );
+}
+
+#[test]
 fn partial_latest_generation_falls_back_but_pinned_resume_never_switches() {
     let dir = tempfile::tempdir().unwrap();
     let writer = StepRecovery::for_test(dir.path());

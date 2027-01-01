@@ -384,7 +384,8 @@ pub(crate) enum FieldScheduleClock {
     Solver,
     Mechanics(f64),
     // Keep the absolute stage origin across pauses. Interactive times are relative to the segment.
-    Fem { origin: f64, offset: f64, end: f64 },
+    // `resumed_at` is the absolute start of a rebuilt segment whose earlier samples are stored.
+    Fem { origin: f64, offset: f64, end: f64, resumed_at: Option<f64> },
 }
 
 impl FieldScheduleClock {
@@ -411,15 +412,31 @@ impl FieldScheduleClock {
     }
 
     pub(crate) fn for_fem(plan: &fullmag_ir::FemPlanIR, end: f64) -> Self {
-        let origin = plan.time_stage.start_time_s;
+        let origin = plan.time_stage.output_origin_time_s();
         if plan.relaxation.is_some() {
             Self::Solver
         } else if plan.mechanics.is_some() || plan.magnetoelastic.is_some() {
             Self::Mechanics(origin)
         } else if plan.time_stage.study_kind == fullmag_ir::StudyKindIR::TimeEvolution {
-            Self::Fem { origin, offset: 0.0, end }
+            let start = plan.time_stage.start_time_s;
+            Self::Fem { origin, offset: 0.0, end, resumed_at: (start > origin).then_some(start) }
         } else {
             Self::Solver
+        }
+    }
+
+    pub(crate) fn is_resumed(self) -> bool {
+        matches!(self, Self::Fem { resumed_at: Some(_), .. })
+    }
+
+    /// Return the first deadline of this segment. A new stage samples at `start`.
+    /// A resumed one waits for the next tick, also after a pause exactly on a tick.
+    pub(crate) fn first_deadline(self, start: f64, period: f64) -> f64 {
+        match self {
+            Self::Fem { offset, resumed_at: Some(at), .. } => {
+                self.next_deadline(start, period, self.due_through(at - offset, period))
+            }
+            _ => start,
         }
     }
 
@@ -463,7 +480,7 @@ impl FieldScheduleClock {
         // Division can round across an integral quotient in either direction.
         // Each candidate is relative to the original grid, even after coalescing.
         for n in [intervals, intervals + 1.0, intervals + 2.0] {
-            let at = if let Self::Fem { origin, offset, end } = self {
+            let at = if let Self::Fem { origin, offset, end, .. } = self {
                 // Match the separate multiply and add in the FEM event schedule.
                 let tick = origin + n * period;
                 // Group the terminal tick first to avoid applying the tolerance twice.
@@ -581,7 +598,7 @@ mod tests {
         let start = 40e-12;
         for offset in [0.0, start] {
             let origin = start - offset;
-            let clock = FieldScheduleClock::Fem { origin: start, offset, end: start + 1000.0 * period };
+            let clock = FieldScheduleClock::Fem { origin: start, offset, end: start + 1000.0 * period, resumed_at: None };
             let mut field = OutputSchedule {
                 name: "m".into(),
                 every_seconds: period,
@@ -598,13 +615,33 @@ mod tests {
                 clock.advance_outputs(std::slice::from_mut(&mut field), tick - offset);
             }
         }
-        let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0, end: 2e-9 };
+        let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0, end: 2e-9, resumed_at: None };
         let mut next = 0.0;
         for i in 0..100 {
             assert!(clock.advance_autosave_if_due(&mut next, 20e-12, i as f64 * 20e-12));
         }
         assert!(!clock.advance_autosave_if_due(&mut next, 20e-12, 1.9999999999999976e-9));
         assert!(clock.advance_autosave_if_due(&mut next, 20e-12, 2e-9));
+    }
+
+    #[test]
+    fn a_resumed_fem_segment_starts_at_the_next_tick_of_the_original_grid() {
+        let mut plan = fullmag_ir::FemPlanIR::default();
+        plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+        plan.time_stage.start_time_s = 40e-12;
+        let period = 8e-12;
+        let first = |plan: &fullmag_ir::FemPlanIR| {
+            let clock = FieldScheduleClock::for_fem(plan, 400e-12);
+            (clock.is_resumed(), clock.first_deadline(plan.time_stage.start_time_s, period))
+        };
+        assert_eq!(first(&plan), (false, 40e-12));
+        plan.time_stage.output_origin_time_s = Some(40e-12);
+        assert_eq!(first(&plan), (false, 40e-12));
+        // The grid has ticks at 40 + 160 = 200 ps and at 208 ps.
+        for (start, tick) in [(198.5e-12, 20.0), (200e-12, 21.0), (200.5e-12, 21.0)] {
+            plan.time_stage.start_time_s = start;
+            assert_eq!(first(&plan), (true, 40e-12 + tick * period));
+        }
     }
 
     #[test]
