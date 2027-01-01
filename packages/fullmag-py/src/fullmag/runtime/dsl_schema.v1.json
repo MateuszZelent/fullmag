@@ -56356,7 +56356,7 @@
       ]
     },
     "MESH_SIZE_CALIBRATIONS": {
-      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:537",
+      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:539",
       "id": "MESH_SIZE_CALIBRATIONS",
       "labels": {
         "general_physics": "General Physics",
@@ -56376,7 +56376,7 @@
       ]
     },
     "MESH_SIZE_PRESETS": {
-      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:545",
+      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:547",
       "id": "MESH_SIZE_PRESETS",
       "labels": {
         "coarse": "Coarse",
@@ -57659,6 +57659,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "15f629750a15a7497163c50e1617b93a28f15218394292015a1bea60b8466a29",
+  "schema_sha256": "49760b6565bad94e533d161a1b2ea8f5723d7fff8acfbf0ee9717e884496776b",
   "schema_version": "dsl_schema.v1"
 }
