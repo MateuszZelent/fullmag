@@ -407,11 +407,12 @@ Hk_i = 2 Ku1 / (mu0 Ms_i) in A/m. Their combined contribution before precession 
 Hk_i [(a dot u_i) a - (a dot m0_i)^2 u_i].
 ```
 
-The local anisotropy block applies both parts on every lane. The static
-longitudinal row supplied next to the exchange rows therefore contains only
-`m0 dot (H_ex0 + H_demag0)`. Adding `m0 dot H_ani0` to it would subtract the
-anisotropy field twice and move the resonance of an aligned macrospin from
-`gamma0 (H0 + Hk)` to `gamma0 (H0 + 2 Hk)`.
+The local anisotropy block applies both parts on every lane. The open CPU
+ABI defines its static longitudinal row as
+`m0 dot (H_ex0 + H_demag0 + H_ani0)`. Its adapter removes `m0 dot H_ani0`
+before the common operator. Keeping both would subtract the anisotropy field
+twice and move the resonance of an aligned macrospin from `gamma0 (H0 + Hk)`
+to `gamma0 (H0 + 2 Hk)`.
 
 The magnetic driven-response descriptor carries one Hk. For active Ku1, use
 the common positive Ms of the magnetic nodes, including a uniform nodal

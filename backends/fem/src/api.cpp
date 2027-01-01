@@ -2910,7 +2910,7 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     fd::DrivenFrequencyResponseSolveRequest native_request{};
     native_request.artifact_identity = artifact_identity;
     fd::DrivenFrequencyResponseLinearizationPhysics native_linearization_physics{};
-    std::vector<double> open_inverse_mass, open_volumes;
+    std::vector<double> open_inverse_mass, open_volumes, open_longitudinal;
     if (p1_rows != nullptr) {
         if (linearization_physics != nullptr || request->requested_execution_lane != FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_CPU ||
             !request->mfem_operator_enabled || request->tiny_validation_enabled ||
@@ -2998,7 +2998,27 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         }
         native_linearization_physics.exchange_inv_mu0_ms_volume = open_inverse_mass.data();
         native_linearization_physics.exchange_inv_mu0_ms_volume_len = p1_rows->count;
-        native_linearization_physics.static_h_eff_parallel_a_per_m = p1_rows->internal_longitudinal_a_per_m;
+        // These rows include m0 dot H_ani0 = Hk (u dot m0)^2. The anisotropy
+        // block built from the same request subtracts it too, so remove it here.
+        open_longitudinal.assign(p1_rows->internal_longitudinal_a_per_m,
+                                 p1_rows->internal_longitudinal_a_per_m + p1_rows->count);
+        const double *axis = request->mfem_uniaxial_anisotropy_axis;
+        const double anisotropy_field = request->mfem_uniaxial_anisotropy_field_a_per_m;
+        if (axis != nullptr && anisotropy_field != 0.0 &&
+            request->mfem_equilibrium_m != nullptr &&
+            request->mfem_uniaxial_anisotropy_axis_value_count >= 3) {
+            const double axis_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+            for (std::uint64_t i = 0; i < p1_rows->count; ++i) {
+                const double *m = request->mfem_equilibrium_m + 3 * i;
+                const double m_sq = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+                const double u_m = axis[0] * m[0] + axis[1] * m[1] + axis[2] * m[2];
+                // Zero vectors are rejected when the operator is built.
+                if (axis_sq > 0.0 && m_sq > 0.0) {
+                    open_longitudinal[i] -= anisotropy_field * u_m * u_m / (axis_sq * m_sq);
+                }
+            }
+        }
+        native_linearization_physics.static_h_eff_parallel_a_per_m = open_longitudinal.data();
         native_linearization_physics.static_h_eff_parallel_a_per_m_len = p1_rows->count;
         if (explicit_measures || !open_volumes.empty()) {
             native_linearization_physics.observable_node_volumes_m3 =
