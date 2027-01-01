@@ -41,6 +41,8 @@ describe("viewport3dGpuUploadManager", () => {
 
     expect(record).toMatchObject({
       buildLane: "vector-glyph-upload",
+      startTimeMs: 100,
+      timestampMs: Math.round(performance.timeOrigin + 250),
       durationMs: 18,
       mainUploadMs: 18,
       severity: "warning",

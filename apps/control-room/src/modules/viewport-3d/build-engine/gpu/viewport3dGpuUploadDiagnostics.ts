@@ -1,3 +1,4 @@
+import { viewport3DDiagnosticTimestamp } from "../viewport3dDiagnosticTimestamp";
 import type { Viewport3DGpuUploadDiagnosticRecord } from "./viewport3dGpuUploadTypes";
 import type {
   DiagnosticRecordDetail,
@@ -76,7 +77,7 @@ export function createDiagnosticRecordFromViewport3DGpuUploadDiagnostic(
     severity: buildDiagnosticSeverity(record),
     startTimeMs: record.queuedAtMs,
     targetRevision: record.targetRevision,
-    timestampMs: record.completedAtMs,
+    timestampMs: viewport3DDiagnosticTimestamp(record.completedAtMs),
     transferMs: 0,
     visibleState: record.status === "ready" ? "ready-current" : null,
     workerComputeMs: 0,

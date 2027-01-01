@@ -5,6 +5,7 @@ import type {
 } from "@/kernel/performance/diagnostic-recorder/diagnosticRecorderTypes";
 import { recordVisualizationDebugPerformanceMetric } from "@/kernel/performance/visualizationDebugPerformanceProbe";
 
+import { viewport3DDiagnosticTimestamp } from "./viewport3dDiagnosticTimestamp";
 import type { Viewport3DBuildDiagnosticRecord } from "./viewport3dBuildEngineTypes";
 import type { Viewport3DBuildFallbackSnapshot } from "./viewport3dBuildEngineTypes";
 
@@ -54,7 +55,7 @@ export function createDiagnosticRecordFromViewport3DBuildDiagnostic(
     severity: buildDiagnosticSeverity(record),
     startTimeMs: record.queuedAtMs,
     targetRevision: null,
-    timestampMs: record.finishedAtMs,
+    timestampMs: viewport3DDiagnosticTimestamp(record.finishedAtMs),
     transferMs: record.transferMs,
     visibleState: null,
     workerComputeMs: record.workerComputeMs,
