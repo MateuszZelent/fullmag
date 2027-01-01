@@ -1,4 +1,4 @@
-"""Restricted Fullmag Problem to a reserved CPU MPI RK4 solve.
+"""Fullmag Problem to an authenticated CPU MPI solve.
 
 The wire format is a materialization of the public Problem, not a second DSL.
 """
@@ -13,6 +13,7 @@ from .microlab_cpu_mpi import (
     _canonical, _plan, _send, _valid_node_count, _valid_rank_count, _valid_task,
 )
 from .microlab_pool import MicroLabPoolError
+from .microlab_mpi_spatial import SCHEMA, lower_spatial, stage_model as _stage_model
 
 
 def _uuid(value: str) -> bool:
@@ -112,7 +113,7 @@ def _model_valid(m: dict[str, Any]) -> bool:
 def _fits_partition(model: dict[str, Any], ranks: int) -> bool:
     nx, ny, nz = model["cells"]
     if model["engine"] == "fem":
-        return nx * ny * nz >= ranks
+        return (model["ntets"] if model["schema"] == SCHEMA else nx * ny * nz) >= ranks
     # FDM partitions only X and Y. Each process must own a nonempty tile.
     return any(ranks % px == 0 and ranks // px <= ny for px in range(1, min(nx, ranks) + 1))
 
@@ -142,8 +143,8 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
             or metadata.get("interactive_session_requested", False) is not False
             or metadata.get("script_api_surface", "study") != "study"):
         raise ValueError("Custom runtime metadata is not supported")
-    # Avoid creating or reading a generated mesh. The restricted backend constructs
-    # its own regular grid; explicit mesh files and meshing policies are rejected.
+    # Validate the physics before constructing any spatial assets. Legacy box
+    # requests retain their byte-identical descriptor and worker implementation.
     ir = problem.to_ir(requested_backend=BackendTarget(engine), include_geometry_assets=False)
     allowed = {"ir_version", "problem_meta", "geometry", "regions", "materials", "magnets",
                "energy_terms", "study", "backend_policy", "validation_profile", "physics_graph"}
@@ -153,8 +154,13 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
         raise ValueError("Unsupported physics or ProblemIR version")
     try:
         geom, region, material, magnet = (ir["geometry"]["entries"], ir["regions"], ir["materials"], ir["magnets"])
-        if not (len(geom) == len(region) == len(material) == len(magnet) == 1):
-            raise ValueError("Exactly one box, region, material and magnet are required")
+        fem_hint = ir["backend_policy"]["discretization_hints"].get("fem") or {}
+        if (len(geom) != 1 or len(region) != 1 or len(material) != 1 or len(magnet) != 1
+                or geom[0].get("kind") != "box"
+                or (magnet[0].get("initial_magnetization") or {}).get("preset_kind") != "uniform"
+                or ir["study"].get("dynamics", {}).get("integrator") == "rk45"
+                or fem_hint.get("mesh") is not None or magnet[0].get("mesh_recipe") is not None):
+            return lower_spatial(problem, ir, engine, steps)
         g, reg, mat, mag = geom[0], region[0], material[0], magnet[0]
         universe = metadata.get("study_universe")
         if universe is not None and (
@@ -234,7 +240,7 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
 
 
 def export_microlab_cpu_mpi_problem(problem: Any, *, engine: Literal["fdm", "fem"], steps: int) -> str:
-    """Return canonical UTF-8 JSON for the restricted CPU MPI model.
+    """Return the canonical descriptor. Spatial binary data travels separately via Compute.
 
     The output contains only the validated model. It carries no reservation,
     request, solve identity, commands or filesystem paths.
@@ -297,6 +303,12 @@ def solve_microlab_cpu_mpi(request_id: str, *, reservation: dict[str, Any], solv
     )
     if not any(_fits_partition(model, count) for count in layouts):
         raise ValueError(f"{engine.upper()} grid cannot be partitioned across the reserved MPI ranks")
+    if model["schema"] == SCHEMA:
+        def send(q):
+            return _send(q, local_api_url, local_api_token, session_handle)
+        if send({"operation": "catalog"}).get("cpu_mpi_model_v2_enabled") is not True:
+            raise MicroLabPoolError("MicroLab has not verified the spatial CPU MPI worker.")
+        _stage_model(send, identity, model)
     body = dict(operation="solve_cpu_mpi", **identity, model=model)
     return _reply(_send(body, local_api_url, local_api_token, session_handle), body, nodes, ranks)
 

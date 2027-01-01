@@ -63,10 +63,9 @@ export function allocationProblem(
 ): string | null {
   if (catalog.loading) return "Loading your projects…";
   if (catalog.error) return catalog.error;
-  if (!catalog.projects.length) return "You don’t have access to a project with MicroLab storage.";
-  if (!catalog.projects.some(project => project.id === data.project_id)) {
-    return data.project_id ? "The saved project is unavailable. Choose another project."
-      : "Select a project to use its MicroLab allocation.";
+  if (data.project_id != null && (!Number.isSafeInteger(data.project_id) || data.project_id < 1
+      || !catalog.projects.some(project => project.id === data.project_id))) {
+    return "The saved MicroLab project is unavailable. Use your personal allocation.";
   }
   if (!catalog.partitions.includes(data.partition)) {
     return "Select an available MicroLab partition.";
@@ -114,7 +113,7 @@ export function matchesAllocation(
   lease: ReservedEngineLease, defaults: PcssEngineDefaults, receivedAt: number, sessionId?: string,
 ) {
   return !defaults.cpu_mpi && !["failed", "released"].includes(lease.status) &&
-    lease.project_id === defaults.project_id && lease.partition === defaults.partition &&
+    (lease.project_id ?? null) === (defaults.project_id ?? null) && lease.partition === defaults.partition &&
     lease.requested_device === defaults.requested_device &&
     lease.num_cpus === defaults.num_cpus && lease.memory_gb === defaults.memory_gb &&
     (lease.expires_at_ms == null || lease.expires_at_ms > receivedAt) &&

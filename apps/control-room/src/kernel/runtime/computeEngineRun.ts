@@ -102,9 +102,8 @@ export async function routeStudyCompute(
       }
       if (!handle || !state.auth_preflight.signed_in) return settings("Sign in to MicroLab before starting a remote calculation.");
       const projectId = policy.pcss_defaults.project_id;
-      if ((!remoteTargets.has("pcss_runner") && !projectId) ||
-          (projectId != null && (!Number.isSafeInteger(projectId) || projectId < 1))) {
-        return settings("Choose a valid MicroLab project in Compute Engine.");
+      if (projectId != null && (!Number.isSafeInteger(projectId) || projectId < 1)) {
+        return settings("The saved MicroLab project is invalid. Review Compute Engine settings.");
       }
       let reservationId: string | undefined;
       if (remoteTargets.has("pcss_runner") && !policy.runner_id) {

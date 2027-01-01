@@ -75,18 +75,18 @@ export function useStudyMpiPlan(handle: string | null, data: PcssEngineDefaults,
     : mpi && mpi.nodes > limit ? `This account allows up to ${limit} nodes.`
     : "MicroLab has not qualified MPI for full studies.";
   useEffect(() => {
-    if (!eligible || !handle || !project_id || !mpi || partition === "proxima" || limit === undefined) return;
+    if (!eligible || !handle || !mpi || partition === "proxima" || limit === undefined) return;
     const controller = new AbortController();
     const { signal } = controller;
     const save = (message: string) => {
       if (!signal.aborted) setResult({ handle, key, message });
     };
     void api.microLab.queue(handle, {
-      operation: "plan_cpu_mpi", mode, project_id, partition, max_workers: 1, num_gpus: 0,
+      operation: "plan_cpu_mpi", mode, project_id: project_id ?? null, partition, max_workers: 1, num_gpus: 0,
       allocation: { ...mpi, schema: "fullmag.microlab.cpu_mpi.v1",
         threads_per_rank: num_cpus / mpi.ranks_per_node, memory_mib_per_node: memory_gb * 1024 },
     }, signal).then(reply => {
-      if (reply.operation !== "plan_cpu_mpi" || reply.project_id !== project_id || reply.mode !== mode
+      if (reply.operation !== "plan_cpu_mpi" || (reply.project_id ?? null) !== (project_id ?? null) || reply.mode !== mode
         || reply.can_submit !== false || reply.reasons.length !== 1 || reply.reasons[0] !== "MPI_RUNTIME_UNQUALIFIED"
         || reply.allocation.schema !== "fullmag.microlab.cpu_mpi.v1"
         || reply.partition !== partition || reply.max_workers !== 1 || reply.allocation.nodes !== mpi.nodes

@@ -673,6 +673,9 @@ impl RemoteEnginePolicy {
         }
 
         let p = &self.pcss_defaults;
+        if p.project_id == Some(0) {
+            return Err(bad_request("remote_engine_invalid_project", "A MicroLab project ID must be positive.".into()));
+        }
         if !(4..=128).contains(&p.num_cpus) {
             return Err(bad_request(
                 "remote_engine_invalid_cpus",
@@ -855,7 +858,7 @@ pub(super) struct ReservedEngineLease {
     #[serde(default)]
     pub(super) owner_id: i64,
     pub(super) name: String,
-    pub(super) project_id: u64,
+    pub(super) project_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) attached_workspace_project_id: Option<String>,
     pub(super) partition: Partition,
@@ -1061,7 +1064,8 @@ pub(super) struct CreateReservationRequest {
     #[serde(default)]
     request_id: Option<Uuid>,
     name: String,
-    project_id: u64,
+    #[serde(default)]
+    project_id: Option<u64>,
     #[serde(default)]
     workspace_project_id: Option<String>,
     partition: Partition,
@@ -1683,10 +1687,10 @@ impl HybridEngineCoordinator {
                 "Reservation name must be 1..=128 characters.".to_string(),
             ));
         }
-        if req.project_id == 0 {
+        if req.project_id == Some(0) {
             return Err(bad_request(
                 "remote_engine_invalid_project",
-                "A valid MicroLab project_id >= 1 is required.".to_string(),
+                "A MicroLab project_id must be positive or omitted.".to_string(),
             ));
         }
         if !(MIN_RESERVED_MINUTES..=MAX_RESERVED_MINUTES).contains(&req.duration_minutes) {
@@ -1903,7 +1907,6 @@ impl HybridEngineCoordinator {
         let mut ids = HashSet::new();
         let mut unpriced_assets = false;
         let mut any_remote = false;
-        let mut any_project_remote = false;
         let mut any_reserved = false;
 
         if let Err(err) = validate_gpu_partition(
@@ -1937,7 +1940,6 @@ impl HybridEngineCoordinator {
             }
             if resolved_target.is_remote() {
                 any_remote = true;
-                any_project_remote |= resolved_target != EngineTarget::PcssRunner;
                 unpriced_assets |= !stage.input_asset_sha256s.is_empty();
             }
             if resolved_target == EngineTarget::PcssReserved {
@@ -2026,8 +2028,8 @@ impl HybridEngineCoordinator {
                     .to_string(),
             );
         }
-        if any_project_remote && policy.pcss_defaults.project_id.is_none_or(|id| id == 0) {
-            blockers.push("Choose a MicroLab project before computing.".into());
+        if policy.pcss_defaults.project_id == Some(0) {
+            blockers.push("A MicroLab project ID must be positive.".into());
         }
         if any_reserved && active_reservation.is_none() {
             blockers.push("Choose a ready reservation for this project and device.".into());
@@ -2170,7 +2172,6 @@ impl HybridEngineCoordinator {
         let mut ids = HashSet::new();
         let mut resolved_stages = Vec::with_capacity(req.stages.len());
         let mut stage_execs = Vec::with_capacity(req.stages.len());
-        let mut any_project_remote = false;
         let mut any_reserved = false;
 
         let scoped = policy.for_workspace(req.workspace_project_id.as_deref());
@@ -2208,9 +2209,6 @@ impl HybridEngineCoordinator {
                     "remote_engine_invalid_shards",
                     "Only a supported on-demand sweep may have shards.".into(),
                 ));
-            }
-            if resolved_target.is_remote() && resolved_target != EngineTarget::PcssRunner {
-                any_project_remote = true;
             }
             if resolved_target == EngineTarget::PcssReserved {
                 any_reserved = true;
@@ -2287,10 +2285,10 @@ impl HybridEngineCoordinator {
             });
         }
 
-        if any_project_remote && project_id.is_none_or(|id| id == 0) {
+        if project_id == Some(0) {
             return Err(bad_request(
-                "remote_engine_project_required",
-                "Choose a MicroLab project before computing.".into(),
+                "remote_engine_invalid_project",
+                "A MicroLab project ID must be positive.".into(),
             ));
         }
         let selected_reservation_id = if any_reserved {
@@ -2953,7 +2951,7 @@ fn matching_reservation<'a>(
     let mut matching = guard.reservations.values().filter(|lease| {
         requested_id.is_none_or(|id| id == lease.reservation_id)
             && lease.owner_id == owner
-            && Some(lease.project_id) == project
+            && lease.project_id == project
             && lease.partition == p.partition
             && lease.requested_device == p.requested_device
             && lease.num_cpus == p.num_cpus
@@ -3286,7 +3284,7 @@ mod tests {
         fn enqueue_worker<'a>(
             &'a self,
             _access_token: &'a str,
-            _project_id: u64,
+            _project_id: Option<u64>,
             _name: &'a str,
             _partition: Partition,
             _num_cpus: u32,

@@ -459,7 +459,7 @@ function useDialogActions(
     try {
       if (draft && !await engine.updatePolicy(policy)) return;
       discardDraft();
-      if (reserve && p.project_id) {
+      if (reserve) {
         const request = {
           name: "Fullmag " + (p.partition === "proxima" ? "GPU" : "CPU"),
           project_id: p.project_id, workspace_project_id: sessionId,

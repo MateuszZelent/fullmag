@@ -170,10 +170,13 @@ enum Command {
         request_id: String,
     },
     ReleaseCpuMpi(cpu_mpi::reservations::Release),
+    StageCpuMpiModel(cpu_mpi::solve::StageModel),
     SolveCpuMpi(cpu_mpi::solve::Solve),
     StatusCpuMpiSolve(cpu_mpi::solve::Identity),
     Enqueue {
-        project_id: u64,
+        project_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<TemporaryWorkspace>,
         name: String,
         mode: String,
         scripts: Vec<String>,
@@ -221,8 +224,14 @@ struct Worker {
     id: u64,
     name: String,
     status: String,
-    project_id: u64,
+    project_id: Option<u64>,
 }
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum TemporaryWorkspace {
+    Temporary,
+}
+
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Target {
@@ -245,7 +254,7 @@ struct Activity {
     temporary_engine: Option<bool>,
     name: String,
     status: String,
-    project_id: u64,
+    project_id: Option<u64>,
     partition: String,
     slurm_job_id: Option<String>,
     created_at: Option<String>,
@@ -273,6 +282,7 @@ enum Reply {
     ReserveCpuMpi(cpu_mpi::reservations::Receipt),
     StatusCpuMpi(cpu_mpi::reservations::Receipt),
     ReleaseCpuMpi(cpu_mpi::reservations::Receipt),
+    StageCpuMpiModel(cpu_mpi::solve::StageReceipt),
     SolveCpuMpi(cpu_mpi::solve::Receipt),
     StatusCpuMpiSolve(cpu_mpi::solve::Receipt),
     Catalog {
@@ -280,6 +290,8 @@ enum Reply {
         cpu_mpi_max_nodes: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpu_mpi_box_solve_enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpu_mpi_model_v2_enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpu_mpi_open_requests: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +476,7 @@ fn valid_grant(token: &str) -> bool {
 
 fn compatible(command: &Command, reply: &Reply, username: &str) -> bool {
     match (command, reply) {
+        (Command::StageCpuMpiModel(request), Reply::StageCpuMpiModel(reply)) => request.accepts(reply),
         (Command::SolveCpuMpi(request), Reply::SolveCpuMpi(reply)) => request.accepts(reply),
         (Command::StatusCpuMpiSolve(request), Reply::StatusCpuMpiSolve(reply)) => {
             request.accepts(reply)
@@ -1139,6 +1152,12 @@ async fn execute_task_details(
     })
 }
 
+fn valid_enqueue_scope(project: Option<u64>, workspace: Option<&TemporaryWorkspace>, mode: &str, scripts: &[String]) -> bool {
+    project != Some(0)
+        && (project.is_some() || (workspace.is_some() && mode == "remote-controlled"))
+        && (workspace.is_none() || (mode == "remote-controlled" && scripts.is_empty()))
+}
+
 async fn queue(
     Extension(sessions): Extension<Arc<MicroLabSessions>>,
     Extension(transport): Extension<Arc<dyn QueueTransport>>,
@@ -1160,6 +1179,18 @@ async fn queue(
             let reply =
                 execute_task_details(&sessions, transport.as_ref(), &headers, *task_id).await?;
             return Ok(Json(reply));
+        }
+        Command::StageCpuMpiModel(request) => {
+            if !request.valid() {
+                return Err(failure(StatusCode::UNPROCESSABLE_ENTITY));
+            }
+        }
+        Command::Enqueue { project_id, workspace, mode, scripts, .. } => {
+            // Personal allocations are restricted to the temporary Compute Engine.
+            // Every project-backed queue operation retains its explicit project.
+            if !valid_enqueue_scope(*project_id, workspace.as_ref(), mode, scripts) {
+                return Err(failure(StatusCode::UNPROCESSABLE_ENTITY));
+            }
         }
         Command::SolveCpuMpi(request) => {
             if !request.valid() {
@@ -1192,7 +1223,6 @@ async fn queue(
             }
         }
         Command::Catalog {}
-        | Command::Enqueue { .. }
         | Command::Connect { .. }
         | Command::ConnectSession { .. }
         | Command::Log { .. }
@@ -1819,5 +1849,21 @@ mod tests {
         assert_eq!(json["stderr_tail"], "CUDA error: out of memory");
         assert_eq!(json["started_at_ms"], 1_797_336_000_000_u64);
         assert_eq!(json["ended_at_ms"], 1_797_336_330_000_u64);
+    }
+}
+
+#[cfg(test)]
+mod personal_scope_tests {
+    use super::*;
+
+    #[test]
+    fn personal_enqueue_requires_temporary_remote_controlled_scope() {
+        let temporary = TemporaryWorkspace::Temporary;
+        assert!(valid_enqueue_scope(None, Some(&temporary), "remote-controlled", &[]));
+        assert!(valid_enqueue_scope(Some(42), None, "headless", &["model.py".into()]));
+        assert!(!valid_enqueue_scope(None, None, "remote-controlled", &[]));
+        assert!(!valid_enqueue_scope(None, Some(&temporary), "headless", &[]));
+        assert!(!valid_enqueue_scope(Some(0), Some(&temporary), "remote-controlled", &[]));
+        assert!(!valid_enqueue_scope(None, Some(&temporary), "remote-controlled", &["model.py".into()]));
     }
 }

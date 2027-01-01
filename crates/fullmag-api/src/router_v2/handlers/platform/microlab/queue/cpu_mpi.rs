@@ -93,7 +93,7 @@ impl Request {
         if self.num_gpus != 0
             || self.partition == Partition::Proxima
             || self.project_id == Some(0)
-            || (self.project_id.is_none() && self.mode != Mode::PcssRunner)
+            || (self.project_id.is_none() && !matches!(self.mode, Mode::PcssRunner | Mode::PcssReserved | Mode::PcssPerCompute))
             || !(1..=32).contains(&self.max_workers)
             || (self.max_workers != 1 && self.mode != Mode::Pool)
             || a.schema != "fullmag.microlab.cpu_mpi.v1"

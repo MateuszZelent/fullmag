@@ -2059,7 +2059,7 @@ export interface MicroLabCatalogActivity {
   mode: "remote" | "remote-controlled" | "headless";
   name: string;
   status: string;
-  project_id: number;
+  project_id: number | null;
   partition: string;
   slurm_job_id: string | null;
   created_at: string | null;
@@ -2311,7 +2311,7 @@ export interface ReservedEngineLease {
   readonly reservation_id: string;
   readonly task_id?: number;
   readonly name: string;
-  readonly project_id: number;
+  readonly project_id: number | null;
   readonly attached_workspace_project_id?: string;
   readonly partition: MicroLabPoolPartition;
   readonly requested_device: MicroLabRequestedDevice;
@@ -2447,7 +2447,7 @@ export interface RemoteEngineStateResource {
 export interface CreateReservationRequest {
   readonly request_id?: string;
   readonly name: string;
-  readonly project_id: number;
+  readonly project_id?: number | null;
   readonly workspace_project_id?: string;
   readonly partition: MicroLabPoolPartition;
   readonly requested_device: MicroLabRequestedDevice;

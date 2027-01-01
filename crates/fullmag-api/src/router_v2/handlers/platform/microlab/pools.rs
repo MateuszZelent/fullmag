@@ -587,7 +587,7 @@ pub trait PoolControlDriver: Send + Sync + 'static {
     fn enqueue_worker<'a>(
         &'a self,
         access_token: &'a str,
-        project_id: u64,
+        project_id: Option<u64>,
         name: &'a str,
         partition: Partition,
         num_cpus: u32,
@@ -656,7 +656,7 @@ impl ReqwestPoolControlDriver {
 
 fn worker_enqueue_body(
     temporary_engine: bool,
-    project_id: u64,
+    project_id: Option<u64>,
     name: &str,
     partition: Partition,
     num_cpus: u32,
@@ -825,7 +825,7 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
     fn enqueue_worker<'a>(
         &'a self,
         access_token: &'a str,
-        project_id: u64,
+        project_id: Option<u64>,
         name: &'a str,
         partition: Partition,
         num_cpus: u32,
@@ -834,6 +834,9 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
         request_id: Uuid,
     ) -> BoxFuture<'a, Result<u64, SubmissionError>> {
         Box::pin(async move {
+            if project_id == Some(0) || (!self.temporary_engine && project_id.is_none()) {
+                return Err("A project-backed pool requires a positive project ID.".to_owned().into());
+            }
             let client = self.microlab_client()?;
             if self.temporary_engine {
                 super::queue::require_temporary_engine(access_token, partition).await?;
@@ -1904,7 +1907,7 @@ impl PoolManager {
             .driver
             .enqueue_worker(
                 &access_token,
-                project_id,
+                Some(project_id),
                 &worker_name,
                 partition,
                 num_cpus,
@@ -4535,9 +4538,9 @@ mod tests {
             (Partition::ProximaCpu, "proxima-cpu"),
             (Partition::Standard, "standard"),
         ] {
-            let body = worker_enqueue_body(true, 1, "test-engine", partition, 8, 32, "01:00:00", id);
+            let body = worker_enqueue_body(true, Some(1), "test-engine", partition, 8, 32, "01:00:00", id);
             assert_eq!(body["workspace"], "temporary");
-            let ordinary = worker_enqueue_body(false, 1, "pool", partition, 8, 32, "01:00:00", id);
+            let ordinary = worker_enqueue_body(false, Some(1), "pool", partition, 8, 32, "01:00:00", id);
             assert!(ordinary.get("workspace").is_none());
             assert_eq!(body["operation"], "enqueue");
             assert_eq!(body["mode"], "remote-controlled");
@@ -4955,7 +4958,7 @@ mod tests {
         fn enqueue_worker<'a>(
             &'a self,
             _access_token: &'a str,
-            _project_id: u64,
+            _project_id: Option<u64>,
             _name: &'a str,
             _partition: Partition,
             _num_cpus: u32,

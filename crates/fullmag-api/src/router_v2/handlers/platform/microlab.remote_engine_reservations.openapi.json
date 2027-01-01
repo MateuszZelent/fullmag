@@ -21,7 +21,6 @@
             "additionalProperties": false,
             "required": [
               "name",
-              "project_id",
               "partition",
               "requested_device",
               "num_cpus",
@@ -31,7 +30,7 @@
             "properties": {
               "request_id": { "type": "string", "format": "uuid" },
               "name": { "type": "string", "minLength": 1, "maxLength": 128 },
-              "project_id": { "type": "integer", "minimum": 1 },
+              "project_id": { "type": ["integer", "null"], "minimum": 1 },
               "workspace_project_id": { "type": "string" },
               "partition": { "type": "string", "enum": ["proxima", "proxima-cpu", "standard"] },
               "requested_device": { "type": "string", "enum": ["auto", "gpu", "cpu"] },
