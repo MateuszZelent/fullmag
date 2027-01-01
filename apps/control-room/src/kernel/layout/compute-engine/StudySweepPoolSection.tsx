@@ -357,7 +357,9 @@ export function StudySweepPoolSection({
   const fmrMissingCount = activeRunFmr && activeRun
     ? Math.max(0, activeRun.pool.total_tasks - activeRun.pool.completed_tasks) : 0;
   const fmrDraining = activeRunFmr && (!fmrWorkersClosed || !fmrShardsClosed);
-  const shouldPoll = !intervention && (activeRunNonTerminal || fmrDraining || workersStillActive);
+  const awaitingRelease = activeRunFmr && !activeRunLocal && canRetryCancel && !submissionUnconfirmed;
+  const shouldPoll = awaitingRelease || (!intervention && (activeRunNonTerminal || fmrDraining || workersStillActive));
+  const slowPoll = awaitingRelease && !activeRunNonTerminal && fmrShardsClosed;
   const mapResource = useStudySweepFmrMapResource(
     fmrBands.length && !submissionUnconfirmed ? activePoolId : null,
     activeRun?.pool.completed_tasks ?? 0,
@@ -425,17 +427,19 @@ export function StudySweepPoolSection({
         .finally(() => {
           inFlight = false;
         });
-    }, 3_500);
+    }, slowPoll ? 15_000 : 3_500);
     return () => {
       window.clearInterval(timer);
       controller.abort();
     };
-  }, [activePoolId, shouldPoll, activeRunLocal, getSweepRun]);
+  }, [activePoolId, shouldPoll, slowPoll, activeRunLocal, getSweepRun]);
 
   const serverPlan =
     !validationProblem && serverPlanState?.key === planRequestKey
       ? serverPlanState.plan
       : null;
+  const plannedBands = getFmrBands(serverPlan);
+  const sampleCount = plannedBands[0]?.total_count ?? 0;
   const planError =
     !validationProblem && planErrorState?.key === planRequestKey
       ? planErrorState.message
@@ -687,7 +691,8 @@ export function StudySweepPoolSection({
             <span>{preview.clampingExplanation}</span>
           </p>
         )}
-        {getFmrBands(serverPlan).map(band => (
+        {plannedBands.length > 0 && <p>{plannedBands.length} bands per field · {sampleCount} frequencies</p>}
+        {plannedBands.map(band => (
           <p key={band.start_index}>
             Band {band.start_index + 1}–{band.end_index_exclusive} of {band.total_count}
             {" · "}{band.first_hz / 1e9}–{band.last_hz / 1e9} GHz
@@ -737,6 +742,18 @@ export function StudySweepPoolSection({
             <input type="number" min={1} max={252} step={1} value={maxBandSize} placeholder="Automatic" aria-describedby={bandHintId}
               onChange={event => setMaxBandSize(event.target.value)} />
           </label>
+          <div className="fm-ce__line" role="group" aria-label="Target bands per field">
+            <Button type="button" size="sm" variant="ghost" disabled={!maxBandSize}
+              onClick={() => setMaxBandSize("")}>Automatic</Button>
+            {[2, 4, 8, 16].map(count => (
+              <Button key={count} type="button" size="sm" variant="secondary"
+                disabled={sampleCount < count || Math.ceil(sampleCount / count) > 252}
+                onClick={() => setMaxBandSize(String(Math.ceil(sampleCount / count)))}>
+                {count} bands
+              </Button>
+            ))}
+          </div>
+          <p>Choose a target split. The preview shows the actual bands after grid and memory limits.</p>
           <p>Each field visit relaxes once. All bands reuse that equilibrium. Smaller bands use less peak memory and create more tasks. Larger meshes and more visits need more storage.</p>
           <p id={bandHintId}>Band boundaries can affect power near weak peaks. Compare a pilot with two band sizes at the same solver tolerance before launching the full map.</p>
         </fieldset>
@@ -939,7 +956,27 @@ export function StudySweepPoolSection({
                 <p>FMR map directory (relative to output) · <code>{activeRun.fmr_map_directory}</code></p>
               )}
               {pollError && <p role="alert">{pollError}</p>}
-              {releaseUnconfirmed && <p role="alert">Worker release is unconfirmed. {canRetryCancel
+              {activeRunFmr && workers.length > 0 && (
+                <section aria-label="FMR worker progress">
+                  {workers.map(worker => {
+                    const done = worker.task_id == null ? [] : shards.filter(shard =>
+                      shard.worker_task_id === worker.task_id && shard.status === "completed");
+                    const current = shards.find(shard => shard.shard_id === worker.current_shard_id);
+                    const elapsed = done.reduce((sum, shard) => sum + (shard.elapsed_ms ?? 0), 0);
+                    return (
+                      <div className="fm-ce__line" key={worker.slot}>
+                        <strong>{worker.task_id == null ? `Worker ${worker.slot + 1}` : `Task ${worker.task_id}`}</strong>
+                        <span>{worker.status.replaceAll("_", " ")}</span>
+                        {current && <span>{current.label}</span>}
+                        {worker.task_id != null && <span>{done.length} completed{elapsed > 0 && ` · ${formatWallDuration(elapsed / 1000)}`}</span>}
+                      </div>
+                    );
+                  })}
+                  {activeRunTerminal && fmrWorkersClosed && <p role="status">All workers released</p>}
+                  {awaitingRelease && <p role="status">Waiting for MicroLab to confirm release. The pool status will refresh automatically.</p>}
+                </section>
+              )}
+              {releaseUnconfirmed && <p role="alert">Worker release is unconfirmed. {awaitingRelease ? "Check the queue before requesting another cancellation." : canRetryCancel
                 ? "Retry cancellation to confirm release before retrying shards."
                 : "Check the original pool before retrying shards."}</p>}
               {needsReconciliation && (
