@@ -212,6 +212,7 @@ pub(crate) struct ArtifactPipelineDiagnosticsSnapshot {
 
 #[derive(Default)]
 struct ArtifactPipelineDiagnosticsState {
+    activity: Option<crate::StageActivity>,
     current_queue_depth: AtomicU64,
     max_queue_depth: AtomicU64,
     writer_jobs_completed: AtomicU64,
@@ -547,6 +548,11 @@ pub(crate) struct ArtifactPipelineSender {
 }
 
 impl ArtifactPipelineSender {
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn activity(&self) -> Option<crate::StageActivity> {
+        self.diagnostics.activity.clone()
+    }
+
     #[cfg(feature = "fem-native")]
     pub(crate) fn begin_script(&self, control: &Path) -> Result<(), RunError> {
         if !self.stream_solver_steps {
@@ -1188,7 +1194,10 @@ impl ArtifactPipeline {
             .is_some_and(|table| table.accepted_step_cadence().is_none());
         let queue_depth = Arc::new(AtomicUsize::new(0));
         let writer_queue_depth = Arc::clone(&queue_depth);
-        let diagnostics = Arc::new(ArtifactPipelineDiagnosticsState::default());
+        let diagnostics = Arc::new(ArtifactPipelineDiagnosticsState {
+            activity: crate::StageActivity::current(),
+            ..Default::default()
+        });
         let writer_diagnostics = Arc::clone(&diagnostics);
         let (tx, rx) = mpsc::sync_channel::<ArtifactJob>(capacity.max(1));
         let handle = thread::Builder::new()
@@ -1253,21 +1262,35 @@ impl ArtifactPipeline {
         }
     }
 
+    pub(crate) fn activity(&self) -> Option<crate::StageActivity> {
+        self.diagnostics.activity.clone()
+    }
+
     pub(crate) fn finish(&mut self) -> Result<ArtifactPipelineSummary, RunError> {
         let mut shutdown_send_failed = false;
         if let Some(tx) = self.tx.take() {
+            if let Some(activity) = &self.diagnostics.activity {
+                activity.runner("sending writer shutdown");
+            }
             shutdown_send_failed = tx.send(ArtifactJob::Shutdown).is_err();
         }
 
         let Some(handle) = self.handle.take() else {
             return Ok(ArtifactPipelineSummary::default());
         };
+        if let Some(activity) = &self.diagnostics.activity {
+            activity.runner("waiting for writer");
+        }
         let result = handle
             .join()
             .map_err(|_| RunError {
                 message: "artifact writer thread panicked".to_string(),
             })?
             .map_err(|message| RunError { message });
+        if let Some(activity) = &self.diagnostics.activity {
+            activity.runner("checking writer result");
+            activity.writer(if result.is_ok() { "closed" } else { "failed" });
+        }
         if shutdown_send_failed {
             return result.map_err(|error| RunError {
                 message: format!(
@@ -2733,6 +2756,12 @@ fn writer_loop(
     scalars_schema: ScalarsCsvSchema,
     single_store: BTreeSet<String>,
 ) -> Result<ArtifactPipelineSummary, String> {
+    let report = |phase: &'static str| {
+        if let Some(activity) = &diagnostics.activity {
+            activity.writer(phase);
+        }
+    };
+    report("starting");
     if crate::artifacts::is_non_zero_mpi_rank() {
         // Under multi-rank MPI, only rank 0 owns the shared output directory.
         // Non-zero ranks drain the channel without creating or clobbering disk files,
@@ -2845,6 +2874,7 @@ fn writer_loop(
             .map_err(|error| error.to_string())?;
         header.len() as u64
     };
+    report("receiving samples");
     loop {
         let job = match rx.recv_timeout(ARTIFACT_METADATA_POLL_INTERVAL) {
             Ok(job) => job,
@@ -3470,11 +3500,13 @@ fn writer_loop(
     }
 
     if let Some(writer) = solver_writer {
+        report("closing solver trace");
         summary.solver_trace = writer
             .finish()
             .map_err(|error| format!("cannot close solver trace: {error}"))?
             .map(Arc::new);
     }
+    report("flushing traces");
     if let Some(mut writer) = terminal_history {
         write_terminal_history_line(&mut writer, &serde_json::json!({
             "kind": "seal", "schema_version": "fullmag.runner.output_inventory_seal.v1",
@@ -3494,9 +3526,11 @@ fn writer_loop(
     }
 
     if let Some(runtime) = stage_autosave.as_mut() {
+        report("flushing final fields");
         runtime.flush_final_fields()?;
     }
 
+    report("flushing field metadata");
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
     zarr_field_metadata.flush_if_due(
         &mut zarr_writers,
@@ -3519,8 +3553,10 @@ fn writer_loop(
     #[cfg(not(any(test, feature = "cuda", feature = "fem-native")))]
     let _ = regular_zarr_stage_id;
 
+    report("closing frame index");
     frames_index.finish()?;
     if let Some(runtime) = stage_autosave {
+        report("closing stage autosave");
         runtime.finish()?;
     }
 
@@ -3743,6 +3779,81 @@ fn update_atomic_max(target: &AtomicU64, value: u64) {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn nested_and_concurrent_stages_have_independent_activity() {
+        use crate::StageActivity;
+        let outer = StageActivity::default();
+        assert_eq!(outer.description(), "");
+        outer.observe(|| {
+            let from_pipeline = StageActivity::current().unwrap();
+            from_pipeline.runner("waiting for writer");
+            let inner = StageActivity::default();
+            inner.observe(|| {
+                StageActivity::current().unwrap().runner("solving");
+                assert!(inner.description().contains("solving"));
+            });
+            assert!(inner.description().contains("runner returned"));
+            std::thread::spawn(move || {
+                assert!(StageActivity::current().is_none());
+                from_pipeline.writer("closing index");
+            })
+            .join()
+            .unwrap();
+            let text = StageActivity::current().unwrap().description();
+            assert!(text.contains("waiting for writer") && text.contains("closing index"));
+        });
+        assert!(StageActivity::current().is_none());
+    }
+
+    #[test]
+    fn stage_activity_reports_blocked_drain_without_releasing_writer() {
+        let out = tempfile::tempdir().unwrap();
+        let activity = crate::StageActivity::default();
+        let context = FieldArtifactContext {
+            snapshot_owner: None,
+            problem_name: "stage-activity".into(),
+            ir_version: "v0".into(),
+            source_hash: None,
+            execution_mode: fullmag_ir::ExecutionMode::Strict,
+            layout: serde_json::json!({"kind": "fdm", "cell_count": 1}),
+            magnetization_field_semantics: Ok(None),
+            execution_resolution: None,
+        };
+        let mut pipeline = activity.observe(|| {
+            ArtifactPipeline::start(out.path().to_owned(), context, 1).unwrap()
+        });
+        let barrier = || {
+            let (entered, waiting) = mpsc::channel();
+            let (resume, release) = mpsc::channel();
+            pipeline.sender().push(ArtifactJob::TestWriterBarrier { entered, release }).unwrap();
+            (waiting, resume)
+        };
+        let (waiting, resume) = barrier();
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        // This second barrier fills the only channel slot. Shutdown cannot
+        // enter until the writer leaves the first barrier.
+        let (waiting_again, resume_again) = barrier();
+        let drain = thread::spawn(move || pipeline.finish());
+        let start = Instant::now();
+        while !activity.description().contains("sending writer shutdown") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", activity.description());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!drain.is_finished());
+        resume.send(()).unwrap();
+        waiting_again.recv_timeout(Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        while !activity.description().contains("waiting for writer") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", activity.description());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!drain.is_finished());
+        assert!(activity.description().contains("writer=[receiving samples]"));
+        resume_again.send(()).unwrap();
+        drain.join().unwrap().unwrap();
+        assert!(activity.description().contains("writer=[closed]"));
+    }
 
     #[cfg(feature = "cuda")]
     #[test]

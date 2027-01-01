@@ -92,6 +92,8 @@ pub use antenna_stage::{
 };
 mod antenna_fields;
 pub mod artifact_pipeline;
+mod stage_activity;
+pub use stage_activity::StageActivity;
 mod artifact_json;
 mod artifacts;
 mod iec_samples;
@@ -5852,6 +5854,10 @@ fn run_planned_problem_with_callback_artifact_context(
         artifacts::build_field_context(problem, plan),
         artifact_pipeline::DEFAULT_ARTIFACT_PIPELINE_CAPACITY,
     )?;
+    let activity = artifact_pipeline.activity();
+    if let Some(observer) = &activity {
+        observer.runner("executing stage");
+    }
     let artifact_writer = Some(artifact_pipeline.sender());
     let runtime_outputs = runtime_outputs_with_table_autosave(problem, plan);
 
@@ -6102,6 +6108,9 @@ fn run_planned_problem_with_callback_artifact_context(
     append_parallel_execution_provenance(&mut executed, &parallel_execution)?;
     append_fdm_multilayer_observation_snapshot(plan, &mut executed)?;
 
+    if let Some(observer) = &activity {
+        observer.runner("publishing final artifacts");
+    }
     if let Err(e) = artifacts::write_artifacts_with_modal_identity(
         output_dir,
         problem,
@@ -6115,6 +6124,9 @@ fn run_planned_problem_with_callback_artifact_context(
         });
     }
 
+    if let Some(observer) = &activity {
+        observer.runner("finalizing stage callback");
+    }
     // Emit final update with finished flag
     let final_stats = executed.result.steps.last().cloned().unwrap_or(StepStats {
         step: 0,
@@ -6828,6 +6840,10 @@ fn run_planned_problem_with_live_preview_artifact_context(
             artifacts::build_field_context(problem, plan),
             artifact_pipeline::DEFAULT_ARTIFACT_PIPELINE_CAPACITY,
         )?;
+    let activity = artifact_pipeline.activity();
+    if let Some(observer) = &activity {
+        observer.runner("executing stage");
+    }
     let sender = artifact_pipeline.sender();
     let runtime_outputs = runtime_outputs_with_table_autosave(problem, plan);
     let artifact_writer = Some(sender.clone());
@@ -7157,6 +7173,9 @@ fn run_planned_problem_with_live_preview_artifact_context(
     append_parallel_execution_provenance(&mut executed, &parallel_execution)?;
     append_fdm_multilayer_observation_snapshot(plan, &mut executed)?;
 
+    if let Some(observer) = &activity {
+        observer.runner("publishing final artifacts");
+    }
     if let Err(e) = artifacts::write_artifacts(
         output_dir,
         problem,
@@ -7167,6 +7186,9 @@ fn run_planned_problem_with_live_preview_artifact_context(
         return Err(RunError {
             message: format!("Failed to write artifacts: {}", e),
         });
+    }
+    if let Some(observer) = &activity {
+        observer.runner("finalizing stage callback");
     }
     let final_stats = executed.result.steps.last().cloned().unwrap_or(StepStats {
         step: 0,
@@ -15702,13 +15724,22 @@ mod tests {
         ));
         let mut seen_updates = Vec::new();
 
-        let result =
+        let activity = crate::StageActivity::default();
+        let mut final_activity = None;
+        let result = activity.observe(|| {
             run_planned_problem_with_callback(&problem, &plan, 0.0, &output_dir, 1, |update| {
+                if update.finished {
+                    final_activity = Some(activity.description());
+                }
                 seen_updates.push((update.stats.step, update.finished));
                 StepAction::Continue
             })
-            .expect("frequency response validation runner should stream progress");
+        })
+        .expect("frequency response validation runner should stream progress");
 
+        let final_activity = final_activity.expect("terminal callback");
+        assert!(final_activity.contains("runner=[finalizing stage callback]"));
+        assert!(final_activity.contains("writer=[closed]"));
         assert_eq!(result.status, RunStatus::Completed);
         assert_eq!(seen_updates, vec![(1, false), (2, false), (2, true)]);
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");

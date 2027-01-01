@@ -71,13 +71,36 @@ the local backend uses its own store.
   If a login is already saved, choose **Forget saved host token** first.
   **Keep access** cancels the change. **Forget token** removes the saved
   login for every local instance using that profile. It leaves running
-  PCSS jobs and the token issued by MicroLab intact.
+  jobs and the token issued by MicroLab intact.
 - To replace the saved login, leave the option selected and sign in with
   the new token. If another window changed the profile, check the saved
   login before trying again.
 
-Open **MicroLab** to see your **Interactive sessions** and **Tasks**.
+Open **MicroLab** to see your **Interactive Sessions** and **Headless & Sweeps**.
 To connect directly to a FullMag server, use the separate **Remote backend** tile.
+
+### Check a long computation
+
+Choose **Inspect** on the workload and open **Diagnostics**. Refresh the
+diagnostics and compare two entries in **Standard Error**. A heartbeat
+repeats the last solver step. The `idle` value measures time since the
+last update, including time spent saving results.
+
+For scripted FEM relaxation with a recent engine image, the same line can
+show the current runner and writer operations.
+
+| Message | Meaning |
+|---|---|
+| `runner=[native Newton solve]` | The native solver call is active. |
+| `runner=[building equilibrium snapshot]` | FullMag is preparing the state for the next stage. |
+| `runner=[sending writer shutdown]` | FullMag is asking the writer to finish. A full queue can delay this request. |
+| `runner=[waiting for writer]` | Check the writer label for the operation still in progress. |
+| `writer=[closing stage autosave]` | The writer is finalizing the stage output. |
+| `runner=[publishing final artifacts]` | The runner is writing the final result files. |
+
+Older images may show only the last step. Check **Files → Check published
+files** for results available to sync. For a study with relaxation followed
+by frequency response, look for the second stage before reporting RF progress.
 
 ## Open a saved result
 
