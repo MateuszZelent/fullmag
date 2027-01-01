@@ -170,6 +170,8 @@ describe("ComputeEngineDialog", () => {
     expect(document.body.textContent).not.toContain("Disabled stage");
     expect(document.body.textContent).toContain("Personal MicroLab allocation");
     expect(document.body.textContent).not.toContain("Search projects");
+    expect(document.body.textContent).toContain("temporary working directory");
+    expect(document.body.textContent).not.toContain("project scratch");
     expect(button("Apply").disabled).toBe(false);
     expect(mockQueue).toHaveBeenCalledTimes(1);
     expect(createReservation).not.toHaveBeenCalled();
