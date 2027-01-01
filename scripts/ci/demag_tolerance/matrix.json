@@ -1,0 +1,67 @@
+{
+ "bundle_run": "",
+ "plans": {
+  "fast": {
+   "budget_s": 2400,
+   "case_timeout_s": 1200,
+   "cases": [
+    {
+     "name": "default_a2e-2",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "1,1.5,2,2.5,3,3.5,4,4.5,5,5.5,6"
+     }
+    },
+    {
+     "name": "default_a1e-3",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "1,1.5,2,2.5,3,3.5,4,4.5,5,5.5,6"
+     }
+    }
+   ]
+  },
+  "example": {
+   "budget_s": 3000,
+   "case_timeout_s": 2900,
+   "cases": [
+    {
+     "name": "default_a2e-2",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "3"
+     }
+    }
+   ]
+  },
+  "open": {
+   "budget_s": 3000,
+   "case_timeout_s": 1400,
+   "cases": [
+    {
+     "name": "h12",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "6"
+     }
+    },
+    {
+     "name": "h6",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "6",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "6"
+     }
+    }
+   ]
+  }
+ }
+}

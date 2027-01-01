@@ -1,10 +1,36 @@
 #include "core/demag_linear_solve_validation.hpp"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <iomanip>
 #include <sstream>
 
 namespace fullmag::fem {
+
+namespace {
+
+// Measurement branch only. One JSON line per certified or rejected solve.
+void trace_demag_linear_solve(const DemagLinearSolveResult &result, bool accepted)
+{
+    static std::FILE *file = [] {
+        const char *path = std::getenv("FULLMAG_MEASURE_DEMAG_TRACE");
+        return path != nullptr && *path != '\0' ? std::fopen(path, "a") : nullptr;
+    }();
+    if (file == nullptr) {
+        return;
+    }
+    const double residual = std::isfinite(result.relative_residual) ? result.relative_residual : -1.0;
+    std::fprintf(file,
+                 "{\"tangent\":%s,\"solver_kind\":\"%s\",\"accepted\":%s,\"iterations\":%d,"
+                 "\"relative_residual\":%.6e,\"relative_tolerance\":%.6e,\"max_iterations\":%u}\n",
+                 demag_trace_rf_tangent ? "true" : "false", std::string(result.solver_kind).c_str(),
+                 accepted ? "true" : "false", static_cast<int>(result.iterations), residual,
+                 result.relative_tolerance, static_cast<unsigned>(result.max_iterations));
+    std::fflush(file);
+}
+
+} // namespace
 
 bool validate_demag_linear_solve_result(
     const DemagLinearSolveResult &result,
@@ -37,9 +63,11 @@ bool validate_demag_linear_solve_result(
         absolute_residual_valid &&
         iterations_valid &&
         (relative_converged || absolute_converged)) {
+        trace_demag_linear_solve(result, true);
         return true;
     }
 
+    trace_demag_linear_solve(result, false);
     std::ostringstream message;
     message << std::setprecision(17)
             << "FEM demag linear solve rejected: solver_kind=" << result.solver_kind

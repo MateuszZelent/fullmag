@@ -7,6 +7,7 @@
  * unavailable-path errors. It does not own Context construction internals, MFEM runtime lifecycle, interaction physics, integrator stages, or transfer-audit policy.
  */
 
+#include "core/demag_linear_solve_validation.hpp"
 #include "gpu/cuda/reductions/object_average.hpp"
 #include "fullmag_fem.h"
 #include "fullmag_fem_mtj_eigen.h"
@@ -9016,14 +9017,17 @@ int fullmag_fem_backend_apply_demag_tangent_f64(
         delta_m_xyz + static_cast<std::size_t>(delta_m_len));
     std::vector<double> delta_h_demag;
     double delta_demag_energy = 0.0;
-    if (!fullmag::fem::compute_fresh_demag_field_for_magnetization(
+    fullmag::fem::demag_trace_rf_tangent = true;
+    const bool tangent_solved = fullmag::fem::compute_fresh_demag_field_for_magnetization(
             handle->context,
             delta_m,
             delta_h_demag,
             delta_demag_energy,
             true,
             nullptr,
-            handle->last_error)) {
+            handle->last_error);
+    fullmag::fem::demag_trace_rf_tangent = false;
+    if (!tangent_solved) {
         fullmag_fem_set_handle_error(handle, handle->last_error);
         return FULLMAG_FEM_ERR_INTERNAL;
     }

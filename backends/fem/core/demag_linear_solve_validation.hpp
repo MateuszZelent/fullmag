@@ -19,6 +19,9 @@ struct DemagLinearSolveResult {
     uint32_t max_iterations = 0;
 };
 
+// Measurement branch only: marks solves made by the RF demag tangent callback.
+inline thread_local bool demag_trace_rf_tangent = false;
+
 bool validate_demag_linear_solve_result(
     const DemagLinearSolveResult &result,
     std::string &error);

@@ -1,0 +1,88 @@
+name: Demag tolerance measurement (measurement branch only)
+
+on:
+  push:
+    branches: [codex/demag-rtol-measurement-20270102]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      bundle_run: ${{ steps.read.outputs.bundle_run }}
+      plans: ${{ steps.read.outputs.plans }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        run: |
+          echo "bundle_run=$(jq -r '.bundle_run // ""' scripts/ci/demag_tolerance/matrix.json)" >> "$GITHUB_OUTPUT"
+          echo "plans=$(jq -c '.plans | keys' scripts/ci/demag_tolerance/matrix.json)" >> "$GITHUB_OUTPUT"
+
+  bundle:
+    needs: plan
+    if: needs.plan.outputs.bundle_run == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      FULLMAG_STORAGE_PROFILE: linux-host
+    steps:
+      - uses: actions/checkout@v7
+      - id: contract
+        run: python3 scripts/ci/run_fem_positive_mass_contract.py --contract-profile demag-tolerance-bundle
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.contract.outputs.evidence_dir != ''
+        with:
+          name: demag-bundle
+          path: ${{ steps.contract.outputs.evidence_dir }}/**
+          retention-days: 14
+
+  measure:
+    needs: [plan, bundle]
+    if: always() && needs.plan.result == 'success' && (needs.bundle.result == 'success' || needs.bundle.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        plan: ${{ fromJSON(needs.plan.outputs.plans) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: demag-bundle
+          path: /tmp/evidence
+          run-id: ${{ needs.plan.outputs.bundle_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Measure
+        run: |
+          mkdir -p /tmp/bundle /tmp/out && tar -C /tmp/bundle -xzf /tmp/evidence/bundle.tar.gz
+          jq --arg p '${{ matrix.plan }}' '.plans[$p]' scripts/ci/demag_tolerance/matrix.json > /tmp/out/plan.json
+          docker build -q -t demag-measure scripts/ci/demag_tolerance
+          docker run --rm -v "$PWD:/workspace:ro" -v /tmp/bundle:/bundle:ro -v /tmp/out:/out \
+            -e LD_LIBRARY_PATH=/bundle/lib -e PYTHONPATH=/workspace/packages/fullmag-py/src \
+            -e PYTHONDONTWRITEBYTECODE=1 -e FULLMAG_REPO_ROOT=/workspace -e FULLMAG_PYTHON=/usr/bin/python3 \
+            -e FULLMAG_PROJECT_STORAGE_ROOT=/out/storage -e FULLMAG_STATE_ROOT=/out/state \
+            -e FULLMAG_MANAGED_FEM_DEVICE=cpu -e FULLMAG_FEM_REQUIRE_GPU=0 -e FULLMAG_FEM_REQUIRE_CEED=0 \
+            -e CUDA_VISIBLE_DEVICES= -e FULLMAG_CPU_THREADS=2 -e OMP_NUM_THREADS=2 \
+            -e FULLMAG_SOURCE_GIT_COMMIT=$GITHUB_SHA -e FULLMAG_SOURCE_WORKTREE_STATE=clean \
+            demag-measure bash -c 'mkdir -p /out/storage /out/state; ldd /bundle/bin/fullmag /bundle/lib/libfullmag_fem.so | grep "not found" && exit 9; python3 scripts/ci/demag_tolerance/run.py \
+              --cli /bundle/bin/fullmag --output /out/runs --report /out/report.json --cases /out/plan.json; \
+              code=$?; chmod -R a+rX /out; exit $code'
+      - name: Collect logs
+        if: always()
+        run: |
+          sudo chmod -R a+rX /tmp/out
+          cd /tmp/out && find runs -maxdepth 2 \( -name '*.log' -o -name 'receipt.json' -o -name 'study.py' \) -print0 \
+            | tar --null -czf logs.tar.gz -T - || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: demag-measure-${{ matrix.plan }}
+          path: |
+            /tmp/out/report.json
+            /tmp/out/plan.json
+            /tmp/out/logs.tar.gz
+          retention-days: 30

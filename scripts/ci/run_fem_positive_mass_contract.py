@@ -635,6 +635,49 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
 }
 
 
+# Measurement branch only: one cheap native check, then the real CPU CLI and its
+# linked libraries as a bundle for the parallel measurement jobs.
+CONTRACT_PROFILES["demag-tolerance-bundle"] = {
+    **CONTRACT_PROFILES["positive-mass"],
+    "slug": "fem-demag-tolerance-bundle",
+    "schema": "fullmag.ci.fem.demag_tolerance_bundle.v1",
+    "preflight_schema": "fullmag.ci.fem.demag_tolerance_bundle_preflight.v1",
+    "qualification_scope": "cpu_measurement_build_only",
+    "measurement_bundle": True,
+    "tests": [{
+        "name": "fem_mesh_space_preparation_contract",
+        "source_suffix": "backends/fem/tests/mesh_space_preparation_contract.cpp",
+        "marker": "PASS: fem_mesh_space_preparation_contract",
+        "compile_definitions": ["-DFULLMAG_HAS_MFEM_STACK=1"],
+    }],
+    "timeout": {**CONTRACT_PROFILES["positive-mass"]["timeout"], "native_build_test_seconds": 5400},
+}
+
+
+def _measurement_bundle_commands() -> list[str]:
+    return [
+        'export CUDA_VISIBLE_DEVICES="" FULLMAG_FEM_LIB_DIR="$FM_BUILD_DIR/backends/fem"',
+        'test -s "$FULLMAG_FEM_LIB_DIR/libfullmag_fem.so"',
+        'export CARGO_TARGET_DIR="$FM_BUILD_DIR/cargo-test" CARGO_HOME="$FM_TEMP_DIR/cargo-home"',
+        'export PATH="/root/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=stable CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never',
+        # Optimized callbacks, because they run inside every Krylov step.
+        'export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=2',
+        'cargo build --locked --no-default-features --features fem-gpu -j2 -p fullmag-cli --bin fullmag',
+        'bundle="$FM_TEMP_DIR/bundle"; mkdir -p "$bundle/lib" "$bundle/bin"',
+        'cp "$CARGO_TARGET_DIR/debug/fullmag" "$bundle/bin/"',
+        'cp -L "$FULLMAG_FEM_LIB_DIR"/libfullmag_fem.so* "$bundle/lib/"',
+        'ldd "$bundle/bin/fullmag" "$FULLMAG_FEM_LIB_DIR/libfullmag_fem.so" | tee "$FM_RUN_DIR/ldd.txt"',
+        '! grep -q "not found" "$FM_RUN_DIR/ldd.txt"',
+        "awk '$3 ~ \"^/opt/\" {print $3}' \"$FM_RUN_DIR/ldd.txt\" | sort -u | xargs -r cp -L -t \"$bundle/lib/\"",
+        # MKL loads its kernels with dlopen, so ldd does not list them.
+        'for lib in "$MKLROOT"/lib/libmkl_{core,def,avx2,avx512,gnu_thread,intel_lp64,sequential}.so*; do '
+        'test ! -e "$lib" || cp -L "$lib" "$bundle/lib/"; done',
+        '(cd "$bundle" && sha256sum bin/* lib/*) > "$FM_RUN_DIR/bundle-sha256.txt"',
+        'tar -C "$bundle" -czf "$FM_RUN_DIR/bundle.tar.gz" .',
+        'chmod 0644 "$FM_RUN_DIR"/bundle* "$FM_RUN_DIR/ldd.txt"',
+    ]
+
+
 def _contract_profile(profile_id: str) -> dict[str, Any]:
     try:
         return CONTRACT_PROFILES[profile_id]
@@ -671,6 +714,8 @@ def _native_rust_checks(profile: dict[str, Any]) -> list[str]:
 
 def _post_ctest_checks(profile: dict[str, Any]) -> list[str]:
     """Keep independent CLI evidence when an exact Rust case fails."""
+    if profile.get("measurement_bundle"):
+        return _measurement_bundle_commands()
     checks = _native_rust_checks(profile)
     if not checks:
         return []
@@ -1771,7 +1816,7 @@ def _execute_contract(args: Any) -> int:
             ("FULLMAG_FEM_REQUIRE_CEED", "0"),
             ("FULLMAG_FEM_WITH_SLEPC", slepc_enabled),
         ]
-        if profile.get("quadratic_fixtures"):
+        if profile.get("quadratic_fixtures") or profile.get("measurement_bundle"):
             source_path = run_dir / "cpu-source.json"
             _capture([
                 sys.executable, "-B", "scripts/capture_source_snapshot_identity.py",
