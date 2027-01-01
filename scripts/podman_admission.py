@@ -110,7 +110,7 @@ def _store(endpoint):
 
 def metadata_volume(binding, role, *, create):
     """Select the main checkout's coordinator even for an isolated graph."""
-    _require(binding.engine == "podman" and role in {"disk-budget", "disk-watch"}, "invalid storage role")
+    _require(binding.engine == "podman" and role in {"disk-budget", "disk-watch", "control-archive"}, "invalid storage role")
     socket = podman_socket(storage_dotenv(binding.main_checkout))
     pinned = _socket_identity(socket, podman=True)
     endpoint = "unix://" + str(socket)
