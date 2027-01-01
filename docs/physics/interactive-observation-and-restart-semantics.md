@@ -277,6 +277,9 @@ Keep the accepted timestep and the next proposal separately, both in seconds.
 For adaptive RK23 also keep the previous dimensionless error norm and its
 validity flag, the controller bounds and the rejection counter. See
 [the adaptive controller](0960-canonical-llg-time-domain-solver-and-qualification-contract.md).
+If a short remainder would violate the minimum step, RK23 can extend
+the proposed interval to the event within the configured bounds. Validate
+the accepted step against the interval actually sent to the solver.
 An output event can shorten the accepted step without changing the next
 proposal. Replacing the proposal with the measured step changes the trajectory.
 

@@ -197,11 +197,12 @@ impl CurrentLiveDisplaySelectionHandle {
                         );
                         // Parse into typed command to determine control classification
                         let typed = crate::command_bridge::classify_command(&command);
+                        let (lock, cvar) = &*worker.shared;
+                        let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                        // A callback clearing the signal must see the command when it locks the queue.
                         if let Some(ref typed_cmd) = typed {
                             worker.signals.request(typed_cmd);
                         }
-                        let (lock, cvar) = &*worker.shared;
-                        let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
                         state.queue.push_back(command);
                         cvar.notify_all();
                         if worker.grid_refresh_command_id.is_some() {

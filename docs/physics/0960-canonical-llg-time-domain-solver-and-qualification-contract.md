@@ -345,7 +345,8 @@ constraints and source state revision in the interrupted problem. Keep
 the other stage inputs. Check and plan the edit on a copy first. A rejected
 edit leaves the stage paused. Time-dependent inputs include field drives,
 antenna currents, spin-orbit torque envelopes, mask fields and Oersted
-fields. If the CPU holds the demagnetizing field between
+fields. These inputs require the live solver on resume. If the solver
+cannot be retained, reject the resume. If the CPU holds the demagnetizing field between
 updates, it computes a fresh field on resume. This restarts
 `demag_interval_s` at the resume time and can change the trajectory.
 The CLI warns on each such resume. This is a logical resume. To avoid

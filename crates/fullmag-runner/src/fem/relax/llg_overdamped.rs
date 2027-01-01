@@ -228,6 +228,12 @@ fn valid_accepted_fem_step_time(
 }
 
 #[cfg(feature = "fem-native")]
+fn checkpoint_step_limit(fixed: bool, proposal: f64, requested: f64) -> f64 {
+    // Adaptive scheduling may extend a proposal to avoid a subminimum tail.
+    if fixed { proposal } else { requested }
+}
+
+#[cfg(feature = "fem-native")]
 fn validate_accepted_fem_clock(
     start: f64,
     horizon: f64,
@@ -1165,7 +1171,8 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
                 });
             }
             validate_accepted_fem_clock(
-                plan.time_stage.start_time_s, until_seconds, dt, stats.time, stats.dt,
+                plan.time_stage.start_time_s, until_seconds,
+                checkpoint_step_limit(dt_is_fixed, dt, dt_step), stats.time, stats.dt,
                 time_event_schedule_s,
             )?;
         }
@@ -1780,6 +1787,22 @@ mod tests {
                 assert_eq!(actual.hot_loop_gather_scatter_bytes, 0);
                 assert_eq!(resumed.result.final_magnetization, baseline.result.final_magnetization);
                 assert_eq!(resumed.result.completion, baseline.result.completion);
+            }
+        }
+
+        #[test]
+        fn adaptive_checkpoint_accepts_an_extended_event_step() {
+            let events = [0.0, 1.75e-12, 4e-12];
+            let proposal = 1.5e-12;
+            let requested = crate::time_events::native_fem_physical_event_dt_with_terminal(
+                0.0, proposal, &events, &[], Some((1e-12, 2e-12)), None,
+            ).unwrap();
+            assert_eq!(requested, events[1]);
+            for fixed in [false, true] {
+                let limit = super::super::checkpoint_step_limit(fixed, proposal, requested);
+                assert_eq!(validate_accepted_fem_clock(
+                    0.0, events[2], limit, requested, requested, &events,
+                ).is_ok(), !fixed);
             }
         }
 
