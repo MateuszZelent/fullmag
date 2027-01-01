@@ -66,6 +66,53 @@ thickness. **Air** restricts the crossing neighbourhood to the airbox.
 Check the air count if you want to resolve a gap. A core selection
 can include both magnetic material and air.
 
+### Measure the cost of a smaller target
+
+Keep the solid geometry above. Edit the existing *Center* rule for
+the central crossing. If you use the Python example below, replace
+that rule so only one rule applies to this crossing.
+For this comparison, use a **Core** radius of 10 nm, a transition of
+10 nm and a body maximum of 5 nm. Use a centred 600 × 600 × 200 nm
+airbox with a 30 nm maximum. Start with a 2 nm target. Change only
+the target between builds. Record the generation and local measurements
+before moving to the next size.
+
+In an editable Fullmag script, use the saved object's ID in place of
+`sample`. Put this rule after creating the solid and before
+`study.build_mesh()`. Edit the same rule for each build.
+
+```python
+study.fem_geometry_order("linear")
+study.objects.mesh.by_id("sample").local_rule(
+    id="joints", name="crossing", hmax=2e-9, transition=10e-9,
+    target={"kind": "crossing", "hit_id": "L0:R1/L1:R1",
+            "state": "overlap", "radius": 10e-9},
+)
+```
+
+The following Fullmag builds used linear Tet4 geometry and Gmsh 4.15.2.
+Each row counts cells whose centroids lie inside the selected sphere.
+The median and 95th percentile describe the longest edge of each of
+those cells. The counts exclude the transition zone. The weak count includes
+invalid cells and cells with a tetrahedral mean ratio below 0.1.
+
+| Target | Cells in the core | Median | 95th percentile | Weak cells |
+|---|---:|---:|---:|---:|
+| 2 nm | 2,327 | 3.309 nm | 3.784 nm | 0 |
+| 1 nm | 18,455 | 1.657 nm | 1.880 nm | 4 |
+| 0.5 nm | 127,494 | 0.883 nm | 1.026 nm | 41 |
+
+The 0.5 nm build used HXT after a Delaunay attempt. All three builds
+reported zero invalid cells in the core. The sizing target guides the
+generator. Individual edges can exceed it. Check the weak cells and
+the quantity of physical interest before extending the rule to a layer.
+
+Doubling the radius to 20 nm multiplies the volume of the sphere by
+eight. The cell count also depends on the surrounding geometry and
+the size transition. If the build becomes expensive, check for a
+{doc}`second meshing attempt <build-lifecycle>`. Changing the radius
+starts a separate comparison series.
+
 ## Follow the actual edge of the joint
 
 After **Union**, use **Mesh → Edge** when the *line where the two rod
@@ -719,3 +766,5 @@ samples. Use the full P2 response for quantitative comparisons.
 | `packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py` | `curved_occ_entities` | Identify curved CAD entities across the final volumes. |
 | `apps/control-room/src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx` | `buildExecutionDeviceRows` | Author the coordinate map separately from the magnetic order. |
 | `packages/fullmag-py/tests/test_fem_geometry_order.py` | `class FemGeometryOrderTest` | Check the scene, script, cache key and ProblemIR for both magnetic orders. |
+| `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `measure_hits` | Local longest edges and weak cells in each selected zone |
+| `tests/fem_woodpile_validation/qualify.py` | `coupon_study` | Solid crossing comparison with a fixed radius and transition |

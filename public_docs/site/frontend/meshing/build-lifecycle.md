@@ -32,6 +32,26 @@ domain. Refining one crossing can change the mesh in neighbouring
 volumes. Review the scope before confirming a rebuild. Cancelling a
 build request leaves settings that were already saved in effect.
 
+## Follow a second meshing attempt
+
+If **Mesh Extraction** or **Quality Analysis** returns to **Gmsh Meshing**,
+choose **Open Mesh Jobs** and check the active build. A single build can
+try another 3D algorithm when a candidate mesh contains a degenerate
+tetrahedron. Extraction and quality checks run again for the new mesh.
+The elapsed time in a Gmsh activity message can restart at zero.
+
+Use **Observe current build** to follow the same request. A periodic
+activity message can repeat while the generator is busy. It gives no
+element count or estimate of time remaining. Before submitting another
+build, check the command status and the latest successful generation
+in **Mesh → Build History**.
+
+If memory use keeps increasing, use **Copy summary** to record the
+current build. To stop it, choose **Cancel build** when available and
+wait for confirmation. Review the saved sizes, the transition distance
+and the number of selected crossings before trying again. For a cost
+comparison, {doc}`test one crossing <woodpile>` with a fixed radius.
+
 ## Check a mesh supplied by the script
 
 When the viewport says **CAD preview**, **Points** samples the display
@@ -115,3 +135,5 @@ starting Compute. This check reuses the completed build.
 | `apps/control-room/src/modules/inspector/inspectors/mesh/MeshBuildHistorySpec.tsx` | `MeshBuildsInspectorSpecPanel` | Current vs. latest-successful mesh build history |
 | `apps/control-room/src/modules/inspector/panels/mesh-details/ObjectMeshSpecPanel.tsx` | `ObjectMeshInspectorSpecPanel` | Object mesh policy Apply and invalidation |
 | `apps/control-room/src/kernel/resources/meshPolicyResourceCache.ts` | `saveObjectPolicyWithReadback` | Confirmation after an interrupted save |
+| `crates/fullmag-api/src/live_geometry_mesh_build.rs` | `next_geometry_mesh_phase` | Return to generation on a meshing retry before publication |
+| `apps/control-room/src/modules/footer/MeshJobsPanel.tsx` | `MeshJobsPanelView` | Active build, observation, summary and cancellation controls |
