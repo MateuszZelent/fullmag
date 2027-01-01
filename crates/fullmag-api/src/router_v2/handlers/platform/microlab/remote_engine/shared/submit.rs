@@ -327,6 +327,7 @@ mod tests {
             binding_id: Uuid::new_v4(),
             client_instance_id: Uuid::new_v4(),
             session_id: "session".into(),
+            session_name: None,
             task_id: 17,
             lanes: vec!["fdm:double".into()],
             device: "cpu".into(),
@@ -351,13 +352,14 @@ async fn submit(
     }
     if binding.context_enabled {
         let mut context = json!({"client_instance_id":binding.client_instance_id,
-            "session_id":binding.session_id,"run_id":pending.input["run_id"],
+            "session_id":binding.session_id,"session_name":binding.session_name,"run_id":pending.input["run_id"],
             "stage_id":pending.input["step_id"]});
         if let Some(name) = pending.input["scene"]["scene"]["name"].as_str() {
             context["model_name"] = json!(name);
         }
-        super::super::super::queue::client_context::emit(
+        super::super::super::queue::client_context::emit_for_binding(
             client.sessions, client.handle, binding.task_id, "run_requested", context,
+            Some(binding.binding_id),
         ).await;
     }
     let path = format!("/{}/steps", binding.runner_id);

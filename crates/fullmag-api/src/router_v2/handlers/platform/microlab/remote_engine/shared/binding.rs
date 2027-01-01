@@ -16,6 +16,8 @@ struct Detach {
     #[serde(default)]
     context: Option<(u64, Uuid, String)>,
     #[serde(default)]
+    session_name: Option<String>,
+    #[serde(default)]
     context_enabled: bool,
 }
 
@@ -114,6 +116,7 @@ impl State {
                 binding_id: binding.binding_id,
                 request_id: Uuid::new_v4(),
                 context: Some((binding.task_id, binding.client_instance_id, binding.session_id)),
+                session_name: binding.session_name,
                 context_enabled: binding.context_enabled,
             });
         }
@@ -215,6 +218,7 @@ fn describe(
         client_instance_id: client_id,
         binding_id: Uuid::nil(),
         session_id: session.to_owned(),
+        session_name: None,
         task_id: value["task_id"]
             .as_u64()
             .filter(|id| *id > 0)
@@ -245,6 +249,7 @@ impl HybridEngineCoordinator {
         headers: &HeaderMap,
         session: String,
         mut policy: RemoteEnginePolicy,
+        session_name: Option<String>,
     ) -> Result<(), ApiError> {
         let _update = self.route_update.lock().await;
         let auth = if headers.contains_key(super::super::super::SESSION_HEADER) {
@@ -293,6 +298,7 @@ impl HybridEngineCoordinator {
             self.flush_pending(client, Some(rid)).await?;
             let value = client.json(&format!("/{rid}?limit=1"), None).await?;
             let mut binding = describe(&value, &policy, &session, client_id)?;
+            binding.session_name = session_name;
             // Readiness advertises the optional protocol separately from runner detail.
             let scope = &policy.pcss_defaults;
             let partition = json!(scope.partition);
@@ -330,9 +336,11 @@ impl HybridEngineCoordinator {
                 .filter(|id| !id.is_nil())
                 .ok_or_else(invalid_reply)?;
             if binding.context_enabled {
-                super::super::super::queue::client_context::emit(
+                super::super::super::queue::client_context::emit_for_binding(
                     client.sessions, client.handle, binding.task_id, "attached",
-                    json!({"client_instance_id":binding.client_instance_id,"session_id":binding.session_id}),
+                    json!({"client_instance_id":binding.client_instance_id,"session_id":binding.session_id,
+                        "session_name":binding.session_name}),
+                    Some(binding.binding_id),
                 ).await;
             }
             Some(binding)
@@ -396,9 +404,10 @@ impl HybridEngineCoordinator {
             }
             if item.context_enabled {
                 if let Some((task, instance, session)) = &item.context {
-                    super::super::super::queue::client_context::emit(
+                    super::super::super::queue::client_context::emit_for_binding(
                         client.sessions, client.handle, *task, "detached",
-                        json!({"client_instance_id":instance,"session_id":session}),
+                        json!({"client_instance_id":instance,"session_id":session,"session_name":item.session_name}),
+                        Some(item.binding_id),
                     ).await;
                 }
             }
@@ -461,6 +470,18 @@ impl HybridEngineCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detach_preserves_the_bound_session_name_and_identity() {
+        let mut state = State::default();
+        let binding = route(&mut state, 42, "session", Uuid::new_v4());
+        state.sessions.get_mut("session").unwrap().binding.as_mut().unwrap()
+            .session_name = Some("Visible session".into());
+        state.remove("session");
+        let pending = &state.pending[0];
+        assert_eq!(pending.binding_id, binding.binding_id);
+        assert_eq!(pending.session_name.as_deref(), Some("Visible session"));
+    }
 
     fn route(state: &mut State, owner: i64, session: &str, runner_id: Uuid) -> Binding {
         let policy = RemoteEnginePolicy {

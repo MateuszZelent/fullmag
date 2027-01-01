@@ -390,6 +390,7 @@ mod tests {
                 task_id: 17,
                 client_instance_id: Uuid::new_v4(),
                 session_id: "session-a".into(),
+                session_name: None,
                 lanes: vec!["fdm:double".into()],
                 device: "cpu".into(),
                 sif_sha256: "a".repeat(64),

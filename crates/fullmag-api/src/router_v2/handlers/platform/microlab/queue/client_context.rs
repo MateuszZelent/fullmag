@@ -199,6 +199,7 @@ pub(in super::super) fn payload(
     identity: &Identity,
     event: &str,
     context: serde_json::Value,
+    binding: Option<Uuid>,
 ) -> serde_json::Value {
     use sha2::{Digest, Sha256};
     let mut context = context;
@@ -219,7 +220,13 @@ pub(in super::super) fn payload(
         value["expected_slurm_job_id"] = json!(job);
     }
     // UUIDv8 derived from the complete event makes retries and recovery idempotent.
-    let digest = Sha256::digest(serde_json::to_vec(&value).unwrap_or_default());
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&value).unwrap_or_default());
+    if let Some(binding) = binding {
+        hash.update(b"\0shared-runner-binding:");
+        hash.update(binding.as_bytes());
+    }
+    let digest = hash.finalize();
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
@@ -235,6 +242,17 @@ pub(in super::super) async fn emit(
     event: &str,
     context: serde_json::Value,
 ) {
+    emit_for_binding(sessions, handle, task_id, event, context, None).await;
+}
+
+pub(in super::super) async fn emit_for_binding(
+    sessions: &MicroLabSessions,
+    handle: &str,
+    task_id: u64,
+    event: &str,
+    context: serde_json::Value,
+    binding: Option<Uuid>,
+) {
     // Telemetry must never delay or fail a computation indefinitely.
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         let mut headers = HeaderMap::new();
@@ -244,7 +262,7 @@ pub(in super::super) async fn emit(
         headers.insert(SESSION_HEADER, value);
         let transport = ReqwestQueueTransport;
         if let Some(id) = identity(sessions, &transport, &headers, task_id).await {
-            let body = payload(task_id, &id, event, context);
+            let body = payload(task_id, &id, event, context, binding);
             if valid(&body) {
                 if send(sessions, &transport, &headers, URL, &body, 1024)
                     .await
@@ -289,14 +307,38 @@ mod tests {
             slurm_job_id: Some("12".into()),
         };
         let context = json!({"client_instance_id":Uuid::new_v4(),"session_name":"Study"});
-        let first = payload(2, &id, "run_requested", context.clone());
+        let first = payload(2, &id, "run_requested", context.clone(), None);
         assert!(valid(&first));
-        assert_eq!(first, payload(2, &id, "run_requested", context));
+        assert_eq!(first, payload(2, &id, "run_requested", context, None));
         let mut bad = first.clone();
         bad["context"]["session_name"] = json!("x".repeat(101));
         assert!(!valid(&bad));
         bad = first;
         bad["context"]["extra"] = json!(true);
         assert!(!valid(&bad));
+    }
+
+    #[test]
+    fn shared_binding_events_are_stable_per_binding() {
+        let id = Identity {
+            attempt_id: "attempt".into(),
+            slurm_job_id: Some("12".into()),
+        };
+        let context = json!({"client_instance_id":Uuid::new_v4(),"session_id":"session"});
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let attached = payload(2, &id, "attached", context.clone(), Some(first));
+        assert_eq!(
+            attached,
+            payload(2, &id, "attached", context.clone(), Some(first))
+        );
+        assert_ne!(
+            attached["event_id"],
+            payload(2, &id, "attached", context.clone(), Some(second))["event_id"]
+        );
+        assert_ne!(
+            attached["event_id"],
+            payload(2, &id, "detached", context, Some(first))["event_id"]
+        );
     }
 }
