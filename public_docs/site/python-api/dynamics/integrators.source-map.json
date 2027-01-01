@@ -113,7 +113,7 @@
         "si_unit": "1",
         "validation": "Optional `FieldRefreshPolicy` instance",
         "meaning": "Demagnetization refresh cadence",
-        "backend_support": "FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative",
+        "backend_support": "FEM CPU; refused on the FEM GPU; planner and runtime capability checks remain authoritative for the other lanes",
         "problem_ir": "`dynamics.field_refresh`"
       }
     ]

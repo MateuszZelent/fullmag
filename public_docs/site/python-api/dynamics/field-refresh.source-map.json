@@ -53,7 +53,7 @@
         "si_unit": "\\mathrm{s}",
         "validation": "Positive finite when set",
         "meaning": "Demag refresh cadence",
-        "backend_support": "FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative",
+        "backend_support": "FEM CPU; refused on the FEM GPU; planner and runtime capability checks remain authoritative for the other lanes",
         "problem_ir": "`field_refresh.demag_interval_s`"
       },
       {
@@ -63,7 +63,7 @@
         "si_unit": "1",
         "validation": "Valid `FieldRefreshPolicy` instance",
         "meaning": "Attach refresh cadence to `fm.LLG` dynamics",
-        "backend_support": "FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative",
+        "backend_support": "FEM CPU; refused on the FEM GPU; planner and runtime capability checks remain authoritative for the other lanes",
         "problem_ir": "`dynamics.field_refresh`"
       }
     ]

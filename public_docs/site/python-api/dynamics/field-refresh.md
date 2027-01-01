@@ -12,7 +12,7 @@ owner: fullmag-public-docs
 (python-api-dynamics-field-refresh-problem-statement)=
 ## 1. Physical problem and overview
 
-`fm.FieldRefreshPolicy` controls how often the nonlocal demagnetizing field $\mathbf H_{\mathrm d}$ is recalculated. By default, `demag_interval_s=None` evaluates it at every Runge–Kutta stage. On a backend that supports interval-based refresh, a positive $\Delta t_{\mathrm{demag}}$ holds the last field until $t-t_{\mathrm{last}}\ge\Delta t_{\mathrm{demag}}$.
+`fm.FieldRefreshPolicy` controls how often the nonlocal demagnetizing field $\mathbf H_{\mathrm d}$ is recalculated. By default, `demag_interval_s=None` evaluates it at every Runge–Kutta stage. On a backend that supports interval-based refresh, a positive $\Delta t_{\mathrm{demag}}$ holds the last field until $t-t_{\mathrm{last}}\ge\Delta t_{\mathrm{demag}}$. The FEM GPU computes the field in every stage and refuses an interval.
 
 In stage-first scripts, attach this cadence via `study.solver(demag_interval_s=...)` or pass `field_refresh=fm.FieldRefreshPolicy(...)` to `study.stages.add_relax(...)`.
 
@@ -56,6 +56,7 @@ For a modal analysis, repeat the relaxation with `demag_interval_s=None`.
 
 - **Time-scale separation**: Holding $\mathbf{H}_{\mathrm{d}}$ frozen over $\Delta t_{\mathrm{demag}}$ is accurate only when $\Delta t_{\mathrm{demag}}$ is much smaller than the magnetostatic precession period $(\gamma_0 M_s)^{-1}$.
 - **First-order splitting error**: Freezing $\mathbf{H}_{\mathrm{d}}$ across intermediate Runge–Kutta stages reduces the formal temporal order of accuracy for dipolar-dominated modes to $\mathcal{O}(\Delta t_{\mathrm{demag}})$ whenever $\Delta t_{\mathrm{demag}} > \Delta t$.
+- **Energy gain at weak damping**: A held field can add energy to the magnet. This was measured on the FEM CPU without any drive, where the total energy must fall: a YIG bar of $384\times48\times32\ \mathrm{nm}$ with damping $10^{-3}$, all spins tilted by about 3 degrees, $50\ \mathrm{mT}$ along the bar, RK23 with `max_err=1e-6`. From 10 ps to 1 ns the energy changed by $-1.07\times10^{-21}\ \mathrm{J}$ with a refresh in every stage. With an interval of 0.5 ps it changed by $+1.64\times10^{-21}\ \mathrm{J}$, and with 2 ps by $+1.60\times10^{-20}\ \mathrm{J}$. `fm.demag_quality("balanced")` and `fm.demag_quality("fast")` set exactly these two intervals. Use `None`, the same as `fm.demag_quality("exact")`, for weakly damped dynamics.
 
 (python-api-dynamics-field-refresh-python-api)=
 ## 5. Python API and parameter contract
@@ -72,8 +73,8 @@ fm.FieldRefreshPolicy(
 
 | Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | `ProblemIR` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `FieldRefreshPolicy.demag_interval_s` | `float \| None` | `None` | $\mathrm{s}$ | Positive finite when set | Demag refresh cadence | FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative | `field_refresh.demag_interval_s` |
-| `LLG.field_refresh` | `FieldRefreshPolicy \| None` | `None` | $1$ | Valid `FieldRefreshPolicy` instance | Attach refresh cadence to `fm.LLG` dynamics (see {doc}`llg` for other `LLG` fields) | FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative | `dynamics.field_refresh` |
+| `FieldRefreshPolicy.demag_interval_s` | `float \| None` | `None` | $\mathrm{s}$ | Positive finite when set | Demag refresh cadence | FEM CPU; refused on the FEM GPU; planner and runtime capability checks remain authoritative for the other lanes | `field_refresh.demag_interval_s` |
+| `LLG.field_refresh` | `FieldRefreshPolicy \| None` | `None` | $1$ | Valid `FieldRefreshPolicy` instance | Attach refresh cadence to `fm.LLG` dynamics (see {doc}`llg` for other `LLG` fields) | FEM CPU; refused on the FEM GPU; planner and runtime capability checks remain authoritative for the other lanes | `dynamics.field_refresh` |
 
 ### Executable Python example
 
@@ -136,13 +137,13 @@ study.stages.add_run(until=0.1e-9, stage_id="pulse").autosave(
 
 - **Requested intent vs. resolved execution**: `FieldRefreshPolicy` serializes into `study.dynamics.field_refresh` (`requested intent`) and is validated against the selected backend lane during planning (`resolved execution`).
 - **Validation errors**: Non-positive or non-finite `demag_interval_s` values raise immediate `ValueError` validation errors in Python.
-- **Unsupported combinations**: When a backend or strict qualification mode requires full stage-wise demagnetization evaluation, non-null `demag_interval_s` is rejected as an unsupported combination by the planner.
+- **Unsupported combinations**: The FEM GPU refuses a non-null `demag_interval_s`, and therefore also `fm.demag_quality("balanced")` and `fm.demag_quality("fast")`. The planner reports the error for a requested GPU. When `auto` selects the GPU, the native backend reports it before the first step of that stage. Remove the interval or use `fm.demag_quality("exact")`.
 
 (python-api-dynamics-field-refresh-discrete-realization)=
 ## 8. Discrete realization and numerical operators
 
 - **Default (`demag_interval_s=None`)**: Full stage-wise demagnetization evaluation at every RK stage (`evaluate_rk_stage_rhs` on FEM CPU, `rk_demag_dispatch.cu` on FEM GPU, and FFT/Poisson demag on FDM).
-- **Interval-gated refresh**: Caches the most recent $\mathbf{H}_{\mathrm{d}}$ buffer until the accumulated step time reaches `demag_interval_s`.
+- **Interval-gated refresh (FEM CPU)**: Caches the most recent $\mathbf{H}_{\mathrm{d}}$ buffer until the accumulated step time reaches `demag_interval_s`.
 
 (python-api-dynamics-field-refresh-implementation-mapping)=
 ## 9. Backend and device implementation mapping
@@ -150,7 +151,7 @@ study.stages.add_run(until=0.1e-9, stage_id="pulse").autosave(
 | Solver | Device | Status | Notes |
 | --- | --- | --- | --- |
 | FEM | CPU | `documented` | Validated by planner and stage-refresh policy in `dynamics.py`. |
-| FEM | GPU | `documented` | Device RK demag dispatch (`rk_demag_dispatch.cu`) and final refresh (`rk_final_refresh.cu`). |
+| FEM | GPU | `documented` | Every stage computes the field: device RK demag dispatch (`rk_demag_dispatch.cu`) and final refresh (`rk_final_refresh.cu`). An interval is refused. |
 | FDM | CPU | `documented` | Reference FDM stage evaluation and refresh cadence. |
 | FDM | GPU | `documented` | CUDA FFT demagnetization evaluation. |
 
@@ -158,6 +159,7 @@ study.stages.add_run(until=0.1e-9, stage_id="pulse").autosave(
 ## 10. Validation and benchmark gates
 
 - Validated in `packages/fullmag-py/tests/test_llg_solver_contract.py` and `packages/fullmag-py/tests/test_problem_ir.py`.
+- Refusal on the FEM GPU: `fem_demag_interval_is_refused_on_a_requested_gpu_and_kept_elsewhere` in `crates/fullmag-plan/src/tests.rs` and `second_stage_with_demag_interval_stops_on_gpu_and_applies_on_cpu` in `crates/fullmag-runner/src/native_fem.rs`.
 
 (python-api-dynamics-field-refresh-limitations)=
 ## 11. Known limitations and operational constraints

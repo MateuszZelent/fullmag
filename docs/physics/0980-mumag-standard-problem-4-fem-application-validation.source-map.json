@@ -956,7 +956,7 @@
         "si_unit": "mixed",
         "validation": "LLG-overdamped only; must satisfy `FieldRefreshPolicy` validation",
         "meaning": "interaction refresh policy",
-        "backend_support": "FEM CPU/GPU LLG relaxation",
+        "backend_support": "FEM CPU LLG relaxation; the FEM GPU refuses a demag interval",
         "problem_ir": "`study.dynamics.field_refresh`"
       },
       {

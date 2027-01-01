@@ -93,7 +93,7 @@ fm.LLG(
 | `LLG.gamma` | `float` | `221100.0` | $\mathrm{m\,A^{-1}\,s^{-1}}$ | Positive finite | Gyromagnetic ratio | FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative | `dynamics.gyromagnetic_ratio` |
 | `LLG.fixed_timestep` | `float \| None` | `None` | $\mathrm{s}$ | Positive finite; mutually exclusive with `adaptive_timestep` | Fixed step size | FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative | `dynamics.fixed_timestep` |
 | `LLG.adaptive_timestep` | `AdaptiveTimestep \| None` | `None` | $1$ | Adaptive integrator (`rk23`, `rk45`, `coupled_imex_ark2`, or `auto`) required | Embedded RK or step-doubling error control | FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative | `dynamics.adaptive_timestep` |
-| `LLG.field_refresh` | `FieldRefreshPolicy \| None` | `None` | $1$ | Optional `FieldRefreshPolicy` instance | Demagnetization refresh cadence | FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative | `dynamics.field_refresh` |
+| `LLG.field_refresh` | `FieldRefreshPolicy \| None` | `None` | $1$ | Optional `FieldRefreshPolicy` instance | Demagnetization refresh cadence | FEM CPU; refused on the FEM GPU; planner and runtime capability checks remain authoritative for the other lanes | `dynamics.field_refresh` |
 
 ### Executable Python example
 

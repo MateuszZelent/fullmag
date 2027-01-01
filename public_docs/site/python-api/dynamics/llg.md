@@ -12,7 +12,7 @@ owner: fullmag-public-docs
 (python-api-dynamics-llg-problem-statement)=
 ## 1. Physical problem and overview
 
-`fm.LLG` configures the Landau–Lifshitz–Gilbert (LLG) equation for time evolution and overdamped relaxation. Set the gyromagnetic ratio, integrator and either a fixed or an adaptive time step. An optional field-refresh policy controls demagnetizing-field updates.
+`fm.LLG` configures the Landau–Lifshitz–Gilbert (LLG) equation for time evolution and overdamped relaxation. Set the gyromagnetic ratio, integrator and either a fixed or an adaptive time step. An optional field-refresh policy controls demagnetizing-field updates (not on the FEM GPU, see {doc}`field-refresh`).
 
 In stage-first scripts, the same dynamics settings are configured on the active study through `study.solver(integrator=..., gamma=..., fix_dt=..., adaptive_timestep=..., demag_interval_s=...)`.
 
@@ -98,7 +98,7 @@ study.solver(
 | `LLG.integrator` | `str` | `"auto"` | $1$ | Canonical supported integrator identifier (`heun`, `rk4`, `rk23`, `rk45`, `abm3`, `coupled_imex_ark2`, `auto`) or alias (`dp54`, `bs23`, `rk32`). | Canonical supported integrator identifier or `auto`; planner and runtime legality are validated explicitly. | FEM/FDM CPU/GPU; planner checks combinations | `study.dynamics.integrator` |
 | `LLG.fixed_timestep` | `float \| None` | `None` | $\mathrm{s}$ | Positive finite fixed step when supplied; mutually exclusive with `adaptive_timestep`. | Positive fixed step when supplied; mutually constrained with adaptive stepping. | FEM/FDM CPU/GPU; planner checks combinations | `study.dynamics.fixed_timestep` |
 | `LLG.adaptive_timestep` | `AdaptiveTimestep \| None` | `None` | $1$ | Optional adaptive-step contract; requires `rk23`, `rk45`, `coupled_imex_ark2`, or `auto`. | Optional adaptive-step contract. | FEM/FDM CPU/GPU; planner checks combinations | `study.dynamics.adaptive_timestep` |
-| `LLG.field_refresh` | `FieldRefreshPolicy \| None` | `None` | $1$ | Optional field-refresh policy. | Optional field-refresh policy. | FEM/FDM CPU/GPU; planner checks combinations | `study.dynamics.field_refresh` |
+| `LLG.field_refresh` | `FieldRefreshPolicy \| None` | `None` | $1$ | Optional field-refresh policy. | Optional field-refresh policy. | FEM CPU; refused on the FEM GPU; planner checks combinations | `study.dynamics.field_refresh` |
 
 ### Executable Python example
 

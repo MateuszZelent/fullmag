@@ -1275,6 +1275,27 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn fem_runtime_context_signature_keeps_the_demag_interval() {
+        let first = crate::dispatch::test_tiny_fem_plan();
+        let mut second = first.clone();
+        second.fixed_timestep = Some(1e-15);
+        assert_eq!(
+            super::normalize_fem_runtime_context_signature(&first),
+            super::normalize_fem_runtime_context_signature(&second)
+        );
+
+        // The native backend reads the interval once, when it is created.
+        second.field_refresh = Some(fullmag_ir::FieldRefreshPolicyIR {
+            demag_interval_s: Some(5e-13),
+        });
+        assert_ne!(
+            super::normalize_fem_runtime_context_signature(&first),
+            super::normalize_fem_runtime_context_signature(&second)
+        );
+    }
+
     #[test]
     fn interactive_cpu_direct_minimizer_has_no_physical_timestep_provenance() {
         let mut plan = make_soa_fdm_plan();
@@ -7571,7 +7592,10 @@ fn normalize_fem_runtime_context_signature(plan: &FemPlanIR) -> FemPlanIR {
     normalized.integrator = None;
     normalized.fixed_timestep = None;
     normalized.adaptive_timestep = None;
-    normalized.field_refresh = None;
+    // An empty policy means the same as no policy.
+    normalized.field_refresh = normalized
+        .field_refresh
+        .filter(|policy| policy.demag_interval_s.is_some());
     normalized.relaxation = None;
     normalized.time_stage = Default::default();
     normalized

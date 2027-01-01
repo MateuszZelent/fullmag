@@ -59,6 +59,20 @@ pub(super) fn native_fem_gpu_demag_mode(plan: &fullmag_ir::FemPlanIR) -> i32 {
     }
 }
 
+/// The device computes the demagnetizing field in every stage, so it cannot use an interval.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(super) fn refuse_gpu_demag_interval(
+    on_gpu: bool,
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<(), crate::types::RunError> {
+    if on_gpu && plan.has_demag_refresh_interval() {
+        return Err(crate::types::RunError {
+            message: fullmag_ir::FieldRefreshPolicyIR::FEM_GPU_INTERVAL_ERROR.to_string(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) fn resolved_native_fem_demag_solver_policy(
     plan: &fullmag_ir::FemPlanIR,

@@ -13770,7 +13770,7 @@ def solid(
 # "exact" = every step (no interval), "balanced" = moderate, "fast" = aggressive skip.
 _DEMAG_QUALITY_PROFILES: dict[str, float | None] = {
     "exact": None,          # refresh every RHS evaluation
-    "balanced": 5e-13,      # ~0.5 ps cadence — good default
+    "balanced": 5e-13,      # ~0.5 ps cadence
     "fast": 2e-12,          # ~2 ps cadence — aggressive, may lose accuracy
 }
 
@@ -13786,6 +13786,9 @@ def demag_quality(profile: str) -> None:
         * ``"exact"``    — recompute demag every RHS evaluation (no skip).
         * ``"balanced"`` — refresh every ~0.5 ps (``demag_interval_s = 5e-13``).
         * ``"fast"``     — refresh every ~2 ps (``demag_interval_s = 2e-12``).
+
+    The FEM GPU accepts only ``"exact"``. On the FEM CPU a held field can add
+    energy to a weakly damped magnet.
     """
     profile_lower = profile.lower()
     if profile_lower not in _DEMAG_QUALITY_PROFILES:

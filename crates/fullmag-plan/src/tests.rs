@@ -10877,6 +10877,97 @@ fn fem_gpu_thermal_noise_plans_fixed_heun_and_rejects_adaptive_rk45() {
     );
 }
 
+#[test]
+fn fem_demag_interval_is_refused_on_a_requested_gpu_and_kept_elsewhere() {
+    let refusal = fullmag_ir::FieldRefreshPolicyIR::FEM_GPU_INTERVAL_ERROR;
+    assert!(refusal.contains("demag_interval_s"));
+    let problem = |device: &str, launcher: Option<&str>, interval: Option<f64>| {
+        let mut ir = ProblemIR::bootstrap_example();
+        ir.backend_policy.requested_backend = BackendTarget::Fem;
+        ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+        attach_unit_fem_domain_mesh(&mut ir);
+        ir.energy_terms.push(fullmag_ir::EnergyTermIR::Demag {
+            realization: fullmag_ir::RequestedFemDemagIR::default(),
+        });
+        let metadata = &mut ir.problem_meta.runtime_metadata;
+        metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": device}),
+        );
+        if let Some(device) = launcher {
+            metadata.insert(
+                "runtime_device_override".into(),
+                serde_json::json!({"device": device, "source": "managed_launcher"}),
+            );
+        }
+        let StudyIR::TimeEvolution {
+            dynamics: fullmag_ir::DynamicsIR::Llg { field_refresh, .. },
+            ..
+        } = &mut ir.study
+        else {
+            panic!("FEM refresh test requires LLG time evolution");
+        };
+        *field_refresh = interval.map(|seconds| fullmag_ir::FieldRefreshPolicyIR {
+            demag_interval_s: Some(seconds),
+        });
+        ir
+    };
+    let refused = |ir: &ProblemIR| {
+        plan(ir).is_err_and(|error| error.reasons.iter().any(|reason| reason == refusal))
+    };
+
+    for (device, launcher, interval, expected) in [
+        ("cuda", None, None, false),
+        ("cuda", None, Some(5.0e-13), true),
+        ("gpu", None, Some(2.0e-12), true),
+        ("gpu", Some("cpu"), Some(5.0e-13), true),
+        ("auto", Some("gpu"), Some(5.0e-13), true),
+        ("auto", None, Some(5.0e-13), false),
+        ("cpu", None, Some(5.0e-13), false),
+    ] {
+        assert_eq!(
+            refused(&problem(device, launcher, interval)),
+            expected,
+            "device={device} launcher={launcher:?} interval={interval:?}"
+        );
+    }
+
+    // A stage override is checked in its own stage.
+    let mut stage = problem("cuda", None, Some(5.0e-13));
+    stage.study = StudyIR::Relaxation {
+        algorithm: fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped,
+        dynamics: stage.study.optional_dynamics().cloned(),
+        stop: fullmag_ir::RelaxStopIR {
+            torque_tolerance_apm: Some(1.0e-3),
+            energy_tolerance_j: None,
+            max_steps: Some(10),
+            max_relaxation_time_s: None,
+        },
+        sampling: stage.study.sampling().clone(),
+        mechanics: None,
+    };
+    assert!(refused(&stage));
+
+    // Without a demagnetizing field the interval has no effect on any device.
+    let without_demag = |device: &str| {
+        let mut ir = problem(device, None, Some(5.0e-13));
+        ir.energy_terms
+            .retain(|term| !matches!(term, fullmag_ir::EnergyTermIR::Demag { .. }));
+        ir
+    };
+    assert!(!refused(&without_demag("cuda")));
+
+    // The CPU applies the interval, so its plan keeps it.
+    let planned = plan(&without_demag("cpu")).expect("FEM CPU supports the interval");
+    let BackendPlanIR::Fem(fem) = planned.backend_plan else {
+        panic!("expected FEM plan");
+    };
+    assert_eq!(
+        fem.field_refresh.and_then(|policy| policy.demag_interval_s),
+        Some(5.0e-13)
+    );
+}
+
 fn select_fixed_step_abm3(ir: &mut ProblemIR) {
     let StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
         panic!("ABM3 test requires time evolution");

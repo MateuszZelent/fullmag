@@ -106,7 +106,7 @@
         "si_unit": "1",
         "validation": "Optional field-refresh policy.",
         "meaning": "Optional field-refresh policy.",
-        "backend_support": "FEM/FDM CPU/GPU; planner checks combinations",
+        "backend_support": "FEM CPU; refused on the FEM GPU; planner checks combinations",
         "problem_ir": "`study.dynamics.field_refresh`"
       }
     ]
