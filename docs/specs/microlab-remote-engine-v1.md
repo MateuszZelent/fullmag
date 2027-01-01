@@ -89,6 +89,12 @@ akcje i własne harmonogramy zapisu nie są obsługiwane. Niezgodny model
 ma zostać odrzucony przed rezerwacją. Fullmag nie uruchamia w zamian
 kilku kopii badania jednowęzłowego.
 
+W FEM wykonawca MPI przygotowuje siatkę z zapisanej sceny i jej plików
+źródłowych. Nie trzeba wcześniej generować lokalnego podglądu siatki.
+Trwająca budowa, nieaktualna wersja sceny i pozostałe błędy modelu nadal
+blokują Compute. Jeśli przy zgłoszeniu zmieni się trasa na lokalną lub
+bez MPI, obliczenia bez wymaganej siatki lokalnej nie wystartują.
+
 Po weryfikacji wyników Fullmag publikuje lokalne `results.zarr`. Tabela
 zawiera próbki w zadanym odstępie, a pole magnetyzacji tylko stan końcowy.
 Dla RK45 liczba przedziałów próbkowania nie określa liczby kroków solvera.

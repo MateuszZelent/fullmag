@@ -1,4 +1,4 @@
-import type { RemoteEnginePolicy, ReservedEngineLease } from "@/kernel/api/apiTypes";
+import type { ModelReadinessResource, RemoteEnginePolicy, ReservedEngineLease } from "@/kernel/api/apiTypes";
 import type { CommandContext, CommandResult } from "@/kernel/commands/commandTypes";
 import { matchesAllocation, mpiComputeSettingsProblem } from "@/kernel/layout/compute-engine/allocationRules";
 import { requestComputeEngineDialogOpen } from "@/kernel/layout/compute-engine/computeEngineDialogRequest";
@@ -7,7 +7,7 @@ import {
 } from "@/kernel/layout/compute-engine/computeEngineModel";
 import { microLabModule } from "@/kernel/remote/microLabModule";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
-import { isEngineRunActive, publishEngineRun, updateStoreEntry } from "@/kernel/resources/computeEngineStore";
+import { getStoreEntry, isEngineRunActive, publishEngineRun, updateStoreEntry } from "@/kernel/resources/computeEngineStore";
 import { getMicroLabSessionHandle } from "@/kernel/resources/useMicroLabSession";
 import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 
@@ -15,6 +15,7 @@ import { isRemoteBackend } from "./runtimeContext";
 
 interface StudyInput {
   sessionId?: string;
+  requireMpiMesh?: boolean;
   revision: number | null;
   scene: unknown;
   loadScene?: () => Promise<{ scene: unknown; revision: number | null }>;
@@ -28,6 +29,26 @@ export function canRouteStudy(context: Pick<CommandContext, "runtimeContext">): 
   const snapshot = context.runtimeContext?.getSnapshot();
   return microLabModule.getSnapshot() && !remoteBackends.getSnapshot().activeRemoteId &&
     (!snapshot || !isRemoteBackend(snapshot));
+}
+
+// The spatial MPI bridge materializes the FEM mesh from the committed
+// scene. Other readiness checks, including a missing FDM grid, still apply.
+export function mpiPreparesStudyMesh(
+  context: CommandContext, sessionId: string | undefined, readiness: ModelReadinessResource,
+): boolean {
+  const microLab = context.api?.microLab;
+  const api = microLab?.remoteEngine;
+  if (!api || !sessionId || !canRouteStudy(context) || readiness.blockers.length !== 1) return false;
+  const incomplete = (readiness.checks ?? []).filter(check => check.state !== "complete");
+  if (incomplete.length !== 1 || incomplete[0].id !== "discretization" ||
+      incomplete[0].target_resource !== "meshing/builds/current" ||
+      incomplete[0].reason !== readiness.blockers[0]) return false;
+  const { handle, state, loadError } = getStoreEntry(api).snapshot;
+  if (!state?.auth_preflight.signed_in || loadError || !handle || getMicroLabSessionHandle(microLab) !== handle ||
+      state.locked_sessions?.includes(sessionId)) return false;
+  const policy = state.session_policies?.[sessionId] ?? forSession(state.policy, sessionId);
+  return policy.default_target === "pcss_per_compute" && !!policy.pcss_defaults.cpu_mpi &&
+    !mpiComputeSettingsProblem(policy.pcss_defaults, "pcss_per_compute");
 }
 
 export function eligibleReservations(
@@ -53,7 +74,8 @@ export async function routeStudyCompute(
 ): Promise<CommandResult | null> {
   const microLab = context.api?.microLab;
   const api = microLab?.remoteEngine;
-  if (!api || !canRouteStudy(context)) return null;
+  const unavailable = () => settings("The CPU MPI route changed. Review Compute Engine or build the local mesh.");
+  if (!api || !canRouteStudy(context)) return input.requireMpiMesh ? unavailable() : null;
   const sessionId = input.sessionId || context.api?.getActiveSessionId?.() || "";
   const previous = launches.get(api) ?? new Map<string, Promise<CommandResult | null>>();
   const inflight = previous.get(sessionId);
@@ -80,6 +102,9 @@ export async function routeStudyCompute(
       const policy = state.session_policies?.[sessionId] ?? forSession(state.policy, sessionId);
       const allLocal = [policy.default_target, ...Object.values(policy.stage_kind_routes),
         ...Object.values(policy.stage_overrides)].every(t => t === "local");
+      if (input.requireMpiMesh && (!policy.pcss_defaults.cpu_mpi || policy.default_target !== "pcss_per_compute")) {
+        return unavailable();
+      }
       if (allLocal) return null;
       // Toolbar and shortcut contexts carry session status but omit the full
       // scene. Read it only on a potentially remote Compute, using that scope.
@@ -90,7 +115,7 @@ export async function routeStudyCompute(
       const stages = extractStudyDagStages(current.scene);
       const targets = studyTargets(policy, stages);
       if (!targets.length) return settings("Load the current study before computing on MicroLab.");
-      if (targets.every(target => target === "local")) return null;
+      if (targets.every(target => target === "local")) return input.requireMpiMesh ? unavailable() : null;
       const remoteTargets = new Set(targets.filter(target => target !== "local"));
       if (remoteTargets.has("pcss_runner") && remoteTargets.size !== 1) {
         return settings("A study using a shared runner must route all MicroLab stages through that runner.");
