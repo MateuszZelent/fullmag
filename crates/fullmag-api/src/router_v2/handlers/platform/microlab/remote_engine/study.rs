@@ -265,10 +265,33 @@ pub(super) fn export(
     policy: &RemoteEnginePolicy,
 ) -> Result<Vec<HybridStageRunInput>, ApiError> {
     let mut capture = shared::MeshCapture::default();
+    if policy.pcss_defaults.cpu_mpi.is_some() {
+        policy.require_study_mpi(EngineTarget::PcssPerCompute)?;
+        if !matches!(scene.study.requested_backend.as_str(), "fem" | "fdm")
+            || scene.study.requested_precision != "double"
+            || scene.study.requested_mode != "strict"
+        {
+            return Err(invalid("Select FEM or FDM with double precision and strict mode for CPU MPI."));
+        }
+        let steps = steps(scene, policy)?;
+        if steps.len() != 1 || steps[0].kind != "run" || steps[0].target != EngineTarget::PcssPerCompute {
+            return Err(invalid("CPU MPI currently requires one Run stage routed to PCSS Per Compute."));
+        }
+        if !mpi_study::valid_stage_id(&steps[0].id) {
+            return Err(invalid("The CPU MPI stage ID must contain only letters, digits, dots, underscores or hyphens."));
+        }
+    }
     segments(scene, policy)?
         .into_iter()
         .map(|(step, scene)| {
-            let (script_source, scene, mesh_bytes) = if step.target == EngineTarget::PcssRunner {
+            let mut mpi_scene = None;
+            let (script_source, scene, mesh_bytes) = if policy.pcss_defaults.cpu_mpi.is_some() {
+                let value = serde_json::to_value(&scene)
+                    .map_err(|_| invalid("Cannot freeze the study for CPU MPI."))?;
+                let (value, inputs) = shared::freeze_mpi_scene(mesh_root, value, &step.id)?;
+                mpi_scene = Some(mpi_study::Scene { value, inputs });
+                (String::new(), None, Vec::new())
+            } else if step.target == EngineTarget::PcssRunner {
                 let value = serde_json::to_value(&scene)
                     .map_err(|_| invalid("Cannot freeze the study for the shared runner."))?;
                 let (segment, bytes) = capture.freeze(mesh_root, value, &step.id)?;
@@ -292,6 +315,7 @@ pub(super) fn export(
             };
             Ok(HybridStageRunInput {
                 scene,
+                mpi_scene,
                 mesh_bytes,
                 stage_id: step.id,
                 label: step.label,

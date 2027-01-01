@@ -281,6 +281,7 @@ fn restore(reference: &SavedRunRef, fs_policy: &PoolFsPolicy) -> Option<HybridRu
             (text, digest)
         };
         resolved.push(ResolvedHybridStage {
+            mpi_scene: None,
             stage_index: index,
             stage_id: stage.stage_id.clone(),
             label: stage.label.clone(),

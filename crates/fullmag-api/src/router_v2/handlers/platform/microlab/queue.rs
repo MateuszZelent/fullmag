@@ -293,6 +293,8 @@ enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpu_mpi_model_v2_enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpu_mpi_study_enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cpu_mpi_open_requests: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         temporary_engine_protocol: Option<u32>,
@@ -1238,8 +1240,14 @@ async fn queue(
         2 * 1024 * 1024,
     )
     .await?;
-    let reply: Reply =
+    let mut reply: Reply =
         serde_json::from_slice(&data).map_err(|_| failure(StatusCode::BAD_GATEWAY))?;
+    if let Reply::Catalog { cpu_mpi_model_v2_enabled, cpu_mpi_study_enabled, .. } = &mut reply {
+        // This is a Fullmag capability, derived locally after the upstream catalog
+        // has been parsed. Never trust an upstream assertion of Study support.
+        *cpu_mpi_study_enabled = Some(*cpu_mpi_model_v2_enabled == Some(true)
+            && super::remote_engine::study_enabled());
+    }
     if !compatible(&command, &reply, &user.username) {
         return Err(failure(StatusCode::BAD_GATEWAY));
     }
