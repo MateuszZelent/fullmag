@@ -152,6 +152,9 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
         raise ValueError("CPU MPI requires a strict double precision CPU problem without custom runtime metadata")
     if r.cpu_threads is not None or r.parallel_execution != ParallelExecutionPolicy():
         raise ValueError("CPU MPI thread and worker settings must come from the reservation")
+    if engine == "fem":
+        from .microlab_mpi_fem import validate_fem_space
+        validate_fem_space(problem)
     metadata = problem.runtime_metadata
     if "mesh_workflow" in metadata:
         # A linear inherited mesh default may repeat the canonical FEM hints.
@@ -192,7 +195,9 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
                 or (engine == "fem" and metadata.get("study_universe") is not None)
                 or (magnet[0].get("initial_magnetization") or {}).get("preset_kind") != "uniform"
                 or ir["study"].get("dynamics", {}).get("integrator") == "rk45"
-                or fem_hint.get("mesh") is not None or magnet[0].get("mesh_recipe") is not None):
+                or fem_hint.get("mesh") is not None
+                or (engine == "fem" and set(fem_hint) != {"order", "hmax", "mesh"})
+                or magnet[0].get("mesh_recipe") is not None):
             return lower_spatial(problem, ir, engine, steps)
         g, reg, mat, mag = geom[0], region[0], material[0], magnet[0]
         universe = metadata.get("study_universe")

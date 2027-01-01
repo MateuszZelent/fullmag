@@ -7,6 +7,16 @@ from itertools import combinations
 import numpy as np
 
 
+def validate_fem_space(problem) -> None:
+    """Reject unsupported FE spaces before opening or generating mesh assets."""
+    hints = getattr(problem, "discretization", None)
+    fem = getattr(hints, "fem", None)
+    if (fem is None or fem.order != 1 or fem.magnetization_order not in (None, 1)
+            or fem.p2_formulation is not None or fem.geometry_order not in (None, "linear")
+            or fem.demag_solver_policy is not None or fem.gpu_bb_preconditioner is not None):
+        raise ValueError("CPU MPI requires P1 magnetization and straight-sided Tet4 geometry without custom FEM policies")
+
+
 def _mesh_arrays(mesh: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Read the straight-sided Tet4 subset of Fullmag's MeshIR."""
     if (mesh.get("quadratic_geometry") is not None or mesh.get("periodic_node_pairs")
@@ -88,6 +98,8 @@ def spatial_fem(problem, ir, *, demag: bool) -> tuple[dict, bytes]:
     geometry and object-region maps. Unmapped or discontinuous nodal states
     cannot be represented by this P1 wire format.
     """
+    validate_fem_space(problem)
+
     from fullmag.model import BackendTarget
     from fullmag.model.domain_frame import geometry_bounds
     from fullmag.model.problem import _object_transform_for_magnet_geometry
@@ -183,10 +195,14 @@ def spatial_fem(problem, ir, *, demag: bool) -> tuple[dict, bytes]:
         if spec.get("kind") == "sampled_field":
             raise ValueError("Sampled magnetization requires a proven mesh-node identity")
         bounds = geometry_bounds(authored.geometry)
-        sampled = prepare_initial_magnetization(
-            spec, xyz[nodes], object_transform=_object_transform_for_magnet_geometry(authored.geometry),
-            target_bounds=bounds if all(v is not None for v in bounds) else None,
-        )
+        if spec.get("kind") in {"random", "random_seeded"}:
+            from .microlab_mpi_spatial import _indexed_random
+            sampled = _indexed_random(spec.get("seed"), len(nodes))
+        else:
+            sampled = prepare_initial_magnetization(
+                spec, xyz[nodes], object_transform=_object_transform_for_magnet_geometry(authored.geometry),
+                target_bounds=bounds if all(v is not None for v in bounds) else None,
+            )
         if (sampled.shape != (len(nodes), 3) or not np.all(np.isfinite(sampled))
                 or np.any(np.abs(np.linalg.norm(sampled, axis=1) - 1) > 1e-10)):
             raise ValueError("Invalid sampled FEM magnetization")

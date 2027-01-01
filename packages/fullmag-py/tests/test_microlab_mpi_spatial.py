@@ -86,3 +86,63 @@ def test_model_transfer_is_bound_to_attempt_and_receipt():
         mpi._stage_model(lambda q: dict(q, expected_attempt_id="other"), identity, model)
     with pytest.raises((ValueError, MicroLabPoolError)):
         mpi._stage_model(lambda q: pytest.fail("No payload"), identity, dict(model))
+
+
+def test_legacy_random_uses_native_full_grid_indices_before_mask():
+    import numpy as np
+    from fullmag.init.magnetization import RandomMagnetization
+    from fullmag.meshing import realize_fdm_grid_asset
+
+    p = cylinder()
+    p = replace(p, magnets=[replace(p.magnets[0], m0=RandomMagnetization(42))])
+    model = mpi._lower(p, "fdm", 1)
+    records = np.frombuffer(model.payload, dtype="<f8").reshape(-1, 5)
+    asset = realize_fdm_grid_asset(p.magnets[0].geometry, p.discretization.fdm)
+    mask = asset.mask.ravel()
+    # Values from fullmag-plan's generate_random_unit_vectors(42, ...).
+    first = np.array([
+        [-0.5388560806407512, 0.8115016127098195, -0.22605144751991824],
+        [0.542419855183652, -0.8117275672010811, 0.21651572078803083],
+        [-0.6228055668684942, -0.5122809477359257, -0.5913386986020748],
+        [0.7189233003336365, 0.08669933413897421, -0.689661158611423],
+        [0.20043963166191903, -0.03320748480860692, -0.9791431034388796],
+    ])
+    for index in range(len(first)):
+        np.testing.assert_allclose(records[index, 2:], first[index] if mask[index] else 0, atol=1e-14)
+    assert np.array_equal(records[:, 1] > 0, mask)
+    assert mpi._lower(p, "fdm", 1).payload == model.payload
+
+
+def test_sampled_field_is_indexed_on_the_full_voxel_grid():
+    import numpy as np
+    from fullmag.init.magnetization import SampledMagnetization
+    from fullmag.meshing import realize_fdm_grid_asset
+
+    p = cylinder()
+    asset = realize_fdm_grid_asset(p.magnets[0].geometry, p.discretization.fdm)
+    values = [(1., 0., 0.) if i % 2 else (0., 1., 0.) for i in range(asset.mask.size)]
+    p = replace(p, magnets=[replace(p.magnets[0], m0=SampledMagnetization(values))])
+    model = mpi._lower(p, "fdm", 1)
+    records = np.frombuffer(model.payload, dtype="<f8").reshape(-1, 5)
+    mask = asset.mask.ravel()
+    np.testing.assert_array_equal(records[mask, 2:], np.asarray(values)[mask])
+    np.testing.assert_array_equal(records[~mask, 2:], 0)
+    bad = replace(p, magnets=[replace(p.magnets[0], m0=SampledMagnetization(values[:int(mask.sum())]))])
+    with pytest.raises(ValueError, match="sample points"):
+        mpi._lower(bad, "fdm", 1)
+
+
+def test_preset_random_remains_coordinate_based():
+    import numpy as np
+    from fullmag.init.preset_eval_v2 import evaluate_preset_texture_v2
+    from fullmag.meshing import realize_fdm_grid_asset
+    from fullmag.model.problem import _fdm_cell_centers_from_asset
+
+    p = cylinder()
+    p = replace(p, magnets=[replace(p.magnets[0], m0=fm.texture.random(42))])
+    asset = realize_fdm_grid_asset(p.magnets[0].geometry, p.discretization.fdm)
+    points = _fdm_cell_centers_from_asset(asset.to_ir("body"))
+    expected = evaluate_preset_texture_v2("random", {"seed": 42}, points).values
+    records = np.frombuffer(mpi._lower(p, "fdm", 1).payload, dtype="<f8").reshape(-1, 5)
+    mask = asset.mask.ravel()
+    np.testing.assert_allclose(records[mask, 2:], np.asarray(expected)[mask], atol=1e-14)

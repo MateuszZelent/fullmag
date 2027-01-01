@@ -184,3 +184,34 @@ def test_spatial_texture_uses_fullmag_sampler(monkeypatch):
     )
     np.testing.assert_allclose(vertices[:, 3:], expected, atol=1e-14)
     assert np.unique(vertices[:, 3:], axis=0).shape[0] > 1
+
+
+def test_direct_fem_materializer_rejects_p2_before_mesh_import(monkeypatch):
+    from dataclasses import replace
+    p = problem()
+    ir = p.to_ir(requested_backend=fm.BackendTarget.FEM, include_geometry_assets=False)
+    p = replace(p, discretization=fm.DiscretizationHints(
+        fem=fm.FEM(order=1, hmax=1e-9, magnetization_order=2)))
+    monkeypatch.setattr(type(p), "to_ir", lambda *_a, **_kw: pytest.fail("No mesh import"))
+    with pytest.raises(ValueError, match="P1 magnetization"):
+        spatial_fem(p, ir, demag=False)
+
+
+def test_legacy_random_uses_sorted_magnetic_nodes(monkeypatch):
+    from dataclasses import replace
+    from fullmag.init.magnetization import RandomMagnetization
+
+    p = problem(demag=True)
+    p = replace(p, magnets=[replace(p.magnets[0], m0=RandomMagnetization(42))])
+    ir = p.to_ir(requested_backend=fm.BackendTarget.FEM, include_geometry_assets=False)
+    mesh = grid_mesh(air=True)
+    assets = {"fem_domain_mesh_asset": {"mesh": mesh.to_ir("study_domain"),
+              "region_markers": [{"geometry_name": "body", "marker": 1}]}}
+    monkeypatch.setattr(type(p), "to_ir", lambda *_a, **_kw: {"geometry_assets": assets})
+    info, raw = spatial_fem(p, ir, demag=True)
+    vertices, cells = unpack(info, raw)
+    magnetic_nodes = np.unique(cells["v"][cells["ms"] > 0])
+    np.testing.assert_allclose(vertices[magnetic_nodes[0], 3:],
+        [-0.5388560806407512, 0.8115016127098195, -0.22605144751991824], atol=1e-14)
+    np.testing.assert_allclose(vertices[magnetic_nodes[1], 3:],
+        [0.542419855183652, -0.8117275672010811, 0.21651572078803083], atol=1e-14)

@@ -297,3 +297,36 @@ def test_solve_and_status_match_confirmed_one_rank_per_node(monkeypatch, engine,
         fm.microlab_cpu_mpi_solve_status(
             REQUEST, reservation=changed, confirmed_reservation=snapshot, solve_id=SOLVE, **OPTIONS)
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize("options", [
+    {"magnetization_order": 2},
+    {"magnetization_order": 2, "p2_formulation": "bernstein_lumped"},
+    {"geometry_order": "quadratic"},
+    {"geometry_order": "auto"},
+])
+def test_unsupported_fem_orders_rejected_before_ir_or_network(monkeypatch, options):
+    p = problem("fem")
+    p = replace(p, discretization=fm.DiscretizationHints(fem=fm.FEM(order=1, hmax=5e-9, **options)))
+    monkeypatch.setattr(type(p), "to_ir", lambda *_a, **_kw: pytest.fail("No mesh import or IR"))
+    monkeypatch.setattr(HttpTransport, "request", lambda *_a, **_kw: pytest.fail("No queue request"))
+    with pytest.raises(ValueError, match="P1 magnetization"):
+        fm.solve_microlab_cpu_mpi(REQUEST, reservation=WORKER, solve_id=SOLVE, problem=p,
+                                  engine="fem", steps=1, **OPTIONS)
+
+
+def test_manual_fem_airbox_uses_spatial_v2_for_a_box(monkeypatch):
+    from fullmag.live import microlab_mpi_fem
+    p = problem("fem")
+    p = replace(p, runtime_metadata={"study_universe": {
+        "mode": "manual", "size": [80e-9, 40e-9, 20e-9],
+        "center": [0., 0., 0.], "padding": [0., 0., 0.],
+    }})
+    calls = []
+    def materialize(problem, ir, *, demag):
+        calls.append((problem, demag))
+        return dict(cells=[0, 0, 0], spacing_m=[0., 0., 0.], nvertices=4, ntets=1), b"mesh"
+    monkeypatch.setattr(microlab_mpi_fem, "spatial_fem", materialize)
+    model = _lower(p, "fem", 1)
+    assert model["schema"] == "fullmag.cpu_mpi.model.v2"
+    assert model["demag"] and calls == [(p, True)]

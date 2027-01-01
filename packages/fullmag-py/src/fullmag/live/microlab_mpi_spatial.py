@@ -113,9 +113,28 @@ def _materials(problem, ir):
     return materials
 
 
+def _indexed_random(seed, count):
+    """Match fullmag-plan's generate_random_unit_vectors for legacy random IR."""
+    import numpy as np
+    from fullmag.init.preset_eval_v2 import _splitmix64, _unit_from_u64
+
+    if type(seed) is not int or not 0 < seed < (1 << 64):
+        raise ValueError("Legacy random magnetization requires a positive u64 seed.")
+    values = np.empty((count, 3), dtype=np.float64)
+    for index in range(count):
+        state = _splitmix64((seed + index) & ((1 << 64) - 1))
+        phi_hash = _splitmix64(state)
+        cos_hash = _splitmix64(phi_hash)
+        phi = _unit_from_u64(phi_hash) * math.tau
+        cos_theta = _unit_from_u64(cos_hash) * 2.0 - 1.0
+        sin_theta = math.sqrt(max(0.0, 1.0 - cos_theta * cos_theta))
+        values[index] = (sin_theta * math.cos(phi), sin_theta * math.sin(phi), cos_theta)
+    return values
+
+
 def _spatial_fdm(problem, ir, materials):
     import numpy as np
-    from fullmag.meshing.voxelization import _contains
+    from fullmag.meshing import realize_fdm_grid_asset
     from fullmag.model.domain_frame import geometry_bounds
     from fullmag.model.problem import _object_transform_for_magnet_geometry
     from fullmag.runtime.initial_state import prepare_initial_magnetization
@@ -134,32 +153,58 @@ def _spatial_fdm(problem, ir, materials):
     cells = [round(x) for x in ratios]
     if not all(1 <= n <= 512 for n in cells) or math.prod(cells) > 1048576:
         raise ValueError("Spatial FDM grid exceeds the MPI worker limits.")
-    axes = [c + (np.arange(n) + .5 - n/2) * h for c,n,h in zip(center,cells,spacing,strict=True)]
-    zz, yy, xx = np.meshgrid(*axes[::-1], indexing="ij", copy=False)
-    records = np.zeros((*xx.shape, 5), dtype="<f8")
+    # Resolve each body's canonical voxel asset, including its complete grid
+    # and mask. All assets must fit the shared Cartesian lattice exactly.
+    if frame["effective_source"] == "object_union_bounds":
+        origin = np.asarray(frame["object_bounds_min"], dtype=np.float64)
+    else:
+        origin = np.asarray(center, dtype=np.float64) - np.asarray(cells) * np.asarray(spacing) * .5
+    records = np.zeros((*cells[::-1], 5), dtype="<f8")
     source = {m.name:m for m in problem.magnets}
     for mag in ir["magnets"]:
         obj = source[mag["name"]]
         geom = obj.geometry
         if mag.get("mesh_recipe") is not None:
             raise ValueError("FEM meshing policy on an FDM magnet.")
-        mask = _contains(geom, xx, yy, zz)
-        if not mask.any() or np.any(records[...,1][mask]):
+        asset = realize_fdm_grid_asset(
+            geom, problem.discretization.fdm,
+            study_universe=problem.runtime_metadata.get("study_universe"),
+        )
+        offsets = (np.asarray(asset.origin) - origin) / np.asarray(spacing)
+        if not np.all(np.isfinite(offsets)) or np.any(np.abs(offsets - np.rint(offsets)) > 1e-8):
+            raise ValueError("FDM body grids must align to the shared Cartesian lattice.")
+        offsets = np.rint(offsets).astype(int)
+        dimensions = np.asarray(asset.shape[::-1])
+        if np.any(offsets < 0) or np.any(offsets + dimensions > cells):
+            raise ValueError("FDM body grid lies outside the shared Cartesian lattice.")
+        slices = tuple(slice(int(lo), int(lo + size)) for lo, size in zip(offsets, dimensions, strict=True))[::-1]
+        local = records[slices]
+        mask = asset.mask
+        if not mask.any() or np.any(local[..., 1][mask]):
             raise ValueError("An FDM magnet is empty or overlaps another magnet.")
         values = materials[mag["material"]]
-        records[...,0][mask] = values["exchange_stiffness"]
-        records[...,1][mask] = values["saturation_magnetisation"]
-        xyz = np.column_stack((xx[mask], yy[mask], zz[mask]))
         spec = mag["initial_magnetization"]
-        if not spec or spec.get("kind") not in {"uniform","preset_texture","random_seeded","sampled_field"}:
+        if not spec or spec.get("kind") not in {"uniform","preset_texture","random","random_seeded","sampled_field"}:
             raise ValueError("Unsupported initial magnetization in CPU MPI.")
-        spins = prepare_initial_magnetization(
-            spec, xyz, object_transform=_object_transform_for_magnet_geometry(geom),
-            target_bounds=geometry_bounds(geom),
-        )
-        if spins.shape != xyz.shape or not np.all(np.abs(np.linalg.norm(spins, axis=1)-1) <= 1e-10):
+        if spec["kind"] in {"random", "random_seeded"}:
+            sampled = _indexed_random(spec.get("seed"), mask.size)
+        else:
+            axes = [o + (np.arange(n, dtype=np.float64) + .5) * h
+                    for o, n, h in zip(asset.origin, dimensions, spacing, strict=True)]
+            zz, yy, xx = np.meshgrid(*axes[::-1], indexing="ij", copy=False)
+            points = np.column_stack((xx.ravel(), yy.ravel(), zz.ravel()))
+            sampled = prepare_initial_magnetization(
+                spec, points, object_transform=_object_transform_for_magnet_geometry(geom),
+                target_bounds=geometry_bounds(geom),
+            )
+        if sampled.shape != (mask.size, 3):
+            raise ValueError("Invalid FDM magnetization sample shape.")
+        spins = sampled[mask.ravel()]
+        if not np.all(np.isfinite(spins)) or not np.all(np.abs(np.linalg.norm(spins, axis=1)-1) <= 1e-10):
             raise ValueError("Expected a unit magnetization vector for every magnetic cell.")
-        records[...,2:][mask] = spins
+        local[...,0][mask] = values["exchange_stiffness"]
+        local[...,1][mask] = values["saturation_magnetisation"]
+        local[...,2:][mask] = spins
     return dict(cells=cells, spacing_m=spacing, nvertices=0, ntets=0), records.tobytes()
 
 
