@@ -127,7 +127,7 @@ import {
 } from "../resources/useActiveLaneCapabilities";
 
 import { resolveArtifactAssessment } from "@/shared/domain/mesh/artifactAssessment";
-import { routeStudyCompute } from "./computeEngineRun";
+import { mpiPreparesStudyMesh, routeStudyCompute } from "./computeEngineRun";
 import { commandQueueNeedsRefresh, isActiveRuntimeCommandStatus } from "./runtimeCommandStatus";
 import { isStudyComputeKind as isStudyCompute } from "../commands/studyComputeObservations";
 
@@ -628,6 +628,8 @@ function runtimeReadinessDisabledReason(
     if (displayedSceneRevision !== null && displayedSceneRevision !== sceneRevision) {
       return "The displayed Study changed. Wait for the current scene to refresh.";
     }
+    if (!readiness.ready_to_run && kind === "solve" &&
+        mpiPreparesStudyMesh(context, status.session?.session_id, readiness)) return null;
     return readiness.ready_to_run
       ? null
       : readiness.blockers[0] ??
@@ -715,11 +717,16 @@ function isMeshBuildRunning(context: CommandContext): boolean {
     MESHING_BUILDS_CURRENT_PATH,
   );
   const activeBuildRecord = asRecord(activeBuild);
+  const phases = activeMeshBuildPhases(activeBuildRecord?.mesh_pipeline_status);
+  // A failed build leaves unstarted downstream steps marked pending.
+  // Keep explicit activity (including a retry) authoritative.
+  const failed = activeBuildRecord?.active_build === null &&
+    phases.some(phase => phase.status.toLowerCase() === "failed");
   const buildStatus =
     asString(activeBuildRecord?.status) ??
     resolveMeshBuildStatusLabel(
       asRecord(activeBuildRecord?.active_build),
-      activeMeshBuildPhases(activeBuildRecord?.mesh_pipeline_status),
+      failed ? phases.filter(phase => phase.status.toLowerCase() !== "pending") : phases,
     );
   return meshPipelineStatusIsActive(buildStatus);
 }
@@ -2775,7 +2782,13 @@ function runtimeCommand(
       );
       if (id === "study.run" && kind === "solve") {
         const scene = resourceData<SceneResource>(context, MODEL_SCENE_PATH);
+        const readiness = resourceData<ModelReadinessResource>(context, MODEL_READINESS_PATH);
+        if (readiness?.ready_to_run === false) {
+          const reason = runtimeReadinessDisabledReason(context, kind);
+          if (reason) return { status: "failed", message: reason };
+        }
         const routed = await routeStudyCompute(context, {
+          requireMpiMesh: readiness?.ready_to_run === false,
           sessionId: status?.session?.session_id,
           revision: sceneBaseRevision(scene) ?? numericRevision(status?.resources.scene_revision),
           scene,

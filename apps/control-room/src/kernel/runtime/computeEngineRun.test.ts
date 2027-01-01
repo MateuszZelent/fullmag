@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { MODEL_SCENE_PATH } from "@/kernel/api/apiPaths";
+import { MESHING_BUILDS_CURRENT_PATH, MODEL_READINESS_PATH, MODEL_SCENE_PATH, SIMULATION_SOLVER_STATUS_PATH } from "@/kernel/api/apiPaths";
 import { findShortcutCommand } from "@/kernel/commands/commandShortcuts";
 import type { CommandContext } from "@/kernel/commands/commandTypes";
 import { createDefaultRemoteEnginePolicy, setStudyRouting } from "@/kernel/layout/compute-engine/computeEngineModel";
+import { updateStoreEntry } from "@/kernel/resources/computeEngineStore";
 import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
 
 import { eligibleReservations, routeStudyCompute } from "./computeEngineRun";
@@ -150,6 +151,70 @@ describe("Compute Engine command dispatch", () => {
       message: expect.stringContaining("10 CPU cores and 24 GB RAM"),
     });
     expect(createRun).not.toHaveBeenCalled();
+  });
+
+  it("does not inherit a concurrent local decision when MPI must prepare the mesh", async () => {
+    const { context, state, local, createRun } = fixture();
+    state.mockResolvedValueOnce({ policy: local, auth_preflight: { signed_in: true }, reservations: [], runs: [] });
+    const [normal, mpi] = await Promise.all([
+      routeStudyCompute(context, input),
+      routeStudyCompute(context, { ...input, requireMpiMesh: true }),
+    ]);
+    expect(normal).toBeNull();
+    expect(mpi).toMatchObject({ status: "failed" });
+    expect(state).toHaveBeenCalledOnce();
+    expect(createRun).not.toHaveBeenCalled();
+  });
+
+  it("lets only authenticated CPU MPI prepare the missing FEM mesh and rechecks the route", async () => {
+    const { context, createRun, state, policy, submit, local } = fixture();
+    const command = STUDY_RUNTIME_COMMANDS.find((c) => c.id === "study.run")!;
+    const mpi = { ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: undefined,
+      partition: "standard" as const, requested_device: "cpu" as const, num_cpus: 6, memory_gb: 24,
+      cpu_mpi: { mode: "pcss_per_compute" as const, nodes: 5, ranks_per_node: 1, fabric: "infiniband_required" as const } } };
+    const reason = "Build a current shared-domain mesh before running.";
+    const check = { id: "discretization", state: "blocked", target_resource: "meshing/builds/current", reason };
+    const readiness = { scene_revision: 12, ready_to_run: false, blockers: [reason], checks: [check] };
+    const pipeline = [{ id: "size", status: "failed" }, { id: "mesh", status: "pending" }];
+    const scope = { ...context, resourceData: {
+      ...context.resourceData,
+      [MESHING_BUILDS_CURRENT_PATH]: { active_build: null, mesh_pipeline_status: pipeline },
+      [SIMULATION_SOLVER_STATUS_PATH]: { runtime_state: "idle" },
+      [MODEL_READINESS_PATH]: readiness,
+      [MODEL_SCENE_PATH]: { revision: 12, study: { stages: [{ kind: "run", stage_id: "t1" }] } },
+    } };
+    expect(command.disabledReason?.(scope)).toBe(reason);
+    const remote = { policy: mpi, auth_preflight: { signed_in: true }, reservations: [], runs: [] };
+    const selectMpi = async () => {
+      state.mockResolvedValueOnce(remote);
+      updateStoreEntry(context.api!.microLab.remoteEngine, { handle: "handle", state: await state() });
+    };
+    await selectMpi();
+    expect(command.disabledReason?.(scope)).toBeNull();
+    pipeline[0].status = "running";
+    expect(command.disabledReason?.(scope)).toBe("A mesh build is still running.");
+    pipeline[0].status = "failed";
+    auth.handle = "other";
+    expect(command.disabledReason?.(scope)).toBe(reason);
+    auth.handle = "handle";
+    check.target_resource = "model/study";
+    expect(command.disabledReason?.(scope)).toBe(reason);
+    check.target_resource = "meshing/builds/current";
+    readiness.blockers.push("Missing material");
+    expect(command.isEnabled?.(scope)).toBe(false);
+    readiness.blockers.pop();
+    await selectMpi();
+    state.mockResolvedValueOnce({ ...remote, policy: local });
+    expect(await command.run(scope)).toMatchObject({ status: "failed" });
+    await selectMpi();
+    state.mockResolvedValueOnce({ ...remote, policy });
+    expect(await command.run(scope)).toMatchObject({ status: "failed" });
+    expect(createRun).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    await selectMpi();
+    state.mockResolvedValueOnce(remote);
+    expect(await command.run(scope)).toMatchObject({ status: "completed" });
+    expect(createRun).toHaveBeenCalledOnce();
   });
 
   it("submits a six-CPU-per-node MPI study through current_study", async () => {
