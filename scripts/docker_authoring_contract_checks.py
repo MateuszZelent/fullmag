@@ -1244,6 +1244,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
                 ('-p', 'fullmag-plan', '--test', 'sweep_dag_lowering'),
                 ('-p', 'fullmag-plan', '--lib', 'frequency_response_provenance_tests::'),
                 ('-p', 'fullmag-runner', '--lib', 'fem::eigen_equilibrium_contract::producer_provenance_tests::'),
+                ('-p', 'fullmag-runner', '--lib', 'frequency_response::tests::frequency_response_manifest_'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'microlab::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'accepted_relax_equilibrium::'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', 'recovered_modal_publication::tests::'),
