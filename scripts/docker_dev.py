@@ -3263,6 +3263,31 @@ def _parser() -> argparse.ArgumentParser:
         "--source-root", type=Path,
         help="registered checkout/worktree mounted by the running services",
     )
+    mcp_check_parser = subparsers.add_parser(
+        "mcp-check",
+        help=(
+            "run one closed MCP verification case (P00-P20) inside the selected "
+            "Compose group with technical reports stored only in Docker volumes"
+        ),
+    )
+    mcp_check_parser.add_argument(
+        "--source-root", type=Path, required=True,
+        help="registered checkout/worktree owned by this Compose group",
+    )
+    mcp_check_parser.add_argument(
+        "--case", required=True,
+        help="closed MCP verification case identifier (P00-P20)",
+    )
+    mcp_check_parser.add_argument(
+        "--expected-project", default=None,
+        help="optional explicit Compose project pin to reject foreign groups",
+    )
+    mcp_check_parser.add_argument(
+        "--lifecycle-mode",
+        choices=("auto", "pre-api", "quiescent-running", "offline"),
+        default="auto",
+        help="controlled backend lifecycle mode (never autonomously starts or restarts services)",
+    )
     recreate_parser = subparsers.add_parser(
         "recreate",
         help="recreate the named development run while retaining its state and session store",
@@ -3580,6 +3605,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # The Python live-client models derive from the OpenAPI document just written.
                 write_python_api_models(select_checkout(repo_root, args.source_root).resolve(strict=True))
             return status
+        elif args.action == "mcp-check":
+            from docker_volume_dev import mcp_check
+            return mcp_check(args)
         else:
             raise _fail(f"unsupported action: {args.action}")
         return 0

@@ -10785,3 +10785,9 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
             completion_gate=(lambda: _saved_authoring_complete(control, operation,
                 ids["backend"], prestart_checkpoint[0], state, prestart_checkpoint[1]))
                 if prestart_checkpoint else None)
+
+
+def mcp_check(args):
+    """Run one closed MCP verification case (P00-P20) in the selected DEV group."""
+    from docker_mcp_checks import run_mcp_check
+    return run_mcp_check(args)

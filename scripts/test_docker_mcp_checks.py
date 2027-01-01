@@ -1,0 +1,795 @@
+"""Contract and unit tests for managed Docker DEV MCP verification (P00-P20)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from docker_build_control import BuildControlError
+import docker_mcp_checks as mcp_checks
+
+
+def _completed_guest(returncode: int, stdout: bytes, stderr: bytes, command: tuple[str, ...]):
+    nonce = command[command.index("qa") + 1]
+    marker = f"\nFULLMAG_QA_EXIT={nonce}:{returncode}\n".encode("utf-8")
+    return subprocess.CompletedProcess(command, returncode, stdout, stderr + marker)
+
+
+def _sample_identity(
+    project: str = "fullmag-worktree-fullmag-mcp-observer-ad9570eec15b0730",
+    worktree_id: str = "fullmag-mcp-observer-ad9570eec15b0730",
+    source_root: str = "/home/mateuszz/git/worktrees/fullmag-mcp-observer",
+) -> dict[str, str]:
+    return {
+        "project_name": project,
+        "network_name": project + "_fullmag",
+        "project_id": "fullmag-491239141f66e58a",
+        "worktree_id": worktree_id,
+        "checkout_kind": "worktree",
+        "source_root": source_root,
+        "registered_name": worktree_id,
+    }
+
+
+def _sample_backend_document(
+    identity: dict[str, str],
+    *,
+    running: bool = True,
+    status: str = "running",
+    exit_code: int = 0,
+    health: str = "healthy",
+    paused: bool = False,
+    restarting: bool = False,
+    dead: bool = False,
+    oom_killed: bool = False,
+    control_volume: str = "fullmag-build-control-test",
+    source_mount: str | None = None,
+    source_env: str | None = None,
+    label_overrides: dict[str, str] | None = None,
+) -> dict:
+    labels = {
+        "com.docker.compose.project": identity["project_name"],
+        "com.docker.compose.service": "backend",
+        "org.fullmag.compose.project": identity["project_name"],
+        "org.fullmag.source.project-id": identity["project_id"],
+        "org.fullmag.source.worktree-id": identity["worktree_id"],
+        "org.fullmag.source.checkout-kind": identity["checkout_kind"],
+    }
+    if label_overrides:
+        labels.update(label_overrides)
+    resolved_source = source_mount if source_mount is not None else identity["source_root"]
+    resolved_env = source_env if source_env is not None else identity["source_root"]
+    state = {
+        "Running": running,
+        "Status": status,
+        "Pid": 1234 if running else 0,
+        "ExitCode": exit_code,
+        "Paused": paused,
+        "Restarting": restarting,
+        "Dead": dead,
+        "OOMKilled": oom_killed,
+        "StartedAt": "2027-01-01T21:00:00Z",
+    }
+    if health:
+        state["Health"] = {"Status": health}
+    return {
+        "Id": "a" * 64,
+        "Image": "sha256:" + "b" * 64,
+        "State": state,
+        "Config": {
+            "Labels": labels,
+            "Env": [
+                f"FULLMAG_SOURCE_HOST_ROOT={resolved_env}",
+                "FULLMAG_DOCKER_ROLE=backend",
+                f"FULLMAG_TOOLCHAIN_IMAGE_ID=sha256:{'c' * 64}",
+            ],
+        },
+        "Mounts": [
+            {
+                "Destination": "/opt/fullmag/source",
+                "Type": "bind",
+                "Source": resolved_source,
+                "RW": False,
+            },
+            {
+                "Destination": "/build",
+                "Type": "volume",
+                "Name": control_volume,
+                "RW": True,
+                "SubPath": "private/backend",
+            },
+            {
+                "Destination": "/opt/fullmag/control",
+                "Type": "volume",
+                "Name": control_volume,
+                "RW": True,
+                "SubPath": "",
+            },
+        ],
+    }
+
+
+class SelectionAndOwnershipTests(unittest.TestCase):
+    def test_rejects_foreign_group_and_empty_selection(self):
+        for invalid in (None, "", "   ", "P21", "P-1", "p00", "all", "P00; rm -rf /", "P00 "):
+            with self.subTest(case_id=invalid):
+                with self.assertRaises(BuildControlError):
+                    mcp_checks.select_case(invalid)
+
+        identity = _sample_identity()
+        active_record = {
+            "worktree_id": identity["worktree_id"],
+            "repo_root": identity["source_root"],
+            "state": "active",
+            "owner": "antigravity",
+        }
+        # Valid ownership succeeds.
+        mcp_checks.validate_group_ownership(
+            identity,
+            expected_project=identity["project_name"],
+            observed_container=_sample_backend_document(identity),
+            registry_record=active_record,
+        )
+
+        # Foreign Compose project pin is rejected.
+        with self.assertRaisesRegex(BuildControlError, "Foreign Compose group"):
+            mcp_checks.validate_group_ownership(
+                identity,
+                expected_project="fullmag-worktree-foreign-0000000000000000",
+                registry_record=active_record,
+            )
+
+        # Foreign container labels or bind mount are rejected.
+        foreign_cases = (
+            {"label_overrides": {"com.docker.compose.project": "fullmag-master"}},
+            {"label_overrides": {"org.fullmag.compose.project": "fullmag-master"}},
+            {"label_overrides": {"org.fullmag.source.worktree-id": "other-worktree-1234"}},
+            {"label_overrides": {"org.fullmag.source.project-id": "fullmag-0000000000000000"}},
+            {"source_mount": "/home/mateuszz/git/fullmag"},
+            {"source_env": "/home/mateuszz/git/worktrees/other"},
+        )
+        for kwargs in foreign_cases:
+            with self.subTest(foreign=kwargs):
+                with self.assertRaises(BuildControlError):
+                    mcp_checks.validate_group_ownership(
+                        identity,
+                        observed_container=_sample_backend_document(identity, **kwargs),
+                        registry_record=active_record,
+                    )
+
+        # Missing, retired, or mismatched worktree registry record is rejected.
+        for bad_record in (
+            None,
+            {**active_record, "state": "completed"},
+            {**active_record, "worktree_id": "other-worktree"},
+            {**active_record, "repo_root": "/home/mateuszz/git/worktrees/other"},
+        ):
+            with self.subTest(registry_record=bad_record):
+                with self.assertRaises(BuildControlError):
+                    mcp_checks.validate_group_ownership(identity, registry_record=bad_record)
+
+    def test_closed_catalog_covers_p00_through_p20_and_uses_fullmag_api_bin_target(self):
+        expected_ids = tuple(f"P{index:02d}" for index in range(21))
+        self.assertEqual(mcp_checks.ALLOWED_CASE_IDS, expected_ids)
+        self.assertEqual(tuple(mcp_checks.MCP_CASE_CATALOG.keys()), expected_ids)
+
+        self.assertEqual(mcp_checks.select_case("P00").execution_kind, "interpreted")
+        self.assertEqual(mcp_checks.select_case("P09").execution_kind, "acceptance")
+        for index in range(1, 21):
+            case_id = f"P{index:02d}"
+            spec = mcp_checks.select_case(case_id)
+            self.assertTrue(spec.commands, f"{case_id} must declare explicit commands")
+            if index != 9:
+                self.assertEqual(spec.execution_kind, "compiled")
+
+        # fullmag-api sets `[lib] test = false`, so every fullmag-api Cargo test
+        # command MUST target `--bin fullmag-api` (never `--lib`).
+        api_commands = 0
+        for case_id in expected_ids:
+            spec = mcp_checks.select_case(case_id)
+            for cmd in spec.commands:
+                if cmd.runner == "cargo-test" and cmd.package == "fullmag-api":
+                    api_commands += 1
+                    self.assertIn("--bin", cmd.argv)
+                    self.assertIn("fullmag-api", cmd.argv)
+                    self.assertNotIn("--lib", cmd.argv)
+        self.assertGreaterEqual(api_commands, 6)
+
+        # Spot-check mandatory P01-P08 required test names from the plan.
+        self.assertIn(
+            "discover_and_direct_list",
+            mcp_checks.select_case("P01").commands[0].required_tests,
+        )
+        self.assertIn(
+            "wire_budget_includes_text_copy",
+            mcp_checks.select_case("P02").commands[1].required_tests,
+        )
+        self.assertIn(
+            "explicit_target_survives_tab_switch",
+            mcp_checks.select_case("P04").commands[0].required_tests,
+        )
+        self.assertIn(
+            "cold_read_is_inert",
+            mcp_checks.select_case("P05").commands[0].required_tests,
+        )
+        self.assertIn(
+            "limit_is_not_convergence",
+            mcp_checks.select_case("P06").commands[0].required_tests,
+        )
+        self.assertIn(
+            "revoke_during_read",
+            mcp_checks.select_case("P08").commands[0].required_tests,
+        )
+        # P08 Node gateway contract MUST explicitly force TAP reporter for Node 24+.
+        p08_gateway = mcp_checks.select_case("P08").commands[2]
+        self.assertEqual(p08_gateway.runner, "node-test")
+        self.assertIn("--test-reporter=tap", p08_gateway.argv)
+        self.assertIn("origin_checked_before_rewrite", p08_gateway.required_tests)
+
+
+class ZeroTestAndResultParserTests(unittest.TestCase):
+    def test_cargo_zero_tests_fails_closed(self):
+        out = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        parsed = mcp_checks.parse_test_counts("cargo-test", out, "")
+        self.assertFalse(parsed["ok"])
+        self.assertEqual(parsed["reason"], "zero_tests_executed")
+        self.assertEqual(parsed["executed"], 0)
+
+    def test_cargo_missing_or_ignored_required_test_fails_closed(self):
+        out = (
+            "running 2 tests\n"
+            "test discover_and_direct_list ... ok\n"
+            "test reject_header_mismatch_before_dispatch ... ignored\n"
+            "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n"
+        )
+        parsed = mcp_checks.parse_test_counts(
+            "cargo-test",
+            out,
+            "",
+            required_tests=(
+                "discover_and_direct_list",
+                "reject_header_mismatch_before_dispatch",
+                "legacy_handshake_is_explicit",
+            ),
+        )
+        self.assertFalse(parsed["ok"])
+        self.assertEqual(parsed["reason"], "missing_or_failed_required_tests")
+        self.assertEqual(
+            parsed["missing_required_tests"],
+            ["reject_header_mismatch_before_dispatch", "legacy_handshake_is_explicit"],
+        )
+
+    def test_cargo_all_required_tests_passing_succeeds(self):
+        out = (
+            "running 3 tests\n"
+            "test transport::discover_and_direct_list ... ok\n"
+            "test transport::reject_header_mismatch_before_dispatch ... ok\n"
+            "test transport::legacy_handshake_is_explicit ... ok\n"
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+        )
+        parsed = mcp_checks.parse_test_counts(
+            "cargo-test",
+            out,
+            "",
+            required_tests=(
+                "discover_and_direct_list",
+                "reject_header_mismatch_before_dispatch",
+                "legacy_handshake_is_explicit",
+            ),
+        )
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["executed"], 3)
+        self.assertEqual(parsed["passed"], 3)
+        self.assertEqual(parsed["failed"], 0)
+
+    def test_python_unittest_zero_tests_and_skip_and_required_check(self):
+        zero = mcp_checks.parse_test_counts("python-unittest", "", "Ran 0 tests in 0.000s\n\nOK\n")
+        self.assertFalse(zero["ok"])
+        self.assertEqual(zero["reason"], "zero_tests_executed")
+
+        skipped = mcp_checks.parse_test_counts(
+            "python-unittest",
+            "",
+            "test_rejects_foreign_group_and_empty_selection (test_docker_mcp_checks.T) ... ok\n"
+            "Ran 2 tests in 0.01s\n\nOK (skipped=1)\n",
+            required_tests=("test_rejects_foreign_group_and_empty_selection",),
+        )
+        self.assertFalse(skipped["ok"])
+        self.assertEqual(skipped["reason"], "skipped_tests_present")
+
+        passing = mcp_checks.parse_test_counts(
+            "python-unittest",
+            "",
+            "test_rejects_foreign_group_and_empty_selection (test_docker_mcp_checks.T) ... ok\n"
+            "\n----------------------------------------------------------------------\n"
+            "Ran 1 test in 0.012s\n\nOK\n",
+            required_tests=("test_rejects_foreign_group_and_empty_selection",),
+        )
+        self.assertTrue(passing["ok"])
+        self.assertEqual(passing["executed"], 1)
+        self.assertEqual(passing["passed"], 1)
+
+        with_docstring = mcp_checks.parse_test_counts(
+            "python-unittest",
+            "",
+            "test_rejects_foreign_group_and_empty_selection (test_docker_mcp_checks.T)\n"
+            "Ensure foreign Compose groups and empty selections fail closed. ... ok\n"
+            "\n----------------------------------------------------------------------\n"
+            "Ran 1 test in 0.012s\n\nOK\n",
+            required_tests=("test_rejects_foreign_group_and_empty_selection",),
+        )
+        self.assertTrue(with_docstring["ok"])
+        self.assertEqual(with_docstring["executed"], 1)
+
+    def test_bound_log_bytes_truncates_oversized_logs_within_document_limit(self):
+        small, truncated = mcp_checks._bound_log_bytes(b"hello", maximum=64)
+        self.assertFalse(truncated)
+        self.assertEqual(small, b"hello")
+
+        big, truncated = mcp_checks._bound_log_bytes(b"a" * 200 + b"TAIL", maximum=128)
+        self.assertTrue(truncated)
+        self.assertEqual(len(big), 128)
+        self.assertTrue(big.startswith(b"[fullmag-mcp-check] log truncated"))
+        self.assertTrue(big.endswith(b"TAIL"))
+
+    def test_node_test_zero_tests_and_required_check(self):
+        zero = mcp_checks.parse_test_counts("node-test", "# tests 0\n# pass 0\n# fail 0\n", "")
+        self.assertFalse(zero["ok"])
+        self.assertEqual(zero["reason"], "zero_tests_executed")
+
+        ok_out = (
+            "ok 1 - origin_checked_before_rewrite\n"
+            "# tests 1\n# pass 1\n# fail 0\n# skipped 0\n"
+        )
+        parsed = mcp_checks.parse_test_counts(
+            "node-test", ok_out, "", required_tests=("origin_checked_before_rewrite",)
+        )
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["executed"], 1)
+
+
+class BackendStateAndActiveSolvePreflightTests(unittest.TestCase):
+    def test_refuses_active_solve_and_invalid_states_without_restart(self):
+        identity = _sample_identity()
+        control = mock.MagicMock(project=identity["project_name"], volume="fullmag-build-control-test", namespace="")
+        healthy = _sample_backend_document(identity, running=True, health="healthy")
+
+        # Active Solve, active queue, live solver process, or active ledger reservation must refuse.
+        busy_probes = (
+            {
+                "phase": "api-live",
+                "api_health": "ok",
+                "active_solve": True,
+                "active_run_status": "running",
+                "active_queue_items": 0,
+                "solver_processes": [],
+                "active_reservations": 0,
+                "active_local_leases": 0,
+            },
+            {
+                "phase": "api-live",
+                "api_health": "ok",
+                "active_solve": False,
+                "active_run_status": None,
+                "active_queue_items": 1,
+                "solver_processes": [],
+                "active_reservations": 0,
+                "active_local_leases": 0,
+            },
+            {
+                "phase": "api-live",
+                "api_health": "ok",
+                "active_solve": False,
+                "active_run_status": None,
+                "active_queue_items": 0,
+                "solver_processes": ["fullmag-api-accepted-worker"],
+                "active_reservations": 0,
+                "active_local_leases": 0,
+            },
+            {
+                "phase": "api-live",
+                "api_health": "ok",
+                "active_solve": False,
+                "active_run_status": None,
+                "active_queue_items": 0,
+                "solver_processes": [],
+                "active_reservations": 1,
+                "active_local_leases": 0,
+            },
+        )
+        for probe in busy_probes:
+            with self.subTest(probe=probe):
+                with self.assertRaisesRegex(BuildControlError, "active Solve|active solver|active reservation|active queue"):
+                    mcp_checks.admit_backend_state(
+                        healthy,
+                        control,
+                        execution_kind="compiled",
+                        quiescence_probe=lambda *_a, **_k: probe,
+                    )
+
+        # Authenticated/failing API probe errors (e.g. HTTP 401/500 on /v2/platform/health
+        # or /v2/platform/compute/queue) MUST fail closed rather than treating the API as idle.
+        for err_probe in (
+            {"phase": "api-error", "probe_error": "platform_health_status_401_invalid"},
+            {"phase": "api-live", "api_health": "ok", "probe_error": "compute_queue_status_401_invalid"},
+            {"phase": "api-live", "api_health": "ok", "probe_error": "current_run_status_500_invalid"},
+            {"phase": "api-error", "probe_error": "healthz_failed_status_503_bad_payload"},
+        ):
+            with self.subTest(probe_error=err_probe):
+                with self.assertRaisesRegex(BuildControlError, "failed closed"):
+                    mcp_checks.admit_backend_state(
+                        healthy,
+                        control,
+                        execution_kind="compiled",
+                        quiescence_probe=lambda *_a, **_k: err_probe,
+                    )
+
+        # Verify the guest probe script checks /healthz first and uses FULLMAG_API_AUTH_TOKEN.
+        self.assertIn("/healthz", mcp_checks._QUIESCENCE_PROBE_SCRIPT)
+        self.assertIn("FULLMAG_API_AUTH_TOKEN", mcp_checks._QUIESCENCE_PROBE_SCRIPT)
+        self.assertIn("Authorization", mcp_checks._QUIESCENCE_PROBE_SCRIPT)
+
+        # Compiled check refuses absent or stopped backend (never restarts!).
+        stopped = _sample_backend_document(identity, running=False, status="exited", exit_code=0, health="")
+        for observed in (None, stopped):
+            with self.subTest(observed=bool(observed)):
+                with self.assertRaisesRegex(BuildControlError, "no autonomous start/restart"):
+                    mcp_checks.admit_backend_state(observed, control, execution_kind="compiled")
+
+        # Faulty container state refused even for interpreted P00.
+        for bad_kwargs in (
+            {"paused": True},
+            {"restarting": True},
+            {"dead": True},
+            {"oom_killed": True},
+            {"running": False, "status": "exited", "exit_code": 137, "health": ""},
+        ):
+            with self.subTest(bad_state=bad_kwargs):
+                doc = _sample_backend_document(identity, **bad_kwargs)
+                with self.assertRaises(BuildControlError):
+                    mcp_checks.admit_backend_state(doc, control, execution_kind="interpreted")
+
+    def test_admits_pre_api_and_quiescent_running_and_offline_p00_modes(self):
+        identity = _sample_identity()
+        control = mock.MagicMock(project=identity["project_name"], volume="fullmag-build-control-test", namespace="")
+
+        # Pre-API backend (starting, API not listening yet, zero solver processes/leases).
+        pre_api_doc = _sample_backend_document(identity, running=True, health="starting")
+        pre_api_probe = {
+            "phase": "pre-api",
+            "api_health": None,
+            "active_solve": False,
+            "active_run_status": None,
+            "active_queue_items": 0,
+            "solver_processes": [],
+            "active_reservations": 0,
+            "active_local_leases": 0,
+        }
+        mode, evidence = mcp_checks.admit_backend_state(
+            pre_api_doc,
+            control,
+            execution_kind="compiled",
+            lifecycle_mode="pre-api",
+            quiescence_probe=lambda *_a, **_k: pre_api_probe,
+        )
+        self.assertEqual(mode, "pre-api")
+        self.assertEqual(evidence["phase"], "pre-api")
+
+        # Healthy quiescent backend is admitted in auto/quiescent-running, refused in strict pre-api.
+        healthy_doc = _sample_backend_document(identity, running=True, health="healthy")
+        quiescent_probe = {
+            "phase": "api-live",
+            "api_health": "ok",
+            "active_solve": False,
+            "active_run_status": None,
+            "active_queue_items": 0,
+            "solver_processes": [],
+            "active_reservations": 0,
+            "active_local_leases": 0,
+        }
+        mode, _ = mcp_checks.admit_backend_state(
+            healthy_doc,
+            control,
+            execution_kind="compiled",
+            lifecycle_mode="auto",
+            quiescence_probe=lambda *_a, **_k: quiescent_probe,
+        )
+        self.assertEqual(mode, "quiescent-running")
+        with self.assertRaisesRegex(BuildControlError, "pre-API"):
+            mcp_checks.admit_backend_state(
+                healthy_doc,
+                control,
+                execution_kind="compiled",
+                lifecycle_mode="pre-api",
+                quiescence_probe=lambda *_a, **_k: quiescent_probe,
+            )
+
+        # Interpreted P00 admits offline group helper when backend is absent or cleanly stopped.
+        stopped_doc = _sample_backend_document(identity, running=False, status="exited", exit_code=0, health="")
+        for observed in (None, stopped_doc):
+            mode, _ = mcp_checks.admit_backend_state(observed, control, execution_kind="interpreted")
+            self.assertEqual(mode, "offline-group-helper")
+
+
+class VolumeReportAndExecutionTests(unittest.TestCase):
+    def _run_mocked_p00(self, *, guest_returncode: int, guest_payload: dict):
+        identity = _sample_identity()
+        writes: dict[str, object] = {}
+        byte_writes: dict[str, bytes] = {}
+        control = mock.MagicMock(
+            project=identity["project_name"],
+            volume="fullmag-build-control-test",
+            namespace="",
+            identity=identity,
+        )
+        receipt: dict[str, object] = {}
+        operation = {"root": "verification/attempts/" + "d" * 32, "receipt": receipt}
+        control.operation.return_value.__enter__.return_value = operation
+        control.write.side_effect = lambda rel, doc: writes.__setitem__(rel, json.loads(json.dumps(doc)))
+        control.write_bytes.side_effect = lambda rel, data: byte_writes.__setitem__(rel, bytes(data))
+        control.read.side_effect = lambda rel, optional=False: (
+            {"state": "succeeded", "image_id": "sha256:" + "e" * 64}
+            if rel == "toolchain/verified.json"
+            else None
+        )
+        control.helper_args.side_effect = lambda script, name=None: [
+            "docker", "run", "--rm", "--entrypoint", "/bin/bash", "sha256:" + "e" * 64, "-c", script
+        ]
+
+        args = SimpleNamespace(
+            source_root=REPO_ROOT,
+            case="P00",
+            expected_project=identity["project_name"],
+            lifecycle_mode="auto",
+        )
+        registry_record = {
+            "worktree_id": identity["worktree_id"],
+            "repo_root": str(REPO_ROOT),
+            "state": "active",
+            "owner": "antigravity",
+        }
+        identity = {**identity, "source_root": str(REPO_ROOT)}
+        control.identity = identity
+        stdout_json = json.dumps(guest_payload).encode("utf-8")
+
+        def fake_docker_capture(*cmd, **kwargs):
+            if cmd[:2] == ("ps", "--all"):
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd[:2] == ("image", "inspect"):
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps([{"Id": "sha256:" + "e" * 64}]).encode("utf-8"), b""
+                )
+            raise AssertionError(f"unexpected docker_capture: {cmd}")
+
+        def fake_bounded_capture(argv, **kwargs):
+            script_arg = argv[-1]
+            # Extract the QA nonce embedded after `'qa'` in the shell command.
+            marker_token = script_arg.split(" qa ", 1)[1].split(" ", 1)[0].strip("'")
+            marker = f"\nFULLMAG_QA_EXIT={marker_token}:{guest_returncode}\n".encode("utf-8")
+            return subprocess.CompletedProcess(argv, guest_returncode, stdout_json, marker)
+
+        with mock.patch.object(mcp_checks.storage, "resolve_layout", return_value={"storage_root": "/mnt/wsl/storage", "worktree_id": identity["worktree_id"]}), \
+                mock.patch.object(mcp_checks, "compose_project_identity", return_value=identity), \
+                mock.patch.object(mcp_checks, "_read_worktree_registry_record", return_value=registry_record), \
+                mock.patch.object(mcp_checks, "toolchain_configuration", return_value={"services": {"fem-gpu-toolchain": {"build": {"args": {"FULLMAG_CUDA_BASE_IMAGE": "nvidia/cuda@sha256:" + "f" * 64}}}}}), \
+                mock.patch.object(mcp_checks, "BuildControl", return_value=control), \
+                mock.patch.object(mcp_checks, "docker_capture", side_effect=fake_docker_capture), \
+                mock.patch.object(mcp_checks, "bounded_capture", side_effect=fake_bounded_capture), \
+                mock.patch.object(mcp_checks, "_source_commit", return_value="f" * 40), \
+                mock.patch.object(mcp_checks, "_source_input_hashes", return_value={"scripts/docker_mcp_checks.py": "1" * 64}), \
+                mock.patch.object(mcp_checks, "require_host"), \
+                mock.patch.object(mcp_checks, "mirror_console"):
+            code = mcp_checks.run_mcp_check_unmanaged(args)
+        return code, writes, byte_writes, operation
+
+    def test_p00_pass_and_forced_failure_write_volume_reports_never_host_storage(self):
+        passing_payload = {
+            "exit_code": 0,
+            "source_mount_readonly": True,
+            "control_mount_writable": True,
+            "tmpdir": "/control/verification/mcp-check-tmp",
+            "stdout": "",
+            "stderr": (
+                "test_rejects_foreign_group_and_empty_selection (test_docker_mcp_checks.T) ... ok\n"
+                "\n----------------------------------------------------------------------\n"
+                "Ran 4 tests in 0.020s\n\nOK\n"
+            ),
+        }
+        code, writes, byte_writes, op = self._run_mocked_p00(
+            guest_returncode=0, guest_payload=passing_payload
+        )
+        self.assertEqual(code, 0)
+        report_rel = op["root"] + "/mcp-report.json"
+        self.assertIn(report_rel, writes)
+        report = writes[report_rel]
+        self.assertEqual(report["schema"], mcp_checks.MCP_REPORT_SCHEMA)
+        self.assertEqual(report["case_id"], "P00")
+        self.assertEqual(report["outcome"], "PASS")
+        self.assertEqual(report["test_counts"]["executed"], 4)
+        self.assertEqual(report["test_counts"]["passed"], 4)
+        self.assertEqual(report["report_location"]["storage"], "docker_control_volume")
+        self.assertEqual(report["report_location"]["volume"], "fullmag-build-control-test")
+        self.assertEqual(report["report_location"]["path"], report_rel)
+        self.assertEqual(report["runtime_qualification"], "NOT VERIFIED")
+        self.assertTrue(all(path.startswith("verification/attempts/") for path in writes))
+        self.assertTrue(all(path.startswith("verification/attempts/") for path in byte_writes))
+
+        failing_payload = {
+            **passing_payload,
+            "exit_code": 1,
+            "stderr": (
+                "test_rejects_foreign_group_and_empty_selection (test_docker_mcp_checks.T) ... FAIL\n"
+                "\n----------------------------------------------------------------------\n"
+                "Ran 4 tests in 0.020s\n\nFAILED (failures=1)\n"
+            ),
+        }
+        fail_code, fail_writes, _, fail_op = self._run_mocked_p00(
+            guest_returncode=0, guest_payload=failing_payload
+        )
+        self.assertNotEqual(fail_code, 0)
+        fail_report = fail_writes[fail_op["root"] + "/mcp-report.json"]
+        self.assertEqual(fail_report["outcome"], "FAIL")
+        self.assertEqual(fail_report["state"], "failed-confirmed")
+        self.assertTrue(fail_report["reason"])
+
+    def test_compiled_p01_busy_lock_and_zero_test_fail_closed_in_volume_report(self):
+        identity = _sample_identity(source_root=str(REPO_ROOT))
+        backend_doc = _sample_backend_document(identity, running=True, health="healthy")
+        registry_record = {
+            "worktree_id": identity["worktree_id"],
+            "repo_root": str(REPO_ROOT),
+            "state": "active",
+            "owner": "antigravity",
+        }
+        quiescent_probe = {
+            "phase": "api-live",
+            "api_health": "ok",
+            "active_solve": False,
+            "active_run_status": None,
+            "active_queue_items": 0,
+            "solver_processes": [],
+            "active_reservations": 0,
+            "active_local_leases": 0,
+        }
+
+        for scenario, rc, stdout, stderr, expected_code, expected_outcome in (
+            (
+                "busy-lock",
+                75,
+                b"",
+                b"backend build lock is busy, no MCP checks were run for this command.\n",
+                75,
+                "BLOCKED",
+            ),
+            (
+                "zero-tests",
+                0,
+                b"running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n",
+                b"",
+                1,
+                "FAIL",
+            ),
+        ):
+            with self.subTest(scenario=scenario):
+                writes: dict[str, object] = {}
+                control = mock.MagicMock(
+                    project=identity["project_name"],
+                    volume="fullmag-build-control-test",
+                    namespace="",
+                    identity=identity,
+                )
+                operation = {"root": "verification/attempts/" + "e" * 32, "receipt": {}}
+                control.operation.return_value.__enter__.return_value = operation
+                control.write.side_effect = lambda rel, doc: writes.__setitem__(rel, json.loads(json.dumps(doc)))
+                control.write_bytes.side_effect = lambda rel, data: None
+
+                def fake_docker_capture(*cmd, **kwargs):
+                    if cmd[:2] == ("ps", "--all"):
+                        return subprocess.CompletedProcess(cmd, 0, (backend_doc["Id"] + "\n").encode("utf-8"), b"")
+                    if cmd[0] == "exec" and "_QUIESCENCE" not in str(cmd) and "qa" in cmd:
+                        return _completed_guest(rc, stdout, stderr, cmd)
+                    if cmd[0] == "exec":
+                        return subprocess.CompletedProcess(
+                            cmd, 0, json.dumps(quiescent_probe).encode("utf-8"), b""
+                        )
+                    raise AssertionError(f"unexpected docker_capture: {cmd}")
+
+                args = SimpleNamespace(
+                    source_root=REPO_ROOT,
+                    case="P01",
+                    expected_project=identity["project_name"],
+                    lifecycle_mode="auto",
+                )
+                with mock.patch.object(mcp_checks.storage, "resolve_layout", return_value={"storage_root": "/mnt/wsl/storage", "worktree_id": identity["worktree_id"]}), \
+                        mock.patch.object(mcp_checks, "compose_project_identity", return_value=identity), \
+                        mock.patch.object(mcp_checks, "_read_worktree_registry_record", return_value=registry_record), \
+                        mock.patch.object(mcp_checks, "toolchain_configuration", return_value={"services": {"fem-gpu-toolchain": {"build": {"args": {"FULLMAG_CUDA_BASE_IMAGE": "nvidia/cuda@sha256:" + "f" * 64}}}}}), \
+                        mock.patch.object(mcp_checks, "BuildControl", return_value=control), \
+                        mock.patch.object(mcp_checks, "docker_capture", side_effect=fake_docker_capture), \
+                        mock.patch.object(mcp_checks.codegen, "_inspect", return_value=backend_doc), \
+                        mock.patch.object(mcp_checks, "admit_backend_mounts"), \
+                        mock.patch.object(mcp_checks, "admit_cargo_home", return_value="/opt/fullmag/shared-cargo"), \
+                        mock.patch.object(mcp_checks, "_source_commit", return_value="f" * 40), \
+                        mock.patch.object(mcp_checks, "_source_input_hashes", return_value={"scripts/docker_mcp_checks.py": "1" * 64}), \
+                        mock.patch.object(mcp_checks, "require_host"), \
+                        mock.patch.object(mcp_checks, "mirror_console"):
+                    code = mcp_checks.run_mcp_check_unmanaged(args)
+
+                self.assertEqual(code, expected_code)
+                report = writes[operation["root"] + "/mcp-report.json"]
+                self.assertEqual(report["outcome"], expected_outcome)
+                self.assertEqual(report["report_location"]["storage"], "docker_control_volume")
+
+
+class JustStorageShellMcpBoundaryTests(unittest.TestCase):
+    def _dispatch(self, recipe: str):
+        shell = REPO_ROOT / "scripts/just_storage_shell.sh"
+        source = shell.read_text(encoding="utf-8")
+        marker = '  *"scripts/docker_dev.py"*)\n'
+        start = source.index(marker) + len(marker)
+        body = source[start:].split("\n    ;;", 1)[0]
+        with tempfile.TemporaryDirectory(prefix="fullmag-mcp-shell-") as directory:
+            script_dir = Path(directory) / "scripts"
+            script_dir.mkdir()
+            (script_dir / "docker_dev.py").write_text(
+                "import json, sys; print(json.dumps(sys.argv[1:]))\n", encoding="utf-8"
+            )
+            program = (
+                'set -euo pipefail\nrecipe="$RECIPE_LITERAL"\n'
+                'python_cmd="$FIXED_PYTHON"\n'
+                'repo_root="/registered/checkout"\n'
+                f'script_dir="{script_dir}"\n' + body
+            )
+            bash = "/bin/bash" if os.name == "posix" else (shutil.which("bash") or "bash")
+            return subprocess.run(
+                [bash, "--noprofile", "--norc", "-c", program],
+                env={**os.environ, "RECIPE_LITERAL": recipe, "FIXED_PYTHON": sys.executable},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+    def test_just_storage_shell_dispatches_closed_p00_to_p20_and_rejects_invalid(self):
+        for case_id in ("P00", "P01", "P08", "P09", "P20"):
+            recipe = (
+                'python3 "/ignored/checkout/scripts/docker_dev.py" --repo-root "/ignored/checkout" '
+                f"mcp-check --source-root '/selected/worktree' --case '{case_id}'"
+            )
+            result = self._dispatch(recipe)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(result.stdout),
+                [
+                    "--repo-root",
+                    "/registered/checkout",
+                    "mcp-check",
+                    "--source-root",
+                    "/selected/worktree",
+                    "--case",
+                    case_id,
+                ],
+            )
+        for bad_case in ("", "P21", "P99", "all", "P00'; printf injected; echo '"):
+            recipe = (
+                'python3 "/ignored/checkout/scripts/docker_dev.py" --repo-root "/ignored/checkout" '
+                f"mcp-check --source-root '/selected/worktree' --case '{bad_case}'"
+            )
+            result = self._dispatch(recipe)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertNotIn("injected", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
