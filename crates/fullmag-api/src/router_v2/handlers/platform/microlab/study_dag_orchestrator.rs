@@ -3890,6 +3890,7 @@ async fn post_study_sweep_run<S: StudySweepHost>(
     let response = orchestrator
         .submit_compiled_sweep_direct(&scene, req, plan, pool_req, user_id, username, access_token, local_driver)
         .await?;
+    orchestrator.pool_manager.observe_sweep_session(&response.pool_id, user_id, &headers);
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
@@ -3914,7 +3915,9 @@ async fn get_study_sweep_run(
 ) -> Result<Json<StudySweepDagRunResponse>, ApiError> {
     let (user_id, _, _) =
         authenticate_sweep_request(&orchestrator, &headers, orchestrator.run_is_local(&pool_id)).await?;
-    orchestrator.get_run_direct(&pool_id, user_id).map(Json)
+    let run = orchestrator.get_run_direct(&pool_id, user_id)?;
+    orchestrator.pool_manager.observe_sweep_session(&pool_id, user_id, &headers);
+    Ok(Json(run))
 }
 
 async fn post_study_sweep_cancel(
@@ -3955,6 +3958,7 @@ async fn post_study_sweep_retry<S: StudySweepHost>(
     let response = orchestrator
         .retry_run_with_state(&pool_id, user_id, username, access_token, retry_req, local_driver, local_capacity)
         .await?;
+    orchestrator.pool_manager.observe_sweep_session(&response.pool_id, user_id, &headers);
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 

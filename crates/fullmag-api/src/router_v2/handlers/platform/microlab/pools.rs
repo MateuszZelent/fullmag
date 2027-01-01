@@ -1044,6 +1044,7 @@ struct PoolInner {
     owner_id: i64,
     username: String,
     access_token: String,
+    renewal_handle: Option<String>,
     name: String,
     status: PoolStatus,
     project_id: u64,
@@ -1733,6 +1734,7 @@ impl PoolManager {
                 owner_id: user_id,
                 username,
                 access_token,
+                renewal_handle: None,
                 name,
                 status: PoolStatus::Provisioning,
                 project_id: req.project_id,
@@ -1808,6 +1810,38 @@ impl PoolManager {
         Ok(entry)
     }
 
+    // Bind only the authenticated owner of this remote map. Never put a
+    // session handle in the durable sweep journal or in worker metadata.
+    pub(super) fn observe_sweep_session(&self, id: &str, owner: i64, headers: &HeaderMap) {
+        let Ok(entry) = self.lookup_owned_pool(id, owner) else { return };
+        if entry.fmr_map.is_none() || entry.driver.is_local() { return; }
+        let Some((handle, token)) = self.sweep_session(owner, headers) else { return };
+        let Ok(mut pool) = entry.inner.lock() else { return };
+        if !pool.status.is_terminal() || pool.workers.iter().any(|w| w.status == "release_unconfirmed") {
+            pool.access_token = token;
+            pool.renewal_handle = Some(handle);
+        }
+    }
+
+    fn sweep_session(&self, owner: i64, headers: &HeaderMap) -> Option<(String, String)> {
+        let handle = session_handle(headers).ok()?;
+        let session = self.sessions.as_ref()?.registry.lock().ok()?.session(&handle).ok()?;
+        (session.user_id == owner).then(|| (handle, session.access_token.clone()))
+    }
+
+    async fn renew_sweep_session(&self, entry: &PoolEntry) {
+        let Some(sessions) = &self.sessions else { return };
+        let Some((handle, previous)) = entry.inner.lock().ok().and_then(|pool| {
+            pool.renewal_handle.clone().map(|h| (h, pool.access_token.clone()))
+        }) else { return };
+        let Ok(token) = sessions.ensure_fresh_access_token(&handle, &previous).await else { return };
+        let Ok(mut pool) = entry.inner.lock() else { return };
+        // A newer authenticated request or manual cancellation wins the race.
+        if pool.renewal_handle.as_ref() == Some(&handle) && pool.access_token == previous {
+            pool.access_token = token;
+        }
+    }
+
     async fn run_pool_orchestrator(self: Arc<Self>, entry: Arc<PoolEntry>) {
         let worker_count = match entry.inner.lock() {
             Ok(guard) => guard.workers.len(),
@@ -1823,8 +1857,20 @@ impl PoolManager {
             }));
         }
 
-        for handle in handles {
-            let _ = handle.await;
+        let workers = async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        };
+        tokio::pin!(workers);
+        loop {
+            tokio::select! {
+                _ = &mut workers => break,
+                _ = tokio::time::sleep(Duration::from_secs(180)),
+                    if entry.fmr_map.is_some() && !entry.driver.is_local() => {
+                        self.renew_sweep_session(&entry).await;
+                    }
+            }
         }
 
         // Finalize any remaining queued shards if all worker slots failed to provision.
@@ -2391,7 +2437,8 @@ impl PoolManager {
     async fn finish_allocation(
         &self, entry:&PoolEntry, slot:usize, token:&str, owner:i64, task:u64, status:&str, error:Option<String>,
     ) {
-        let released = entry.driver.cancel_worker(token,owner,task).await;
+        let current = entry.inner.lock().ok().map(|pool| pool.access_token.clone());
+        let released = entry.driver.cancel_worker(current.as_deref().unwrap_or(token),owner,task).await;
         self.invalidate_owner_history(owner);
         match released {
             Ok(()) => self.mark_worker_finished(
@@ -2484,6 +2531,9 @@ impl PoolManager {
             *active_session = None;
         }
         if let Err(ShardExecError::Transient(_)) = &res {
+            // A long-running pool may have renewed its login since allocation.
+            let current = entry.inner.lock().ok().map(|pool| pool.access_token.clone());
+            let access_token = current.as_deref().unwrap_or(access_token);
             // Refresh tunnel token via `connect` before returning so next retry has a fresh grant.
             match entry
                 .driver
@@ -4424,6 +4474,22 @@ mod tests {
     use super::super::{MicroLabAuthenticator, MicroLabUser, UpstreamError, UpstreamToken, SESSION_HEADER};
     use super::*;
 
+    #[tokio::test]
+    async fn sweep_session_cannot_switch_owners_or_reuse_a_signed_out_handle() {
+        let sessions = Arc::new(MicroLabSessions::with_authenticator(Arc::new(MockPoolAuth)));
+        let login = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        let manager = PoolManager::new(sessions.clone());
+        let mut headers = HeaderMap::new();
+        assert!(manager.sweep_session(TEST_USER_ID, &headers).is_none());
+        headers.insert(SESSION_HEADER, login.session_handle.parse().unwrap());
+        assert!(manager.sweep_session(TEST_USER_ID + 1, &headers).is_none());
+        let (handle, token) = manager.sweep_session(TEST_USER_ID, &headers).unwrap();
+        assert_eq!(handle, login.session_handle);
+        assert_eq!(token, "mock-pool-access-token");
+        sessions.sign_out(&handle).unwrap();
+        assert!(manager.sweep_session(TEST_USER_ID, &headers).is_none());
+    }
+
     #[test]
     fn remote_fmr_requires_explicit_portable_handoff_readiness() {
         let missing = serde_json::json!({});
@@ -5648,6 +5714,7 @@ mod tests {
                 owner_id: 1,
                 username: "u".to_string(),
                 access_token: "t".to_string(),
+                renewal_handle: None,
                 name: "symlink-test".to_string(),
                 status: PoolStatus::Running,
                 project_id: 1,
