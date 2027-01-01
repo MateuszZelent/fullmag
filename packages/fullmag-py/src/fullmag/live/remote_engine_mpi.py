@@ -15,7 +15,7 @@ from uuid import uuid4
 from fullmag.client._transport import HttpTransport
 from fullmag.client.errors import ApiError
 
-from .microlab_cpu_mpi import _canonical, _checked_reservation, _plan
+from .microlab_cpu_mpi import _MODES, _canonical, _checked_reservation, _plan
 from .microlab_mpi_solve import _fits_partition, _layout, _lower, _reply, _uuid
 from .microlab_pool import MicroLabPool, MicroLabPoolError
 
@@ -69,7 +69,7 @@ class _Checkpoint:
             temp.unlink()
 
 
-def _intent(client, problem, engine, steps, result):
+def _intent(client, problem, engine, steps, result, *, mode="pcss_per_compute", explicit_session=False):
     if result != "summary":
         raise ValueError("CPU MPI v1 requires an explicit summary result.")
     allocation = client.cpu_mpi_allocation()
@@ -79,10 +79,13 @@ def _intent(client, problem, engine, steps, result):
     defaults = policy["pcss_defaults"]
     if client.workspace_project_id or policy.get("stage_override_session_id"):
         raise MicroLabPoolError("Use run_current_study for a workspace session.")
-    if (client.routing.resolve("run") != "pcss_per_compute" or client.routing.stage_overrides
-            or policy.get("stage_kind_routes", {}).get("run", policy.get("default_target")) != "pcss_per_compute"
-            or policy.get("stage_overrides") or client.output_directory or client._active_reservation):
-        raise MicroLabPoolError("Select on-demand Run without overrides or a file output directory.")
+    if (mode not in _MODES or (not explicit_session and mode != "pcss_per_compute")
+            or client.routing.stage_overrides or policy.get("stage_overrides")
+            or (not explicit_session and (
+                client.routing.resolve("run") != mode
+                or policy.get("stage_kind_routes", {}).get("run", policy.get("default_target")) != mode))
+            or client.output_directory or client._active_reservation):
+        raise MicroLabPoolError("Select an on-demand or explicitly reserved MPI route without overrides or a file output directory.")
     expected = dict(project_id=client.project_id, partition=client.partition, cpu_mpi=client.cpu_mpi,
                     requested_device="cpu", num_cpus=client.num_cpus, memory_gb=client.memory_gb,
                     per_compute_time_limit=client.per_compute_time_limit)
@@ -91,7 +94,7 @@ def _intent(client, problem, engine, steps, result):
     hours, minutes, seconds = map(int, client.per_compute_time_limit.split(":"))
     if seconds:
         raise ValueError("MicroLab MPI requires a whole-minute time limit.")
-    spec = dict(mode="pcss_per_compute", project_id=client.project_id, partition=client.partition,
+    spec = dict(mode=mode, project_id=client.project_id, partition=client.partition,
                 num_gpus=0, allocation=allocation, max_workers=1)
     plan = _plan(spec)
     model = _lower(problem, engine, steps)
@@ -100,20 +103,26 @@ def _intent(client, problem, engine, steps, result):
     return dict(model=model, spec=spec, duration_minutes=hours * 60 + minutes), plan
 
 
-def _preflight(send, spec, plan):
+def _preflight(send, spec, plan, *, model_version=1):
     catalog = send({"operation": "catalog"})
     limit = catalog.get("cpu_mpi_max_nodes")
     if (catalog.get("operation") != "catalog" or catalog.get("enabled") is not True
             or spec["partition"] not in (catalog.get("partitions") or [])
-            or not any(type(p.get("id")) is int and p["id"] == spec["project_id"]
-                       for p in catalog.get("projects") or [])):
+            or (spec["project_id"] is not None and not any(
+                type(p.get("id")) is int and p["id"] == spec["project_id"]
+                for p in catalog.get("projects") or []))):
         raise MicroLabPoolError("MicroLab did not confirm the project and partition.")
+    if model_version is None:
+        model_version = 2 if catalog.get("cpu_mpi_model_v2_enabled") is True else 1
+    if model_version == 2 and catalog.get("cpu_mpi_model_v2_enabled") is not True:
+        raise MicroLabPoolError("MicroLab has not enabled CPU MPI model v2. No nodes reserved.")
     if catalog.get("cpu_mpi_box_solve_enabled") is not True:
-        raise MicroLabPoolError("MicroLab has not enabled the CPU MPI Box Solve gateway. No nodes reserved.")
+        raise MicroLabPoolError("MicroLab has not enabled the CPU MPI Solve gateway. No nodes reserved.")
     if type(limit) is not int or limit < spec["allocation"]["nodes"]:
         raise MicroLabPoolError("The requested CPU MPI allocation exceeds the MicroLab node limit.")
     if _canonical(send(dict(operation="plan_cpu_mpi", **spec))) != _canonical(plan):
         raise MicroLabPoolError("MicroLab returned an incompatible CPU MPI plan.")
+    return model_version
 
 
 def _owner(client, *, check_policy):
@@ -139,7 +148,8 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval,
         raise MicroLabPoolError("An active MicroLab session is required.")
 
     def send(body):
-        if body["operation"] in ("reserve_cpu_mpi", "solve_cpu_mpi", "release_cpu_mpi"):
+        remaining()
+        if body["operation"] in ("reserve_cpu_mpi", "stage_cpu_mpi_model", "solve_cpu_mpi", "release_cpu_mpi"):
             # A lost response can follow a successful mutation. A fresh connection
             # avoids keep-alive replay, and a zero retry budget prevents proxy retries.
             with closing(HttpTransport(transport.base_url, timeout=transport.timeout,
@@ -167,7 +177,7 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval,
             raise MicroLabPoolError("Missing request in a nonempty MPI checkpoint.")
         if reconcile:
             raise MicroLabPoolError("Reconciliation requires an existing checkpoint.")
-        _preflight(send, spec, plan)
+        _preflight(send, spec, plan, model_version=2 if intent["model"].get("schema") == "fullmag.cpu_mpi.model.v2" else 1)
         request = dict(intent=intent, request_id=str(uuid4()), solve_id=str(uuid4()),
                        owner=_owner(client, check_policy=True))
         remaining()
@@ -208,7 +218,7 @@ def compute(client, problem, engine, steps, result, folder, timeout_s, interval,
                 or any(ledger.read(name) is not None for name in ("reservation.json", "job.json", "placement.json",
                                                                  "submission.json", "result.json"))):
             raise
-        _preflight(send, spec, plan)
+        _preflight(send, spec, plan, model_version=2 if intent["model"].get("schema") == "fullmag.cpu_mpi.model.v2" else 1)
         authorize()
         reserve()
         placement = _placement(ledger, reservation, pause)
@@ -233,7 +243,7 @@ def _same_worker(old, task):
         raise MicroLabPoolError("Reservation attempt changed. Check MicroLab before continuing.")
 
 
-def _placement(ledger, reservation, pause):
+def _placement(ledger, reservation, pause, *, status_only=False):
     def check_job(task):
         if task["slurm_job_id"] is not None:
             ledger.claim("job.json", {"slurm_job_id": task["slurm_job_id"]})
@@ -262,7 +272,8 @@ def _placement(ledger, reservation, pause):
             check_job(task)
             if task["status"] == "RUNNING" and task["allocated_hosts"]:
                 break
-            if task["status"] not in ("PENDING", "QUEUED", "SUBMITTED", "RUNNING", "placement_unconfirmed"):
+            if task["status"] not in ("PENDING", "QUEUED", "DISPATCHING", "SUBMITTED", "CONFIGURING",
+                                      "RUNNING", "placement_unconfirmed"):
                 raise MicroLabPoolError(f"Check MicroLab reservation {current['request_id']}: {task['status']}")
             pause()
         ledger.claim("placement.json", current)
@@ -278,7 +289,10 @@ def _placement(ledger, reservation, pause):
         # Once submitted, reads must still work on the original placement after release.
         if current is None:
             current = reservation("status_cpu_mpi")
-        _confirm_placement(original, current["reservations"][0])
+        if status_only:
+            _confirm_status_placement(original, current["reservations"][0])
+        else:
+            _confirm_placement(original, current["reservations"][0])
     return placement
 
 
@@ -290,7 +304,20 @@ def _confirm_placement(original, live):
         raise MicroLabPoolError("Cannot confirm the original MPI placement before Solve.")
 
 
-def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconcile):
+def _confirm_status_placement(original, live):
+    """Allow only an identity-preserving status read after allocation expiry."""
+    _same_worker(original, live)
+    if live["status"] == "RUNNING":
+        _confirm_placement(original, live)
+    elif (live["status"] not in ("CANCELLED", "TIMEOUT", "COMPLETED")
+          or (live["allocated_hosts"] and
+              (set(live["allocated_hosts"]) != set(original["allocated_hosts"])
+               or live["control_host"] != original["control_host"]))
+          or (not live["allocated_hosts"] and live["control_host"] is not None)):
+        raise MicroLabPoolError("Cannot verify the original MPI attempt for status.")
+
+
+def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconcile, *, claim_slot=None):
     saved = ledger.read("result.json")
     releasing = ledger.read("release-request.json") is not None
     if saved is None and (releasing or ledger.read("released.json") is not None):
@@ -298,6 +325,15 @@ def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconc
     submit = False
     if saved is None and ledger.read("submission.json") is None:
         authorize()
+        # A partial upload is safe to repeat from offset zero for this exact
+        # identity and payload. Record a possible Solve only after staging.
+        if model.get("schema") == "fullmag.cpu_mpi.model.v2":
+            from .microlab_mpi_solve import _stage_model
+
+            _stage_model(send, identity, model)
+            authorize(replay=True)
+        if claim_slot is not None:
+            claim_slot()
         submit = ledger.claim("submission.json", identity)
     if _canonical(ledger.read("submission.json")) != _canonical(identity):
         raise MicroLabPoolError("Cannot verify the original MPI submission.")
@@ -322,6 +358,11 @@ def _solve(ledger, send, pause, identity, nodes, ranks, model, authorize, reconc
                 raise
             # Only explicit reconciliation may replay an identical, fenced Solve.
             authorize(replay=True)
+            if model.get("schema") == "fullmag.cpu_mpi.model.v2":
+                from .microlab_mpi_solve import _stage_model
+
+                _stage_model(send, identity, model)
+                authorize(replay=True)
             submit, reconcile = True, False
             continue
         reconcile = False
@@ -348,8 +389,14 @@ def _release(ledger, reservation, pause, task, reconcile):
         if done.get("operation") not in ("release_cpu_mpi", "status_cpu_mpi"):
             raise MicroLabPoolError("Invalid MPI release receipt.")
         current = reservation(done["operation"], saved=done, **release)
-    elif ledger.claim("release-request.json", release):
-        current = reservation("release_cpu_mpi", **release)
+    elif ledger.read("release-request.json") is None:
+        # A Solve may have been recovered after the allocation expired.
+        # Read the original attempt before deciding whether a release is needed.
+        current = reservation("status_cpu_mpi")
+        live = current["reservations"][0]
+        _confirm_status_placement(task, live)
+        if ledger.claim("release-request.json", release) and live["status"] == "RUNNING":
+            current = reservation("release_cpu_mpi", **release)
     else:
         current = reservation("status_cpu_mpi")
         if (reconcile and _canonical(ledger.read("release-request.json")) == _canonical(release)

@@ -84875,6 +84875,68 @@
                   {
                     "additionalProperties": false,
                     "properties": {
+                      "data_b64": {
+                        "maxLength": 60000,
+                        "type": "string"
+                      },
+                      "expected_attempt_id": {
+                        "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                        "type": "string"
+                      },
+                      "expected_slurm_job_id": {
+                        "pattern": "^[1-9][0-9]{0,18}$",
+                        "type": "string"
+                      },
+                      "offset": {
+                        "minimum": 0,
+                        "multipleOf": 45000,
+                        "type": "integer"
+                      },
+                      "operation": {
+                        "enum": [
+                          "stage_cpu_mpi_model"
+                        ],
+                        "type": "string"
+                      },
+                      "payload_bytes": {
+                        "maximum": 41943040,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "payload_sha256": {
+                        "pattern": "^[0-9a-f]{64}$",
+                        "type": "string"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "solve_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "task_id": {
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "request_id",
+                      "task_id",
+                      "expected_attempt_id",
+                      "expected_slurm_job_id",
+                      "solve_id",
+                      "payload_sha256",
+                      "payload_bytes",
+                      "offset",
+                      "data_b64"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
                       "expected_attempt_id": {
                         "pattern": "^[a-zA-Z0-9_-]{1,64}$",
                         "type": "string"
@@ -84884,112 +84946,266 @@
                         "type": "string"
                       },
                       "model": {
-                        "additionalProperties": false,
-                        "description": "Restricted regular box RK4; total cells <= 1048576 (FDM) or 131072 (FEM), unit m0 within 1e-10.",
-                        "properties": {
-                          "aex_j_m": {
-                            "maximum": 0.000001,
-                            "minimum": 0,
-                            "type": "number"
-                          },
-                          "alpha": {
-                            "maximum": 10,
-                            "minimum": 0,
-                            "type": "number"
-                          },
-                          "cells": {
-                            "items": {
-                              "maximum": 512,
-                              "minimum": 1,
-                              "type": "integer"
+                        "oneOf": [
+                          {
+                            "additionalProperties": false,
+                            "description": "Restricted regular box RK4; total cells <= 1048576 (FDM) or 131072 (FEM), unit m0 within 1e-10.",
+                            "properties": {
+                              "aex_j_m": {
+                                "maximum": 0.000001,
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "alpha": {
+                                "maximum": 10,
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "cells": {
+                                "items": {
+                                  "maximum": 512,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                "maxItems": 3,
+                                "minItems": 3,
+                                "type": "array"
+                              },
+                              "demag": {
+                                "type": "boolean"
+                              },
+                              "dt_s": {
+                                "maximum": 1e-9,
+                                "minimum": 1e-21,
+                                "type": "number"
+                              },
+                              "engine": {
+                                "enum": [
+                                  "fdm",
+                                  "fem"
+                                ],
+                                "type": "string"
+                              },
+                              "field_a_m": {
+                                "items": {
+                                  "maximum": 1000000000,
+                                  "minimum": -1000000000,
+                                  "type": "number"
+                                },
+                                "maxItems": 3,
+                                "minItems": 3,
+                                "type": "array"
+                              },
+                              "gamma0_m_a_s": {
+                                "exclusiveMinimum": 0,
+                                "maximum": 1000000000,
+                                "type": "number"
+                              },
+                              "m0": {
+                                "items": {
+                                  "maximum": 1.0000000001,
+                                  "minimum": -1.0000000001,
+                                  "type": "number"
+                                },
+                                "maxItems": 3,
+                                "minItems": 3,
+                                "type": "array"
+                              },
+                              "ms_a_m": {
+                                "exclusiveMinimum": 0,
+                                "maximum": 100000000,
+                                "type": "number"
+                              },
+                              "schema": {
+                                "enum": [
+                                  "fullmag.cpu_mpi.box.v1"
+                                ],
+                                "type": "string"
+                              },
+                              "spacing_m": {
+                                "items": {
+                                  "maximum": 0.001,
+                                  "minimum": 1e-12,
+                                  "type": "number"
+                                },
+                                "maxItems": 3,
+                                "minItems": 3,
+                                "type": "array"
+                              },
+                              "steps": {
+                                "maximum": 100000,
+                                "minimum": 1,
+                                "type": "integer"
+                              }
                             },
-                            "maxItems": 3,
-                            "minItems": 3,
-                            "type": "array"
-                          },
-                          "demag": {
-                            "type": "boolean"
-                          },
-                          "dt_s": {
-                            "maximum": 1e-9,
-                            "minimum": 1e-21,
-                            "type": "number"
-                          },
-                          "engine": {
-                            "enum": [
-                              "fdm",
-                              "fem"
+                            "required": [
+                              "schema",
+                              "engine",
+                              "cells",
+                              "spacing_m",
+                              "steps",
+                              "dt_s",
+                              "ms_a_m",
+                              "aex_j_m",
+                              "alpha",
+                              "gamma0_m_a_s",
+                              "m0",
+                              "field_a_m",
+                              "demag"
                             ],
-                            "type": "string"
+                            "type": "object"
                           },
-                          "field_a_m": {
-                            "items": {
-                              "maximum": 1000000000,
-                              "minimum": -1000000000,
-                              "type": "number"
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "alpha": {
+                                "maximum": 10,
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "atol": {
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "cells": {
+                                "items": {
+                                  "maximum": 512,
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "maxItems": 3,
+                                "minItems": 3,
+                                "type": "array"
+                              },
+                              "demag": {
+                                "type": "boolean"
+                              },
+                              "dt_max": {
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "dt_min": {
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "dt_s": {
+                                "maximum": 1e-9,
+                                "minimum": 1e-21,
+                                "type": "number"
+                              },
+                              "engine": {
+                                "enum": [
+                                  "fdm",
+                                  "fem"
+                                ],
+                                "type": "string"
+                              },
+                              "field_a_m": {
+                                "items": {
+                                  "maximum": 1000000000,
+                                  "minimum": -1000000000,
+                                  "type": "number"
+                                },
+                                "maxItems": 3,
+                                "minItems": 3,
+                                "type": "array"
+                              },
+                              "gamma0_m_a_s": {
+                                "exclusiveMinimum": 0,
+                                "maximum": 1000000000,
+                                "type": "number"
+                              },
+                              "growth_limit": {
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "integrator": {
+                                "enum": [
+                                  "rk4",
+                                  "rk45"
+                                ],
+                                "type": "string"
+                              },
+                              "ntets": {
+                                "maximum": 200000,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "nvertices": {
+                                "maximum": 100000,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "payload_bytes": {
+                                "maximum": 41943040,
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "payload_sha256": {
+                                "pattern": "^[0-9a-f]{64}$",
+                                "type": "string"
+                              },
+                              "rtol": {
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "safety": {
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "schema": {
+                                "enum": [
+                                  "fullmag.cpu_mpi.model.v2"
+                                ],
+                                "type": "string"
+                              },
+                              "shrink_limit": {
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "spacing_m": {
+                                "items": {
+                                  "maximum": 0.001,
+                                  "minimum": 0,
+                                  "type": "number"
+                                },
+                                "maxItems": 3,
+                                "minItems": 3,
+                                "type": "array"
+                              },
+                              "steps": {
+                                "maximum": 100000,
+                                "minimum": 1,
+                                "type": "integer"
+                              }
                             },
-                            "maxItems": 3,
-                            "minItems": 3,
-                            "type": "array"
-                          },
-                          "gamma0_m_a_s": {
-                            "exclusiveMinimum": 0,
-                            "maximum": 1000000000,
-                            "type": "number"
-                          },
-                          "m0": {
-                            "items": {
-                              "maximum": 1.0000000001,
-                              "minimum": -1.0000000001,
-                              "type": "number"
-                            },
-                            "maxItems": 3,
-                            "minItems": 3,
-                            "type": "array"
-                          },
-                          "ms_a_m": {
-                            "exclusiveMinimum": 0,
-                            "maximum": 100000000,
-                            "type": "number"
-                          },
-                          "schema": {
-                            "enum": [
-                              "fullmag.cpu_mpi.box.v1"
+                            "required": [
+                              "schema",
+                              "engine",
+                              "integrator",
+                              "cells",
+                              "spacing_m",
+                              "steps",
+                              "dt_s",
+                              "alpha",
+                              "gamma0_m_a_s",
+                              "field_a_m",
+                              "demag",
+                              "atol",
+                              "rtol",
+                              "dt_min",
+                              "dt_max",
+                              "safety",
+                              "growth_limit",
+                              "shrink_limit",
+                              "nvertices",
+                              "ntets",
+                              "payload_sha256",
+                              "payload_bytes"
                             ],
-                            "type": "string"
-                          },
-                          "spacing_m": {
-                            "items": {
-                              "maximum": 0.001,
-                              "minimum": 1e-12,
-                              "type": "number"
-                            },
-                            "maxItems": 3,
-                            "minItems": 3,
-                            "type": "array"
-                          },
-                          "steps": {
-                            "maximum": 100000,
-                            "minimum": 1,
-                            "type": "integer"
+                            "type": "object"
                           }
-                        },
-                        "required": [
-                          "schema",
-                          "engine",
-                          "cells",
-                          "spacing_m",
-                          "steps",
-                          "dt_s",
-                          "ms_a_m",
-                          "aex_j_m",
-                          "alpha",
-                          "gamma0_m_a_s",
-                          "m0",
-                          "field_a_m",
-                          "demag"
-                        ],
-                        "type": "object"
+                        ]
                       },
                       "operation": {
                         "enum": [
@@ -85178,7 +85394,7 @@
                             "type": "string"
                           },
                           "project_id": {
-                            "description": "Only a personal Shared Runner can omit the project.",
+                            "description": "Personal PCSS modes may omit the project; project-backed modes require a positive ID.",
                             "minimum": 1,
                             "type": [
                               "integer",
@@ -85365,7 +85581,7 @@
                         "type": "string"
                       },
                       "project_id": {
-                        "description": "Only a personal Shared Runner can omit the project.",
+                        "description": "Personal PCSS modes may omit the project; project-backed modes require a positive ID.",
                         "minimum": 1,
                         "type": [
                           "integer",
@@ -85432,8 +85648,12 @@
                         "type": "string"
                       },
                       "project_id": {
-                        "minimum": 0,
-                        "type": "integer"
+                        "description": "Null is allowed only for a temporary remote-controlled allocation.",
+                        "minimum": 1,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
                       },
                       "request_id": {
                         "format": "uuid",
@@ -85446,6 +85666,12 @@
                         "type": "array"
                       },
                       "time_limit": {
+                        "type": "string"
+                      },
+                      "workspace": {
+                        "enum": [
+                          "temporary"
+                        ],
                         "type": "string"
                       }
                     },
@@ -85639,6 +85865,69 @@
               "application/json": {
                 "schema": {
                   "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "accepted_bytes": {
+                          "maximum": 45000,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "expected_attempt_id": {
+                          "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+                          "type": "string"
+                        },
+                        "expected_slurm_job_id": {
+                          "pattern": "^[1-9][0-9]{0,18}$",
+                          "type": "string"
+                        },
+                        "offset": {
+                          "minimum": 0,
+                          "multipleOf": 45000,
+                          "type": "integer"
+                        },
+                        "operation": {
+                          "enum": [
+                            "stage_cpu_mpi_model"
+                          ],
+                          "type": "string"
+                        },
+                        "payload_bytes": {
+                          "maximum": 41943040,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "payload_sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        },
+                        "request_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "solve_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "task_id": {
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "request_id",
+                        "task_id",
+                        "expected_attempt_id",
+                        "expected_slurm_job_id",
+                        "solve_id",
+                        "payload_sha256",
+                        "payload_bytes",
+                        "offset",
+                        "accepted_bytes"
+                      ],
+                      "type": "object"
+                    },
                     {
                       "additionalProperties": false,
                       "description": "Summary is present only for succeeded solves; it contains the total energy and maximum worker RSS.",
@@ -85947,7 +86236,7 @@
                               "type": "string"
                             },
                             "project_id": {
-                              "description": "Only a personal Shared Runner can omit the project.",
+                              "description": "Personal PCSS modes may omit the project; project-backed modes require a positive ID.",
                               "minimum": 1,
                               "type": [
                                 "integer",
@@ -86133,7 +86422,7 @@
                           "type": "string"
                         },
                         "project_id": {
-                          "description": "Only a personal Shared Runner can omit the project.",
+                          "description": "Personal PCSS modes may omit the project; project-backed modes require a positive ID.",
                           "minimum": 1,
                           "type": [
                             "integer",
@@ -86229,7 +86518,10 @@
                               },
                               "project_id": {
                                 "minimum": 1,
-                                "type": "integer"
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
                               },
                               "retry_count": {
                                 "minimum": 0,
@@ -86287,13 +86579,17 @@
                           "type": "array"
                         },
                         "cpu_mpi_box_solve_enabled": {
-                          "description": "Enables restricted Box RK4 submissions to an existing CPU MPI reservation.",
+                          "description": "Enables CPU MPI Solve on an existing reservation.",
                           "type": "boolean"
                         },
                         "cpu_mpi_max_nodes": {
                           "description": "Per-owner node ceiling for explicit CPU reservations. Zero disables new requests.",
                           "minimum": 0,
                           "type": "integer"
+                        },
+                        "cpu_mpi_model_v2_enabled": {
+                          "description": "Enables staged CPU MPI model v2.",
+                          "type": "boolean"
                         },
                         "cpu_mpi_open_requests": {
                           "description": "Open CPU MPI reservation requests owned by the current account, newest first.",
@@ -86372,8 +86668,11 @@
                                 "type": "string"
                               },
                               "project_id": {
-                                "minimum": 0,
-                                "type": "integer"
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
                               },
                               "status": {
                                 "type": "string"
@@ -87563,7 +87862,10 @@
                   },
                   "project_id": {
                     "minimum": 1,
-                    "type": "integer"
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
                   },
                   "request_id": {
                     "format": "uuid",
@@ -87583,7 +87885,6 @@
                 },
                 "required": [
                   "name",
-                  "project_id",
                   "partition",
                   "requested_device",
                   "num_cpus",
@@ -88539,7 +88840,10 @@
                             "type": "string"
                           },
                           "project_id": {
-                            "type": "integer"
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
                           },
                           "ready_at_ms": {
                             "format": "int64",

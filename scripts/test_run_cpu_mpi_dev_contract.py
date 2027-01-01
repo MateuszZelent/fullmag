@@ -104,7 +104,9 @@ class CpuMpiGateTests(unittest.TestCase):
             with patch.dict(gate.os.environ, env, clear=True), patch.object(
                     gate, "run_case", side_effect=lambda path, name, _: calls.append((path, name))):
                 gate.main()
-                self.assertEqual(len(set(calls)), 71)
+                self.assertEqual(len(set(calls)), 83)
+                for case in gate.SPATIAL_CASES:
+                    self.assertIn((fem / "cpu-mpi", case), calls)
                 for lane in ("fdm", "fem"):
                     for ranks in (1, 2, 3, 4, 5, 6, 10, 15):
                         self.assertIn((fem / "cpu-mpi", f"cpu_mpi_solve_{lane}_{ranks}"), calls)
@@ -144,7 +146,7 @@ class CpuMpiGateTests(unittest.TestCase):
             with patch.dict(gate.os.environ, env, clear=True), patch.object(
                     gate, "run_case", side_effect=lambda path, name, _: calls.append(name)):
                 gate.main(early=True)
-                self.assertEqual(tuple(calls), gate.RUNTIME_CASES + gate.SOLVE_CASES + gate.FEM_CASES + gate.FDM_EXCHANGE_CASES)
+                self.assertEqual(tuple(calls), gate.RUNTIME_CASES + gate.SOLVE_CASES + gate.SPATIAL_CASES + gate.FEM_CASES + gate.FDM_EXCHANGE_CASES)
                 # The final gate must still require the FDM build.
                 with self.assertRaises((KeyError, SystemExit)):
                     gate.main()

@@ -181,7 +181,7 @@ bool LlgStepper::rk4(MPI_Comm comm, Field &state, double &time, double dt,
 
 StepResult LlgStepper::rk45(MPI_Comm comm, Field &state, double &time, double dt,
     const LlgPolicy &p, const AdaptiveLlgPolicy &a, AdaptiveHistory &history,
-    LlgMetrics &metrics, std::string &error, bool inject_endpoint_failure) {
+    LlgMetrics &metrics, std::string &error, bool inject_endpoint_failure, bool bounded_end) {
     if (comm == MPI_COMM_NULL) { error = "null MPI communicator"; return StepResult::failed; }
     bool ok = ready_ && exchange_.ready(comm) &&
         (!poisson_ || poisson_->ready_for(comm, exchange_.spaces())) &&
@@ -200,8 +200,11 @@ StepResult LlgStepper::rk45(MPI_Comm comm, Field &state, double &time, double dt
         const double length = std::hypot(state[0][i], state[1][i], state[2][i]);
         ok = ok && std::isfinite(length) && std::abs(length - 1.0) <= 1e-10;
     }
+    const auto interval = bounded_end && dt < a.controller.dt_min
+        ? fullmag::adaptive::AttemptInterval::bounded_rk45_stage_end
+        : fullmag::adaptive::AttemptInterval::ordinary;
     const auto initial = fullmag::adaptive::decide(
-        a.controller, {dt, 0.0, history.previous_error, history.has_previous});
+        a.controller, {dt, 0.0, history.previous_error, history.has_previous}, interval);
     ok = ok && initial.kind != fullmag::adaptive::DecisionKind::failed;
     if (!fullmag::mpi::all_ok(comm, ok)) {
         error = "invalid distributed adaptive state or policy"; return StepResult::failed;
@@ -210,14 +213,14 @@ StepResult LlgStepper::rk45(MPI_Comm comm, Field &state, double &time, double dt
         a.controller.dt_min, a.controller.dt_max, a.controller.safety,
         a.controller.growth_limit, a.controller.shrink_limit, a.atol, a.rtol,
         a.norm_tolerance, a.max_spin_rotation, history.previous_error,
-        history.has_previous ? 1.0 : 0.0};
-    double lo[12], hi[12];
-    const int min_rc = MPI_Allreduce(values, lo, 12, MPI_DOUBLE, MPI_MIN, comm);
-    const int max_rc = MPI_Allreduce(values, hi, 12, MPI_DOUBLE, MPI_MAX, comm);
+        history.has_previous ? 1.0 : 0.0, bounded_end ? 1.0 : 0.0};
+    double lo[13], hi[13];
+    const int min_rc = MPI_Allreduce(values, lo, 13, MPI_DOUBLE, MPI_MIN, comm);
+    const int max_rc = MPI_Allreduce(values, hi, 13, MPI_DOUBLE, MPI_MAX, comm);
     const bool matching_llg = matching_values(comm, p, time, dt);
     ok = min_rc == MPI_SUCCESS && max_rc == MPI_SUCCESS && matching_llg;
     if (min_rc == MPI_SUCCESS && max_rc == MPI_SUCCESS)
-        for (int i = 0; i < 12; ++i) ok = ok && lo[i] == hi[i];
+        for (int i = 0; i < 13; ++i) ok = ok && lo[i] == hi[i];
     if (!fullmag::mpi::all_ok(comm, ok)) {
         error = "adaptive policy, history or time differs across ranks"; return StepResult::failed;
     }
@@ -283,7 +286,7 @@ StepResult LlgStepper::rk45(MPI_Comm comm, Field &state, double &time, double dt
     if (a.norm_tolerance > 0) acceptance = std::max(acceptance, global_max[1] / a.norm_tolerance);
     if (a.max_spin_rotation > 0) acceptance = std::max(acceptance, global_max[2] / a.max_spin_rotation);
     const auto decision = fullmag::adaptive::decide(
-        a.controller, {dt, acceptance, history.previous_error, history.has_previous});
+        a.controller, {dt, acceptance, history.previous_error, history.has_previous}, interval);
     LlgMetrics staged;
     staged.normalized_error = acceptance;
     staged.weighted_rms_error = global_sum[1] > 0 ?

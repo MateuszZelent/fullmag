@@ -2,6 +2,7 @@
 use super::reservations::{valid_attempt, valid_id, valid_job};
 use super::valid_rank_count;
 use serde::{Deserialize, Serialize};
+mod model_v2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -12,7 +13,7 @@ enum Engine {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Model {
+struct BoxModel {
     schema: String,
     engine: Engine,
     cells: [u32; 3],
@@ -32,7 +33,7 @@ fn between(x: f64, lo: f64, hi: f64) -> bool {
     x.is_finite() && (lo..=hi).contains(&x)
 }
 
-impl Model {
+impl BoxModel {
     fn valid(&self) -> bool {
         let count = self
             .cells
@@ -60,6 +61,43 @@ impl Model {
             && norm.is_finite()
             && (norm - 1.0).abs() <= 1e-10
             && self.field_a_m.iter().all(|&x| between(x, -1e9, 1e9))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Model {
+    Box(BoxModel),
+    Extended(model_v2::Model),
+}
+
+impl Model {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Box(model) => model.valid(),
+            Self::Extended(model) => model.valid(),
+        }
+    }
+
+    fn engine(&self) -> Engine {
+        match self {
+            Self::Box(model) => model.engine,
+            Self::Extended(model) => model.engine,
+        }
+    }
+
+    fn time(&self) -> f64 {
+        match self {
+            Self::Box(model) => model.dt_s * f64::from(model.steps),
+            Self::Extended(model) => model.time(),
+        }
+    }
+
+    fn steps(&self) -> u32 {
+        match self {
+            Self::Box(model) => model.steps,
+            Self::Extended(model) => model.steps(),
+        }
     }
 }
 
@@ -117,12 +155,12 @@ impl Solve {
     pub(in super::super) fn accepts(&self, reply: &Receipt) -> bool {
         self.valid()
             && self.identity().matches(&reply.identity())
-            && self.model.engine == reply.engine
+            && self.model.engine() == reply.engine
             && reply.valid()
             && reply.summary.as_ref().is_none_or(|s| {
-                s.steps == self.model.steps
-                    && (s.time_s - self.model.dt_s * f64::from(self.model.steps)).abs()
-                        <= (self.model.dt_s * f64::from(self.model.steps) * 1e-9).max(1e-30)
+                s.steps == self.model.steps()
+                    && (s.time_s - self.model.time()).abs()
+                        <= (self.model.time() * 1e-9).max(1e-30)
             })
     }
 }
@@ -133,6 +171,89 @@ impl Identity {
     }
     pub(in super::super) fn accepts(&self, reply: &Receipt) -> bool {
         self.valid() && self.matches(&reply.identity()) && reply.valid()
+    }
+}
+
+// Uploads are bound to the same solve identity as the subsequent command.
+// Each chunk is canonical base64 and has a fixed, bounded position.
+const CHUNK_BYTES: u64 = 45_000;
+const MAX_PAYLOAD_BYTES: u64 = 40 * 1_048_576;
+
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in super::super) struct StageModel {
+    request_id: String,
+    task_id: u64,
+    expected_attempt_id: String,
+    expected_slurm_job_id: String,
+    solve_id: String,
+    payload_sha256: String,
+    payload_bytes: u64,
+    offset: u64,
+    data_b64: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in super::super) struct StageReceipt {
+    request_id: String,
+    task_id: u64,
+    expected_attempt_id: String,
+    expected_slurm_job_id: String,
+    solve_id: String,
+    payload_sha256: String,
+    payload_bytes: u64,
+    offset: u64,
+    accepted_bytes: u64,
+}
+
+impl StageModel {
+    fn identity(&self) -> Identity {
+        Identity {
+            request_id: self.request_id.clone(),
+            task_id: self.task_id,
+            expected_attempt_id: self.expected_attempt_id.clone(),
+            expected_slurm_job_id: self.expected_slurm_job_id.clone(),
+            solve_id: self.solve_id.clone(),
+        }
+    }
+
+    fn chunk_len(&self) -> Option<u64> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        if !self.identity().valid() || !valid_digest(&self.payload_sha256)
+            || !(1..=MAX_PAYLOAD_BYTES).contains(&self.payload_bytes)
+            || self.offset >= self.payload_bytes || self.offset % CHUNK_BYTES != 0
+            || self.data_b64.len() > 60_000
+        {
+            return None;
+        }
+        let bytes = STANDARD.decode(&self.data_b64).ok()?;
+        let expected = CHUNK_BYTES.min(self.payload_bytes - self.offset);
+        (bytes.len() as u64 == expected && STANDARD.encode(&bytes) == self.data_b64)
+            .then_some(expected)
+    }
+
+    pub(in super::super) fn valid(&self) -> bool {
+        self.chunk_len().is_some()
+    }
+
+    pub(in super::super) fn accepts(&self, reply: &StageReceipt) -> bool {
+        let identity = Identity {
+            request_id: reply.request_id.clone(),
+            task_id: reply.task_id,
+            expected_attempt_id: reply.expected_attempt_id.clone(),
+            expected_slurm_job_id: reply.expected_slurm_job_id.clone(),
+            solve_id: reply.solve_id.clone(),
+        };
+        self.identity().matches(&identity)
+            && self.payload_sha256 == reply.payload_sha256
+            && self.payload_bytes == reply.payload_bytes
+            && self.offset == reply.offset
+            && self.chunk_len() == Some(reply.accepted_bytes)
     }
 }
 
@@ -328,6 +449,77 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod spatial_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn model(engine: &str) -> Value {
+        let fdm = engine == "fdm";
+        json!({
+            "schema":"fullmag.cpu_mpi.model.v2", "engine":engine, "integrator":"rk45",
+            "cells":if fdm { json!([8,4,2]) } else { json!([0,0,0]) },
+            "spacing_m":if fdm { json!([5e-9,5e-9,5e-9]) } else { json!([0,0,0]) },
+            "steps":10, "dt_s":1e-13, "alpha":0.5, "gamma0_m_a_s":221100.,
+            "field_a_m":[0.,0.,1000.], "demag":true, "atol":1e-6, "rtol":1e-4,
+            "dt_min":1e-15, "dt_max":1e-12, "safety":0.9, "growth_limit":2.,
+            "shrink_limit":0.2, "nvertices":if fdm { 0 } else { 4 },
+            "ntets":if fdm { 0 } else { 1 }, "payload_sha256":"a".repeat(64),
+            "payload_bytes":if fdm { 40*64 } else { 48*5 }
+        })
+    }
+
+    #[test]
+    fn spatial_descriptors_validate_geometry_controls_and_content_identity() {
+        for engine in ["fdm", "fem"] {
+            let input = model(engine);
+            assert!(serde_json::from_value::<Model>(input.clone()).unwrap().valid());
+            for (key, value) in [
+                ("payload_bytes", json!(1)), ("payload_sha256", json!("A".repeat(64))),
+                ("dt_min", json!(1e-12)), ("safety", json!(1.1)),
+                ("growth_limit", json!(1)), ("shrink_limit", json!(0)),
+            ] {
+                let mut changed = input.clone();
+                changed[key] = value;
+                assert!(!serde_json::from_value::<Model>(changed).unwrap().valid(), "{key}");
+            }
+            let mut rk4 = input.clone();
+            rk4["integrator"] = json!("rk4");
+            assert!(!serde_json::from_value::<Model>(rk4.clone()).unwrap().valid());
+            for key in ["atol", "rtol", "dt_min", "dt_max", "safety", "growth_limit", "shrink_limit"] {
+                rk4[key] = json!(0);
+            }
+            assert!(serde_json::from_value::<Model>(rk4).unwrap().valid());
+        }
+    }
+
+    #[test]
+    fn stage_receipts_bind_identity_and_exact_chunk() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let request = json!({
+            "request_id":"9ed25cb0-eda3-45a1-88c9-eab60fa246b7", "task_id":17,
+            "expected_attempt_id":"attempt_1", "expected_slurm_job_id":"1234",
+            "solve_id":"190b68ad-9a58-4e8d-a47c-6eaa9b96fb74",
+            "payload_sha256":"a".repeat(64), "payload_bytes":45003, "offset":45000,
+            "data_b64":STANDARD.encode([1,2,3])
+        });
+        let stage: StageModel = serde_json::from_value(request.clone()).unwrap();
+        assert!(stage.valid());
+        let mut response = request.clone();
+        response.as_object_mut().unwrap().remove("data_b64");
+        response["accepted_bytes"] = json!(3);
+        assert!(stage.accepts(&serde_json::from_value(response.clone()).unwrap()));
+        response["task_id"] = json!(18);
+        assert!(!stage.accepts(&serde_json::from_value(response).unwrap()));
+        for (key, value) in [("offset", json!(1)), ("data_b64", json!("AA==")),
+                             ("payload_sha256", json!("0")), ("payload_bytes", json!(0))] {
+            let mut bad = request.clone();
+            bad[key] = value;
+            assert!(!serde_json::from_value::<StageModel>(bad).unwrap().valid(), "{key}");
         }
     }
 }

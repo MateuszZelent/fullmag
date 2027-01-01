@@ -160,19 +160,31 @@ StepResult LlgStepper::rk45(std::vector<Vec3>& state, double& time, double dt,
                             const LlgParameters& p, const fullmag::adaptive::Policy& policy,
                             double tolerance, double previous_error, bool has_previous,
                             LlgMetrics& metrics) {
+    return rk45_scaled(state, time, dt, p, policy, tolerance, 0.0,
+                       previous_error, has_previous, metrics);
+}
+
+StepResult LlgStepper::rk45_scaled(std::vector<Vec3>& state, double& time, double dt,
+                            const LlgParameters& p, const fullmag::adaptive::Policy& policy,
+                            double atol, double rtol, double previous_error, bool has_previous,
+                            LlgMetrics& metrics, bool bounded_end) {
     if (!validate(state, time, dt, p)) return StepResult::failed;
     const auto comm = op_.communicator();
-    bool ok = policy.order_est == 4 && std::isfinite(tolerance) && tolerance > 0.0 &&
+    bool ok = policy.order_est == 4 && std::isfinite(atol) && atol >= 0.0 &&
+        std::isfinite(rtol) && rtol >= 0.0 && (atol > 0 || rtol > 0) &&
         std::isfinite(previous_error);
+    const auto interval = bounded_end && dt < policy.dt_min
+        ? fullmag::adaptive::AttemptInterval::bounded_rk45_stage_end
+        : fullmag::adaptive::AttemptInterval::ordinary;
     const double values[] = {static_cast<double>(policy.order_est), policy.dt_min, policy.dt_max,
-        policy.safety, policy.growth_limit, policy.shrink_limit, tolerance, previous_error,
-        has_previous ? 1.0 : 0.0};
+        policy.safety, policy.growth_limit, policy.shrink_limit, atol, rtol, previous_error,
+        has_previous ? 1.0 : 0.0, bounded_end ? 1.0 : 0.0};
     for (double x : values) ok = ok && std::isfinite(x);
     if (ok) {
-        const auto initial = fullmag::adaptive::decide(policy, {dt, 0.0, previous_error, has_previous});
+        const auto initial = fullmag::adaptive::decide(policy, {dt, 0.0, previous_error, has_previous}, interval);
         ok = initial.kind != fullmag::adaptive::DecisionKind::failed;
     }
-    if (!fullmag::mpi::all_ok(comm, ok) || !same_values(comm, values, 9))
+    if (!fullmag::mpi::all_ok(comm, ok) || !same_values(comm, values, 11))
         return StepResult::failed;
     // Dormand-Prince 5(4), with unit-sphere projection at each stage.
     static constexpr double a[6][7] = {
@@ -197,21 +209,27 @@ StepResult LlgStepper::rk45(std::vector<Vec3>& state, double& time, double dt,
     ok = true;
     for (std::size_t i = 0; i < state.size(); ++i) {
         if (!magnetic(op_.material()[i])) continue;
-        Vec3 e{};
-        for (int c = 0; c < 3; ++c)
+        Vec3 e{}, raw{};
+        static constexpr double high[6] = {35.0/384, 0, 500.0/1113, 125.0/192, -2187.0/6784, 11.0/84};
+        for (int c = 0; c < 3; ++c) {
+            raw[c] = state[i][c];
+            for (int s = 0; s < 6; ++s) raw[c] += dt * high[s] * k_[s][i][c];
             for (int s = 0; s < 7; ++s) e[c] += dt * error_weights[s] * k_[s][i][c];
-        const double n = norm(e) / tolerance;
-        ok = ok && std::isfinite(n);
+        }
+        const double scale = atol + rtol * std::max(norm(state[i]), norm(raw));
+        const double n = norm(e) / scale;
+        ok = ok && std::isfinite(scale) && scale > 0 && std::isfinite(n);
         local_error = std::max(local_error, n);
     }
     if (!fullmag::mpi::all_ok(comm, ok)) return StepResult::failed;
     double error = 0.0;
     checked(comm, MPI_Allreduce(&local_error, &error, 1, MPI_DOUBLE, MPI_MAX, comm));
-    const auto decision = fullmag::adaptive::decide(policy, {dt, error, previous_error, has_previous});
+    const auto decision = fullmag::adaptive::decide(policy, {dt, error, previous_error, has_previous}, interval);
     result.normalized_error = error; result.dt_next = decision.dt_next;
     metrics = result;
     if (decision.kind == fullmag::adaptive::DecisionKind::failed) return StepResult::failed;
     if (decision.kind == fullmag::adaptive::DecisionKind::retry) return StepResult::retry;
+    // Stage six evaluated the projected endpoint and reduced its diagnostics.
     state.swap(candidate_);
     time += dt;
     return StepResult::accepted;

@@ -1,4 +1,4 @@
-"""Restricted Fullmag Problem to a reserved CPU MPI RK4 solve.
+"""Fullmag Problem to an authenticated CPU MPI solve.
 
 The wire format is a materialization of the public Problem, not a second DSL.
 """
@@ -13,6 +13,7 @@ from .microlab_cpu_mpi import (
     _canonical, _plan, _send, _valid_node_count, _valid_rank_count, _valid_task,
 )
 from .microlab_pool import MicroLabPoolError
+from .microlab_mpi_spatial import SCHEMA, lower_spatial, stage_model as _stage_model
 
 
 def _uuid(value: str) -> bool:
@@ -112,7 +113,7 @@ def _model_valid(m: dict[str, Any]) -> bool:
 def _fits_partition(model: dict[str, Any], ranks: int) -> bool:
     nx, ny, nz = model["cells"]
     if model["engine"] == "fem":
-        return nx * ny * nz >= ranks
+        return (model["ntets"] if model["schema"] == SCHEMA else nx * ny * nz) >= ranks
     # FDM partitions only X and Y. Each process must own a nonempty tile.
     return any(ranks % px == 0 and ranks // px <= ny for px in range(1, min(nx, ranks) + 1))
 
@@ -123,8 +124,22 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
     from fullmag.model.problem import BackendTarget, ParallelExecutionPolicy, Problem
     from fullmag.world import StudyBuilder, _state
     if isinstance(problem, StudyBuilder):
-        if _state._declared_stages:
-            raise ValueError("Declared study stages are not supported; use a single time evolution")
+        if _state._has_sweep_nodes or _state._active_sweep_stack:
+            raise ValueError("A sweep needs a separate MPI solve per point.")
+        stages = _state._declared_stages
+        if stages:
+            stage = stages[0]
+            if (len(stages) != 1 or stage.entrypoint_kind != "flat_run" or stage.action is not None
+                    or stage.magnetization_assignments or stage.output_every_seconds is not None
+                    or stage.table_autosave is not None or stage.autosave is not None):
+                raise ValueError("CPU MPI requires one time evolution without additional outputs or actions.")
+            # Freeze exactly what add_run captured, including fields and solver controls.
+            model = _lower(problem.to_problem(stage_index=0), engine, steps)
+            duration = stage.default_until_seconds
+            if (duration is None or not math.isfinite(duration)
+                    or not math.isclose(steps * model["dt_s"], duration, rel_tol=1e-12)):
+                raise ValueError("Step count and sample interval must match the declared run duration.")
+            return model
         problem = problem.to_problem()
     if not isinstance(problem, Problem):
         raise TypeError("problem must be a Fullmag Problem or StudyBuilder")
@@ -137,13 +152,33 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
         raise ValueError("CPU MPI requires a strict double precision CPU problem without custom runtime metadata")
     if r.cpu_threads is not None or r.parallel_execution != ParallelExecutionPolicy():
         raise ValueError("CPU MPI thread and worker settings must come from the reservation")
+    if engine == "fem":
+        from .microlab_mpi_fem import validate_fem_space
+        validate_fem_space(problem)
     metadata = problem.runtime_metadata
+    if "mesh_workflow" in metadata:
+        # A linear inherited mesh default may repeat the canonical FEM hints.
+        # Reject build operations, custom regions and any unrepresented policy.
+        fem = getattr(problem.discretization, "fem", None)
+        if engine != "fem" or fem is None or fem.order != 1 or fem.mesh is not None:
+            raise ValueError("Unsupported MPI mesh workflow.")
+        h = fem.maximum_element_size
+        expected = dict(explicit_mesh_api=True, build_requested=False, build_target="mesh",
+                        fem=dict(order=1, hmax=h, mesh=None), operations=[],
+                        mesh_options=dict(maximum_element_size=h),
+                        default_mesh=dict(hmax=h, maximum_element_size=h, order=1),
+                        per_geometry=[dict(geometry=m.name, mode="inherit") for m in problem.magnets])
+        if metadata.get("study_universe") is not None:
+            expected.update(build_target="domain", domain_mesh_mode="generated_shared_domain_mesh")
+        if _canonical(metadata["mesh_workflow"]) != _canonical(expected):
+            raise ValueError("The mesh workflow must match the inherited linear FEM grid.")
+        metadata = {k: v for k, v in metadata.items() if k != "mesh_workflow"}
     if (set(metadata) - {"interactive_session_requested", "script_api_surface", "authored_demag_realization", "study_universe"}
             or metadata.get("interactive_session_requested", False) is not False
             or metadata.get("script_api_surface", "study") != "study"):
         raise ValueError("Custom runtime metadata is not supported")
-    # Avoid creating or reading a generated mesh. The restricted backend constructs
-    # its own regular grid; explicit mesh files and meshing policies are rejected.
+    # Validate the physics before constructing any spatial assets. Legacy box
+    # requests retain their byte-identical descriptor and worker implementation.
     ir = problem.to_ir(requested_backend=BackendTarget(engine), include_geometry_assets=False)
     allowed = {"ir_version", "problem_meta", "geometry", "regions", "materials", "magnets",
                "energy_terms", "study", "backend_policy", "validation_profile", "physics_graph"}
@@ -153,8 +188,17 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
         raise ValueError("Unsupported physics or ProblemIR version")
     try:
         geom, region, material, magnet = (ir["geometry"]["entries"], ir["regions"], ir["materials"], ir["magnets"])
-        if not (len(geom) == len(region) == len(material) == len(magnet) == 1):
-            raise ValueError("Exactly one box, region, material and magnet are required")
+        fem_hint = ir["backend_policy"]["discretization_hints"].get("fem") or {}
+        if (len(geom) != 1 or len(region) != 1 or len(material) != 1 or len(magnet) != 1
+                or geom[0].get("kind") != "box"
+                # An authored FEM airbox is part of the mesh, even around a box.
+                or (engine == "fem" and metadata.get("study_universe") is not None)
+                or (magnet[0].get("initial_magnetization") or {}).get("preset_kind") != "uniform"
+                or ir["study"].get("dynamics", {}).get("integrator") == "rk45"
+                or fem_hint.get("mesh") is not None
+                or (engine == "fem" and set(fem_hint) != {"order", "hmax", "mesh"})
+                or magnet[0].get("mesh_recipe") is not None):
+            return lower_spatial(problem, ir, engine, steps)
         g, reg, mat, mag = geom[0], region[0], material[0], magnet[0]
         universe = metadata.get("study_universe")
         if universe is not None and (
@@ -234,7 +278,7 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
 
 
 def export_microlab_cpu_mpi_problem(problem: Any, *, engine: Literal["fdm", "fem"], steps: int) -> str:
-    """Return canonical UTF-8 JSON for the restricted CPU MPI model.
+    """Return the canonical descriptor. Spatial binary data travels separately via Compute.
 
     The output contains only the validated model. It carries no reservation,
     request, solve identity, commands or filesystem paths.
@@ -297,6 +341,12 @@ def solve_microlab_cpu_mpi(request_id: str, *, reservation: dict[str, Any], solv
     )
     if not any(_fits_partition(model, count) for count in layouts):
         raise ValueError(f"{engine.upper()} grid cannot be partitioned across the reserved MPI ranks")
+    if model["schema"] == SCHEMA:
+        def send(q):
+            return _send(q, local_api_url, local_api_token, session_handle)
+        if send({"operation": "catalog"}).get("cpu_mpi_model_v2_enabled") is not True:
+            raise MicroLabPoolError("MicroLab has not verified the spatial CPU MPI worker.")
+        _stage_model(send, identity, model)
     body = dict(operation="solve_cpu_mpi", **identity, model=model)
     return _reply(_send(body, local_api_url, local_api_token, session_handle), body, nodes, ranks)
 

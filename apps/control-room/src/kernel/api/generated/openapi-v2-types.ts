@@ -39227,9 +39227,22 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    data_b64: string;
                     expected_attempt_id: string;
                     expected_slurm_job_id: string;
-                    /** @description Restricted regular box RK4; total cells <= 1048576 (FDM) or 131072 (FEM), unit m0 within 1e-10. */
+                    offset: number;
+                    /** @enum {string} */
+                    operation: "stage_cpu_mpi_model";
+                    payload_bytes: number;
+                    payload_sha256: string;
+                    /** Format: uuid */
+                    request_id: string;
+                    /** Format: uuid */
+                    solve_id: string;
+                    task_id: number;
+                } | {
+                    expected_attempt_id: string;
+                    expected_slurm_job_id: string;
                     model: {
                         aex_j_m: number;
                         alpha: number;
@@ -39244,6 +39257,32 @@ export interface operations {
                         ms_a_m: number;
                         /** @enum {string} */
                         schema: "fullmag.cpu_mpi.box.v1";
+                        spacing_m: number[];
+                        steps: number;
+                    } | {
+                        alpha: number;
+                        atol: number;
+                        cells: number[];
+                        demag: boolean;
+                        dt_max: number;
+                        dt_min: number;
+                        dt_s: number;
+                        /** @enum {string} */
+                        engine: "fdm" | "fem";
+                        field_a_m: number[];
+                        gamma0_m_a_s: number;
+                        growth_limit: number;
+                        /** @enum {string} */
+                        integrator: "rk4" | "rk45";
+                        ntets: number;
+                        nvertices: number;
+                        payload_bytes: number;
+                        payload_sha256: string;
+                        rtol: number;
+                        safety: number;
+                        /** @enum {string} */
+                        schema: "fullmag.cpu_mpi.model.v2";
+                        shrink_limit: number;
                         spacing_m: number[];
                         steps: number;
                     };
@@ -39289,7 +39328,7 @@ export interface operations {
                         num_gpus?: 0;
                         /** @enum {string} */
                         partition: "standard" | "proxima-cpu";
-                        /** @description Only a personal Shared Runner can omit the project. */
+                        /** @description Personal PCSS modes may omit the project; project-backed modes require a positive ID. */
                         project_id?: number | null;
                     };
                 } | {
@@ -39326,7 +39365,7 @@ export interface operations {
                     operation: "plan_cpu_mpi";
                     /** @enum {string} */
                     partition: "standard" | "proxima-cpu";
-                    /** @description Only a personal Shared Runner can omit the project. */
+                    /** @description Personal PCSS modes may omit the project; project-backed modes require a positive ID. */
                     project_id?: number | null;
                 } | {
                     /** @enum {string} */
@@ -39341,11 +39380,14 @@ export interface operations {
                     operation: "enqueue";
                     /** @enum {string} */
                     partition?: "proxima" | "proxima-cpu" | "standard";
-                    project_id: number;
+                    /** @description Null is allowed only for a temporary remote-controlled allocation. */
+                    project_id: number | null;
                     /** Format: uuid */
                     request_id: string;
                     scripts: string[];
                     time_limit: string;
+                    /** @enum {string} */
+                    workspace?: "temporary";
                 } | {
                     /** @enum {string} */
                     operation: "connect";
@@ -39390,6 +39432,20 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        accepted_bytes: number;
+                        expected_attempt_id: string;
+                        expected_slurm_job_id: string;
+                        offset: number;
+                        /** @enum {string} */
+                        operation: "stage_cpu_mpi_model";
+                        payload_bytes: number;
+                        payload_sha256: string;
+                        /** Format: uuid */
+                        request_id: string;
+                        /** Format: uuid */
+                        solve_id: string;
+                        task_id: number;
+                    } | {
                         /** @enum {string} */
                         engine: "fdm" | "fem";
                         expected_attempt_id: string;
@@ -39450,7 +39506,7 @@ export interface operations {
                             num_gpus?: 0;
                             /** @enum {string} */
                             partition: "standard" | "proxima-cpu";
-                            /** @description Only a personal Shared Runner can omit the project. */
+                            /** @description Personal PCSS modes may omit the project; project-backed modes require a positive ID. */
                             project_id?: number | null;
                         };
                     } | {
@@ -39484,7 +39540,7 @@ export interface operations {
                         operation: "plan_cpu_mpi";
                         /** @enum {string} */
                         partition: "standard" | "proxima-cpu";
-                        /** @description Only a personal Shared Runner can omit the project. */
+                        /** @description Personal PCSS modes may omit the project; project-backed modes require a positive ID. */
                         project_id: number | null;
                         reasons: "MPI_RUNTIME_UNQUALIFIED"[];
                     } | {
@@ -39500,7 +39556,7 @@ export interface operations {
                             name: string;
                             next_retry_at: string | null;
                             partition: string;
-                            project_id: number;
+                            project_id: number | null;
                             retry_count: number;
                             slurm_job_id: string | null;
                             started_at: string | null;
@@ -39509,10 +39565,12 @@ export interface operations {
                             temporary_engine?: boolean;
                             time_limit: string;
                         }[];
-                        /** @description Enables restricted Box RK4 submissions to an existing CPU MPI reservation. */
+                        /** @description Enables CPU MPI Solve on an existing reservation. */
                         cpu_mpi_box_solve_enabled?: boolean;
                         /** @description Per-owner node ceiling for explicit CPU reservations. Zero disables new requests. */
                         cpu_mpi_max_nodes?: number;
+                        /** @description Enables staged CPU MPI model v2. */
+                        cpu_mpi_model_v2_enabled?: boolean;
                         /** @description Open CPU MPI reservation requests owned by the current account, newest first. */
                         cpu_mpi_open_requests?: string[];
                         enabled: boolean;
@@ -39528,7 +39586,7 @@ export interface operations {
                         workers: {
                             id: number;
                             name: string;
-                            project_id: number;
+                            project_id: number | null;
                             status: string;
                         }[];
                     } | {
@@ -39892,7 +39950,7 @@ export interface operations {
                     num_cpus: number;
                     /** @enum {string} */
                     partition: "proxima" | "proxima-cpu" | "standard";
-                    project_id: number;
+                    project_id?: number | null;
                     /** Format: uuid */
                     request_id?: string;
                     /** @enum {string} */
@@ -40301,7 +40359,7 @@ export interface operations {
                             num_cpus: number;
                             /** @enum {string} */
                             partition: "proxima" | "proxima-cpu" | "standard";
-                            project_id: number;
+                            project_id: number | null;
                             /** Format: int64 */
                             ready_at_ms?: number;
                             /** @enum {string} */

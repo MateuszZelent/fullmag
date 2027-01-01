@@ -158,7 +158,7 @@ describe("ComputeEngineDialog", () => {
     expect(mockQueue).not.toHaveBeenCalled();
   });
 
-  it("shows actual study stages on demand and never chooses the first project", async () => {
+  it("shows actual study stages on demand using the personal allocation", async () => {
     const { updatePolicy, createReservation } = setup();
     await mountDialog();
     expect(radio("local").checked).toBe(true);
@@ -168,8 +168,9 @@ describe("ComputeEngineDialog", () => {
     expect(document.body.textContent).toContain("Initial state");
     expect(document.body.textContent).toContain("Measurement");
     expect(document.body.textContent).not.toContain("Disabled stage");
-    expect(document.body.textContent).toContain("Search projects");
-    expect(button("Apply").disabled).toBe(true);
+    expect(document.body.textContent).toContain("Personal MicroLab allocation");
+    expect(document.body.textContent).not.toContain("Search projects");
+    expect(button("Apply").disabled).toBe(false);
     expect(mockQueue).toHaveBeenCalledTimes(1);
     expect(createReservation).not.toHaveBeenCalled();
     expect(updatePolicy).not.toHaveBeenCalled();

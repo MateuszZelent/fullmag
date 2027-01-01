@@ -26,6 +26,11 @@ FDM_CASES = FDM_EXCHANGE_CASES + ("fdm_mpi_uneven_halo_collective_reject", "fdm_
 SOLVE_CASES = tuple(
     f"cpu_mpi_solve_{lane}_{ranks}" for lane in ("fdm", "fem") for ranks in (1, 2, 3, 4, 5, 6, 10, 15)
 )
+SPATIAL_CASES = tuple(
+    f"cpu_mpi_model_{lane}_{method}_{case}"
+    for lane in ("fem", "fdm") for method in ("rk4", "rk45")
+    for case in ("analytic", "spatial", "demag")
+)
 FEM_CASES = (
     "fem_mpi_shared_vertex_exchange", "fem_mpi_air_only_rank", "fem_mpi_permuted_element_ids",
     "fem_mpi_poisson_dirichlet", "fem_mpi_poisson_air_only_rank", "fem_mpi_poisson_collective_reject",
@@ -53,21 +58,22 @@ def run_case(build_root: Path, name: str, report_root: Path) -> None:
     report = report_root / f"{name}.xml"
     environment = dict(os.environ, OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1",
                        OMP_NUM_THREADS="1", OMP_DYNAMIC="FALSE", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
-    if name in SOLVE_CASES:
+    if name in SOLVE_CASES or name in SPATIAL_CASES:
         # Local correctness checks may exceed the DEV CPU budget. Never set this on PCSS.
         environment["OMPI_MCA_rmaps_base_oversubscribe"] = "1"
-    if name in FEM_CASES or name in RUNTIME_CASES or name in SOLVE_CASES:
+    if name in FEM_CASES or name in RUNTIME_CASES or name in SOLVE_CASES or name in SPATIAL_CASES:
         # Keep CPU MFEM, hypre and libCEED together even in the combined DEV image.
         environment["LD_LIBRARY_PATH"] = os.pathsep.join(
             part for part in ("/opt/fullmag-mfem-cpu/lib", "/opt/fullmag-metis/lib",
                              environment.get("LD_LIBRARY_PATH")) if part)
     cmake = environment.get("FULLMAG_CMAKE", "cmake")
     ctest = str(Path(cmake).with_name("ctest")) if Path(cmake).is_absolute() else "ctest"
+    timeout = 300 if name in SPATIAL_CASES else 60
     argv = [ctest, "--test-dir", str(build_root), "--output-on-failure", "--no-tests=error",
-            "--timeout", "60", "--output-junit", str(report), "-R", f"^{name}$"]
+            "--timeout", str(timeout), "--output-junit", str(report), "-R", f"^{name}$"]
     print("[cpu-mpi]", *argv, flush=True)
     try:
-        result = subprocess.run(argv, env=environment, timeout=75, check=False)
+        result = subprocess.run(argv, env=environment, timeout=timeout + 15, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"{name}: CTest could not finish: {error}") from error
     if result.returncode:
@@ -82,7 +88,8 @@ def main(*, early: bool = False) -> None:
             or os.environ.get("FULLMAG_INTERNAL_NATIVE_CONTRACTS") != "cpu-mpi"):
         raise SystemExit("Select cpu-mpi through the managed Docker DEV launcher")
     fem = Path(os.environ["FULLMAG_FEM_NATIVE_BUILD_ROOT"]) / "cpu-mpi"
-    suites = [(fem, RUNTIME_CASES), (fem, SOLVE_CASES), (fem / "backends/fem", FEM_CASES)]
+    suites = [(fem, RUNTIME_CASES), (fem, SOLVE_CASES), (fem, SPATIAL_CASES),
+              (fem / "backends/fem", FEM_CASES)]
     if early:
         suites.append((fem, FDM_EXCHANGE_CASES))
     roots = [fem]

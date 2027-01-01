@@ -32,6 +32,68 @@
                   "expected_attempt_id",
                   "expected_slurm_job_id",
                   "solve_id",
+                  "payload_sha256",
+                  "payload_bytes",
+                  "offset",
+                  "data_b64"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "stage_cpu_mpi_model"
+                    ]
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "task_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt_id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+                  },
+                  "expected_slurm_job_id": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]{0,18}$"
+                  },
+                  "solve_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "payload_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "payload_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 41943040
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "multipleOf": 45000
+                  },
+                  "data_b64": {
+                    "type": "string",
+                    "maxLength": 60000
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "operation",
+                  "request_id",
+                  "task_id",
+                  "expected_attempt_id",
+                  "expected_slurm_job_id",
+                  "solve_id",
                   "model"
                 ],
                 "properties": {
@@ -62,112 +124,266 @@
                     "format": "uuid"
                   },
                   "model": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": [
-                      "schema",
-                      "engine",
-                      "cells",
-                      "spacing_m",
-                      "steps",
-                      "dt_s",
-                      "ms_a_m",
-                      "aex_j_m",
-                      "alpha",
-                      "gamma0_m_a_s",
-                      "m0",
-                      "field_a_m",
-                      "demag"
-                    ],
-                    "properties": {
-                      "schema": {
-                        "type": "string",
-                        "enum": [
-                          "fullmag.cpu_mpi.box.v1"
-                        ]
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "schema",
+                          "engine",
+                          "cells",
+                          "spacing_m",
+                          "steps",
+                          "dt_s",
+                          "ms_a_m",
+                          "aex_j_m",
+                          "alpha",
+                          "gamma0_m_a_s",
+                          "m0",
+                          "field_a_m",
+                          "demag"
+                        ],
+                        "properties": {
+                          "schema": {
+                            "type": "string",
+                            "enum": [
+                              "fullmag.cpu_mpi.box.v1"
+                            ]
+                          },
+                          "engine": {
+                            "type": "string",
+                            "enum": [
+                              "fdm",
+                              "fem"
+                            ]
+                          },
+                          "cells": {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "items": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 512
+                            }
+                          },
+                          "spacing_m": {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "items": {
+                              "type": "number",
+                              "minimum": 1e-12,
+                              "maximum": 0.001
+                            }
+                          },
+                          "steps": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100000
+                          },
+                          "dt_s": {
+                            "type": "number",
+                            "minimum": 1e-21,
+                            "maximum": 1e-09
+                          },
+                          "ms_a_m": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "maximum": 100000000.0
+                          },
+                          "aex_j_m": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1e-06
+                          },
+                          "alpha": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 10
+                          },
+                          "gamma0_m_a_s": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "maximum": 1000000000.0
+                          },
+                          "m0": {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "items": {
+                              "type": "number",
+                              "minimum": -1.0000000001,
+                              "maximum": 1.0000000001
+                            }
+                          },
+                          "field_a_m": {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "items": {
+                              "type": "number",
+                              "minimum": -1000000000.0,
+                              "maximum": 1000000000.0
+                            }
+                          },
+                          "demag": {
+                            "type": "boolean"
+                          }
+                        },
+                        "description": "Restricted regular box RK4; total cells <= 1048576 (FDM) or 131072 (FEM), unit m0 within 1e-10."
                       },
-                      "engine": {
-                        "type": "string",
-                        "enum": [
-                          "fdm",
-                          "fem"
-                        ]
-                      },
-                      "cells": {
-                        "type": "array",
-                        "minItems": 3,
-                        "maxItems": 3,
-                        "items": {
-                          "type": "integer",
-                          "minimum": 1,
-                          "maximum": 512
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "schema",
+                          "engine",
+                          "integrator",
+                          "cells",
+                          "spacing_m",
+                          "steps",
+                          "dt_s",
+                          "alpha",
+                          "gamma0_m_a_s",
+                          "field_a_m",
+                          "demag",
+                          "atol",
+                          "rtol",
+                          "dt_min",
+                          "dt_max",
+                          "safety",
+                          "growth_limit",
+                          "shrink_limit",
+                          "nvertices",
+                          "ntets",
+                          "payload_sha256",
+                          "payload_bytes"
+                        ],
+                        "properties": {
+                          "schema": {
+                            "type": "string",
+                            "enum": [
+                              "fullmag.cpu_mpi.model.v2"
+                            ]
+                          },
+                          "engine": {
+                            "type": "string",
+                            "enum": [
+                              "fdm",
+                              "fem"
+                            ]
+                          },
+                          "integrator": {
+                            "type": "string",
+                            "enum": [
+                              "rk4",
+                              "rk45"
+                            ]
+                          },
+                          "cells": {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "items": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 512
+                            }
+                          },
+                          "spacing_m": {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "items": {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 0.001
+                            }
+                          },
+                          "steps": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100000
+                          },
+                          "dt_s": {
+                            "type": "number",
+                            "minimum": 1e-21,
+                            "maximum": 1e-09
+                          },
+                          "alpha": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 10
+                          },
+                          "gamma0_m_a_s": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "maximum": 1000000000.0
+                          },
+                          "field_a_m": {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "items": {
+                              "type": "number",
+                              "minimum": -1000000000.0,
+                              "maximum": 1000000000.0
+                            }
+                          },
+                          "demag": {
+                            "type": "boolean"
+                          },
+                          "atol": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "rtol": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "dt_min": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "dt_max": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "safety": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "growth_limit": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "shrink_limit": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "nvertices": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 100000
+                          },
+                          "ntets": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 200000
+                          },
+                          "payload_sha256": {
+                            "type": "string",
+                            "pattern": "^[0-9a-f]{64}$"
+                          },
+                          "payload_bytes": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 41943040
+                          }
                         }
-                      },
-                      "spacing_m": {
-                        "type": "array",
-                        "minItems": 3,
-                        "maxItems": 3,
-                        "items": {
-                          "type": "number",
-                          "minimum": 1e-12,
-                          "maximum": 0.001
-                        }
-                      },
-                      "steps": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100000
-                      },
-                      "dt_s": {
-                        "type": "number",
-                        "minimum": 1e-21,
-                        "maximum": 1e-09
-                      },
-                      "ms_a_m": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "maximum": 100000000.0
-                      },
-                      "aex_j_m": {
-                        "type": "number",
-                        "minimum": 0,
-                        "maximum": 1e-06
-                      },
-                      "alpha": {
-                        "type": "number",
-                        "minimum": 0,
-                        "maximum": 10
-                      },
-                      "gamma0_m_a_s": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "maximum": 1000000000.0
-                      },
-                      "m0": {
-                        "type": "array",
-                        "minItems": 3,
-                        "maxItems": 3,
-                        "items": {
-                          "type": "number",
-                          "minimum": -1.0000000001,
-                          "maximum": 1.0000000001
-                        }
-                      },
-                      "field_a_m": {
-                        "type": "array",
-                        "minItems": 3,
-                        "maxItems": 3,
-                        "items": {
-                          "type": "number",
-                          "minimum": -1000000000.0,
-                          "maximum": 1000000000.0
-                        }
-                      },
-                      "demag": {
-                        "type": "boolean"
                       }
-                    },
-                    "description": "Restricted regular box RK4; total cells <= 1048576 (FDM) or 131072 (FEM), unit m0 within 1e-10."
+                    ]
                   }
                 }
               },
@@ -225,7 +441,7 @@
                     "required": ["mode", "partition", "allocation"],
                     "properties": {
                       "mode": {"type": "string", "enum": ["pcss_runner", "pcss_per_compute", "pcss_reserved", "headless", "remote-controlled", "remote", "pool"]},
-                      "project_id": {"type": ["integer", "null"], "minimum": 1, "description": "Only a personal Shared Runner can omit the project."},
+                      "project_id": {"type": ["integer", "null"], "minimum": 1, "description": "Personal PCSS modes may omit the project; project-backed modes require a positive ID."},
                       "partition": {"type": "string", "enum": ["standard", "proxima-cpu"]},
                       "allocation": {
                         "type": "object",
@@ -272,7 +488,7 @@
                 "properties": {
                   "operation": { "type": "string", "enum": ["plan_cpu_mpi"] },
                   "mode": { "type": "string", "enum": ["pcss_runner", "pcss_per_compute", "pcss_reserved", "headless", "remote-controlled", "remote", "pool"] },
-                  "project_id": { "type": ["integer", "null"], "minimum": 1, "description": "Only a personal Shared Runner can omit the project." },
+                  "project_id": { "type": ["integer", "null"], "minimum": 1, "description": "Personal PCSS modes may omit the project; project-backed modes require a positive ID." },
                   "partition": { "type": "string", "enum": ["standard", "proxima-cpu"] },
                   "allocation": {
                     "type": "object",
@@ -329,8 +545,12 @@
                     ]
                   },
                   "project_id": {
-                    "type": "integer",
-                    "minimum": 0
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "description": "Null is allowed only for a temporary remote-controlled allocation."
                   },
                   "name": {
                     "type": "string"
@@ -369,6 +589,12 @@
                       "proxima",
                       "proxima-cpu",
                       "standard"
+                    ]
+                  },
+                  "workspace": {
+                    "type": "string",
+                    "enum": [
+                      "temporary"
                     ]
                   }
                 }
@@ -527,6 +753,69 @@
                     "expected_attempt_id",
                     "expected_slurm_job_id",
                     "solve_id",
+                    "payload_sha256",
+                    "payload_bytes",
+                    "offset",
+                    "accepted_bytes"
+                  ],
+                  "properties": {
+                    "operation": {
+                      "type": "string",
+                      "enum": [
+                        "stage_cpu_mpi_model"
+                      ]
+                    },
+                    "request_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "task_id": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "expected_attempt_id": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+                    },
+                    "expected_slurm_job_id": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,18}$"
+                    },
+                    "solve_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "payload_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "payload_bytes": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 41943040
+                    },
+                    "offset": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "multipleOf": 45000
+                    },
+                    "accepted_bytes": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 45000
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "operation",
+                    "request_id",
+                    "task_id",
+                    "expected_attempt_id",
+                    "expected_slurm_job_id",
+                    "solve_id",
                     "engine",
                     "state",
                     "nodes",
@@ -659,7 +948,7 @@
                       "required": ["mode", "partition", "allocation"],
                       "properties": {
                         "mode": {"type": "string", "enum": ["pcss_runner", "pcss_per_compute", "pcss_reserved", "headless", "remote-controlled", "remote", "pool"]},
-                        "project_id": {"type": ["integer", "null"], "minimum": 1, "description": "Only a personal Shared Runner can omit the project."},
+                        "project_id": {"type": ["integer", "null"], "minimum": 1, "description": "Personal PCSS modes may omit the project; project-backed modes require a positive ID."},
                         "partition": {"type": "string", "enum": ["standard", "proxima-cpu"]},
                         "allocation": {
                           "type": "object",
@@ -708,7 +997,7 @@
                   "properties": {
                     "operation": { "type": "string", "enum": ["plan_cpu_mpi"] },
                     "mode": { "type": "string", "enum": ["pcss_runner", "pcss_per_compute", "pcss_reserved", "headless", "remote-controlled", "remote", "pool"] },
-                    "project_id": { "type": ["integer", "null"], "minimum": 1, "description": "Only a personal Shared Runner can omit the project." },
+                    "project_id": { "type": ["integer", "null"], "minimum": 1, "description": "Personal PCSS modes may omit the project; project-backed modes require a positive ID." },
                     "partition": { "type": "string", "enum": ["standard", "proxima-cpu"] },
                     "allocation": {
                       "type": "object",
@@ -803,8 +1092,8 @@
                             "type": "string"
                           },
                           "project_id": {
-                            "type": "integer",
-                            "minimum": 0
+                            "type": ["integer", "null"],
+                            "minimum": 1
                           }
                         }
                       }
@@ -813,7 +1102,8 @@
                       "type": "boolean"
                     },
                     "cpu_mpi_max_nodes": { "type": "integer", "minimum": 0, "description": "Per-owner node ceiling for explicit CPU reservations. Zero disables new requests." },
-                    "cpu_mpi_box_solve_enabled": { "type": "boolean", "description": "Enables restricted Box RK4 submissions to an existing CPU MPI reservation." },
+                    "cpu_mpi_box_solve_enabled": { "type": "boolean", "description": "Enables CPU MPI Solve on an existing reservation." },
+                    "cpu_mpi_model_v2_enabled": { "type": "boolean", "description": "Enables staged CPU MPI model v2." },
                     "cpu_mpi_open_requests": {
                       "type": "array", "maxItems": 100, "uniqueItems": true,
                       "items": { "type": "string", "format": "uuid" },
@@ -890,7 +1180,7 @@
                             "type": "string"
                           },
                           "project_id": {
-                            "type": "integer",
+                            "type": ["integer", "null"],
                             "minimum": 1
                           },
                           "partition": {

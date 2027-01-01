@@ -683,7 +683,7 @@ class MicroLabRemoteEngine:
     ) -> dict[str, Any]:
         """Run or resume an on-demand CPU MPI time evolution through MicroLab.
 
-        The current worker supports only the strict FEM/FDM RK4 box contract.
+        The worker supports the qualified CPU MPI model contract.
         Set result="summary" explicitly. No field archive or Zarr is returned.
         Use a new private checkpoint directory for each independent run. After
         a timeout, call again with the same directory and unchanged problem.
@@ -696,6 +696,35 @@ class MicroLabRemoteEngine:
 
         return compute(self, problem, engine, steps, result, Path(checkpoint), timeout_s, poll_interval_s, reconcile)
 
+    def mpi_outputs(self, problem: Any, *, checkpoint: str | Path) -> dict[str, Any]:
+        """Read a completed Solve's final field and tables without reserving or replaying it.
+
+        Pass the original model and its individual compute checkpoint. The returned
+        ids array indexes global FDM cells or magnetic FEM vertices, and m has
+        shape (len(ids), 3). The trajectory and resources arrays include named
+        columns in trajectory_columns and resource_columns. This requires a
+        MicroLab worker that signed the output manifest at completion.
+        """
+        from .remote_engine_mpi_outputs import fetch
+
+        return fetch(self, problem, Path(checkpoint))
+
+    def mpi_reservation(
+        self, *, mode: str, checkpoint: str | Path, duration: int | str | None = None, model_version: int | None = None,
+    ):
+        """Open one reusable CPU MPI worker through the MicroLab queue.
+
+        pcss_reserved and pcss_runner allow a personal allocation. headless,
+        remote-controlled, remote and pool require an authorized project.
+        Use reserve_microlab_cpu_mpi for a pool with multiple workers.
+
+        Keep the checkpoint on a private local filesystem. Each solve needs its
+        own checkpoint. An unconfirmed solve keeps the allocation for recovery.
+        """
+        from .remote_engine_mpi_session import MpiReservation
+
+        return MpiReservation(self, mode, Path(checkpoint), duration, model_version)
+
     def reserve(
         self,
         *,
@@ -707,8 +736,8 @@ class MicroLabRemoteEngine:
         """Allocate a persistent warm PCSS Reserved Engine (`30 min – 7 days`)."""
         self._require_legacy_worker()
         pid = project_id if project_id is not None else self.project_id
-        if pid is None:
-            raise ValueError("project_id is required to allocate a PCSS Reserved Engine.")
+        if pid is not None:
+            _validate_positive_int("project_id", pid)
         dur_min = (
             parse_reserved_duration_minutes(duration)
             if duration is not None

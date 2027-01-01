@@ -4317,7 +4317,7 @@ mod tests {
         fn enqueue_worker<'a>(
             &'a self,
             _access_token: &'a str,
-            _project_id: u64,
+            _project_id: Option<u64>,
             _name: &'a str,
             _partition: Partition,
             _num_cpus: u32,

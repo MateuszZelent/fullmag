@@ -7,7 +7,6 @@ import { useId } from "react";
 import type { PcssEngineDefaults } from "@/kernel/api/apiTypes";
 import { MAX_CPU_MPI_NODES, maxRanksPerNode } from "@/kernel/resources/cpuMpiTopology";
 import { describeRunnerPartition, runnerImageIdentity, type RunnerSummary } from "@/kernel/api/microLabRunners";
-import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
 import { RunnerCapabilityGroups } from "@/shared/compute/RunnerCapabilityGroups";
 import { RunnerImageIdentity } from "@/shared/compute/RunnerImageIdentity";
 import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
@@ -75,11 +74,11 @@ export function ComputeAllocation({
     <section className="fm-ce__allocation" aria-label="MicroLab resources">
       {!shared && <div className="fm-ce__grid">
         <div className="fm-ce__project">
-          <MicroLabProjectPicker id={id} projects={catalog.projects}
-            value={data.project_id ?? null} select={project_id => change({ project_id })} />
-          {!catalog.loading && (catalog.error || !catalog.projects.length) && (
-            <Button size="sm" type="button" onClick={catalog.retry}>Retry</Button>
+          {data.project_id == null ? <p>Personal MicroLab allocation · results sync locally.</p> : (
+            <><p>Saved MicroLab project {data.project_id}</p>
+              <Button size="sm" type="button" onClick={() => change({ project_id: undefined })}>Use personal allocation</Button></>
           )}
+          {catalog.error && <Button size="sm" type="button" onClick={catalog.retry}>Retry</Button>}
         </div>
         <label className="fm-ce__field">
           Partition
@@ -117,7 +116,7 @@ export function ComputeAllocation({
           </label>
         </div>
         <p>{reserved
-          ? "Keep the allocation between runs. Idle time also uses your project budget."
+          ? "Keep the allocation between runs. Idle time counts toward the allocation."
           : shared
             ? "Queue this study on a runner you already reserved from HOME. No new Slurm allocation is created."
             : "Compute queues a task when needed. Fullmag releases it after copying results."}</p>
@@ -138,16 +137,12 @@ export function ComputeAllocation({
             </select>
           </label>
           {automatic && <div className="fm-ce__grid">
-            <label className="fm-ce__field">Runner project
-              <select value={data.project_id ?? ""} onChange={event => change({
-                project_id: event.target.value ? Number(event.target.value) : undefined,
-              })}>
-                <option value="">No project</option>
-                {[...new Set([data.project_id, ...runners.map(item => item.project_id)])]
-                  .filter((id): id is number => id != null)
-                  .map(id => <option key={id} value={id}>Project {id}</option>)}
-              </select>
-            </label>
+            <div className="fm-ce__project">
+              {data.project_id == null ? <p>Personal MicroLab runner</p> : (
+                <><p>Saved MicroLab project {data.project_id}</p>
+                  <Button size="sm" type="button" onClick={() => change({ project_id: undefined })}>Use personal runner</Button></>
+              )}
+            </div>
             <label className="fm-ce__field">Runner partition
               <select value={data.partition} onChange={event => change({
                 partition: event.target.value as PcssEngineDefaults["partition"],

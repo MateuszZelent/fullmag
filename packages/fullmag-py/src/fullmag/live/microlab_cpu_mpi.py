@@ -62,7 +62,7 @@ def _plan(spec: dict[str, Any]) -> dict[str, Any]:
             or memory % 1024 or not 24 <= memory // 1024 <= (700 if spec["mode"] == "remote" else 1024)):
         raise ValueError("Invalid MicroLab CPU MPI specification")
     project = spec["project_id"]
-    if not ((project is None and spec["mode"] == "pcss_runner") or
+    if not ((project is None and spec["mode"] in ("pcss_runner", "pcss_reserved", "pcss_per_compute")) or
             (type(project) is int and project > 0)):
         raise ValueError("Invalid MicroLab project scope")
     reserved = r * t + 4

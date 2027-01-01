@@ -1,4 +1,5 @@
 #include "solve.hpp"
+#include "model_io.hpp"
 #include "fullmag_cpu_mpi.h"
 #include "fullmag_mpi_consensus.hpp"
 
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <string_view>
 #include <fstream>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -51,28 +53,74 @@ bool read_model(MPI_Comm comm, int rank, Input &in, bool &fem) {
     check(comm, MPI_Bcast(buf.data(), count, MPI_CHAR, 0, comm));
     std::istringstream packet(std::string(buf.data(), count));
     std::string version, engine, extra;
-    if (!(packet >> version >> engine) || version != "fullmag.cpu_mpi.box.v1" ||
-        (engine != "fdm" && engine != "fem")) return false;
+    if (!(packet >> version >> engine) || (engine != "fdm" && engine != "fem")) return false;
     fem = engine == "fem";
-    int cells = 1;
-    for (auto &n : in.cells) {
-        if (!(packet >> n) || n < 1 || n > 512) return false;
-        cells *= n;
+    if (version == "fullmag.cpu_mpi.box.v1") {
+        int cells = 1;
+        for (auto &n : in.cells) {
+            if (!(packet >> n) || n < 1 || n > 512) return false;
+            cells *= n;
+        }
+        if (cells > (fem ? 131072 : 1048576)) return false;
+        for (auto &h : in.spacing)
+            if (!(packet >> h) || !(h >= 1e-12 && h <= 1e-3)) return false;
+        if (!(packet >> in.steps >> in.dt >> in.ms >> in.exchange >> in.alpha >> in.gamma0)
+            || in.steps < 1 || in.steps > 100000 || !(in.dt >= 1e-21 && in.dt <= 1e-9)
+            || !(in.ms > 0 && in.ms <= 1e8) || !(in.exchange >= 0 && in.exchange <= 1e-6)
+            || !(in.alpha >= 0 && in.alpha <= 10) || !(in.gamma0 > 0 && in.gamma0 <= 1e9))
+            return false;
+        for (auto &m : in.m0) if (!(packet >> m)) return false;
+        const auto norm = std::hypot(in.m0[0], in.m0[1], in.m0[2]);
+        if (!(std::abs(norm - 1) <= 1e-10)) return false;
+        for (auto &m : in.m0) m /= norm;
+        for (auto &h : in.field) if (!(packet >> h) || !(std::abs(h) <= 1e9)) return false;
+        return (packet >> in.demag) && !(packet >> extra);
     }
-    if (cells > (fem ? 131072 : 1048576)) return false;
-    for (auto &h : in.spacing)
-        if (!(packet >> h) || !(h >= 1e-12 && h <= 1e-3)) return false;
-    if (!(packet >> in.steps >> in.dt >> in.ms >> in.exchange >> in.alpha >> in.gamma0)
-        || in.steps < 1 || in.steps > 100000 || !(in.dt >= 1e-21 && in.dt <= 1e-9)
-        || !(in.ms > 0 && in.ms <= 1e8) || !(in.exchange >= 0 && in.exchange <= 1e-6)
-        || !(in.alpha >= 0 && in.alpha <= 10) || !(in.gamma0 > 0 && in.gamma0 <= 1e9))
-        return false;
-    for (auto &m : in.m0) if (!(packet >> m)) return false;
-    const auto norm = std::hypot(in.m0[0], in.m0[1], in.m0[2]);
-    if (!(std::abs(norm - 1) <= 1e-10)) return false;
-    for (auto &m : in.m0) m /= norm;
+    if (version != "fullmag.cpu_mpi.model.v2") return false;
+    std::string method;
+    int demag = -1;
+    if (!(packet >> method) || (method != "rk4" && method != "rk45")) return false;
+    in.spatial = true;
+    in.adaptive = method == "rk45";
+    std::uint64_t cells = 1;
+    for (auto &n : in.cells) {
+        if (!(packet >> n) || n < 0 || n > 512) return false;
+        cells *= static_cast<std::uint64_t>(n);
+    }
+    for (auto &h : in.spacing) if (!(packet >> h) || !std::isfinite(h)) return false;
+    if (!(packet >> in.steps >> in.dt >> in.alpha >> in.gamma0)) return false;
     for (auto &h : in.field) if (!(packet >> h) || !(std::abs(h) <= 1e9)) return false;
-    return (packet >> in.demag) && !(packet >> extra);
+    if (!(packet >> demag >> in.atol >> in.rtol >> in.dt_min >> in.dt_max >>
+          in.safety >> in.growth_limit >> in.shrink_limit >> in.vertices >> in.tets) ||
+        (packet >> extra) || (demag != 0 && demag != 1) ||
+        in.steps < 1 || in.steps > 100000 || !(in.dt >= 1e-21 && in.dt <= 1e-9) ||
+        !(in.alpha >= 0 && in.alpha <= 10) || !(in.gamma0 > 0 && in.gamma0 <= 1e9))
+        return false;
+    in.demag = demag != 0;
+    if (fem) {
+        if (cells != 0 || in.cells != std::array<int,3>{0,0,0} ||
+            in.spacing != std::array<double,3>{0,0,0} || in.vertices < 4 ||
+            in.vertices > 100000 || !in.tets || in.tets > 200000) return false;
+    } else {
+        if (!cells || cells > 1048576 || in.vertices || in.tets) return false;
+        for (double h : in.spacing) if (!(h >= 1e-12 && h <= 1e-3)) return false;
+    }
+    const std::array<double, 7> controls{in.atol, in.rtol, in.dt_min, in.dt_max,
+                                         in.safety, in.growth_limit, in.shrink_limit};
+    for (double v : controls) if (!std::isfinite(v)) return false;
+    if (in.adaptive) {
+        if (in.atol < 0 || in.rtol < 0 || !(in.atol > 0 || in.rtol > 0) ||
+            !(in.dt_min > 0 && in.dt_max >= in.dt_min && in.dt >= in.dt_min) ||
+            !(in.safety > 0 && in.safety <= 1) || !(in.growth_limit > 1) ||
+            !(in.shrink_limit > 0 && in.shrink_limit < 1)) return false;
+    } else {
+        for (double v : controls) if (v != 0) return false;
+    }
+    // Every rank checks the length of the shared file before reading its records.
+    const std::uint64_t bytes = fem ? in.vertices * 48 + in.tets * 48 : cells * 40;
+    std::error_code ec;
+    return std::filesystem::file_size("model.bin", ec) == bytes && !ec;
+
 }
 
 bool write_field(int rank, const Output &out) {

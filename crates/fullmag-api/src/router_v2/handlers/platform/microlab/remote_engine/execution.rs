@@ -1012,7 +1012,7 @@ impl HybridEngineCoordinator {
             .driver
             .enqueue_worker(
                 access_token,
-                entry.project_id.ok_or("Choose a project.")?,
+                entry.project_id,
                 &name,
                 opts.partition,
                 opts.num_cpus,
@@ -1203,7 +1203,7 @@ impl HybridEngineCoordinator {
                     lease.status,
                     ReservationStatus::Ready | ReservationStatus::Detached
                 ) || lease.owner_id != entry.owner_id
-                    || Some(lease.project_id) != entry.project_id
+                    || lease.project_id != entry.project_id
                     || lease.partition != entry.policy.pcss_defaults.partition
                     || lease.requested_device != entry.policy.pcss_defaults.requested_device
                 {

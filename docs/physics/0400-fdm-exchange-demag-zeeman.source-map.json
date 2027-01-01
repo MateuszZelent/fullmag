@@ -528,6 +528,18 @@
       "symbol": "main",
       "responsibility": "jawna próba przez ABI i odmowa niezgodnych planów",
       "backend": "FDM GPU FP64"
+    },
+    {
+      "id": "scaled_rk45",
+      "path": "backends/fdm/cpu/distributed/llg.cpp",
+      "symbol": "rk45_scaled",
+      "responsibility": "Scale embedded error with absolute and relative tolerances"
+    },
+    {
+      "id": "spatial_test",
+      "path": "native/mpi/tests/spatial.py",
+      "symbol": "run",
+      "responsibility": "Compare spatial and analytic results across ranks"
     }
   ],
   "public_api": {

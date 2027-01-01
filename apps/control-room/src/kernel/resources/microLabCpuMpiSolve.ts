@@ -4,7 +4,8 @@ import { validCpuMpiTopology } from "./cpuMpiTopology";
 type SolveOperation = "solve_cpu_mpi" | "status_cpu_mpi_solve";
 export type CpuMpiSolveCommand = Extract<MicroLabCommand, { operation: SolveOperation }>;
 export type CpuMpiSolveReply = Extract<MicroLabQueueReply, { operation: SolveOperation }>;
-export type CpuMpiBox = Extract<CpuMpiSolveCommand, { operation: "solve_cpu_mpi" }>["model"];
+type CpuMpiModel = Extract<CpuMpiSolveCommand, { operation: "solve_cpu_mpi" }>["model"];
+export type CpuMpiBox = Extract<CpuMpiModel, { schema: "fullmag.cpu_mpi.box.v1" }>;
 
 const boxKeys = [
   "schema", "engine", "cells", "spacing_m", "steps", "dt_s", "ms_a_m",

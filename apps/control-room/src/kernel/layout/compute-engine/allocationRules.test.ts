@@ -51,6 +51,16 @@ describe("PCSS allocation resources", () => {
     expect(withStudyMpiDefaults({ study: { requested_device: "gpu", compute_resources } }, defaults)).toBe(defaults);
   });
 
+  it("uses the personal allocation with no projects while checking saved project IDs", () => {
+    const personal = { ...catalog, projects: [] };
+    const { project_id: _project, ...withoutProject } = defaults;
+    for (const target of ["pcss_per_compute", "pcss_reserved"] as const) {
+      expect(allocationProblem(withoutProject, target, personal)).toBeNull();
+      expect(allocationProblem(defaults, target, personal)).toContain("unavailable");
+      expect(allocationProblem({ ...defaults, project_id: 0 }, target, catalog)).toContain("unavailable");
+    }
+  });
+
   it("counts service cores separately from the six simulation cores on each host", () => {
     expect(allocationProblem(mpi, "pcss_per_compute", catalog)).toBeNull();
     expect(allocationProblem({ ...mpi, num_cpus: 5 }, "pcss_per_compute", catalog)).not.toBeNull();

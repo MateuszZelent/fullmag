@@ -278,6 +278,24 @@
       "path": "native/mpi/solve_fem.cpp",
       "symbol": "solve_fem",
       "responsibility": "Run reserved CPU qualification on a partitioned Cartesian mesh"
+    },
+    {
+      "id": "spatial_import",
+      "path": "native/mpi/solve_fem.cpp",
+      "symbol": "load_mesh",
+      "responsibility": "Import spatial Tet4 materials and initial state"
+    },
+    {
+      "id": "sample_advance",
+      "path": "native/mpi/advance.hpp",
+      "symbol": "advance_sample",
+      "responsibility": "Advance to fixed sample boundaries"
+    },
+    {
+      "id": "spatial_test",
+      "path": "native/mpi/tests/spatial.py",
+      "symbol": "run",
+      "responsibility": "Compare spatial and analytic results across ranks"
     }
   ],
   "public_api": {

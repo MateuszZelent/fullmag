@@ -808,7 +808,10 @@ konfiguracje na jednym hoście bez GPU. Dla układu bez nagłówka MPI bibliotek
 FFTW uruchamia cztery testy wymiany. Z kompletem bibliotek wymaga wszystkich
 28 przypadków FDM. Test ten nie kwalifikuje sieci klastra ani obrazu DEV.
 
-W profilu `cpu-mpi` przed kompilacją aplikacji uruchamiamy 69 testów.
+W profilu `cpu-mpi` przed kompilacją aplikacji uruchamiamy 83 testy.
+Dwanaście porównuje modele przestrzenne FEM i FDM dla RK4 i RK45
+na jednej i trzech rangach. Obejmują precesję analityczną, niejednorodne
+materiały, demagnetyzację i odrzucenie uszkodzonego wejścia.
 Szesnaście z nich sprawdza wykonanie Solve na 1, 2, 3, 4, 5, 6, 10 i 15
 rangach FEM oraz FDM na jednym hoście. Liczba lokalnych rang może przekroczyć
 liczbę rdzeni przydzielonych do testu. Czasy tych prób nie mierzą skalowania.
