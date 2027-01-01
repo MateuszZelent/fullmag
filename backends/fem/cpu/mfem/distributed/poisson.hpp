@@ -14,6 +14,7 @@ struct PoissonPolicy {
     double relative_tolerance = 1e-10;
     double absolute_tolerance = 0.0;
     int max_iterations = 500;
+    int amg_iteration_limit = 64; // Remaining iterations can correct the true residual.
 };
 
 struct PoissonResult {
@@ -23,7 +24,8 @@ struct PoissonResult {
     double field_energy = 0.0; // J, 0.5 mu0 integral |grad u|^2
     double rhs_norm = 0.0;
     double residual_norm = 0.0;
-    int iterations = 0;
+    int iterations = 0; // Total across both phases.
+    int correction_iterations = 0;
 };
 
 bool recover_parallel_demag(MPI_Comm comm, ParallelSpaces &spaces,

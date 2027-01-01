@@ -158,6 +158,10 @@ bool compare(MPI_Comm comm, bool air_rank, bool reject) {
         if (rank == 0) inconsistent.max_iterations += 1;
         accepted = op.solve_poisson_dirichlet(comm, m, inconsistent, result, error);
         if (!fullmag::mpi::all_ok(comm, !accepted)) return false;
+        inconsistent = policy;
+        if (rank == 0) inconsistent.amg_iteration_limit = 1;
+        accepted = op.solve_poisson_dirichlet(comm, m, inconsistent, result, error);
+        if (!fullmag::mpi::all_ok(comm, !accepted)) return false;
         // A zero source must converge without dividing by the RHS norm.
         auto zero = m;
         for (auto &component : zero) component = 0.0;
@@ -166,6 +170,15 @@ bool compare(MPI_Comm comm, bool air_rank, bool reject) {
              close(result.rhs_norm, 0.0, 0.0, 1e-25) &&
              close(result.residual_norm, 0.0, 0.0, 1e-25);
         if (!fullmag::mpi::all_ok(comm, ok)) return false;
+    }
+    if (reject) {
+        PoissonPolicy exhausted = policy;
+        exhausted.max_iterations = 1;
+        result.iterations = -1;
+        const bool accepted = op.solve_poisson_dirichlet(comm, m, exhausted, result, error);
+        if (!fullmag::mpi::all_ok(comm, !accepted && result.iterations == -1)) return false;
+        // Force a real correction and compare the combined solution with serial MFEM.
+        policy.amg_iteration_limit = 1;
     }
     if (!op.solve_poisson_dirichlet(comm, m, policy, result, error)) {
         if (rank == 0) std::fprintf(stderr, "Poisson solve: %s\n", error.c_str());
@@ -179,7 +192,10 @@ bool compare(MPI_Comm comm, bool air_rank, bool reject) {
     ok = serial_reference(mesh, ms, serial_u, serial_energy, serial_h);
     ok = ok && close(result.energy, serial_energy, 2e-10, 1e-20) &&
          close(result.field_energy, result.energy, 2e-10, 1e-20) &&
-         result.rhs_norm > 0 && result.residual_norm <= 1e-9 * result.rhs_norm;
+         result.rhs_norm > 0 && result.residual_norm <= policy.relative_tolerance * result.rhs_norm &&
+         result.iterations <= policy.max_iterations &&
+         (!reject || (result.correction_iterations > 0 &&
+                      result.iterations == 1 + result.correction_iterations));
     mfem::ParGridFunction potential(&spaces.potential_space());
     potential.SetFromTrueDofs(result.potential);
     std::array<mfem::ParGridFunction,3> h = {

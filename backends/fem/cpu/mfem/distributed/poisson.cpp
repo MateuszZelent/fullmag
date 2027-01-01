@@ -33,13 +33,13 @@ bool finite_vector(const mfem::Vector &v) {
 }
 
 bool matching_policy(MPI_Comm comm, const PoissonPolicy &p) {
-    double values[3] = {p.relative_tolerance, p.absolute_tolerance,
-                        static_cast<double>(p.max_iterations)};
-    double lo[3], hi[3];
-    const int a = MPI_Allreduce(values, lo, 3, MPI_DOUBLE, MPI_MIN, comm);
-    const int b = MPI_Allreduce(values, hi, 3, MPI_DOUBLE, MPI_MAX, comm);
-    return a == MPI_SUCCESS && b == MPI_SUCCESS &&
-        lo[0] == hi[0] && lo[1] == hi[1] && lo[2] == hi[2];
+    double values[4] = {p.relative_tolerance, p.absolute_tolerance,
+                        static_cast<double>(p.max_iterations),
+                        static_cast<double>(p.amg_iteration_limit)};
+    double lo[4], hi[4];
+    const int a = MPI_Allreduce(values, lo, 4, MPI_DOUBLE, MPI_MIN, comm);
+    const int b = MPI_Allreduce(values, hi, 4, MPI_DOUBLE, MPI_MAX, comm);
+    return a == MPI_SUCCESS && b == MPI_SUCCESS && std::equal(lo, lo + 4, hi);
 }
 } // namespace
 
@@ -98,7 +98,7 @@ bool ParallelPoisson::solve_poisson_dirichlet(MPI_Comm comm,
     bool ok = ready_for(comm, spaces_) &&
         std::isfinite(policy.relative_tolerance) && policy.relative_tolerance > 0 &&
         std::isfinite(policy.absolute_tolerance) && policy.absolute_tolerance >= 0 &&
-        policy.max_iterations > 0;
+        policy.max_iterations > 0 && policy.amg_iteration_limit > 0;
     if (ok) {
         const int n = spaces_->scalar_space().GetTrueVSize();
         for (const auto &v : m) ok = ok && v.Size() == n && finite_vector(v);
@@ -134,40 +134,89 @@ bool ParallelPoisson::solve_poisson_dirichlet(MPI_Comm comm,
     }
     PoissonResult staged;
     staged.rhs_norm = std::sqrt(global_b2);
-    if (global_b2 > 0.0) {
+    const double threshold = std::max(policy.absolute_tolerance,
+                                      policy.relative_tolerance * staged.rhs_norm);
+    if (!std::isfinite(threshold)) {
+        error = "non-finite Poisson acceptance threshold"; return false;
+    }
+    auto solve = [&](mfem::HypreSolver &preconditioner, const mfem::Vector &load,
+                     mfem::Vector &solution, int budget, double relative_tol, int &used) {
         mfem::HyprePCG solver(comm);
         solver.SetOperator(*matrix_);
-        solver.SetPreconditioner(*amg_);
-        solver.SetTol(0.1 * policy.relative_tolerance);
-        solver.SetAbsTol(policy.absolute_tolerance);
-        solver.SetMaxIter(policy.max_iterations);
+        solver.SetPreconditioner(preconditioner);
+        solver.SetTol(relative_tol);
+        solver.SetAbsTol(0.1 * policy.absolute_tolerance);
+        solver.SetMaxIter(budget);
         solver.SetPrintLevel(0);
         HYPRE_PCGSetTwoNorm(static_cast<HYPRE_Solver>(solver), 1);
-        solver.Mult(*rhs, x);
-        solver.GetNumIterations(staged.iterations);
+        solver.Mult(load, solution);
+        int iterations = 0;
+        solver.GetNumIterations(iterations);
+        // Every rank must use the same remaining budget for the correction.
+        if (iterations < 0 || iterations > budget) iterations = -1;
+        const int counters[] = {iterations, -iterations};
+        int bounds[2] = {};
+        if (MPI_Allreduce(counters, bounds, 2, MPI_INT, MPI_MIN, comm) != MPI_SUCCESS ||
+            bounds[0] < 0 || bounds[0] != -bounds[1]) return false;
+        used = bounds[0];
+        return true;
+    };
+    auto measure = [&]() {
+        matrix_->Mult(x, residual);
+        residual -= *rhs;
+        double local[2] = {}, global[2] = {};
+        for (int i = 0; i < n; ++i) {
+            local[0] += residual[i] * residual[i];
+            local[1] += x[i] * (*rhs)[i];
+        }
+        if (!fullmag::mpi::all_ok(comm, finite_vector(x) && finite_vector(residual) &&
+                std::isfinite(local[0]) && std::isfinite(local[1])) ||
+            MPI_Allreduce(local, global, 2, MPI_DOUBLE, MPI_SUM, comm) != MPI_SUCCESS) return false;
+        staged.residual_norm = std::sqrt(global[0]);
+        staged.energy = 0.5 * kMu0 * global[1];
+        return std::isfinite(staged.residual_norm) && std::isfinite(staged.energy);
+    };
+    if (global_b2 > 0.0 && !solve(*amg_, *rhs, x,
+            std::min(policy.max_iterations, policy.amg_iteration_limit),
+            0.1 * policy.relative_tolerance, staged.iterations)) {
+        error = "invalid distributed Poisson iteration count"; return false;
     }
-    matrix_->Mult(x, residual);
-    residual -= *rhs;
-    double local[3] = {0.0, 0.0, 0.0}, global[3] = {};
-    for (int i = 0; i < n; ++i) {
-        local[0] += residual[i] * residual[i];
-        local[1] += x[i] * (*rhs)[i];
-        local[2] += x[i] * x[i];
-    }
-    ok = finite_vector(x) && finite_vector(residual) &&
-        std::isfinite(local[0]) && std::isfinite(local[1]) && std::isfinite(local[2]);
-    if (!fullmag::mpi::all_ok(comm, ok) ||
-        MPI_Allreduce(local, global, 3, MPI_DOUBLE, MPI_SUM, comm) != MPI_SUCCESS) {
+    if (!measure()) {
         error = "non-finite Poisson solution or residual"; return false;
     }
-    staged.residual_norm = std::sqrt(global[0]);
-    const double threshold = std::max(policy.absolute_tolerance,
-                                     policy.relative_tolerance * staged.rhs_norm);
-    staged.energy = 0.5 * kMu0 * global[1];
-    ok = std::isfinite(staged.residual_norm) && std::isfinite(staged.energy) &&
-        staged.residual_norm <= threshold && staged.energy >= 0.0;
-    if (!fullmag::mpi::all_ok(comm, ok)) {
-        error = "distributed Poisson CG failed its true residual tolerance"; return false;
+    const int remaining = policy.max_iterations - staged.iterations;
+    if (staged.residual_norm > threshold && remaining > 0) {
+        // The AMG hierarchy depends on the partition. Correct the actual defect
+        // using a positive diagonal scaling independent of the coarse grid.
+        double load_norm = staged.residual_norm;
+        if (load_norm >= staged.rhs_norm) {
+            x = 0.0;
+            residual = *rhs;
+            load_norm = staged.rhs_norm;
+        } else {
+            residual *= -1.0; // b - A x
+        }
+        mfem::HypreDiagScale diagonal(*matrix_);
+        mfem::Vector correction(n);
+        correction = 0.0;
+        if (!solve(diagonal, residual, correction, remaining,
+                   0.1 * (threshold / load_norm), staged.correction_iterations)) {
+            error = "invalid distributed Poisson correction count"; return false;
+        }
+        staged.iterations += staged.correction_iterations;
+        x += correction;
+        if (!measure()) {
+            error = "non-finite Poisson correction or residual"; return false;
+        }
+    }
+    if (staged.residual_norm > threshold) {
+        error = "distributed Poisson CG failed its true residual tolerance after " +
+                std::to_string(staged.iterations) + " iterations (" +
+                std::to_string(staged.correction_iterations) + " correction)";
+        return false;
+    }
+    if (staged.energy < 0.0) {
+        error = "negative distributed Poisson variational energy"; return false;
     }
     staged.potential = x;
     if (!recover_parallel_demag(comm, *spaces_, staged.potential, staged.h,
