@@ -195,6 +195,12 @@ def _build_case_catalog() -> MappingProxyType[str, McpCaseSpec]:
                     argv=(*_PYTHON_UNITTEST_BASE, "test_docker_mcp_grants"),
                 ),
                 _cargo_cmd(
+                    "fullmag-runtime-control-process-env",
+                    "fullmag-runtime-control",
+                    ("--lib",),
+                    ("process_environment",),
+                ),
+                _cargo_cmd(
                     "fullmag-api-agent-control-auth",
                     "fullmag-api",
                     ("--bin", "fullmag-api"),
@@ -717,9 +723,54 @@ if (hz_err is not None or hz_status != 200 or not isinstance(hz_doc, dict)
     _emit('api-error', probe_error=f'healthz_failed_status_{hz_status}_{hz_err or "bad_payload"}')
     raise SystemExit(0)
 
-# Step 2: Query authenticated /v2 status endpoints using backend env token if configured (never printed).
-raw_token = os.environ.get('FULLMAG_API_AUTH_TOKEN', '').strip()
-auth_token = raw_token or None
+# Step 2: Query authenticated /v2 status endpoints using backend env or 0600 token file (never printed).
+def _read_auth_token():
+    raw_env = os.environ.get('FULLMAG_API_AUTH_TOKEN', '').strip()
+    if raw_env:
+        if '\r' in raw_env or '\n' in raw_env:
+            return None, 'invalid_auth_token_env'
+        return raw_env, None
+    raw_file = os.environ.get('FULLMAG_API_AUTH_TOKEN_FILE', '').strip()
+    if not raw_file:
+        return None, None
+    import stat as _stat
+    token_path = Path(raw_file)
+    if not token_path.is_absolute() or any(part == '..' for part in token_path.parts):
+        return None, 'invalid_auth_token_file_path'
+    cur = Path(token_path.anchor)
+    for part in token_path.parts[1:]:
+        cur /= part
+        try:
+            st = cur.lstat()
+        except OSError:
+            return None, 'missing_auth_token_file'
+        if _stat.S_ISLNK(st.st_mode):
+            return None, 'symlink_auth_token_file'
+    fd = None
+    try:
+        fd = os.open(token_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        st = os.fstat(fd)
+        if (not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.getuid() or _stat.S_IMODE(st.st_mode) != 0o600
+                or st.st_size > 256):
+            return None, 'unsafe_auth_token_file'
+        raw = os.read(fd, 257)
+        if len(raw) > 256:
+            return None, 'oversized_auth_token_file'
+        val = raw.decode('ascii').strip()
+    except (OSError, UnicodeDecodeError):
+        return None, 'unreadable_auth_token_file'
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if not val or '\r' in val or '\n' in val:
+        return None, 'invalid_auth_token_file_content'
+    return val, None
+
+auth_token, auth_err = _read_auth_token()
+if auth_err is not None:
+    _emit('api-error', probe_error=auth_err)
+    raise SystemExit(0)
 
 health_status, health_doc, health_err = api_get('/v2/platform/health', auth_token=auth_token)
 if (health_err is not None or health_status != 200 or not isinstance(health_doc, dict)

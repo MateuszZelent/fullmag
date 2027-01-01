@@ -905,9 +905,13 @@ case "${recipe}" in
   *"scripts/docker_dev.py"*)
     docker_dev_preowner_probe_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" stop-preowner-probe-volume --attempt '([0-9a-f]{32})' --(resume|iteration)-attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --image-id '(sha256:[0-9a-f]{64})' --port '([0-9]{4,5})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     docker_dev_build_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" build --gpu-access '(auto|required|disabled)'( --source-root '([^']+)')?[[:space:]]*$"
-    docker_dev_up_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" up[ ]+(--port '([0-9]{4,5})'[ ]+)?--gpu-access '(auto|required|disabled)'( --source-root '([^']+)')?( --script '([^']+)')?([[:space:]]+--native-contract '(fem-demag-poisson|fem-cuda-bb-exchange-mass|fem-cuda-mapped-exchange|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|llg-cpu-cuda|fem-cudss-poisson-budget|fdm-distributed-demag-fft|cpu-mpi)')?([[:space:]]+--network-subnet '([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2})')?[[:space:]]*$"
+    docker_dev_up_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" up[ ]+(--port '([0-9]{4,5})'[ ]+)?--gpu-access '(auto|required|disabled)'( --source-root '([^']+)')?( --script '([^']+)')?([[:space:]]+--native-contract '(fem-demag-poisson|fem-cuda-bb-exchange-mass|fem-cuda-mapped-exchange|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|llg-cpu-cuda|fem-cudss-poisson-budget|fdm-distributed-demag-fft|cpu-mpi)')?([[:space:]]+--network-subnet '([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2})')?([[:space:]]+--mcp-profile '(off|observer\.v1)')?[[:space:]]*$"
     docker_dev_codegen_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" codegen-openapi( --source-root '([^']+)')?[[:space:]]*$"
     docker_dev_mcp_check_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-check --source-root '([^']+)' --case '(P0[0-9]|P1[0-9]|P20)'[[:space:]]*$"
+    docker_dev_mcp_grant_preview_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-grant-preview --source-root '([^']+)' --session-id '([^']+)'([[:space:]]+--principal-id '([^']+)')?([[:space:]]+--ttl-seconds '([0-9]{1,5})')?([[:space:]]+--permissions '([a-z0-9.,_-]+)')?[[:space:]]*$"
+    docker_dev_mcp_grant_issue_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-grant-issue --source-root '([^']+)' --session-id '([^']+)' --principal-id '([^']+)' --expected-api-instance-id '([^']+)' --expected-session-epoch '([A-Za-z0-9._:@-]+)' --expected-request-scope-epoch '([A-Za-z0-9._:@-]+)' --token-out-file '([^']+)'([[:space:]]+--preview-id '([^']+)')?([[:space:]]+--ttl-seconds '([0-9]{1,5})')?([[:space:]]+--permissions '([a-z0-9.,_-]+)')?[[:space:]]*$"
+    docker_dev_mcp_grant_list_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-grant-list --source-root '([^']+)'[[:space:]]*$"
+    docker_dev_mcp_grant_revoke_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-grant-revoke --source-root '([^']+)'( --grant-id '([^']+)'| --all)[[:space:]]*$"
     docker_dev_recreate_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" recreate --direct-development --run-receipt '([^']+)' --previous-config-sha256 '([0-9a-f]{64})' --gpu-access '(auto|required|disabled)'[ ]+(--source-root '([^']+)'[ ]+)?--port '([0-9]{4,5})'[[:space:]]*$"
     docker_dev_recovery_build_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" resume-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --restart-backend --build-for-recovery '(verification/[A-Za-z0-9._/-]+\\.json)' --build-for-recovery-sha256 '([0-9a-f]{64})'[[:space:]]*$"
     docker_dev_resume_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" resume-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})'( --restart-backend)?( --prestart-reconciliation '([0-9a-f]{32})' --prestart-reconciliation-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
@@ -1002,6 +1006,28 @@ case "${recipe}" in
       fi
     elif [[ "${recipe}" =~ ${docker_dev_mcp_check_pattern} ]]; then
       docker_dev_args+=(mcp-check --source-root "${BASH_REMATCH[1]}" --case "${BASH_REMATCH[2]}")
+    elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_preview_pattern} ]]; then
+      docker_dev_args+=(mcp-grant-preview --source-root "${BASH_REMATCH[1]}" --session-id "${BASH_REMATCH[2]}")
+      if [[ -n "${BASH_REMATCH[4]:-}" ]]; then docker_dev_args+=(--principal-id "${BASH_REMATCH[4]}"); fi
+      if [[ -n "${BASH_REMATCH[6]:-}" ]]; then docker_dev_args+=(--ttl-seconds "${BASH_REMATCH[6]}"); fi
+      if [[ -n "${BASH_REMATCH[8]:-}" ]]; then docker_dev_args+=(--permissions "${BASH_REMATCH[8]}"); fi
+    elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_issue_pattern} ]]; then
+      docker_dev_args+=(mcp-grant-issue --source-root "${BASH_REMATCH[1]}" --session-id "${BASH_REMATCH[2]}"
+        --principal-id "${BASH_REMATCH[3]}" --expected-api-instance-id "${BASH_REMATCH[4]}"
+        --expected-session-epoch "${BASH_REMATCH[5]}" --expected-request-scope-epoch "${BASH_REMATCH[6]}"
+        --token-out-file "${BASH_REMATCH[7]}")
+      if [[ -n "${BASH_REMATCH[9]:-}" ]]; then docker_dev_args+=(--preview-id "${BASH_REMATCH[9]}"); fi
+      if [[ -n "${BASH_REMATCH[11]:-}" ]]; then docker_dev_args+=(--ttl-seconds "${BASH_REMATCH[11]}"); fi
+      if [[ -n "${BASH_REMATCH[13]:-}" ]]; then docker_dev_args+=(--permissions "${BASH_REMATCH[13]}"); fi
+    elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_list_pattern} ]]; then
+      docker_dev_args+=(mcp-grant-list --source-root "${BASH_REMATCH[1]}")
+    elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_revoke_pattern} ]]; then
+      docker_dev_args+=(mcp-grant-revoke --source-root "${BASH_REMATCH[1]}")
+      if [[ -n "${BASH_REMATCH[3]:-}" ]]; then
+        docker_dev_args+=(--grant-id "${BASH_REMATCH[3]}")
+      else
+        docker_dev_args+=(--all)
+      fi
     elif [[ "${recipe}" =~ ${docker_dev_build_pattern} ]]; then
       docker_dev_args+=(build --gpu-access "${BASH_REMATCH[1]}")
       if [[ -n "${BASH_REMATCH[3]:-}" ]]; then
@@ -1022,6 +1048,9 @@ case "${recipe}" in
       fi
       if [[ -n "${BASH_REMATCH[11]:-}" ]]; then
         docker_dev_args+=(--network-subnet "${BASH_REMATCH[11]}")
+      fi
+      if [[ -n "${BASH_REMATCH[13]:-}" ]]; then
+        docker_dev_args+=(--mcp-profile "${BASH_REMATCH[13]}")
       fi
     elif [[ "${recipe}" =~ ${docker_dev_recreate_pattern} ]]; then
       echo "[fullmag just] host-receipt DEV recreation is retired; use docker-dev-resume with a Docker-volume attempt" >&2

@@ -136,6 +136,7 @@ services:
       - /build
     environment:
       FULLMAG_DOCKER_ROLE: backend
+      FULLMAG_MCP_PROFILE: ${FULLMAG_MCP_PROFILE:-off}
       FULLMAG_AUTO_CACHE_MAINTENANCE: "1"
       FULLMAG_COMPOSE_PROJECT: ${FULLMAG_COMPOSE_PROJECT:-fullmag-master}
       FULLMAG_SOURCE_HOST_ROOT: ${FULLMAG_SOURCE_ROOT:?Select the Windows source checkout}
@@ -260,6 +261,7 @@ services:
       backend: {condition: service_started}
     environment:
       FULLMAG_DOCKER_ROLE: frontend
+      FULLMAG_MCP_PROFILE: ${FULLMAG_MCP_PROFILE:-off}
       FULLMAG_DOCKER_FRONTEND: dev
       # Also applies to tools invoked through docker exec; the Next launcher
       # independently pins the same heap budget in its sanitized environment.

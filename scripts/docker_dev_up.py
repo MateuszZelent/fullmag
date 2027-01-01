@@ -1288,6 +1288,14 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
             raise DockerDevUpError("Cannot change shared GC preview on an unhealthy backend")
         _recreate_after_drift(group, args, drain=group.backend_running)
         return
+    import docker_mcp_grants as mcp_grants
+    retained_mcp = mcp_grants.retained_mcp_profile(group.document)
+    requested_mcp = mcp_grants.validate_mcp_profile(getattr(args, "mcp_profile", None))
+    if requested_mcp != retained_mcp:
+        if mode == "busy-unhealthy-backend":
+            raise DockerDevUpError("Cannot change MCP profile on an unhealthy backend")
+        _recreate_after_drift(group, args, drain=group.backend_running)
+        return
     try:
         _script_output_mapping_matches(group)
     except ScriptOutputMappingDrift as error:

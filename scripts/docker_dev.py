@@ -3235,6 +3235,12 @@ def _parser() -> argparse.ArgumentParser:
                              help="loopback frontend port (up only)")
         command.add_argument("--network-subnet",
                              help="explicit unused RFC1918 IPv4 subnet for this DEV bridge; verify host routes first")
+        command.add_argument(
+            "--mcp-profile",
+            choices=("off", "observer.v1"),
+            default="off",
+            help="opt-in MCP observer profile for this DEV group (default: off)",
+        )
         command.add_argument("--script", "--startup-script", dest="script", type=Path,
                              help="optional simulation script, relative to the selected checkout or absolute inside it (up only)")
         if name == "up":
@@ -3288,6 +3294,51 @@ def _parser() -> argparse.ArgumentParser:
         default="auto",
         help="controlled backend lifecycle mode (never autonomously starts or restarts services)",
     )
+    mcp_grant_preview_parser = subparsers.add_parser(
+        "mcp-grant-preview",
+        help="preview an observer.v1 grant binding for one live session in the selected DEV group",
+    )
+    mcp_grant_preview_parser.add_argument("--source-root", type=Path, required=True)
+    mcp_grant_preview_parser.add_argument("--session-id", required=True)
+    mcp_grant_preview_parser.add_argument("--principal-id", default=None)
+    mcp_grant_preview_parser.add_argument("--ttl-seconds", type=int, default=None)
+    mcp_grant_preview_parser.add_argument("--permissions", default=None)
+    mcp_grant_preview_parser.add_argument("--expected-project", default=None)
+
+    mcp_grant_issue_parser = subparsers.add_parser(
+        "mcp-grant-issue",
+        help="issue a scoped observer.v1 grant and deliver its one-shot bearer token to a 0600 file or private fd",
+    )
+    mcp_grant_issue_parser.add_argument("--source-root", type=Path, required=True)
+    mcp_grant_issue_parser.add_argument("--session-id", required=True)
+    mcp_grant_issue_parser.add_argument("--principal-id", required=True)
+    mcp_grant_issue_parser.add_argument("--expected-api-instance-id", required=True)
+    mcp_grant_issue_parser.add_argument("--expected-session-epoch", required=True)
+    mcp_grant_issue_parser.add_argument("--expected-request-scope-epoch", required=True)
+    mcp_grant_issue_parser.add_argument("--preview-id", default=None)
+    mcp_grant_issue_parser.add_argument("--ttl-seconds", type=int, default=None)
+    mcp_grant_issue_parser.add_argument("--permissions", default=None)
+    mcp_grant_issue_parser.add_argument("--expected-project", default=None)
+    mcp_grant_issue_out = mcp_grant_issue_parser.add_mutually_exclusive_group(required=True)
+    mcp_grant_issue_out.add_argument("--token-out-file", type=Path, default=None)
+    mcp_grant_issue_out.add_argument("--token-out-fd", type=int, default=None)
+
+    mcp_grant_list_parser = subparsers.add_parser(
+        "mcp-grant-list",
+        help="list active observer.v1 grant metadata (never secrets) for the selected DEV group",
+    )
+    mcp_grant_list_parser.add_argument("--source-root", type=Path, required=True)
+    mcp_grant_list_parser.add_argument("--expected-project", default=None)
+
+    mcp_grant_revoke_parser = subparsers.add_parser(
+        "mcp-grant-revoke",
+        help="revoke one observer.v1 grant or all grants for the selected DEV group",
+    )
+    mcp_grant_revoke_parser.add_argument("--source-root", type=Path, required=True)
+    mcp_grant_revoke_parser.add_argument("--expected-project", default=None)
+    mcp_grant_revoke_target = mcp_grant_revoke_parser.add_mutually_exclusive_group(required=True)
+    mcp_grant_revoke_target.add_argument("--grant-id", default=None)
+    mcp_grant_revoke_target.add_argument("--all", action="store_true")
     recreate_parser = subparsers.add_parser(
         "recreate",
         help="recreate the named development run while retaining its state and session store",
@@ -3608,6 +3659,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.action == "mcp-check":
             from docker_volume_dev import mcp_check
             return mcp_check(args)
+        elif args.action in {"mcp-grant-preview", "mcp-grant-issue", "mcp-grant-list", "mcp-grant-revoke"}:
+            from docker_mcp_grants import McpGrantError, run_grant_action
+            try:
+                result = run_grant_action(args.action, args)
+            except McpGrantError as error:
+                raise _fail(str(error)) from error
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
         else:
             raise _fail(f"unsupported action: {args.action}")
         return 0

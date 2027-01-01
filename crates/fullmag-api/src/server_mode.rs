@@ -14,6 +14,43 @@ pub const DISABLE_STATIC_CONTROL_ROOM_ENV: &str = "FULLMAG_DISABLE_STATIC_CONTRO
 pub const AUTHOR_IDENTITY_ENV: &str = "FULLMAG_AUTHOR_IDENTITY";
 pub const CORS_ALLOW_ORIGINS_ENV: &str = "FULLMAG_CORS_ALLOW_ORIGINS";
 pub const LEGACY_CORS_ORIGIN_ENV: &str = "FULLMAG_API_CORS_ALLOWED_ORIGIN";
+pub const MCP_PROFILE_ENV: &str = "FULLMAG_MCP_PROFILE";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
+pub enum McpProfile {
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "observer.v1")]
+    ObserverV1,
+}
+
+impl McpProfile {
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ObserverV1 => "observer.v1",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "observer.v1" => Ok(Self::ObserverV1),
+            other => Err(format!(
+                "invalid {MCP_PROFILE_ENV}='{other}'; expected one of: off, observer.v1"
+            )),
+        }
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var(MCP_PROFILE_ENV) {
+            Ok(raw) if !raw.trim().is_empty() => Self::parse_strict(&raw),
+            _ => Ok(Self::Off),
+        }
+    }
+}
 
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 pub const MIN_MAX_UPLOAD_BYTES: u64 = 1024 * 1024;

@@ -56,6 +56,7 @@ mod accepted_observation_spool;
 mod live_field_demand;
 mod accepted_field_binary;
 mod accepted_project_storage;
+pub(crate) mod agent_control;
 mod study_execution_contract;
 mod analysis;
 mod artifacts;
@@ -6394,13 +6395,28 @@ async fn serve_api() {
         Err(std::env::VarError::NotPresent) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         Err(error) => panic!("reading FULLMAG_API_BIND_IP failed: {error}"),
     };
-    let api_auth_token = router_v2::middleware::auth::api_auth_token_from_environment();
+    let api_auth_token = match router_v2::middleware::auth::api_auth_token_from_environment_or_file()
+    {
+        Ok(token) => token,
+        Err(error) => {
+            eprintln!("[fullmag-api] startup auth configuration error: {error}");
+            std::process::exit(1);
+        }
+    };
     let server_config =
         match server_mode::ServerRuntimeConfig::from_env_and_bind(bind_ip, api_auth_token.is_some())
         {
             Ok(config) => config,
             Err(error) => {
                 eprintln!("[fullmag-api] startup configuration error: {error}");
+                std::process::exit(1);
+            }
+        };
+    let mcp_runtime_config =
+        match agent_control::config::McpRuntimeConfig::from_env_and_server(&server_config) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("[fullmag-api] startup MCP configuration error: {error}");
                 std::process::exit(1);
             }
         };
@@ -6685,6 +6701,36 @@ async fn serve_api() {
     };
 
     let draft_state = (!runtime_diagnostic_only).then(|| state.clone());
+    let mcp_control_handle = if runtime_diagnostic_only {
+        None
+    } else if let agent_control::config::McpRuntimeConfig::ObserverV1(settings) =
+        mcp_runtime_config
+    {
+        let mcp_grants = Arc::new(agent_control::auth::GrantStore::new_observer(
+            router_v2::middleware::version::instance_id(),
+            settings.gateway_token_sha256,
+        ));
+        let mcp_audit = Arc::new(agent_control::audit::AuditRing::new());
+        match agent_control::issuer::bind_and_spawn(
+            state.clone(),
+            mcp_grants,
+            mcp_audit,
+            agent_control::issuer::ControlServerConfig {
+                socket_path: settings.control_socket_path,
+                control_token_sha256: settings.control_token_sha256,
+                #[cfg(test)]
+                allow_self_pid_for_test: false,
+            },
+        ) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!("[fullmag-api] startup MCP control socket error: {error}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     let app = build_full_api_router(
         state,
         api_auth_token,
@@ -6700,6 +6746,9 @@ async fn serve_api() {
             }
         })
         .await;
+    if let Some(mcp_handle) = mcp_control_handle {
+        mcp_handle.shutdown().await;
+    }
     if let Some(state) = draft_state {
         scene_draft::flush_all(&state).await;
     }

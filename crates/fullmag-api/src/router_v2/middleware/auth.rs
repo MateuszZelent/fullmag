@@ -31,6 +31,7 @@ use crate::router_v2::middleware::{request_id, version};
 use crate::server_mode::ServerDeploymentMode;
 
 pub const API_AUTH_TOKEN_ENV: &str = "FULLMAG_API_AUTH_TOKEN";
+pub const API_AUTH_TOKEN_FILE_ENV: &str = "FULLMAG_API_AUTH_TOKEN_FILE";
 pub const WS_AUTH_SUBPROTOCOL_PREFIX: &str = "fullmag.auth.";
 pub const WS_AUTH_B64_SUBPROTOCOL_PREFIX: &str = "fullmag.auth.b64.";
 
@@ -58,6 +59,58 @@ pub fn api_auth_token_from_environment() -> Option<Arc<str>> {
         .map(|raw| raw.trim().to_string())
         .filter(|trimmed| !trimmed.is_empty())
         .map(Arc::<str>::from)
+}
+
+/// Read the configured API Bearer token from a private `0600` regular file (no symlinks).
+pub fn api_auth_token_from_file(path: &std::path::Path) -> Result<Arc<str>, String> {
+    let raw = crate::agent_control::config::read_private_file_bounded(path, 256)?;
+    validate_api_auth_token_value(&raw, API_AUTH_TOKEN_FILE_ENV)
+}
+
+/// Read the configured API Bearer token from `FULLMAG_API_AUTH_TOKEN` and/or
+/// `FULLMAG_API_AUTH_TOKEN_FILE`, failing closed if a configured file is unreadable,
+/// insecure, malformed, or disagrees with an explicitly set env token.
+pub fn api_auth_token_from_environment_or_file() -> Result<Option<Arc<str>>, String> {
+    let env_token = match std::env::var(API_AUTH_TOKEN_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            Some(validate_api_auth_token_value(&raw, API_AUTH_TOKEN_ENV)?)
+        }
+        _ => None,
+    };
+    let file_token = match std::env::var(API_AUTH_TOKEN_FILE_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            Some(api_auth_token_from_file(std::path::Path::new(raw.trim()))?)
+        }
+        _ => None,
+    };
+    match (env_token, file_token) {
+        (Some(env_val), Some(file_val)) => {
+            if constant_time_eq_sha256(env_val.as_bytes(), file_val.as_bytes()) {
+                Ok(Some(env_val))
+            } else {
+                Err(format!(
+                    "{API_AUTH_TOKEN_ENV} and {API_AUTH_TOKEN_FILE_ENV} disagree"
+                ))
+            }
+        }
+        (Some(val), None) | (None, Some(val)) => Ok(Some(val)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn validate_api_auth_token_value(raw: &str, source: &str) -> Result<Arc<str>, String> {
+    let trimmed = raw.trim_matches(|c| c == '\n' || c == '\r' || c == ' ' || c == '\t');
+    if trimmed.is_empty() {
+        return Err(format!("{source} must not be empty"));
+    }
+    if trimmed.len() > 256
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x21 || b == 0x7f)
+    {
+        return Err(format!("{source} contains invalid header characters"));
+    }
+    Ok(Arc::<str>::from(trimmed))
 }
 
 fn is_static_ui_asset_request(method: &Method, path: &str, headers: &HeaderMap) -> bool {
@@ -273,15 +326,27 @@ fn authority_matches_any(authority: &str, expected_hosts: &[String]) -> bool {
 }
 
 fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
-    if let Some(auth_value) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if let Some(token) = auth_value
-            .strip_prefix("Bearer ")
-            .or_else(|| auth_value.strip_prefix("bearer "))
-        {
-            if constant_time_eq_sha256(token.trim().as_bytes(), expected.as_bytes()) {
-                return true;
+    // Reject ambiguous/duplicate Authorization headers fail-closed.
+    let mut auth_headers = headers.get_all(AUTHORIZATION).iter();
+    if let Some(first) = auth_headers.next() {
+        if auth_headers.next().is_some() {
+            return false;
+        }
+        if let Ok(auth_value) = first.to_str() {
+            if let Some(token) = auth_value
+                .strip_prefix("Bearer ")
+                .or_else(|| auth_value.strip_prefix("bearer "))
+            {
+                let trimmed = token.trim();
+                if !trimmed.is_empty()
+                    && constant_time_eq_sha256(trimmed.as_bytes(), expected.as_bytes())
+                {
+                    return true;
+                }
             }
         }
+        // An explicit Authorization header failed; do not silently accept a WS fallback.
+        return false;
     }
 
     for value in headers.get_all(SEC_WEBSOCKET_PROTOCOL) {
@@ -311,9 +376,6 @@ fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
 fn constant_time_eq_sha256(left: &[u8], right: &[u8]) -> bool {
     let left_digest = Sha256::digest(left);
     let right_digest = Sha256::digest(right);
-    let mut diff = 0u8;
-    for (a, b) in left_digest.iter().zip(right_digest.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    ring::constant_time::verify_slices_are_equal(left_digest.as_slice(), right_digest.as_slice())
+        .is_ok()
 }
