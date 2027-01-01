@@ -2384,6 +2384,9 @@ def _retained_prepared_fresh_contracts(previous, document, admission):
 
 
 def package_references(retained=False):
+    # None means a new group. A retained False is an explicit legacy pin.
+    if retained is None:
+        retained = container_engine() == "podman"
     mode = os.environ.get(PACKAGE_REFERENCES_ENV, "1" if retained else "0")
     if mode not in ("0", "1"):
         raise BuildControlError("Shared package reference mode must be 0 or 1")
@@ -2550,7 +2553,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
     provided_operation = operation
     native_contracts = _native_contracts(getattr(args, "native_contract", None))
     preview = shared_gc_preview(getattr(args, "retained_shared_preview", False))
-    references = package_references(getattr(args, "retained_package_references", False))
+    references = package_references(getattr(args, "retained_package_references", None))
     index_reuse = git_index_reuse(getattr(args, "retained_git_index_reuse", False))
     if retained_device_access is not None and retained_device_access not in ("cpu", "gpu"):
         raise BuildControlError("Retained device access must be cpu or gpu")
