@@ -2571,7 +2571,8 @@ impl PoolManager {
                 &mut session_scope,
             )
             .await?;
-            let create_doc: serde_json::Value = parse_worker_json(create_resp, "session create").await?;
+            let stage = if entry.driver.is_local() { "session create" } else { REMOTE_SESSION_CREATE };
+            let create_doc: serde_json::Value = parse_worker_json(create_resp, stage).await?;
             let session_id = create_doc["session_id"].as_str().filter(|s| !s.is_empty())
                 .ok_or_else(|| ShardExecError::Deterministic {
                     summary: "Worker did not publish its session identity.".into(),
@@ -3459,6 +3460,8 @@ pub(super) async fn parse_worker_json<T: serde::de::DeserializeOwned>(
         .map_err(|err| ShardExecError::Transient(format!("Invalid JSON during {stage}: {err}")))
 }
 
+const REMOTE_SESSION_CREATE: &str = "remote session create";
+
 async fn classify_http_failure(resp: reqwest::Response, stage: &'static str) -> ShardExecError {
     let status = resp.status();
     let is_transient = matches!(
@@ -3471,6 +3474,15 @@ async fn classify_http_failure(resp: reqwest::Response, stage: &'static str) -> 
             | StatusCode::UNAUTHORIZED
     );
     let body_text = resp.text().await.unwrap_or_default();
+    // MicroLab can report a connected tunnel before its upstream speaks HTTP.
+    // Only retry this bare proxy error before any model or Solve is submitted.
+    // The existing shard budget bounds retries and refreshes the tunnel grant.
+    if stage == REMOTE_SESSION_CREATE && status == StatusCode::INTERNAL_SERVER_ERROR
+        && body_text.trim() == "Internal Server Error"
+    {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        return ShardExecError::Transient("Remote worker disconnected during session creation.".into());
+    }
     let redacted =
         workspace::redact_and_truncate(Some(body_text), 4096).unwrap_or_else(|| status.to_string());
     if is_transient {
@@ -4561,6 +4573,20 @@ mod tests {
                 if ok { b"abcdefgh".as_slice() } else { b"old".as_slice() }
             );
             assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_proxy_500_is_retryable_only_during_remote_session_creation() {
+        for (stage, body, retry) in [
+            (REMOTE_SESSION_CREATE, "Internal Server Error", true),
+            (REMOTE_SESSION_CREATE, r#"{"message":"Internal Server Error"}"#, false),
+            ("session create", "Internal Server Error", false),
+            ("solve", "Internal Server Error", false),
+        ] {
+            let response = axum::http::Response::builder().status(500).body(body).unwrap();
+            let failure = classify_http_failure(response.into(), stage).await;
+            assert_eq!(matches!(failure, ShardExecError::Transient(_)), retry);
         }
     }
 
