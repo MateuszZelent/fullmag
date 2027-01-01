@@ -217,6 +217,30 @@ pub(crate) fn active_phase_id_from_mesh_workspace(mesh_workspace: Option<&Value>
     "gmsh_meshing"
 }
 
+// Keep incidental log lines from moving the pipeline backwards. A retry is
+// different: extraction and quality refer to the discarded mesh until the
+// new attempt completes. The periodic heartbeat also survives dropped events.
+fn next_geometry_mesh_phase(
+    current: &'static str,
+    label: &str,
+    message: &str,
+) -> &'static str {
+    if matches!(current, "mesh_extraction" | "quality_analysis")
+        && (message.starts_with("Gmsh: meshing active (")
+            || message.starts_with("Gmsh: generating 3D tetrahedral mesh")
+            || (message.starts_with("Conformal OCC mesh attempt ")
+                && (message.contains("retrying with ") || message.contains("started with "))))
+    {
+        return "gmsh_meshing";
+    }
+    let mapped = phase_id_for_gmsh_progress(label, message);
+    if canonical_phase_index(mapped) > canonical_phase_index(current) {
+        mapped
+    } else {
+        current
+    }
+}
+
 pub(crate) fn phase_id_for_gmsh_progress(label: &str, message: &str) -> &'static str {
     let combined = format!("{label} {message}").to_ascii_lowercase();
     if combined.contains("resource_publish") || combined.contains("publishing shared-domain mesh") {
@@ -2038,18 +2062,12 @@ pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
     let progress_command_id = command_id.to_owned();
     let progress_cancel = handle.cancel.clone();
     let progress_task = tokio::spawn(async move {
-        let mut max_phase_idx = canonical_phase_index("geometry_realization").unwrap_or(2);
+        let mut active_phase = "geometry_realization";
         while let Some(progress) = progress_rx.recv().await {
             if progress_cancel.is_cancelled() {
                 break;
             }
-            let mapped = phase_id_for_gmsh_progress(&progress.label, &progress.message);
-            if let Some(idx) = canonical_phase_index(mapped) {
-                if idx > max_phase_idx {
-                    max_phase_idx = idx;
-                }
-            }
-            let active_phase = CANONICAL_MESH_BUILD_PHASES[max_phase_idx].0;
+            active_phase = next_geometry_mesh_phase(active_phase, &progress.label, &progress.message);
             record_geometry_mesh_progress(
                 &progress_state,
                 &progress_context,
@@ -3306,6 +3324,37 @@ mod tests {
             &BTreeMap::new(),
         )
         .expect("geometry mesh publication should succeed")
+    }
+
+    #[test]
+    fn gmsh_retry_reopens_extraction_and_quality_before_publication() {
+        let mut phase = "geometry_realization";
+        let heartbeat = "Gmsh: meshing active (generating 3D mesh; 25.0s elapsed; no detailed backend update yet)";
+        for (message, expected) in [
+            ("Gmsh: extracting quality metrics", "quality_analysis"),
+            ("Gmsh: deterministic single-threaded meshing enabled", "quality_analysis"),
+            ("Conformal OCC mesh attempt 1 failed with Delaunay; retrying with HXT", "gmsh_meshing"),
+            ("Gmsh: extracting mesh data", "mesh_extraction"),
+            ("Conformal OCC mesh attempt 2 started with HXT", "gmsh_meshing"),
+            ("Gmsh: extracting mesh data", "mesh_extraction"),
+            ("Gmsh: extracting quality metrics", "quality_analysis"),
+            // A full progress channel may drop the attempt boundary.
+            (heartbeat, "gmsh_meshing"),
+            ("Gmsh: extracting mesh data", "mesh_extraction"),
+            ("Gmsh: extracting quality metrics", "quality_analysis"),
+            ("Publishing shared-domain mesh resource.", "resource_publish"),
+            (heartbeat, "resource_publish"),
+        ] {
+            phase = next_geometry_mesh_phase(phase, "Gmsh", message);
+            assert_eq!(phase, expected, "{message}");
+            if phase == "gmsh_meshing" {
+                let stages = canonical_mesh_pipeline_running(phase, Some(message), None);
+                assert_eq!(stages[5]["status"], "running");
+                assert_eq!(stages[5]["detail"], message);
+                assert_eq!(stages[6]["status"], "pending");
+                assert_eq!(stages[7]["status"], "pending");
+            }
+        }
     }
 
     #[test]
