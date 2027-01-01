@@ -10801,7 +10801,18 @@ mod localized_rf_audit_tests {
 
     #[cfg(feature = "fem-native")]
     #[test]
-    fn native_production_kittel_susceptibility_power_and_anisotropy_match_analytical_llg() {
+    fn native_production_cpu_kittel_susceptibility_power_and_anisotropy_match_analytical_llg() {
+        check_native_kittel_against_analytical_llg(fullmag_ir::ExecutionDevice::Cpu);
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn native_production_gpu_kittel_susceptibility_power_and_anisotropy_match_analytical_llg() {
+        check_native_kittel_against_analytical_llg(fullmag_ir::ExecutionDevice::Gpu);
+    }
+
+    #[cfg(feature = "fem-native")]
+    fn check_native_kittel_against_analytical_llg(device: fullmag_ir::ExecutionDevice) {
         // The reference must use the gamma0 of the plan, not another rounding.
         let gamma0 = tests::minimal_frequency_response_plan().gyromagnetic_ratio;
         let ms = 8.0e5_f64;
@@ -10811,12 +10822,7 @@ mod localized_rf_audit_tests {
         let f_res = gamma0 * h0 / std::f64::consts::TAU;
         let f_dc = 1.0e-3 * f_res;
 
-        let devices = [
-            fullmag_ir::ExecutionDevice::Cpu,
-            #[cfg(feature = "fem-gpu")]
-            fullmag_ir::ExecutionDevice::Gpu,
-        ];
-        for device in devices {
+        {
             let plan = single_cube_tet4_frequency_response_plan(
                 10.0e-9,
                 h0,
@@ -10904,7 +10910,7 @@ mod localized_rf_audit_tests {
             };
             let f_ku = gamma0 * (h_x * h_y).sqrt() / std::f64::consts::TAU;
             let frequencies = [f_res, f_ku];
-            for device in devices {
+            {
                 let mut plan_aniso = single_cube_tet4_frequency_response_plan(
                     10.0e-9,
                     h0,

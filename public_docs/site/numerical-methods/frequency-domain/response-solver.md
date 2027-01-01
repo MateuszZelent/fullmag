@@ -538,7 +538,7 @@ the response diagnostics and manifest artifacts.
 |---|---|---|
 | Stage authoring and IR lowering | `FrequencyResponseStageSpec`, `FrequencyResponse`, and `FrequencyResponseSolverPolicy` | `frequency_response_solver_method_rejection_reason`, `resolved_frequency_response_solver_method_name`, and `resolve_native_frequency_response_solver_provenance` |
 | Native planner and request validation | `plan_fem_frequency_response` and `schur_certification_passes` | `validate_driven_frequency_response_request` |
-| GPU `cuDSS` direct sparse pipeline | `fullmag_fem_frequency_domain_solve_driven_response_v15` | `export_demag_poisson_sparse_blocks`, `solve_driven_response_gpu_cudss`, `launch_driven_response_update_omega_entries`, and `launch_driven_response_unscaled_residual_cert` |
+| GPU `cuDSS` direct sparse pipeline | `fullmag_fem_frequency_domain_solve_driven_response_v16` (v15 without the full RF field norm) | `export_demag_poisson_sparse_blocks`, `solve_driven_response_gpu_cudss`, `launch_driven_response_update_omega_entries`, and `launch_driven_response_unscaled_residual_cert` |
 | Shifted Krylov & dense validation solves | `solve_driven_frequency_response` ABI | `solve_driven_frequency_response` and `solve_block_real_harmonic_response` |
 | Accepted sweep publication & artifacts | `SaveResponse` | `collect_publish_accepted_frequency_response_artifacts`, `solve_field_driven_block_real_sweep_with_interrupt`, `field_driven_response_point`, and `build_field_driven_response_sweep_artifact` |
 
