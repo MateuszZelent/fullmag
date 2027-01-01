@@ -2806,7 +2806,8 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     const FullmagFemFrequencyDomainArtifactIdentityV1 *artifact_identity = nullptr,
     const fullmag_fem_frequency_domain_gpu_direct_options *direct_options = nullptr,
     const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics = nullptr,
-    const DrivenResponseP1CpuRows *p1_rows = nullptr
+    const DrivenResponseP1CpuRows *p1_rows = nullptr,
+    double applied_field_norm_sq_a2_m = 0.0
 ) {
     if (request == nullptr || out_result == nullptr) {
         if (out_result != nullptr) {
@@ -3052,6 +3053,7 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         }
         native_linearization_physics.excitation_kind =
             linearization_physics->excitation_kind;
+        native_linearization_physics.applied_field_norm_sq_a2_m = applied_field_norm_sq_a2_m;
         native_request.linearization_physics = &native_linearization_physics;
     }
     if (direct_options != nullptr) {
@@ -3699,6 +3701,50 @@ int fullmag_fem_frequency_domain_solve_driven_response_v15(
         identity,
         direct_options,
         linearization_physics);
+}
+
+int fullmag_fem_frequency_domain_solve_driven_response_v16(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics,
+    double applied_field_norm_sq_a2_m,
+    fullmag_fem_frequency_domain_solve_result *out_result)
+{
+    if (out_result != nullptr) {
+        *out_result = {};
+    }
+    if (identity != nullptr &&
+        fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    // The published basis fixes the phase convention, as for the open CPU rows.
+    if (request == nullptr || linearization_physics == nullptr ||
+        linearization_physics->abi_version !=
+            FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION ||
+        linearization_physics->struct_size !=
+            sizeof(fullmag_fem_frequency_domain_linearization_physics_v1) ||
+        request->phase_convention != FULLMAG_FEM_FREQUENCY_DOMAIN_PHASE_EXP_I_OMEGA_T ||
+        linearization_physics->h_drive_tangent_real == nullptr ||
+        linearization_physics->h_drive_tangent_real_len != request->tangent_dof_count ||
+        linearization_physics->observable_node_volumes_m3 == nullptr ||
+        linearization_physics->observable_node_volumes_m3_len != request->node_count ||
+        !std::isfinite(applied_field_norm_sq_a2_m) || applied_field_norm_sq_a2_m <= 0.0) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_frequency_domain_solve_driven_response_v16 requires exp(+i omega t), the tangent drive field, "
+            "one magnetic volume per node and a positive integrated field norm");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
+        request,
+        mfem_apply_demag_tangent_with_potential,
+        out_result,
+        identity,
+        direct_options,
+        linearization_physics,
+        nullptr,
+        applied_field_norm_sq_a2_m);
 }
 
 int fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(

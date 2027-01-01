@@ -3131,6 +3131,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 h_drive_tangent_real: Some(&payload.h_drive_tangent_real),
                 h_drive_tangent_imag: Some(&payload.h_drive_tangent_imag),
                 observable_node_volumes_m3: payload.observable_node_volumes_m3.as_deref(),
+                applied_field_norm_sq_a2_m: payload.field_norm_sq_a2_m,
                 excitation_kind: Some(payload.excitation_kind),
             }),
         });
@@ -4728,10 +4729,10 @@ fn build_native_production_payload_for_rows(
         Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot { .. }) => "spatial_rf_profile",
         _ => "uniform_field",
     };
+    // Every lane normalizes the susceptibility by the full applied field.
     // A vertex-only macrospin test has no volume measure. Retain the
-    // uncalibrated ABI for that case and for no other open FEM mesh.
-    let mut field_norm_sq_a2_m =
-        (p1_cpu_rows.is_some() && !plan.mesh.cells.is_empty()).then_some(0.0_f64);
+    // uncalibrated ABI for that case and for no other FEM mesh.
+    let mut field_norm_sq_a2_m = nodal_volumes.is_some().then_some(0.0_f64);
     let mut drive_tangent_real = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     let mut drive_tangent_imag = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     let mut h_drive_tangent_real = Vec::with_capacity(equilibrium_magnetization.len() * 2);
@@ -4791,6 +4792,11 @@ fn build_native_production_payload_for_rows(
         );
     }
     let periodic_airbox_delta_m_tangent_dof_count = drive_tangent_real.len() as u64;
+    if p1_cpu_rows.is_none() {
+        // A zero drive has no susceptibility. Keep the uncalibrated ABI, which
+        // reports zero, instead of rejecting the plan on these lanes.
+        field_norm_sq_a2_m = field_norm_sq_a2_m.filter(|d| *d != 0.0);
+    }
     if field_norm_sq_a2_m.is_some_and(|d| !d.is_finite() || d <= 0.) {
         return None;
     }

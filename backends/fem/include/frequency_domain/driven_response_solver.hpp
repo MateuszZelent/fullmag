@@ -60,6 +60,9 @@ struct DrivenFrequencyResponseLinearizationPhysics {
     const double *observable_node_volumes_m3 = nullptr;
     std::uint64_t observable_node_volumes_m3_len = 0;
     const char *excitation_kind = nullptr;
+    // sum_i w_i |h_i|^2 [A^2 m] of the full applied field, including the part
+    // parallel to m0. Zero when the caller supplies only the tangent drive.
+    double applied_field_norm_sq_a2_m = 0.0;
 };
 
 struct DrivenFrequencyResponseSolverOptions {

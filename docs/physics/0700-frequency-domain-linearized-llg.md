@@ -47,7 +47,7 @@ Przed zakwalifikowaniem tego wariantu obowiązują [testy przestrzeni, operator�
 
 ### Odczyt przy znanym polu wymuszającym
 
-Przed normalizacją rozróżniamy pole i moment wymuszający. Redukcja w otwartym problemie CPU używa fizycznego pola zespolonego, łącznie z maską i fazą. Dla każdej aktywnej funkcji bazowej stosuje tę samą wagę, co równanie ze skupioną masą. Dla niezerowego wymuszenia
+Przed normalizacją rozróżniamy pole i moment wymuszający. Redukcja na każdym natywnym torze FEM (CPU i GPU, brzegi otwarte i periodyczne, z DMI i bez) używa fizycznego pola zespolonego, łącznie z maską i fazą. Dla każdej aktywnej funkcji bazowej stosuje tę samą wagę, co równanie ze skupioną masą. Dla niezerowego wymuszenia
 
 ```{math}
 :label: eq-0700-applied-field-projection

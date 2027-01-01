@@ -4072,6 +4072,15 @@ extern "C" {
         linearization_physics: *const fullmag_fem_frequency_domain_linearization_physics_v1,
         out_result: *mut fullmag_fem_frequency_domain_solve_result,
     ) -> i32;
+    pub fn fullmag_fem_frequency_domain_solve_driven_response_v16(
+        request: *const fullmag_fem_frequency_domain_driven_response_request,
+        identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
+        mfem_apply_demag_tangent_with_potential: fullmag_fem_frequency_domain_apply_with_potential_callback,
+        direct_options: *const fullmag_fem_frequency_domain_gpu_direct_options,
+        linearization_physics: *const fullmag_fem_frequency_domain_linearization_physics_v1,
+        applied_field_norm_sq_a2_m: f64,
+        out_result: *mut fullmag_fem_frequency_domain_solve_result,
+    ) -> i32;
     pub fn fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
         request: *const fullmag_fem_frequency_domain_driven_response_request,
         identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,

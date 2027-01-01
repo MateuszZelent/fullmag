@@ -820,6 +820,54 @@ void test_physical_macrospin_dc_kittel_anisotropy_exchange_and_dmi_cpu()
                   "ABI v15 physical absorbed_power_density must be positive under both phase conventions");
             check(std::abs(p_abs_res - expected_p_abs) / expected_p_abs < 2.0e-2,
                   "ABI v15 physical absorbed_power_density at resonance must match analytical W/m^3");
+
+            if (conv != FrequencyDomainPhaseConvention::exp_i_omega_t) {
+                continue;
+            }
+            // ABI v16: the drive is tilted by 45 degrees from m0, so the full
+            // field norm is twice the tangent one. The longitudinal half does
+            // not drive m0 and must change the susceptibility only.
+            const auto read_chi = [&](const std::string &json, std::complex<double> &chi) {
+                const char *key = "\"susceptibility_tensor\":[[";
+                const std::size_t pos = json.find(key);
+                double re = 0.0, im = 0.0;
+                if (pos == std::string::npos ||
+                    std::sscanf(json.c_str() + pos + std::strlen(key), "%lf,%lf", &re, &im) != 2) {
+                    return false;
+                }
+                chi = {re, im};
+                return true;
+            };
+            std::complex<double> chi_tangent, chi_applied;
+            check(read_chi(sweep.substr(second_pt), chi_tangent), "ABI v15 sweep missing susceptibility");
+            const double tangent_norm = node_vol[0] * kHrf * kHrf;
+            lin_phys.applied_field_norm_sq_a2_m = 2.0 * tangent_norm;
+            if (std::system("rm -rf /tmp/fullmag_stage2_phys_test/*") != 0) {}
+            DrivenFrequencyResponseSolveResult applied_res{};
+            check(solve_driven_frequency_response(req, &applied_res) == FrequencyDomainStatus::ok,
+                  "applied-field normalization solve failed");
+            release_driven_frequency_response_result(&applied_res);
+            const std::string applied = read_sweep_text(tmp_dir);
+            const std::size_t applied_pt = applied.find("\"frequency_index\":1");
+            double applied_p_abs = 0.0;
+            check(applied_pt != std::string::npos && read_chi(applied.substr(applied_pt), chi_applied) &&
+                      read_double_field(applied.substr(applied_pt), "\"absorbed_power_density\":", applied_p_abs),
+                  "applied-field sweep missing observables");
+            check(std::abs(chi_applied - 0.5 * chi_tangent) < 1.0e-12 * std::abs(chi_tangent),
+                  "susceptibility must be normalized by the full applied field");
+            check(std::abs(applied_p_abs - p_abs_res) < 1.0e-12 * p_abs_res,
+                  "absorbed power must not depend on the longitudinal drive");
+            check(contains(applied.c_str(), "\"basis\":\"applied_field_a_per_m\"") &&
+                      contains(applied.c_str(), "\"kind\":\"volume_averaged_absorbed_power_density\"") &&
+                      !contains(applied.c_str(), "\"basis\":\"local_tangent_h_rf\""),
+                  "applied-field normalization must publish its own basis");
+            // A full norm below the tangent norm is inconsistent input.
+            lin_phys.applied_field_norm_sq_a2_m = 0.5 * tangent_norm;
+            DrivenFrequencyResponseSolveResult bad_res{};
+            check(solve_driven_frequency_response(req, &bad_res) != FrequencyDomainStatus::ok,
+                  "a field norm below the tangent norm must be rejected");
+            release_driven_frequency_response_result(&bad_res);
+            lin_phys.applied_field_norm_sq_a2_m = 0.0;
         }
 
         // 6b. exchange_inv_mu0_ms_volume scales 2-node exchange stiffness to H0 + 2*w*s
@@ -1028,6 +1076,40 @@ void test_c_abi_v15_safety_strict_gpu_and_bfs_loop_guards()
         check(c_res.error_message == nullptr && c_res.diagnostics_json == nullptr,
               "_v15 early error must zero-initialize *out_result");
         fullmag_fem_frequency_domain_solve_result_release(&c_res);
+    }
+
+    // 1b. _v16 rejects a missing field norm, missing tangent drive and the
+    // opposite phase convention before reading any borrowed array
+    {
+        fullmag_fem_frequency_domain_driven_response_request c_req{};
+        c_req.abi_version = FULLMAG_FEM_FREQUENCY_DOMAIN_ABI_VERSION;
+        c_req.struct_size = sizeof(c_req);
+        c_req.phase_convention = FULLMAG_FEM_FREQUENCY_DOMAIN_PHASE_EXP_I_OMEGA_T;
+        c_req.node_count = 1u;
+        c_req.tangent_dof_count = 2u;
+        const double h_tangent[2] = {1.0, 0.0};
+        const double volume[1] = {1.0e-24};
+        fullmag_fem_frequency_domain_linearization_physics_v1 lin_phys{};
+        lin_phys.abi_version = FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION;
+        lin_phys.struct_size = sizeof(lin_phys);
+        lin_phys.h_drive_tangent_real = h_tangent;
+        lin_phys.h_drive_tangent_real_len = 2u;
+        lin_phys.observable_node_volumes_m3 = volume;
+        lin_phys.observable_node_volumes_m3_len = 1u;
+        const auto rejects = [&](double norm_sq) {
+            fullmag_fem_frequency_domain_solve_result c_res{};
+            const int rc = fullmag_fem_frequency_domain_solve_driven_response_v16(
+                &c_req, nullptr, nullptr, nullptr, &lin_phys, norm_sq, &c_res);
+            fullmag_fem_frequency_domain_solve_result_release(&c_res);
+            return rc == FULLMAG_FEM_ERR_INVALID;
+        };
+        check(rejects(0.0) && rejects(-1.0e-24) && rejects(std::nan("")),
+              "_v16 must reject a nonpositive or nonfinite field norm");
+        c_req.phase_convention = FULLMAG_FEM_FREQUENCY_DOMAIN_PHASE_EXP_MINUS_I_OMEGA_T;
+        check(rejects(1.0e-24), "_v16 must reject exp(-i omega t)");
+        c_req.phase_convention = FULLMAG_FEM_FREQUENCY_DOMAIN_PHASE_EXP_I_OMEGA_T;
+        lin_phys.h_drive_tangent_real = nullptr;
+        check(rejects(1.0e-24), "_v16 must reject a missing tangent drive field");
     }
 
     // 2. Overlong / unterminated excitation_kind is rejected safely
