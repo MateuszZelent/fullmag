@@ -478,10 +478,14 @@ class MicroLabRemoteEngine:
 
     def cpu_mpi_allocation(self) -> Optional[dict[str, Any]]:
         """Derive the MicroLab allocation from CPU solver cores per node."""
+        from .microlab_cpu_mpi import _MODES
+
         mpi = self.cpu_mpi
         if mpi is None:
             return None
-        if (not isinstance(mpi, Mapping) or set(mpi) != {"nodes", "ranks_per_node", "fabric"}
+        if (not isinstance(mpi, Mapping) or set(mpi) - {"nodes", "ranks_per_node", "fabric", "mode"}
+                or not {"nodes", "ranks_per_node", "fabric"} <= set(mpi)
+                or ("mode" in mpi and mpi["mode"] not in _MODES)
                 or not _valid_topology(mpi["nodes"], mpi["ranks_per_node"])
                 or mpi["fabric"] != "infiniband_required"):
             raise ValueError("cpu_mpi requires 1–15 nodes and one rank per node; two ranks are supported only on 2 or 3 nodes.")

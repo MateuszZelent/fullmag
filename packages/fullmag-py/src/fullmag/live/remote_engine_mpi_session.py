@@ -123,7 +123,10 @@ class MpiReservation:
         c = self.client
         allocation = c.cpu_mpi_allocation()
         policy = c._synced_policy
-        if not allocation or not policy or c.workspace_project_id or c.output_directory or c._active_reservation:
+        scoped = (getattr(c, "_scoped_mpi_bridge", False)
+                  and c.workspace_project_id == (policy or {}).get("stage_override_session_id"))
+        if (not allocation or not policy or (c.workspace_project_id and not scoped)
+                or c.output_directory or c._active_reservation):
             raise MicroLabPoolError("Configure and sync a standalone CPU MPI engine before reserving.")
         defaults = policy.get("pcss_defaults") or {}
         expected = dict(project_id=c.project_id, partition=c.partition, cpu_mpi=c.cpu_mpi,
@@ -186,7 +189,8 @@ class MpiReservation:
             if not first and self.model_version is None:
                 self.model_version = request.get("model_version")
             if first:
-                if any(p.name != ".lock" for p in ledger.path.iterdir()) or reconcile:
+                if (getattr(self.client, "_status_only_mpi_bridge", False)
+                        or any(p.name != ".lock" for p in ledger.path.iterdir()) or reconcile):
                     raise MicroLabPoolError("Missing request in MPI reservation checkpoint.")
                 self.model_version = _preflight(send, spec, plan, model_version=self.model_version)
                 request = dict(request_id=str(uuid4()), spec=spec, duration_minutes=self.duration,
@@ -222,8 +226,8 @@ class MpiReservation:
                 self.placement = _placement(ledger, reservation, pause,
                     status_only=_pending_status_only(ledger, request))
             except ApiError as error:
-                if (not reconcile or first or error.status != 404
-                        or error.code != "microlab_mpi_reservation_not_found"
+                if (getattr(self.client, "_status_only_mpi_bridge", False) or not reconcile or first
+                        or error.status != 404 or error.code != "microlab_mpi_reservation_not_found"
                         or any(ledger.read(n) is not None for n in ("reservation.json", "placement.json"))):
                     raise
                 _preflight(send, spec, plan, model_version=self.model_version)
@@ -276,6 +280,8 @@ class MpiReservation:
             record = _solve_record(solve_ledger, expected)
             task = self.placement["reservations"][0]
             submitted = solve_ledger.read("submission.json")
+            if getattr(self.client, "_status_only_mpi_bridge", False) and submitted is None:
+                raise MicroLabPoolError("Missing original MPI submission for recovery.")
             if submitted is not None:
                 if record is None:
                     raise MicroLabPoolError("Missing original MPI solve request.")
@@ -314,7 +320,8 @@ class MpiReservation:
                     _confirm_placement(task, reservation("status_cpu_mpi")["reservations"][0])
 
             answer = _solve(solve_ledger, send, pause, identity, nodes, ranks, intent["model"],
-                            authorize, reconcile, claim_slot=claim_slot)
+                            authorize, reconcile, claim_slot=claim_slot,
+                            status_only=getattr(self.client, "_status_only_mpi_bridge", False))
             self.ledger.claim(f"done-{slot}.json", {"solve_id": record["solve_id"]})
         # A failed download must never hold the worker slot or prevent release.
         return _with_outputs(self.client, result, solve_path, intent["model"], answer)
