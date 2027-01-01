@@ -322,3 +322,39 @@ def test_preflight_rejection_exposes_only_allowlisted_category(tmp_path, monkeyp
             pass
     assert rejected.value.reason == reason
     assert "private diagnostic" not in str(rejected.value)
+
+
+def test_stage_binding_rejects_replaced_handoff(tmp_path):
+    p = tmp_path / "binding.json"
+    previous = {"stage_id": "first", "files": {"m_final.json": "a" * 64}}
+    started = bridge._binding(p, "run", "b" * 64, previous)
+    assert bridge._binding(p, "run", "b" * 64, previous) == started
+    with pytest.raises(ValueError, match="another study"):
+        bridge._binding(p, "run", "b" * 64, dict(previous, stage_id="other"))
+    with pytest.raises(ValueError, match="another study"):
+        bridge._binding(p, "run", "b" * 64)
+
+
+def test_handoff_requires_verified_files_before_reserving(tmp_path, monkeypatch, scene_factory):
+    import hashlib
+    scene = scene_factory("fdm")
+    scene["revision"] = 3
+    scene_json = json.dumps(scene)
+    root = tmp_path / "attempt"
+    inputs = tmp_path / "inputs"
+    previous = root / "handoff"
+    for folder in (root, inputs, previous):
+        folder.mkdir(mode=0o700)
+    hashes = {}
+    for name in ("model.bin", "mpi.json", "m_final.json"):
+        hashes[name] = bridge._write(previous / name, b"{}")["sha256"]
+    (previous / "m_final.json").write_bytes(b"tampered")
+    monkeypatch.setattr(bridge, "read_only_client", lambda *_: pytest.fail("contacted MicroLab"))
+    envelope = dict(schema=bridge.SCHEMA, scene_json=scene_json, scene_sha256=hashlib.sha256(
+        scene_json.encode()).hexdigest(), engine="fdm", run_id="12345678-1234-1234-1234-123456789abc",
+        local_api_url="http://127.0.0.1:3283", session_handle="session", output_directory=str(root),
+        input_directory=str(inputs), input_sha256={}, policy={"pcss_defaults": {}},
+        handoff=dict(stage_id="first", stage_index=0, scene_sha256="b" * 64, files=hashes))
+    with pytest.raises(bridge.BridgeRejected) as exc:
+        bridge.execute(envelope)
+    assert exc.value.reason == "model_preflight_failed"
