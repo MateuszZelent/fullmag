@@ -548,12 +548,23 @@ _DESKTOP_SPACE_PROBE = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $docker = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
-$id = & $docker --context desktop-linux info --format '{{.ID}}'
-if ($LASTEXITCODE -ne 0 -or $id -isnot [string] -or !$id) { throw 'Desktop daemon unavailable' }
+$identity = & $docker --context desktop-linux info --format '{{.ID}}|{{.KernelVersion}}'
+if ($LASTEXITCODE -ne 0 -or $identity -isnot [string] -or $identity -notmatch '^([^|]+)[|]([^|]+)$') {
+    throw 'Desktop daemon unavailable'
+}
+$id = $Matches[1]
+$kernel = $Matches[2]
 $path = Join-Path $env:APPDATA 'Docker\settings-store.json'
 $raw = [IO.File]::ReadAllText($path)
 $settings = ConvertFrom-Json -InputObject $raw
-if ($settings.WslEngineEnabled -ne $true -or $settings.DiskImageLocation) { throw 'Unknown Desktop storage' }
+# Desktop can omit settings that have their default value. Only use the live
+# daemon kernel as evidence when the flag is absent, never to override it.
+if ($settings -isnot [pscustomobject] -or $settings.DiskImageLocation) { throw 'Unknown Desktop storage' }
+if ($settings.PSObject.Properties.Name -contains 'WslEngineEnabled') {
+    if ($settings.WslEngineEnabled -isnot [bool] -or !$settings.WslEngineEnabled) { throw 'Unknown Desktop storage' }
+} elseif ($kernel -notmatch '-microsoft-standard-WSL2$') {
+    throw 'Unknown Desktop storage'
+}
 $root = $settings.CustomWslDistroDir
 if (!$root) { $root = Join-Path $env:LOCALAPPDATA 'Docker\wsl' }
 if ($root -isnot [string] -or $root -notmatch '^[A-Za-z]:\\') { throw 'Invalid Desktop WSL path' }
