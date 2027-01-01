@@ -200,7 +200,16 @@ impl RmcpToolAdapter {
             .and_then(|p| p.headers.get(HEADER_MCP_PROTOCOL_VERSION))
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
-            .unwrap_or_else(|| MCP_PROTOCOL_VERSION_2026_07_28.to_owned());
+            .unwrap_or_else(|| {
+                let has_legacy_session = parts
+                    .and_then(|p| p.headers.get(HEADER_MCP_SESSION_ID))
+                    .is_some();
+                if self.profile == WireProfile::Dual2026AndLegacy2025 && has_legacy_session {
+                    MCP_PROTOCOL_VERSION_2025_11_25.to_owned()
+                } else {
+                    MCP_PROTOCOL_VERSION_2026_07_28.to_owned()
+                }
+            });
         let extensions = parts
             .and_then(|p| p.extensions.get::<Arc<http::Extensions>>())
             .cloned()

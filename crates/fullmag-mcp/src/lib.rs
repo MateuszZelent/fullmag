@@ -5,12 +5,30 @@
 //! has no dependency on `fullmag-api`, `AppState`, session storage, filesystem
 //! paths, or native solvers.
 
+pub mod catalog;
+pub mod errors;
+pub mod limits;
+pub mod observer;
 pub mod transport;
+pub mod wire;
 
+pub use catalog::{catalog_for, parse_tool_query, rmcp_catalog_for, ListCursorStore};
+pub use errors::{domain_error_envelope, DomainErrorBody, WireError, WireErrorEnvelope};
+pub use limits::{
+    CURSOR_TTL_SECS, DEFAULT_PAGE_LIMIT, MAX_CONCURRENT_RPCS_PER_GRANT,
+    MAX_CONCURRENT_RPCS_PER_PROCESS, MAX_CURSORS_PER_GRANT, MAX_CURSOR_HANDLE_CHARS,
+    MAX_DIAGNOSTICS_SCAN, MAX_DOMAIN_ID_BYTES, MAX_PAGE_LIMIT, MAX_REQUEST_BODY_BYTES,
+    MAX_RESPONSE_WIRE_BYTES, MAX_RESULT_REFS, MAX_RESULT_SCALARS, MAX_RPCS_PER_MINUTE_PER_GRANT,
+    MAX_RPC_ID_BYTES, MAX_STAGE_IDS, OBSERVER_SCHEMA_VERSION,
+};
+pub use observer::ObserverToolService;
 pub use transport::{
     build_transport, McpBody, McpService, ToolCallContext, ToolCallReply, ToolDescriptor,
     ToolListPage, ToolService, ToolServiceError, ToolServiceFuture, WireProfile,
     JSONRPC_HEADER_MISMATCH_CODE, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE,
-    MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_WIRE_BYTES, MAX_RPC_ID_BYTES,
     MCP_PROTOCOL_VERSION_2025_11_25, MCP_PROTOCOL_VERSION_2026_07_28,
+};
+pub use wire::{
+    encode_error, encode_result, measure_call_tool_wire_bytes, validate_against_schema, RequestId,
+    WireReply,
 };

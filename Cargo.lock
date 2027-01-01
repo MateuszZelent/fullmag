@@ -1393,6 +1393,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "fullmag-application",
  "http",
  "http-body",
  "http-body-util",
@@ -1403,6 +1404,7 @@ dependencies = [
  "tower",
  "tower-service",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
