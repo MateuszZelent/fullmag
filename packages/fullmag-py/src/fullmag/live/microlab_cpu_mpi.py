@@ -155,8 +155,18 @@ def plan_microlab_cpu_mpi(
 def _valid_task(task: dict, nodes: int) -> bool:
     ident, job = task["task_id"], task["slurm_job_id"]
     hosts, control = task["allocated_hosts"], task["control_host"]
+    checkout = task.get("fullmag_checkout")
+    valid_checkout = checkout is None or (
+        isinstance(checkout, dict) and set(checkout) == {"commit", "release", "sif_sha256"}
+        and all(isinstance(checkout[k], str) for k in checkout)
+        and re.fullmatch(r"[a-f0-9]{40}", checkout["commit"])
+        and re.fullmatch(r"[a-f0-9]{12}-[a-f0-9]{20}", checkout["release"])
+        and checkout["release"].startswith(checkout["commit"][:12] + "-")
+        and re.fullmatch(r"[a-f0-9]{64}", checkout["sif_sha256"])
+    )
     return (
-        set(task) == {"task_id", "attempt_id", "slurm_job_id", "status", "allocated_hosts", "control_host"}
+        set(task) - {"fullmag_checkout"} == {"task_id", "attempt_id", "slurm_job_id", "status", "allocated_hosts", "control_host"}
+        and valid_checkout
         and type(ident) is int and ident > 0
         and all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", task[k]) for k in ("attempt_id", "status"))
         and (job is None or re.fullmatch(r"[1-9][0-9]{0,18}", job))
