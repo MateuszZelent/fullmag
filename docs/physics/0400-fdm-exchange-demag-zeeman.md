@@ -1082,26 +1082,37 @@ bramek należy odczytać z aktualnych wyników testów i kwalifikacji klastra.
 
 ### Sterownik FDM CPU MPI dla zarezerwowanych węzłów
 
-Sterownik uruchamia ten sam operator wymiany i krok RK4 na jednej lub wielu
-rangach. Zakres wejściowy obejmuje jednorodny materiał, jednorodny stan
-początkowy i stałe pole zewnętrzne z precesją. Opcjonalna demagnetyzacja
-korzysta z rozproszonego splotu Newella FFTW MPI o otwartych brzegach.
-Pole wejściowe jest natężeniem $\mathbf H_{\mathrm{ext}}$ w
-$\mathrm{A\,m^{-1}}$, a energie próbek są globalne w dżulach.
+Sterownik uruchamia rozproszony operator wymiany na jednej lub wielu
+rangach. Format v1 przyjmuje jednorodny materiał i stan początkowy. Format
+v2 odczytuje własne wiersze komórek na każdej randze. Pozwala określić
+obszar magnetyczny, sztywność wymiany, nasycenie i magnetyzację początkową
+w każdej komórce. Powietrze ma zerowe źródło magnetyzacji. Opcjonalna
+demagnetyzacja korzysta z rozproszonego splotu Newella FFTW MPI o otwartych
+brzegach. Pole wejściowe jest natężeniem
+$\mathbf H_{\mathrm{ext}}$ w $\mathrm{A\,m^{-1}}$, a energie próbek są globalne w
+dżulach.
 
-Po każdym zaakceptowanym kroku sterownik zapisuje średnią objętościową
-magnetyzacji z komórek posiadanych przez wszystkie rangi.
+Po każdym zaakceptowanym kroku wyjściowym sterownik zapisuje średnią
+objętościową magnetyzacji z komórek magnetycznych posiadanych przez wszystkie
+rangi. Dla jednorodnego pudełka jest to
 
 ```{math}
 :label: fdm-mpi-volume-mean
 \overline{\mathbf m}=\frac{1}{N_c}\sum_{i=0}^{N_c-1}\mathbf m_i.
 ```
 
-Redukcja obejmuje każdy punkt raz. Wyniki końcowe zachowują globalny indeks
-$x+n_x(y+n_y z)$ niezależnie od podziału. Czas pomiaru obejmuje pętlę
-kroków wraz z redukcjami obserwabli, bez przygotowania operatorów i
-materializacji punktów. Przenośność między węzłami i wydajność wymagają
-oddzielnej kwalifikacji na klastrze.
+Tutaj $N_c$ oznacza liczbę komórek magnetycznych, a $\mathbf m_i$ jest
+bezwymiarową magnetyzacją komórki $i$. Redukcja obejmuje każdy punkt raz.
+Wyniki końcowe zachowują globalny indeks $x+n_x(y+n_y z)$ niezależnie od
+podziału. Wymiary $n_x,n_y,n_z$ i indeksy są bezwymiarowe.
+Sterownik v2 obsługuje RK4 i RK45. RK45 stosuje skalę błędu z tolerancją
+bezwzględną i względną jak w
+[FEM CPU MPI](0413-fem-cpu-mpi-llg-rk4.md). Podkroki kończą się na
+ustalonych chwilach próbkowania. Ostatni podkrok może być krótszy od
+minimum regulatora. Jego odrzucenie zatrzymuje obliczenia.
+[Kontrakt plików](../guides/cpu-mpi-spatial-model-v2.md) określa format danych i
+ograniczenia oddziaływań. Czas pomiaru obejmuje pętlę kroków wraz z redukcjami
+obserwabli. Wykonanie na wielu węzłach wymaga osobnej kwalifikacji.
 
 (implementation-mapping)=
 ### Obwiednia walca i pole odmagnesowujące FDM w trybie T0
@@ -1438,7 +1449,9 @@ For this topic, `Exchange + Demag + Zeeman` are now executable in the public FDM
 | fdm_mpi_newell | `backends/fdm/cpu/distributed/newell.cpp` | `newell_tensor` | Oblicza tensor Newella dla przesunięcia komórek. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
 | fdm_mpi_fft | `backends/fdm/cpu/distributed/demag_fft.cpp` | `DemagOperator::apply` | Wykonuje rozproszony splot i oblicza lokalną energię. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
 | fdm_mpi_fft_layout | `backends/fdm/cpu/distributed/demag_fft.cpp` | `real_index` | Wyznacza pozycję komórki w pasie FFTW. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
-| fdm_mpi_reserved_solve | `native/mpi/solve_fdm.cpp` | `solve_fdm` | Steruje RK4, redukuje średnią i zachowuje indeksy punktów. | FDM CPU MPI | Kwalifikacja klastra wymagana |
+| fdm_mpi_reserved_solve | `native/mpi/solve_fdm.cpp` | `solve_fdm` | Steruje RK4 i RK45, redukuje średnią i zachowuje indeksy punktów. | FDM CPU MPI | Kwalifikacja klastra wymagana |
+| fdm_mpi_scaled | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::rk45_scaled` | Stosuje skalę tolerancji względnej i ogranicza krok do granicy próbki. | FDM CPU MPI | Kwalifikacja wymagana |
+| fdm_mpi_spatial_test | `native/mpi/tests/spatial.py` | `run` | Porównuje wyniki przestrzenne i rozwiązanie analityczne na jednej i trzech rangach. | FDM CPU MPI | Kwalifikacja wymagana |
 | fdm_mpi_llg_rhs | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::rhs` | Składa pola i oblicza pochodną LLG. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
 | fdm_mpi_fft_test | `backends/fdm/tests/mpi_demag_cases.hpp` | `serial_step` | Porównuje krok z bezpośrednim splotem. | FDM CPU MPI | Źródła, kwalifikacja wymagana |
 | fdm_mpi_demag_binding | `backends/fdm/cpu/distributed/demag_fft.cpp` | `DemagOperator::cells` | Udostępnia tożsamość właściciela komórek. | FDM CPU MPI | Test powiązania |

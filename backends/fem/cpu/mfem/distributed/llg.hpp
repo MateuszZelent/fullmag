@@ -52,7 +52,7 @@ public:
     StepResult rk45(MPI_Comm comm, std::array<mfem::Vector,3> &state, double &time, double dt,
         const LlgPolicy &policy, const AdaptiveLlgPolicy &adaptive,
         AdaptiveHistory &history, LlgMetrics &metrics, std::string &error,
-        bool inject_endpoint_failure = false);
+        bool inject_endpoint_failure = false, bool bounded_end = false);
 private:
     using Field = std::array<mfem::Vector,3>;
     bool stage(MPI_Comm comm, const Field &origin, double dt, const double *weights,

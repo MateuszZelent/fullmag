@@ -35,6 +35,12 @@ public:
                     const LlgParameters& p, const fullmag::adaptive::Policy& policy,
                     double tolerance, double previous_error, bool has_previous,
                     LlgMetrics& metrics);
+    // Relative tolerance uses the unprojected high-order endpoint. A bounded
+    // stage-end attempt may be smaller than dt_min and cannot be retried.
+    StepResult rk45_scaled(std::vector<Vec3>& state, double& time, double dt,
+                    const LlgParameters& p, const fullmag::adaptive::Policy& policy,
+                    double atol, double rtol, double previous_error, bool has_previous,
+                    LlgMetrics& metrics, bool bounded_end = false);
 private:
     bool validate(const std::vector<Vec3>& state, double time, double dt, const LlgParameters& p);
     bool rhs(const std::vector<Vec3>& state, std::uint64_t stage, const LlgParameters& p,

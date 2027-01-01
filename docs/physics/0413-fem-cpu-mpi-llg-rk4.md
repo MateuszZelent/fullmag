@@ -181,12 +181,24 @@ physical event boundaries. No FSAL derivative is retained across calls.
 
 ### Reserved CPU qualification driver
 
-The internal driver constructs a Cartesian Tet4/P1 box with a rectangular
-magnet centered in a shell one cell thick on every side. The exterior potential
-has homogeneous Dirichlet conditions. The initial magnetization is uniform,
-the external field is constant, and precession is enabled. Exchange and
-optional demagnetization are evaluated at every RK stage using the distributed
-operators. Each accepted endpoint supplies the global energies and maxima.
+The legacy v1 driver constructs a Cartesian Tet4/P1 box with a rectangular
+magnet centered in a shell one cell thick on every side. The v2 driver imports
+a conforming Tet4 mesh with element-wise exchange stiffness and saturation,
+and vertex-wise initial magnetization. Air-only vertices are excluded from
+the state. Original vertex indices identify output values independently
+of partition count. A spatially ordered element partition is built during
+import. MFEM requires replicated input topology for this construction, and
+the temporary topology and index are released before evolution.
+
+Both versions use homogeneous exterior Dirichlet potential when demagnetization
+is enabled. The v2 importer requires exterior faces to belong to air. The
+caller must choose and validate the airbox size for the desired accuracy.
+The v2 driver uses the same projected RK4 or RK45 operators. For RK45 it
+lands on each requested output time with adaptive substeps. A final substep
+shorter than the controller minimum is permitted at that boundary. Failure
+of that bounded attempt stops the run. The controller history persists
+across output samples.
+
 The volume mean is computed using only owned magnetic true DOFs, so shared
 vertices are counted once.
 
@@ -196,19 +208,19 @@ vertices are counted once.
 \overline{\mathbf m} = \frac{\sum_j w_j \mathbf m_j}{\sum_j w_j}
 ```
 
-The driver partitions magnetic cells in deterministic x slabs when the rank
-count permits, and subdivides transverse planes when needed. Air cells follow
-the nearest magnetic slab. Final magnetic vertices carry x-fastest IDs in the
-original $(n_x+1)\times(n_y+1)\times(n_z+1)$ grid, excluding air-only
-vertices. The fixed-step timing covers the step loop and global metrics.
-This finite-airbox experiment is an internal qualification case. It does not
-establish open-boundary accuracy or production dispatch support.
+The timing covers the step loop and global metrics. The input and result
+format is described in [the worker contract](../guides/cpu-mpi-spatial-model-v2.md).
+The driver currently enables precession and accepts constant scalar damping,
+a constant external field and optional demagnetization. Cluster execution
+and open-boundary accuracy require separate qualification.
 
 (implementation-mapping)=
 ## Implementation mapping
 
-The internal stepper borrows the exchange operator and its communicator.
-The caller owns the accepted state. No production dispatch or ABI is implied.
+The stepper borrows the exchange operator and its communicator. The caller
+owns the accepted state. The spatial driver maps original vertex indices to
+owned true DOFs and schedules adaptive attempts at fixed output times.
+The worker contract does not cover arbitrary interactions or stage graphs.
 
 (validation)=
 ## Validation
@@ -223,15 +235,17 @@ on one rank and a subsequent valid step. The 100-step and uniform-precession
 cases compare against serial MFEM and the analytical rotation, respectively.
 Adaptive tests cover acceptance, an air-only rank, retry, a rank-local
 endpoint failure with Poisson enabled, and inconsistent or nonfinite input.
-Runtime qualification is pending.
+The spatial driver tests compare one and three ranks for heterogeneous
+materials, spatial initial states, demagnetization and analytic precession.
+They also reject truncated input. Runtime qualification of these tests is pending.
 
 (limitations)=
 ## Limitations
 
 The initial mesh import is replicated. Exchange, constant Zeeman fields and
-optional finite-airbox Dirichlet demagnetization are covered. The adaptive
-controller supports ordinary intervals. Event-boundary intervals shorter than
-the minimum step, frozen spins and time-dependent fields require separate work.
+optional finite-airbox Dirichlet demagnetization are covered. The adaptive controller permits a bounded final attempt below its minimum
+step at an output boundary. A rejected bounded attempt fails. Frozen spins and
+time-dependent fields require separate work.
 Multi-host execution and production trajectory qualification remain separate gates.
 
 (scientific-bibliography)=
@@ -253,4 +267,7 @@ Multi-host execution and production trajectory qualification remain separate gat
 | backends/fem/cpu/mfem/distributed/llg.cpp | prepare | Validate operators collectively | Internal source |
 | backends/fem/cpu/mfem/distributed/llg.cpp | rk45 | Collective embedded attempt and atomic endpoint publication | Internal source |
 | backends/fem/tests/mpi_adaptive.cpp | run_adaptive_contract | Acceptance, retry and failure contracts | Qualification test |
-| native/mpi/solve_fem.cpp | solve_fem | Construct the reserved CPU qualification mesh and advance RK4 | Internal source; runtime qualification pending |
+| native/mpi/solve_fem.cpp | load_mesh | Import Tet4 topology and validate material and initial state | Runtime qualification pending |
+| native/mpi/solve_fem.cpp | solve_fem | Import the spatial mesh and advance RK4 or RK45 | Runtime qualification pending |
+| native/mpi/advance.hpp | advance_sample | Land on fixed output times using collective attempts | Internal source |
+| native/mpi/tests/spatial.py | run | Compare spatial runs and analytical precession across ranks | Runtime qualification pending |

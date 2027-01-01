@@ -14,6 +14,11 @@ struct Input {
     double dt, ms, exchange, alpha, gamma0;
     std::array<double, 3> m0, field;
     bool demag;
+    // v1 is the uniform Cartesian box. v2 loads spatial data from model.bin.
+    bool spatial = false, adaptive = false;
+    double atol = 0, rtol = 0, dt_min = 0, dt_max = 0;
+    double safety = 0, growth_limit = 0, shrink_limit = 0;
+    std::uint64_t vertices = 0, tets = 0;
 };
 
 struct Sample {

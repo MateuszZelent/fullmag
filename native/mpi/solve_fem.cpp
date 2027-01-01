@@ -1,4 +1,6 @@
 #include "solve.hpp"
+#include "advance.hpp"
+#include "model_io.hpp"
 #include "cpu/mfem/distributed/llg.hpp"
 #include "fullmag_mpi_consensus.hpp"
 
@@ -12,6 +14,10 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <fstream>
+#include <map>
+#include <set>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,13 +46,13 @@ bool same_input(MPI_Comm comm, const Input &in) {
         in.alpha, in.gamma0, in.m0[0], in.m0[1], in.m0[2],
         in.field[0], in.field[1], in.field[2]};
     bool valid = lo_i == hi_i && in.steps > 0;
-    for (int n : in.cells) valid = valid && n > 0;
+    for (int n : in.cells) valid = valid && (in.spatial ? n == 0 : n > 0);
     for (double v : values) valid = valid && std::isfinite(v);
-    valid = valid && in.dt > 0 && in.ms > 0 && in.exchange >= 0 &&
+    valid = valid && in.dt > 0 && (in.spatial || in.ms > 0) && in.exchange >= 0 &&
         in.alpha >= 0 && std::isfinite(in.alpha * in.alpha) && in.gamma0 > 0 &&
         std::isfinite(in.dt * static_cast<double>(in.steps)) &&
-        std::abs(std::hypot(in.m0[0], in.m0[1], in.m0[2]) - 1.0) <= 1e-10;
-    for (double h : in.spacing) valid = valid && h > 0;
+        (in.spatial || model_io::unit(in.m0));
+    for (double h : in.spacing) valid = valid && (in.spatial || h > 0);
     if (!fullmag::mpi::all_ok(comm, valid)) return false;
     std::array<double, 14> lo{}, hi{};
     checked(comm, MPI_Allreduce(values.data(), lo.data(), 14, MPI_DOUBLE, MPI_MIN, comm));
@@ -139,6 +145,152 @@ bool make_mesh(const Input &in, int ranks, std::unique_ptr<mfem::Mesh> &mesh,
                        [](int n) { return n > 0; });
 }
 
+using Coordinates = std::array<double, 3>;
+using VertexIds = std::map<Coordinates, std::uint64_t>;
+
+// MFEM's ParMesh constructor takes a replicated *mesh*. This temporary
+// topology is discarded after partitioning. State and operators remain owned
+// by true DOF on each rank. No rank evolves a replicated model.
+bool load_mesh(const Input &in, int ranks, std::unique_ptr<mfem::Mesh> &mesh,
+               std::vector<int> &partition, std::vector<double> &a,
+               std::vector<double> &ms, VertexIds &vertex_ids) {
+    if (ranks < 1 || static_cast<std::uint64_t>(ranks) > in.tets) return false;
+    std::ifstream file("model.bin", std::ios::binary);
+    if (!file) return false;
+    auto source = std::make_unique<mfem::Mesh>(3, static_cast<int>(in.vertices),
+                                               static_cast<int>(in.tets), 0, 3);
+    std::vector<Coordinates> xyz(static_cast<std::size_t>(in.vertices));
+    for (std::uint64_t i = 0; i < in.vertices; ++i) {
+        Coordinates m{};
+        if (!model_io::reals(file, xyz[i]) || !model_io::reals(file, m) ||
+            !vertex_ids.emplace(xyz[i], i).second) return false;
+        source->AddVertex(xyz[i].data());
+    }
+    std::vector<bool> used(static_cast<std::size_t>(in.vertices), false);
+    std::vector<bool> magnetic(static_cast<std::size_t>(in.vertices), false);
+    using Face = std::array<std::uint64_t, 3>;
+    struct FaceInfo { int count; bool magnetic; int side; };
+    std::map<Face, FaceInfo> faces;
+    std::set<std::array<std::uint64_t, 4>> unique;
+    std::vector<Coordinates> centers(static_cast<std::size_t>(in.tets));
+    a.resize(static_cast<std::size_t>(in.tets));
+    ms.resize(static_cast<std::size_t>(in.tets));
+    for (std::uint64_t e = 0; e < in.tets; ++e) {
+        std::array<std::uint64_t, 4> ids{};
+        for (auto &id : ids) if (!model_io::word(file, id) || id >= in.vertices) return false;
+        if (!model_io::real(file, a[e]) || !model_io::real(file, ms[e]) ||
+            a[e] < 0 || a[e] > 1e-6 || ms[e] < 0 || ms[e] > 1e8 ||
+            (ms[e] == 0 && a[e] != 0)) return false;
+        auto sorted = ids;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end() ||
+            !unique.insert(sorted).second) return false;
+        // Test in extended precision relative to one vertex. Reorient negative
+        // tetrahedra without changing their original element identity.
+        long double d[3][3]{};
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k)
+                d[j][k] = static_cast<long double>(xyz[ids[j+1]][k]) - xyz[ids[0]][k];
+        const long double det = d[0][0]*(d[1][1]*d[2][2]-d[1][2]*d[2][1]) -
+            d[0][1]*(d[1][0]*d[2][2]-d[1][2]*d[2][0]) +
+            d[0][2]*(d[1][0]*d[2][1]-d[1][1]*d[2][0]);
+        if (!std::isfinite(det) || det == 0) return false;
+        if (det < 0) std::swap(ids[1], ids[2]);
+        int tet[4];
+        for (int j = 0; j < 4; ++j) {
+            tet[j] = static_cast<int>(ids[j]);
+            used[ids[j]] = true;
+            magnetic[ids[j]] = magnetic[ids[j]] || ms[e] > 0;
+            for (int k = 0; k < 3; ++k) centers[e][k] += xyz[ids[j]][k] * 0.25;
+            Face face{};
+            for (int q = 0, r = 0; q < 4; ++q) if (q != j) face[r++] = ids[q];
+            std::sort(face.begin(), face.end());
+            // Adjacent tetrahedra must lie on opposite sides of a shared
+            // face. Reject overlapping neighbors before MFEM sees the mesh.
+            long double u[3], v[3], w[3];
+            for (int k = 0; k < 3; ++k) {
+                u[k] = static_cast<long double>(xyz[face[1]][k]) - xyz[face[0]][k];
+                v[k] = static_cast<long double>(xyz[face[2]][k]) - xyz[face[0]][k];
+                w[k] = static_cast<long double>(xyz[ids[j]][k]) - xyz[face[0]][k];
+            }
+            const long double side = u[0]*(v[1]*w[2]-v[2]*w[1]) -
+                u[1]*(v[0]*w[2]-v[2]*w[0]) + u[2]*(v[0]*w[1]-v[1]*w[0]);
+            if (!std::isfinite(side) || side == 0) return false;
+            auto &entry = faces[face];
+            const int sign = side > 0 ? 1 : -1;
+            if (++entry.count > 2 || (entry.count == 2 && entry.side == sign)) return false;
+            entry.side = sign;
+            entry.magnetic = entry.magnetic || ms[e] > 0;
+        }
+        source->AddTet(tet, 1);
+    }
+    if (!std::all_of(used.begin(), used.end(), [](bool b) { return b; }) ||
+        std::none_of(magnetic.begin(), magnetic.end(), [](bool b) { return b; })) return false;
+    // The distributed Poisson operator imposes zero potential on the exterior.
+    // Require a layer of explicit air at every exterior face for demag.
+    if (in.demag) for (const auto &face : faces)
+        if (face.second.count == 1 && face.second.magnetic) return false;
+    if (!model_io::seek(file, 0)) return false;
+    for (std::uint64_t i = 0; i < in.vertices; ++i) {
+        Coordinates pos{}, m{};
+        if (!model_io::reals(file, pos) || !model_io::reals(file, m) ||
+            (magnetic[i] ? !model_io::unit(m) : !model_io::zero(m))) return false;
+    }
+    source->FinalizeTetMesh(1, 0, true);
+    if (source->GetNE() != static_cast<int>(in.tets)) return false;
+    // Spatially contiguous ordering gives deterministic ownership for any
+    // input numbering. Every rank owns at least one element, including air.
+    std::vector<int> order(static_cast<std::size_t>(in.tets));
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int x, int y) {
+        if (centers[x] != centers[y]) return centers[x] < centers[y];
+        return x < y;
+    });
+    partition.resize(order.size());
+    for (std::size_t j = 0; j < order.size(); ++j)
+        partition[order[j]] = static_cast<int>(j * static_cast<std::size_t>(ranks) / order.size());
+    mesh = std::move(source);
+    return true;
+}
+
+bool map_spatial_points(const VertexIds &vertex_ids, ParallelSpaces &spaces,
+                        const ParallelExchange &exchange, std::vector<std::uint64_t> &ids,
+                        Field &state) {
+    auto &fes = spaces.scalar_space();
+    auto &mesh = spaces.mesh();
+    const auto &active = exchange.active_true_dofs();
+    std::vector<int> index(static_cast<std::size_t>(fes.GetTrueVSize()), -1);
+    ids.resize(active.size());
+    std::vector<bool> seen(active.size(), false);
+    for (std::size_t i = 0; i < active.size(); ++i) {
+        if (active[i] < 0 || active[i] >= fes.GetTrueVSize() || index[active[i]] != -1) return false;
+        index[active[i]] = static_cast<int>(i);
+    }
+    std::ifstream file("model.bin", std::ios::binary);
+    if (!file) return false;
+    mfem::Array<int> dofs;
+    for (int v = 0; v < mesh.GetNV(); ++v) {
+        fes.GetVertexDofs(v, dofs);
+        if (dofs.Size() != 1 || dofs[0] < 0) return false;
+        const int tdof = fes.GetLocalTDofNumber(dofs[0]);
+        if (tdof < 0) continue;
+        if (tdof >= fes.GetTrueVSize()) return false;
+        const int i = index[tdof];
+        if (i < 0) continue;
+        const double *p = mesh.GetVertex(v);
+        const auto it = vertex_ids.find(Coordinates{p[0], p[1], p[2]});
+        if (it == vertex_ids.end() || seen[static_cast<std::size_t>(i)]) return false;
+        Coordinates pos{}, m{};
+        if (!model_io::seek(file, it->second * 48) || !model_io::reals(file, pos) ||
+            !model_io::reals(file, m) || !model_io::unit(m)) return false;
+        const double n = std::hypot(m[0], m[1], m[2]);
+        for (int c = 0; c < 3; ++c) state[c][i] = m[c] / n;
+        ids[static_cast<std::size_t>(i)] = it->second;
+        seen[static_cast<std::size_t>(i)] = true;
+    }
+    return std::all_of(seen.begin(), seen.end(), [](bool b) { return b; });
+}
+
 // Associate owned magnetic true DOFs with the original Cartesian vertex IDs.
 // The MFEM local vertex numbering and true-DOF numbering can change with rank
 // count. A nonnegative local true-DOF number identifies its unique owner.
@@ -195,9 +347,11 @@ bool solve_fem(MPI_Comm comm, const Input &in, Output &out, std::string &error) 
     std::unique_ptr<mfem::Mesh> mesh;
     std::vector<int> partition;
     std::vector<double> stiffness, saturation;
+    VertexIds vertex_ids;
     bool ok = false;
     try {
-        ok = make_mesh(in, ranks, mesh, partition, stiffness, saturation);
+        ok = in.spatial ? load_mesh(in, ranks, mesh, partition, stiffness, saturation, vertex_ids)
+                        : make_mesh(in, ranks, mesh, partition, stiffness, saturation);
     } catch (const std::exception &) {
         ok = false;
     }
@@ -212,6 +366,9 @@ bool solve_fem(MPI_Comm comm, const Input &in, Output &out, std::string &error) 
     if (!build_parallel_spaces(comm, *mesh, partition, stiffness, saturation, spaces, error) ||
         !exchange.initialize(comm, spaces, error) ||
         (in.demag && !poisson.initialize(comm, spaces, error))) return false;
+    // The partitioned spaces own their topology and material arrays.
+    mesh.reset();
+    partition.clear(); stiffness.clear(); saturation.clear();
     LlgStepper exchange_stepper(exchange);
     LlgStepper demag_stepper(exchange, poisson);
     LlgStepper &stepper = in.demag ? demag_stepper : exchange_stepper;
@@ -221,13 +378,22 @@ bool solve_fem(MPI_Comm comm, const Input &in, Output &out, std::string &error) 
     Field state;
     Output result{};
     try {
-        ok = map_points(in, spaces, exchange, ids);
-        if (ok) {
-            const int n = static_cast<int>(ids.size());
-            for (int c = 0; c < 3; ++c) {
-                state[c].SetSize(n);
-                state[c] = in.m0[c];
+        if (in.spatial) {
+            ids.resize(exchange.active_true_dofs().size());
+            for (auto &component : state) component.SetSize(static_cast<int>(ids.size()));
+            ok = map_spatial_points(vertex_ids, spaces, exchange, ids, state);
+            vertex_ids.clear(); // Release the replicated import index before evolution.
+        } else {
+            ok = map_points(in, spaces, exchange, ids);
+            if (ok) {
+                const int n = static_cast<int>(ids.size());
+                for (int c = 0; c < 3; ++c) {
+                    state[c].SetSize(n);
+                    state[c] = in.m0[c];
+                }
             }
+        }
+        if (ok) {
             result.samples.reserve(static_cast<std::size_t>(in.steps));
             result.points.reserve(ids.size());
         }
@@ -241,11 +407,25 @@ bool solve_fem(MPI_Comm comm, const Input &in, Output &out, std::string &error) 
     const LlgPolicy policy{in.alpha, in.gamma0, in.field, true};
     const auto &volume = exchange.volume_weights();
     double time = 0.0;
+    double next_dt = in.adaptive ? std::min(in.dt, in.dt_max) : in.dt;
+    const AdaptiveLlgPolicy adaptive{{4, in.dt_min, in.dt_max, in.safety,
+        in.growth_limit, in.shrink_limit}, in.atol, in.rtol, 0, 0};
+    AdaptiveHistory history;
     checked(comm, MPI_Barrier(comm));
     const double start = MPI_Wtime();
     for (int step = 0; step < in.steps; ++step) {
         LlgMetrics metrics;
-        if (!stepper.rk4(comm, state, time, in.dt, policy, metrics, error)) return false;
+        const auto advance = [&](double dt, bool bounded, double &suggested) {
+            if (!in.adaptive)
+                return stepper.rk4(comm, state, time, dt, policy, metrics, error)
+                    ? Attempt::accepted : Attempt::failed;
+            const auto status = stepper.rk45(comm, state, time, dt, policy, adaptive,
+                                              history, metrics, error, false, bounded);
+            suggested = metrics.dt_next;
+            if (status == StepResult::accepted) return Attempt::accepted;
+            return status == StepResult::retry ? Attempt::retry : Attempt::failed;
+        };
+        if (!advance_sample(in, (step + 1) * in.dt, time, next_dt, advance, error)) return false;
         double local[4] = {}, global[4] = {};
         ok = volume.Size() == static_cast<int>(ids.size()) &&
             std::isfinite(metrics.exchange_energy) && std::isfinite(metrics.zeeman_energy) &&

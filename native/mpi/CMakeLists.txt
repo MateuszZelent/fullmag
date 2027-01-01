@@ -63,3 +63,25 @@ foreach(engine IN ITEMS fem fdm)
         set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY "${work}" PROCESSORS ${ranks} TIMEOUT 60)
     endforeach()
 endforeach()
+
+# Spatial models exercise true partitioning, heterogeneous coefficients,
+# air regions, analytic precession, adaptive substeps and collective rejection.
+# The PCSS worker build needs only the native executable. Python is used
+# exclusively by the managed integration tests.
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+foreach(engine IN ITEMS fem fdm)
+    foreach(method IN ITEMS rk4 rk45)
+        foreach(case IN ITEMS analytic spatial demag)
+            set(name "cpu_mpi_model_${engine}_${method}_${case}")
+            add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE}
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/spatial.py"
+                $<TARGET_FILE:fullmag_cpu_mpi_solve> ${MPIEXEC_EXECUTABLE}
+                ${MPIEXEC_NUMPROC_FLAG} ${engine} ${method} ${case})
+            set_tests_properties(${name} PROPERTIES TIMEOUT 300 PROCESSORS 3)
+        endforeach()
+    endforeach()
+endforeach()
+else()
+    message(STATUS "Python3 unavailable: spatial MPI integration tests are unavailable")
+endif()
