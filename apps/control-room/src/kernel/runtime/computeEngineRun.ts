@@ -79,7 +79,11 @@ export async function routeStudyCompute(
   const sessionId = input.sessionId || context.api?.getActiveSessionId?.() || "";
   const previous = launches.get(api) ?? new Map<string, Promise<CommandResult | null>>();
   const inflight = previous.get(sessionId);
-  if (inflight) return inflight;
+  if (inflight) {
+    const decision = await inflight;
+    // The earlier click may have had a valid local mesh.
+    return decision === null && input.requireMpiMesh ? unavailable() : decision;
+  }
   const handle = getMicroLabSessionHandle(microLab);
   const stale = () =>
     context.signal?.aborted || context.isCurrentSessionScope?.() === false ||

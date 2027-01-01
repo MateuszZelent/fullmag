@@ -153,6 +153,19 @@ describe("Compute Engine command dispatch", () => {
     expect(createRun).not.toHaveBeenCalled();
   });
 
+  it("does not inherit a concurrent local decision when MPI must prepare the mesh", async () => {
+    const { context, state, local, createRun } = fixture();
+    state.mockResolvedValueOnce({ policy: local, auth_preflight: { signed_in: true }, reservations: [], runs: [] });
+    const [normal, mpi] = await Promise.all([
+      routeStudyCompute(context, input),
+      routeStudyCompute(context, { ...input, requireMpiMesh: true }),
+    ]);
+    expect(normal).toBeNull();
+    expect(mpi).toMatchObject({ status: "failed" });
+    expect(state).toHaveBeenCalledOnce();
+    expect(createRun).not.toHaveBeenCalled();
+  });
+
   it("lets only authenticated CPU MPI prepare the missing FEM mesh and rechecks the route", async () => {
     const { context, createRun, state, policy, submit, local } = fixture();
     const command = STUDY_RUNTIME_COMMANDS.find((c) => c.id === "study.run")!;
