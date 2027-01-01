@@ -27,12 +27,40 @@ describe("meshBuildDialogPresentation", () => {
       currentQuality: null,
       meshRevision: null,
       objectId: null,
-      scene: { study: { shared_domain_mesh_source: { kind: "explicit" } } },
+      scene: {
+        study: {
+          shared_domain_mesh_source: { kind: "explicit" },
+          fem_geometry_order: "quadratic",
+          fem_magnetization_order: 2,
+        },
+      },
       sharedPolicy: { config: { hmax: "22e-9", optimize: "Netgen" } },
     });
     expect(cards.find((card) => card.id === "sizing")).toMatchObject({ value: "From file" });
     expect(cards.find((card) => card.id === "topology")).toMatchObject({
       subline: "Preserved from file", value: "Imported topology",
+    });
+  });
+
+  it.each([
+    ["quadratic", 2, "Geometry P2 · Magnetization P2"],
+    ["linear", 2, "Geometry P1 · Magnetization P2"],
+    ["auto", 1, "Geometry auto · Magnetization P1"],
+    [undefined, 2, "Magnetization P2"],
+    ["quadratic", undefined, "Geometry P2"],
+  ] as const)("separates Tet4 from geometry %s and magnetization %s", (geometry, field, summary) => {
+    const cards = buildFemHeroCards({
+      currentManifest: null,
+      currentQuality: null,
+      meshRevision: null,
+      objectId: null,
+      scene: { study: { fem_geometry_order: geometry, fem_magnetization_order: field } },
+      sharedPolicy: { config: { order: 1, optimize: "Netgen" } },
+    });
+    expect(cards.find((card) => card.id === "topology")).toMatchObject({
+      label: "Topology · Optimizer: Netgen",
+      subline: summary,
+      value: "Tet4 · Free tet",
     });
   });
 
