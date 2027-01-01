@@ -47,7 +47,7 @@ Przed zakwalifikowaniem tego wariantu obowiązują [testy przestrzeni, operator�
 
 ### Odczyt przy znanym polu wymuszającym
 
-Przed normalizacją rozróżniamy pole i moment wymuszający. Redukcja w otwartym problemie CPU używa fizycznego pola zespolonego, łącznie z maską i fazą. Dla każdej aktywnej funkcji bazowej stosuje tę samą wagę, co równanie ze skupioną masą. Dla niezerowego wymuszenia
+Przed normalizacją rozróżniamy pole i moment wymuszający. Redukcja na każdym natywnym torze FEM (CPU i GPU, brzegi otwarte i periodyczne, z DMI i bez) używa fizycznego pola zespolonego, łącznie z maską i fazą. Dla każdej aktywnej funkcji bazowej stosuje tę samą wagę, co równanie ze skupioną masą. Dla niezerowego wymuszenia
 
 ```{math}
 :label: eq-0700-applied-field-projection
@@ -407,6 +407,13 @@ Hk_i = 2 Ku1 / (mu0 Ms_i) in A/m. Their combined contribution before precession 
 Hk_i [(a dot u_i) a - (a dot m0_i)^2 u_i].
 ```
 
+The local anisotropy block applies both parts on every lane. The open CPU
+ABI defines its static longitudinal row as
+`m0 dot (H_ex0 + H_demag0 + H_ani0)`. Its adapter removes `m0 dot H_ani0`
+before the common operator. Keeping both would subtract the anisotropy field
+twice and move the resonance of an aligned macrospin from `gamma0 (H0 + Hk)`
+to `gamma0 (H0 + 2 Hk)`.
+
 The magnetic driven-response descriptor carries one Hk. For active Ku1, use
 the common positive Ms of the magnetic nodes, including a uniform nodal
 override of the material default. Exclude air from this uniformity check
@@ -455,6 +462,27 @@ instead of silently exporting misleading eigenfrequencies.
 Production driven-response solvers must report both tracked Krylov residuals
 and recomputed true residuals when available. A tracked GMRES residual alone is
 not enough to publish convergence.
+
+When the study sets no response tolerance, every production lane certifies
+`||f - A q|| / ||f|| <= 1e-6`. Near resonance the operator amplifies a residual
+by up to about `1/alpha`, so the earlier default `1e-3` did not bound the
+spectrum of a low-damping material. In a 1D exchange-line surrogate with
+`alpha = 1e-3` and 53 frequencies, compared with exact LU, the largest relative
+error of the absorbed power was `3e-1` for `1e-3` and `3e-4` for `1e-6`.
+Dynamic demagnetization is itself an iterative Poisson solve inside every
+Krylov step, and its error limits the residual that the outer iteration can
+reach. Without an authored `study.fem_demag_solver(...)` policy the response
+provider therefore uses an inner relative tolerance of `1e-10`. In the same
+surrogate with a nonlocal term, an inner error of `1e-8` left 1 of 40 points
+above `1e-6`, and `1e-10` left none down to `alpha = 2e-4`. These numbers
+come from an independent surrogate, not from the production binary. An authored
+response or demag tolerance is always used unchanged. The solver is the only
+owner of both defaults. Recipes and examples forward an explicit
+`FULLMAG_FMR_RESPONSE_RTOL` or `FULLMAG_FMR_DEMAG_RTOL` and set no value of
+their own. Calling `study.fem_demag_solver()` without `rtol` authors `1e-8`,
+so pass `rtol=1e-10` or leave the call out when the study has a driven
+response. The solver diagnostics report the applied values as
+`solver_relative_tolerance` and `demag_solver_relative_tolerance`.
 
 For long production GMRES runs, Fullmag applies the v5 stagnation guard:
 

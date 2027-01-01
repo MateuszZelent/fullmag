@@ -189,14 +189,15 @@ def probe_frequencies_hz() -> list[float]:
 
 RELAX_MAX_STEPS = env_int("FULLMAG_FMR_RELAX_MAX_STEPS", 200)
 RELAX_TOL = env_float("FULLMAG_FMR_RELAX_TOL", 3e-3)
-DEMAG_SOLVER_RTOL = env_float("FULLMAG_FMR_DEMAG_RTOL", 1e-4)
-DEMAG_SOLVER_MAX_ITERATIONS = env_int("FULLMAG_FMR_DEMAG_MAX_ITERATIONS", 500)
-RESPONSE_SOLVER_RTOL = env_float("FULLMAG_FMR_RESPONSE_RTOL", 1e-3)
 RESPONSE_SOLVER_MAX_ITERATIONS = env_int("FULLMAG_FMR_RESPONSE_MAX_ITERATIONS", 2048)
 RESPONSE_SOLVER_RESTART_ITERATIONS = env_int("FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS", 2048)
 PROBE_FREQUENCIES_HZ = probe_frequencies_hz()
 
-os.environ["FULLMAG_FEM_FREQUENCY_RESPONSE_RTOL"] = str(RESPONSE_SOLVER_RTOL)
+# The solver owns the default response and demag tolerances. Forward only an
+# explicit override. The response provider reads FULLMAG_FMR_DEMAG_RTOL and
+# FULLMAG_FMR_DEMAG_MAX_ITERATIONS itself.
+if os.environ.get("FULLMAG_FMR_RESPONSE_RTOL", "").strip():
+    os.environ["FULLMAG_FEM_FREQUENCY_RESPONSE_RTOL"] = os.environ["FULLMAG_FMR_RESPONSE_RTOL"].strip()
 os.environ["FULLMAG_FEM_FREQUENCY_RESPONSE_MAX_ITERATIONS"] = str(
     RESPONSE_SOLVER_MAX_ITERATIONS
 )
@@ -295,12 +296,6 @@ apply_periodic_airbox_mesh_policy(body)
 
 study.b_ext(*APPLIED_B_T)
 study.demag(realization="poisson_robin")
-study.fem_demag_solver(
-    solver="CG",
-    preconditioner="AMG",
-    rtol=DEMAG_SOLVER_RTOL,
-    max_iterations=DEMAG_SOLVER_MAX_ITERATIONS,
-)
 if FROZEN_MAGNETIC_SUBMESH_SOURCE:
     study.frozen_magnetic_submesh(
         source=FROZEN_MAGNETIC_SUBMESH_SOURCE,

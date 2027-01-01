@@ -1231,13 +1231,27 @@ fn env_positive_f64_alias(primary: &str, alias: &str, fallback: f64) -> f64 {
         .unwrap_or(fallback)
 }
 
+/// Inner Poisson tolerance when the study does not author a demag policy.
+/// Every Krylov step applies this solve, so its error bounds the residual the
+/// outer solve can reach. Keep it well below the 1e-6 response default.
+#[cfg(any(feature = "fem-native", test))]
+const FREQUENCY_RESPONSE_DEFAULT_DEMAG_RTOL: f64 = 1.0e-10;
+
+#[cfg(any(feature = "fem-native", test))]
+fn default_frequency_response_demag_solver_policy() -> fullmag_ir::FemLinearSolverPolicy {
+    fullmag_ir::FemLinearSolverPolicy {
+        rtol: FREQUENCY_RESPONSE_DEFAULT_DEMAG_RTOL,
+        ..Default::default()
+    }
+}
+
 #[cfg(any(feature = "fem-native", test))]
 fn frequency_response_demag_solver_policy_with_overrides(
     policy: Option<fullmag_ir::FemLinearSolverPolicy>,
     rtol_override: Option<f64>,
     max_iterations_override: Option<u64>,
 ) -> Option<fullmag_ir::FemLinearSolverPolicy> {
-    let mut policy = policy.unwrap_or_default();
+    let mut policy = policy.unwrap_or_else(default_frequency_response_demag_solver_policy);
     if let Some(rtol) = rtol_override.filter(|value| value.is_finite() && *value > 0.0) {
         policy.rtol = rtol;
     }
@@ -1252,7 +1266,7 @@ fn frequency_response_demag_solver_policy_with_overrides(
 fn frequency_response_demag_solver_policy(
     policy: Option<fullmag_ir::FemLinearSolverPolicy>,
 ) -> Option<fullmag_ir::FemLinearSolverPolicy> {
-    let base = policy.unwrap_or_default();
+    let base = policy.unwrap_or_else(default_frequency_response_demag_solver_policy);
     let rtol = env_positive_f64_alias(
         "FULLMAG_FEM_FREQUENCY_RESPONSE_DEMAG_RTOL",
         "FULLMAG_FMR_DEMAG_RTOL",
@@ -3117,6 +3131,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 h_drive_tangent_real: Some(&payload.h_drive_tangent_real),
                 h_drive_tangent_imag: Some(&payload.h_drive_tangent_imag),
                 observable_node_volumes_m3: payload.observable_node_volumes_m3.as_deref(),
+                applied_field_norm_sq_a2_m: payload.field_norm_sq_a2_m,
                 excitation_kind: Some(payload.excitation_kind),
             }),
         });
@@ -4714,10 +4729,10 @@ fn build_native_production_payload_for_rows(
         Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot { .. }) => "spatial_rf_profile",
         _ => "uniform_field",
     };
+    // Every lane normalizes the susceptibility by the full applied field.
     // A vertex-only macrospin test has no volume measure. Retain the
-    // uncalibrated ABI for that case and for no other open FEM mesh.
-    let mut field_norm_sq_a2_m =
-        (p1_cpu_rows.is_some() && !plan.mesh.cells.is_empty()).then_some(0.0_f64);
+    // uncalibrated ABI for that case and for no other FEM mesh.
+    let mut field_norm_sq_a2_m = nodal_volumes.is_some().then_some(0.0_f64);
     let mut drive_tangent_real = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     let mut drive_tangent_imag = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     let mut h_drive_tangent_real = Vec::with_capacity(equilibrium_magnetization.len() * 2);
@@ -4777,6 +4792,11 @@ fn build_native_production_payload_for_rows(
         );
     }
     let periodic_airbox_delta_m_tangent_dof_count = drive_tangent_real.len() as u64;
+    if p1_cpu_rows.is_none() {
+        // A zero drive has no susceptibility. Keep the uncalibrated ABI, which
+        // reports zero, instead of rejecting the plan on these lanes.
+        field_norm_sq_a2_m = field_norm_sq_a2_m.filter(|d| *d != 0.0);
+    }
     if field_norm_sq_a2_m.is_some_and(|d| !d.is_finite() || d <= 0.) {
         return None;
     }
@@ -8030,8 +8050,17 @@ mod tests {
 
         assert_eq!(policy.solver, "CG");
         assert_eq!(policy.preconditioner, "AMG");
-        assert_eq!(policy.rtol, 1.0e-8);
+        assert_eq!(policy.rtol, 1.0e-10);
         assert_eq!(policy.max_iterations, 500);
+
+        // The diagnostics must name the tolerance of this backend.
+        let mut reported = serde_json::json!({"demag_operator_mode": "test"});
+        assert!(super::patch_demag_solver_policy_fields(&mut reported, &policy));
+        assert_eq!(reported["demag_solver_relative_tolerance"], 1.0e-10);
+        assert_eq!(
+            reported["frequency_response_demag_solver_policy_effective"]["relative_tolerance"],
+            1.0e-10
+        );
     }
 
     #[test]
@@ -10781,8 +10810,20 @@ mod localized_rf_audit_tests {
 
     #[cfg(feature = "fem-native")]
     #[test]
-    fn native_production_kittel_susceptibility_power_and_anisotropy_match_analytical_llg() {
-        let gamma0 = 2.212761569e5_f64;
+    fn native_production_cpu_kittel_susceptibility_power_and_anisotropy_match_analytical_llg() {
+        check_native_kittel_against_analytical_llg(fullmag_ir::ExecutionDevice::Cpu);
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn native_production_gpu_kittel_susceptibility_power_and_anisotropy_match_analytical_llg() {
+        check_native_kittel_against_analytical_llg(fullmag_ir::ExecutionDevice::Gpu);
+    }
+
+    #[cfg(feature = "fem-native")]
+    fn check_native_kittel_against_analytical_llg(device: fullmag_ir::ExecutionDevice) {
+        // The reference must use the gamma0 of the plan, not another rounding.
+        let gamma0 = tests::minimal_frequency_response_plan().gyromagnetic_ratio;
         let ms = 8.0e5_f64;
         let alpha = 0.05_f64;
         let h0 = 8.0e4_f64;
@@ -10790,12 +10831,7 @@ mod localized_rf_audit_tests {
         let f_res = gamma0 * h0 / std::f64::consts::TAU;
         let f_dc = 1.0e-3 * f_res;
 
-        let devices = [
-            fullmag_ir::ExecutionDevice::Cpu,
-            #[cfg(feature = "fem-gpu")]
-            fullmag_ir::ExecutionDevice::Gpu,
-        ];
-        for device in devices {
+        {
             let plan = single_cube_tet4_frequency_response_plan(
                 10.0e-9,
                 h0,
@@ -10820,6 +10856,21 @@ mod localized_rf_audit_tests {
             .expect("valid v1 sweep JSON");
             let points = sweep["points"].as_array().expect("points array");
             assert_eq!(points.len(), 2);
+
+            // The plan sets no tolerance. The report must show the applied
+            // solver default, and every residual must meet it.
+            let solver: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(output_dir.join("response/diagnostics/solver.v1.json"))
+                    .expect("solver diagnostics must exist"),
+            )
+            .expect("valid solver diagnostics JSON");
+            assert_eq!(solver["solver_relative_tolerance"], 1.0e-6);
+            for point in points {
+                let residual = point["relative_residual_l2_norm"]
+                    .as_f64()
+                    .expect("point residual");
+                assert!(residual <= 1.0e-6, "residual {residual} exceeds the default");
+            }
 
             // DC point: Re(chi_xx(0)) = +Ms / H0 > 0
             let chi_dc_re = points[0]["susceptibility_tensor"][0][0]
@@ -10867,36 +10918,72 @@ mod localized_rf_audit_tests {
             let _ = std::fs::remove_dir_all(output_dir);
         }
 
-        // Uniaxial anisotropy Ku1 must shift resonance by H_k = 2*Ku1/(mu0*Ms).
-        let ku1 = 5.0e4_f64;
-        let h_k = 2.0 * ku1 / (crate::MU0 * ms);
-        let f_res_aniso = gamma0 * (h0 + h_k) / std::f64::consts::TAU;
-        let plan_aniso = single_cube_tet4_frequency_response_plan(
-            10.0e-9,
-            h0,
-            Some(ku1),
-            fullmag_ir::ExecutionDevice::Cpu,
-            vec![f_res, f_res_aniso],
-        );
-        let output_dir = std::env::temp_dir().join(format!(
-            "fullmag-runner-native-aniso-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let executed =
-            execute_fem_frequency_response_validation(&plan_aniso, &output_dir, None, None)
+        // Compare Ku1 with the macrospin solution. Stiffness fields along x and
+        // y are H0 + H_k for u || m0, and H0 - H_k and H0 for u || x. A power
+        // ratio is not enough: it also passes when H_k is counted twice.
+        for (ku1, axis) in [
+            (5.0e4_f64, [0.0, 0.0, 1.0]),
+            (-2.0e4, [0.0, 0.0, 1.0]),
+            (-2.0e4, [1.0, 0.0, 0.0]),
+        ] {
+            let h_k = 2.0 * ku1 / (crate::MU0 * ms);
+            let (h_x, h_y) = if axis[2] == 1.0 {
+                (h0 + h_k, h0 + h_k)
+            } else {
+                (h0 - h_k, h0)
+            };
+            let f_ku = gamma0 * (h_x * h_y).sqrt() / std::f64::consts::TAU;
+            let frequencies = [f_res, f_ku];
+            {
+                let mut plan_aniso = single_cube_tet4_frequency_response_plan(
+                    10.0e-9,
+                    h0,
+                    Some(ku1),
+                    device,
+                    frequencies.to_vec(),
+                );
+                plan_aniso.material.anisotropy_axis = Some(axis);
+                let output_dir = tempfile::tempdir().unwrap();
+                let executed = execute_fem_frequency_response_validation(
+                    &plan_aniso,
+                    output_dir.path(),
+                    None,
+                    None,
+                )
                 .expect("native FEM anisotropy sweep must execute cleanly");
-        assert_eq!(executed.result.status, RunStatus::Completed);
-        let sweep: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(output_dir.join("response/magnetic_response_sweep.v1.json")).unwrap(),
-        )
-        .unwrap();
-        let p_bare = sweep["points"][0]["absorbed_power_density"].as_f64().unwrap();
-        let p_shifted = sweep["points"][1]["absorbed_power_density"].as_f64().unwrap();
-        assert!(
-            p_shifted > 10.0 * p_bare,
-            "Ku1 must shift resonance peak to gamma0*(H0+Hk): p_bare={p_bare}, p_shifted={p_shifted}"
-        );
-        let _ = std::fs::remove_dir_all(output_dir);
+                assert_eq!(executed.result.status, RunStatus::Completed);
+                let sweep: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(
+                        output_dir
+                            .path()
+                            .join("response/magnetic_response_sweep.v1.json"),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                for (index, frequency) in frequencies.into_iter().enumerate() {
+                    let context = format!("{device:?} Ku1={ku1} axis={axis:?} f={frequency}");
+                    let omega = std::f64::consts::TAU * frequency;
+                    let d_x = Complex64::new(gamma0 * h_x, alpha * omega);
+                    let d_y = Complex64::new(gamma0 * h_y, alpha * omega);
+                    let expected_chi = gamma0 * ms * d_y / (d_x * d_y - omega * omega);
+                    let point = &sweep["points"][index];
+                    let entry = &point["susceptibility_tensor"][0];
+                    let chi =
+                        Complex64::new(entry[0].as_f64().unwrap(), entry[1].as_f64().unwrap());
+                    assert!(
+                        (chi - expected_chi).norm() < 1.0e-3 * expected_chi.norm(),
+                        "{context}: chi={chi:?}, expected {expected_chi:?}"
+                    );
+                    let expected_p = -0.5 * crate::MU0 * omega * expected_chi.im * h_rf * h_rf;
+                    let p_abs = point["absorbed_power_density"].as_f64().unwrap();
+                    assert!(
+                        (p_abs / expected_p - 1.0).abs() < 1.0e-3,
+                        "{context}: P_abs={p_abs}, expected {expected_p}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(feature = "fem-gpu")]

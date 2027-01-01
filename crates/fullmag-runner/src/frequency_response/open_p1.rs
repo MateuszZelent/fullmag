@@ -146,7 +146,9 @@ impl NativeProductionCpuPayload {
     }
 
     /// Longitudinal part of the static internal field. Zeeman is already
-    /// applied in the native operator. Never use a display field for H_d.
+    /// applied in the native operator. The open CPU ABI defines this row with
+    /// m0 . H_ani0 included, and its adapter keeps that term from being counted
+    /// twice. Never use a display field for H_d.
     pub(super) fn internal_longitudinal_field(
         &self,
         demag: Option<&[[f64; 3]]>,

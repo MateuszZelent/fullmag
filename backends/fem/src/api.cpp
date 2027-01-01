@@ -2806,7 +2806,8 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     const FullmagFemFrequencyDomainArtifactIdentityV1 *artifact_identity = nullptr,
     const fullmag_fem_frequency_domain_gpu_direct_options *direct_options = nullptr,
     const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics = nullptr,
-    const DrivenResponseP1CpuRows *p1_rows = nullptr
+    const DrivenResponseP1CpuRows *p1_rows = nullptr,
+    double applied_field_norm_sq_a2_m = 0.0
 ) {
     if (request == nullptr || out_result == nullptr) {
         if (out_result != nullptr) {
@@ -2909,7 +2910,7 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     fd::DrivenFrequencyResponseSolveRequest native_request{};
     native_request.artifact_identity = artifact_identity;
     fd::DrivenFrequencyResponseLinearizationPhysics native_linearization_physics{};
-    std::vector<double> open_inverse_mass, open_volumes;
+    std::vector<double> open_inverse_mass, open_volumes, open_longitudinal;
     if (p1_rows != nullptr) {
         if (linearization_physics != nullptr || request->requested_execution_lane != FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_CPU ||
             !request->mfem_operator_enabled || request->tiny_validation_enabled ||
@@ -2997,7 +2998,27 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         }
         native_linearization_physics.exchange_inv_mu0_ms_volume = open_inverse_mass.data();
         native_linearization_physics.exchange_inv_mu0_ms_volume_len = p1_rows->count;
-        native_linearization_physics.static_h_eff_parallel_a_per_m = p1_rows->internal_longitudinal_a_per_m;
+        // These rows include m0 dot H_ani0 = Hk (u dot m0)^2. The anisotropy
+        // block built from the same request subtracts it too, so remove it here.
+        open_longitudinal.assign(p1_rows->internal_longitudinal_a_per_m,
+                                 p1_rows->internal_longitudinal_a_per_m + p1_rows->count);
+        const double *axis = request->mfem_uniaxial_anisotropy_axis;
+        const double anisotropy_field = request->mfem_uniaxial_anisotropy_field_a_per_m;
+        if (axis != nullptr && anisotropy_field != 0.0 &&
+            request->mfem_equilibrium_m != nullptr &&
+            request->mfem_uniaxial_anisotropy_axis_value_count >= 3) {
+            const double axis_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+            for (std::uint64_t i = 0; i < p1_rows->count; ++i) {
+                const double *m = request->mfem_equilibrium_m + 3 * i;
+                const double m_sq = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+                const double u_m = axis[0] * m[0] + axis[1] * m[1] + axis[2] * m[2];
+                // Zero vectors are rejected when the operator is built.
+                if (axis_sq > 0.0 && m_sq > 0.0) {
+                    open_longitudinal[i] -= anisotropy_field * u_m * u_m / (axis_sq * m_sq);
+                }
+            }
+        }
+        native_linearization_physics.static_h_eff_parallel_a_per_m = open_longitudinal.data();
         native_linearization_physics.static_h_eff_parallel_a_per_m_len = p1_rows->count;
         if (explicit_measures || !open_volumes.empty()) {
             native_linearization_physics.observable_node_volumes_m3 =
@@ -3052,6 +3073,7 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         }
         native_linearization_physics.excitation_kind =
             linearization_physics->excitation_kind;
+        native_linearization_physics.applied_field_norm_sq_a2_m = applied_field_norm_sq_a2_m;
         native_request.linearization_physics = &native_linearization_physics;
     }
     if (direct_options != nullptr) {
@@ -3699,6 +3721,50 @@ int fullmag_fem_frequency_domain_solve_driven_response_v15(
         identity,
         direct_options,
         linearization_physics);
+}
+
+int fullmag_fem_frequency_domain_solve_driven_response_v16(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics,
+    double applied_field_norm_sq_a2_m,
+    fullmag_fem_frequency_domain_solve_result *out_result)
+{
+    if (out_result != nullptr) {
+        *out_result = {};
+    }
+    if (identity != nullptr &&
+        fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    // The published basis fixes the phase convention, as for the open CPU rows.
+    if (request == nullptr || linearization_physics == nullptr ||
+        linearization_physics->abi_version !=
+            FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION ||
+        linearization_physics->struct_size !=
+            sizeof(fullmag_fem_frequency_domain_linearization_physics_v1) ||
+        request->phase_convention != FULLMAG_FEM_FREQUENCY_DOMAIN_PHASE_EXP_I_OMEGA_T ||
+        linearization_physics->h_drive_tangent_real == nullptr ||
+        linearization_physics->h_drive_tangent_real_len != request->tangent_dof_count ||
+        linearization_physics->observable_node_volumes_m3 == nullptr ||
+        linearization_physics->observable_node_volumes_m3_len != request->node_count ||
+        !std::isfinite(applied_field_norm_sq_a2_m) || applied_field_norm_sq_a2_m <= 0.0) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_frequency_domain_solve_driven_response_v16 requires exp(+i omega t), the tangent drive field, "
+            "one magnetic volume per node and a positive integrated field norm");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
+        request,
+        mfem_apply_demag_tangent_with_potential,
+        out_result,
+        identity,
+        direct_options,
+        linearization_physics,
+        nullptr,
+        applied_field_norm_sq_a2_m);
 }
 
 int fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(

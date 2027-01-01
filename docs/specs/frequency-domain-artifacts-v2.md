@@ -1995,8 +1995,8 @@ Each point must include:
 - `susceptibility_tensor_provenance`, including whether the value is a full
   tensor or a drive-projected scalar response, and whether it represents
   `delta_M / h_drive` or a normalized `delta_m / h_drive` response.
-  Open-boundary FEM CPU output with physical excitation, magnetic volume
-  weights and nonzero field norm uses the projection defined by
+  Native FEM output on every CPU and GPU lane with physical excitation,
+  magnetic volume weights and nonzero field norm uses the projection defined by
   [the linearized LLG equations](../physics/0700-frequency-domain-linearized-llg.md#odczyt-przy-znanym-polu-wymuszającym).
   Both orders report `kind = "drive_projected_si_susceptibility"`,
   `basis = "applied_field_a_per_m"`, `volume_weighted = true`,
@@ -2013,6 +2013,12 @@ Each point must include:
   `absolute_value_applied = false` and the same weighting and reduction.
   Validators require the two weighted observables together. A scalar
   projection on one drive does not determine the full susceptibility tensor.
+  Artifacts written before the ABI v16 entry point by the GPU, periodic and
+  DMI lanes report `basis = "local_tangent_h_rf"`. Their denominator omits the
+  part of the field along `m0`. For a uniform state and field at angle
+  `theta` to `m0`, multiply their susceptibility by `sin^2(theta)` before
+  comparing it with `basis = "applied_field_a_per_m"`. Their absorbed power
+  needs no conversion. Readers must keep accepting both bases.
   Previously recorded unweighted artifacts retain their original metadata.
   Their detector may use the torque right-hand side. Recompute from the
   Cartesian field and the physical excitation before comparing them to SI data.
