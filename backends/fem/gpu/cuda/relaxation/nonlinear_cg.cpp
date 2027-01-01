@@ -1628,6 +1628,7 @@ int gpu_relax_nonlinear_cg_step(
     const GpuRelaxNcgRollbackState rollback =
         capture_gpu_relax_ncg_rollback_state(ctx);
 
+    gpu_rk_forget_demag_field(gpu.rk);
     gpu_relax_ncg_project_frozen_reference(
         ctx, gpu.magnetization.m, stream);
     if (!cuda_launch_ok(

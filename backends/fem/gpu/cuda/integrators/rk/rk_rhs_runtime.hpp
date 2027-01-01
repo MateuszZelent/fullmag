@@ -28,7 +28,9 @@ bool gpu_rk_compute_rhs_for_magnetization(
     std::string &reason,
     bool compute_metric = false,
     bool incoming = false,
-    bool accept_converged_demag_guess = false);
+    bool accept_converged_demag_guess = false,
+    // Keep fields.h_demag when it already belongs to magnetization.m.
+    bool reuse_current_demag = false);
 
 bool gpu_rk_compute_effective_field_for_magnetization(
     Context &ctx,

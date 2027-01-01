@@ -1,6 +1,6 @@
 # FEM GPU. Explicit Runge-Kutta FSAL `k0` reuse and two-step linear potential predictor
 
-Status `implemented / contract-tested / pending Phase 2 GPU qualification`. This note specifies two numerical
+Status `implemented / contract-tested / pending Phase 2 GPU qualification`. This note specifies three numerical
 realization optimizations inside the strict device-resident FEM GPU explicit Runge-Kutta time stepper
 (`device_hypre_poisson` and explicit RK integrators):
 
@@ -10,6 +10,8 @@ realization optimizations inside the strict device-resident FEM GPU explicit Run
 2. Adding a two-step linear temporal scalar-potential predictor $\phi^{(0)}(t_{\mathrm{eval}})$ for HYPRE Krylov
    (CG/GMRES + BoomerAMG/Jacobi) warm starts on strictly advancing RK stages, with an equal-stage-time guard and
    zero-overhead no-op semantics under cuDSS direct solves.
+3. Keeping the demagnetizing field that a direct solver has already computed for the current magnetization, so that an
+   explicit RK step that cannot reuse `k[0]` does not solve the same linear system again.
 
 (problem-statement)=
 ## Scope
@@ -28,11 +30,18 @@ documents only the device-resident FEM GPU time-stepping realization differences
    stage solves $K\phi = b(m)$ iteratively. Replacing the constant warm start $\phi_n$ with a two-step linear
    extrapolation $\phi^{(0)}(t_{\mathrm{eval}})$ reduces the initial Krylov residual from $O(\Delta t)$ to
    $O(\Delta t^2)$ on smooth trajectories without altering the converged certified solution.
+3. When `k0` reuse is not allowed (thermal noise, pulse or host-expression drives, stage callbacks, tunnel and tier-2
+   transport, GPU mechanics), the first stage of step $n+1$ has to evaluate $f(m_{n+1}, t_{n+1})$ again, because the
+   noise sample, the time origin, and the side of a drive jump can differ from those of the final refresh of step $n$.
+   The demagnetizing field does not depend on any of them. It depends only on the magnetization and on the demag
+   operator, and the final refresh has just solved it for the same $m_{n+1}$. Adaptive RK23 repeats the solve once more,
+   because stage $k_3$ and the final refresh both use $m_{n+1}$. With a direct linear solver these repeated solves are
+   skipped; every other field and torque is evaluated as before.
 
 | Realization | Scope of this note | Evidence |
 |---|---|---|
-| FEM CPU | Unchanged; keeps existing RK23/RK45 FSAL and CPU MFEM/HYPRE warm-start behavior | Source unchanged |
-| FEM GPU | FSAL `k0` reuse for Heun/RK4/RK23/RK45, separated `endpoint_rhs_shortcut` for RK23/RK45, and Krylov-only two-step linear predictor $\phi^{(0)}$ in `device_hypre_poisson` | Unit and CUDA/MFEM contract tests (`cuda_rk_heun_rk4_fsal_predictor_contract.cpp`, `cuda_rk_guard_contract.cpp`, `source_facade_gpu_rk_contract.cpp`, `parity.rs`); RTX 4080 SUPER A/B runs scheduled in Phase 2 |
+| FEM CPU | Unchanged; keeps existing RK23/RK45 FSAL and CPU MFEM/HYPRE warm-start behavior, and solves the demagnetizing field in every RHS evaluation | Source unchanged |
+| FEM GPU | FSAL `k0` reuse for Heun/RK4/RK23/RK45, separated `endpoint_rhs_shortcut` for RK23/RK45, and Krylov-only two-step linear predictor $\phi^{(0)}$ in `device_hypre_poisson`; reuse of the current demagnetizing field with a direct demag solver | Unit and CUDA/MFEM contract tests (`cuda_rk_heun_rk4_fsal_predictor_contract.cpp`, `cuda_rk_guard_contract.cpp`, `source_facade_gpu_rk_contract.cpp`, `parity.rs`); RTX 4080 SUPER A/B runs scheduled in Phase 2 |
 | FDM CPU | Not applicable | FDM uses FFT convolution demag and its own explicit time-stepping pipeline, not MFEM/HYPRE FEM Poisson |
 | FDM GPU | Not applicable | FDM uses FFT convolution demag and its own explicit time-stepping pipeline, not MFEM/HYPRE FEM Poisson |
 
@@ -94,6 +103,22 @@ t_{\mathrm{eval}} > t_{\mathrm{last}},
 r_{\max} = 2
 ```
 
+An RHS evaluation at the current magnetization $m$ keeps the demagnetizing field $\mathbf{H}_{\mathrm{d}}$ of the last
+solve only when that solve used bitwise the same magnetization and the same operator, and when a second solve would
+return the same field:
+
+```{math}
+:label: eq-demag-current-field-reuse
+\mathcal{A}_{\mathrm{d}} =
+\left(m = m_{\mathrm{d}}\right)
+\;\land\;
+\left(g = g_{\mathrm{d}}\right)
+\;\land\;
+\mathcal{D}_{\mathrm{dir}}
+\;\land\;
+\neg\mathcal{Z}_{\mathrm{new}}
+```
+
 (symbols-and-si-units)=
 ## Symbols and SI units
 
@@ -123,6 +148,14 @@ r_{\max} = 2
 | $\phi^{(0)}(t_{\mathrm{eval}})$ | Predicted initial scalar potential iterate for HYPRE Krylov warm start | $\mathrm{A}$ |
 | $\alpha$ | Dimensionless linear extrapolation weight $(t_{\mathrm{eval}} - t_n) / \Delta t_{n-1}$ | $1$ |
 | $r_{\max}$ | Maximum permitted step-size and extrapolation ratio ($2.0$) | $1$ |
+| $m$ | Current content of the device magnetization buffer (`magnetization.m`) | $1$ |
+| $m_{\mathrm{d}}$ | Magnetization for which $\mathbf{H}_{\mathrm{d}}$ was solved | $1$ |
+| $\mathbf{H}_{\mathrm{d}}$ | Demagnetizing field of the last solve (`fields.h_demag`) | $\mathrm{A\,m^{-1}}$ |
+| $g$ | Counter of external state changes (`relaxation.state_generation`) | $1$ |
+| $g_{\mathrm{d}}$ | Value of $g$ stored together with $\mathbf{H}_{\mathrm{d}}$ (`demag_field_state_generation`) | $1$ |
+| $\mathcal{D}_{\mathrm{dir}}$ | Boolean flag for a direct demag linear solver (`gpu_demag_is_direct`) | $1$ |
+| $\mathcal{Z}_{\mathrm{new}}$ | Boolean flag for a requested solve without an initial guess (`fresh_initial_guess_required`) | $1$ |
+| $\mathcal{A}_{\mathrm{d}}$ | Boolean flag for keeping $\mathbf{H}_{\mathrm{d}}$ (`gpu_rk_demag_field_is_current`) | $1$ |
 
 (assumptions-and-validity)=
 ## Assumptions and validity
@@ -168,6 +201,43 @@ r_{\max} = 2
   `{IntermediateRkStage, EndpointRkStage}` (`RelaxationTrial`, `RelaxationAcceptedState`, `ObservableRefresh`,
   `ValidationOracle`, `FrequencyTangent`) or with `reset_initial_solution == true` automatically calls
   `gpu_demag_predictor_invalidate`.
+
+### Validity of the current demagnetizing field
+
+- **Meaning of the flag:** `rk.demag_field_valid` is true only while `fields.h_demag` is the field of the last solve for
+  exactly the current content of `magnetization.m`. Two places set it, both after a complete RHS evaluation at
+  `magnetization.m`: the adaptive RK23 stage $k_3$ and the accepted-step final refresh.
+- **Who clears it:** every function that writes `magnetization.m` or `fields.h_demag`. These are the device Poisson and
+  FEM/BEM solves (at entry), the RK stage attempt, the restore of a rejected attempt, the transaction rollback, the
+  DP54 endpoint promotion, the corrector pass of the mechanics lane, the projected-gradient and nonlinear-CG steps, and
+  the uploads (before the first write, so that a failed upload clears it too). All other external changes increase $g$.
+  A new stage requests a solve without an initial guess, so its first step always solves stage 0.
+- **Direct solvers only:** an FP64 cuDSS solve does not depend on the previous potential. The refined FP32 solve starts
+  from it, but for an unchanged right-hand side the retained potential passes the residual check without a correction.
+  In both cases a second solve gives the same field. The rule covers Poisson and FEM/BEM when both FEM/BEM systems are
+  direct. A repeated Krylov solve changes the potential within its tolerance, so Krylov and hybrid CPU demag always
+  solve again.
+- **Unchanged evaluations:** noise samples, both sides of a drive jump, all other fields, torques, and step metrics are
+  evaluated as before, so `rhs_evaluations` does not change. `demag_solve_count` counts only executed solves.
+- **Diagnostic switch:** `FULLMAG_FEM_DEMAG_ALWAYS_SOLVE=1` turns this reuse off. It is read once when the GPU state is
+  created and is reported on stderr. Together with `FULLMAG_FEM_DEMAG_CUDSS_DETERMINISTIC=1` it allows a bit-by-bit
+  comparison of two runs of the same build. Both variables accept 1/true/on/yes and 0/false/off/no; any other value
+  stops the start of the backend.
+
+Demagnetizing-field evaluations per accepted step without a rejection when `k0` reuse is not allowed (FEM/BEM counts two
+linear solves for each evaluation):
+
+| Integrator | RHS evaluations | Solves without reuse | Solves with reuse | First step of a stage |
+|---|---:|---:|---:|---:|
+| Heun | 3 | 3 | 2 | 3 |
+| RK4 | 5 | 5 | 4 | 5 |
+| RK23, fixed step | 4 | 4 | 3 | 4 |
+| RK23, adaptive | 5 | 5 | 3 | 4 |
+| RK45 | 8 | 8 | 7 | 8 |
+
+A rejected attempt leaves the field of its trial state, so each retry solves stage 0 again. RK45 keeps seven solves: its
+stage $k_6$ is evaluated in a separate stage buffer, and without the endpoint shortcut the accepted state comes from the
+accept kernel, so bitwise equality of the two states is not certain.
 
 (python-api)=
 ## Python API
@@ -281,6 +351,12 @@ Both optimizations are internal numerical realization improvements on the FEM GP
    pointer swap (`DuringFinalStatistics`), it fails closed via `gpu_demag_predictor_invalidate`. `gpu_state.cpp`
    invalidates predictor and FSAL metadata on every external upload and calls `gpu_demag_predictor_destroy` on
    scalar-DOF resize and `gpu_state_destroy`.
+7. **Reuse of the current demagnetizing field (`rk_fsal_policy.cpp`, `rk_rhs_runtime.cu`):** Stage 0 in
+   `rk_attempt_setup.cu` and the final refresh in `rk_final_refresh.cu` allow the reuse for their RHS evaluation at
+   `magnetization.m`. `rk_rhs_runtime.cu` skips only the demag dispatch when `gpu_rk_demag_field_is_current` confirms
+   {eq}`eq-demag-current-field-reuse`, and counts the skipped solve in `demag_poisson.reused_field_count`. The periodic
+   projection before the dispatch copies the class representative to the other nodes of its class. It is idempotent and
+   does not change a magnetization that is already projected.
 
 (implementation-mapping)=
 ## Implementation mapping
@@ -302,6 +378,16 @@ Both optimizations are internal numerical realization improvements on the FEM GP
   publication with `gpu_rk_allows_endpoint_rhs_shortcut`.
 - `backends/fem/gpu/cuda/integrators/rk/rk_final_refresh.cu::gpu_rk_finalize_accepted_step` stamps FSAL metadata
   and commits accepted Krylov potentials after `DuringFinalFieldRefresh`.
+- `backends/fem/gpu/cuda/integrators/rk/rk_fsal_policy.cpp::gpu_rk_demag_field_is_current` implements
+  $\mathcal{A}_{\mathrm{d}}$ of {eq}`eq-demag-current-field-reuse`, and
+  `backends/fem/gpu/cuda/integrators/rk/rk_fsal_policy.cpp::gpu_rk_mark_demag_field_current` stores the flag together
+  with $g_{\mathrm{d}}$.
+- `backends/fem/gpu/cuda/integrators/rk/rk_workspace_state.hpp::gpu_rk_forget_demag_field` clears the flag in every
+  writer of `magnetization.m` or `fields.h_demag`.
+- `backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu::gpu_rk_accumulate_effective_field_for_magnetization` skips
+  the demag dispatch and evaluates all other contributions.
+- `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp::resolve_demag_diagnostic_flag` parses the two diagnostic
+  variables.
 - `backends/fem/gpu/cuda/demag_poisson/demag_predictor.cu::demag_linear_predict_potential_kernel` evaluates
   {eq}`eq-demag-linear-predictor` in FP64 on device.
 - `backends/fem/gpu/cuda/demag_poisson/demag_predictor.cu::gpu_demag_predictor_apply_warm_start` enforces
@@ -343,6 +429,13 @@ NVIDIA RTX 4080 SUPER:
    `reset_initial_solution = true`, `invalidate_fsal`, and non-RK `GpuDemagSolvePurpose` values bypass or invalidate;
    `cuDSS` keeps `d_phi_curr == nullptr && d_phi_prev == nullptr`; 10-step Poisson `CG_AMG` Heun/RK4 runs reduce
    total Krylov iterations strictly relative to constant warm start with magnetization parity $\le 10^{-10}$.
+5. **Reuse of the current demagnetizing field (`cuda_rk_heun_rk4_fsal_predictor_contract.cpp`,
+   `cuda_rk_guard_contract.cpp`, `gpu_strict_execution_contract.cpp`, `source_facade_gpu_rk_contract.cpp`):** With
+   cuDSS and a pulse drive every integrator must report the solve counts of the table above and the magnetization of a
+   run with `FULLMAG_FEM_DEMAG_ALWAYS_SOLVE=1`. A rejected attempt, a rollback, a failed upload, an external change, and
+   a Krylov solver must lead to a new solve. Without cuDSS the test prints `INCOMPLETE` and not its `PASS` line. The
+   source contract checks a fixed list of files that write `magnetization.m` or `fields.h_demag`, and device copies into
+   `m` in `integrators/rk`. Add a new writer in another file to that list.
 
 **Evidence status.** Contract tests and source-facade assertions are authored in this track; full CUDA/MFEM/Rust
 execution and RTX 4080 SUPER A/B timing measurements are executed and recorded in Phase 2 integration.
@@ -360,6 +453,9 @@ execution and RTX 4080 SUPER A/B timing measurements are executed and recorded i
 - Higher-order polynomial predictors (quadratic 3-step extrapolation) are intentionally omitted to avoid overshoot
   under stiff switching dynamics and adaptive step changes.
 - Full CUDA Graph capture for RK + `cuDSS` is deferred to P1 (`modal_cudss_device_graph.cpp`).
+- The reuse of the current demagnetizing field covers the device RK steps with a direct demag solver. Krylov and hybrid
+  CPU demag, the FEM CPU RK path, the relaxation minimizers, field snapshots, and the additional Barnett endpoint
+  evaluation of the mechanics lane still solve the field for every evaluation.
 
 (scientific-bibliography)=
 ## Bibliography
@@ -389,6 +485,11 @@ execution and RTX 4080 SUPER A/B timing measurements are executed and recorded i
 | `backends/fem/gpu/cuda/integrators/rk/rk_attempt_setup.cu` | `gpu_rk_prepare_stage_attempt` | Verifies FSAL time/signature and resets $t_{\mathrm{last}} = t_n$ | FEM GPU; source and contract test |
 | `backends/fem/gpu/cuda/integrators/rk/rk_stage_schedule.cu` | `gpu_rk_run_stage_attempt` | Gates RK23/RK45 `endpoint_valid` with `gpu_rk_allows_endpoint_rhs_shortcut` | FEM GPU; source and contract test |
 | `backends/fem/gpu/cuda/integrators/rk/rk_final_refresh.cu` | `gpu_rk_finalize_accepted_step` | Stamps FSAL metadata and commits accepted Krylov potential after `DuringFinalFieldRefresh` | FEM GPU; source and contract test |
+| `backends/fem/gpu/cuda/integrators/rk/rk_fsal_policy.cpp` | `gpu_rk_demag_field_is_current` | Validity predicate $\mathcal{A}_{\mathrm{d}}$ of the current demagnetizing field | FEM GPU; source and contract test |
+| `backends/fem/gpu/cuda/integrators/rk/rk_fsal_policy.cpp` | `gpu_rk_mark_demag_field_current` | Stores the validity flag after an RHS evaluation at `magnetization.m` | FEM GPU; source and contract test |
+| `backends/fem/gpu/cuda/integrators/rk/rk_workspace_state.hpp` | `gpu_rk_forget_demag_field` | Clears the validity flag in every writer of the magnetization or the demagnetizing field | FEM GPU; source and contract test |
+| `backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu` | `gpu_rk_accumulate_effective_field_for_magnetization` | Skips only the demag dispatch when the current field is kept | FEM GPU; source and contract test |
+| `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp` | `resolve_demag_diagnostic_flag` | Fail-closed parser of the diagnostic demag variables | FEM GPU; unit test |
 | `backends/fem/gpu/cuda/demag_poisson/demag_predictor.cu` | `demag_linear_predict_potential_kernel` | FP64 GPU kernel evaluating $\phi_n + \alpha(\phi_n - \phi_{n-1})$ | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/demag_predictor.cu` | `gpu_demag_predictor_apply_warm_start` | Enforces monotonic stage time, `dt_ratio <= 2.0`, and signature guards | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/demag_predictor.cu` | `gpu_demag_predictor_commit_accepted_potential` | Lazily allocates Krylov history buffers and commits accepted $\phi_{n+1}$ | FEM GPU; contract test |

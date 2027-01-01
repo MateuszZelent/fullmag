@@ -74,6 +74,7 @@ bool gpu_rk_restore_adaptive_reject_magnetization_device(
     gpu.rk.endpoint_valid = false;
     gpu.rk.endpoint_consumed = true;
     gpu.rk.endpoint_operator_signature = 0;
+    gpu_rk_forget_demag_field(gpu.rk);
     return gpu_rk_copy_component_device(
         gpu.rk.m_backup,
         gpu.magnetization.m,

@@ -4,9 +4,11 @@
 #include "gpu/cuda/demag_poisson/operators.hpp"
 #include "gpu/cuda/demag_poisson/poisson.hpp"
 #include "gpu/cuda/integrators/rk/rk.hpp"
+#include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_preflight.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats.hpp"
 #include "gpu/cuda/runtime/execution_receipt.hpp"
+#include "gpu/cuda/state/gpu_state.hpp"
 #include "cpu/mfem/integrators/rk_explicit.hpp"
 
 #if FULLMAG_HAS_CUDA_RUNTIME
@@ -283,6 +285,90 @@ void planner_requires_the_resolved_linear_solve_operator()
     check(fullmag_fem_backend_get_gpu_demag_linear_solver_v1(&unavailable, nullptr) ==
               FULLMAG_FEM_ERR_INVALID,
           "linear-solver query must reject a null output");
+#endif
+}
+
+// docs/physics/0998: the demag field is kept only while it certainly belongs to
+// the current magnetization and a direct solver would return the same field.
+void current_demag_field_is_kept_only_while_it_is_valid()
+{
+#if FULLMAG_HAS_MFEM_STACK
+    static int factor_placeholder = 0;
+    fullmag_fem_backend backend{};
+    Context &ctx = backend.context;
+    make_exchange_context_ready(ctx, FULLMAG_FEM_INTEGRATOR_RK4);
+    ctx.demag.enabled = true;
+    ctx.poisson_demag.gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON;
+    GpuDemagPoissonWorkspace workspace{};
+    workspace.ready = true;
+    workspace.direct_solver = std::shared_ptr<GpuDemagCudssDirectSolver>(
+        reinterpret_cast<GpuDemagCudssDirectSolver *>(&factor_placeholder),
+        [](GpuDemagCudssDirectSolver *) {});
+    ctx.poisson_demag.gpu_workspace = &workspace;
+    auto &gpu = ctx.gpu_state.device;
+    auto &audit = ctx.transfer_audit.audit;
+    std::string error;
+
+    check(!gpu_rk_demag_field_is_current(ctx),
+          "a new GPU state must not have a current demag field");
+    gpu_rk_mark_demag_field_current(ctx);
+    check(gpu_rk_demag_field_is_current(ctx),
+          "a solved field must stay current with an FP64 direct solver");
+    workspace.direct_solver_stats.fp32_factor = true;
+    check(gpu_rk_demag_field_is_current(ctx),
+          "a solved field must stay current with a refined FP32 direct solver");
+    workspace.direct_solver_stats.fp32_factor = false;
+
+    gpu.rk.demag_always_solve = true;
+    check(!gpu_rk_demag_field_is_current(ctx),
+          "the diagnostic switch must request a solve");
+    gpu.rk.demag_always_solve = false;
+    ctx.poisson_demag.fresh_initial_guess_required = true;
+    check(!gpu_rk_demag_field_is_current(ctx),
+          "a required fresh initial guess must request a solve");
+    ctx.poisson_demag.fresh_initial_guess_required = false;
+    check(gpu_rk_demag_field_is_current(ctx),
+          "both requests must be conditions of the check, not a loss of the field");
+
+    gpu_relax_note_external_state_change(gpu.relaxation);
+    check(!gpu_rk_demag_field_is_current(ctx),
+          "an external state change must request a solve");
+    gpu_rk_mark_demag_field_current(ctx);
+    check(gpu_rk_demag_field_is_current(ctx),
+          "a solve after an external state change must be current again");
+    gpu_rk_forget_demag_field(gpu.rk);
+    check(!gpu_rk_demag_field_is_current(ctx),
+          "a writer of m or h_demag must request a solve");
+
+    // An upload can fail after its first device write, so it forgets the field first.
+    gpu_rk_mark_demag_field_current(ctx);
+    check(!gpu_state_upload_magnetization_aos(gpu, nullptr, 0u, audit, error) &&
+              !gpu_rk_demag_field_is_current(ctx),
+          "a failed magnetization upload must request a solve");
+    gpu_rk_mark_demag_field_current(ctx);
+    check(!gpu_state_upload_effective_fields_aos(
+              gpu, nullptr, nullptr, nullptr, nullptr, 0u, audit, error) &&
+              !gpu_rk_demag_field_is_current(ctx),
+          "a failed field upload must request a solve");
+    gpu_rk_mark_demag_field_current(ctx);
+    check(!gpu_state_upload_demag_field_aos(gpu, nullptr, 0u, audit, error) &&
+              !gpu_rk_demag_field_is_current(ctx),
+          "a failed demag field upload must request a solve");
+
+    // A Krylov solve depends on its start value, a host solve is not checked here.
+    gpu_rk_mark_demag_field_current(ctx);
+    workspace.direct_solver.reset();
+    check(!gpu_rk_demag_field_is_current(ctx),
+          "a Krylov demag solver must solve again");
+    ctx.poisson_demag.gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_HYBRID_CPU_POISSON;
+    check(!gpu_rk_demag_field_is_current(ctx),
+          "a hybrid CPU demag solver must solve again");
+
+    ctx.demag.enabled = false;
+    gpu_rk_mark_demag_field_current(ctx);
+    check(!gpu.rk.demag_field_valid,
+          "an RHS without demag must not mark a demag field");
+    ctx.poisson_demag.gpu_workspace = nullptr;
 #endif
 }
 
@@ -914,6 +1000,7 @@ void public_create_v6_strategy_vram_and_pbc_cudss_contract()
 
 int main()
 {
+    current_demag_field_is_kept_only_while_it_is_valid();
 #if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK
     planner_covers_every_explicit_rk_integrator();
     planner_tracks_local_fields_and_direct_torques();

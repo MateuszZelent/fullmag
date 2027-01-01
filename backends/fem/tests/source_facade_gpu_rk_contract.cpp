@@ -8,6 +8,8 @@
 #include "source_facade_contract_utils.hpp"
 
 #include <cctype>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -25,6 +27,15 @@ std::string without_whitespace(const std::string &source) {
         }
     }
     return compact;
+}
+
+std::size_t count_text(const std::string &source, const std::string &text) {
+    std::size_t count = 0;
+    for (std::size_t at = source.find(text); at != std::string::npos;
+         at = source.find(text, at + text.size())) {
+        ++count;
+    }
+    return count;
 }
 
 void gpu_rk_workspace_is_owned_by_cuda_rk_module() {
@@ -2199,10 +2210,72 @@ void gpu_frequency_domain_operator_parity_reports_stiffness_components() {
 }
 
 
+// docs/physics/0998: h_demag may be kept only while it belongs to the current
+// magnetization, so every writer of one of the two buffers forgets it.
+void gpu_rk_demag_field_reuse_is_fail_closed() {
+    const std::filesystem::path root = fem_source_root();
+    const std::filesystem::path cuda = root / "gpu" / "cuda";
+    const std::filesystem::path rk = cuda / "integrators" / "rk";
+    const std::string forget = "gpu_rk_forget_demag_field(";
+    const std::vector<std::pair<std::filesystem::path, std::size_t>> writers = {
+        {rk / "rk_stage_schedule.cu", 1u},
+        {rk / "rk_attempt_loop.cu", 3u},
+        {rk / "rk_adaptive_runtime.cu", 1u},
+        {rk / "rk_step_transaction_device.cu", 1u},
+        {cuda / "demag_poisson" / "stage_compute.cpp", 1u},
+        {cuda / "demag_fem_bem" / "fem_bem.cpp", 1u},
+        {cuda / "relaxation" / "pgbb.cpp", 1u},
+        {cuda / "relaxation" / "nonlinear_cg.cpp", 1u},
+        {cuda / "state" / "gpu_state.cpp", 9u},
+        {root / "cpu" / "mfem" / "runtime" / "hysteresis_supervisor.cpp", 2u},
+    };
+    for (const auto &[path, expected] : writers) {
+        const std::string message =
+            path.filename().string() + " writes m or h_demag and must forget the current demag field";
+        check(count_text(read_text_file(path), forget) >= expected, message.c_str());
+    }
+
+    const std::string mark = "gpu_rk_mark_demag_field_current(ctx);";
+    const std::string keep = "/*reuse_current_demag=*/true";
+    std::size_t marks = 0;
+    std::size_t keeps = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(rk)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const std::string source = read_text_file(entry.path());
+        marks += count_text(source, mark);
+        keeps += count_text(source, keep);
+        // gpu_rk_copy_component_device(source, destination, node_count, ...)
+        const std::string message =
+            entry.path().filename().string() + " copies into m and must forget the current demag field";
+        check(
+            count_text(
+                without_whitespace(source),
+                "gpu.magnetization.m,gpu.lifecycle.node_count,") <= count_text(source, forget),
+            message.c_str());
+    }
+    const std::string final_refresh = read_text_file(rk / "rk_final_refresh.cu");
+    check(
+        marks == 2u && count_text(final_refresh, mark) == 1u &&
+            count_text(read_text_file(rk / "rk23_adaptive_k3.cu"), mark) == 1u,
+        "only the final refresh and the adaptive RK23 k3 solve demag at the accepted m");
+    check(
+        keeps == 2u && count_text(final_refresh, keep) == 1u &&
+            count_text(read_text_file(rk / "rk_attempt_setup.cu"), keep) == 1u,
+        "only RK stage 0 and the final refresh may keep the current demag field");
+    check(
+        read_text_file(rk / "rk_fsal_policy.cpp")
+                .find("gpu_demag_is_direct(gpu_demag_poisson_linear_solver(ctx))") !=
+            std::string::npos,
+        "only a direct demag solver may keep the current demag field");
+}
+
 } // namespace
 
 int main() {
     gpu_rk_workspace_is_owned_by_cuda_rk_module();
+    gpu_rk_demag_field_reuse_is_fail_closed();
     gpu_rk_transaction_telemetry_is_profiled_without_new_sync();
     gpu_exchange_kernels_are_owned_by_cuda_exchange_module();
     gpu_rk_planning_is_owned_by_cuda_rk_module();

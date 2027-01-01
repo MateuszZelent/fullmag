@@ -1265,6 +1265,7 @@ bool compute_device_demag_fem_bem_for_device_stage(
     auto *workspace = static_cast<GpuDemagFemBemWorkspace *>(
         cpu_workspace->gpu_workspace);
     auto &gpu = ctx.gpu_state.device;
+    gpu_rk_forget_demag_field(gpu.rk);
     if (!workspace->ready || gpu.demag_poisson.poisson_rhs == nullptr ||
         gpu.demag_poisson.poisson_solution == nullptr ||
         gpu.demag_poisson.poisson_solution_full == nullptr ||

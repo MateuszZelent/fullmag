@@ -131,24 +131,34 @@ bool demag_gpu_direct_solver_requested()
     return value == "cudss";
 }
 
+bool resolve_demag_diagnostic_flag(
+    const char *env_name,
+    const char *env_value,
+    bool &enabled,
+    std::string &error)
+{
+    const std::string value = to_lower_ascii(trim_ascii(env_value));
+    if (value.empty() || value == "0" || value == "false" || value == "off" || value == "no") {
+        enabled = false;
+        return true;
+    }
+    if (value == "1" || value == "true" || value == "on" || value == "yes") {
+        enabled = true;
+        return true;
+    }
+    error = std::string(env_name) +
+            " must be one of '1', '0', 'true', 'false', 'on', 'off', 'yes', or 'no', got '" +
+            env_value + "'";
+    return false;
+}
+
 bool resolve_demag_cudss_deterministic_mode(
     const char *env_value,
     bool &deterministic_mode,
     std::string &error)
 {
-    const std::string value = to_lower_ascii(trim_ascii(env_value));
-    if (value.empty() || value == "0" || value == "false" || value == "off" || value == "no") {
-        deterministic_mode = false;
-        return true;
-    }
-    if (value == "1" || value == "true" || value == "on" || value == "yes") {
-        deterministic_mode = true;
-        return true;
-    }
-    error = std::string(kDemagCudssDeterministicEnv) +
-            " must be one of '1', '0', 'true', 'false', 'on', 'off', 'yes', or 'no', got '" +
-            env_value + "'";
-    return false;
+    return resolve_demag_diagnostic_flag(
+        kDemagCudssDeterministicEnv, env_value, deterministic_mode, error);
 }
 
 bool demag_cudss_deterministic_mode_supported() noexcept

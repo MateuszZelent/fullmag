@@ -226,6 +226,20 @@ void deterministic_mode_env_validation()
     }
 }
 
+void always_solve_env_validation()
+{
+    bool enabled = true;
+    std::string error;
+    check(resolve_demag_diagnostic_flag(kDemagAlwaysSolveEnv, nullptr, enabled, error) &&
+              !enabled,
+          "unset FULLMAG_FEM_DEMAG_ALWAYS_SOLVE must keep the default");
+    check(resolve_demag_diagnostic_flag(kDemagAlwaysSolveEnv, "1", enabled, error) && enabled,
+          "FULLMAG_FEM_DEMAG_ALWAYS_SOLVE=1 must enable the diagnostic");
+    check(!resolve_demag_diagnostic_flag(kDemagAlwaysSolveEnv, "maybe", enabled, error) &&
+              contains(error, kDemagAlwaysSolveEnv),
+          "malformed FULLMAG_FEM_DEMAG_ALWAYS_SOLVE must fail closed and name the variable");
+}
+
 #if FULLMAG_FEM_CUDSS_POISSON_ENABLED
 
 // Tridiagonal 1D Dirichlet Laplacian: symmetric positive definite.
@@ -749,6 +763,7 @@ int main()
     strategy_env_precedence_and_validation();
     factor_fit_check_names_the_estimate_and_the_budget();
     deterministic_mode_env_validation();
+    always_solve_env_validation();
 #if FULLMAG_FEM_CUDSS_POISSON_ENABLED
     in_budget_factor_solves_and_capped_budget_rejects_after_analysis();
     three_state_strategy_fallback_and_singular_rejection();

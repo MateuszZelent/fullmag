@@ -358,6 +358,7 @@ bool gpu_rk_run_accepted_attempt_loop(
             });
         }
         if (is_rk45 && gpu.rk.endpoint_valid) {
+            gpu_rk_forget_demag_field(gpu.rk);
             if (!gpu_rk_copy_component_device(
                     gpu.rk.error,
                     gpu.magnetization.m,
@@ -442,6 +443,7 @@ bool gpu_rk_run_accepted_attempt_loop(
             }
             if (ctx.gpu_mechanics->strong_coupling_corrector &&
                 ctx.gpu_mechanics->time_scheme != kFemMechTimeSchemeCentralDifference) {
+                gpu_rk_forget_demag_field(gpu.rk);
                 if (!prepare_gpu_mechanics_hermite_dc_pass(
                         ctx, ctx.state.current_time, active_dt, reason) ||
                     !gpu_rk_copy_component_device(
@@ -563,6 +565,7 @@ bool gpu_rk_run_accepted_attempt_loop(
                     ctx.base_plan.dt_seconds = suggested_dt;
                 }
                 if (is_rk45 && gpu.rk.endpoint_valid) {
+                    gpu_rk_forget_demag_field(gpu.rk);
                     if (!gpu_rk_copy_component_device(
                             gpu.rk.error,
                             gpu.magnetization.m,

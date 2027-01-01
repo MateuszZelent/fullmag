@@ -92,14 +92,25 @@ inline constexpr const char *kDemagCudssMaxVramMibEnv =
 inline constexpr const char *kDemagCudssDeterministicEnv =
     "FULLMAG_FEM_DEMAG_CUDSS_DETERMINISTIC";
 
+/* Diagnostic: GPU RK steps never keep the current demagnetizing field (docs/physics/0998). */
+inline constexpr const char *kDemagAlwaysSolveEnv =
+    "FULLMAG_FEM_DEMAG_ALWAYS_SOLVE";
+
 /* True when the process environment requests the cuDSS direct realization. */
 bool demag_gpu_direct_solver_requested();
 
 /*
- * Resolves FULLMAG_FEM_DEMAG_CUDSS_DETERMINISTIC (default false). Accepts
+ * Resolves a boolean demag diagnostic variable (default false). Accepts
  * 1/true/on/yes or 0/false/off/no (empty/unset -> false); malformed values fail
  * closed naming the environment variable.
  */
+bool resolve_demag_diagnostic_flag(
+    const char *env_name,
+    const char *env_value,
+    bool &enabled,
+    std::string &error);
+
+/* resolve_demag_diagnostic_flag for FULLMAG_FEM_DEMAG_CUDSS_DETERMINISTIC. */
 bool resolve_demag_cudss_deterministic_mode(
     const char *env_value,
     bool &deterministic_mode,

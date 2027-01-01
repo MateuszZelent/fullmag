@@ -977,6 +977,7 @@ int gpu_relax_projected_gradient_bb_step(
     const int n = static_cast<int>(gpu.lifecycle.node_count);
     const int blocks = (n + kBlockSize - 1) / kBlockSize;
 
+    gpu_rk_forget_demag_field(gpu.rk);
     gpu_relax_pgbb_project_frozen_reference(
         ctx, gpu.magnetization.m, stream);
     if (!cuda_launch_ok(

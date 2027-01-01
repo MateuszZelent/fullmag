@@ -67,6 +67,7 @@ void reset_metadata(FemGpuState &state)
     state.rk.endpoint_time_seconds = 0.0;
     state.rk.endpoint_operator_signature = 0;
     state.rk.endpoint_consumed = false;
+    gpu_rk_forget_demag_field(state.rk);
     state.legacy_exchange.uploaded = false;
     state.legacy_exchange.row_scale_ready = false;
     state.legacy_exchange.rows = 0;
@@ -132,6 +133,7 @@ void reset_metadata(FemGpuState &state)
     state.demag_poisson.last_evaluation_purpose = 0;
     state.demag_poisson.field_only_evaluation_count = 0;
     state.demag_poisson.field_and_energy_evaluation_count = 0;
+    state.demag_poisson.reused_field_count = 0;
     gpu_demag_predictor_invalidate(state.demag_poisson.predictor);
     state.demag_predictor_invalidation_epoch += 1u;
 }
@@ -144,6 +146,7 @@ void invalidate_rk_endpoint(FemGpuState &state)
     state.rk.endpoint_valid = false;
     state.rk.endpoint_consumed = true;
     state.rk.endpoint_operator_signature = 0;
+    gpu_rk_forget_demag_field(state.rk);
     gpu_demag_predictor_invalidate(state.demag_poisson.predictor);
     state.demag_predictor_invalidation_epoch += 1u;
 }
@@ -206,6 +209,7 @@ bool gpu_state_upload_magnetization_aos(
     std::string &error)
 {
     gpu_relax_invalidate_accepted_evaluation(state.relaxation);
+    gpu_rk_forget_demag_field(state.rk);
     if (!state.lifecycle.allocated) {
         return true;
     }
@@ -247,6 +251,7 @@ bool gpu_state_upload_magnetization_aos_packed(
     std::string &error)
 {
     gpu_relax_invalidate_accepted_evaluation(state.relaxation);
+    gpu_rk_forget_demag_field(state.rk);
     if (!state.lifecycle.allocated) {
         return true;
     }
@@ -396,6 +401,7 @@ bool gpu_state_upload_effective_fields_aos(
     std::string &error)
 {
     gpu_relax_invalidate_accepted_evaluation(state.relaxation);
+    gpu_rk_forget_demag_field(state.rk);
     if (!gpu_field_buffers_upload_effective_fields_aos(
             state.lifecycle,
             state.fields,
@@ -423,6 +429,7 @@ bool gpu_state_upload_demag_field_aos(
     std::string &error)
 {
     gpu_relax_invalidate_accepted_evaluation(state.relaxation);
+    gpu_rk_forget_demag_field(state.rk);
     const bool uploaded = gpu_field_buffers_upload_demag_field_aos(
         state.lifecycle,
         state.fields,
@@ -509,6 +516,7 @@ bool gpu_state_upload_mesh_geometry(
     std::string &error)
 {
     gpu_relax_invalidate_accepted_evaluation(state.relaxation);
+    gpu_rk_forget_demag_field(state.rk);
     const bool uploaded = gpu_mesh_geometry_upload(
         state.lifecycle,
         state.mesh_geometry,
@@ -579,6 +587,7 @@ bool gpu_state_upload_runtime_coefficients(
     std::string &error)
 {
     gpu_relax_invalidate_accepted_evaluation(state.relaxation);
+    gpu_rk_forget_demag_field(state.rk);
     state.legacy_exchange.row_scale_ready = false;
     const bool uploaded = gpu_runtime_coefficients_upload(
         state.lifecycle,
@@ -1373,6 +1382,7 @@ bool gpu_state_resize_demag_poisson_scalars(
     uint64_t full_scalar_dof_count,
     std::string &error)
 {
+    gpu_rk_forget_demag_field(state.rk);
     if (!state.lifecycle.allocated) {
         error = "FemGpuState Poisson scalar resize requires allocated device state";
         return false;

@@ -167,6 +167,7 @@ bool compute_device_demag_for_device_stage_impl(
     std::string &reason)
 {
     gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
+    gpu_rk_forget_demag_field(ctx.gpu_state.device.rk);
     if (!validate_gpu_demag_evaluation_request(request, reason)) {
         return false;
     }
