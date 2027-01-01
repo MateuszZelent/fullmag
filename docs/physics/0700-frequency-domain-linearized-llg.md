@@ -476,7 +476,13 @@ provider therefore uses an inner relative tolerance of `1e-10`. In the same
 surrogate with a nonlocal term, an inner error of `1e-8` left 1 of 40 points
 above `1e-6`, and `1e-10` left none down to `alpha = 2e-4`. These numbers
 come from an independent surrogate, not from the production binary. An authored
-response or demag tolerance is always used unchanged.
+response or demag tolerance is always used unchanged. The solver is the only
+owner of both defaults. Recipes and examples forward an explicit
+`FULLMAG_FMR_RESPONSE_RTOL` or `FULLMAG_FMR_DEMAG_RTOL` and set no value of
+their own. Calling `study.fem_demag_solver()` without `rtol` authors `1e-8`,
+so pass `rtol=1e-10` or leave the call out when the study has a driven
+response. The solver diagnostics report the applied values as
+`solver_relative_tolerance` and `demag_solver_relative_tolerance`.
 
 For long production GMRES runs, Fullmag applies the v5 stagnation guard:
 

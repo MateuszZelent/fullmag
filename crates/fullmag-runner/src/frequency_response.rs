@@ -8052,6 +8052,15 @@ mod tests {
         assert_eq!(policy.preconditioner, "AMG");
         assert_eq!(policy.rtol, 1.0e-10);
         assert_eq!(policy.max_iterations, 500);
+
+        // The diagnostics must name the tolerance of this backend.
+        let mut reported = serde_json::json!({"demag_operator_mode": "test"});
+        assert!(super::patch_demag_solver_policy_fields(&mut reported, &policy));
+        assert_eq!(reported["demag_solver_relative_tolerance"], 1.0e-10);
+        assert_eq!(
+            reported["frequency_response_demag_solver_policy_effective"]["relative_tolerance"],
+            1.0e-10
+        );
     }
 
     #[test]
@@ -10847,6 +10856,21 @@ mod localized_rf_audit_tests {
             .expect("valid v1 sweep JSON");
             let points = sweep["points"].as_array().expect("points array");
             assert_eq!(points.len(), 2);
+
+            // The plan sets no tolerance. The report must show the applied
+            // solver default, and every residual must meet it.
+            let solver: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(output_dir.join("response/diagnostics/solver.v1.json"))
+                    .expect("solver diagnostics must exist"),
+            )
+            .expect("valid solver diagnostics JSON");
+            assert_eq!(solver["solver_relative_tolerance"], 1.0e-6);
+            for point in points {
+                let residual = point["relative_residual_l2_norm"]
+                    .as_f64()
+                    .expect("point residual");
+                assert!(residual <= 1.0e-6, "residual {residual} exceeds the default");
+            }
 
             // DC point: Re(chi_xx(0)) = +Ms / H0 > 0
             let chi_dc_re = points[0]["susceptibility_tensor"][0][0]

@@ -2647,16 +2647,9 @@ class ProblemApiTests(unittest.TestCase):
         )
         runtime_metadata = problem_ir["problem_meta"]["runtime_metadata"]
         self.assertEqual(runtime_metadata["study_universe"]["mode"], "manual")
-        self.assertEqual(
-            problem_ir["backend_policy"]["discretization_hints"]["fem"]["demag_solver_policy"],
-            {
-                "solver": "CG",
-                "preconditioner": "AMG",
-                "rtol": 0.0001,
-                "max_iterations": 500,
-                "print_level": 0,
-                "gpu_strategy": "auto",
-            },
+        # Relaxation and the response resolve their own demag tolerance.
+        self.assertIsNone(
+            problem_ir["backend_policy"]["discretization_hints"]["fem"].get("demag_solver_policy")
         )
         for actual, expected in zip(
             runtime_metadata["study_universe"]["size"],
@@ -2788,6 +2781,21 @@ class ProblemApiTests(unittest.TestCase):
 
         study = loaded.stages[1].problem.study.to_ir()
         self.assertEqual(study["frequencies_hz"], {"values_hz": [2.75e9]})
+
+    def test_in_plane_10mt_hole_fmr_frequency_response_smoke_example_keeps_solver_default(self) -> None:
+        example_path = (
+            Path(__file__).resolve().parents[3]
+            / "examples"
+            / "fem_frequency_response_smoke.py"
+        )
+        # A recipe forwards an unset tolerance as an empty value.
+        for forwarded in ({}, {"FULLMAG_FMR_RESPONSE_RTOL": "", "FULLMAG_FMR_DEMAG_RTOL": ""}):
+            with self.subTest(forwarded=forwarded), patch.dict(os.environ, forwarded):
+                os.environ.pop("FULLMAG_FEM_FREQUENCY_RESPONSE_RTOL", None)
+                if not forwarded:
+                    os.environ.pop("FULLMAG_FMR_RESPONSE_RTOL", None)
+                fm.load_problem_from_script(example_path, lightweight_assets=True)
+                self.assertNotIn("FULLMAG_FEM_FREQUENCY_RESPONSE_RTOL", os.environ)
 
     def test_in_plane_10mt_hole_fmr_frequency_response_smoke_example_can_use_frozen_submesh(
         self,
