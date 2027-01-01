@@ -229,11 +229,7 @@ StepResult LlgStepper::rk45_scaled(std::vector<Vec3>& state, double& time, doubl
     metrics = result;
     if (decision.kind == fullmag::adaptive::DecisionKind::failed) return StepResult::failed;
     if (decision.kind == fullmag::adaptive::DecisionKind::retry) return StepResult::retry;
-    // Refresh all endpoint diagnostics only after the step is accepted.
-    if (!rhs(candidate_, 7, p, k_[0], &result)) return StepResult::failed;
-    result.normalized_error = error;
-    result.dt_next = decision.dt_next;
-    metrics = result;
+    // Stage six evaluated the projected endpoint and reduced its diagnostics.
     state.swap(candidate_);
     time += dt;
     return StepResult::accepted;

@@ -106,6 +106,7 @@ def run(worker, launcher, flag, engine, method, case):
             subprocess.run([launcher, flag, str(ranks), worker, str(ranks)],
                            cwd=path, env=env, check=True, timeout=120)
             fields, samples = read_output(path, ranks)
+            assert fields.keys() == initial.keys(), (engine, method, case, ranks)
             assert all(math.isclose(s["time_s"], (i + 1) * dt, rel_tol=1e-14)
                        for i, s in enumerate(samples))
             for i, m in fields.items():
