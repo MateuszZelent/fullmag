@@ -291,6 +291,27 @@ def _historical_owners(layout, *, describe=False):
     return owners
 
 
+def _idle_podman_keys(binding, volume):
+    """Run the same descriptor-based listing when no DEV backend is running."""
+    import sys
+    from podman_admission import _store
+
+    if binding.engine != "podman" or not _VOLUME.fullmatch(volume["Name"]):
+        raise CompletedCacheReconcileError("Expected a rootless Podman volume")
+    _, graph, store = _store(binding.endpoint)
+    root = graph / "volumes" / volume["Name"] / "_data"
+    if (store != binding.store_sha256 or str(root) != volume["Mountpoint"]
+            or root.resolve(strict=True) != root or root.is_mount() or root.parent.is_mount()
+            or root.stat().st_dev != graph.stat().st_dev):
+        raise CompletedCacheReconcileError("Unverified local package store")
+    pinned = root.stat()
+    raw = subprocess.check_output(["podman", "unshare", sys.executable, "-IBS", "-", str(root)],
+                                  input=_NAMESPACE_LIST, timeout=30)
+    if root.resolve(strict=True) != root or not os.path.samestat(pinned, root.lstat()):
+        raise CompletedCacheReconcileError("Local package store changed")
+    return json.loads(raw)
+
+
 def require_namespace_absence(binding, identity, layout, volume_names):
     """Prove an empty registry did not omit a retained shared package namespace."""
     import docker_backend_volume_cache as cache
@@ -322,17 +343,23 @@ def require_namespace_absence(binding, identity, layout, volume_names):
                 d, registered, name, volume["Mountpoint"], shared.PACKAGE_ROLE)}
 
         before = readers()
-        if not before:
-            raise CompletedCacheReconcileError("No attested live backend can read the namespace list")
-        target = sorted(before)[0]
-        keys = json.loads(inventory._command(binding, "exec", "-i", target, "python3", "-IBS", "-",
-                                            shared.SHARED_BACKEND_TARGET, data=_NAMESPACE_LIST))
-        after = readers().get(target)
-        if (not after or any(after.get(k) != before[target].get(k) for k in ("Image", "Created", "Config"))
-                or after["State"]["StartedAt"] != before[target]["State"]["StartedAt"]
-                or inventory._consumers([after], name) != inventory._consumers([before[target]], name)
-                or volume != observe()):
-            raise CompletedCacheReconcileError("Package reader or volume changed during the scan")
+        if not before and binding.engine == "podman":
+            keys = _idle_podman_keys(binding, volume)
+            if readers():
+                raise CompletedCacheReconcileError("Package reader appeared during the scan")
+        else:
+            if not before:
+                raise CompletedCacheReconcileError("No attested live backend can read the namespace list")
+            target = sorted(before)[0]
+            keys = json.loads(inventory._command(binding, "exec", "-i", target, "python3", "-IBS", "-",
+                                                shared.SHARED_BACKEND_TARGET, data=_NAMESPACE_LIST))
+            after = readers().get(target)
+            if (not after or any(after.get(k) != before[target].get(k) for k in ("Image", "Created", "Config"))
+                    or after["State"]["StartedAt"] != before[target]["State"]["StartedAt"]
+                    or inventory._consumers([after], name) != inventory._consumers([before[target]], name)):
+                raise CompletedCacheReconcileError("Package reader changed during the scan")
+        if volume != observe():
+            raise CompletedCacheReconcileError("Package volume changed during the scan")
         binding.recheck()
         report = qualify_package_namespaces(identity, project, keys, {**registered, **_historical_owners(layout)})
         if report["state"] != "absent":

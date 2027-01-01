@@ -458,6 +458,10 @@ i zapisuje go w polu `image` receiptu. Starsze obrazy nie wymagają zmiany tagu.
    Dla worktree bez zasobów silnika ścieżka `no-docker-state` nie tworzy
    wolumenu. Jeżeli istnieje współdzielony magazyn pakietów projektu,
    kontrola korzysta z uruchomionego backendu, aby sprawdzić jego spis.
+   Na lokalnym rootless Podmanie bez takiego backendu ten sam skrypt
+   odczytuje listę katalogów przez `podman unshare` po weryfikacji grafu
+   i wolumenu. Zmiana wolumenu, pojawienie się czytnika lub nieznany
+   właściciel wstrzymuje zamknięcie. Nie powstaje nowy kontener.
    Docker Desktop może pokazywać inną ścieżkę niż WSL. Spis rozpoznaje
    wtedy katalog bieżącej dystrybucji po identyfikatorze ścieżki, urządzeniu
    i numerze i-węzła. Odrzuca dowiązania i katalogi z prawem zapisu w kontenerze.

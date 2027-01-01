@@ -73,6 +73,28 @@ class HistoricalNamespaces(unittest.TestCase):
         self.assertNotEqual(run().returncode, 0)
         self.assertTrue((groups / self.unit).is_dir())
 
+    @unittest.skipUnless(sys.platform == "linux", "rootless Podman")
+    def test_idle_podman_namespace_reader_pins_the_local_volume(self):
+        import subprocess
+        graph = Path(self.temp.name).resolve()
+        root = graph / "volumes/packages/_data"
+        (root / "groups" / self.unit).mkdir(parents=True)
+        binding = SimpleNamespace(engine="podman", store_sha256="store", endpoint="socket")
+        volume = dict(Name="packages", Mountpoint=str(root))
+        def local(cmd, **kwargs):
+            self.assertEqual(cmd[:2], ["podman", "unshare"])
+            return subprocess.run(cmd[2:], stdout=subprocess.PIPE, check=True, **kwargs).stdout
+        with patch("podman_admission._store", return_value=([], graph, "store")) as store, \
+                patch.object(subprocess, "check_output", side_effect=local) as read:
+            self.assertEqual(reconcile._idle_podman_keys(binding, volume), [self.unit])
+            for bad in (dict(volume, Mountpoint=str(graph)), dict(volume, Name="foreign")):
+                with self.assertRaises(reconcile.CompletedCacheReconcileError):
+                    reconcile._idle_podman_keys(binding, bad)
+            store.return_value = ([], graph, "another")
+            with self.assertRaises(reconcile.CompletedCacheReconcileError):
+                reconcile._idle_podman_keys(binding, volume)
+            self.assertEqual(read.call_count, 1)
+
 
 class FakeControl:
     def __init__(self, identity, project, volume, labels, old_documents):
