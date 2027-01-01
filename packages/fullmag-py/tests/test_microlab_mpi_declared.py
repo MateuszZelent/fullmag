@@ -14,13 +14,15 @@ def reset_world():
     fm.reset()
 
 
-def declared(engine, *, outputs=False, spatial=False):
+def declared(engine, *, outputs=False, spatial=False, domain=False):
     s = fm.study("single-run")
     s.engine(engine)
     s.device("cpu", precision="double")
     if engine == "fdm":
         s.cell(5e-9, 5e-9, 5e-9)
     else:
+        if domain:
+            s.universe(mode="manual", size=(80e-9, 80e-9, 40e-9), center=(0., 0., 0.))
         s.objects.mesh.defaults(order=1, maximum_element_size=5e-9)
         s.demag(model="airbox", variant="dirichlet")
     shape = fm.Cylinder(radius=20e-9, height=10e-9) if spatial else fm.Box(40e-9, 20e-9, 10e-9)
@@ -75,3 +77,21 @@ def test_mesh_workflow_must_only_repeat_the_linear_mesh_settings():
         metadata = dict(p.runtime_metadata, mesh_workflow={**p.runtime_metadata["mesh_workflow"], **change})
         with pytest.raises(ValueError):
             fm.export_microlab_cpu_mpi_problem(replace(p, runtime_metadata=metadata), engine="fem", steps=4)
+
+
+@pytest.mark.parametrize("spatial", [False, True])
+def test_declared_fem_domain_keeps_the_airbox(spatial, monkeypatch):
+    pytest.importorskip("gmsh")
+    monkeypatch.setenv("FULLMAG_FEM_MESH_CACHE_DIR", "")
+    s = declared("fem", spatial=spatial, domain=True)
+    p = s.to_problem(stage_index=0)
+    assert p.runtime_metadata["mesh_workflow"]["domain_mesh_mode"] == "generated_shared_domain_mesh"
+    model = json.loads(fm.export_microlab_cpu_mpi_problem(s, engine="fem", steps=4))
+    assert model["schema"] == "fullmag.cpu_mpi.model.v2" and model["demag"]
+    assert model["nvertices"] > 4 and model["ntets"] > 1
+    assert model["cells"] == [0, 0, 0]
+    for key, value in (("domain_mesh_mode", "explicit_shared_domain_mesh"), ("build_target", "mesh")):
+        workflow = {**p.runtime_metadata["mesh_workflow"], key: value}
+        bad = replace(p, runtime_metadata={**p.runtime_metadata, "mesh_workflow": workflow})
+        with pytest.raises(ValueError, match="mesh workflow"):
+            fm.export_microlab_cpu_mpi_problem(bad, engine="fem", steps=4)

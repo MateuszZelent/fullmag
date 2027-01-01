@@ -165,6 +165,8 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
                         mesh_options=dict(maximum_element_size=h),
                         default_mesh=dict(hmax=h, maximum_element_size=h, order=1),
                         per_geometry=[dict(geometry=m.name, mode="inherit") for m in problem.magnets])
+        if metadata.get("study_universe") is not None:
+            expected.update(build_target="domain", domain_mesh_mode="generated_shared_domain_mesh")
         if _canonical(metadata["mesh_workflow"]) != _canonical(expected):
             raise ValueError("The mesh workflow must match the inherited linear FEM grid.")
         metadata = {k: v for k, v in metadata.items() if k != "mesh_workflow"}
@@ -186,6 +188,8 @@ def _lower(problem: Any, engine: str, steps: int) -> dict[str, Any]:
         fem_hint = ir["backend_policy"]["discretization_hints"].get("fem") or {}
         if (len(geom) != 1 or len(region) != 1 or len(material) != 1 or len(magnet) != 1
                 or geom[0].get("kind") != "box"
+                # An authored FEM airbox is part of the mesh, even around a box.
+                or (engine == "fem" and metadata.get("study_universe") is not None)
                 or (magnet[0].get("initial_magnetization") or {}).get("preset_kind") != "uniform"
                 or ir["study"].get("dynamics", {}).get("integrator") == "rk45"
                 or fem_hint.get("mesh") is not None or magnet[0].get("mesh_recipe") is not None):
