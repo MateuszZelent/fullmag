@@ -295,16 +295,19 @@ void test_production_cpu_macrospin_absolute_phase()
     constexpr double omega0 = gamma0 * h0;
     const double frequencies_hz[] = {0.1 * omega0 / two_pi, omega0 / two_pi};
     const double equilibrium[] = {0.0, 0.0, 1.0};
-    // The second pass uses the P1 ABI with a static longitudinal shift.
+    // Sample 2 uses the P1 ABI with a static longitudinal shift. Sample 3 adds
+    // an easy axis along m0: its block must subtract m0 . H_ani0 exactly once.
     // The net field and hence the analytic response must be unchanged.
     // At +z the tangent axes are x,y. The runner supplies -gamma0 m0 x h.
     const double drive[] = {0.0, -gamma0 * hx};
-    for (const int sample : {1, -1, 2, -2}) {
+    for (const int sample : {1, -1, 2, -2, 3, -3}) {
         const int sigma = sample > 0 ? 1 : -1;
-        const bool p1 = std::abs(sample) == 2;
+        const bool p1 = std::abs(sample) >= 2;
         const double row_scale[] = {1.0};
         const double internal[] = {p1 ? -0.25 * h0 : 0.0};
-        const double bias[] = {0.0, 0.0, h0 - internal[0]};
+        const double easy_axis[] = {0.0, 0.0, 1.0};
+        const double anisotropy_field = std::abs(sample) == 3 ? 0.5 * h0 : 0.0;
+        const double bias[] = {0.0, 0.0, h0 - internal[0] - anisotropy_field};
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
         const fs::path root = fs::temp_directory_path() /
             ("fullmag-fmr-macrospin-" + std::to_string(stamp));
@@ -329,6 +332,11 @@ void test_production_cpu_macrospin_absolute_phase()
         request.mfem_equilibrium_m_value_count = 3;
         request.mfem_h_ext_a_per_m = bias;
         request.mfem_h_ext_value_count = 3;
+        if (anisotropy_field != 0.0) {
+            request.mfem_uniaxial_anisotropy_axis = easy_axis;
+            request.mfem_uniaxial_anisotropy_axis_value_count = 3;
+            request.mfem_uniaxial_anisotropy_field_a_per_m = anisotropy_field;
+        }
         request.drive_kind = FULLMAG_FEM_FREQUENCY_DOMAIN_DRIVE_TANGENT_RHS;
         request.require_nonzero_rhs = 1;
         request.mfem_drive_real = drive;

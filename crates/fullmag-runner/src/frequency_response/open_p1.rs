@@ -145,8 +145,10 @@ impl NativeProductionCpuPayload {
         Ok(maximum)
     }
 
-    /// Longitudinal part of the static internal field. Zeeman is already
-    /// applied in the native operator. Never use a display field for H_d.
+    /// Longitudinal part of the static exchange and demagnetization fields.
+    /// The native Zeeman and uniaxial anisotropy blocks already subtract their
+    /// own m0 . H0 term, so adding either one here would count it twice.
+    /// Never use a display field for H_d.
     pub(super) fn internal_longitudinal_field(
         &self,
         demag: Option<&[[f64; 3]]>,
@@ -161,9 +163,6 @@ impl NativeProductionCpuPayload {
         for (i, &full) in self.magnetic_node_indices.iter().enumerate() {
             if let Some(h) = demag {
                 field[i] += dot3(m[i], *h.get(full).ok_or_else(invalid)?);
-            }
-            if let Some(axis) = self.uniaxial_anisotropy_axis {
-                field[i] += self.uniaxial_anisotropy_field_a_per_m * dot3(m[i], axis).powi(2);
             }
         }
         for edge in &self.exchange_edges {

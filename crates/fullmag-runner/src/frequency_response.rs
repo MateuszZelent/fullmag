@@ -9129,9 +9129,10 @@ mod tests {
             let expected = 2. * ku / (4e-7 * std::f64::consts::PI * 4e5);
             assert!((payload.uniaxial_anisotropy_field_a_per_m - expected).abs() < 1e-8);
             assert!((gpu.uniaxial_anisotropy_field_a_per_m - expected).abs() < 1e-8);
+            // The native anisotropy block owns m0 . H_ani0. A nonzero row would
+            // subtract the anisotropy field twice.
             let field = payload.internal_longitudinal_field(None).unwrap();
-            assert_eq!(field.len(), 4);
-            assert!(field.iter().all(|v| (v - expected).abs() < 1e-8));
+            assert_eq!(field, vec![0.0; 4]);
         }
         plan.material.ms_field.as_mut().unwrap()[4] = 8e5;
         let output = tempfile::tempdir().unwrap();
@@ -9206,9 +9207,8 @@ mod tests {
         plan.material.uniaxial_anisotropy = Some(2.5e4);
         plan.material.anisotropy_axis = Some([0., 0., 1.]);
         let aligned = super::build_native_production_cpu_payload(&plan).unwrap();
-        for field in aligned.internal_longitudinal_field(None).unwrap() {
-            check(field, 5.0e4 / (mu0 * ms));
-        }
+        check(aligned.uniaxial_anisotropy_field_a_per_m, 5.0e4 / (mu0 * ms));
+        assert!(aligned.internal_longitudinal_field(None).unwrap().iter().all(|v| *v == 0.0));
         let mut gpu_plan = plan.clone();
         gpu_plan.requested_device = fullmag_ir::ExecutionDevice::Gpu;
         let gpu = super::build_native_production_gpu_payload(&gpu_plan).unwrap();
@@ -10867,36 +10867,49 @@ mod localized_rf_audit_tests {
             let _ = std::fs::remove_dir_all(output_dir);
         }
 
-        // Uniaxial anisotropy Ku1 must shift resonance by H_k = 2*Ku1/(mu0*Ms).
+        // Ku1 along m0 must give the macrospin of the net field H0 + H_k with
+        // H_k = 2*Ku1/(mu0*Ms). A ratio test also passes for H0 + 2*H_k.
         let ku1 = 5.0e4_f64;
         let h_k = 2.0 * ku1 / (crate::MU0 * ms);
-        let f_res_aniso = gamma0 * (h0 + h_k) / std::f64::consts::TAU;
-        let plan_aniso = single_cube_tet4_frequency_response_plan(
-            10.0e-9,
-            h0,
-            Some(ku1),
-            fullmag_ir::ExecutionDevice::Cpu,
-            vec![f_res, f_res_aniso],
-        );
-        let output_dir = std::env::temp_dir().join(format!(
-            "fullmag-runner-native-aniso-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let executed =
-            execute_fem_frequency_response_validation(&plan_aniso, &output_dir, None, None)
-                .expect("native FEM anisotropy sweep must execute cleanly");
-        assert_eq!(executed.result.status, RunStatus::Completed);
-        let sweep: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(output_dir.join("response/magnetic_response_sweep.v1.json")).unwrap(),
-        )
-        .unwrap();
-        let p_bare = sweep["points"][0]["absorbed_power_density"].as_f64().unwrap();
-        let p_shifted = sweep["points"][1]["absorbed_power_density"].as_f64().unwrap();
-        assert!(
-            p_shifted > 10.0 * p_bare,
-            "Ku1 must shift resonance peak to gamma0*(H0+Hk): p_bare={p_bare}, p_shifted={p_shifted}"
-        );
-        let _ = std::fs::remove_dir_all(output_dir);
+        let omega_h = gamma0 * (h0 + h_k);
+        let frequencies = [f_res, omega_h / std::f64::consts::TAU];
+        for device in devices {
+            let plan_aniso = single_cube_tet4_frequency_response_plan(
+                10.0e-9,
+                h0,
+                Some(ku1),
+                device,
+                frequencies.to_vec(),
+            );
+            let output_dir = std::env::temp_dir().join(format!(
+                "fullmag-runner-native-aniso-{:?}-{}",
+                device,
+                uuid::Uuid::new_v4()
+            ));
+            let executed =
+                execute_fem_frequency_response_validation(&plan_aniso, &output_dir, None, None)
+                    .expect("native FEM anisotropy sweep must execute cleanly");
+            assert_eq!(executed.result.status, RunStatus::Completed);
+            let sweep: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(output_dir.join("response/magnetic_response_sweep.v1.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+            for (index, frequency) in frequencies.into_iter().enumerate() {
+                let omega = std::f64::consts::TAU * frequency;
+                let d = Complex64::new(omega_h, alpha * omega);
+                let chi_xx = gamma0 * ms * d / (d * d - omega * omega);
+                let expected = -0.5 * crate::MU0 * omega * chi_xx.im * h_rf * h_rf;
+                let p_abs = sweep["points"][index]["absorbed_power_density"]
+                    .as_f64()
+                    .unwrap();
+                assert!(
+                    (p_abs / expected - 1.0).abs() < 1.0e-3,
+                    "device={device:?}: Ku1 absorption at {frequency} Hz is {p_abs}, expected {expected}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(output_dir);
+        }
     }
 
     #[cfg(feature = "fem-gpu")]

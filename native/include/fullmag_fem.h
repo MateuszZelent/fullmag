@@ -4432,7 +4432,8 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_v15(
  * for this call and have node_count entries in compact magnetic node order.
  * Exchange edge stiffness is the signed off-diagonal K_A,ij [J]. Row scales
  * are 2/(mu0 Ms_i V_i), and the longitudinal shift is m0 dot
- * (H_ex0 + H_demag0 + H_ani0) [A/m]. The Zeeman block handles H_ext. */
+ * (H_ex0 + H_demag0) [A/m]. The Zeeman and uniaxial anisotropy blocks
+ * subtract m0 dot H_ext and m0 dot H_ani0 themselves. Do not pass either. */
 FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
