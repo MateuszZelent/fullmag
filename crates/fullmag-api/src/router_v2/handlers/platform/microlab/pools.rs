@@ -349,6 +349,7 @@ struct ActiveWorkerSession {
     session_scope: Option<String>,
     effective_execution: serde_json::Value,
     portable_fem_relax_handoff_ready: bool,
+    imported_relax: Option<fmr_transport::ImportedRelax>,
     uploaded_shared_files: HashSet<(String, String)>,
 }
 
@@ -2184,7 +2185,19 @@ impl PoolManager {
 
             let spec = &entry.shard_specs[shard_idx];
             let shard_out_dir = shard_output_dir(&output_dir, &spec.shard_id);
-            let outcome = match resolve_carried_artifacts(&entry, &output_dir, spec) {
+            // Never block the async control plane on handoff file I/O and hashing.
+            let inputs = if spec.carry_artifacts_from.is_empty() {
+                Ok(Vec::new())
+            } else {
+                let source = entry.clone();
+                let directory = output_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    resolve_carried_artifacts(&source, &directory, &source.shard_specs[shard_idx])
+                }).await.unwrap_or_else(|_| Err(ShardExecError::Transient(
+                    "The carried input reader stopped before verification.".into(),
+                )))
+            };
+            let outcome = match inputs {
                 Ok(carried_files) => {
                     self.execute_shard_with_worker(
                         &entry,
@@ -2638,6 +2651,7 @@ impl PoolManager {
                 effective_execution,
                 portable_fem_relax_handoff_ready: create_status["portable_fem_relax_handoff_ready"]
                     .as_bool().unwrap_or(false),
+                imported_relax: None,
                 uploaded_shared_files: HashSet::new(),
             }
         };
@@ -2699,6 +2713,7 @@ impl PoolManager {
 
         let (script_source, imported_pin) = fmr_transport::bind_script(
             client, base_url, token, session_scope, spec, carried_files, entry.driver.is_local(),
+            &mut worker_sess.imported_relax,
         ).await?;
         let script_sha256 = sha256_hex(script_source.as_bytes());
         let uploaded_script = upload_verified_file(

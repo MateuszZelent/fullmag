@@ -4737,6 +4737,25 @@ mod tests {
     }
 
     #[test]
+    fn fmr_scaling_uses_identical_eight_bands_at_each_worker_count() {
+        let (scene, mut req) = field_map_fixture();
+        req.fmr_max_band_size = Some(38);
+        for workers in [1, 2, 4] {
+            req.max_workers = workers;
+            let plan = plan_study_sweep_dag(&scene, &req).unwrap();
+            assert_eq!(plan.total_dag_shards, 18);
+            assert_eq!(plan.fmr_frequency_bands.len(), 8);
+            let mut cursor = 0;
+            for band in plan.fmr_frequency_bands {
+                assert_eq!(band.start_index, cursor);
+                assert!((37..=38).contains(&(band.end_index_exclusive - cursor)));
+                cursor = band.end_index_exclusive;
+            }
+            assert_eq!(cursor, 301);
+        }
+    }
+
+    #[test]
     fn fmr_sizing_applies_the_dense_writer_floor_before_scheduling() {
         let (scene, mut req) = field_map_fixture();
         req.fmr_mesh_nodes = Some(100_000);

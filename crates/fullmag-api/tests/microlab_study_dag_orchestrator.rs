@@ -247,7 +247,7 @@ async fn spawn_fake_worker_server(
                                     serde_json::from_slice::<serde_json::Value>(&data)
                                 {
                                     let mut sess = st.session.lock().unwrap();
-                                    sess.fmr_imported = None;
+                                    // Uploading new parameters does not evict the session CAS.
                                     sess.fmr_output = None;
                                     sess.case_id = params["case_id"]
                                         .as_str()
