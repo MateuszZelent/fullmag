@@ -97,7 +97,7 @@ async fn packaged_study_roundtrips_final_magnetization_and_erases_only_acknowled
         .unwrap(),
     );
     let response = coord
-        .start_frozen_run(request, policy, handle, user, session.access_token.clone())
+        .start_frozen_run(request, policy, handle, user, session.access_token.clone(), None)
         .unwrap();
     let entry = coord.find_owned_run(&response.run_id, 42).unwrap();
     let finished = tokio::time::timeout(Duration::from_secs(90), async {

@@ -2189,8 +2189,11 @@ impl HybridEngineCoordinator {
             req.stages =
                 study::capture(app, study, policy.for_workspace(Some(&study.session_id))).await?;
         }
+        let session_name = live_session_name(
+            host, req.current_study.as_ref().map(|study| study.session_id.as_str())
+        ).await;
         let _update = self.route_update.lock().await;
-        self.start_frozen_run(req, policy, handle, user, session.access_token.clone())
+        self.start_frozen_run(req, policy, handle, user, session.access_token.clone(), session_name)
     }
 
     fn start_frozen_run(
@@ -2200,6 +2203,7 @@ impl HybridEngineCoordinator {
         handle: String,
         user: super::MicroLabUser,
         token: String,
+        session_name: Option<String>,
     ) -> Result<HybridRunDetail, ApiError> {
         let run_name = req.name.trim();
         let canonical_study = req.current_study.is_some();
@@ -2401,9 +2405,6 @@ impl HybridEngineCoordinator {
             })
             .collect();
         let now = unix_time_ms();
-        let session_name = live_session_name(
-            host, req.current_study.as_ref().map(|study| study.session_id.as_str())
-        ).await;
         let (shared, client_instance_id) = {
             let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
             let shared = if policy.runner_id.is_some() {
