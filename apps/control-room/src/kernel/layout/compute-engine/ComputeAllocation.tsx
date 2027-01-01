@@ -116,7 +116,7 @@ export function ComputeAllocation({
           </label>
         </div>
         <p>{reserved
-          ? "Keep the allocation between runs. Idle time also uses your project budget."
+          ? "Keep the allocation between runs. Idle time counts toward the allocation."
           : shared
             ? "Queue this study on a runner you already reserved from HOME. No new Slurm allocation is created."
             : "Compute queues a task when needed. Fullmag releases it after copying results."}</p>

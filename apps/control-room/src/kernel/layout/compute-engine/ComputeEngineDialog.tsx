@@ -392,7 +392,7 @@ function RoutingForm({ config, engine, connect, openMicroLab }: {
       )}
       {remote && !signedIn && !accountLocked && (
         <div className="fm-ce__results">
-          <div><strong>Connect MicroLab</strong><p>Sign in to choose a project and run remote calculations.</p></div>
+          <div><strong>Connect MicroLab</strong><p>Sign in to run remote calculations. No project selection is required.</p></div>
           <Button type="button" onClick={connect}>Open settings</Button>
         </div>
       )}
