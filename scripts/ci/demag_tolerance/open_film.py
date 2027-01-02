@@ -6,6 +6,8 @@ import fullmag as fm
 NM = 1e-9
 HMAX = float(os.environ["MEASURE_FILM_HMAX_NM"]) * NM
 RELAX_MAX_STEPS = int(os.environ.get("FULLMAG_FMR_RELAX_MAX_STEPS", "2000"))
+RELAX_TOL = float(os.environ.get("FULLMAG_FMR_RELAX_TOL", "3e-3"))
+FMR_EQUILIBRIUM_SOURCE = os.environ.get("FULLMAG_FMR_EQUILIBRIUM_SOURCE", "relax")
 
 study = fm.study("open_film_demag_tolerance")
 study.engine("fem")
@@ -25,12 +27,17 @@ study.demag(realization="poisson_robin")
 study.build_domain_mesh()
 study.solver(dt=1e-13, g=2.115)
 study.save_response("susceptibility_tensor")
-study.stages.add_relax(algorithm="projected_gradient_bb", max_steps=RELAX_MAX_STEPS, tolA=3e-3)
+if FMR_EQUILIBRIUM_SOURCE == "relax":
+    study.stages.add_relax(
+        algorithm="projected_gradient_bb",
+        max_steps=RELAX_MAX_STEPS,
+        tolA=RELAX_TOL,
+    )
 study.stages.add_frequency_response(
     frequencies_hz=[1e9 * float(f) for f in os.environ["FULLMAG_FMR_FREQUENCIES_GHZ"].split(",")],
     excitation_field_au_per_m=(0.0, 0.0, 1.0),
     include_demag=True,
-    equilibrium_source="relax",
+    equilibrium_source=FMR_EQUILIBRIUM_SOURCE,
     damping_policy="include",
     bc="free",
 )

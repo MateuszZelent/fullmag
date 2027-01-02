@@ -75,7 +75,7 @@ jobs:
         if: always()
         run: |
           sudo chmod -R a+rX /tmp/out
-          cd /tmp/out && find runs -maxdepth 2 \( -name '*.log' -o -name 'receipt.json' -o -name 'study.py' \) -print0 \
+          cd /tmp/out && find runs -maxdepth 5 \( -name '*.log' -o -name 'm_final.json' -o -path '*/response/*.json' -size -400k -o -name 'receipt.json' -o -name 'study.py' \) -print0 \
             | tar --null -czf logs.tar.gz -T - || true
       - uses: actions/upload-artifact@v7
         if: always()

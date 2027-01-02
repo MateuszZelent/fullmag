@@ -24,14 +24,29 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def script_text(case):
+SOURCE_LINE = "    equilibrium_source=FMR_EQUILIBRIUM_SOURCE,\n"
+
+
+def script_text(case, equilibrium=None):
     path = ROOT / case["example"]
     text = path.read_text(encoding="utf-8")
     for old, new in [("body.alpha = 0.02", f"body.alpha = {case['alpha']!r}"), *case.get("replace", [])]:
         if text.count(old) != 1:
             raise ValueError(f"Expected one {old!r} in {path.name}")
         text = text.replace(old, new)
+    if equilibrium is not None:
+        if text.count(SOURCE_LINE) != 1:
+            raise ValueError("Expected one equilibrium source line")
+        text = text.replace(SOURCE_LINE, f"    equilibrium_source='artifact',\n    equilibrium_artifact={str(equilibrium)!r},\n")
     return text
+
+
+def shared_equilibrium(output, source):
+    """Final state of the last converged relaxation stage of an earlier case."""
+    states = sorted((output / source / "study.zarr/stages").glob("*relax*/m_final.json"))
+    if not states:
+        raise ValueError(f"Case {source} left no relaxed state")
+    return states[-1]
 
 
 def quantile(values, q):
@@ -73,9 +88,12 @@ def run(cli, output, case, timeout):
     work = output / case["name"]
     work.mkdir()
     script = work / "study.py"
-    script.write_text(script_text(case), encoding="utf-8")
+    equilibrium = shared_equilibrium(output, case["equilibrium_from"]) if case.get("equilibrium_from") else None
+    script.write_text(script_text(case, equilibrium), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if k not in TOLERANCE_KEYS}
     env.update(case.get("env", {}))
+    if equilibrium is not None:
+        env["FULLMAG_FMR_EQUILIBRIUM_SOURCE"] = "provided"
     if case.get("inner") is not None:
         env["FULLMAG_FMR_DEMAG_RTOL"] = repr(case["inner"])
     if case.get("outer") is not None:
@@ -92,6 +110,7 @@ def run(cli, output, case, timeout):
         except subprocess.TimeoutExpired:
             code = "timeout"
     answer = {"case": case, "exit_code": code, "cli_wall_s": time.monotonic() - started,
+              "equilibrium_sha256": sha256(equilibrium) if equilibrium else None,
               "inner": summarize_trace(trace)}
     if code != 0:
         answer["stderr_tail"] = (work / "stderr.log").read_text(errors="replace")[-3000:]
@@ -108,7 +127,7 @@ def run(cli, output, case, timeout):
         if p.is_file() and "/c/" not in str(p))[:400]
     answer["hashes"] = {str(p.relative_to(work)): sha256(p) for p in work.rglob("*")
                         if p.is_file() and p.stat().st_size < 2**28
-                        and any(s in p.name.lower() for s in ("mesh", "equilibrium", "preflight"))}
+                        and any(s in p.name.lower() for s in ("mesh", "equilibrium", "preflight", "m_final"))}
     return answer
 
 
