@@ -1821,7 +1821,13 @@ pub(crate) fn default_current_live_state(req: &CurrentLiveSnapshotRequest) -> Se
         simulation_preparation: req.simulation_preparation.clone(),
         scene_document: None,
         scalar_rows: Vec::new(),
+        physical_scalar_cache: Some(PhysicalScalarAvailabilityCache {
+            observed_len: 0,
+            observed_revision: 0,
+            physical_count: 0,
+        }),
         latest_scalar_source: None,
+        accepted_projection_evidence: Default::default(),
         engine_log: Vec::new(),
         solver_profile: req.solver_profile.clone().unwrap_or_default(),
         quantities: Vec::new(),
@@ -2685,9 +2691,9 @@ impl LiveDomainPublicationFence {
         current.live_state = None;
         current.coupled_checkpoint = None;
         if !current.scalar_rows.is_empty() || current.latest_scalar_source.is_some() {
-            current.scalar_rows.clear();
             current.latest_scalar_source = None;
             current.scalar_revision = next_revision(current.scalar_revision);
+            current.clear_scalar_rows_with_cache();
         }
     }
 }
@@ -2962,9 +2968,7 @@ fn apply_current_live_snapshot_in_place(
         validate_preview_field_sources(current, preview_fields, req.latest_scalar_row.as_ref())?;
     }
     if let Some(row) = req.latest_scalar_row {
-        if upsert_scalar_row(&mut current.scalar_rows, row) {
-            current.scalar_revision = next_revision(current.scalar_revision);
-        }
+        current.upsert_scalar_row_with_cache(row);
     }
     if let Some(mut latest_fields) = req.latest_fields {
         if req.replace_latest_fields {
@@ -3460,8 +3464,8 @@ pub(crate) fn select_current_accepted_scalar_series(
     source.public_source = None;
     source.accepted_live_identity = None;
     source.active_live_identity = None;
-    current.scalar_rows.clear();
     current.scalar_revision = next_revision(current.scalar_revision);
+    current.clear_scalar_rows_with_cache();
     true
 }
 
@@ -3525,9 +3529,7 @@ fn apply_current_live_scalar_row(
         bind_scalar_observation_frame(current, row);
     }
     if let Some(row) = row {
-        if upsert_scalar_row(&mut current.scalar_rows, row) {
-            current.scalar_revision = next_revision(current.scalar_revision);
-        }
+        current.upsert_scalar_row_with_cache(row);
     }
 
     finalize_current_live_apply(
@@ -3633,9 +3635,9 @@ pub(crate) fn invalidate_live_magnetization_preview(current: &mut SessionStateRe
         bump_field_catalog_revision(current);
     }
     if !current.scalar_rows.is_empty() || current.latest_scalar_source.is_some() {
-        current.scalar_rows.clear();
         current.latest_scalar_source = None;
         current.scalar_revision = next_revision(current.scalar_revision);
+        current.clear_scalar_rows_with_cache();
     }
     current.live_state = None;
     current.preview = None;
@@ -3804,9 +3806,9 @@ fn apply_current_live_field_frame_in_place(
                 source.active_live_identity = None;
             }
         } else if !current.scalar_rows.is_empty() || current.latest_scalar_source.is_some() {
-            current.scalar_rows.clear();
             current.latest_scalar_source = None;
             current.scalar_revision = next_revision(current.scalar_revision);
+            current.clear_scalar_rows_with_cache();
         }
         current.preview = None;
     } else if solver_replaces_prepared_m {
@@ -5160,6 +5162,7 @@ mod tests {
             per_object_scalars: HashMap::new(),
             direct_spin_torque: None,
             table_expressions: Vec::new(),
+            unmeasured_scalars: Default::default(),
         }
     }
 

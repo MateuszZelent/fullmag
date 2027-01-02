@@ -3335,13 +3335,57 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
         if prepared_constraints is None and prepared_recovery_constraints is not None:
             prepared_constraints = prepared_recovery_constraints['constraints']
         validate_prepared_render(document, prepared_constraints)
-        control.write(operation["root"] + "/compose.json", document)
-        operation["receipt"].update(state="starting-services", state_root=str(state),
-            frontend_volume=frontend_volume, backend_volumes=cache["volume_names"])
-        _revalidate_helper_source_binding(helper_source_binding, selected)
-        backend_id, frontend_id = _start_compose_services(
-            control, operation, document, headless=headless,
+        import docker_mcp_grants as mcp_grants
+        mcp_profile = mcp_grants.validate_mcp_profile(getattr(args, "mcp_profile", None))
+        mcp_wire_profile = mcp_grants.validate_mcp_wire_profile(getattr(args, "mcp_wire_profile", None))
+        mcp_grants.apply_mcp_compose_environment(
+            document,
+            mcp_profile=mcp_profile,
+            port=args.port,
+            mcp_wire_profile=mcp_wire_profile,
         )
+        provisioned_mcp_secrets = False
+        if mcp_profile == mcp_grants.MCP_PROFILE_OBSERVER_V1:
+            forbidden = [selected, Path(str(layout["storage_root"]))]
+            if isinstance(layout.get("repo_root"), str) and layout["repo_root"]:
+                forbidden.append(Path(layout["repo_root"]))
+            mcp_secret_meta = mcp_grants.provision_group_secrets(
+                control,
+                compose_project=control.project,
+                forbidden_roots=tuple(forbidden),
+            )
+            provisioned_mcp_secrets = True
+            operation["receipt"]["mcp_profile"] = mcp_profile
+            operation["receipt"]["mcp_wire_profile"] = mcp_wire_profile
+            operation["receipt"]["mcp_secret_delivery"] = mcp_secret_meta
+        else:
+            prior_mcp = (
+                reuse_state.get("mcp_profile", mcp_grants.MCP_PROFILE_OFF)
+                if isinstance(reuse_state, Mapping) else mcp_grants.MCP_PROFILE_OFF
+            )
+            mcp_grants.reconcile_off_secrets(
+                control,
+                compose_project=control.project,
+                prior_mcp_profile=prior_mcp,
+            )
+        try:
+            control.write(operation["root"] + "/compose.json", document)
+            operation["receipt"].update(state="starting-services", state_root=str(state),
+                frontend_volume=frontend_volume, backend_volumes=cache["volume_names"])
+            _revalidate_helper_source_binding(helper_source_binding, selected)
+            backend_id, frontend_id = _start_compose_services(
+                control, operation, document, headless=headless,
+            )
+        except Exception:
+            if provisioned_mcp_secrets:
+                try:
+                    mcp_grants.clear_group_secrets(control, compose_project=control.project)
+                except Exception as cleanup_error:
+                    print(
+                        f"docker-dev: WARNING failed to compensate MCP secrets after start error: {cleanup_error}",
+                        file=sys.stderr,
+                    )
+            raise
         import docker_backend_volume_cache as backend_cache
         backend_cache.validate_container(json.loads(docker_text("inspect", backend_id))[0], cache)
         if os.name != "nt":
@@ -4009,7 +4053,9 @@ def _terminal_session_restart_probe(backend_id, *, allow_prepared=False, startup
     held. This is admission to graceful drain, not proof of process absence:
     the existing native drain receipt remains mandatory before restart.
     """
-    script = ('ALLOW_PREPARED = ' + repr(bool(allow_prepared)) + '\n'
+    import docker_mcp_grants as mcp_grants
+    script = (mcp_grants.BACKEND_API_AUTH_HELPER_SNIPPET + '\n'
+        + 'ALLOW_PREPARED = ' + repr(bool(allow_prepared)) + '\n'
         + 'STARTUP_ENABLED = ' + repr(bool(startup_enabled)) + '\n' + r'''import hashlib,json,os,re,stat,urllib.error,urllib.request
 MAX=1024*1024
 MAX_STARTUP_RECEIPT=2*MAX
@@ -4362,7 +4408,7 @@ def held_run_proofs(items):
     finally: os.close(root_fd)
 def get(path,optional=False):
     global instance,last_current_run_not_found
-    headers={"Accept":"application/json","Host":"localhost"}
+    headers=_fm_api_auth_headers({"Accept":"application/json","Host":"localhost"})
     if instance: headers["x-fullmag-api-instance"]=instance
     request=urllib.request.Request("http://127.0.0.1:8081"+path,headers=headers)
     try:
@@ -4536,7 +4582,8 @@ def _cancelled_activation_probe_script() -> str:
     # This script is passed on stdin to the already pinned backend. It
     # only reads bounded regular files while holding both writer locks. It does
     # not import application code and cannot publish a cancellation itself.
-    return r'''import fcntl, hashlib, json, os, pathlib, stat, sys, time, urllib.error, urllib.request, uuid
+    import docker_mcp_grants as mcp_grants
+    return mcp_grants.BACKEND_API_AUTH_HELPER_SNIPPET + "\n" + r'''import fcntl, hashlib, json, os, pathlib, stat, sys, time, urllib.error, urllib.request, uuid
 
 MAX=8*1024*1024
 MAX_PREPARATION_EVIDENCE_RECORDS=6
@@ -4695,7 +4742,7 @@ def ensure_empty_tree(root,label):
             if path.is_symlink() or not path.is_file(): fail(label+" contains an invalid file")
             fail(label+" contains a durable record")
 def api_get(path,label):
-    request=urllib.request.Request("http://127.0.0.1:8081"+path,headers={"Accept":"application/json","Host":"localhost"})
+    request=urllib.request.Request("http://127.0.0.1:8081"+path,headers=_fm_api_auth_headers({"Accept":"application/json","Host":"localhost"}))
     try:
         with urllib.request.urlopen(request,timeout=5) as response:
             data=response.read(MAX+1)
@@ -5104,7 +5151,7 @@ try:
             or current_document.get("script", {}).get("sha256") != source_sha
             or current_document_instance != api_instance_id):
         fail("current session script identity differs from the cancelled activation")
-    run_request=urllib.request.Request("http://127.0.0.1:8081/v2/sessions/current/simulation/runs/current",headers={"Accept":"application/json","Host":"localhost"})
+    run_request=urllib.request.Request("http://127.0.0.1:8081/v2/sessions/current/simulation/runs/current",headers=_fm_api_auth_headers({"Accept":"application/json","Host":"localhost"}))
     retained_current_run_sha256=None
     try:
         with urllib.request.urlopen(run_request,timeout=5) as response:
@@ -6068,7 +6115,9 @@ def observe_imported_stl_snapshots(scene, bindings):
 """.replace('__IMPORTED_STL_SNAPSHOT_ROOT__', repr(_SAVED_AUTHORING_IMPORTED_STL_SNAPSHOT_ROOT)) \
     .replace('__IMPORTED_STL_MAX_BYTES__', str(_SAVED_AUTHORING_MAX_IMPORTED_STL_BYTES))
 
-_SAVED_AUTHORING_PROBE_SCRIPT = (retained_history.PROBE_FUNCTION + "\n"
+import docker_mcp_grants as _mcp_grants_for_probe
+_SAVED_AUTHORING_PROBE_SCRIPT = (_mcp_grants_for_probe.BACKEND_API_AUTH_HELPER_SNIPPET + "\n"
+    + retained_history.PROBE_FUNCTION + "\n"
     + generated_authoring.PROBE_FUNCTION + "\n"
     + _SAVED_AUTHORING_PROBE_API_RESPONSE_HELPERS + "\n"
     + _SAVED_AUTHORING_PROBE_IMPORTED_STL_HELPERS + "\n"
@@ -6116,7 +6165,7 @@ def inventory(root):
  return found
 scope='session='+urllib.parse.quote(session['session_id'],safe="~!*'()-._")+'&epoch='+urllib.parse.quote(session['session_epoch'],safe="~!*'()-._")+'&request_scope_epoch='+urllib.parse.quote(session['request_scope_epoch'],safe="~!*'()-._")
 def api(path,payload=None):
- headers={'Accept':'application/json','Host':'localhost','x-fullmag-session-scope':scope}
+ headers=_fm_api_auth_headers({'Accept':'application/json','Host':'localhost','x-fullmag-session-scope':scope})
  if payload is not None: headers['Content-Type']='application/json'
  req=urllib.request.Request('http://127.0.0.1:8081'+path,headers=headers,data=None if payload is None else canon(payload))
  try: response=urllib.request.urlopen(req,timeout=10)
@@ -6265,7 +6314,8 @@ def _saved_authoring_validate_drain(probe, drained):
 
 
 def _saved_authoring_verify_post_restart(backend_id):
-    script = "import json,urllib.request\nwith urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5) as r:\n print(json.dumps(json.load(r)))"
+    import docker_mcp_grants as mcp_grants
+    script = mcp_grants.BACKEND_API_AUTH_HELPER_SNIPPET + "\nimport json,urllib.request\nreq=urllib.request.Request('http://127.0.0.1:8081/v2/platform/health',headers=_fm_api_auth_headers({'Accept':'application/json','Host':'localhost'}))\nwith urllib.request.urlopen(req,timeout=5) as r:\n print(json.dumps(json.load(r)))"
     observed = _saved_authoring_document(docker_capture('exec', backend_id, '/usr/local/bin/python3', '-B', '-c', script).stdout)
     _saved_authoring_require(observed.get('status') == 'ok' and observed.get('active_session') is False,
             'restart unexpectedly restored/activated a session; explicit project restore is required')
@@ -6326,7 +6376,11 @@ def stop_idle(args):
 
 def retire_stopped(args):
     """Archive the stopped group after an authenticated drain or an explicit pre-Ready stop proof."""
-    return _retained_operation(args, recreate_services=True, retire_only=True)
+    result = _retained_operation(args, recreate_services=True, retire_only=True)
+    if isinstance(result, Mapping) and isinstance(result.get("compose_project"), str):
+        import docker_mcp_grants as mcp_grants
+        mcp_grants.wipe_host_secrets(result["compose_project"])
+    return result
 
 
 def _require_retirement_stopped_pair(actual):
@@ -7839,12 +7893,14 @@ def _resume_recreated_operation(args, control, selected, layout, identity, *, he
             ]["sha256"]
             recovery_context["post_build_generation"] = validated_post_build_generation
 
+    import docker_mcp_grants as mcp_grants
     reuse = {
         "state": state,
         "host_certificate": certificate_path,
         "owner_marker": owner_path,
         "receipt": {"image_id": image},
         "operator_probe_environment_record": operator_probe_record,
+        "mcp_profile": mcp_grants.retained_mcp_profile(document),
     }
     if helper_source_binding is not None:
         reuse["helper_source_binding"] = helper_source_binding
@@ -7917,7 +7973,8 @@ def _verified_frontend_recovery_image(control, selected):
 def _frontend_recovery_backend_observation(backend_id, *, allow_empty=False):
     """Read only process incarnations and public session identity, never owner secrets."""
     import docker_dev_codegen as codegen
-    probe = 'ALLOW_EMPTY=' + repr(allow_empty) + '\n' + r'''import json,os,pathlib,urllib.request
+    import docker_mcp_grants as mcp_grants
+    probe = mcp_grants.BACKEND_API_AUTH_HELPER_SNIPPET + '\nALLOW_EMPTY=' + repr(allow_empty) + '\n' + r'''import json,os,pathlib,urllib.request
 processes=[]
 for entry in pathlib.Path('/proc').iterdir():
  if not entry.name.isdigit():continue
@@ -7928,7 +7985,7 @@ for entry in pathlib.Path('/proc').iterdir():
    processes.append({'pid':int(entry.name),'executable':executable,'start_ticks':fields[19]})
  except (FileNotFoundError,ProcessLookupError,PermissionError):continue
 if sum(pathlib.Path(p['executable']).name=='fullmag-api' for p in processes)!=1:raise RuntimeError('Expected one live API process')
-with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5) as r:
+with urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8081/v2/platform/health',headers=_fm_api_auth_headers({'Accept':'application/json','Host':'localhost'})),timeout=5) as r:
  health=json.load(r)
  if r.status!=200 or health.get('status')!='ok' or (health.get('active_session') is not True and not (ALLOW_EMPTY and health.get('active_session') is False)):raise RuntimeError('Backend API has no healthy retained session')
  api=r.headers.get('x-fullmag-api-instance')
@@ -7937,7 +7994,7 @@ if ALLOW_EMPTY and health['active_session'] is False:
  print(json.dumps({'processes':sorted(processes,key=lambda p:p['pid']),'api_instance_id':api,
   'active_session':False,'session':None,'run_id':None,'scene_revision':None}))
  raise SystemExit(0)
-with urllib.request.urlopen('http://127.0.0.1:8081/v2/sessions/current/status',timeout=5) as r:
+with urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8081/v2/sessions/current/status',headers=_fm_api_auth_headers({'Accept':'application/json','Host':'localhost'})),timeout=5) as r:
  status=json.load(r)
  if r.status!=200 or not api or r.headers.get('x-fullmag-api-instance')!=api:raise RuntimeError('API incarnation changed')
  session=status.get('session')
@@ -8139,7 +8196,8 @@ def _refresh_frontend_services(control, args, previous_root, previous, document,
             raise BuildControlError('Terminal backend observation changed during frontend refresh')
         _assert_private_restart_network(current, {'backend': ids['backend'], 'frontend': frontend_id}, control.project)
         return current
-    health_script = "import json,urllib.request\nwith urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5) as r:\n value=json.load(r)\n if r.status!=200 or value.get('status')!='ok' or value.get('active_session') is not False:raise RuntimeError('Frontend refresh requires an empty healthy API')\n print(json.dumps(value))"
+    import docker_mcp_grants as mcp_grants
+    health_script = mcp_grants.BACKEND_API_AUTH_HELPER_SNIPPET + "\nimport json,urllib.request\nreq=urllib.request.Request('http://127.0.0.1:8081/v2/platform/health',headers=_fm_api_auth_headers({'Accept':'application/json','Host':'localhost'}))\nwith urllib.request.urlopen(req,timeout=5) as r:\n value=json.load(r)\n if r.status!=200 or value.get('status')!='ok' or value.get('active_session') is not False:raise RuntimeError('Frontend refresh requires an empty healthy API')\n print(json.dumps(value))"
     def source_matches(probe, backend_source, package):
         if frozen_context is None:
             return codegen._dev_source_matches(probe, backend_source, package_sha)
@@ -9440,8 +9498,10 @@ def _retained_operation(
                         or fresh["backend"]["State"].get("Running") is not True):
                     raise BuildControlError("Frontend is not quiesced or backend is no longer running")
                 _assert_private_restart_network(fresh, ids, control.project)
-                probe = "EXPECTED_HEALTH = " + repr("degraded" if diagnostic_terminal else "ok") + "\n" + """import json,urllib.request
-with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5) as response:
+                import docker_mcp_grants as mcp_grants
+                probe = mcp_grants.BACKEND_API_AUTH_HELPER_SNIPPET + "\nEXPECTED_HEALTH = " + repr("degraded" if diagnostic_terminal else "ok") + "\n" + """import json,urllib.request
+req=urllib.request.Request('http://127.0.0.1:8081/v2/platform/health',headers=_fm_api_auth_headers({'Accept':'application/json','Host':'localhost'}))
+with urllib.request.urlopen(req,timeout=5) as response:
  document=json.load(response)
  if (response.status!=200 or document.get('status')!=EXPECTED_HEALTH
          or (document.get('active_session') is not False
@@ -10681,9 +10741,11 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
         if fresh_state:
             from docker_volume_cancelled_activation_guard import pin_archive
             pin_archive(control)
+        import docker_mcp_grants as mcp_grants
         reuse = None if fresh_state else {"state": state, "host_certificate": certificate_path,
             "owner_marker": owner_path, "receipt": {"image_id": image},
-            "operator_probe_environment_record": operator_probe_record}
+            "operator_probe_environment_record": operator_probe_record,
+            "mcp_profile": mcp_grants.retained_mcp_profile(document)}
         if reuse is not None and helper_source_binding is not None:
             reuse["helper_source_binding"] = helper_source_binding
         if reuse is not None and terminal_observation is not None:
@@ -10785,3 +10847,9 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
             completion_gate=(lambda: _saved_authoring_complete(control, operation,
                 ids["backend"], prestart_checkpoint[0], state, prestart_checkpoint[1]))
                 if prestart_checkpoint else None)
+
+
+def mcp_check(args):
+    """Run one closed MCP verification case (P00-P20) in the selected DEV group."""
+    from docker_mcp_checks import run_mcp_check
+    return run_mcp_check(args)

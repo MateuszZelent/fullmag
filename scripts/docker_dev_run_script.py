@@ -67,8 +67,43 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         return None
 
+def _api_auth_headers(extra):
+    import stat as _stat
+    from pathlib import Path as _Path
+    headers = dict(extra)
+    tok = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
+    if not tok:
+        p_raw = os.environ.get("FULLMAG_API_AUTH_TOKEN_FILE", "").strip()
+        if p_raw:
+            p = _Path(p_raw)
+            if not p.is_absolute() or any(part == ".." for part in p.parts):
+                raise RuntimeError("invalid_auth_token_file_path")
+            cur = _Path(p.anchor)
+            for part in p.parts[1:]:
+                cur /= part
+                if _stat.S_ISLNK(cur.lstat().st_mode):
+                    raise RuntimeError("symlink_auth_token_file")
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            try:
+                st = os.fstat(fd)
+                if (not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                        or st.st_uid != os.getuid() or _stat.S_IMODE(st.st_mode) != 0o600
+                        or st.st_size > 256):
+                    raise RuntimeError("unsafe_auth_token_file")
+                raw = os.read(fd, 257)
+                if len(raw) > 256:
+                    raise RuntimeError("oversized_auth_token_file")
+                tok = raw.decode("ascii").strip()
+            finally:
+                os.close(fd)
+    if tok:
+        if "\r" in tok or "\n" in tok:
+            raise RuntimeError("invalid_auth_token")
+        headers["Authorization"] = "Bearer " + tok
+    return headers
+
 def get(path, expected_api=None, expected_scope=None, *, payload=None, maximum=MAX_BYTES, response_type=dict):
-    headers = {"Accept": "application/json", "Host": "localhost"}
+    headers = _api_auth_headers({"Accept": "application/json", "Host": "localhost"})
     if expected_api:
         headers["x-fullmag-api-instance"] = expected_api
     if expected_scope:

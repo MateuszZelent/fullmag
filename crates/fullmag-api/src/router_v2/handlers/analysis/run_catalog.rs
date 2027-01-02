@@ -1096,7 +1096,6 @@ pub async fn delete_analysis_run(
                     snapshot.session.artifact_dir.clear();
                     snapshot.stage_execution = None;
                     snapshot.artifacts.clear();
-                    snapshot.scalar_rows.clear();
                     snapshot.latest_scalar_source = None;
                     snapshot.live_state = None;
                     snapshot.preclaim_cancelled_run_id = None;
@@ -1104,6 +1103,7 @@ pub async fn delete_analysis_run(
                     snapshot.runtime_status = crate::session::build_runtime_status_view("idle");
                     snapshot.state_version = snapshot.state_version.saturating_add(1);
                     snapshot.scalar_revision = snapshot.scalar_revision.saturating_add(1);
+                    snapshot.clear_scalar_rows_with_cache();
                     snapshot.field_catalog_revision =
                         snapshot.field_catalog_revision.saturating_add(1);
                     snapshot.field_samples_revision =

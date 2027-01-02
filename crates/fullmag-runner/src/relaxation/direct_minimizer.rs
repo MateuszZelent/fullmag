@@ -775,6 +775,7 @@ pub(crate) fn apply_direct_minimizer_step_metrics(
     stats.dt = 0.0;
     stats.pseudo_time_s = None;
     stats.max_dm_dt = 0.0;
+    stats.mark_unmeasured_scalars(&["solver_dt", "max_dm_dt"]);
     stats.max_torque_Apm = torque_apm;
     stats.max_torque_T = torque_apm * MU0;
     stats.max_h_eff = h_eff

@@ -59,8 +59,8 @@ docker-dev-prepare-readonly-result-archive source_root review review_sha256 prev
 docker-dev-recreate-readonly-results attempt config_sha256 source_root archive_request archive_request_sha256 port="3197":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" recreate-volume --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}} --readonly-result-archive-request {{quote(archive_request)}} --readonly-result-archive-request-sha256 {{quote(archive_request_sha256)}}
 
-docker-dev source_root="" port="" script="" gpu_access="auto" native_contract="" network_subnet="":
-    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" up {{if port == "" { "" } else { "--port " + quote(port) } }} --gpu-access {{quote(gpu_access)}} {{if source_root == "" { "" } else { "--source-root " + quote(source_root) } }} {{if script == "" { "" } else { "--script " + quote(script) } }} {{if native_contract == "" { "" } else { "--native-contract " + quote(native_contract) } }} {{if network_subnet == "" { "" } else { "--network-subnet " + quote(network_subnet) } }}
+docker-dev source_root="" port="" script="" gpu_access="auto" native_contract="" network_subnet="" mcp_profile="" mcp_wire_profile="":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" up {{if port == "" { "" } else { "--port " + quote(port) } }} --gpu-access {{quote(gpu_access)}} {{if source_root == "" { "" } else { "--source-root " + quote(source_root) } }} {{if script == "" { "" } else { "--script " + quote(script) } }} {{if native_contract == "" { "" } else { "--native-contract " + quote(native_contract) } }} {{if network_subnet == "" { "" } else { "--network-subnet " + quote(network_subnet) } }} {{if mcp_profile == "" { "" } else { "--mcp-profile " + quote(mcp_profile) } }} {{if mcp_wire_profile == "" { "" } else { "--mcp-wire-profile " + quote(mcp_wire_profile) } }}
 
 # Remember an account for trusted local Docker DEV checkouts on Windows or WSL.
 microlab-login:
@@ -169,6 +169,28 @@ docker-dev-stop-unadmitted attempt config_sha256 source_root backend_container_i
 # Interpreted launcher/cache regressions run inside the selected fixed backend.
 docker-dev-control-checks source_root scope="all" oracle_wheel="":
     @{{storage_python}} "{{repo_root}}/scripts/docker_volume_checks.py" --source-root {{quote(source_root)}} --scope {{quote(scope)}}{{if oracle_wheel == "" { "" } else { " --oracle-wheel " + quote(oracle_wheel) } }}
+
+# Run one closed MCP verification case (P00-P20) in the selected DEV group.
+docker-dev-mcp-check source_root case_id:
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" mcp-check --source-root {{quote(source_root)}} --case {{quote(case_id)}}
+
+# Preview an observer.v1 MCP grant binding for one live session in the selected DEV group.
+# Set encoding="b64" to pass unpadded base64url UTF-8 for arbitrary opaque session IDs.
+mcp-grant-preview source_root session_id principal_id="" ttl_seconds="" permissions="" encoding="plain":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" mcp-grant-preview --source-root {{quote(source_root)}} {{if encoding == "plain" { "--session-id " + quote(session_id) } else if encoding == "b64" { "--session-id-b64 " + quote(session_id) } else { error("encoding must be plain or b64") } }}{{if principal_id == "" { "" } else { " --principal-id " + quote(principal_id) } }}{{if ttl_seconds == "" { "" } else { " --ttl-seconds " + quote(ttl_seconds) } }}{{if permissions == "" { "" } else { " --permissions " + quote(permissions) } }}
+
+# Issue a scoped observer.v1 MCP grant and write its one-shot bearer token to a 0600 file.
+# Set encoding="b64" to pass unpadded base64url UTF-8 for session_id and both epoch arguments.
+mcp-grant-issue source_root session_id principal_id expected_api_instance_id expected_session_epoch expected_request_scope_epoch token_out_file preview_id="" ttl_seconds="" permissions="" encoding="plain":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" mcp-grant-issue --source-root {{quote(source_root)}} {{if encoding == "plain" { "--session-id " + quote(session_id) } else if encoding == "b64" { "--session-id-b64 " + quote(session_id) } else { error("encoding must be plain or b64") } }} --principal-id {{quote(principal_id)}} --expected-api-instance-id {{quote(expected_api_instance_id)}} {{if encoding == "plain" { "--expected-session-epoch " + quote(expected_session_epoch) + " --expected-request-scope-epoch " + quote(expected_request_scope_epoch) } else if encoding == "b64" { "--expected-session-epoch-b64 " + quote(expected_session_epoch) + " --expected-request-scope-epoch-b64 " + quote(expected_request_scope_epoch) } else { error("encoding must be plain or b64") } }} --token-out-file {{quote(token_out_file)}}{{if preview_id == "" { "" } else { " --preview-id " + quote(preview_id) } }}{{if ttl_seconds == "" { "" } else { " --ttl-seconds " + quote(ttl_seconds) } }}{{if permissions == "" { "" } else { " --permissions " + quote(permissions) } }}
+
+# List active observer.v1 MCP grant metadata (never secrets) in the selected DEV group.
+mcp-grant-list source_root:
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" mcp-grant-list --source-root {{quote(source_root)}}
+
+# Revoke one observer.v1 MCP grant or all grants in the selected DEV group.
+mcp-grant-revoke source_root grant_id="" all="false":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" mcp-grant-revoke --source-root {{quote(source_root)}}{{if all == "true" { if grant_id == "" { " --all" } else { error("specify either grant_id or all=true, not both") } } else if all == "false" { if grant_id == "" { error("grant_id is required when all=false") } else { " --grant-id " + quote(grant_id) } } else { error("all must be true or false") } }}
 
 # Preserve one qualified terminal activation outside the bounded live pool.
 docker-dev-archive-activation source_root activation apply="false" plan_sha256="" rejected_no_run="false":

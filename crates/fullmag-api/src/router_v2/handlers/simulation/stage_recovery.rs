@@ -100,6 +100,8 @@ pub(crate) async fn retry_failed_stage(
     // The commit task owns the transition even if the HTTP connection drops.
     // A repeat uses the same durable decision identity.
     tokio::spawn(async move {
+        let _compiled_verification_guard =
+            crate::compiled_verification_lock::acquire_compute_admission_guard()?;
         let transition = state.current_live_session_transition.lock().await;
         let view = capture_view(&state, &context).await?;
         if view.run_id.as_deref() != Some(request.run_id.as_str()) {

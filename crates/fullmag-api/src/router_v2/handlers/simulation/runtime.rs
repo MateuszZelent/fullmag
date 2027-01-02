@@ -322,6 +322,8 @@ pub async fn materialize_live_preparation(
     State(state): State<Arc<AppState>>,
     Json(request): Json<LivePreparationMaterializationRequest>,
 ) -> Result<Json<LivePreparationMaterializationResource>, ApiError> {
+    let _compiled_verification_guard =
+        crate::compiled_verification_lock::acquire_compute_admission_guard()?;
     let context = crate::capture_current_live_request_context(&state).await?;
     let (requested_execution, display_projection) = {
         let current = state.current_live_state.read().await;
@@ -734,7 +736,7 @@ struct StageProgressProjection {
     last_progress_unix_ms: Option<u64>,
 }
 
-fn time_to_tolerance_seconds(record: &StageExecutionRecord) -> Option<f64> {
+pub(crate) fn time_to_tolerance_seconds(record: &StageExecutionRecord) -> Option<f64> {
     if record.status != crate::types::StageLifecycleState::Completed || !record.converged {
         return None;
     }
@@ -3395,6 +3397,7 @@ fn latest_energy_row(snapshot: &SessionStateResponse) -> Option<ScalarRow> {
                     per_object_scalars: live_state.latest_step.per_object_scalars.clone(),
                     direct_spin_torque: None,
                     table_expressions: Vec::new(),
+                    unmeasured_scalars: Default::default(),
                 })
         })
 }

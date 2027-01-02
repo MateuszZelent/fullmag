@@ -7,6 +7,7 @@
 //! Close semantics.
 
 pub mod adaptive_sweep_refinement;
+pub mod agent_control;
 mod antenna_inspection_bundle;
 mod application;
 mod batch_expansion;

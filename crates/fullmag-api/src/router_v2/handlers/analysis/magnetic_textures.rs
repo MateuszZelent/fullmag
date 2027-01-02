@@ -709,6 +709,8 @@ pub async fn submit_texture_analysis_job(
     State(state): State<Arc<AppState>>,
     Json(request): Json<CreateTextureAnalysisJobRequestV2>,
 ) -> Result<Response, ApiError> {
+    let _compiled_verification_guard =
+        crate::compiled_verification_lock::acquire_compute_admission_guard()?;
     let job = state.texture_jobs.submit_job(&state, request).await?;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }

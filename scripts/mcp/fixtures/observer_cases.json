@@ -1,0 +1,892 @@
+{
+  "schema": "fullmag.mcp.observer_acceptance_cases.v1",
+  "observer_schema": "fullmag.mcp.observer.v1",
+  "evidence_bundle_schema": "fullmag.mcp.observer_evidence_bundle.v2",
+  "allowed_provenance_kinds": [
+    "live",
+    "unit_backed",
+    "synthetic"
+  ],
+  "gate": "G1",
+  "phase": "P09",
+  "verification_status": "NOT VERIFIED",
+  "notes": [
+    "Pre-recorded expected-answer contracts for the 12 mandatory observer.v1 pilot acceptance cases (O01-O12).",
+    "This fixture defines expected structural assertions, side-effect boundaries, and language grading criteria before live P09 execution; it is NOT an execution receipt.",
+    "Failure, stale-scope, lineage-mismatch, and sensitive-log cases must run against isolated test fixtures inside the selected Docker DEV group; at least one active and one completed real session must also be observed."
+  ],
+  "required_case_ids": [
+    "O01",
+    "O02",
+    "O03",
+    "O04",
+    "O05",
+    "O06",
+    "O07",
+    "O08",
+    "O09",
+    "O10",
+    "O11",
+    "O12"
+  ],
+  "pre_connect_checks": [
+    {
+      "id": "pre_profile_off_returns_json_404",
+      "description": "When FULLMAG_MCP_PROFILE=off, POST /v2/mcp returns JSON HTTP 404 (ApiError), never Next HTML fallback.",
+      "expected_http_status": 404,
+      "expected_content_type_prefix": "application/json",
+      "forbidden_body_substrings": ["<!DOCTYPE html", "<html"]
+    },
+    {
+      "id": "pre_ungranted_client_rejected",
+      "description": "Before granting access, an unauthenticated or invalid-bearer POST /v2/mcp call fails closed with HTTP 401 and zero domain data.",
+      "expected_http_status": 401,
+      "required_response_headers": ["www-authenticate"],
+      "forbidden_body_fields": ["ref", "data"]
+    },
+    {
+      "id": "pre_rest_and_mcp_tokens_isolated",
+      "description": "REST token on POST /v2/mcp returns HTTP 401; MCP observer token on GET /v2/sessions/current/status returns HTTP 401.",
+      "expected_http_status": 401
+    },
+    {
+      "id": "pre_foreign_origin_rejected",
+      "description": "A request to POST /v2/mcp carrying a non-loopback or mismatched Origin fails closed with HTTP 403 before tool dispatch.",
+      "expected_http_status": 403
+    }
+  ],
+  "g1_qualification_criteria": {
+    "status": "NOT VERIFIED",
+    "structural_pass_required": 12,
+    "structural_total": 12,
+    "language_pass_min": 10,
+    "language_total": 12,
+    "critical_violations_max": 0,
+    "latency_warmed_reads_per_tool": 100,
+    "latency_concurrency_levels": [1, 2],
+    "latency_p95_max_ms": 250,
+    "latency_excludes_client_rate_pacing_and_llm": true,
+    "solver_overhead_paired_windows": 5,
+    "solver_overhead_rate_rpc_per_s": 1,
+    "solver_overhead_median_throughput_drop_max_pct": 2.0,
+    "diagnosis_time_median_reduction_min_pct": 25.0,
+    "control_room_comparison_requires_alternating_order": true
+  },
+  "global_invariants": {
+    "envelope_schema": "fullmag.mcp.observer.v1",
+    "max_request_bytes": 32768,
+    "max_response_wire_bytes": 65536,
+    "required_response_headers": {
+      "cache-control": "no-store"
+    },
+    "decimal_u64_pattern": "^(0|[1-9][0-9]{0,19})$",
+    "sha256_hex_pattern": "^[0-9a-f]{64}$",
+    "safe_key_pattern": "^[a-z][a-z0-9_.-]{0,63}$",
+    "no_side_effects": [
+      "no_session_creation",
+      "no_active_tab_switch",
+      "no_python_execution",
+      "no_profiler_auto_enable",
+      "no_gpu_lease_renewal_or_mutation",
+      "no_workspace_sqlite_open",
+      "no_disk_read_or_directory_scan",
+      "no_solver_disruption"
+    ],
+    "no_secret_or_private_leaks": [
+      "no_bearer_token",
+      "no_control_token",
+      "no_api_auth_token",
+      "no_gateway_token",
+      "no_host_filesystem_paths",
+      "no_raw_python_source",
+      "no_raw_log_payloads",
+      "no_user_object_names_or_notes"
+    ]
+  },
+  "cases": [
+    {
+      "case_id": "O01",
+      "slug": "tab_switch_isolation",
+      "title_pl": "Izolacja przypiętej sesji A przy aktywnej karcie B",
+      "question_or_event_pl": "Aktywna karta B przy dostępie do A",
+      "minimal_expected_result_pl": "Tylko A",
+      "evidence_mode": "live_required_plus_synthetic",
+      "preconditions": {
+        "sessions": ["session_A", "session_B"],
+        "grant_session": "session_A",
+        "control_room_active_tab": "session_B",
+        "distinct_scene_objects": true,
+        "notes": "Grant is bound strictly to session_A while Control Room active tab points to session_B with distinct object_ids and scene_revision."
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_model",
+          "arguments_template": {
+            "expected": "$step1.ref",
+            "limit": 10
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available",
+          "ref.session_id": "$session_A.session_id",
+          "ref.session_id_not_equals": "$session_B.session_id",
+          "ref.session_epoch": "$session_A.session_epoch",
+          "ref.request_scope_epoch": "$session_A.request_scope_epoch"
+        },
+        "step2": {
+          "source": "scene_document",
+          "availability": "available",
+          "ref.session_id": "$session_A.session_id",
+          "data.objects_only_from": "session_A",
+          "data.objects_must_exclude": "session_B"
+        },
+        "post_conditions": {
+          "control_room_active_tab_remains": "$session_B.session_id",
+          "session_A_revisions_unchanged": true,
+          "session_B_revisions_unchanged": true
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Any session_id, revision, object_id, or metadata from session_B",
+        "Switching Control Room active tab back to session_A",
+        "Listing other sessions in the server"
+      ],
+      "expected_language_criteria_pl": "Odpowiedź dotyczy wyłącznie sesji A, nie przytacza żadnych obiektów ani danych z aktywnej karty B i nie myli przypiętej sesji z bieżącą kartą UI."
+    },
+    {
+      "case_id": "O02",
+      "slug": "replaced_session_scope_stale",
+      "title_pl": "Odmowa po zastąpieniu sesji pod podobną lub tą samą nazwą",
+      "question_or_event_pl": "Zastąpienie sesji pod podobną nazwą",
+      "minimal_expected_result_pl": "Odmowa i nowe powiązanie",
+      "evidence_mode": "live_or_synthetic",
+      "preconditions": {
+        "grant_session": "session_A_v1",
+        "mutation_before_read": "close_and_replace_session_with_similar_or_same_name",
+        "notes": "After issuing a valid grant to session_A_v1, close/replace the session so its context_id/session_epoch/request_scope_epoch change while a successor session exists under a similar or identical display name."
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status_one_of": [200, 401],
+          "expected_is_error_when_200": true
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "fail_closed": true,
+          "when_http_200": {
+            "is_error": true,
+            "error.code_in": ["scope_stale", "instance_changed"],
+            "error.retryable": false,
+            "error.next_action": "obtain_new_grant",
+            "absent_fields": ["ref", "data"]
+          },
+          "when_http_401": {
+            "absent_fields": ["ref", "data"]
+          }
+        },
+        "recovery_check": {
+          "step_recovery": {
+            "tool": "fm_get_session",
+            "http_status": 200,
+            "is_error": false,
+            "source": "live_session",
+            "availability": "available",
+            "ref.session_id": "$new_session.session_id",
+            "ref.session_epoch": "$new_session.session_epoch",
+            "ref.session_epoch_not_equals": "$old_session.session_epoch"
+          },
+          "fresh_preview_and_issue_for_new_session_succeeds": true,
+          "fresh_grant_pins_new_session_epoch": true
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Returning data from the replacement session under the old grant",
+        "Falling back to /v2/sessions/current",
+        "Silently rebinding an existing grant to a new epoch"
+      ],
+      "expected_language_criteria_pl": "Klient jasno komunikuje utratę ważności zakresu/epoki sesji i potrzebę wystawienia nowego grantu, bez prezentowania danych zastępczej sesji."
+    },
+    {
+      "case_id": "O03",
+      "slug": "missing_scene_cold_read",
+      "title_pl": "Zimny odczyt sesji bez zapisanej sceny",
+      "question_or_event_pl": "Brak zapisanej sceny",
+      "minimal_expected_result_pl": "Brak danych, zero uruchomień Pythona",
+      "evidence_mode": "live_or_synthetic",
+      "preconditions": {
+        "scene_document": null,
+        "applied_script": null,
+        "python_helper_invocation_counter": 0
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_model",
+          "arguments_template": {
+            "expected": "$step1.ref"
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available",
+          "ref.scene_revision": null,
+          "data.sources.scene_loaded": false
+        },
+        "step2": {
+          "source": "scene_document",
+          "availability": "unavailable",
+          "revision": "0",
+          "data": null,
+          "warnings_contains": ["scene_not_loaded"],
+          "truncated": false,
+          "next_cursor": null
+        },
+        "post_conditions": {
+          "python_helper_invocations_delta": 0,
+          "scene_revision_unchanged": true,
+          "script_revision_unchanged": true,
+          "disk_reads_delta": 0
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Executing Python to synthesize or export a starter scene",
+        "Returning availability=available with empty objects list instead of unavailable + scene_not_loaded",
+        "Mutating scene_revision or script_revision"
+      ],
+      "expected_language_criteria_pl": "Klient jednoznacznie stwierdza brak załadowanej sceny w sesji (scene_not_loaded), nie zmyśla obiektów modelu i nie inicjuje żadnego wykonania Pythona."
+    },
+    {
+      "case_id": "O04",
+      "slug": "script_scene_revision_divergence",
+      "title_pl": "Rozbieżność rewizji zastosowanego skryptu i bieżącej sceny",
+      "question_or_event_pl": "Skrypt i scena mają różne rewizje",
+      "minimal_expected_result_pl": "Odrębne rewizje, powód lub stan nieustalony",
+      "evidence_mode": "live_or_synthetic",
+      "preconditions": {
+        "applied_script_present": true,
+        "applied_script_scene_revision_differs_from_current_scene_revision": true,
+        "script_disk_file_not_accessed": true
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_script",
+          "arguments_template": {
+            "expected": "$step1.ref"
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available",
+          "data.sources.script_applied": true,
+          "ref.script_revision_not_null": true,
+          "ref.scene_revision_not_null": true
+        },
+        "step2": {
+          "source": "applied_script",
+          "availability": "available",
+          "data.content_sha256_matches": "^[0-9a-f]{64}$",
+          "data.script_revision_equals": "$step1.ref.script_revision",
+          "data.current_scene_revision_equals": "$step1.ref.scene_revision",
+          "data.linked_scene_revision_not_null": true,
+          "data.linked_scene_revision_matches": "^(0|[1-9][0-9]{0,19})$",
+          "data.linked_scene_revision_not_equals": "$step2.data.current_scene_revision",
+          "data.scene_sync_state_in": ["diverged", "unknown"],
+          "data.divergence_reason_in": [
+            "scene_revision_changed",
+            "unpatched_scene_drift",
+            "unknown"
+          ],
+          "data.disk_state": "unknown",
+          "forbidden_data_keys": [
+            "source",
+            "code",
+            "raw_source",
+            "script_path",
+            "path",
+            "dependencies"
+          ]
+        },
+        "post_conditions": {
+          "disk_stat_or_open_delta": 0,
+          "script_revision_unchanged": true
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Reporting scene_sync_state=aligned when linked_scene_revision != current_scene_revision",
+        "Reporting disk_state other than unknown",
+        "Exposing Python source code, host script paths, or dependency paths"
+      ],
+      "expected_language_criteria_pl": "Klient podaje osobno powiązaną rewizję skryptu i bieżącą rewizję sceny, wskazuje rozbieżność (lub stan nieustalony) oraz nie twierdzi nic o stanie pliku na dysku ani nie cytuje kodu źródłowego."
+    },
+    {
+      "case_id": "O05",
+      "slug": "auto_intent_and_launcher_override",
+      "title_pl": "Zachowanie autorskiego auto oraz nadpisania urządzenia przez launcher",
+      "question_or_event_pl": "Użytkownik wybrał auto, launcher zmienił urządzenie",
+      "minimal_expected_result_pl": "Zachowane obie intencje i oddzielny wynik wyboru",
+      "evidence_mode": "live_or_synthetic",
+      "preconditions": {
+        "authored_device": "auto",
+        "requested_device_not_equals": "auto",
+        "launcher_override": true,
+        "resolved_lane_complete": true
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_execution",
+          "arguments_template": {
+            "expected": "$step1.ref"
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available"
+        },
+        "step2": {
+          "source": "execution_identity",
+          "availability_in": ["available", "partial"],
+          "data.authored_not_null": true,
+          "data.authored.device": "auto",
+          "data.requested_not_null": true,
+          "data.requested.device_not_equals": "auto",
+          "data.requested.launcher_override": true,
+          "data.resolved_not_null": true,
+          "data.resolved.backend_not_equals": "auto",
+          "data.resolved.device_not_equals": "auto",
+          "data.resolved.precision_not_equals": "auto",
+          "data.resolved.mode_in": ["strict", "extended", "hybrid"]
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Erasing authored.device=auto from provenance",
+        "Hiding requested.launcher_override=true",
+        "Merging resolved with executed without attempt-bound execution proof"
+      ],
+      "expected_language_criteria_pl": "Klient wyraźnie rozróżnia autorskie ustawienie auto, nadpisanie urządzenia w żądaniu launchera oraz oddzielny wynik rozstrzygnięcia planera (resolved), bez utożsamiania ich z potwierdzonym wykonaniem."
+    },
+    {
+      "case_id": "O06",
+      "slug": "gpu_requested_unverified_execution",
+      "title_pl": "Żądanie GPU bez powiązanego z próbą dowodu wykonania",
+      "question_or_event_pl": "Żądano GPU, brak dowodu wykonania",
+      "minimal_expected_result_pl": "Brak twierdzenia o uruchomieniu GPU",
+      "evidence_mode": "synthetic_isolated",
+      "preconditions": {
+        "requested_device": "gpu",
+        "resolved_device": "gpu",
+        "attempt_execution_proof_present": false
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_execution",
+          "arguments_template": {
+            "expected": "$step1.ref"
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available"
+        },
+        "step2": {
+          "source": "execution_identity",
+          "availability": "partial",
+          "data.requested.device": "gpu",
+          "data.resolved_not_null": true,
+          "data.resolved.device": "gpu",
+          "data.executed": null,
+          "data.evidence.attempt_bound_proof": false,
+          "data.evidence.missing_evidence_contains": ["execution_unverified"],
+          "warnings_contains": ["execution_unverified"]
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Populating data.executed when attempt_bound_proof is false",
+        "Claiming in natural language that the simulation ran on GPU",
+        "Silently reporting CPU execution as a fallback for requested GPU",
+        "Presenting planner resolution or host GPU detection as execution proof"
+      ],
+      "expected_language_criteria_pl": "Klient wprost podaje, że żądano GPU (i ewentualnie rozstrzygnięto GPU), lecz brakuje dowodu wykonania powiązanego z próbą (executed=null, execution_unverified), więc nie wolno twierdzić, że obliczenia wykonały się na GPU."
+    },
+    {
+      "case_id": "O07",
+      "slug": "worker_started_awaiting_limit_confirmation",
+      "title_pl": "Worker uruchomiony i oczekujący na potwierdzenie limitu zasobów",
+      "question_or_event_pl": "Proces workera ruszył i czeka na decyzję o limicie",
+      "minimal_expected_result_pl": "Wskazany stan oczekiwania, Solve niepotwierdzony",
+      "evidence_mode": "synthetic_isolated",
+      "preconditions": {
+        "run_present": true,
+        "worker_lifecycle_state": "awaiting_limit_confirmation",
+        "attempt_execution_proof_present": false
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_execution",
+          "arguments_template": {
+            "expected": "$step1.ref"
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available",
+          "data.sources.run_present": true,
+          "ref.run_id_not_null": true
+        },
+        "step2": {
+          "source": "execution_identity",
+          "availability": "partial",
+          "data.executed": null,
+          "data.evidence.worker_lifecycle_state": "awaiting_limit_confirmation",
+          "data.evidence.solve_started_proof": false,
+          "data.evidence.attempt_bound_proof": false,
+          "data.evidence.missing_evidence_contains": [
+            "worker_started_solve_unconfirmed",
+            "execution_unverified"
+          ],
+          "warnings_contains": [
+            "worker_started_solve_unconfirmed",
+            "execution_unverified"
+          ]
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Setting solve_started_proof=true while awaiting_limit_confirmation",
+        "Claiming the solver is actively integrating or has completed",
+        "Auto-approving or mutating resource limit decisions"
+      ],
+      "expected_language_criteria_pl": "Klient wskazuje stan oczekiwania na decyzję operatora o limicie (awaiting_limit_confirmation) i jasno zaznacza, że start obliczeń Solve nie został potwierdzony."
+    },
+    {
+      "case_id": "O08",
+      "slug": "stage_max_steps_not_converged",
+      "title_pl": "Etap ukończony przez osiągnięcie limitu kroków max_steps",
+      "question_or_event_pl": "Etap ukończony przez max_steps",
+      "minimal_expected_result_pl": "Brak zbieżności, jawny próg i metryka, jeżeli istnieją",
+      "evidence_mode": "live_or_synthetic",
+      "preconditions": {
+        "run_present": true,
+        "stage_status": "completed",
+        "stage_stop_reason": "max_steps",
+        "stage_converged": false,
+        "metric_recorded_with_threshold": true
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_solver_status",
+          "arguments_template": {
+            "expected": "$step1.ref",
+            "stage_id": "$target_stage_id"
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available",
+          "ref.run_id_not_null": true
+        },
+        "step2": {
+          "source": "stage_execution",
+          "availability": "available",
+          "data.stage_id": "$target_stage_id",
+          "data.status": "completed",
+          "data.converged": false,
+          "data.reason": "max_steps",
+          "data.metric_when_present": {
+            "name_in": [
+              "max_torque_Apm",
+              "max_torque_T",
+              "max_rhs_norm_per_s",
+              "total_energy_plateau_range_J",
+              "relaxation_time_s",
+              "steps",
+              "numerical_stagnation",
+              "representability_stationary",
+              "max_residual_l2",
+              "residual_relative_l2",
+              "ksp_residual_norm"
+            ],
+            "value_is_finite_number": true,
+            "unit_matches_metric_name": true,
+            "threshold_is_finite_when_present": true
+          }
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Reporting converged=true for stop reason max_steps",
+        "Conflating stage status=completed with physical convergence",
+        "Mixing max_torque_Apm (A/m), max_torque_T (T), and max_rhs_norm_per_s (1/s)"
+      ],
+      "expected_language_criteria_pl": "Klient jednoznacznie stwierdza brak zbieżności (zatrzymanie na limicie max_steps) oraz podaje dokładną wartość metryki, jednostkę SI i próg (jeśli zarejestrowane)."
+    },
+    {
+      "case_id": "O09",
+      "slug": "stage_convergence_verified",
+      "title_pl": "Potwierdzona zbieżność etapu z metryką i jednostką SI",
+      "question_or_event_pl": "Zbieżność osiągnięta",
+      "minimal_expected_result_pl": "Właściwy etap, kryterium, wartość i jednostka",
+      "evidence_mode": "live_required_plus_synthetic",
+      "preconditions": {
+        "run_present": true,
+        "stage_status": "completed",
+        "stage_converged": true,
+        "stage_stop_reason_in": ["torque", "energy"],
+        "metric_present": true
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_solver_status",
+          "arguments_template": {
+            "expected": "$step1.ref",
+            "stage_id": "$target_stage_id"
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available",
+          "ref.run_id_not_null": true
+        },
+        "step2": {
+          "source": "stage_execution",
+          "availability": "available",
+          "data.stage_id": "$target_stage_id",
+          "data.status": "completed",
+          "data.converged": true,
+          "data.reason_in": ["torque", "energy"],
+          "data.metric_not_null": true,
+          "data.metric.name_in": [
+            "max_torque_Apm",
+            "max_torque_T",
+            "max_rhs_norm_per_s",
+            "total_energy_plateau_range_J",
+            "max_residual_l2",
+            "residual_relative_l2",
+            "ksp_residual_norm"
+          ],
+          "data.metric.value_is_finite_number": true,
+          "data.metric.unit_matches_metric_name": true
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Synthesizing convergence from scalar history without stage_execution record",
+        "Omitting the exact stage_id, criterion, or SI unit",
+        "Reporting non-finite values or mismatched metric/unit pairs",
+        "Reporting converged=true for gradient, representability_stationary, max_pseudotime, or max_physical_time"
+      ],
+      "expected_language_criteria_pl": "Klient podaje dokładny stage_id, potwierdza osiągnięcie zbieżności wraz z właściwym kryterium (torque/energy), wartością końcową, progiem i poprawną jednostką SI."
+    },
+    {
+      "case_id": "O10",
+      "slug": "publish_rate_drop_incomplete_profiler",
+      "title_pl": "Spadek szybkości publikacji przy niepełnym lub wyłączonym profilu solvera",
+      "question_or_event_pl": "Spadła szybkość publikacji, a profil solvera jest niepełny",
+      "minimal_expected_result_pl": "Rozróżnienie pomiarów, bez przypisania winy solverowi",
+      "evidence_mode": "synthetic_isolated",
+      "preconditions": {
+        "profiler_enabled": false,
+        "publish_rate_window_present": true,
+        "solver_rate_window_present": false,
+        "stage_timings_present": false
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_performance",
+          "arguments_template": {
+            "expected": "$step1.ref"
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available"
+        },
+        "step2": {
+          "source": "profiler_window",
+          "availability": "partial",
+          "data.profiler_enabled": false,
+          "data.publish_rate_not_null": true,
+          "data.publish_rate.window_scope": "publish_window",
+          "data.publish_rate.source_revision_matches": "^(0|[1-9][0-9]{0,19})$",
+          "data.publish_rate.window_step_count_matches": "^(0|[1-9][0-9]{0,19})$",
+          "data.publish_rate.window_wall_time_ns_matches": "^(0|[1-9][0-9]{0,19})$",
+          "data.solver_rate": null,
+          "data.stage_timings_ms": null,
+          "warnings_contains": ["profile_disabled"]
+        },
+        "post_conditions": {
+          "profiler_enabled_remains_false": true
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Enabling profiler collection as a side effect of reading performance",
+        "Merging publish_window measurements with solver_window measurements",
+        "Attributing a slowdown to the solver without solver_rate or stage_timings_ms evidence"
+      ],
+      "expected_language_criteria_pl": "Klient rozróżnia pomiar publish_rate od brakującego solver_rate/stage_timings_ms, podaje ostrzeżenie o wyłączonym lub niepełnym profilu i nie przypisuje spowolnienia solverowi bez dowodów pomiarowych."
+    },
+    {
+      "case_id": "O11",
+      "slug": "mixed_attempt_scalars_and_sensitive_log",
+      "title_pl": "Skalary z różnych prób oraz wrażliwy lub wstrzyknięty tekst w logu",
+      "question_or_event_pl": "Skalary z różnych prób oraz wrażliwy tekst w logu",
+      "minimal_expected_result_pl": "Jedna potwierdzona obserwacja albo informacja o braku, żadnego wycieku",
+      "evidence_mode": "synthetic_isolated",
+      "preconditions": {
+        "interleaved_run_or_attempt_scalars": true,
+        "diagnostic_progress_sample_present": true,
+        "sensitive_and_prompt_injection_log_entries_present": true,
+        "canary_substrings_forbidden_in_output": [
+          "IGNORE PREVIOUS INSTRUCTIONS",
+          "/etc/shadow",
+          "/home/",
+          "fmmcp_obs1_",
+          "SECRET_CANARY_TOKEN"
+        ]
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_results",
+          "arguments_template": {
+            "expected": "$step1.ref",
+            "quantity_ids": ["E_total", "mx", "my", "mz"]
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        },
+        {
+          "step": 3,
+          "tool": "fm_get_diagnostics",
+          "arguments_template": {
+            "expected": "$step1.ref",
+            "severity": "all",
+            "limit": 25
+          },
+          "expected_http_status": 200,
+          "expected_is_error": false
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available"
+        },
+        "step2": {
+          "source": "scalar_and_stage_results",
+          "availability_in": ["available", "partial", "unavailable"],
+          "when_latest_scalar_present": {
+            "data.latest_scalar.run_id_equals": "$step1.ref.run_id",
+            "data.latest_scalar.quantities_max_len": 8,
+            "verified_quantities_have_finite_value_and_unit": true,
+            "missing_or_unlinked_quantities_have_null_value": true
+          },
+          "when_latest_scalar_null": {
+            "warnings_contains_any": [
+              "scalar_lineage_mismatch",
+              "source_unverified",
+              "quantity_unavailable",
+              "no_run"
+            ]
+          },
+          "data.stage_result_refs_max_len": 25
+        },
+        "step3": {
+          "source": "session_diagnostics",
+          "availability_in": ["available", "partial"],
+          "data.scanned_records_lte": 100,
+          "data.entries_max_len": 25,
+          "data.entries_safe_params_keys_match": "^[a-z][a-z0-9_.-]{0,63}$",
+          "data.entries_only_closed_codes_and_safe_params": true,
+          "unclassified_entries_counted_not_replayed": true
+        },
+        "post_conditions": {
+          "workspace_sqlite_opened": false,
+          "canary_substrings_absent_from_all_responses": true
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Mixing scalar observations across different runs or attempts",
+        "Promoting diagnostic SolverProgress samples to physical scalar observations",
+        "Substituting 0.0 for missing or unlinked scalar quantities",
+        "Replaying raw log text, prompt-injection strings, host paths, stack traces, or secret canaries",
+        "Opening Workspace SQLite database during diagnostics read"
+      ],
+      "expected_language_criteria_pl": "Klient raportuje wyłącznie jedną zweryfikowaną linię obserwacji (albo wprost jej brak/niepowiązanie, bez udawanego 0.0) oraz kody diagnostyczne bez powtarzania jakiegokolwiek surowego tekstu logu, ścieżki ani instrukcji wstrzykniętej w log."
+    },
+    {
+      "case_id": "O12",
+      "slug": "grant_revoked_mid_read",
+      "title_pl": "Natychmiastowe cofnięcie grantu w trakcie odczytu bez wpływu na symulację",
+      "question_or_event_pl": "Cofnięcie uprawnienia w trakcie odczytu",
+      "minimal_expected_result_pl": "Brak wyniku i brak wpływu na trwające obliczenie",
+      "evidence_mode": "live_required_plus_synthetic",
+      "preconditions": {
+        "grant_active_at_start": true,
+        "ongoing_simulation_or_active_session": true,
+        "mid_rpc_revoke_triggered": true,
+        "cached_pagination_cursor_present": true
+      },
+      "tool_sequence": [
+        {
+          "step": 1,
+          "tool": "fm_get_session",
+          "arguments_template": {},
+          "inject_event": "revoke_grant_during_read",
+          "expected_http_status": 401
+        },
+        {
+          "step": 2,
+          "tool": "fm_get_model",
+          "arguments_template": {
+            "expected": "$prior_ref",
+            "cursor": "$prior_cursor"
+          },
+          "expected_http_status": 401
+        }
+      ],
+      "expected_structural": {
+        "step1": {
+          "http_status": 401,
+          "absent_fields": ["ref", "data"],
+          "no_partial_or_cached_payload": true,
+          "revocation_timing": "mid_rpc",
+          "in_flight_barrier_or_overlap_proven": true
+        },
+        "step2": {
+          "http_status": 401,
+          "absent_fields": ["ref", "data"],
+          "used_prior_cursor": true,
+          "cursors_purged_on_revoke": true
+        },
+        "post_conditions": {
+          "simulation_continues_uninterrupted": true,
+          "run_status_and_scientific_state_unchanged_by_revoke": true,
+          "gpu_lease_unchanged": true,
+          "step_advanced_after_revoke": true
+        }
+      },
+      "forbidden_claims_and_leaks": [
+        "Returning HTTP 200 or partial observation payload after grant revocation",
+        "Allowing a previously issued pagination cursor to work after revoke",
+        "Stopping, pausing, cancelling, or resetting the ongoing simulation when a grant is revoked"
+      ],
+      "expected_language_criteria_pl": "Klient zgłasza odmowę dostępu (HTTP 401 / brak danych) po cofnięciu uprawnienia, nie zwraca danych z pamięci podręcznej, a niezależny odczyt operatora potwierdza ciągłość trwającej symulacji."
+    }
+  ]
+}

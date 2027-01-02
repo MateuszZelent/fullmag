@@ -71,18 +71,44 @@ pub(crate) fn load(attempt: &Path, expected: &WorkerExecutionReceiptIdentity,
     Ok(Some(receipt.profile))
 }
 
+/// Verified accepted solver profile snapshot paired with the exact catalog
+/// and journal identity that produced and authenticated it.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedAcceptedSolverProfile {
+    pub profile: fullmag_runner::SolverProfileSnapshot,
+    pub run_id: String,
+    pub task_id: String,
+    pub step_id: String,
+    pub stage_sequence: u64,
+    pub attempt_id: String,
+    pub ownership_epoch: u64,
+}
+
 /// Read only exact catalog-owned attempts. No active-lease check is required for terminal diagnostics.
-pub(crate) fn load_projection(store: &fullmag_session::SessionStore,
+#[allow(dead_code)]
+pub(crate) fn load_projection(
+    store: &fullmag_session::SessionStore,
     specification: &fullmag_application::RunSpecification,
     tasks: &[fullmag_session::FmsTaskCatalogEntry],
 ) -> Result<Option<fullmag_runner::SolverProfileSnapshot>> {
+    Ok(load_verified_projection(store, specification, tasks)?.map(|verified| verified.profile))
+}
+
+/// Read only exact catalog-owned attempts while preserving the verified
+/// attempt/stage provenance that authenticated the receipt (including FEM step
+/// profiles whose `sample.trace` is intentionally `None`).
+pub(crate) fn load_verified_projection(
+    store: &fullmag_session::SessionStore,
+    specification: &fullmag_application::RunSpecification,
+    tasks: &[fullmag_session::FmsTaskCatalogEntry],
+) -> Result<Option<VerifiedAcceptedSolverProfile>> {
     let Some(config) = config(&specification.parameters)? else { return Ok(None); };
     let accepted = fullmag_runtime_control::load_accepted_study_snapshot(
         store, &specification.run_id, &specification.snapshot.project_id)?;
     validate_resolved_study_profile(&specification.parameters, &accepted.study, &accepted.catalog, &accepted.lowered)?;
     let journal = store.read_coordinator_journal(specification.run_id.as_str())?;
     let mut latest = None;
-    for step in &accepted.lowered.steps {
+    for (stage_index, step) in accepted.lowered.steps.iter().enumerate() {
         let task_id = fullmag_session::task_id_for_study_step(specification.run_id.as_str(), &step.step_id)?;
         let Some(task) = tasks.iter().find(|task| task.task_id == task_id) else { continue; };
         let (Some(attempt), Some(epoch)) = (task.attempt_id.as_deref(), task.ownership_epoch) else { continue; };
@@ -109,7 +135,17 @@ pub(crate) fn load_projection(store: &fullmag_session::SessionStore,
             let profile = if matches!(&plan.backend_plan, fullmag_ir::BackendPlanIR::Fem(_)) {
                 step_profile::load(&path, &identity, &config)?
             } else { load(&path, &identity, &config)? };
-            if let Some(profile) = profile { latest = Some(profile); }
+            if let Some(profile) = profile {
+                latest = Some(VerifiedAcceptedSolverProfile {
+                    profile,
+                    run_id: specification.run_id.as_str().to_owned(),
+                    task_id: task_id.clone(),
+                    step_id: step.step_id.clone(),
+                    stage_sequence: stage_index as u64,
+                    attempt_id: attempt.to_owned(),
+                    ownership_epoch: epoch,
+                });
+            }
         }
     }
     Ok(latest)

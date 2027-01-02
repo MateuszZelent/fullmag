@@ -3247,6 +3247,8 @@ pub async fn launch_supervisor_comparison_variant(
     Json(req): Json<HysteresisSupervisorComparisonVariantRequest>,
 ) -> Result<Json<HysteresisSupervisorComparisonVariantResponse>, ApiError> {
     validate_stage_id_segment(&stage_id)?;
+    let _compiled_verification_guard =
+        crate::compiled_verification_lock::acquire_compute_admission_guard()?;
     let request_context = crate::capture_current_live_request_context(&state).await?;
     let baseline_scene =
         crate::get_or_load_current_live_scene_document_for_context(&state, &request_context)

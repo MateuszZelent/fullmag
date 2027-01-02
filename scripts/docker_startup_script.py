@@ -840,13 +840,63 @@ def _pinned_local_api_base(api_base: str, label: str) -> str:
     return f"http://{parsed.hostname}:{expected_port}"
 
 
+def _read_api_auth_token_file(raw_path: str) -> str:
+    path = Path(raw_path)
+    if not path.is_absolute() or any(part == ".." for part in path.parts):
+        raise StartupScriptError("FULLMAG_API_AUTH_TOKEN_FILE must be absolute without parent traversal")
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current /= part
+        try:
+            st = current.lstat()
+        except OSError as error:
+            raise StartupScriptError(f"cannot inspect FULLMAG_API_AUTH_TOKEN_FILE: {error}") from error
+        if stat.S_ISLNK(st.st_mode):
+            raise StartupScriptError("FULLMAG_API_AUTH_TOKEN_FILE must not traverse a symlink")
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_size > 256
+        ):
+            raise StartupScriptError(
+                "FULLMAG_API_AUTH_TOKEN_FILE must be a 0600 regular file owned by backend"
+            )
+        raw = os.read(descriptor, 257)
+        if len(raw) > 256:
+            raise StartupScriptError("FULLMAG_API_AUTH_TOKEN_FILE exceeds size bound")
+    except OSError as error:
+        raise StartupScriptError(f"cannot read FULLMAG_API_AUTH_TOKEN_FILE: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    try:
+        token = raw.decode("ascii").strip()
+    except UnicodeDecodeError as error:
+        raise StartupScriptError("FULLMAG_API_AUTH_TOKEN_FILE is not valid ASCII") from error
+    if not token or "\r" in token or "\n" in token:
+        raise StartupScriptError("FULLMAG_API_AUTH_TOKEN_FILE contains invalid header characters")
+    return token
+
+
 def _api_auth_token() -> str | None:
     token = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
-    if not token:
-        return None
-    if "\r" in token or "\n" in token:
-        raise StartupScriptError("FULLMAG_API_AUTH_TOKEN contains invalid header characters")
-    return token
+    if token:
+        if "\r" in token or "\n" in token:
+            raise StartupScriptError("FULLMAG_API_AUTH_TOKEN contains invalid header characters")
+        return token
+    token_file = os.environ.get("FULLMAG_API_AUTH_TOKEN_FILE", "").strip()
+    if token_file:
+        return _read_api_auth_token_file(token_file)
+    return None
 
 
 def _canonical_nonzero_uuid(raw: Any, label: str) -> str:

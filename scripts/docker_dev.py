@@ -2578,8 +2578,95 @@ def recreate(args: argparse.Namespace) -> None:
     start(repo, args.assembly_receipt, args.port, **start_kwargs)
 
 
+_MCP_GRANT_OPAQUE_OPTIONS: dict[str, frozenset[str]] = {
+    "mcp-grant-preview": frozenset({
+        "--session-id",
+        "--session-id-b64",
+        "--principal-id",
+        "--permissions",
+    }),
+    "mcp-grant-issue": frozenset({
+        "--session-id",
+        "--session-id-b64",
+        "--principal-id",
+        "--expected-api-instance-id",
+        "--expected-session-epoch",
+        "--expected-session-epoch-b64",
+        "--expected-request-scope-epoch",
+        "--expected-request-scope-epoch-b64",
+        "--preview-id",
+        "--permissions",
+    }),
+    "mcp-grant-revoke": frozenset({
+        "--grant-id",
+    }),
+}
+
+
+def _normalize_mcp_grant_argv(
+    argv: Sequence[str],
+    *,
+    subparsers: Mapping[str, argparse.ArgumentParser],
+) -> list[str]:
+    """Bind leading-`-` opaque/base64url values to their preceding MCP grant flag.
+
+    Direct CLI callers may pass `--preview-id -P9_demo` as two tokens; standard
+    argparse mistakes `-P9_demo` for an option flag and exits 2. Values that
+    match a known option flag of the selected subcommand are intentionally left
+    unmerged so missing option arguments still fail closed with exit 2.
+    """
+    raw = list(argv)
+    idx = 0
+    while idx < len(raw):
+        tok = raw[idx]
+        if tok == "--repo-root":
+            idx += 2
+        elif tok.startswith("--repo-root="):
+            idx += 1
+        elif tok in {"-h", "--help"}:
+            return raw
+        else:
+            break
+    if idx >= len(raw):
+        return raw
+    action = raw[idx]
+    opaque_opts = _MCP_GRANT_OPAQUE_OPTIONS.get(action)
+    subparser = subparsers.get(action)
+    if opaque_opts is None or subparser is None:
+        return raw
+    known_opts = frozenset(subparser._option_string_actions.keys())
+    out = list(raw[: idx + 1])
+    i = idx + 1
+    while i < len(raw):
+        tok = raw[i]
+        if tok == "--":
+            out.extend(raw[i:])
+            break
+        if tok in opaque_opts and i + 1 < len(raw):
+            nxt = raw[i + 1]
+            nxt_opt = nxt.split("=", 1)[0]
+            if nxt.startswith("-") and nxt != "--" and nxt_opt not in known_opts:
+                out.append(f"{tok}={nxt}")
+                i += 2
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+class _DockerDevArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._mcp_subparsers: dict[str, argparse.ArgumentParser] = {}
+
+    def parse_args(self, args=None, namespace=None):
+        raw = sys.argv[1:] if args is None else list(args)
+        normalized = _normalize_mcp_grant_argv(raw, subparsers=self._mcp_subparsers)
+        return super().parse_args(normalized, namespace=namespace)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _DockerDevArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=_repo_default(),
                         help="main Fullmag checkout used for storage and Compose definitions")
     subparsers = parser.add_subparsers(dest="action", required=True)
@@ -3235,6 +3322,18 @@ def _parser() -> argparse.ArgumentParser:
                              help="loopback frontend port (up only)")
         command.add_argument("--network-subnet",
                              help="explicit unused RFC1918 IPv4 subnet for this DEV bridge; verify host routes first")
+        command.add_argument(
+            "--mcp-profile",
+            choices=("off", "observer.v1"),
+            default="off",
+            help="opt-in MCP observer profile for this DEV group (default: off)",
+        )
+        command.add_argument(
+            "--mcp-wire-profile",
+            choices=("modern-2026", "dual-legacy-2025"),
+            default="modern-2026",
+            help="opt-in MCP wire protocol profile under observer.v1 (default: modern-2026; dual-legacy-2025 enables explicit 2025-11-25/2025-06-18 initialize)",
+        )
         command.add_argument("--script", "--startup-script", dest="script", type=Path,
                              help="optional simulation script, relative to the selected checkout or absolute inside it (up only)")
         if name == "up":
@@ -3263,6 +3362,89 @@ def _parser() -> argparse.ArgumentParser:
         "--source-root", type=Path,
         help="registered checkout/worktree mounted by the running services",
     )
+    mcp_check_parser = subparsers.add_parser(
+        "mcp-check",
+        help=(
+            "run one closed MCP verification case (P00-P20) inside the selected "
+            "Compose group with technical reports stored only in Docker volumes"
+        ),
+    )
+    mcp_check_parser.add_argument(
+        "--source-root", type=Path, required=True,
+        help="registered checkout/worktree owned by this Compose group",
+    )
+    mcp_check_parser.add_argument(
+        "--case", required=True,
+        help="closed MCP verification case identifier (P00-P20)",
+    )
+    mcp_check_parser.add_argument(
+        "--expected-project", default=None,
+        help="optional explicit Compose project pin to reject foreign groups",
+    )
+    mcp_check_parser.add_argument(
+        "--lifecycle-mode",
+        choices=("auto", "pre-api", "quiescent-running", "offline"),
+        default="auto",
+        help="controlled backend lifecycle mode (never autonomously starts or restarts services)",
+    )
+    mcp_grant_preview_parser = subparsers.add_parser(
+        "mcp-grant-preview",
+        help="preview an observer.v1 grant binding for one live session in the selected DEV group",
+    )
+    mcp_grant_preview_parser.add_argument("--source-root", type=Path, required=True)
+    mcp_preview_session = mcp_grant_preview_parser.add_mutually_exclusive_group(required=True)
+    mcp_preview_session.add_argument("--session-id", default=None)
+    mcp_preview_session.add_argument("--session-id-b64", default=None)
+    mcp_grant_preview_parser.add_argument("--principal-id", default=None)
+    mcp_grant_preview_parser.add_argument("--ttl-seconds", type=int, default=None)
+    mcp_grant_preview_parser.add_argument("--permissions", default=None)
+    mcp_grant_preview_parser.add_argument("--expected-project", default=None)
+
+    mcp_grant_issue_parser = subparsers.add_parser(
+        "mcp-grant-issue",
+        help="issue a scoped observer.v1 grant and deliver its one-shot bearer token to a 0600 file or private fd",
+    )
+    mcp_grant_issue_parser.add_argument("--source-root", type=Path, required=True)
+    mcp_issue_session = mcp_grant_issue_parser.add_mutually_exclusive_group(required=True)
+    mcp_issue_session.add_argument("--session-id", default=None)
+    mcp_issue_session.add_argument("--session-id-b64", default=None)
+    mcp_grant_issue_parser.add_argument("--principal-id", required=True)
+    mcp_grant_issue_parser.add_argument("--expected-api-instance-id", required=True)
+    mcp_issue_sepoch = mcp_grant_issue_parser.add_mutually_exclusive_group(required=True)
+    mcp_issue_sepoch.add_argument("--expected-session-epoch", default=None)
+    mcp_issue_sepoch.add_argument("--expected-session-epoch-b64", default=None)
+    mcp_issue_rscope = mcp_grant_issue_parser.add_mutually_exclusive_group(required=True)
+    mcp_issue_rscope.add_argument("--expected-request-scope-epoch", default=None)
+    mcp_issue_rscope.add_argument("--expected-request-scope-epoch-b64", default=None)
+    mcp_grant_issue_parser.add_argument("--preview-id", default=None)
+    mcp_grant_issue_parser.add_argument("--ttl-seconds", type=int, default=None)
+    mcp_grant_issue_parser.add_argument("--permissions", default=None)
+    mcp_grant_issue_parser.add_argument("--expected-project", default=None)
+    mcp_grant_issue_out = mcp_grant_issue_parser.add_mutually_exclusive_group(required=True)
+    mcp_grant_issue_out.add_argument("--token-out-file", type=Path, default=None)
+    mcp_grant_issue_out.add_argument("--token-out-fd", type=int, default=None)
+
+    mcp_grant_list_parser = subparsers.add_parser(
+        "mcp-grant-list",
+        help="list active observer.v1 grant metadata (never secrets) for the selected DEV group",
+    )
+    mcp_grant_list_parser.add_argument("--source-root", type=Path, required=True)
+    mcp_grant_list_parser.add_argument("--expected-project", default=None)
+
+    mcp_grant_revoke_parser = subparsers.add_parser(
+        "mcp-grant-revoke",
+        help="revoke one observer.v1 grant or all grants for the selected DEV group",
+    )
+    mcp_grant_revoke_parser.add_argument("--source-root", type=Path, required=True)
+    mcp_grant_revoke_parser.add_argument("--expected-project", default=None)
+    mcp_grant_revoke_target = mcp_grant_revoke_parser.add_mutually_exclusive_group(required=True)
+    mcp_grant_revoke_target.add_argument("--grant-id", default=None)
+    mcp_grant_revoke_target.add_argument("--all", action="store_true")
+    parser._mcp_subparsers = {
+        "mcp-grant-preview": mcp_grant_preview_parser,
+        "mcp-grant-issue": mcp_grant_issue_parser,
+        "mcp-grant-revoke": mcp_grant_revoke_parser,
+    }
     recreate_parser = subparsers.add_parser(
         "recreate",
         help="recreate the named development run while retaining its state and session store",
@@ -3580,6 +3762,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # The Python live-client models derive from the OpenAPI document just written.
                 write_python_api_models(select_checkout(repo_root, args.source_root).resolve(strict=True))
             return status
+        elif args.action == "mcp-check":
+            from docker_volume_dev import mcp_check
+            return mcp_check(args)
+        elif args.action in {"mcp-grant-preview", "mcp-grant-issue", "mcp-grant-list", "mcp-grant-revoke"}:
+            from docker_mcp_grants import McpGrantError, run_grant_action
+            try:
+                result = run_grant_action(args.action, args)
+            except McpGrantError as error:
+                raise _fail(str(error)) from error
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
         else:
             raise _fail(f"unsupported action: {args.action}")
         return 0

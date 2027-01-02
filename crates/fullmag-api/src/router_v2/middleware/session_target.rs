@@ -283,6 +283,12 @@ async fn dispatch_session_target(
     const PREFIX: &str = "/v2/sessions/";
     let path = req.uri().path().to_string();
 
+    // MCP observer reads resolve their explicitly grant-bound session inside
+    // `agent_control` and must NEVER bind to `current` tab state.
+    if path == crate::agent_control::ingress::MCP_EXACT_PATH {
+        return forward(dispatcher.root_router.clone(), req).await;
+    }
+
     // Analysis URLs retain their public spelling while resolving the same
     // session context as the websocket and live resources.
     if path == "/v2/analysis/textures"

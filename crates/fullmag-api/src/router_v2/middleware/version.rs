@@ -6,7 +6,7 @@ use axum::{
 };
 use std::sync::OnceLock;
 
-const CONTRACT_VERSION: &str = "1.0.0";
+pub(crate) const CONTRACT_VERSION: &str = "1.0.0";
 const HEADER_NAME: &str = "x-api-contract-version";
 const INSTANCE_HEADER: &str = "x-fullmag-api-instance";
 const INSTANCE_ENV: &str = "FULLMAG_API_INSTANCE_ID";

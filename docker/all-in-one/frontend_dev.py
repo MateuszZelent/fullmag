@@ -1370,6 +1370,7 @@ def _safe_environment(
     *,
     watchpack_polling_ms: int | None = None,
     watch_mode: str | None = None,
+    include_mcp: bool = False,
 ) -> dict[str, str]:
     polling_ms = (
         _watchpack_polling_ms()
@@ -1432,6 +1433,28 @@ def _safe_environment(
         del environment["WATCHPACK_POLLING"]
     if shared_store_enabled:
         environment["npm_config_package_import_method"] = "copy"
+    raw_mcp_profile = os.environ.get("FULLMAG_MCP_PROFILE") if include_mcp else None
+    if raw_mcp_profile is not None and raw_mcp_profile != "":
+        if raw_mcp_profile not in {"off", "observer.v1"}:
+            raise RuntimeError(f"Unsupported FULLMAG_MCP_PROFILE in frontend container: {raw_mcp_profile!r}")
+        environment["FULLMAG_MCP_PROFILE"] = raw_mcp_profile
+        if raw_mcp_profile == "observer.v1":
+            public_port = os.environ.get("FULLMAG_MCP_PUBLIC_PORT", str(inputs.host_port)).strip()
+            if not public_port.isdigit() or not (1 <= int(public_port) <= 65535):
+                raise RuntimeError("FULLMAG_MCP_PUBLIC_PORT must be a valid TCP port")
+            token_file = os.environ.get("FULLMAG_MCP_GATEWAY_TOKEN_FILE", "").strip()
+            token_path = Path(token_file)
+            if (
+                not token_file
+                or not token_path.is_absolute()
+                or any(part == ".." for part in token_path.parts)
+                or not str(token_path).startswith("/opt/fullmag/control/")
+            ):
+                raise RuntimeError(
+                    "FULLMAG_MCP_GATEWAY_TOKEN_FILE must be a canonical path under /opt/fullmag/control/"
+                )
+            environment["FULLMAG_MCP_PUBLIC_PORT"] = public_port
+            environment["FULLMAG_MCP_GATEWAY_TOKEN_FILE"] = str(token_path)
     return environment
 
 
@@ -2507,7 +2530,7 @@ def _start_next(
     app_root = inputs.workspace_root / "apps" / "control-room"
     command = _frontend_command()
     environment = _safe_environment(
-        inputs, watchpack_polling_ms=watchpack_polling_ms, watch_mode=watch_mode
+        inputs, watchpack_polling_ms=watchpack_polling_ms, watch_mode=watch_mode, include_mcp=True
     )
     inspector_log_offset = _log_file_offset(log_stream)
     inspector = receipt.get("inspector")

@@ -228,13 +228,53 @@ def _check_frontend_dev_liveness(
         raise RuntimeError(f"frontend TCP liveness failed: {error}") from error
 
 
+def _read_api_auth_token_file(raw_path: str) -> str:
+    path = Path(raw_path)
+    if not path.is_absolute() or any(part == ".." for part in path.parts):
+        raise RuntimeError("FULLMAG_API_AUTH_TOKEN_FILE must be absolute without parent traversal")
+    _assert_no_links(path, "FULLMAG_API_AUTH_TOKEN_FILE")
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_size > 256
+        ):
+            raise RuntimeError("FULLMAG_API_AUTH_TOKEN_FILE must be a 0600 regular file owned by backend")
+        raw = os.read(descriptor, 257)
+        if len(raw) > 256:
+            raise RuntimeError("FULLMAG_API_AUTH_TOKEN_FILE exceeds size bound")
+    except OSError as error:
+        raise RuntimeError(f"cannot read FULLMAG_API_AUTH_TOKEN_FILE: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    try:
+        token = raw.decode("ascii").strip()
+    except UnicodeDecodeError as error:
+        raise RuntimeError("FULLMAG_API_AUTH_TOKEN_FILE is not valid ASCII") from error
+    if not token or "\r" in token or "\n" in token:
+        raise RuntimeError("FULLMAG_API_AUTH_TOKEN_FILE contains invalid header characters")
+    return token
+
+
 def _api_auth_token() -> str | None:
     token = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
-    if not token:
-        return None
-    if "\r" in token or "\n" in token:
-        raise RuntimeError("FULLMAG_API_AUTH_TOKEN contains invalid header characters")
-    return token
+    if token:
+        if "\r" in token or "\n" in token:
+            raise RuntimeError("FULLMAG_API_AUTH_TOKEN contains invalid header characters")
+        return token
+    token_file = os.environ.get("FULLMAG_API_AUTH_TOKEN_FILE", "").strip()
+    if token_file:
+        return _read_api_auth_token_file(token_file)
+    return None
 
 
 def _validate_canonical_nonzero_uuid(raw: Any, label: str) -> str:

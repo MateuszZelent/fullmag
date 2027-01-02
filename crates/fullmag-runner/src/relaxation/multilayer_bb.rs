@@ -108,6 +108,7 @@ fn stats_for(
     stats.pseudo_time_s = None;
     stats.max_dm_dt = 0.0;
     stats.max_rhs_norm_per_s = 0.0;
+    stats.mark_unmeasured_scalars(&["solver_dt", "max_dm_dt"]);
     stats.max_torque_Apm =
         max_torque_from_field(&observables.magnetization, &observables.effective_field);
     stats.max_torque_T = crate::MU0 * stats.max_torque_Apm;
