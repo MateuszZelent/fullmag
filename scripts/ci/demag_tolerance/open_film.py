@@ -5,13 +5,15 @@ import fullmag as fm
 
 NM = 1e-9
 HMAX = float(os.environ["MEASURE_FILM_HMAX_NM"]) * NM
+RELAX_MAX_STEPS = int(os.environ.get("FULLMAG_FMR_RELAX_MAX_STEPS", "2000"))
 
 study = fm.study("open_film_demag_tolerance")
 study.engine("fem")
 study.device("cpu", precision="double")
 study.universe(mode="manual", size=(600 * NM, 600 * NM, 300 * NM), center=(0.0, 0.0, 0.0),
                padding=(0.0, 0.0, 0.0))
-study.universe.mesh(maximum_element_size=60 * NM)
+study.universe.mesh(minimum_element_size=min(8 * NM, HMAX), maximum_element_size=60 * NM,
+                    growth_rate=1.5, grading="linear")
 body = study.geometry(fm.Box(size=(200 * NM, 200 * NM, 10 * NM), name="body"), name="body")
 body.Ms = 800e3
 body.Aex = 13e-12
@@ -23,7 +25,7 @@ study.demag(realization="poisson_robin")
 study.build_domain_mesh()
 study.solver(dt=1e-13, g=2.115)
 study.save_response("susceptibility_tensor")
-study.stages.add_relax(algorithm="projected_gradient_bb", max_steps=2000, tolA=3e-3)
+study.stages.add_relax(algorithm="projected_gradient_bb", max_steps=RELAX_MAX_STEPS, tolA=3e-3)
 study.stages.add_frequency_response(
     frequencies_hz=[1e9 * float(f) for f in os.environ["FULLMAG_FMR_FREQUENCIES_GHZ"].split(",")],
     excitation_field_au_per_m=(0.0, 0.0, 1.0),
