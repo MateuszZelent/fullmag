@@ -88,22 +88,29 @@ def close_with_title_bar(connection, window, ui, area):
     clicks = 0
     deadline = time.monotonic() + 40
     while ui.poll() is None and time.monotonic() < deadline:
-        if main_window(connection, ui.pid) != window:
+        try:
+            if main_window(connection, ui.pid) != window:
+                break
+            hints = x_values(connection, window, "_MOTIF_WM_HINTS")
+            if len(hints) < 3 or not (hints[0] & 2) or hints[2] != 0:
+                raise RuntimeError("The system title bar replaced the custom controls")
+            if x_values(connection, root, "_NET_ACTIVE_WINDOW") == [window.id]:
+                # The close button is the last 36px control, inside a 23px inset.
+                xtest.fake_input(connection, X.MotionNotify, x=left + width - 41, y=top + 21)
+                connection.sync()
+                pointer = window.query_pointer()
+                if pointer.win_x != width - 41 or pointer.win_y != 21:
+                    raise RuntimeError("The maximized client moved before the close action")
+                xtest.fake_input(connection, X.ButtonPress, 1)
+                xtest.fake_input(connection, X.ButtonRelease, 1)
+                clicks += 1
+                connection.sync()
+        except error.BadWindow:
+            # The previous close click may destroy the window between X requests.
+            # Still require a click and a normal process exit below.
+            if not clicks:
+                raise
             break
-        hints = x_values(connection, window, "_MOTIF_WM_HINTS")
-        if len(hints) < 3 or not (hints[0] & 2) or hints[2] != 0:
-            raise RuntimeError("The system title bar replaced the custom controls")
-        if x_values(connection, root, "_NET_ACTIVE_WINDOW") == [window.id]:
-            # The close button is the last 36px control, inside a 23px inset.
-            xtest.fake_input(connection, X.MotionNotify, x=left + width - 41, y=top + 21)
-            connection.sync()
-            pointer = window.query_pointer()
-            if pointer.win_x != width - 41 or pointer.win_y != 21:
-                raise RuntimeError("The maximized client moved before the close action")
-            xtest.fake_input(connection, X.ButtonPress, 1)
-            xtest.fake_input(connection, X.ButtonRelease, 1)
-            connection.sync()
-            clicks += 1
         try:
             ui.wait(timeout=1)
         except subprocess.TimeoutExpired:
@@ -247,7 +254,8 @@ def smoke(root: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="fm-desktop-") as home, closing(display.Display()) as connection:
         env.update(HOME=home, XDG_DATA_HOME=home + "/data", XDG_CACHE_HOME=home + "/cache",
                    XDG_CONFIG_HOME=home + "/config",
-                   GDK_BACKEND="x11", GDK_SCALE="1", GDK_DPI_SCALE="1", LIBGL_ALWAYS_SOFTWARE="1")
+                   GDK_BACKEND="x11", GDK_SCALE="1", GDK_DPI_SCALE="1", LIBGL_ALWAYS_SOFTWARE="1",
+                   MESA_SHADER_CACHE_DISABLE="true")
         with work_area(connection, env) as area:
             check_owned_ui(root, home, env, connection, area)
         check_external_ui(root, home, env)
