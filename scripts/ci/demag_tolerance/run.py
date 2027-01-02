@@ -34,11 +34,6 @@ def script_text(case, equilibrium=None):
         if text.count(old) != 1:
             raise ValueError(f"Expected one {old!r} in {path.name}")
         text = text.replace(old, new)
-    if case.get("relax_only"):
-        text = text.split("study.stages.add_frequency_response(")[0].replace(
-            'study.save_response("susceptibility_tensor")\n', "")
-        # A single-stage study without outputs stores no state, so add a second stage.
-        text += 'study.stages.add_relax(algorithm="projected_gradient_bb", max_steps=50, tolA=RELAX_TOL)\n'
     if equilibrium is not None:
         if text.count(SOURCE_LINE) != 1:
             raise ValueError("Expected one equilibrium source line")
