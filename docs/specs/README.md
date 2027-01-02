@@ -112,6 +112,7 @@ read as:
 - `docs/specs/mesh-roundtrip-semantics-v1.md`
 - `docs/specs/frequency-domain-artifacts-v2.md`
 - `docs/specs/viewport3d-contract-v1.md`
+- `docs/specs/fullmag-mcp-observer-v1.md`
 
 These define shared contracts used across multiple subsystems.
 
