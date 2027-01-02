@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Keep the default FEM driven-response tolerances in the solver only.
+"""Keep the default FEM driven-response solver settings in the solver only.
 
-Recipes, examples and scripts may forward a tolerance chosen by the user. A
-numeric fallback next to the variable name would silently replace the solver
-default, which is how 1e-3 and 1e-4 survived after the defaults were tightened.
+Recipes, examples and scripts may forward a tolerance or a demag iteration
+limit chosen by the user. A numeric fallback next to the variable name would
+silently replace the solver default, which is how 1e-3 and 1e-4 survived after
+the defaults were tightened.
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ NAMES = (
     "FULLMAG_FEM_FREQUENCY_RESPONSE_RTOL",
     "FULLMAG_FMR_DEMAG_RTOL",
     "FULLMAG_FEM_FREQUENCY_RESPONSE_DEMAG_RTOL",
+    "FULLMAG_FMR_DEMAG_MAX_ITERATIONS",
+    "FULLMAG_FEM_FREQUENCY_RESPONSE_DEMAG_MAX_ITERATIONS",
 )
 # ${X:-1e-3}, X=1e-3, env("X", 1e-3) and {"X": "1e-3"}.
 NUMERIC_DEFAULT = re.compile(
@@ -93,9 +96,13 @@ class FrequencyResponseToleranceDefaultsTest(unittest.TestCase):
         ]
         self.assertEqual(found, [])
 
-    def test_recipes_still_forward_an_explicit_tolerance(self) -> None:
+    def test_recipes_still_forward_an_explicit_setting(self) -> None:
         text = (ROOT / "justfile").read_text(encoding="utf-8")
-        for name in ("FULLMAG_FMR_RESPONSE_RTOL", "FULLMAG_FMR_DEMAG_RTOL"):
+        for name in (
+            "FULLMAG_FMR_RESPONSE_RTOL",
+            "FULLMAG_FMR_DEMAG_RTOL",
+            "FULLMAG_FMR_DEMAG_MAX_ITERATIONS",
+        ):
             self.assertIn(f'-e {name}="${{{name}:-}}"', text)
 
     def test_only_listed_studies_author_their_own_tolerance(self) -> None:
@@ -118,6 +125,9 @@ class FrequencyResponseToleranceDefaultsTest(unittest.TestCase):
         )
         self.assertIn(
             "const FREQUENCY_RESPONSE_DEFAULT_DEMAG_RTOL: f64 = 1.0e-10;", runner
+        )
+        self.assertIn(
+            "const FREQUENCY_RESPONSE_DEFAULT_DEMAG_MAX_ITERATIONS: u32 = 2000;", runner
         )
 
 
